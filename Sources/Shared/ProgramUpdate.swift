@@ -22,6 +22,11 @@ final class ProgramUpdate {
     // local build has no lasting identity to hold the next one to.
     private let requirement: SecRequirement?
     private let signedByTeam: Bool
+    // Guards what follows: a new file is checked in the background, so requests are answered meanwhile.
+    private let state = NSLock()
+    private var checking = false
+    // The file that passed, which is not checked again while the server waits for a moment to switch.
+    private var verified: FileID?
     private var candidate: FileID?
     private var candidateSince = Date()
     // A file that could not be used is tried again later: the app around it may still have been copying.
@@ -41,12 +46,16 @@ final class ProgramUpdate {
         (requirement, signedByTeam) = Self.ownSignature()
     }
 
-    // Whether another program file has taken this one's place and is safe to run. Blocks while it is tried.
+    // Whether another program file has taken this one's place and is safe to run. Returns at once; a file not yet
+    // checked is checked in the background, for a later call to report.
     func isReady() -> Bool {
+        state.lock(); defer { state.unlock() }
         guard let running, let found = Self.fileID(path), found != running else {
             candidate = nil
             return false
         }
+        if found == verified { return true }
+        if checking { return false }
         if found == refused, Date().timeIntervalSince(refusedAt) < retrySeconds { return false }
         if found != candidate {
             candidate = found
@@ -54,16 +63,29 @@ final class ProgramUpdate {
             return false
         }
         guard Date().timeIntervalSince(candidateSince) >= Self.settleSeconds else { return false }
-        if signatureIsAcceptable(), startsAndEnds(), Self.fileID(path) == found { return true }
-        if refused != found { log("The new version at \(path) cannot be used yet, so this one keeps running.") }
-        refuse(found)
+        checking = true
+        Thread { [self] in check(found) }.start()
         return false
+    }
+
+    private func check(_ file: FileID) {
+        let passed = signatureIsAcceptable() && startsAndEnds() && Self.fileID(path) == file
+        state.lock(); defer { state.unlock() }
+        checking = false
+        if passed {
+            verified = file
+            return
+        }
+        if refused != file { log("The new version at \(path) cannot be used yet, so this one keeps running.") }
+        refuse(file)
     }
 
     // Becomes the new version. Returns only if that failed. No other thread may be using standard input or output.
     func replaceProcess(handoff: [String: Any]) {
         guard let data = try? JSONSerialization.data(withJSONObject: handoff),
               let text = String(data: data, encoding: .utf8) else { return }
+        state.lock(); defer { state.unlock() }
+        guard let verified, Self.fileID(path) == verified else { return }
         // The new version opens what it needs; only the standard streams are kept.
         for descriptor in 3..<min(max(3, getdtablesize()), 10_240) {
             let flags = fcntl(descriptor, F_GETFD)
@@ -76,11 +98,12 @@ final class ProgramUpdate {
         let reason = String(cString: strerror(errno))
         arguments.forEach { free($0) }
         unsetenv(Self.handoffVariable)
-        if let candidate { refuse(candidate) }
+        refuse(verified)
         log("Could not start the new version at \(path): \(reason).")
     }
 
     private func refuse(_ file: FileID) {
+        verified = nil
         refused = file
         refusedAt = Date()
     }

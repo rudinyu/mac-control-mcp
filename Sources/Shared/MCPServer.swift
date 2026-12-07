@@ -14,6 +14,9 @@ protocol MCPServer: AnyObject {
     func answer(tool name: String, arguments: [String: Any], cancellation: Cancellation) -> [String: Any]
     // Whether the server can be replaced by a new version of itself now. Asked only between requests.
     var canUpdate: Bool { get }
+    // What a new version must know to go on, as JSON, and the new version's chance to take it.
+    var updateState: [String: Any] { get }
+    func restore(_ updateState: [String: Any])
 }
 
 let supportedProtocolVersions: Set<String> = [
@@ -23,6 +26,8 @@ let supportedProtocolVersions: Set<String> = [
 extension MCPServer {
     func initialized(_ params: [String: Any]) {}
     var canUpdate: Bool { true }
+    var updateState: [String: Any] { [:] }
+    func restore(_ updateState: [String: Any]) {}
 
     // Serves until standard input closes and every request read before that is answered. With stoppingOnSignals,
     // SIGTERM, SIGINT, and SIGHUP cancel the running call and end the server. It is left to servers whose child
@@ -135,13 +140,14 @@ private final class MCPConnection {
         pending.lock(); defer { pending.unlock() }
         guard unfinishedLine.isEmpty, queue.isEmpty, !ended, server.canUpdate else { return }
         output.lock(); defer { output.unlock() }
-        var handoff: [String: Any] = ["tools": toolsDigest()]
+        var handoff: [String: Any] = ["tools": toolsDigest(), "state": server.updateState]
         if let initializeParams { handoff["initialize"] = initializeParams }
         update.replaceProcess(handoff: handoff)
     }
 
     // Takes over the previous version's connection. The client lists the tools again only when told they changed.
     private func resume(_ handoff: [String: Any]) {
+        if let state = handoff["state"] as? [String: Any] { server.restore(state) }
         guard let params = handoff["initialize"] as? [String: Any] else { return }
         initializeParams = params
         server.initialized(params)

@@ -21,6 +21,9 @@ private final class FakeServer: MCPServer {
          "annotations": ["readOnlyHint": true]],
     ]
     private var client = ""
+    private var calls = 0
+    var updateState: [String: Any] { ["calls": calls] }
+    func restore(_ updateState: [String: Any]) { calls = updateState["calls"] as? Int ?? 0 }
     private var running = 0
     private var mostRunning = 0
 
@@ -29,6 +32,7 @@ private final class FakeServer: MCPServer {
     }
 
     func answer(tool name: String, arguments: [String: Any], cancellation: Cancellation) -> [String: Any] {
+        calls += 1
         running += 1
         mostRunning = max(mostRunning, running)
         defer { running -= 1 }
@@ -43,7 +47,7 @@ private final class FakeServer: MCPServer {
             return ["content": [textContent("slept")]]
         case "echo":
             let report: [String: Any] = ["text": arguments["text"] as? String ?? "", "main_thread": Thread.isMainThread,
-                                         "most_running": mostRunning, "client": client]
+                                         "most_running": mostRunning, "client": client, "calls": calls]
             return ["content": [textContent(jsonString(report))]]
         case "unencodable":
             // The extra value is NaN, which JSON cannot hold.

@@ -58,10 +58,12 @@ private func stopRunningRecording() {
 }
 
 private struct Recording {
-    let process: Process
+    // Nil for a recording that ended before this version took over from the one that made it.
+    let process: Process?
     let path: URL
     let duration: Int
     let startedAt: Date
+    var isRunning: Bool { process?.isRunning ?? false }
 }
 
 // How much of an app mac_ui_tree reads, and why it stopped early. Elements whose children are not all listed
@@ -225,8 +227,25 @@ private final class MacControlServer: MCPServer {
     private var lastCapture: CaptureSize?
     private lazy var lastCurtainPhase = curtainCheck().phase
     private var recordings: [String: Recording] = [:]
-    // A new version would not know a recording this one started, so it could not be stopped or reported.
-    var canUpdate: Bool { !recordings.values.contains { $0.process.isRunning } }
+    // A new version could not stop a recording this one started, so a running one is waited for. Ended ones are
+    // handed over, so they can still be found; the newest are enough, and keep the handoff small.
+    var canUpdate: Bool { !recordings.values.contains { $0.isRunning } }
+    private static let recordingsHandedOver = 100
+    var updateState: [String: Any] {
+        let newest = recordings.sorted { $0.value.startedAt > $1.value.startedAt }.prefix(Self.recordingsHandedOver)
+        return ["recordings": newest.map { id, entry -> [String: Any] in
+            ["id": id, "path": entry.path.path, "duration": entry.duration, "started_at": entry.startedAt.timeIntervalSince1970]
+        }]
+    }
+
+    func restore(_ updateState: [String: Any]) {
+        for saved in updateState["recordings"] as? [[String: Any]] ?? [] {
+            guard let id = saved["id"] as? String, let path = saved["path"] as? String, let duration = saved["duration"] as? Int,
+                  let startedAt = saved["started_at"] as? Double else { continue }
+            recordings[id] = Recording(process: nil, path: URL(fileURLWithPath: path), duration: duration,
+                                       startedAt: Date(timeIntervalSince1970: startedAt))
+        }
+    }
     private let refs = RefRegistry()
     // Shared with the other mac-control servers of this user, which other clients start.
     private let inputLock = SharedLock("input")
@@ -901,7 +920,7 @@ private final class MacControlServer: MCPServer {
         guard CGPreflightScreenCaptureAccess() else {
             throw ToolFailure("Screen Recording permission is missing. \(PermissionHint.screenRecording)", .permissionDenied)
         }
-        guard !recordings.values.contains(where: { $0.process.isRunning }) else {
+        guard !recordings.values.contains(where: { $0.isRunning }) else {
             throw ToolFailure("A screen recording is already running.", .busy)
         }
         // Held while screencapture runs, so another client's server sees this recording too. Each recording has
@@ -992,7 +1011,7 @@ private final class MacControlServer: MCPServer {
         }
         let size = (try? FileManager.default.attributesOfItem(atPath: entry.path.path)[.size] as? NSNumber)?.intValue ?? 0
         let state: String
-        if entry.process.isRunning { state = "recording" }
+        if entry.isRunning { state = "recording" }
         else if size > 0 { state = "ready" }
         else { state = "failed" }
         return [
@@ -1005,12 +1024,12 @@ private final class MacControlServer: MCPServer {
 
     private func recordStop(_ args: [String: Any]) throws -> [String: Any] {
         let (id, entry) = try recording(args)
-        if entry.process.isRunning {
+        if entry.isRunning {
             // The recording script passes this on to screencapture, which then finishes the file.
-            entry.process.interrupt()
+            entry.process?.interrupt()
             let deadline = Date().addingTimeInterval(recordingStopSeconds)
-            while entry.process.isRunning, Date() < deadline { usleep(50_000) }
-            if entry.process.isRunning {
+            while entry.isRunning, Date() < deadline { usleep(50_000) }
+            if entry.isRunning {
                 throw ToolFailure("The recording did not stop within \(Int(recordingStopSeconds)) seconds. Check mac_record_status; it may still finish.", .timeout)
             }
         }

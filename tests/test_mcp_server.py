@@ -186,13 +186,40 @@ class UpdateTests(unittest.TestCase):
 
     def test_the_new_version_takes_over_the_connection(self):
         self.assertNotIn("added", self.tool_names())
+        self.server.call(0, "echo", text="before")
+        self.assertEqual(json.loads(text(self.server.reply()))["calls"], 1)
         self.install(SERVER + "-updated")
         self.assertEqual(self.server.reply(timeout=20), {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
         self.assertIsNone(self.server.process.poll())
         self.assertIn("added", self.tool_names())
         # The client does not initialize again, so the new version is told what it said.
         self.server.call(1, "echo", text="hello")
-        self.assertEqual(json.loads(text(self.server.reply()))["client"], "tester")
+        report = json.loads(text(self.server.reply()))
+        self.assertEqual(report["client"], "tester")
+        # So is what the server itself keeps: this is the second call, one of them before the switch.
+        self.assertEqual(report["calls"], 2)
+
+    def test_calls_are_answered_while_a_new_version_is_checked(self):
+        marker = os.path.join(self.folder, "checks")
+        slow = os.path.join(self.folder, "slow")
+        with open(slow, "w") as file:
+            file.write(f"#!/bin/sh\necho x >> '{marker}'\nsleep 5\nexit 3\n")
+        os.chmod(slow, 0o755)
+        self.install(slow)
+        deadline = time.monotonic() + 15
+        while not os.path.exists(marker) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(os.path.exists(marker))
+        started = time.monotonic()
+        for number in range(3):
+            self.server.call(number, "echo", text="x")
+            self.assertEqual(self.server.reply()["id"], number)
+            # Idle longer than the check interval, which must not start a second check.
+            time.sleep(1.2)
+        # Well before the 5 seconds the check takes.
+        self.assertLess(time.monotonic() - started, 4.8)
+        with open(marker) as file:
+            self.assertEqual(len(file.readlines()), 1)
 
     def test_a_running_call_is_finished_first(self):
         self.server.call(1, "sleep", seconds=6)

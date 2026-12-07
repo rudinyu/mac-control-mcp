@@ -3,6 +3,8 @@ import os
 import plistlib
 import subprocess
 import sys
+import tempfile
+import time
 import unittest
 
 from tool_descriptions import check_output_schemas, check_structured_result, check_tool_descriptions
@@ -283,6 +285,25 @@ class MCPProtocolTests(unittest.TestCase):
     def test_05_unknown_method_is_json_rpc_error(self):
         response = self.request("unknown/method")
         self.assertEqual(response["error"]["code"], -32601)
+
+    def test_15_a_new_version_knows_recordings_that_ended_before_it(self):
+        with tempfile.NamedTemporaryFile(suffix=".mov") as movie:
+            movie.write(b"movie")
+            movie.flush()
+            handoff = {"state": {"recordings": [{"id": "earlier", "path": movie.name, "duration": 5, "started_at": time.time() - 60.5}]}}
+            calls = "".join(json.dumps({"jsonrpc": "2.0", "id": number, "method": "tools/call",
+                                        "params": {"name": tool, "arguments": {"recording_id": "earlier"}}}) + "\n"
+                            for number, tool in enumerate(("mac_record_status", "mac_record_stop")))
+            ended = subprocess.run([SERVER], input=calls, capture_output=True, text=True, timeout=20,
+                                   env={**os.environ, "MACCONTROL_UPDATE_HANDOFF": json.dumps(handoff)})
+            for line in ended.stdout.splitlines():
+                content = json.loads(line)["result"]["content"][0]["text"]
+                self.assertNotIn("Unknown recording_id", content)
+                # With the Screen Curtain on, results are withheld.
+                if "Curtain" not in content:
+                    result = json.loads(content)
+                    self.assertEqual((result["state"], result["path"], result["bytes"]), ("ready", movie.name, 5))
+            self.assertEqual(len(ended.stdout.splitlines()), 2)
 
 
 if __name__ == "__main__":
