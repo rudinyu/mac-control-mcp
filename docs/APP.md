@@ -52,7 +52,9 @@ MacControl does not replace itself. To update:
 3. Open the DMG and drag MacControl into Applications, choosing **Replace**.
 4. Open MacControl from Applications.
 
-Permissions, connected clients, and the sandbox stay as they are; you do not need to click Set Up again. A client keeps running the mac-control and mac-exec it started until you restart it, so quit and reopen Claude Desktop and the Codex app, and start a new Claude Code or Codex session. Until then, MacControl names the clients that still use the previous version and does not report Ready.
+Permissions, connected clients, and the sandbox stay as they are; you do not need to click Set Up again. A running mac-control or mac-exec switches to the new version by itself within a few seconds, once it is idle and no recording is running, so you do not need to restart its client. Element refs and the last screenshot do not carry over; the agent reads them again.
+
+Restart the client, or start a new session, in two cases: when updating from 0.9.2 or earlier, whose servers cannot switch, and when the new version adds tools or parameters that the client does not show. mac-control tells the client that its tools changed, but not every client lists them again. In Codex CLI 0.173 that is an experimental feature, `mcp_tool_list_changed`, which is off by default. MacControl names the clients that still use the previous version and does not report Ready until they have switched or been restarted.
 
 ## Permissions
 

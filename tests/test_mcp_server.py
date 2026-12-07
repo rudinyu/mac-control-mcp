@@ -4,9 +4,11 @@ while a tool runs, tools run one at a time on the main thread, and a cancelled r
 import json
 import os
 import queue
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -18,8 +20,8 @@ SERVER = os.environ.get(
 
 
 class Server:
-    def __init__(self):
-        self.process = subprocess.Popen([SERVER], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+    def __init__(self, program=None):
+        self.process = subprocess.Popen([program or SERVER], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
         self.replies = queue.Queue()
         threading.Thread(target=self._read, daemon=True).start()
 
@@ -155,6 +157,101 @@ class TransportTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 5)
         # Neither the stopped call nor the queued one is answered.
         self.server.no_reply(0.3)
+
+
+class UpdateTests(unittest.TestCase):
+    """A server whose program file is replaced becomes the new version, on the same connection."""
+
+    def setUp(self):
+        self.folder = tempfile.mkdtemp()
+        self.program = os.path.join(self.folder, "server")
+        shutil.copy(SERVER, self.program)
+        self.server = Server(self.program)
+        self.server.send({"jsonrpc": "2.0", "id": "init", "method": "initialize", "params": {
+            "protocolVersion": "2025-11-25", "clientInfo": {"name": "tester"}}})
+        self.assertTrue(self.server.reply()["result"]["capabilities"]["tools"]["listChanged"])
+
+    def tearDown(self):
+        self.server.close()
+        shutil.rmtree(self.folder)
+
+    def install(self, source):
+        staged = self.program + ".new"
+        shutil.copy(source, staged)
+        os.replace(staged, self.program)
+
+    def tool_names(self):
+        self.server.send({"jsonrpc": "2.0", "id": "list", "method": "tools/list"})
+        return [tool["name"] for tool in self.server.reply()["result"]["tools"]]
+
+    def test_the_new_version_takes_over_the_connection(self):
+        self.assertNotIn("added", self.tool_names())
+        self.install(SERVER + "-updated")
+        self.assertEqual(self.server.reply(timeout=20), {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+        self.assertIsNone(self.server.process.poll())
+        self.assertIn("added", self.tool_names())
+        # The client does not initialize again, so the new version is told what it said.
+        self.server.call(1, "echo", text="hello")
+        self.assertEqual(json.loads(text(self.server.reply()))["client"], "tester")
+
+    def test_a_running_call_is_finished_first(self):
+        self.server.call(1, "sleep", seconds=6)
+        self.install(SERVER + "-updated")
+        self.assertEqual(text(self.server.reply(timeout=15)), "slept")
+        self.assertEqual(self.server.reply(timeout=20)["method"], "notifications/tools/list_changed")
+
+    def test_no_request_is_lost_or_answered_twice(self):
+        self.install(SERVER + "-updated")
+        answered, changed = [], 0
+        for number in range(80):
+            # Calls come at varying gaps, some longer than the check, and some lines arrive in two parts.
+            line = json.dumps({"jsonrpc": "2.0", "id": number, "method": "tools/call",
+                               "params": {"name": "echo", "arguments": {"text": "x"}}}) + "\n"
+            self.server.process.stdin.write(line[:20])
+            self.server.process.stdin.flush()
+            time.sleep(1.2 if number % 10 == 0 else 0.01)
+            self.server.process.stdin.write(line[20:])
+            self.server.process.stdin.flush()
+            reply = self.server.reply(timeout=20)
+            while "method" in reply:
+                changed += 1
+                reply = self.server.reply(timeout=20)
+            answered.append(reply["id"])
+            if number % 10 == 5:
+                time.sleep(1.1)
+        self.assertEqual(answered, list(range(80)))
+        self.assertEqual(changed, 1)
+        self.server.no_reply(0.3)
+
+    def test_the_same_tools_are_not_announced(self):
+        before = os.stat(self.program).st_ino
+        self.install(SERVER)
+        self.assertNotEqual(os.stat(self.program).st_ino, before)
+        self.server.no_reply(6)
+        self.assertNotIn("added", self.tool_names())
+
+    def test_a_broken_version_is_refused_and_a_later_good_one_used(self):
+        for broken in ("not a program", "#!/bin/sh\nexit 3\n"):
+            path = os.path.join(self.folder, "broken")
+            with open(path, "w") as file:
+                file.write(broken)
+            os.chmod(path, 0o755)
+            self.install(path)
+            self.server.no_reply(5)
+            self.assertNotIn("added", self.tool_names())
+        os.remove(self.program)
+        self.server.no_reply(2)
+        self.install(SERVER + "-updated")
+        self.assertEqual(self.server.reply(timeout=20)["method"], "notifications/tools/list_changed")
+
+    def test_the_new_version_still_ends_with_its_client(self):
+        self.install(SERVER + "-updated")
+        self.server.reply(timeout=20)
+        self.server.call(1, "sleep", seconds=30)
+        time.sleep(0.3)
+        self.server.process.send_signal(signal.SIGTERM)
+        self.assertEqual(self.server.process.wait(timeout=5), 0)
+
 
 if __name__ == "__main__":
     if len(sys.argv) > 1:

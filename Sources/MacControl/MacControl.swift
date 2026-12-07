@@ -225,6 +225,8 @@ private final class MacControlServer: MCPServer {
     private var lastCapture: CaptureSize?
     private lazy var lastCurtainPhase = curtainCheck().phase
     private var recordings: [String: Recording] = [:]
+    // A new version would not know a recording this one started, so it could not be stopped or reported.
+    var canUpdate: Bool { !recordings.values.contains { $0.process.isRunning } }
     private let refs = RefRegistry()
     // Shared with the other mac-control servers of this user, which other clients start.
     private let inputLock = SharedLock("input")

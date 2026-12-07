@@ -33,6 +33,9 @@ swiftc -module-cache-path "$cache" -parse-as-library \
 swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir"/Sources/Shared/*.swift "$project_dir/.build/generated/Version.swift" "$project_dir/tests/FakeMCPServer.swift" \
   -o "$project_dir/.build/fake-mcp-server"
+swiftc -module-cache-path "$cache" -parse-as-library -D UPDATED \
+  "$project_dir"/Sources/Shared/*.swift "$project_dir/.build/generated/Version.swift" "$project_dir/tests/FakeMCPServer.swift" \
+  -o "$project_dir/.build/fake-mcp-server-updated"
 swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/MacExec/ContainerRuntime.swift" "$project_dir/Sources/MacExec/ProcessRunner.swift" \
   "$project_dir/Sources/Shared/Cancellation.swift" "$project_dir/tests/ContainerRuntimeTests.swift" \

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 // The JSON-RPC side of an MCP server on standard input and output, shared by mac-control and mac-exec. Each
@@ -11,6 +12,8 @@ protocol MCPServer: AnyObject {
     // The result of tools/call: its content, and isError when the call failed. Runs on the main thread, one call
     // at a time; cancellation is set when the client cancels the call.
     func answer(tool name: String, arguments: [String: Any], cancellation: Cancellation) -> [String: Any]
+    // Whether the server can be replaced by a new version of itself now. Asked only between requests.
+    var canUpdate: Bool { get }
 }
 
 let supportedProtocolVersions: Set<String> = [
@@ -19,6 +22,7 @@ let supportedProtocolVersions: Set<String> = [
 
 extension MCPServer {
     func initialized(_ params: [String: Any]) {}
+    var canUpdate: Bool { true }
 
     // Serves until standard input closes and every request read before that is answered. With stoppingOnSignals,
     // SIGTERM, SIGINT, and SIGHUP cancel the running call and end the server. It is left to servers whose child
@@ -48,6 +52,13 @@ private final class MCPConnection {
     private var active: [String: Cancellation] = [:]
     private var ended = false
     private let output = NSLock()
+    // Held while input is taken and queued, so a new version never starts with part of a message already read.
+    private let input = NSLock()
+    private var unfinishedLine = Data()
+    private let update = ProgramUpdate()
+    private let updateCheckSeconds: TimeInterval = 1
+    // The params of initialize, handed to a new version, which the client does not initialize again.
+    private var initializeParams: [String: Any]?
     private var signalSources: [DispatchSourceSignal] = []
 
     init(server: MCPServer) {
@@ -56,6 +67,7 @@ private final class MCPConnection {
 
     func run(stoppingOnSignals: Bool) {
         if stoppingOnSignals { stopOnSignals() }
+        if let handoff = ProgramUpdate.takeHandoff() { resume(handoff) }
         Thread { [self] in read() }.start()
         while let request = next() {
             if !request.cancellation.isCancelled { handle(request) }
@@ -66,22 +78,82 @@ private final class MCPConnection {
     }
 
     private func read() {
-        while let line = readLine() {
-            guard let data = line.data(using: .utf8) else { continue }
-            do {
-                guard let message = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                    send(error: -32600, message: "Invalid JSON-RPC request", id: NSNull())
-                    continue
-                }
-                receive(message)
-            } catch {
-                send(error: -32700, message: "Invalid JSON", id: NSNull())
+        var buffer = [UInt8](repeating: 0, count: 65_536)
+        while true {
+            // Waits without the lock, so the server can be replaced while no input arrives.
+            var waiting = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
+            if poll(&waiting, 1, -1) < 0 && errno == EINTR { continue }
+            input.lock()
+            let count = Darwin.read(STDIN_FILENO, &buffer, buffer.count)
+            if count > 0 {
+                take(buffer[0..<count])
+                input.unlock()
+                continue
             }
+            if count < 0 && (errno == EINTR || errno == EAGAIN) {
+                input.unlock()
+                continue
+            }
+            if !unfinishedLine.isEmpty { receive(line: unfinishedLine) }
+            unfinishedLine = Data()
+            pending.lock()
+            ended = true
+            pending.signal()
+            pending.unlock()
+            input.unlock()
+            return
         }
-        pending.lock()
-        ended = true
-        pending.signal()
-        pending.unlock()
+    }
+
+    private func take(_ bytes: ArraySlice<UInt8>) {
+        var rest = bytes
+        while let end = rest.firstIndex(of: 0x0a) {
+            unfinishedLine.append(contentsOf: rest[rest.startIndex..<end])
+            receive(line: unfinishedLine)
+            unfinishedLine = Data()
+            rest = rest[(end + 1)...]
+        }
+        unfinishedLine.append(contentsOf: rest)
+    }
+
+    private func receive(line: Data) {
+        do {
+            guard let message = try JSONSerialization.jsonObject(with: line) as? [String: Any] else {
+                send(error: -32600, message: "Invalid JSON-RPC request", id: NSNull())
+                return
+            }
+            receive(message)
+        } catch {
+            send(error: -32700, message: "Invalid JSON", id: NSNull())
+        }
+    }
+
+    // Becomes the new version of this program if there is one and nothing is being read, queued, or answered.
+    private func updateIfReady() {
+        guard server.canUpdate, update.isReady(), input.try() else { return }
+        defer { input.unlock() }
+        pending.lock(); defer { pending.unlock() }
+        guard unfinishedLine.isEmpty, queue.isEmpty, !ended, server.canUpdate else { return }
+        output.lock(); defer { output.unlock() }
+        var handoff: [String: Any] = ["tools": toolsDigest()]
+        if let initializeParams { handoff["initialize"] = initializeParams }
+        update.replaceProcess(handoff: handoff)
+    }
+
+    // Takes over the previous version's connection. The client lists the tools again only when told they changed.
+    private func resume(_ handoff: [String: Any]) {
+        guard let params = handoff["initialize"] as? [String: Any] else { return }
+        initializeParams = params
+        server.initialized(params)
+        if handoff["tools"] as? String != toolsDigest() {
+            write(["jsonrpc": "2.0", "method": "notifications/tools/list_changed"])
+        }
+    }
+
+    // A digest of the tool list, the same in every process for the same list.
+    private func toolsDigest() -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: server.tools, options: .sortedKeys) else { return "" }
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
     // A client that quits or restarts the server sends SIGTERM, or SIGHUP or SIGINT from a terminal. The running
@@ -136,19 +208,26 @@ private final class MCPConnection {
     // The next request to handle, or nil once input has ended and nothing is left.
     private func next() -> Request? {
         pending.lock(); defer { pending.unlock() }
-        while queue.isEmpty && !ended { pending.wait() }
+        while queue.isEmpty && !ended {
+            if !pending.wait(until: Date().addingTimeInterval(updateCheckSeconds)) {
+                pending.unlock()
+                updateIfReady()
+                pending.lock()
+            }
+        }
         return queue.isEmpty ? nil : queue.removeFirst()
     }
 
     private func handle(_ request: Request) {
         switch request.method {
         case "initialize":
+            initializeParams = request.params
             server.initialized(request.params)
             let requested = request.params["protocolVersion"] as? String ?? ""
             let selected = supportedProtocolVersions.contains(requested) ? requested : "2025-11-25"
             send(result: [
                 "protocolVersion": selected,
-                "capabilities": ["tools": [:]],
+                "capabilities": ["tools": ["listChanged": true]],
                 "serverInfo": ["name": server.name, "version": productVersion],
                 "instructions": server.instructions
             ], id: request.id)

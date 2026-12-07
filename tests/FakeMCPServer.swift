@@ -6,7 +6,13 @@ import Foundation
 private final class FakeServer: MCPServer {
     let name = "fake"
     let instructions = "Test tools only."
-    let tools: [[String: Any]] = [
+    // Built a second time with UPDATED, the server stands for a new version that adds a tool.
+    #if UPDATED
+    let tools: [[String: Any]] = FakeServer.shared + [["name": "added", "description": "Only in the new version.", "inputSchema": ["type": "object"]]]
+    #else
+    let tools: [[String: Any]] = FakeServer.shared
+    #endif
+    static let shared: [[String: Any]] = [
         ["name": "sleep", "description": "Sleep, stopping early when cancelled.",
          "inputSchema": ["type": "object", "properties": ["seconds": ["type": "number", "description": "How long."]]],
          "annotations": ["readOnlyHint": true]],
@@ -14,8 +20,13 @@ private final class FakeServer: MCPServer {
          "inputSchema": ["type": "object", "properties": ["text": ["type": "string", "description": "What to return."]]],
          "annotations": ["readOnlyHint": true]],
     ]
+    private var client = ""
     private var running = 0
     private var mostRunning = 0
+
+    func initialized(_ params: [String: Any]) {
+        client = (params["clientInfo"] as? [String: Any])?["name"] as? String ?? ""
+    }
 
     func answer(tool name: String, arguments: [String: Any], cancellation: Cancellation) -> [String: Any] {
         running += 1
@@ -32,7 +43,7 @@ private final class FakeServer: MCPServer {
             return ["content": [textContent("slept")]]
         case "echo":
             let report: [String: Any] = ["text": arguments["text"] as? String ?? "", "main_thread": Thread.isMainThread,
-                                         "most_running": mostRunning]
+                                         "most_running": mostRunning, "client": client]
             return ["content": [textContent(jsonString(report))]]
         case "unencodable":
             // The extra value is NaN, which JSON cannot hold.
