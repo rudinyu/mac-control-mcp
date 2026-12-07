@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MacControl Browser Bridge</title>
+<style>
+  body { width: 280px; margin: 16px; font: 14px system-ui, sans-serif; color: #202124; }
+  p { line-height: 1.4; overflow-wrap: anywhere; }
+  button { width: 100%; padding: 9px; margin-top: 8px; }
+  #status { min-height: 2.8em; }
+</style>
+<h1 style="font-size:16px">MacControl site access</h1>
+<p id="site">Checking current page…</p>
+<button id="grant" disabled>Grant this site and connect</button>
+<p id="status" role="status"></p>
+<script src="popup.js"></script>
+</html>

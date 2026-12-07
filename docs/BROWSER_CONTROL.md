@@ -1,0 +1,44 @@
+# Browser DOM control
+
+MacControl adds `mac_browser_tabs`, `mac_browser_snapshot`, and `mac_browser_action` for Chrome, Firefox, and Safari. These tools use a browser extension as a separate control source from macOS Accessibility.
+
+## Chrome and Firefox setup
+
+Create a package at a path you will keep in place:
+
+```sh
+sh scripts/package-browser-extensions.sh /absolute/path/to/mac-control-browser-package
+```
+
+Load `chrome/` as an unpacked extension from `chrome://extensions`, or load `firefox/manifest.json` as a temporary add-on from `about:debugging`. Then install the matching Native Messaging host manifest from `native-host/` into:
+
+- Chrome: `com.openai.maccontrol.browser.chrome.json` in `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/`
+- Firefox: `com.openai.maccontrol.browser.firefox.json` in `~/Library/Application Support/Mozilla/NativeMessagingHosts/`
+
+The host manifest points to the native host executable in the package directory, so keep that directory at the same path. If `MacControl.app` has already been built, the package manifest points to the executable inside `MacControlHelper.app` instead.
+
+Open a normal HTTP or HTTPS page and click the extension button. Grant that site and connect MacControl. The extension asks for only the current site’s optional host permission. `activeTab` is used to identify the page after the toolbar click; it does not grant unattended MCP access by itself. Repeat for each site. Browser settings, internal browser pages, and file URLs are not controllable.
+
+## Safari setup
+
+The package script uses Apple’s Safari Web Extension packager to generate an Xcode project. To compile the generated wrapper and app extension without signing or installing them:
+
+```sh
+BUILD_SAFARI_PROJECT=1 sh scripts/package-browser-extensions.sh /absolute/path/to/new-package
+```
+
+The Safari app and app extension use the shared group `group.tw.com.eaman.MacControlBrowser`. That identifier must be registered for the signing team; change it consistently in `Sources/Shared/BrowserNativeWire.swift`, `App/Helper.entitlements`, and `BrowserExtension/safari/AppGroup.entitlements` if the team uses another group. Safari’s native app extension long-polls the App Group socket and relays bounded requests to its background script. The packaged `MacControlHelper.app` carries the same group entitlement. Safari still requires the user to enable the extension and grant site access in Safari’s extension controls.
+
+The App Group path is unavailable to an unentitled standalone `mac-control-mcp` process. Use the packaged helper for Safari. App Group access was compile-checked but not runtime-tested because that requires a signed, enabled Safari extension and MacControlHelper.
+
+## Use
+
+```json
+{"browser":"chrome"}
+```
+
+Call `mac_browser_tabs` first, then pass a returned `tab_id` to `mac_browser_snapshot`. The snapshot returns up to 100 visible semantic controls with short labels and ephemeral refs. Password fields and all form values are omitted. Refs stay in the extension’s isolated world and expire when the page is refreshed or its content context resets.
+
+`mac_browser_action` accepts `click`, `fill_text`, `check`, `uncheck`, `select_option`, and `scroll_into_view`. It never accepts JavaScript or selectors. `fill_text` rejects password and non-text inputs, returns no field value, and reports whether the supplied text matched on read-back. Clicks may submit forms or trigger other page actions; ask the user before consequential actions.
+
+Action results include `delivered`, `outcome_unknown`, and `verified`. If `outcome_unknown` is true, `delivered` is null: the action may have reached the page, but no reply arrived. Take a fresh snapshot and inspect the current page before retrying, to avoid repeating a click or submission. A known pre-dispatch failure reports `delivered: false` and `outcome_unknown: false`. Click delivery is not proof of the page’s result; read a fresh snapshot to confirm. If another MacControl MCP server already owns the per-user bridge, the result includes `busy: true` and `owner_active: true`; only the active owner can use the browser bridge at once.

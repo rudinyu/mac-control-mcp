@@ -4,6 +4,8 @@ English | [繁體中文](USAGE.zh-TW.md)
 
 This guide explains how an agent controls your Mac with mac-control-mcp, with every tool and its parameters. Set the server up first with the [installation guide](INSTALL.md).
 
+For Chrome, Firefox, and Safari page access, see [Browser DOM control](BROWSER_CONTROL.md).
+
 You normally do not call these tools yourself. You describe a task, and the agent picks the tools. Knowing how they work helps you write better requests and understand errors.
 
 ## The basic loop

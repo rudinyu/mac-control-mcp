@@ -64,6 +64,7 @@ class MCPProtocolTests(unittest.TestCase):
             {
                 "mac_status", "mac_curtain_status", "mac_screenshot", "mac_screenshot_markup", "mac_request_screen_recording", "mac_ui_tree", "mac_ax_action", "mac_find", "mac_wait", "mac_window", "mac_record_start",
                 "mac_record_status", "mac_record_stop", "mac_mouse", "mac_scroll", "mac_type_text", "mac_key",
+                "mac_browser_tabs", "mac_browser_snapshot", "mac_browser_action",
             },
         )
         check_tool_descriptions(self, listed)
@@ -92,6 +93,16 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertIn(curtain["state"], {"off", "preparing", "active", "releasing", "fault"})
         self.assertIsInstance(curtain["native_screen_locked"], bool)
         self.assertIsInstance(curtain["display_count"], int)
+
+    def test_browser_tools_explain_unconnected_extension_and_keep_schema(self):
+        listed = {tool["name"]: tool for tool in self.request("tools/list")["result"]["tools"]}
+        response = self.request("tools/call", {"name": "mac_browser_tabs", "arguments": {"browser": "chrome"}})["result"]
+        check_structured_result(self, listed["mac_browser_tabs"], response)
+        result = json.loads(response["content"][0]["text"])
+        self.assertFalse(result["connected"])
+        self.assertTrue(result["user_action_required"])
+        self.assertEqual(result["tabs"], [])
+        self.assertIn("extension popup", result["message"])
 
     def test_03_invalid_actions_cannot_send_input(self):
         calls = [

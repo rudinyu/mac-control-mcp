@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "MacControl Browser Bridge",
+  "version": "1.0.0",
+  "icons": { "128": "icons/icon128.png" },
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAovqb535f2MrWFna//w4ChrsbtnklYlwIfXP8zi7vAQwMg1s839xJs0ZvV5RkAEyPZJ+4kmF9QQs3ytVJGYZIChv9n77Zs1ppNVJYQywEuSek8O0J5Rs1HscE9+uxdwESQuS0CGCmVeRWrb3BFPEGiV3YXamNZ5+oznvY1AaQS+kIiHKglYRNfeRA3eYFWH7+ntWLdbp3Az0vcZYzNcOmUFhW1MccbDfNr7gYJNozTZ29Q6DVDQPOgvqVTGv5OKI1QUTDUClrGp6GtQB4mG4dcOiS8BuCcQYcBp+vecrO+UfICNR0dYjMToWXvozBqvMrZm4/RU8J693oHV3XuftUsQIDAQAB",
+  "description": "Per-site authorized, bounded DOM control for MacControl.",
+  "permissions": ["activeTab", "scripting"],
+  "optional_permissions": ["nativeMessaging"],
+  "optional_host_permissions": ["http://*/*", "https://*/*"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_popup": "popup/popup.html", "default_title": "MacControl site access" }
+}

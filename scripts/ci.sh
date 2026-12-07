@@ -34,6 +34,10 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/MacControl/RefRegistry.swift" "$project_dir/tests/RefRegistryTests.swift" \
   -o "$project_dir/.build/ref-registry-tests"
 swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/Sources/Shared/BrowserNativeWire.swift" "$project_dir/Sources/Shared/Cancellation.swift" \
+  "$project_dir/tests/BrowserNativeWireTests.swift" \
+  -o "$project_dir/.build/browser-native-wire-tests"
+swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir"/Sources/Shared/*.swift "$project_dir/.build/generated/Version.swift" "$project_dir/tests/FakeMCPServer.swift" \
   -o "$project_dir/.build/fake-mcp-server"
 swiftc -module-cache-path "$cache" -parse-as-library -D UPDATED \
@@ -56,6 +60,7 @@ swiftc -module-cache-path "$cache" -parse-as-library \
 "$project_dir/.build/failure-tests"
 "$project_dir/.build/screenshot-markup-tests"
 "$project_dir/.build/ref-registry-tests"
+"$project_dir/.build/browser-native-wire-tests"
 "$project_dir/.build/shared-lock-tests"
 "$project_dir/.build/recording-script-tests"
 sh "$project_dir/scripts/check-localization.sh"
@@ -63,6 +68,7 @@ sh "$project_dir/scripts/check-localization.sh"
 "$project_dir/.build/app-logic-tests"
 python3 "$project_dir/tests/test_mcp_server.py" "$project_dir/.build/fake-mcp-server"
 python3 "$project_dir/tests/test_protocol.py" "$project_dir/.build/mac-control-mcp"
+python3 "$project_dir/tests/test_browser_extension.py"
 python3 "$project_dir/tests/test_init_agents.py"
 # Sandbox tests are skipped when Docker or the sandbox image is not available.
 # The host_exec tests run real, harmless commands such as echo and sleep on this Mac.

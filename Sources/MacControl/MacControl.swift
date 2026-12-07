@@ -132,7 +132,7 @@ private let mouseActions = ["move", "click", "double_click", "right_click", "dra
 private let windowActions = ["list", "focus", "move", "resize", "minimize", "restore"]
 private let keyModifiers = ["cmd", "shift", "alt", "ctrl"]
 // Tools that send input, and how long one waits while another client's server is sending input.
-private let inputTools: Set<String> = ["mac_mouse", "mac_scroll", "mac_type_text", "mac_key", "mac_ax_action", "mac_screenshot", "mac_record_start", "mac_request_screen_recording"]
+private let inputTools: Set<String> = ["mac_mouse", "mac_scroll", "mac_type_text", "mac_key", "mac_ax_action", "mac_browser_action", "mac_screenshot", "mac_record_start", "mac_request_screen_recording"]
 private let inputLockSeconds: TimeInterval = 10
 // MacControl.app, whose screen-saver-level windows are the Screen Curtain's panels.
 private let curtainAppBundleID = "tw.com.eaman.MacControl"
@@ -253,6 +253,7 @@ private final class MacControlServer: MCPServer {
         }
     }
     private let refs = RefRegistry()
+    private let browserControl = BrowserControl()
     // Shared with the other mac-control servers of this user, which other clients start.
     private let inputLock = SharedLock("input")
     // The running call's cancellation; calls run one at a time.
@@ -333,7 +334,7 @@ private final class MacControlServer: MCPServer {
             "duration_seconds": integer, "elapsed_seconds": integer,
             "path": ["type": "string", "description": "The MOV file, once state is ready."], "bytes": integer
         ], required: ["recording_id", "state", "duration_seconds", "elapsed_seconds", "path", "bytes"])
-        return [
+        return BrowserControl.tools + [
             [
                 "name": "mac_status",
                 "description": "Report macOS Screen Recording and Accessibility permission, whether the screen is locked, the frontmost app, and the displays. Call this before controlling the Mac. While screen_locked is true, mouse and keyboard tools refuse to send input.",
@@ -694,6 +695,8 @@ private final class MacControlServer: MCPServer {
         switch name {
         case "mac_status": return toolResult(status())
         case "mac_curtain_status": return toolResult(curtainStatus())
+        case "mac_browser_tabs", "mac_browser_snapshot", "mac_browser_action":
+            return try browserControl.call(name, arguments: args, cancellation: cancellation)
         case "mac_screenshot": return try screenshot(args)
         case "mac_screenshot_markup": return try screenshotMarkup(args)
         case "mac_request_screen_recording":

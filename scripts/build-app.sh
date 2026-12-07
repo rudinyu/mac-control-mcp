@@ -43,6 +43,7 @@ universal() {
 version_source=$(sh "$project_dir/scripts/write-version.sh" "$out/obj")
 universal mac-control-mcp "$project_dir"/Sources/MacControl/*.swift "$project_dir"/Sources/Shared/*.swift "$version_source"
 universal mac-exec-mcp "$project_dir"/Sources/MacExec/*.swift "$project_dir"/Sources/Shared/*.swift "$version_source"
+universal mac-control-browser-host "$project_dir"/Sources/BrowserHost/*.swift "$project_dir/Sources/Shared/BrowserNativeWire.swift"
 . "$project_dir/scripts/sources.sh"
 (
   set -- "$project_dir"/App/Sources/*.swift
@@ -63,6 +64,7 @@ cp "$project_dir/App/HelperInfo.plist" "$helper/Contents/Info.plist"
   -c "Set :CFBundleVersion $(/usr/libexec/PlistBuddy -c "Print CFBundleVersion" "$project_dir/App/Info.plist")" \
   "$helper/Contents/Info.plist"
 cp "$out/obj/mac-control-mcp" "$helper/Contents/MacOS/mac-control-mcp"
+cp "$out/obj/mac-control-browser-host" "$helper/Contents/MacOS/mac-control-browser-host"
 cp "$project_dir/App/AppIcon.icns" "$helper/Contents/Resources/AppIcon.icns"
 cp "$project_dir/sandbox/Dockerfile" "$app/Contents/Resources/sandbox/Dockerfile"
 cp "$project_dir/App/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
@@ -83,7 +85,9 @@ else
 fi
 # Helpers first, then the app that contains them. The hardened runtime is required for notarization.
 # shellcheck disable=SC2086
-codesign --force --options runtime $extra --sign "$signer" "$helper"
+codesign --force --options runtime $extra --sign "$signer" -i "$bundle_id.browser-host" "$helper/Contents/MacOS/mac-control-browser-host"
+# shellcheck disable=SC2086
+codesign --force --options runtime $extra --entitlements "$project_dir/App/Helper.entitlements" --sign "$signer" "$helper"
 # shellcheck disable=SC2086
 codesign --force --options runtime $extra --sign "$signer" -i "$bundle_id.exec" "$app/Contents/Helpers/mac-exec-mcp"
 # shellcheck disable=SC2086
