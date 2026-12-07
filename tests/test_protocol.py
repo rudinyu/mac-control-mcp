@@ -213,7 +213,14 @@ class MCPProtocolTests(unittest.TestCase):
             ("mac_type_text", {"text": "x", "background": True}, "INVALID_ARGS", "fix"),
             ("mac_type_text", {"text": "x", "background": True, "window": "w1"}, "INVALID_ARGS", "fix"),
             ("mac_key", {"key": "a", "background": True}, "INVALID_ARGS", "fix"),
-            ("mac_key", {"key": "z", "modifiers": ["cmd"], "background": True, "app": "Finder"}, "ACTION_UNSUPPORTED", "fix"),
+            ("mac_key", {"key": "z", "modifiers": ["cmd"], "background": True}, "INVALID_ARGS", "fix"),
+            ("mac_key", {"key": "z", "modifiers": ["cmd"], "background": True, "app": "No Such App 7f3c", "window": "zzzzzz.1"}, "INVALID_ARGS", "fix"),
+            ("mac_key", {"key": "z", "modifiers": ["cmd"], "background": True, "app": "No Such App 7f3c"}, "APP_NOT_FOUND", "fix"),
+            ("mac_ax_action", {"ref": "zzzzzz.1", "action": "press", "background": "yes"}, "INVALID_ARGS", "fix"),
+            ("mac_ax_action", {"ref": "zzzzzz.1", "action": "press", "background": True}, "INVALID_ARGS", "fix"),
+            ("mac_ax_action", {"ref": "zzzzzz.1", "action": "press", "background": True, "app": "No Such App 7f3c"}, "APP_NOT_FOUND", "fix"),
+            ("mac_ax_action", {"ref": "zzzzzz.1", "action": "focus", "background": True}, "ACTION_UNSUPPORTED", "fix"),
+            ("mac_ax_action", {"ref": "zzzzzz.1", "action": "raise", "background": True}, "ACTION_UNSUPPORTED", "fix"),
             ("mac_screenshot", {"display": 1.5}, "INVALID_ARGS", "fix"),
             ("mac_screenshot", {"display": True}, "INVALID_ARGS", "fix"),
             ("mac_screenshot", {"display": 99}, "INVALID_ARGS", "fix"),
@@ -285,7 +292,29 @@ class MCPProtocolTests(unittest.TestCase):
         schema = listed["mac_ax_action"]["inputSchema"]
         self.assertEqual(schema["required"], ["ref", "action"])
         self.assertEqual(schema["properties"]["app"]["type"], "string")
+        self.assertEqual(schema["properties"]["background"]["type"], "boolean")
+        self.assertIn("foreground PID stayed unchanged", listed["mac_ax_action"]["description"])
         self.assertIn("set_value", schema["properties"]["action"]["enum"])
+
+    def test_16_background_key_schema(self):
+        listed = {tool["name"]: tool for tool in self.request("tools/list")["result"]["tools"]}
+        schema = listed["mac_key"]["inputSchema"]
+        self.assertEqual(schema["properties"]["background"]["type"], "boolean")
+        self.assertEqual(schema["properties"]["modifiers"]["items"]["enum"], ["cmd", "shift", "alt", "ctrl"])
+        self.assertIn("If modifiers include cmd or ctrl", schema["properties"]["background"]["description"])
+        self.assertIn("only shift and/or alt", schema["properties"]["background"]["description"])
+        self.assertIn("different, known app", schema["properties"]["background"]["description"])
+        self.assertIn("containing cmd or ctrl, this is always false", listed["mac_key"]["outputSchema"]["properties"]["verified"]["description"])
+
+    def test_17_background_key_accepts_supported_modifiers_before_app_lookup(self):
+        # An unknown app fails before any event can be posted. Reaching APP_NOT_FOUND proves that
+        # each combination passed mac_key's argument checks rather than being rejected as unsupported.
+        for modifiers in (["cmd"], ["alt"], ["ctrl"], ["shift"], ["cmd", "shift", "alt", "ctrl"]):
+            with self.subTest(modifiers=modifiers):
+                error = self.error_details("mac_key", {
+                    "key": "z", "modifiers": modifiers, "background": True, "app": "No Such App 7f3c",
+                })
+                self.assertEqual(error["code"], "APP_NOT_FOUND")
 
     def test_05_unknown_method_is_json_rpc_error(self):
         response = self.request("unknown/method")
@@ -310,7 +339,7 @@ class MCPProtocolTests(unittest.TestCase):
                     self.assertEqual((result["state"], result["path"], result["bytes"]), ("ready", movie.name, 5))
             self.assertEqual(len(ended.stdout.splitlines()), 2)
 
-    def test_16_markup_schema_is_additive_and_uses_normalized_regions(self):
+    def test_18_markup_schema_is_additive_and_uses_normalized_regions(self):
         listed = {tool["name"]: tool for tool in self.request("tools/list")["result"]["tools"]}
         screenshot = listed["mac_screenshot"]
         self.assertEqual(set(screenshot["inputSchema"]["properties"]), {"app", "display", "full_resolution"})
@@ -328,7 +357,6 @@ class MCPProtocolTests(unittest.TestCase):
         response = self.request("tools/call", {"name": "mac_screenshot_markup", "arguments": {"secret": "x"}})
         self.assertTrue(response["result"]["isError"])
         self.assertIn("mac_screenshot_markup does not take secret", response["result"]["content"][0]["text"])
-
 
 if __name__ == "__main__":
     if len(sys.argv) > 1:

@@ -142,7 +142,7 @@ The result names the app that received the text, for example `Inserted 8 charact
 | `modifiers` | array | Any of `cmd`, `shift`, `alt`, `ctrl` |
 | `app` | string | Same as for `mac_type_text` |
 | `window` | string | Same as for `mac_type_text` |
-| `background` | boolean | Press the key in `app`'s focused text field without bringing `app` to the front. Takes no modifier but `shift`. See [Background input](#background-input). |
+| `background` | boolean | Press a key without bringing `app` to the front. Ordinary keys and combinations containing only `shift` and/or `alt` use its focused text field; combinations containing `cmd` or `ctrl` use a process-targeted shortcut attempt and require a different, known app in front. See [Background input](#background-input). |
 
 ```json
 {"key": "n", "modifiers": ["cmd"], "app": "TextEdit"}
@@ -155,14 +155,16 @@ A character is found on the keyboard layout in use, so `cmd`+`z` presses the key
 
 With `background: true`, `mac_type_text` and `mac_key` send their input to `app`'s own process, so `app` stays where it is and whatever you are using keeps the keyboard. It needs `app`, and does not take `window`.
 
-- Nothing is sent unless `app`'s focused element is a text field, text area, combo box, or search field, and not a password field. Focus one first, for example with `mac_ax_action` `focus`.
+- `mac_type_text` and background `mac_key` input without `cmd` or `ctrl` require `app`'s focused element to be a text field, text area, combo box, or search field, and not a password field. This includes `alt` combinations, which can produce text. Focus one first, for example with `mac_ax_action` `focus`.
 - Text goes in as typed characters, without the clipboard and without the input method, so Chinese and emoji arrive as given.
-- `mac_key` takes no modifier but `shift`, since apps handle shortcuts such as Command-Z only while in front. For a menu command, use `mac_find` with `scope: "menubar"` and `mac_ax_action`.
-- Afterwards the field is read back, and `verified` says whether it shows the text, or whether a key changed the text or selection. A key such as `end`, which only scrolls a text area, reports `verified: false`.
+- For `mac_key`, combinations containing `cmd` or `ctrl` take the app-level path. They require an explicit running `app`, but do not require a focused text field. The server must confirm a different, known app in front; it sends events only to the target process, does not activate it, and does not use global HID. If the foreground app is unknown or is the target, no shortcut is sent. Combinations with only `shift` and/or `alt` stay on the text-field-safe path because `alt` can produce text.
+- Process-targeted shortcuts are best-effort. Core Graphics provides no delivery or app-handling acknowledgment, so this path always returns `verified: false`; inspect the app before retrying. For text input and `mac_key` combinations containing only `shift` and/or `alt`, `verified` checks whether read-back showed the text or changed the focused field's text or selection. A key such as `end`, which only scrolls a text area, reports `verified: false`.
 - It also works while the [Screen Curtain](#mac_curtain_status) is active, when other keyboard input is paused.
-- Mouse input cannot be sent this way: apps ignore clicks posted to a window that is not in front. Use `mac_ax_action` instead.
+- `mac_mouse` and `mac_scroll` use the real pointer and cannot target a background app. Background pointer movement, clicking, dragging, and scrolling are not simulated; use `mac_ax_action` on an Accessibility element instead.
 
-It was checked with TextEdit. Other apps, especially browsers and Electron apps, may handle background keys differently; check `verified`.
+For background Accessibility actions, pass `background: true` and `app` with the app that owns the ref. The server requires a different, known app to be in front and does not activate the target. `focus` and `raise` are refused in this mode. Some apps can still activate themselves while handling an Accessibility action, so the result reports whether the original foreground PID stayed unchanged. If focus changed or could not be checked, the result says so; mac-control never restores focus.
+
+Background text input was checked with TextEdit. Process-targeted shortcuts are best-effort and may be ignored or handled differently by each app, especially browsers and Electron apps. Since shortcut delivery and app handling cannot be confirmed, inspect the app before retrying.
 
 ### `mac_ui_tree`
 
@@ -259,9 +261,10 @@ Checks about four times a second, looking up the app's windows each time, so a d
 | `ref` | string, required | A ref from `mac_ui_tree`, `mac_find`, or `mac_wait`, still current for the app |
 | `action` | string, required | `press`, `show_menu`, `increment`, `decrement`, `confirm`, `cancel`, `raise`, `scroll_to_visible`, `set_value`, `focus`, `select`, `deselect`, `expand`, `collapse`, `check`, or `uncheck` |
 | `value` | string, up to 2000 characters | The text for `set_value`; not allowed with other actions |
-| `app` | string | If given, must be the ref's app |
+| `app` | string | If given, must be the ref's app; required with `background: true` |
+| `background` | boolean | Act on the ref without activating its app. Requires `app` to match the ref and a different, known app in front. `focus` and `raise` are refused. The result reports whether the original foreground PID stayed unchanged; an Accessibility action may still activate the target, and focus is never restored. Default `false` |
 
-Acts on the element through Accessibility, so it works without coordinates, does not move the pointer, does not bring the app to the front, and does not use the clipboard. Before sending, it checks that the app has not quit or relaunched, that the element still exists with the same role, and that it still offers the action. Password fields cannot be set. `select` and `deselect` set whether a row or item is selected; `expand` and `collapse` open or close an outline row or disclosure; `check` and `uncheck` press a checkbox only when it is not already in that state. These four pairs send nothing when the element is already in the asked-for state. `scroll_to_visible` scrolls the element into view; it is mostly offered by web content. `set_value` sends a number to an element that holds one, such as a slider or stepper, and refuses anything other than a finite decimal number there.
+Acts on the element through Accessibility, so it works without coordinates, does not move the pointer, does not intentionally activate the app, and does not use the clipboard. Before sending, it checks that the app has not quit or relaunched, that the element still exists with the same role, and that it still offers the action. Password fields cannot be set. `select` and `deselect` set whether a row or item is selected; `expand` and `collapse` open or close an outline row or disclosure; `check` and `uncheck` press a checkbox only when it is not already in that state. These four pairs send nothing when the element is already in the asked-for state. `scroll_to_visible` scrolls the element into view; it is mostly offered by web content. `set_value` sends a number to an element that holds one, such as a slider or stepper, and refuses anything other than a finite decimal number there. Some apps may activate themselves while handling an Accessibility action; with `background: true`, mac-control reports the foreground after the action and does not try to switch back.
 
 After sending, the element is read back where there is something to read:
 

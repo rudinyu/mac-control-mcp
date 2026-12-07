@@ -298,10 +298,11 @@ private final class MacControlServer: MCPServer {
         let optionalString: [String: Any] = ["type": ["string", "null"]]
         let message: [String: Any] = ["type": "string", "description": "What happened, in a sentence."]
         let inputApp: [String: Any] = ["type": "string", "description": "The app in front when the input was sent."]
+        let keyReceiverApp: [String: Any] = ["type": "string", "description": "The app whose process received the key event."]
         let inputWindow: [String: Any] = ["type": ["string", "null"], "description": "The title of the focused window when the input was sent."]
         let keyboardWindow: [String: Any] = ["type": "string", "description": "A window ref from mac_window list. Nothing is sent unless it is the focused window of its app; use mac_window focus with it first. Its app is used when app is left out."]
         let backgroundProperty: [String: Any] = ["type": "boolean", "description": "Send to app's focused text field without bringing app to the front, posting to its process instead of the system. Requires app, not window. Nothing is sent unless that field takes text and is not a password field; the field is read back afterwards. Works while the local Screen Curtain is active. Default false."]
-        let verified: [String: Any] = ["type": "boolean", "description": "With background, whether reading the field back showed the input."]
+        let verified: [String: Any] = ["type": "boolean", "description": "With background, whether reading back the focused field showed the text or a change in its text or selection. For shortcut-like modifier combinations containing cmd or ctrl, this is always false because delivery and app handling cannot be confirmed."]
         let snapshot: [String: Any] = ["type": ["string", "null"], "description": "The snapshot the refs belong to."]
         let elementProperties: [String: Any] = [
             "role": string, "title": string, "value": string, "description": string,
@@ -520,14 +521,15 @@ private final class MacControlServer: MCPServer {
             ],
             [
                 "name": "mac_ax_action",
-                "description": "Act on an element through Accessibility, using a ref from mac_ui_tree, mac_find, mac_wait, or mac_window. Does not move the pointer, change which app is in front, or use the clipboard. A ref stops working when the app's whole tree is read again, the element goes away, or the app quits or relaunches; then nothing is sent. The result says whether anything was sent (delivered) and whether the element read back showing the result (verified, with the attribute in checked). It also lists the menus, sheets, dialogs, popovers, panels, and windows the action opened (each with kind, a ref, and its direct children such as menu items) and closed; an error from an app that did not answer in time, as when a button opens a modal dialog, lists them too. Requires Accessibility permission.",
+                "description": "Act on a current ref from mac_ui_tree, mac_find, mac_wait, or mac_window. The server does not activate the app, move the pointer, or use the clipboard. With background true, supply app matching the ref and keep a different, known app in front; focus and raise are refused. After an action, the result reports whether the original foreground PID stayed unchanged. Some apps may activate themselves; focus is never restored. A ref goes stale if its element or app changes. Result fields say whether it was delivered, verified, checked, and which surfaces opened or closed. OUTCOME_UNKNOWN means the action may have happened; check the app. Requires Accessibility permission.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
                         "ref": ["type": "string", "description": "A ref such as k3f9q2.12, which names snapshot k3f9q2 and element 12 in it."],
                         "action": ["type": "string", "enum": axAllActions, "description": "press, show_menu, confirm, cancel, raise, and scroll_to_visible leave nothing to read back, so they are never verified; read the app again to see their result. select, deselect, expand, collapse, check, and uncheck do nothing when the element is already in that state. These, focus, and set_value with text fail with OUTCOME_UNKNOWN when the element reads back differently. set_value with a number, increment, decrement, and a focus the element does not report return verified false instead, since a slider can round and a stepper can be at its limit."],
                         "value": ["type": "string", "maxLength": textLimit, "description": "For set_value: the text, or a number for an element that holds one, such as a slider."],
-                        "app": appProperty("If given, it must be the ref's app.")
+                        "app": appProperty("If given, it must be the ref's app. Required with background true."),
+                        "background": ["type": "boolean", "description": "Act on the ref without activating its app. Requires app to match the ref and a different, known app in front. focus and raise are refused. The result reports whether the original foreground PID stayed unchanged; Accessibility may still activate the target, and focus is never restored. Default false."]
                     ],
                     "required": ["ref", "action"], "additionalProperties": false
                 ],
@@ -636,11 +638,11 @@ private final class MacControlServer: MCPServer {
                         "modifiers": ["type": "array", "items": ["type": "string", "enum": keyModifiers], "uniqueItems": true, "description": "Keys to hold down while pressing key."],
                         "app": appProperty("It is brought to the front first, and no key is sent unless it is still in front; with background it stays where it is. Without app or window, no key is sent while the app running this agent is in front."),
                         "window": keyboardWindow,
-                        "background": backgroundProperty.merging(["description": "Press the key in app's focused text field without bringing app to the front, posting to its process instead of the system. As in front, enter or return may submit a form or send a message. Requires app, not window, and takes no modifier but shift: apps handle shortcuts only while in front, so use mac_find with scope menubar and mac_ax_action for menu commands. Nothing is sent unless that field takes text and is not a password field. Works while the local Screen Curtain is active. Default false."]) { $1 }
+                        "background": backgroundProperty.merging(["description": "For ordinary keys and combinations containing only shift and/or alt, send to app's focused text field without bringing it to the front; that field must take text and must not be a password field. If modifiers include cmd or ctrl, attempt an app-level shortcut by posting only to app's process, without requiring a focused text field or sending system-wide input. This requires a different, known app to be in front; the target is not activated. Shortcut delivery and app handling cannot be confirmed, so verified is always false; inspect the app before retrying. As in front, enter or return may submit a form or send a message. Requires app, not window. Works while the local Screen Curtain is active. Default false."]) { $1 }
                     ],
                     "required": ["key"], "additionalProperties": false
                 ],
-                "outputSchema": output(["keys": ["type": "string", "description": "The keys pressed, such as cmd+c."], "app": inputApp, "window": inputWindow, "background": boolean, "verified": verified, "message": message], required: ["keys", "app", "window", "message"]),
+                "outputSchema": output(["keys": ["type": "string", "description": "The key combination the server attempted to send, such as cmd+c."], "app": keyReceiverApp, "window": inputWindow, "background": boolean, "verified": verified, "message": message], required: ["keys", "app", "window", "message"]),
                 "annotations": sendsInput
             ]
         ]
@@ -1749,17 +1751,44 @@ private final class MacControlServer: MCPServer {
               names.allSatisfy({ keyModifiers.contains($0) }) else {
             throw ToolFailure("Invalid modifiers")
         }
+        var flags: CGEventFlags = []
+        if names.contains("cmd") { flags.insert(.maskCommand) }
+        if names.contains("shift") { flags.insert(.maskShift) }
+        if names.contains("alt") { flags.insert(.maskAlternate) }
+        if names.contains("ctrl") { flags.insert(.maskControl) }
         if try backgroundFlag(args) {
-            guard names.allSatisfy({ $0 == "shift" }) else {
-                throw ToolFailure("With background, mac_key takes no modifier but shift: apps handle shortcuts only while in front. For a menu command, use mac_find with scope menubar and mac_ax_action; or leave out background.", .unsupported)
+            if names.contains(where: { ["cmd", "ctrl"].contains($0) }) {
+                let target = try backgroundShortcutApp(args)
+                guard let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
+                      let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) else {
+                    throw ToolFailure("Could not create a keyboard event.", .internalError)
+                }
+                try cancellation.check()
+                guard let originalForeground = focusedApp() else {
+                    throw ToolFailure("Could not determine which app is in front, so the background shortcut was not sent. Check Accessibility permission.", .focusLost)
+                }
+                guard originalForeground.processIdentifier != target.processIdentifier else {
+                    throw ToolFailure("\(target.localizedName ?? "The target app") is already in front; background shortcuts require a different known app in front. No input was sent.", .unsupported)
+                }
+                down.flags = flags
+                up.flags = flags
+                down.postToPid(target.processIdentifier)
+                usleep(backgroundKeyMicroseconds)
+                up.postToPid(target.processIdentifier)
+                usleep(backgroundSettleMicroseconds)
+                let keys = (names + [keyName]).joined(separator: "+")
+                let name = target.localizedName ?? "the app"
+                let foregroundNote = backgroundShortcutForegroundNote(original: originalForeground, target: target)
+                return ["keys": keys, "app": name, "window": NSNull(), "background": true, "verified": false,
+                        "message": "Attempted to send \(keys) only to \(name)'s process. Core Graphics does not confirm delivery or app handling; inspect the app before retrying.\(foregroundNote)"]
             }
             let (target, field) = try backgroundTarget(args)
             guard let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
                   let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) else {
                 throw ToolFailure("Could not create a keyboard event.", .internalError)
             }
-            down.flags = names.isEmpty ? [] : .maskShift
-            up.flags = down.flags
+            down.flags = flags
+            up.flags = flags
             try cancellation.check()
             try requireBackgroundFocus(target, field, sent: 0)
             down.postToPid(target.processIdentifier)
@@ -1773,7 +1802,7 @@ private final class MacControlServer: MCPServer {
             let name = target.localizedName ?? "the app"
             return ["keys": keys, "app": name, "window": field.window ?? NSNull(), "background": true, "verified": changed,
                     "message": changed ? "Pressed \(keys) in \(name)'s focused \(field.role) in the background; its text or selection changed."
-                                       : "Pressed \(keys) in \(name)'s focused \(field.role) in the background, but its text and selection did not change. The key may have done something else, such as submitting a form; read the app before pressing it again."]
+                                       : "Pressed \(keys) in \(name)'s focused \(field.role) in the background, but its text and selection did not change, so the result does not verify what the key did. Check the app before pressing it again."]
         }
         try requireCurtainOff("keyboard input")
         let window = try inputWindow(args)
@@ -1781,11 +1810,6 @@ private final class MacControlServer: MCPServer {
         try requireAccessibility()
         try requireUnlocked()
         if let target { try bringToFront(target) }
-        var flags: CGEventFlags = []
-        if names.contains("cmd") { flags.insert(.maskCommand) }
-        if names.contains("shift") { flags.insert(.maskShift) }
-        if names.contains("alt") { flags.insert(.maskAlternate) }
-        if names.contains("ctrl") { flags.insert(.maskControl) }
         guard let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
               let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) else {
             throw ToolFailure("Could not create a keyboard event.", .internalError)
@@ -1803,6 +1827,38 @@ private final class MacControlServer: MCPServer {
         guard let value = args["background"] else { return false }
         guard let flag = value as? Bool else { throw ToolFailure("background must be true or false.") }
         return flag
+    }
+
+    // Shortcut-like combinations do not need a focused text field, but still require an explicit
+    // running app and the usual Accessibility and unlocked-session checks before targeting its PID.
+    private func backgroundShortcutApp(_ args: [String: Any]) throws -> NSRunningApplication {
+        guard args["window"] == nil else {
+            throw ToolFailure("With background shortcut combinations, pass app instead of window; no input was sent.")
+        }
+        guard args["app"] != nil else {
+            throw ToolFailure("With background shortcut combinations, app is required to name the target process; no input was sent.")
+        }
+        guard let target = try targetApp(args) else {
+            throw ToolFailure("With background shortcut combinations, app is required to name the target process; no input was sent.")
+        }
+        try requireAccessibility()
+        try requireUnlocked()
+        return target
+    }
+
+    private func backgroundShortcutForegroundNote(original: NSRunningApplication, target: NSRunningApplication) -> String {
+        let originalName = original.localizedName ?? "the original foreground app"
+        guard let current = focusedApp() else {
+            return " Could not determine which app is in front after the shortcut attempt; focus was not restored."
+        }
+        if current.processIdentifier == original.processIdentifier {
+            return " The original foreground app \(originalName) is still in front."
+        }
+        let currentName = current.localizedName ?? "another app"
+        if current.processIdentifier == target.processIdentifier {
+            return " The target app \(currentName) is now in front; the original foreground app \(originalName) was not restored."
+        }
+        return " Foreground changed from \(originalName) to \(currentName); focus was not restored."
     }
 
     // The app and its focused text field for background input, checked before anything is sent: the app is named,
@@ -2624,9 +2680,42 @@ private final class MacControlServer: MCPServer {
         }
     }
 
+    // Checks focus after an Accessibility action requested in background mode. Never tries to restore it:
+    // some apps activate themselves while handling AX actions, and that must be reported as it happened.
+    private func backgroundAXForegroundNote(original: NSRunningApplication, target: NSRunningApplication) -> String {
+        let originalName = original.localizedName ?? "the original foreground app"
+        guard let current = focusedApp() else {
+            return " Could not determine which app is in front after the background Accessibility action; focus was not restored."
+        }
+        if current.processIdentifier == original.processIdentifier {
+            return " Verified that the foreground PID still matches the original app \(originalName) after the background Accessibility action."
+        }
+        let currentName = current.localizedName ?? "another app"
+        if current.processIdentifier == target.processIdentifier {
+            return " The target app \(currentName) is now in front after the background Accessibility action; the original foreground app \(originalName) was not restored."
+        }
+        return " Foreground changed from \(originalName) to \(currentName) during the background Accessibility action; focus was not restored."
+    }
+
     private func axAction(_ args: [String: Any]) throws -> AXActionOutcome {
         guard let action = args["action"] as? String, axAllActions.contains(action) else {
             throw ToolFailure("Invalid action. Use \(axAllActions.joined(separator: ", ")).")
+        }
+        let background = try backgroundFlag(args)
+        if background, ["focus", "raise"].contains(action) {
+            throw ToolFailure("With background, mac_ax_action cannot use focus or raise because they can activate the target app; no action was sent.", .unsupported)
+        }
+        let requestedApp: NSRunningApplication?
+        if background {
+            guard args["app"] != nil else {
+                throw ToolFailure("With background, app is required and must name the app that owns ref; no action was sent.")
+            }
+            guard let target = try targetApp(args) else {
+                throw ToolFailure("With background, app is required and must name a running app; no action was sent.")
+            }
+            requestedApp = target
+        } else {
+            requestedApp = nil
         }
         let value = args["value"] as? String
         if action == "set_value" {
@@ -2635,7 +2724,23 @@ private final class MacControlServer: MCPServer {
             throw ToolFailure("value is only used with set_value.")
         }
         let ref = try resolveRef(args, key: "ref", outcome: "no action was sent")
+        if let target = requestedApp, ref.pid != target.processIdentifier {
+            let ownerName = NSRunningApplication(processIdentifier: ref.pid)?.localizedName ?? "the ref's app"
+            throw ToolFailure("Ref \(args["ref"] as? String ?? "") belongs to \(ownerName), not \(target.localizedName ?? "that app"); no action was sent.")
+        }
         try requireUnlocked()
+        let originalForeground: NSRunningApplication?
+        if let target = requestedApp {
+            guard let current = focusedApp() else {
+                throw ToolFailure("Could not determine which app is in front, so the background Accessibility action was not sent. Check Accessibility permission.", .focusLost)
+            }
+            guard current.processIdentifier != target.processIdentifier else {
+                throw ToolFailure("\(target.localizedName ?? "The target app") is already in front; background Accessibility actions require a different known app in front. No action was sent.", .unsupported)
+            }
+            originalForeground = current
+        } else {
+            originalForeground = nil
+        }
         let refName = args["ref"] as? String ?? ""
         let name = NSRunningApplication(processIdentifier: ref.pid)?.localizedName ?? "The app"
         guard availableActions(ref.element, role: ref.role).contains(action) else {
@@ -2694,23 +2799,40 @@ private final class MacControlServer: MCPServer {
                     failure.details = ["opened": changes.opened, "closed": changes.closed]
                 }
             }
+            if let originalForeground, let target = requestedApp {
+                failure.description += backgroundAXForegroundNote(original: originalForeground, target: target)
+            }
             throw failure
         }
         // The read-back can fail, as when a state did not change; what opened and closed is reported either way.
         let outcome = Result { try checkAXAction(action: action, ref: ref, refName: refName, name: name, target: target, value: value, asked: asked, numberBefore: numberBefore) }
         let changes: (opened: [[String: Any]], closed: [[String: Any]]) =
             surfacesBefore.map { waitForSurfaceChanges(ref: ref, action: action, before: $0) } ?? ([], [])
+        let foregroundNote: String?
+        if let originalForeground, let target = requestedApp {
+            foregroundNote = backgroundAXForegroundNote(original: originalForeground, target: target)
+        } else {
+            foregroundNote = nil
+        }
         switch outcome {
         case .success(var result):
             result.opened = changes.opened
             result.closed = changes.closed
-            result.message += surfaceSentence(changes.opened, changes.closed)
+            result.message += surfaceSentence(changes.opened, changes.closed) + (foregroundNote ?? "")
             return result
         case .failure(let error):
-            guard var failure = error as? ToolFailure, !changes.opened.isEmpty || !changes.closed.isEmpty else { throw error }
-            // Appended in place, so the failure keeps whether the action was delivered.
-            failure.description += surfaceSentence(changes.opened, changes.closed)
-            failure.details = ["opened": changes.opened, "closed": changes.closed]
+            guard var failure = error as? ToolFailure else {
+                if let foregroundNote {
+                    throw ToolFailure("\(error)\(foregroundNote)", .outcomeUnknown, delivered: true)
+                }
+                throw error
+            }
+            if !changes.opened.isEmpty || !changes.closed.isEmpty {
+                // Appended in place, so the failure keeps whether the action was delivered.
+                failure.description += surfaceSentence(changes.opened, changes.closed)
+                failure.details = ["opened": changes.opened, "closed": changes.closed]
+            }
+            failure.description += foregroundNote ?? ""
             throw failure
         }
     }

@@ -142,7 +142,7 @@
 | `modifiers` | 陣列 | `cmd`、`shift`、`alt`、`ctrl` 任意組合 |
 | `app` | 字串 | 同 `mac_type_text` |
 | `window` | 字串 | 同 `mac_type_text` |
-| `background` | 布林 | 在 `app` 的焦點文字欄位按鍵，不把 `app` 切到前景。只接受 `shift` 這個修飾鍵。見[背景輸入](#背景輸入)。 |
+| `background` | 布林 | 按鍵時不把 `app` 切到前景。一般按鍵和只含 `shift`、`alt` 的組合使用焦點文字欄位；含 `cmd` 或 `ctrl` 的組合鍵會嘗試直接送到程序，並要求另一個已確認的 App 位於前景。見[背景輸入](#背景輸入)。 |
 
 ```json
 {"key": "n", "modifiers": ["cmd"], "app": "TextEdit"}
@@ -155,14 +155,16 @@
 
 加上 `background: true` 時，`mac_type_text` 和 `mac_key` 會把輸入直接送給 `app` 的程序，`app` 不會切到前景，你正在用的 App 仍保有鍵盤。必須給 `app`，不接受 `window`。
 
-- 只有 `app` 的焦點元素是文字欄位、文字區、組合方塊或搜尋欄位，而且不是密碼欄位時才會送出。可以先用 `mac_ax_action` 的 `focus` 把焦點移過去。
+- `mac_type_text` 和不含 `cmd`、`ctrl` 的背景 `mac_key` 輸入，只有在 `app` 的焦點元素是文字欄位、文字區、組合方塊或搜尋欄位，而且不是密碼欄位時才會送出。這也包括可能產生文字的 `alt` 組合。可以先用 `mac_ax_action` 的 `focus` 把焦點移過去。
 - 文字以打字的方式送入，不經過剪貼簿，也不經過輸入法，所以中文和 emoji 會照原樣送達。
-- `mac_key` 只接受 `shift` 這個修飾鍵，因為 App 只有在前景時才會處理 Command-Z 這類快捷鍵。要執行選單指令，請用 `mac_find` 加 `scope: "menubar"`，再用 `mac_ax_action`。
-- 送出後會讀回欄位，`verified` 表示欄位是否顯示了這段文字，或按鍵是否改變了文字或選取範圍。像 `end` 這種在文字區只會捲動的按鍵，會回報 `verified: false`。
+- `mac_key` 含 `cmd` 或 `ctrl` 的組合鍵會走 App 層級路徑。必須明確指定執行中的 `app`，但不需要焦點文字欄位。伺服器必須確認另一個已知 App 位於前景；事件只送到目標程序，不會啟動目標，也不會送到全域 HID。若無法確認前景 App，或目標 App 已在前景，就不會送出快捷鍵。只含 `shift` 和／或 `alt` 的組合仍使用文字欄位安全路徑，因為 `alt` 可能輸入文字。
+- 程序定向的快捷鍵屬於盡力嘗試。Core Graphics 不會確認事件是否送達或 App 是否處理，因此這條路徑一律回報 `verified: false`；重試前請先查看 App。文字輸入及 `mac_key` 不含 `cmd`、`ctrl` 的組合會讀回欄位，`verified` 表示欄位是否顯示文字，或焦點欄位的文字、選取範圍是否改變。像 `end` 這種在文字區只會捲動的按鍵，也會回報 `verified: false`。
 - [螢幕簾幕](#mac_curtain_status)開啟、其他鍵盤輸入暫停時也能使用。
-- 滑鼠輸入無法用這種方式送出：App 會忽略送到非前景視窗的點擊。請改用 `mac_ax_action`。
+- `mac_mouse` 和 `mac_scroll` 使用實際游標，無法操作背景 App；不會模擬背景游標移動、點擊、拖曳或捲動。請改用 `mac_ax_action` 操作輔助使用元素。
 
-目前只在 TextEdit 驗證過。其他 App，尤其是瀏覽器和 Electron App，處理背景按鍵的方式可能不同，請看 `verified`。
+要在背景執行輔助使用動作，請加上 `background: true`，並在 `app` 指定 ref 所屬的 App。伺服器必須確認另一個 App 正在前景，而且不會主動啟動目標 App。這種模式不接受 `focus` 和 `raise`。有些 App 處理輔助使用動作時仍可能自行切到前景，因此結果會回報原前景 PID 是否保持不變；如果焦點改變或無法確認，結果也會說明。mac-control 不會把焦點切回。
+
+背景文字輸入曾在 TextEdit 驗證。送到程序的背景快捷鍵屬於盡力嘗試，各 App 的處理方式可能不同，也可能被忽略，尤其是瀏覽器和 Electron App。事件送達與 App 處理結果都無法確認，重試前請先查看 App。
 
 ### `mac_ui_tree`
 
@@ -259,9 +261,10 @@ App 停止回應時（例如忙碌或當掉），讀取會在那裡停止，不�
 | `ref` | 字串，必填 | 來自 `mac_ui_tree`、`mac_find` 或 `mac_wait`，而且對該 App 仍然有效的 ref |
 | `action` | 字串，必填 | `press`、`show_menu`、`increment`、`decrement`、`confirm`、`cancel`、`raise`、`scroll_to_visible`、`set_value`、`focus`、`select`、`deselect`、`expand`、`collapse`、`check` 或 `uncheck` |
 | `value` | 字串，最多 2000 個字元 | `set_value` 要設定的文字；其他動作不能使用 |
-| `app` | 字串 | 如果指定，必須是 ref 所屬的 App |
+| `app` | 字串 | 如果指定，必須是 ref 所屬的 App；`background: true` 時必填 |
+| `background` | 布林 | 不啟動 ref 所屬 App，直接操作元素。必須指定與 ref 相同的 `app`，而且要有另一個已確認的前景 App。這種模式不接受 `focus` 和 `raise`。結果會回報原前景 PID 是否保持不變；輔助使用動作仍可能讓目標 App 自行切到前景，而且不會把焦點切回。預設 `false` |
 
-透過輔助使用直接操作元素，所以不需要座標，不會移動游標，不會把 App 切到前景，也不會使用剪貼簿。送出前會確認 App 沒有結束或重新開啟、元素仍然存在且角色相同，而且仍支援該動作。密碼欄位不能設定。`select` 和 `deselect` 設定列或項目是否被選取；`expand` 和 `collapse` 展開或收合大綱列或展開三角形；`check` 和 `uncheck` 只在核取方塊不是要求的狀態時才按下它。這四組動作在元素已經是要求的狀態時不會送出任何東西。`scroll_to_visible` 會把元素捲動到可見範圍，主要由網頁內容提供。對存放數字的元素（例如滑桿或步進器），`set_value` 會送出數字，有限十進位數字以外的值會被拒絕。
+透過輔助使用直接操作元素，所以不需要座標，不會移動游標，不會主動啟動 App，也不會使用剪貼簿。送出前會確認 App 沒有結束或重新開啟、元素仍然存在且角色相同，而且仍支援該動作。密碼欄位不能設定。`select` 和 `deselect` 設定列或項目是否被選取；`expand` 和 `collapse` 展開或收合大綱列或展開三角形；`check` 和 `uncheck` 只在核取方塊不是要求的狀態時才按下它。這四組動作在元素已經是要求的狀態時不會送出任何東西。`scroll_to_visible` 會把元素捲動到可見範圍，主要由網頁內容提供。對存放數字的元素（例如滑桿或步進器），`set_value` 會送出數字，有限十進位數字以外的值會被拒絕。有些 App 處理輔助使用動作時可能自行切到前景；加上 `background: true` 時，mac-control 會回報動作後的前景狀態，不會嘗試切回原本的 App。
 
 送出後，只要元素上有東西可讀，就會讀回來確認：
 
