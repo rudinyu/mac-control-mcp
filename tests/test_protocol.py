@@ -62,7 +62,7 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertEqual(
             {tool["name"] for tool in listed},
             {
-                "mac_status", "mac_curtain_status", "mac_screenshot", "mac_request_screen_recording", "mac_ui_tree", "mac_ax_action", "mac_find", "mac_wait", "mac_window", "mac_record_start",
+                "mac_status", "mac_curtain_status", "mac_screenshot", "mac_screenshot_markup", "mac_request_screen_recording", "mac_ui_tree", "mac_ax_action", "mac_find", "mac_wait", "mac_window", "mac_record_start",
                 "mac_record_status", "mac_record_stop", "mac_mouse", "mac_scroll", "mac_type_text", "mac_key",
             },
         )
@@ -102,6 +102,10 @@ class MCPProtocolTests(unittest.TestCase):
             ("mac_record_start", {"duration_seconds": 121}),
             ("mac_record_status", {"recording_id": "missing"}),
             ("mac_ui_tree", {"max_depth": 9}),
+            ("mac_screenshot_markup", {"redactions": [{"x": 0.9, "y": 0.2, "width": 0.2, "height": 0.2}]}),
+            ("mac_screenshot_markup", {"annotations": [{"type": "rectangle", "x1": -0.1, "y1": 0.1, "x2": 0.5, "y2": 0.5}]}),
+            ("mac_screenshot_markup", {"ocr": "yes"}),
+            ("mac_screenshot_markup", {"redactions": [{"x": True, "y": 0, "width": 0.2, "height": 0.2}]}),
             ("mac_type_text", {"text": "x", "app": ""}),
             ("mac_type_text", {"text": "x", "app": "   "}),
             ("mac_type_text", {"text": "x", "app": "No Such App 7f3c"}),
@@ -120,6 +124,7 @@ class MCPProtocolTests(unittest.TestCase):
             ("mac_mouse", {"action": "click", "x": 0, "y": 0}),
             ("mac_scroll", {"vertical": 1}),
             ("mac_screenshot", {}),
+            ("mac_screenshot_markup", {}),
         ]:
             for app, expected in [("No Such App 7f3c", "No running app"), (42, "non-empty app name")]:
                 with self.subTest(name=name, app=app):
@@ -129,7 +134,7 @@ class MCPProtocolTests(unittest.TestCase):
 
     def test_04_input_tools_accept_target_app(self):
         listed = {tool["name"]: tool for tool in self.request("tools/list")["result"]["tools"]}
-        for name in ("mac_type_text", "mac_key", "mac_ui_tree", "mac_mouse", "mac_scroll", "mac_screenshot"):
+        for name in ("mac_type_text", "mac_key", "mac_ui_tree", "mac_mouse", "mac_scroll", "mac_screenshot", "mac_screenshot_markup"):
             with self.subTest(name=name):
                 self.assertEqual(listed[name]["inputSchema"]["properties"]["app"]["type"], "string")
 
@@ -304,6 +309,25 @@ class MCPProtocolTests(unittest.TestCase):
                     result = json.loads(content)
                     self.assertEqual((result["state"], result["path"], result["bytes"]), ("ready", movie.name, 5))
             self.assertEqual(len(ended.stdout.splitlines()), 2)
+
+    def test_16_markup_schema_is_additive_and_uses_normalized_regions(self):
+        listed = {tool["name"]: tool for tool in self.request("tools/list")["result"]["tools"]}
+        screenshot = listed["mac_screenshot"]
+        self.assertEqual(set(screenshot["inputSchema"]["properties"]), {"app", "display", "full_resolution"})
+        self.assertEqual(screenshot["outputSchema"]["required"],
+                         ["width", "height", "full_resolution", "display", "front_app", "message"])
+        self.assertNotIn("ocr", screenshot["outputSchema"]["properties"])
+
+        markup = listed["mac_screenshot_markup"]
+        properties = markup["inputSchema"]["properties"]
+        self.assertEqual(set(properties), {"app", "display", "full_resolution", "annotations", "redactions", "ocr"})
+        self.assertEqual(properties["redactions"]["items"]["required"], ["x", "y", "width", "height"])
+        self.assertEqual(properties["annotations"]["items"]["required"], ["type", "x1", "y1", "x2", "y2"])
+        self.assertEqual(markup["outputSchema"]["properties"]["recognized_text"]["type"], "array")
+
+        response = self.request("tools/call", {"name": "mac_screenshot_markup", "arguments": {"secret": "x"}})
+        self.assertTrue(response["result"]["isError"])
+        self.assertIn("mac_screenshot_markup does not take secret", response["result"]["content"][0]["text"])
 
 
 if __name__ == "__main__":

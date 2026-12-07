@@ -58,7 +58,7 @@ MacControl 不會自己替換自己。更新步驟：
 
 ## 權限
 
-macOS 的輔助使用和螢幕錄製權限，是給「負責 mac-control 的那個程序」，永遠不是 MacControl 本身：
+對 MCP 控制而言，macOS 的輔助使用和螢幕錄製權限，是給「負責 mac-control 的那個程序」，不是 MacControl 本身：
 
 - **Claude Desktop 和 Codex App**：它們以 mac-control 自己的名義啟動它，所以要開 **MacControlHelper.app**。「設定」會向 macOS 要求一次權限，MacControlHelper.app 就會出現在兩個清單裡，你只要打開開關。Permissions 區塊的**向 macOS 要求**可以再要求一次；如果 macOS 已經問過，則直接打開系統設定。區塊也會顯示每個權限是否已開啟，兩個都開啟之前，MacControl 不會顯示「已就緒」。
 - **在終端機裡跑的 Claude Code 或 Codex**：你執行它的終端機 App，例如「終端機」或 iTerm2。
@@ -73,6 +73,8 @@ macOS 的輔助使用和螢幕錄製權限，是給「負責 mac-control 的那�
 | **mac-control-mcp** | 從原始碼建置、由桌面 App 啟動的 mac-control | 如果是你自己這樣設定的就允許。 |
 
 macOS 不允許任何 App 代替你打開這些開關。打開後，完全結束並重開客戶端，請代理呼叫 `mac_status` 確認。在 macOS 27，「輔助使用」改名為 **Device Control and Data Access**。
+
+螢幕截圖編輯器與 MCP 控制分開。可從選單列的 **Capture Screenshot…** 開啟，或按 **Control-Option-Command-5**。第一次擷取時，MacControl.app 會要求自己的螢幕錄製權限，這和 **MacControlHelper.app** 的權限分開。編輯器會排除 MacControl 自己的視窗，並在原生鎖定畫面或螢幕簾幕開啟時拒絕擷取。**Save PNG** 和 **Copy Image** 匯出已套用不透明遮蔽的最終影像。**Copy Text** 會在這張遮蔽後的影像上執行本機 Apple Vision OCR，並複製結果。
 
 ## 設定
 

@@ -37,7 +37,7 @@
 
 ## 結果
 
-成功的呼叫會回傳一個 JSON 物件，放在結果的 `structuredContent`，也原樣放在結果的文字裡，所以不論客戶端讀哪一個，拿到的都一樣。每個工具的 `outputSchema` 列出它的欄位。需要用一句話說明的事，例如點擊送到了哪個 App，會放在 `message`。`mac_screenshot` 會在 JSON 之後附上圖片。失敗的呼叫也是同樣的 JSON 文字，但沒有 `structuredContent`，請見[錯誤結果](#錯誤結果)。
+成功的呼叫會回傳一個 JSON 物件，放在結果的 `structuredContent`，也原樣放在結果的文字裡，所以不論客戶端讀哪一個，拿到的都一樣。每個工具的 `outputSchema` 列出它的欄位。需要用一句話說明的事，例如點擊送到了哪個 App，會放在 `message`。截圖工具會在 JSON 之後附上圖片。失敗的呼叫也是同樣的 JSON 文字，但沒有 `structuredContent`，請見[錯誤結果](#錯誤結果)。
 
 ## 工具參考
 
@@ -54,6 +54,34 @@
 | `app` | 字串 | 截圖前要切到前景的 App，用法同 `mac_type_text`。也會把它的視窗從「幕前調度」側邊帶回來；沒有開啟視窗的 App 可能會開一個新視窗。需要輔助使用權限。 |
 | `display` | 整數 | `mac_status` 的 `displays` 裡顯示器的 `index`，主螢幕排第一。預設 1。之後 `mac_mouse` 使用該顯示器上的位置。 |
 | `full_resolution` | 布林 | 保留 Retina 螢幕的每個像素，用來看清小字。資料量約為四倍，`mac_mouse` 這時使用它的像素位置。預設 false。 |
+
+### `mac_screenshot_markup`
+
+擷取方式與 `mac_screenshot` 相同，接著回傳加上標註與不透明黑色遮蔽的 PNG。座標是相對於輸出影像的 0 到 1 比例，`(0, 0)` 在左上角、`(1, 1)` 在右下角。遮蔽會蓋住截圖和它底下的所有標註；Apple Vision 會在本機辨識這些最終像素。macOS 支援時，`recognized_text` 會包含繁體中文和英文 OCR 結果。結果不會附上未處理的原始截圖。
+
+此工具不會改變 `mac_mouse` 使用的截圖基準。要依座標操作滑鼠，請先呼叫 `mac_screenshot`。
+
+| 參數 | 型別 | 說明 |
+| --- | --- | --- |
+| `app` | 字串 | 可選；擷取前要切到前景的 App，用法同 `mac_screenshot`。 |
+| `display` | 整數 | `mac_status` 的顯示器索引；預設 1。 |
+| `full_resolution` | 布林 | 保留顯示器的每個像素。預設 false；過大的 PNG 會被拒絕。 |
+| `annotations` | 陣列，最多 50 個 | 可選的矩形和箭頭。每個項目必須有 `type`、`x1`、`y1`、`x2`、`y2`；`color` 可用 `red`、`orange`、`yellow`、`green`、`blue` 或 `white`，`line_width` 是輸出像素的 1 到 32（預設 4）。矩形取兩點的外框；箭頭由第一點指向第二點。 |
+| `redactions` | 陣列，最多 50 個 | 可選的不透明黑色矩形；每個項目包含標準化的 `x`、`y`、`width`、`height`。必須有正面積且完整位於影像內。 |
+| `ocr` | 布林 | 在繪製和遮蔽後執行本機 Apple Vision OCR。預設 true；設為 false 時 `recognized_text` 會是空陣列。 |
+
+```json
+{
+  "annotations": [
+    {"type": "rectangle", "x1": 0.08, "y1": 0.12, "x2": 0.70, "y2": 0.48, "color": "red"},
+    {"type": "arrow", "x1": 0.55, "y1": 0.75, "x2": 0.82, "y2": 0.53, "color": "yellow"}
+  ],
+  "redactions": [{"x": 0.74, "y": 0.10, "width": 0.18, "height": 0.08}],
+  "ocr": true
+}
+```
+
+格式錯誤、非有限數值或超出影像範圍的區域會在擷取前被拒絕。MacControl 的視覺編輯器也可用 **Control-Option-Command-5** 開啟；用 **Save PNG** 或 **Copy Image** 匯出最終影像，用 **Copy Text** 複製本機 OCR 文字。第一次擷取時，MacControl.app 會要求自己的螢幕錄製權限；這和 MCP 擷取所用的權限不同。
 
 ### `mac_request_screen_recording`
 

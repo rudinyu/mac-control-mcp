@@ -37,7 +37,7 @@ Add a line like this to your request:
 
 ## Results
 
-A successful call returns one JSON object, as the result's `structuredContent` and again as its text, so clients that read either get the same thing. Each tool's `outputSchema` lists its fields. When there is something to say in a sentence, such as which app received a click, it is in `message`. `mac_screenshot` adds the image after the JSON. A failed call has the same JSON text, without `structuredContent`; see [Error results](#error-results).
+A successful call returns one JSON object, as the result's `structuredContent` and again as its text, so clients that read either get the same thing. Each tool's `outputSchema` lists its fields. When there is something to say in a sentence, such as which app received a click, it is in `message`. Screenshot tools add the image after the JSON. A failed call has the same JSON text, without `structuredContent`; see [Error results](#error-results).
 
 ## Tool reference
 
@@ -54,6 +54,34 @@ Captures the main display, or another one, as a JPEG, scaled to the screen's siz
 | `app` | string | App to bring to the front before capturing, as for `mac_type_text`. Also brings its window back from the Stage Manager strip; an app with no open window may open a new one. Needs Accessibility permission. |
 | `display` | integer | The `index` of a display in `mac_status` `displays`, which lists the main display first. Default 1. `mac_mouse` then takes positions on that display. |
 | `full_resolution` | boolean | Keep every pixel of a Retina display, for reading small text. The image is about four times the data, and `mac_mouse` takes positions in its pixels. Default false. |
+
+### `mac_screenshot_markup`
+
+Captures the same display as `mac_screenshot`, then returns a PNG with any annotations and opaque black redactions applied. Coordinates are normalized fractions of the output image, with `(0, 0)` at its top-left and `(1, 1)` at its bottom-right. Redactions cover the screenshot and every annotation beneath them; Apple Vision runs locally on those final pixels. `recognized_text` contains the OCR lines, including Traditional Chinese and English when supported by the installed macOS. The raw screenshot is never included in the result.
+
+This tool does not change the `mac_mouse` screenshot baseline. Call `mac_screenshot` before using coordinates with `mac_mouse`.
+
+| Parameter | Type | Notes |
+| --- | --- | --- |
+| `app` | string | Optional app to bring to the front before capture, as for `mac_screenshot`. |
+| `display` | integer | Display index from `mac_status`; default 1. |
+| `full_resolution` | boolean | Keep every display pixel. Default false; very large PNG results are refused. |
+| `annotations` | array, up to 50 | Optional rectangle and arrow marks. Each item needs `type`, `x1`, `y1`, `x2`, and `y2`; `color` can be `red`, `orange`, `yellow`, `green`, `blue`, or `white`, and `line_width` is 1–32 output pixels (default 4). A rectangle uses the bounding box between its two points; an arrow points from the first to the second. |
+| `redactions` | array, up to 50 | Optional opaque black rectangles, each with normalized `x`, `y`, `width`, and `height`. Positive-area rectangles must stay inside the image. |
+| `ocr` | boolean | Run local Apple Vision text recognition after drawing and redacting. Default true. Set false to return an empty `recognized_text` array. |
+
+```json
+{
+  "annotations": [
+    {"type": "rectangle", "x1": 0.08, "y1": 0.12, "x2": 0.70, "y2": 0.48, "color": "red"},
+    {"type": "arrow", "x1": 0.55, "y1": 0.75, "x2": 0.82, "y2": 0.53, "color": "yellow"}
+  ],
+  "redactions": [{"x": 0.74, "y": 0.10, "width": 0.18, "height": 0.08}],
+  "ocr": true
+}
+```
+
+Malformed, non-finite, or out-of-bounds regions are rejected before capture. The app's visual editor also opens with **Control-Option-Command-5**; use **Save PNG** or **Copy Image** for the rendered result, or **Copy Text** for local OCR output. The app asks for its own Screen Recording permission on first capture; this is separate from the permission used by MCP capture.
 
 ### `mac_request_screen_recording`
 

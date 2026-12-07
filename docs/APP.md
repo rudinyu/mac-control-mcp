@@ -58,7 +58,7 @@ Restart the client, or start a new session, in two cases: when updating from 0.9
 
 ## Permissions
 
-macOS grants Accessibility and Screen Recording to whichever process is responsible for mac-control. That is never MacControl itself:
+For MCP control, macOS grants Accessibility and Screen Recording to whichever process is responsible for mac-control. That is never MacControl itself:
 
 - **Claude Desktop, and the Codex app**: they run mac-control on its own behalf, so turn on **MacControlHelper.app**. Set Up asks macOS for these permissions once, which adds MacControlHelper.app to both lists; you only turn on the switches. **Ask macOS** in the Permissions section does the same again, or opens System Settings once macOS has already asked, and the section shows whether each permission is on. Until both are on, MacControl does not report Ready.
 - **Claude Code, or Codex in a terminal**: the terminal app you run it in, such as Terminal or iTerm2.
@@ -73,6 +73,8 @@ A permission prompt names the app that asks, which is not always the one you exp
 | **mac-control-mcp** | A copy of mac-control built from source and started by a desktop app | Allow it if you set that up yourself. |
 
 macOS does not let any app turn these switches on for you. After turning them on, quit and reopen the client, and ask the agent to call `mac_status` to confirm. On macOS 27, Accessibility is called **Device Control and Data Access**.
+
+The screenshot editor is separate from MCP control. Open it from the menu bar's **Capture Screenshot…** command or press **Control-Option-Command-5**. The first capture asks for Screen Recording permission for **MacControl.app** itself, separately from **MacControlHelper.app**. The editor leaves MacControl's own windows out of the image and refuses capture while the native screen is locked or the Screen Curtain is active. **Save PNG** and **Copy Image** export the rendered image with opaque redactions. **Copy Text** runs local Apple Vision OCR on that final redacted image and copies the result.
 
 ## Settings
 

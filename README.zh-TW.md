@@ -18,6 +18,7 @@
 | `mac_curtain_status` | 回報 MacControl.app 蓋在所有顯示器上的本機螢幕簾幕狀態（見 [docs/USAGE.zh-TW.md](docs/USAGE.zh-TW.md#mac_curtain_status)） |
 | `mac_request_screen_recording` | 觸發 macOS 螢幕錄製權限提示 |
 | `mac_screenshot` | 擷取主螢幕或其他顯示器，回傳 JPEG 給模型 |
+| `mac_screenshot_markup` | 回傳加上不透明遮蔽的標註 PNG，並在本機執行 Apple Vision OCR |
 | `mac_ui_tree` | 讀取前景 App（或用 `app` 指定的 App）的輔助使用元素，遮蔽密碼欄位內容 |
 | `mac_find` | 依角色和文字搜尋 App 的視窗，回傳 ref |
 | `mac_wait` | 等到符合的元素出現或消失 |
@@ -79,6 +80,8 @@ sh scripts/init-agents.sh
 3. 在代理的 MCP 清單中確認 `mac-control` / `mac_control` 已連線，先呼叫 `mac_status`。
 4. 對代理說明任務，例如：「用 mac-control 讀取目前畫面，點開 Finder，然後錄製 10 秒操作影片。」
 
+若只想在新的終端機 Codex CLI 工作階段測試這份 clone，不改使用者層級的 MCP 設定，請執行 `sh scripts/init-agents.sh`，再從 repo 根目錄啟動 `codex`。依提示信任此專案後，Codex 會使用產生的專案層級 `.codex/config.toml`。
+
 這份設定只作用於此專案。若要在所有專案使用，可以把相同的本機 stdio 啟動命令加入使用者層級的 MCP 設定；不要同時保留相同名稱的重複設定。
 
 若你想在其他專案也使用，在那些專案中自行執行以下命令即可（路徑換成你的 clone 位置）。這會變更各工具的使用者層級設定，本專案的設定檔不會自動幫你變更：
@@ -95,6 +98,8 @@ claude mcp add --scope user --transport stdio mac-control -- /bin/sh /path/to/ma
 `mac_status` 會顯示 `screen_recording` 和 `accessibility`。若螢幕錄製未授權，請呼叫 `mac_request_screen_recording`，並在 macOS 的提示或「系統設定 → 隱私權與安全性 → 螢幕與系統音訊錄製」中授權。鍵盤、滑鼠和輔助使用元素需要「系統設定 → 隱私權與安全性 → 輔助使用」權限（macOS 27 叫 Device Control and Data Access）。使用 Claude Desktop 或 Codex App 時，兩個權限都要給伺服器本身（由 MacControl.app 安裝時是 MacControlHelper.app）；在終端機裡使用時，則給終端機 App。macOS 可能要求重啟 Claude Code、Codex 或其宿主程式後權限才生效。
 
 伺服器需要在**已登入的 Mac 桌面工作階段**執行。CI 和某些沙盒環境沒有圖形顯示器，因此測試只驗證 MCP 協定和輸入檢查，不會實際點擊或錄影。螢幕截圖及錄影會把畫面內容交給代理；請先關閉你不想分享的私人視窗。
+
+MacControl App 也有本機截圖編輯器：按 **Control-Option-Command-5**，或從選單列選 **Capture Screenshot…**。可儲存或複製最終 PNG，也能複製本機 OCR 文字。第一次擷取時，MacControl.app 會要求自己的螢幕錄製權限，與 MCP 伺服器的權限分開。
 
 ## 操作方式
 

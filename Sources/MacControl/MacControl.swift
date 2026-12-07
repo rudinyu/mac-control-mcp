@@ -27,6 +27,12 @@ private struct CaptureSize {
     let windowFrame: CGRect?
 }
 
+private struct ScreenshotCapture {
+    let image: NSBitmapImageRep
+    let jpeg: Data
+    let info: [String: Any]
+}
+
 // The app parameter: a running app with a Dock icon, and what the tool does with it.
 private func appProperty(_ use: String) -> [String: Any] {
     ["type": "string", "description": "A running app with a Dock icon, by name or bundle ID, such as TextEdit. \(use)"]
@@ -357,6 +363,45 @@ private final class MacControlServer: MCPServer {
                 "annotations": readsOnly
             ],
             [
+                "name": "mac_screenshot_markup",
+                "description": "Capture a display as a PNG, add rectangles or arrows, cover private regions with opaque black pixels, and run local Apple Vision OCR on the final redacted image. Annotation points and redaction rectangles use normalized 0-to-1 coordinates from the image's top-left. Redactions cover every mark beneath them. Requires Screen Recording permission, and Accessibility permission when app is given.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "app": appProperty("It is brought to the front before capture. It is not brought to the front while the Screen Curtain is active."),
+                        "display": ["type": "integer", "minimum": 1, "description": "The index of a display in mac_status displays. Default 1, the main display."],
+                        "full_resolution": ["type": "boolean", "description": "Keep every pixel of a Retina display. Default false. Large PNG outputs may be refused."],
+                        "annotations": ["type": "array", "maxItems": ScreenshotMarkup.maximumShapes,
+                                        "description": "Optional rectangle or arrow marks. Each item has type, x1, y1, x2, y2, and optional color and line_width. Points are normalized to 0...1 from the top-left.",
+                                        "items": ["type": "object", "properties": [
+                                            "type": ["type": "string", "enum": ["rectangle", "arrow"], "description": "Draw an outlined rectangle or an arrow from point 1 to point 2."],
+                                            "x1": ["type": "number", "description": "Start point x, normalized from 0 at left to 1 at right."],
+                                            "y1": ["type": "number", "description": "Start point y, normalized from 0 at top to 1 at bottom."],
+                                            "x2": ["type": "number", "description": "End point x, normalized from 0 at left to 1 at right."],
+                                            "y2": ["type": "number", "description": "End point y, normalized from 0 at top to 1 at bottom."],
+                                            "color": ["type": "string", "enum": ["red", "orange", "yellow", "green", "blue", "white"], "description": "Stroke color. Default red."],
+                                            "line_width": ["type": "number", "minimum": 1, "maximum": 32, "description": "Stroke width in output pixels. Default 4."]
+                                        ], "required": ["type", "x1", "y1", "x2", "y2"], "additionalProperties": false]],
+                        "redactions": ["type": "array", "maxItems": ScreenshotMarkup.maximumShapes,
+                                       "description": "Optional opaque black rectangles. Each item has normalized x, y, width, and height from the image's top-left; every region must stay within 0...1.",
+                                       "items": ["type": "object", "properties": [
+                                           "x": ["type": "number", "description": "Left edge, normalized from 0 to 1."],
+                                           "y": ["type": "number", "description": "Top edge, normalized from 0 to 1."],
+                                           "width": ["type": "number", "description": "Positive width as a fraction of the image."],
+                                           "height": ["type": "number", "description": "Positive height as a fraction of the image."]
+                                       ], "required": ["x", "y", "width", "height"], "additionalProperties": false]],
+                        "ocr": ["type": "boolean", "description": "Run local Apple Vision OCR on the final rendered image after redactions. Default true."]
+                    ],
+                    "additionalProperties": false
+                ],
+                "outputSchema": output([
+                    "width": integer, "height": integer, "full_resolution": boolean, "display": integer,
+                    "front_app": optionalString, "changed_during_capture": boolean,
+                    "ocr": boolean, "recognized_text": ["type": "array", "items": string], "message": message
+                ], required: ["width", "height", "full_resolution", "display", "front_app", "ocr", "recognized_text", "message"]),
+                "annotations": ["readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false]
+            ],
+            [
                 "name": "mac_screenshot",
                 "description": "Capture the main display, or the display given by display. While the local Screen Curtain is active, the image leaves out the curtain and shows the desktop beneath it, and mouse input stays paused. The image is the size of the screen in points, the units of mac_window frames, and its x/y positions are the coordinates for mac_mouse until the next screenshot. Requires Screen Recording permission, and Accessibility permission when app is given.",
                 "inputSchema": [
@@ -648,6 +693,7 @@ private final class MacControlServer: MCPServer {
         case "mac_status": return toolResult(status())
         case "mac_curtain_status": return toolResult(curtainStatus())
         case "mac_screenshot": return try screenshot(args)
+        case "mac_screenshot_markup": return try screenshotMarkup(args)
         case "mac_request_screen_recording":
             let granted = CGRequestScreenCaptureAccess()
             return toolResult(["granted": granted, "message": granted ? "Screen Recording access is granted." : "Screen Recording access is not granted yet. Complete the macOS permission prompt. \(PermissionHint.screenRecording)"])
@@ -721,10 +767,58 @@ private final class MacControlServer: MCPServer {
     }
 
     private func screenshot(_ args: [String: Any]) throws -> [String: Any] {
+        let capture = try captureScreenshot(args, rememberForInput: true)
+        return toolResult(capture.info, images: [["type": "image", "data": capture.jpeg.base64EncodedString(), "mimeType": "image/jpeg"]])
+    }
+
+    private func screenshotMarkup(_ args: [String: Any]) throws -> [String: Any] {
+        let annotations = try parseMarkupAnnotations(args["annotations"])
+        let redactions = try parseMarkupRedactions(args["redactions"])
+        let recognizeText = try markupBoolean(args["ocr"], name: "ocr", defaultValue: true)
+        let capture: ScreenshotCapture = try {
+            guard try inputLock.lock(timeout: inputLockSeconds, cancellation: cancellation) else {
+                throw ToolFailure("Another mac-control server, started by another client, has been sending input for \(Int(inputLockSeconds)) seconds; nothing was captured. Try again.", .busy)
+            }
+            defer { inputLock.unlock() }
+            return try captureScreenshot(args, rememberForInput: false)
+        }()
+        guard let source = capture.image.cgImage else {
+            throw ToolFailure("The screenshot could not be read for annotation.", .internalError)
+        }
+        let rendered: ScreenshotMarkup.Rendered
+        do {
+            rendered = try ScreenshotMarkup.process(source: source, annotations: annotations, redactions: redactions,
+                                                    recognizeText: recognizeText)
+        } catch let error as ScreenshotMarkupError {
+            let kind: FailureKind
+            switch error {
+            case .tooManyShapes, .invalidPoint, .invalidRectangle, .invalidLineWidth, .imageTooLarge:
+                kind = .invalidArgs
+            case .renderFailed, .encodeFailed, .recognitionFailed(_):
+                kind = .internalError
+            }
+            throw ToolFailure(error.localizedDescription, kind)
+        }
+
+        var info = capture.info
+        info["width"] = rendered.width
+        info["height"] = rendered.height
+        info["ocr"] = recognizeText
+        info["recognized_text"] = rendered.recognizedText
+        info["message"] = recognizeText
+            ? "Returned a PNG with annotations and opaque black redactions. Apple Vision recognized text locally from the final redacted pixels."
+            : "Returned a PNG with annotations and opaque black redactions. Local OCR was not requested."
+        return toolResult(info, images: [["type": "image", "data": rendered.png.base64EncodedString(), "mimeType": "image/png"]])
+    }
+
+    private func captureScreenshot(_ args: [String: Any], rememberForInput: Bool) throws -> ScreenshotCapture {
         // Under the curtain the panels are left out of the image, so the curtain may be active; any other phase
         // has already been refused before the call got here.
         let curtain = curtainCheck().phase
-        guard curtain == .off || curtain == .active else { try requireCurtainOff("screenshots"); return [:] }
+        guard curtain == .off || curtain == .active else {
+            try requireCurtainOff("screenshots")
+            throw ToolFailure("Screenshots are paused while the local Screen Curtain is changing.", .setup)
+        }
         if let value = args["full_resolution"], !(value is Bool) { throw ToolFailure("full_resolution must be true or false.") }
         let fullResolution = args["full_resolution"] as? Bool ?? false
         let displays = displayList()
@@ -770,8 +864,10 @@ private final class MacControlServer: MCPServer {
         let (image, jpeg) = try fullResolution ? (captured, data) : scaled(captured, data, to: bounds.size)
         let after = trusted ? focusedApp() : nil
         let steady = after?.processIdentifier == focused?.processIdentifier && after.flatMap(windowFrame) == frame
-        lastCapture = CaptureSize(width: image.pixelsWide, height: image.pixelsHigh, displayBounds: bounds,
-                                  focusedPID: steady ? focused?.processIdentifier : nil, windowFrame: steady ? frame : nil)
+        if rememberForInput {
+            lastCapture = CaptureSize(width: image.pixelsWide, height: image.pixelsHigh, displayBounds: bounds,
+                                      focusedPID: steady ? focused?.processIdentifier : nil, windowFrame: steady ? frame : nil)
+        }
         let units = fullResolution ? "pixels" : "screen points"
         let name = chosen == display ? "Main display" : "Display \(index)"
         var description = "\(name) screenshot: \(image.pixelsWide) x \(image.pixelsHigh) \(units). Use these coordinates with mac_mouse."
@@ -784,7 +880,94 @@ private final class MacControlServer: MCPServer {
                                    "display": index, "front_app": focused?.localizedName ?? NSNull(), "message": description]
         // Only known with Accessibility permission.
         if trusted { info["changed_during_capture"] = !steady }
-        return toolResult(info, images: [["type": "image", "data": jpeg.base64EncodedString(), "mimeType": "image/jpeg"]])
+        return ScreenshotCapture(image: image, jpeg: jpeg, info: info)
+    }
+
+    private func parseMarkupAnnotations(_ raw: Any?) throws -> [ScreenshotMarkup.Annotation] {
+        guard let raw else { return [] }
+        guard let items = raw as? [Any] else { throw ToolFailure("annotations must be an array.") }
+        guard items.count <= ScreenshotMarkup.maximumShapes else {
+            throw ToolFailure("annotations can contain at most \(ScreenshotMarkup.maximumShapes) items.")
+        }
+        let accepted: Set<String> = ["type", "x1", "y1", "x2", "y2", "color", "line_width"]
+        return try items.enumerated().map { index, rawItem in
+            let prefix = "annotations[\(index)]"
+            guard let item = rawItem as? [String: Any] else {
+                throw ToolFailure("\(prefix) must be an object.")
+            }
+            let unknown = Set(item.keys).subtracting(accepted)
+            guard unknown.isEmpty else {
+                throw ToolFailure("\(prefix) does not take \(unknown.sorted().joined(separator: ", ")).")
+            }
+            guard let typeName = item["type"] as? String, let kind = ScreenshotMarkup.Kind(rawValue: typeName) else {
+                throw ToolFailure("\(prefix).type must be rectangle or arrow.")
+            }
+            let start = ScreenshotMarkup.Point(x: try markupNumber(item["x1"], name: "\(prefix).x1"),
+                                               y: try markupNumber(item["y1"], name: "\(prefix).y1"))
+            let end = ScreenshotMarkup.Point(x: try markupNumber(item["x2"], name: "\(prefix).x2"),
+                                             y: try markupNumber(item["y2"], name: "\(prefix).y2"))
+            guard [start.x, start.y, end.x, end.y].allSatisfy({ $0 >= 0 && $0 <= 1 }) else {
+                throw ToolFailure("\(prefix) points must stay inside the image, from 0 to 1.")
+            }
+            if start.x == end.x && start.y == end.y || (kind == .rectangle && (start.x == end.x || start.y == end.y)) {
+                throw ToolFailure("\(prefix) must have a visible width and height, or a nonzero arrow length.")
+            }
+            let colorName: String
+            if let rawColor = item["color"] {
+                guard let value = rawColor as? String else { throw ToolFailure("\(prefix).color must be text.") }
+                colorName = value
+            } else {
+                colorName = "red"
+            }
+            guard let color = ScreenshotMarkup.StrokeColor(rawValue: colorName) else {
+                throw ToolFailure("\(prefix).color must be red, orange, yellow, green, blue, or white.")
+            }
+            let lineWidth = try item["line_width"].map { try markupNumber($0, name: "\(prefix).line_width") } ?? 4
+            guard (1...32).contains(lineWidth) else { throw ToolFailure("\(prefix).line_width must be from 1 to 32 pixels.") }
+            return ScreenshotMarkup.Annotation(kind: kind, start: start, end: end, color: color, lineWidth: lineWidth)
+        }
+    }
+
+    private func parseMarkupRedactions(_ raw: Any?) throws -> [ScreenshotMarkup.UnitRect] {
+        guard let raw else { return [] }
+        guard let items = raw as? [Any] else { throw ToolFailure("redactions must be an array.") }
+        guard items.count <= ScreenshotMarkup.maximumShapes else {
+            throw ToolFailure("redactions can contain at most \(ScreenshotMarkup.maximumShapes) items.")
+        }
+        let accepted: Set<String> = ["x", "y", "width", "height"]
+        return try items.enumerated().map { index, rawItem in
+            let prefix = "redactions[\(index)]"
+            guard let item = rawItem as? [String: Any] else {
+                throw ToolFailure("\(prefix) must be an object.")
+            }
+            let unknown = Set(item.keys).subtracting(accepted)
+            guard unknown.isEmpty else {
+                throw ToolFailure("\(prefix) does not take \(unknown.sorted().joined(separator: ", ")).")
+            }
+            let x = try markupNumber(item["x"], name: "\(prefix).x")
+            let y = try markupNumber(item["y"], name: "\(prefix).y")
+            let width = try markupNumber(item["width"], name: "\(prefix).width")
+            let height = try markupNumber(item["height"], name: "\(prefix).height")
+            guard x >= 0, y >= 0, width > 0, height > 0, x + width <= 1, y + height <= 1 else {
+                throw ToolFailure("\(prefix) must have positive width and height and stay inside the image, from 0 to 1.")
+            }
+            return ScreenshotMarkup.UnitRect(x: x, y: y, width: width, height: height)
+        }
+    }
+
+    private func markupNumber(_ raw: Any?, name: String) throws -> Double {
+        guard let value = raw as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID(), value.doubleValue.isFinite else {
+            throw ToolFailure("\(name) must be a finite number.")
+        }
+        return value.doubleValue
+    }
+
+    private func markupBoolean(_ raw: Any?, name: String, defaultValue: Bool) throws -> Bool {
+        guard let raw else { return defaultValue }
+        guard let value = raw as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID() else {
+            throw ToolFailure("\(name) must be true or false.")
+        }
+        return value.boolValue
     }
 
     // Displays in use, main display first, then by position; a display that mirrors another is left out.

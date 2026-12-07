@@ -21,6 +21,9 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/tests/FailureTests.swift" \
   -o "$project_dir/.build/failure-tests"
 swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/Sources/MacControl/ScreenshotMarkup.swift" "$project_dir/tests/ScreenshotMarkupTests.swift" \
+  -o "$project_dir/.build/screenshot-markup-tests"
+swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/MacControl/SharedLock.swift" "$project_dir/Sources/MacControl/Failure.swift" \
   "$project_dir/Sources/Shared/JSON.swift" "$project_dir/Sources/Shared/Cancellation.swift" "$project_dir/tests/SharedLockTests.swift" \
   -o "$project_dir/.build/shared-lock-tests"
@@ -51,6 +54,7 @@ swiftc -module-cache-path "$cache" -parse-as-library \
 "$project_dir/.build/session-lock-tests"
 "$project_dir/.build/curtain-state-tests"
 "$project_dir/.build/failure-tests"
+"$project_dir/.build/screenshot-markup-tests"
 "$project_dir/.build/ref-registry-tests"
 "$project_dir/.build/shared-lock-tests"
 "$project_dir/.build/recording-script-tests"

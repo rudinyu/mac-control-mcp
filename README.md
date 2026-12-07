@@ -18,6 +18,7 @@ The repository also contains **mac-exec**, a separate MCP server that runs comma
 | `mac_curtain_status` | Reports the local Screen Curtain, which MacControl.app draws over every display (see [docs/USAGE.md](docs/USAGE.md#mac_curtain_status)) |
 | `mac_request_screen_recording` | Triggers the macOS Screen Recording permission prompt |
 | `mac_screenshot` | Captures the main display, or another one, and returns a JPEG to the model |
+| `mac_screenshot_markup` | Returns an annotated PNG with opaque redactions and local Apple Vision OCR |
 | `mac_ui_tree` | Reads Accessibility elements of the frontmost app, or of the app named by `app`, with password field values hidden |
 | `mac_find` | Searches an app's windows for elements by role and text, returning refs |
 | `mac_wait` | Waits until a matching element appears or goes away |
@@ -81,6 +82,8 @@ Only the two MCP configuration files are required; `CLAUDE.md` and `AGENTS.md` a
 3. Check that `mac-control` / `mac_control` is connected in the agent's MCP list, then call `mac_status` first.
 4. Describe the task to the agent, for example: "Use mac-control to read the current screen, open Finder, then record a 10-second video of it."
 
+To try this clone in a fresh terminal Codex CLI session without changing user-wide MCP settings, run `sh scripts/init-agents.sh`, then start `codex` from this repository's root. Trust the project when prompted; Codex will use the generated project-local `.codex/config.toml`.
+
 This configuration applies only to this project. To use the server in every project, add the same local stdio command to your user-level MCP configuration, and do not keep a duplicate entry with the same name.
 
 To use it in other projects, run these commands yourself, replacing the path with the location of your clone. They change each tool's user-level configuration; the project files are not changed for you:
@@ -97,6 +100,8 @@ The project build never runs the Claude CLI; the second command is only there if
 `mac_status` shows `screen_recording` and `accessibility`. If Screen Recording is not granted, call `mac_request_screen_recording` and allow it in the macOS prompt or in System Settings > Privacy & Security > Screen & System Audio Recording. Keyboard, mouse, and Accessibility elements need System Settings > Privacy & Security > Accessibility (Device Control and Data Access on macOS 27). With Claude Desktop or the Codex app, grant both to the server itself (MacControlHelper.app when installed by MacControl.app); with a terminal client, grant them to the terminal app. macOS may require restarting Claude Code, Codex, or their host app before the permission takes effect.
 
 The server must run in a **logged-in Mac desktop session**. CI and some sandboxes have no graphical display, so the tests check only the MCP protocol and input validation and never click or record. Screenshots and recordings hand screen contents to the agent, so close private windows you do not want to share first.
+
+The MacControl app also has a local screenshot editor: press **Control-Option-Command-5** or choose **Capture Screenshot…** from the menu bar. It saves or copies the final PNG and can copy local OCR text. The first capture asks for Screen Recording permission for MacControl.app itself, separate from the MCP server's permission.
 
 ## Usage
 

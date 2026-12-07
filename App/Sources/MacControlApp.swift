@@ -33,6 +33,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.terminate(nil)
             return
         }
+        Task { @MainActor in ScreenshotEditorModel.shared.installGlobalShortcut() }
         let center = NotificationCenter.default
         // Only the setup window brings back the Dock icon; the menu bar menu and alerts are windows too.
         center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { notification in
@@ -115,6 +116,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 private struct MenuContent: View {
     @ObservedObject var model: SetupModel
     @ObservedObject private var curtain = CurtainCoordinator.shared
+    @ObservedObject private var screenshot = ScreenshotEditorModel.shared
     @Environment(\.openWindow) private var openWindow
     let delegate: AppDelegate
 
@@ -123,6 +125,14 @@ private struct MenuContent: View {
         Divider()
         Button("Open MacControl…") { open() }
             .keyboardShortcut("o")
+        Button("Capture Screenshot…") { screenshot.capture() }
+            .keyboardShortcut("5", modifiers: [.control, .option, .command])
+            .disabled(screenshot.isCapturing || screenshot.isProcessing || screenshot.draft != nil)
+        if screenshot.shortcutRegistered {
+            Text(verbatim: ScreenshotEditorModel.shortcutLabel)
+        } else {
+            Text("Global shortcut unavailable. Use Capture Screenshot… from this menu.")
+        }
         Button("Check Now") { Task { await model.refresh(); await model.checkForUpdate(force: true) } }
             .disabled(model.busy)
         if let update = model.availableUpdate {
