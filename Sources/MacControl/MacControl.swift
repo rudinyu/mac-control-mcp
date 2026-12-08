@@ -700,10 +700,10 @@ private final class MacControlServer: MCPServer {
         case "mac_screenshot": return try screenshot(args)
         case "mac_screenshot_markup": return try screenshotMarkup(args)
         case "mac_request_screen_recording":
-            let granted = CGRequestScreenCaptureAccess()
-            // Keep the existing immediate response while asking through the API used for actual captures.
-            Task.detached { await requestScreenRecordingAccessWithScreenCaptureKit() }
-            return toolResult(["granted": granted, "message": granted ? "Screen Recording access is granted." : "Screen Recording access is not granted yet. Complete the macOS permission prompt. \(PermissionHint.screenRecording)"])
+            // Keep the response immediate; report access only after the ScreenCaptureKit probe succeeds.
+            _ = startScreenRecordingAccessProbe()
+            let granted = screenRecordingProbeState.hasSucceeded
+            return toolResult(["granted": granted, "message": granted ? "Screen Recording access is granted." : "Screen Recording access has not yet been confirmed by ScreenCaptureKit. Complete the macOS permission prompt if shown. \(PermissionHint.screenRecording)"])
         case "mac_ui_tree": return toolResult(try uiTree(args))
         case "mac_ax_action": return toolResult(try axAction(args).report)
         case "mac_find": return toolResult(try find(args))
@@ -2939,8 +2939,50 @@ enum PermissionHint {
 
 // Use the same ScreenCaptureKit authorization path as screenshots so macOS can associate the request
 // with the app identity of this process.
-private func requestScreenRecordingAccessWithScreenCaptureKit() async {
-    _ = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+private final class ScreenRecordingProbeState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var generation: UInt64 = 0
+    private var succeeded = false
+
+    var hasSucceeded: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return succeeded
+    }
+
+    func begin() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        generation &+= 1
+        succeeded = false
+        return generation
+    }
+
+    func finish(_ succeeded: Bool, generation requestGeneration: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        if generation == requestGeneration { self.succeeded = succeeded }
+    }
+}
+
+private let screenRecordingProbeState = ScreenRecordingProbeState()
+
+private func requestScreenRecordingAccessWithScreenCaptureKit() async -> Bool {
+    do {
+        _ = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        return true
+    } catch {
+        return false
+    }
+}
+
+private func startScreenRecordingAccessProbe() -> Task<Bool, Never> {
+    let generation = screenRecordingProbeState.begin()
+    return Task.detached {
+        let succeeded = await requestScreenRecordingAccessWithScreenCaptureKit()
+        screenRecordingProbeState.finish(succeeded, generation: generation)
+        return succeeded
+    }
 }
 
 @main
@@ -2954,8 +2996,7 @@ private enum Main {
     }
 
     private static func requestScreenRecordingAccess() async {
-        _ = CGRequestScreenCaptureAccess()
-        await requestScreenRecordingAccessWithScreenCaptureKit()
+        _ = await startScreenRecordingAccessProbe().value
     }
 
     static func main() async {
@@ -2979,8 +3020,7 @@ private enum Main {
         default:
             // Ask on normal MCP startup so a desktop client can use screen tools immediately.
             if isMacControlHelperApp, !CGPreflightScreenCaptureAccess() {
-                _ = CGRequestScreenCaptureAccess()
-                Task.detached { await requestScreenRecordingAccessWithScreenCaptureKit() }
+                _ = startScreenRecordingAccessProbe()
             }
             // A client that quits closes standard input or sends one of these signals. Either way the running
             // recording is stopped rather than left to run on.
