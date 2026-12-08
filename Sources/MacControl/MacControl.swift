@@ -701,6 +701,8 @@ private final class MacControlServer: MCPServer {
         case "mac_screenshot_markup": return try screenshotMarkup(args)
         case "mac_request_screen_recording":
             let granted = CGRequestScreenCaptureAccess()
+            // Keep the existing immediate response while asking through the API used for actual captures.
+            Task.detached { await requestScreenRecordingAccessWithScreenCaptureKit() }
             return toolResult(["granted": granted, "message": granted ? "Screen Recording access is granted." : "Screen Recording access is not granted yet. Complete the macOS permission prompt. \(PermissionHint.screenRecording)"])
         case "mac_ui_tree": return toolResult(try uiTree(args))
         case "mac_ax_action": return toolResult(try axAction(args).report)
@@ -2935,6 +2937,12 @@ enum PermissionHint {
     static let screenRecording = "\(grantee), in System Settings > Privacy & Security > Screen & System Audio Recording. Then quit and reopen that app."
 }
 
+// Use the same ScreenCaptureKit authorization path as screenshots so macOS can associate the request
+// with the app identity of this process.
+private func requestScreenRecordingAccessWithScreenCaptureKit() async {
+    _ = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+}
+
 @main
 private enum Main {
     // Only the packaged helper owns this bundle ID. Source and command-line builds must leave
@@ -2945,7 +2953,12 @@ private enum Main {
             && bundle.bundleIdentifier == "tw.com.eaman.MacControl.control"
     }
 
-    static func main() {
+    private static func requestScreenRecordingAccess() async {
+        _ = CGRequestScreenCaptureAccess()
+        await requestScreenRecordingAccessWithScreenCaptureKit()
+    }
+
+    static func main() async {
         let arguments = Array(CommandLine.arguments.dropFirst())
         switch arguments.first {
         // MacControl.app starts the helper app with these through Launch Services, so macOS treats the
@@ -2954,12 +2967,10 @@ private enum Main {
             // Shows the macOS prompts and adds "MacControlHelper" to both lists, ready to be turned on.
             let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
             _ = AXIsProcessTrustedWithOptions(options)
-            _ = CGRequestScreenCaptureAccess()
-            Thread.sleep(forTimeInterval: 1)
+            await requestScreenRecordingAccess()
         case "--request-screen-recording":
             // Used by MacControl's explicit Screen Recording action; do not request Accessibility here.
-            _ = CGRequestScreenCaptureAccess()
-            Thread.sleep(forTimeInterval: 1)
+            await requestScreenRecordingAccess()
         case "--check-permissions":
             guard arguments.count == 2 else { exit(2) }
             let result = ["accessibility": AXIsProcessTrusted(), "screen_recording": CGPreflightScreenCaptureAccess()]
@@ -2969,6 +2980,7 @@ private enum Main {
             // Ask on normal MCP startup so a desktop client can use screen tools immediately.
             if isMacControlHelperApp, !CGPreflightScreenCaptureAccess() {
                 _ = CGRequestScreenCaptureAccess()
+                Task.detached { await requestScreenRecordingAccessWithScreenCaptureKit() }
             }
             // A client that quits closes standard input or sends one of these signals. Either way the running
             // recording is stopped rather than left to run on.
