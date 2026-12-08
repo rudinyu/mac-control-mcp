@@ -2937,6 +2937,14 @@ enum PermissionHint {
 
 @main
 private enum Main {
+    // Only the packaged helper owns this bundle ID. Source and command-line builds must leave
+    // Screen Recording attributed to the app that launched them, usually the user's terminal.
+    private static var isMacControlHelperApp: Bool {
+        let bundle = Bundle.main
+        return bundle.bundleURL.pathExtension == "app"
+            && bundle.bundleIdentifier == "tw.com.eaman.MacControl.control"
+    }
+
     static func main() {
         let arguments = Array(CommandLine.arguments.dropFirst())
         switch arguments.first {
@@ -2954,6 +2962,10 @@ private enum Main {
             guard let data = try? JSONSerialization.data(withJSONObject: result),
                   (try? data.write(to: URL(fileURLWithPath: arguments[1]), options: .atomic)) != nil else { exit(1) }
         default:
+            // Ask on normal MCP startup so a desktop client can use screen tools immediately.
+            if isMacControlHelperApp, !CGPreflightScreenCaptureAccess() {
+                _ = CGRequestScreenCaptureAccess()
+            }
             // A client that quits closes standard input or sends one of these signals. Either way the running
             // recording is stopped rather than left to run on.
             // A write to a client that has gone fails instead of ending the server before it can stop it.
