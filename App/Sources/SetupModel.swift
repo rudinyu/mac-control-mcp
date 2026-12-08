@@ -116,6 +116,7 @@ final class SetupModel: ObservableObject {
     // Desktop 2026-10: it starts servers through Claude.app/Contents/Helpers/disclaimer, and mac_status
     // there reports the helper's permissions. The Codex app is assumed to behave the same.
     @Published var helperPermissions: HelperPermissions?
+    @Published var helperScreenRecordingRequestAttempted = false
     // Clients still running mac-control or mac-exec from before MacControl was updated.
     @Published var oldServers = RunningServers.Old(clients: [], unknown: 0)
     var oldServersMessage: String? {
@@ -141,10 +142,12 @@ final class SetupModel: ObservableObject {
     }
 
     // The helper is started through Launch Services, so macOS checks the helper itself rather than MacControl.
-    private func runHelper(_ arguments: [String], timeout: TimeInterval) async -> Bool {
+    private func runHelper(_ arguments: [String], timeout: TimeInterval, background: Bool = true) async -> Bool {
+        var openArguments = ["-W", "-n"]
+        if background { openArguments.append("-g") }
+        openArguments += [paths.controlHelperApp.path, "--args"] + arguments
         guard FileManager.default.fileExists(atPath: paths.controlServer.path),
-              let result = try? await Installer.run("/usr/bin/open", ["-W", "-n", "-g", paths.controlHelperApp.path, "--args"] + arguments,
-                                                    timeout: timeout) else { return false }
+              let result = try? await Installer.run("/usr/bin/open", openArguments, timeout: timeout) else { return false }
         return result.exitCode == 0
     }
 
@@ -182,8 +185,30 @@ final class SetupModel: ObservableObject {
         }
         note(String(localized: "Asking macOS for permissions for MacControlHelper…"))
         // Only a request that ran counts, so Set Up tries again after a failure. Remove clears this setting.
-        if await runHelper(["--request-permissions"], timeout: 60) { defaults.set(true, forKey: "askedForHelperPermissions") }
+        if await runHelper(["--request-permissions"], timeout: 60, background: false) { defaults.set(true, forKey: "askedForHelperPermissions") }
         await checkHelperPermissions()
+    }
+
+    // External desktop MCP hosts may run the installed helper without being listed as a built-in client.
+    // Keep this action Screen Recording-only so it does not repeat a working Accessibility permission flow.
+    func requestHelperScreenRecording() async {
+        guard !busy, helperPermissions?.screenRecording != true else { return }
+        busy = true
+        defer { busy = false }
+        note(String(localized: "Asking macOS for Screen Recording access for MacControlHelper…"))
+        // Let Launch Services foreground the helper for this explicit user action; do not use `open -g`.
+        let helperLaunchFinished = await runHelper(["--request-screen-recording"], timeout: 60, background: false)
+        await checkHelperPermissions()
+        helperScreenRecordingRequestAttempted = helperLaunchFinished
+        if helperPermissions?.screenRecording != true {
+            openPrivacyPane("Privacy_ScreenCapture")
+        }
+    }
+
+    var helperAppPath: String { paths.controlHelperApp.path }
+
+    func revealHelperApp() {
+        reveal(paths.controlHelperApp)
     }
 
     // A newer release on GitHub, if any. Only the public release list is read; nothing is sent about this Mac.

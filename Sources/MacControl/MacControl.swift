@@ -2956,6 +2956,10 @@ private enum Main {
             _ = AXIsProcessTrustedWithOptions(options)
             _ = CGRequestScreenCaptureAccess()
             Thread.sleep(forTimeInterval: 1)
+        case "--request-screen-recording":
+            // Used by MacControl's explicit Screen Recording action; do not request Accessibility here.
+            _ = CGRequestScreenCaptureAccess()
+            Thread.sleep(forTimeInterval: 1)
         case "--check-permissions":
             guard arguments.count == 2 else { exit(2) }
             let result = ["accessibility": AXIsProcessTrusted(), "screen_recording": CGPreflightScreenCaptureAccess()]

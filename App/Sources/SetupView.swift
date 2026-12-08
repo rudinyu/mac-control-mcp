@@ -365,6 +365,7 @@ struct SetupView: View {
                 }
                 .accessibilityElement(children: .contain)
             }
+            helperScreenRecordingRow
             let terminalClients = model.enabledClients.filter { $0 != .claudeDesktop }
             if !terminalClients.isEmpty {
                 // MacControl cannot read a terminal app's permissions, so this row is information, not a to-do.
@@ -393,6 +394,52 @@ struct SetupView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var helperScreenRecordingRow: some View {
+        let granted = model.helperPermissions?.screenRecording == true
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Image(systemName: granted ? "checkmark.circle.fill" : "hand.raised.fill")
+                    .foregroundStyle(granted ? .green : .blue).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("For other desktop MCP hosts").font(.headline)
+                    Text("Desktop MCP apps such as AgentBridge use MacControlHelper for Screen & System Audio Recording. Terminal clients use the terminal app's own permissions.")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Label("Screen & System Audio Recording", systemImage: granted ? "checkmark" : "xmark")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+            }
+            if !granted, !model.helperScreenRecordingRequestAttempted {
+                Text("Request Screen Recording to ask macOS to add MacControlHelper to this permission list. Then turn on its switch in System Settings.")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            if !granted, model.helperScreenRecordingRequestAttempted {
+                Text("macOS still requires you to turn on the switch yourself. If MacControlHelper is still missing after the request, click +, press ⌘⇧G, and paste this path:")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Text(model.helperAppPath)
+                    .font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            HStack {
+                if !granted {
+                    Button("Request Screen Recording") { Task { await model.requestHelperScreenRecording() } }
+                        .disabled(model.busy)
+                }
+                Button("Open Screen & System Audio Recording Settings…") {
+                    model.openPrivacyPane("Privacy_ScreenCapture")
+                }
+                if !granted, model.helperScreenRecordingRequestAttempted {
+                    Menu("Helper Location") {
+                        Button("Copy Helper Path") { model.copyToPasteboard(model.helperAppPath) }
+                        Button("Show Helper in Finder") { model.revealHelperApp() }
+                    }
+                }
+            }
+            .controlSize(.small)
+        }
+        .padding(.vertical, 4)
+        .accessibilityElement(children: .contain)
     }
 
     private var help: some View {
