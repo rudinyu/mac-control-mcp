@@ -1,4 +1,5 @@
 import AppKit
+import CoreGraphics
 import Foundation
 import ServiceManagement
 
@@ -117,6 +118,7 @@ final class SetupModel: ObservableObject {
     // there reports the helper's permissions. The Codex app is assumed to behave the same.
     @Published var helperPermissions: HelperPermissions?
     @Published var helperScreenRecordingRequestAttempted = false
+    @Published var macControlScreenRecordingRequestAttempted = false
     // Clients still running mac-control or mac-exec from before MacControl was updated.
     @Published var oldServers = RunningServers.Old(clients: [], unknown: 0)
     var oldServersMessage: String? {
@@ -189,10 +191,17 @@ final class SetupModel: ObservableObject {
         await checkHelperPermissions()
     }
 
+    // MacControl uses Screen Recording for its screenshot editor, so request access in this app's TCC identity.
+    func requestMacControlScreenRecording() {
+        note(String(localized: "Asking macOS for Screen Recording access for MacControl…"))
+        _ = CGRequestScreenCaptureAccess()
+        macControlScreenRecordingRequestAttempted = true
+    }
+
     // External desktop MCP hosts may run the installed helper without being listed as a built-in client.
     // Keep this action Screen Recording-only so it does not repeat a working Accessibility permission flow.
     func requestHelperScreenRecording() async {
-        guard !busy, helperPermissions?.screenRecording != true else { return }
+        guard !busy else { return }
         busy = true
         defer { busy = false }
         note(String(localized: "Asking macOS for Screen Recording access for MacControlHelper…"))
@@ -200,12 +209,8 @@ final class SetupModel: ObservableObject {
         let helperLaunchFinished = await runHelper(["--request-screen-recording"], timeout: 60, background: false)
         await checkHelperPermissions()
         helperScreenRecordingRequestAttempted = helperLaunchFinished
-        if helperPermissions?.screenRecording != true {
-            openPrivacyPane("Privacy_ScreenCapture")
-        }
+        if helperLaunchFinished { openPrivacyPane("Privacy_ScreenCapture") }
     }
-
-    var helperAppPath: String { paths.controlHelperApp.path }
 
     func revealHelperApp() {
         reveal(paths.controlHelperApp)

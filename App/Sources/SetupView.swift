@@ -398,42 +398,41 @@ struct SetupView: View {
 
     private var helperScreenRecordingRow: some View {
         let granted = model.helperPermissions?.screenRecording == true
+        let macControlRequestAttempted = model.macControlScreenRecordingRequestAttempted
+        let helperRequestAttempted = model.helperScreenRecordingRequestAttempted
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Image(systemName: granted ? "checkmark.circle.fill" : "hand.raised.fill")
                     .foregroundStyle(granted ? .green : .blue).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("For other desktop MCP hosts").font(.headline)
-                    Text("Desktop MCP apps such as AgentBridge use MacControlHelper for Screen & System Audio Recording. Terminal clients use the terminal app's own permissions.")
+                    Text("For Capture Screenshot and desktop MCP hosts").font(.headline)
+                    Text("MacControl.app uses Screen & System Audio Recording for Capture Screenshot. Desktop MCP apps use MacControlHelper.app for capture; terminal clients use the terminal app's permissions. Turn on each app's switch in System Settings.")
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    Label("Screen & System Audio Recording", systemImage: granted ? "checkmark" : "xmark")
+                    Label("MacControlHelper capture preflight status", systemImage: granted ? "checkmark" : "xmark")
                         .font(.callout).foregroundStyle(.secondary)
                 }
             }
-            if !granted, !model.helperScreenRecordingRequestAttempted {
-                Text("Request Screen Recording to ask macOS to add MacControlHelper to this permission list. Then turn on its switch in System Settings.")
+            if macControlRequestAttempted, !helperRequestAttempted {
+                Text("Finish the MacControl.app permission prompt and turn on its switch in System Settings before pressing Continue to request MacControlHelper.app.")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
-            if !granted, model.helperScreenRecordingRequestAttempted {
-                Text("macOS still requires you to turn on the switch yourself. If MacControlHelper is still missing after the request, click +, press ⌘⇧G, and paste this path:")
+            if helperRequestAttempted {
+                Text("Confirm MacControl.app and MacControlHelper.app both appear in Screen & System Audio Recording in System Settings, and turn on both switches. If MacControlHelper.app is missing, click + below the list in System Settings, browse through Applications, MacControl.app, Contents, and Helpers, then select MacControlHelper.app. Use Show Helper in Finder to help locate it.")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                Text(model.helperAppPath)
-                    .font(.system(.caption, design: .monospaced)).textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
             }
             HStack {
-                if !granted {
-                    Button("Request Screen Recording") { Task { await model.requestHelperScreenRecording() } }
+                if !macControlRequestAttempted {
+                    Button("Request MacControl Screen Recording") { model.requestMacControlScreenRecording() }
+                        .disabled(model.busy)
+                } else if !helperRequestAttempted {
+                    Button("Continue to Request MacControlHelper Screen Recording") { Task { await model.requestHelperScreenRecording() } }
                         .disabled(model.busy)
                 }
                 Button("Open Screen & System Audio Recording Settings…") {
                     model.openPrivacyPane("Privacy_ScreenCapture")
                 }
-                if !granted, model.helperScreenRecordingRequestAttempted {
-                    Menu("Helper Location") {
-                        Button("Copy Helper Path") { model.copyToPasteboard(model.helperAppPath) }
-                        Button("Show Helper in Finder") { model.revealHelperApp() }
-                    }
+                if helperRequestAttempted {
+                    Button("Show Helper in Finder") { model.revealHelperApp() }
                 }
             }
             .controlSize(.small)
