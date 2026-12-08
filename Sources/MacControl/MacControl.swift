@@ -2937,8 +2937,8 @@ enum PermissionHint {
     static let screenRecording = "\(grantee), in System Settings > Privacy & Security > Screen & System Audio Recording. Then quit and reopen that app."
 }
 
-// Use the same ScreenCaptureKit authorization path as screenshots so macOS can associate the request
-// with the app identity of this process.
+// Enumerating shareable content can succeed without Screen Recording permission. Request access through
+// the actual screenshot operation, but keep only a one-pixel image long enough to verify the result.
 private final class ScreenRecordingProbeState: @unchecked Sendable {
     private let lock = NSLock()
     private var generation: UInt64 = 0
@@ -2969,8 +2969,15 @@ private let screenRecordingProbeState = ScreenRecordingProbeState()
 
 private func requestScreenRecordingAccessWithScreenCaptureKit() async -> Bool {
     do {
-        _ = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        return true
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        guard let display = content.displays.first else { return false }
+        let configuration = SCStreamConfiguration()
+        configuration.width = 1
+        configuration.height = 1
+        configuration.showsCursor = false
+        let image = try await SCScreenshotManager.captureImage(
+            contentFilter: SCContentFilter(display: display, excludingWindows: []), configuration: configuration)
+        return image.width > 0 && image.height > 0 && CGPreflightScreenCaptureAccess()
     } catch {
         return false
     }
