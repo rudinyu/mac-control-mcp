@@ -43,7 +43,7 @@ universal() {
 version_source=$(sh "$project_dir/scripts/write-version.sh" "$out/obj")
 universal mac-control-mcp "$project_dir"/Sources/MacControl/*.swift "$project_dir"/Sources/Shared/*.swift "$version_source"
 universal mac-exec-mcp "$project_dir"/Sources/MacExec/*.swift "$project_dir"/Sources/Shared/*.swift "$version_source"
-universal mac-control-browser-host "$project_dir"/Sources/BrowserHost/*.swift "$project_dir/Sources/Shared/BrowserNativeWire.swift"
+universal mac-control-browser-host "$project_dir"/Sources/BrowserHost/*.swift "$project_dir/Sources/Shared/BrowserNativeWire.swift" "$project_dir/Sources/Shared/Cancellation.swift"
 . "$project_dir/scripts/sources.sh"
 (
   set -- "$project_dir"/App/Sources/*.swift

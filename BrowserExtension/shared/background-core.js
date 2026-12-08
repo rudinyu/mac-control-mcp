@@ -8,8 +8,22 @@
   };
   const browserName = globalThis.MACCONTROL_BROWSER || (globalThis.browser ? "firefox" : "chrome");
   let nativePort = null;
+  let nativeReady = false;
+  let connectionState = "disconnected";
+  let connectionMessage = "MacControl is not connected.";
+  let connectingPromise = null;
   let reconnectTimer = null;
   let safariPolling = false;
+
+  function setStatus(state, message) {
+    connectionState = state;
+    connectionMessage = message;
+    return status();
+  }
+
+  function status() {
+    return { state: connectionState, connected: connectionState === "connected", message: connectionMessage };
+  }
 
   function call(owner, method, ...args) {
     if (globalThis.browser) return owner[method](...args);
@@ -29,6 +43,15 @@
     } catch { return null; }
   }
 
+  function redactURL(rawURL) {
+    try {
+      const url = new URL(rawURL);
+      url.search = "";
+      url.hash = "";
+      return url.href;
+    } catch { return ""; }
+  }
+
   async function hasSitePermission(url) {
     const pattern = originPattern(url);
     if (!pattern) return false;
@@ -36,33 +59,81 @@
   }
 
   function connect() {
-    if (browserName === "safari") { ensureConnected(); return true; }
-    if (nativePort) return true;
-    if (!api.permissions) return false;
-    nativePort = api.runtime.connectNative(hostNames[browserName]);
-    nativePort.postMessage({ type: "hello", browser: browserName });
-    nativePort.onMessage.addListener(message => {
-      if (message && message.type === "ready") return;
-      handle(message).then(response => nativePort?.postMessage(response)).catch(error => {
-        nativePort?.postMessage({ request_id: message?.request_id, ok: false, delivered: false,
-          user_action_required: false, message: String(error?.message || error) });
-      });
-    });
-    nativePort.onDisconnect.addListener(() => {
+    if (browserName === "safari") return ensureConnected();
+    if (nativeReady) return Promise.resolve(status());
+    if (connectingPromise) return connectingPromise;
+    if (!api.permissions) return Promise.resolve(setStatus("disconnected", "Browser permissions are unavailable."));
+    setStatus("connecting", "Waiting for the MacControl native host handshake.");
+    try {
+      const port = api.runtime.connectNative(hostNames[browserName]);
+      nativePort = port;
+      nativeReady = false;
+      connectingPromise = new Promise(resolve => {
+        let settled = false;
+        const finish = (state, message) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(handshakeTimer);
+          resolve(setStatus(state, message));
+        };
+        const handshakeTimer = setTimeout(() => {
+          if (nativePort === port && !nativeReady) {
+            finish("disconnected", "MacControl did not complete the native host handshake. Start MacControl and retry.");
+            port.disconnect();
+          }
+        }, 5000);
+        port.onMessage.addListener(message => {
+          if (!nativeReady) {
+            if (message?.type === "ready" && message.browser === browserName) {
+              nativeReady = true;
+              finish("connected", "MacControl is connected.");
+            }
+            return;
+          }
+          handle(message).then(response => {
+            if (nativePort === port && nativeReady) port.postMessage(response);
+          }).catch(error => {
+            if (nativePort === port && nativeReady) port.postMessage({ request_id: message?.request_id,
+              ok: false, delivered: false, user_action_required: false, message: String(error?.message || error) });
+          });
+        });
+        port.onDisconnect.addListener(() => {
+          const detail = api.runtime.lastError?.message;
+          if (nativePort === port) {
+            nativePort = null;
+            nativeReady = false;
+            setStatus("disconnected", detail ? `MacControl disconnected: ${detail}` : "MacControl disconnected.");
+            if (reconnectTimer) clearTimeout(reconnectTimer);
+            reconnectTimer = setTimeout(() => { reconnectTimer = null; ensureConnected(); }, 2000);
+          }
+          finish("disconnected", detail ? `MacControl native host handshake failed: ${detail}` :
+            "MacControl disconnected before completing the native host handshake.");
+        });
+        try { port.postMessage({ type: "hello", browser: browserName }); }
+        catch (error) { finish("disconnected", `Could not start the MacControl handshake: ${String(error?.message || error)}`); }
+      }).finally(() => { connectingPromise = null; });
+      return connectingPromise;
+    } catch (error) {
       nativePort = null;
-      if (reconnectTimer) clearTimeout(reconnectTimer);
-      reconnectTimer = setTimeout(() => { reconnectTimer = null; ensureConnected(); }, 2000);
-    });
-    return true;
+      nativeReady = false;
+      connectingPromise = null;
+      return Promise.resolve(setStatus("disconnected", `Could not connect to the MacControl native host: ${String(error?.message || error)}`));
+    }
   }
 
   async function ensureConnected() {
     try {
-      if (await call(api.permissions, "contains", { permissions: ["nativeMessaging"] })) {
-        if (browserName === "safari") startSafariPoller(); else connect();
+      if (!await call(api.permissions, "contains", { permissions: ["nativeMessaging"] })) {
+        return setStatus("permission_required", "Grant the native messaging permission from the extension popup.");
       }
-      return Boolean(nativePort);
-    } catch { return false; }
+      if (browserName === "safari") {
+        startSafariPoller();
+        return status();
+      }
+      return await connect();
+    } catch (error) {
+      return setStatus("disconnected", `Could not check the MacControl connection: ${String(error?.message || error)}`);
+    }
   }
 
   async function safariCall(message) {
@@ -72,15 +143,23 @@
   function startSafariPoller() {
     if (safariPolling || browserName !== "safari") return;
     safariPolling = true;
+    setStatus("connecting", "Waiting for the Safari extension to reach MacControl.");
     (async () => {
       while (safariPolling) {
         try {
           const incoming = await safariCall({ type: "poll" });
+          if (incoming?.type === "idle" || incoming?.type === "request") {
+            setStatus("connected", "Safari is connected to MacControl.");
+          } else if (incoming?.type === "error") {
+            setStatus("disconnected", incoming.message || "Safari could not reach MacControl.");
+            await new Promise(resolve => setTimeout(resolve, 1500));
+          }
           if (incoming?.type === "request" && typeof incoming.request_id === "string") {
             const response = await handle({ ...incoming.payload, request_id: incoming.request_id });
             await safariCall({ type: "response", request_id: incoming.request_id, result: response });
           }
-        } catch {
+        } catch (error) {
+          setStatus("disconnected", `Safari could not reach MacControl: ${String(error?.message || error)}`);
           await new Promise(resolve => setTimeout(resolve, 1500));
         }
       }
@@ -112,7 +191,7 @@
         for (const tab of tabs) {
           if (!Number.isInteger(tab.id)) continue;
           const authorized = await hasSitePermission(tab.url || "");
-          if (authorized) visible.push({ tab_id: tab.id, authorized: true, url: tab.url, title: tab.title || "" });
+          if (authorized) visible.push({ tab_id: tab.id, authorized: true, url: redactURL(tab.url || ""), title: tab.title || "" });
           else {
             denied = true;
             visible.push({ tab_id: tab.id, authorized: false, permission_needed: true });
@@ -129,7 +208,7 @@
       }
       if (request.command === "snapshot") {
         const result = await pageMessage(request.tab_id, { command: "snapshot", max_items: request.max_items });
-        return { ...base, ...result, ok: true, tab_id: request.tab_id, url: tab.url || "", title: tab.title || "" };
+        return { ...base, ...result, ok: true, tab_id: request.tab_id, url: redactURL(tab.url || ""), title: tab.title || "" };
       }
       if (request.command === "action") {
         const result = await pageMessage(request.tab_id, { command: "action", ref: request.ref,
@@ -144,10 +223,10 @@
 
   api.runtime.onMessage.addListener(message => {
     if (message?.kind === "maccontrol-connect") return ensureConnected();
-    if (message?.kind === "maccontrol-status") return Promise.resolve({ connected: Boolean(nativePort) });
+    if (message?.kind === "maccontrol-status") return Promise.resolve(status());
     return undefined;
   });
   api.runtime.onStartup?.addListener(() => { ensureConnected(); });
   api.runtime.onInstalled?.addListener(() => { ensureConnected(); });
-  globalThis.MacControlBrowser = { connect, ensureConnected };
+  globalThis.MacControlBrowser = { connect, ensureConnected, status };
 })();

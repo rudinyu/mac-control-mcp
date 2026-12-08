@@ -33,8 +33,9 @@ button.addEventListener("click", async () => {
     const granted = await call(api.permissions, "request", { permissions: ["nativeMessaging"], origins: [pattern] });
     if (!granted) throw new Error("Permission was not granted.");
     const connection = await call(api.runtime, "sendMessage", { kind: "maccontrol-connect" });
-    status.textContent = connection?.connected ? "Site permission granted; MacControl connected." :
-      "Site permission granted. Keep this extension enabled; the native host will connect when MacControl starts.";
+    if (connection?.connected) status.textContent = "Site permission granted; MacControl connected.";
+    else if (connection?.state === "connecting") status.textContent = `Site permission granted. ${connection.message}`;
+    else status.textContent = `Site permission granted. ${connection?.message || "MacControl is not connected yet."}`;
   } catch (error) {
     status.textContent = `Setup needs your attention: ${error.message}`;
   } finally {

@@ -5,6 +5,8 @@ import Foundation
 enum BrowserNativeWire {
     static let maximumMessageBytes = 1_000_000
     static let safariAppGroup = "group.tw.com.eaman.MacControlBrowser"
+    static let activeOwnerErrorCode = 3
+    private static let proxyBrowsers: Set<String> = ["chrome", "firefox", "safari"]
 
     static var socketPath: String {
         cachesDirectory.appendingPathComponent("MacControl/BrowserBridge/native.sock").path
@@ -57,28 +59,12 @@ enum BrowserNativeWire {
 
     static func bindAndListen(at path: String) throws -> Int32 {
         try prepareSocketDirectory(for: path)
-        var existing = stat()
-        if lstat(path, &existing) == 0 {
-            guard (existing.st_mode & S_IFMT) == S_IFSOCK, existing.st_uid == getuid() else {
-                throw NSError(domain: "MacControlBrowser", code: 2,
-                              userInfo: [NSLocalizedDescriptionKey: "A non-owned file blocks the browser bridge socket."])
-            }
-            let probe = socket(AF_UNIX, SOCK_STREAM, 0)
-            if probe >= 0 {
-                var address = try addressForSocket(path)
-                let connected = withUnsafePointer(to: &address) { pointer in
-                    pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                        Darwin.connect(probe, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
-                    }
-                }
-                close(probe)
-                if connected == 0 {
-                    throw NSError(domain: "MacControlBrowser", code: 3,
-                                  userInfo: [NSLocalizedDescriptionKey: "Another MacControl browser bridge is already running."])
-                }
-            }
-            guard unlink(path) == 0 else { throw posixError("remove stale browser socket") }
+        let initializationLock = try acquireInitializationLock(for: path)
+        defer {
+            _ = flock(initializationLock, LOCK_UN)
+            close(initializationLock)
         }
+        try removeStaleSocketIfPresent(at: path)
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw posixError("create browser listener") }
         var address = try addressForSocket(path)
@@ -87,10 +73,28 @@ enum BrowserNativeWire {
                 Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
         }
-        guard result == 0, chmod(path, 0o600) == 0, listen(fd, 8) == 0 else {
+        guard result == 0 else {
             let error = posixError("start browser bridge listener")
             close(fd)
-            _ = unlink(path)
+            throw error
+        }
+        var boundSocket = stat()
+        guard lstat(path, &boundSocket) == 0, (boundSocket.st_mode & S_IFMT) == S_IFSOCK,
+              boundSocket.st_uid == getuid() else {
+            close(fd)
+            throw NSError(domain: "MacControlBrowser", code: 17,
+                          userInfo: [NSLocalizedDescriptionKey: "The browser bridge socket changed during setup."])
+        }
+        guard chmod(path, 0o600) == 0 else {
+            let error = posixError("start browser bridge listener")
+            close(fd)
+            unlinkSocketIfSame(at: path, as: boundSocket)
+            throw error
+        }
+        guard listen(fd, 8) == 0 else {
+            let error = posixError("start browser bridge listener")
+            close(fd)
+            unlinkSocketIfSame(at: path, as: boundSocket)
             throw error
         }
         return fd
@@ -109,19 +113,113 @@ enum BrowserNativeWire {
         try writeAll(fd, frame, beforeWrite: beforeWrite)
     }
 
-    static func receive(from fd: Int32) throws -> [String: Any] {
-        let header = try readExactly(fd, count: 4)
+    static func receive(from fd: Int32, cancellation: Cancellation? = nil) throws -> [String: Any] {
+        let header = try readExactly(fd, count: 4, cancellation: cancellation)
         let length = header.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).littleEndian }
         guard length > 0, length <= maximumMessageBytes else {
             throw NSError(domain: "MacControlBrowser", code: 5,
                           userInfo: [NSLocalizedDescriptionKey: "Browser bridge frame length is invalid."])
         }
-        let body = try readExactly(fd, count: Int(length))
+        let body = try readExactly(fd, count: Int(length), cancellation: cancellation)
         guard let object = try JSONSerialization.jsonObject(with: body) as? [String: Any] else {
             throw NSError(domain: "MacControlBrowser", code: 6,
                           userInfo: [NSLocalizedDescriptionKey: "Browser bridge frame is not a JSON object."])
         }
         return object
+    }
+
+    // A secondary MCP server uses the primary bridge's private per-user socket. Each call has its own framed
+    // connection, so request IDs are checked independently and cancelling a client can close only that request.
+    static func proxyRequest(browser: String, payload: [String: Any], cancellation: Cancellation?,
+                             socketPath: String? = nil, requestStarted: (() -> Void)? = nil) throws -> [String: Any] {
+        try cancellation?.check()
+        let descriptor = try connect(to: socketPath ?? self.socketPath)
+        defer {
+            _ = shutdown(descriptor, SHUT_RDWR)
+            close(descriptor)
+        }
+        let requestID = UUID().uuidString
+        try send(["type": "proxy_request", "request_id": requestID, "browser": browser, "payload": payload],
+                 to: descriptor, beforeWrite: { try cancellation?.check() })
+        requestStarted?()
+        let response = try receive(from: descriptor, cancellation: cancellation)
+        guard response["type"] as? String == "proxy_response",
+              response["request_id"] as? String == requestID,
+              let result = response["result"] as? [String: Any] else {
+            throw NSError(domain: "MacControlBrowser", code: 14,
+                          userInfo: [NSLocalizedDescriptionKey: "The active browser bridge returned an invalid proxy response."])
+        }
+        return result
+    }
+
+    // The primary owner accepts one framed proxy request per connection. Closing that connection cancels only
+    // its in-flight browser request; the owner's native-host and Safari sockets remain owned by this process.
+    static func serveProxyRequest(on descriptor: Int32, message firstMessage: [String: Any]? = nil,
+                                  handler: (String, [String: Any], Cancellation) throws -> [String: Any]) throws {
+        let message: [String: Any]
+        if let firstMessage { message = firstMessage }
+        else { message = try receive(from: descriptor) }
+        guard message["type"] as? String == "proxy_request",
+              let requestID = message["request_id"] as? String,
+              let browser = message["browser"] as? String, proxyBrowsers.contains(browser),
+              let payload = message["payload"] as? [String: Any] else {
+            throw NSError(domain: "MacControlBrowser", code: 15,
+                          userInfo: [NSLocalizedDescriptionKey: "The secondary browser bridge request is invalid."])
+        }
+        let cancellation = Cancellation()
+        let watcherStop = DispatchSemaphore(value: 0)
+        let watcherDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .utility).async {
+            defer { watcherDone.signal() }
+            while watcherStop.wait(timeout: .now()) == .timedOut {
+                var state = pollfd(fd: descriptor,
+                                   events: Int16(POLLIN | POLLHUP | POLLERR | POLLNVAL), revents: 0)
+                let result = poll(&state, 1, 50)
+                if result > 0 && (state.revents & Int16(POLLHUP | POLLERR | POLLNVAL)) != 0 {
+                    cancellation.cancel()
+                    return
+                }
+                if result > 0 && (state.revents & Int16(POLLIN)) != 0 {
+                    var byte: UInt8 = 0
+                    let peeked = Darwin.recv(descriptor, &byte, 1, MSG_PEEK | MSG_DONTWAIT)
+                    if peeked == 0 || peeked > 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                        cancellation.cancel()
+                        return
+                    }
+                }
+                if result < 0 && errno != EINTR {
+                    cancellation.cancel()
+                    return
+                }
+            }
+        }
+        defer {
+            watcherStop.signal()
+            watcherDone.wait()
+        }
+        do {
+            let result = try handler(browser, payload, cancellation)
+            try cancellation.check()
+            try send(["type": "proxy_response", "request_id": requestID, "result": result], to: descriptor)
+        } catch is CancelledError {
+            throw CancelledError()
+        } catch {
+            let result: [String: Any] = ["browser": browser, "source": "\(browser)-web-extension", "connected": false,
+                                         "user_action_required": true, "message": error.localizedDescription]
+            try send(["type": "proxy_response", "request_id": requestID, "result": result], to: descriptor)
+        }
+    }
+
+    static func isActiveOwnerError(_ error: Error) -> Bool {
+        let value = error as NSError
+        return value.domain == "MacControlBrowser" && value.code == activeOwnerErrorCode
+    }
+
+    static func activeOwnerAfterBindError(_ error: Error, at path: String) -> Bool {
+        if isActiveOwnerError(error) { return true }
+        let value = error as NSError
+        guard value.domain == NSPOSIXErrorDomain && value.code == Int(EADDRINUSE) else { return false }
+        return (try? activeOwnerExists(at: path)) ?? false
     }
 
     private static func addressForSocket(_ path: String) throws -> sockaddr_un {
@@ -140,18 +238,114 @@ enum BrowserNativeWire {
         return address
     }
 
+    private static func removeStaleSocketIfPresent(at path: String) throws {
+        for _ in 0..<3 {
+            var existing = stat()
+            if lstat(path, &existing) != 0 {
+                if errno == ENOENT { return }
+                throw posixError("inspect browser bridge socket")
+            }
+            guard (existing.st_mode & S_IFMT) == S_IFSOCK, existing.st_uid == getuid() else {
+                throw NSError(domain: "MacControlBrowser", code: 2,
+                              userInfo: [NSLocalizedDescriptionKey: "A non-owned file blocks the browser bridge socket."])
+            }
+            if try activeOwnerExists(at: path) { throw activeOwnerError() }
+
+            // A competing process may have replaced a stale socket while it was being probed. Only unlink the
+            // same socket inode inspected above; if it changed, probe the new entry instead.
+            var current = stat()
+            if lstat(path, &current) != 0 {
+                if errno == ENOENT { return }
+                throw posixError("recheck browser bridge socket")
+            }
+            guard current.st_dev == existing.st_dev && current.st_ino == existing.st_ino else { continue }
+            if unlink(path) == 0 { return }
+            if errno == ENOENT { return }
+            throw posixError("remove stale browser socket")
+        }
+        throw NSError(domain: "MacControlBrowser", code: activeOwnerErrorCode,
+                      userInfo: [NSLocalizedDescriptionKey: "The browser bridge socket changed while another owner was starting."])
+    }
+
+    private static func unlinkSocketIfSame(at path: String, as expected: stat) {
+        var current = stat()
+        guard lstat(path, &current) == 0, current.st_dev == expected.st_dev,
+              current.st_ino == expected.st_ino else { return }
+        _ = unlink(path)
+    }
+
+    private static func acquireInitializationLock(for socketPath: String) throws -> Int32 {
+        let path = socketPath + ".initlock"
+        let descriptor = open(path, O_CREAT | O_RDWR | O_NOFOLLOW, mode_t(0o600))
+        guard descriptor >= 0 else { throw posixError("open browser bridge initialization lock") }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0 else {
+            let error = posixError("inspect browser bridge initialization lock")
+            close(descriptor)
+            throw error
+        }
+        guard (info.st_mode & S_IFMT) == S_IFREG, info.st_uid == getuid(), (info.st_mode & 0o077) == 0 else {
+            close(descriptor)
+            throw NSError(domain: "MacControlBrowser", code: 16,
+                          userInfo: [NSLocalizedDescriptionKey: "The browser bridge initialization lock is not private to this Mac user."])
+        }
+        guard flock(descriptor, LOCK_EX) == 0 else {
+            let error = posixError("lock browser bridge initialization")
+            close(descriptor)
+            throw error
+        }
+        return descriptor
+    }
+
+    private static func activeOwnerExists(at path: String) throws -> Bool {
+        for attempt in 0..<3 {
+            let probe = socket(AF_UNIX, SOCK_STREAM, 0)
+            guard probe >= 0 else { throw posixError("probe browser bridge owner") }
+            var address = try addressForSocket(path)
+            let connected = withUnsafePointer(to: &address) { pointer in
+                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.connect(probe, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                }
+            }
+            let connectionError = errno
+            close(probe)
+            if connected == 0 { return true }
+            if connectionError == EAGAIN || connectionError == EWOULDBLOCK { return true }
+            if connectionError != ECONNREFUSED { return false }
+            if attempt < 2 { Thread.sleep(forTimeInterval: 0.025) }
+        }
+        return false
+    }
+
+    private static func activeOwnerError() -> NSError {
+        NSError(domain: "MacControlBrowser", code: activeOwnerErrorCode,
+                userInfo: [NSLocalizedDescriptionKey: "Another MacControl browser bridge is already running."])
+    }
+
     private static var cachesDirectory: URL {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first ??
             FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches", isDirectory: true)
     }
 
     private static func writeAll(_ fd: Int32, _ data: Data, beforeWrite: (() throws -> Void)? = nil) throws {
+        // A peer can cancel and close between a cancellation check and this write. Keep that race local to this
+        // request instead of allowing SIGPIPE to terminate the primary browser bridge owner. Native Messaging
+        // also uses this framing on stdout pipes, which require write rather than send.
+        var socketType: Int32 = 0
+        var socketTypeSize = socklen_t(MemoryLayout<Int32>.size)
+        let isSocket = getsockopt(fd, SOL_SOCKET, SO_TYPE, &socketType, &socketTypeSize) == 0
+        if isSocket {
+            var noSignal: Int32 = 1
+            _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout<Int32>.size))
+        }
         try data.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
             var sent = 0
             try beforeWrite?()
             while sent < raw.count {
-                let count = Darwin.write(fd, base.advanced(by: sent), raw.count - sent)
+                let count = isSocket
+                    ? Darwin.send(fd, base.advanced(by: sent), raw.count - sent, MSG_NOSIGNAL)
+                    : Darwin.write(fd, base.advanced(by: sent), raw.count - sent)
                 if count < 0 && errno == EINTR { continue }
                 guard count > 0 else { throw posixError("write browser bridge frame") }
                 sent += count
@@ -159,14 +353,25 @@ enum BrowserNativeWire {
         }
     }
 
-    private static func readExactly(_ fd: Int32, count: Int) throws -> Data {
+    private static func readExactly(_ fd: Int32, count: Int, cancellation: Cancellation?) throws -> Data {
         var data = Data(count: count)
         try data.withUnsafeMutableBytes { raw in
             guard let base = raw.baseAddress else { return }
             var received = 0
             while received < count {
+                try cancellation?.check()
+                if cancellation != nil {
+                    var ready = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                    let polled = poll(&ready, 1, 50)
+                    if polled == 0 { continue }
+                    if polled < 0 {
+                        if errno == EINTR { continue }
+                        throw posixError("wait for browser bridge response")
+                    }
+                }
                 let amount = Darwin.read(fd, base.advanced(by: received), count - received)
                 if amount < 0 && errno == EINTR { continue }
+                if amount < 0 && cancellation != nil && (errno == EAGAIN || errno == EWOULDBLOCK) { continue }
                 guard amount > 0 else { throw posixError("read browser bridge frame") }
                 received += amount
             }

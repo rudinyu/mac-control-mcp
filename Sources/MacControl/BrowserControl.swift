@@ -7,7 +7,45 @@ private final class BrowserPeer {
     let browser: String
     let descriptor: Int32
     let ioLock = NSLock()
+    private let state = NSCondition()
+    private var retired = false
+    private var descriptorClosed = false
+    private var users = 0
     init(browser: String, descriptor: Int32) { self.browser = browser; self.descriptor = descriptor }
+
+    func acquireUse() -> Bool {
+        state.lock(); defer { state.unlock() }
+        guard !retired else { return false }
+        users += 1
+        return true
+    }
+
+    func releaseUse() {
+        state.lock(); defer { state.unlock() }
+        users = max(0, users - 1)
+        closeIfUnused()
+        state.broadcast()
+    }
+
+    var isRetired: Bool {
+        state.lock(); defer { state.unlock() }
+        return retired
+    }
+
+    func retire() {
+        state.lock(); defer { state.unlock() }
+        guard !retired else { return }
+        retired = true
+        _ = shutdown(descriptor, SHUT_RDWR)
+        closeIfUnused()
+        state.broadcast()
+    }
+
+    private func closeIfUnused() {
+        guard retired && users == 0 && !descriptorClosed else { return }
+        descriptorClosed = true
+        close(descriptor)
+    }
 }
 
 private final class SafariBrowserRequest {
@@ -28,6 +66,7 @@ private final class BrowserBridge {
     private var peers: [String: BrowserPeer] = [:]
     private var startupError: String?
     private var safariStartupError: String?
+    private var proxyOwnerActive = false
     private let safariQueue = NSCondition()
     private var safariRequests: [SafariBrowserRequest] = []
     private var safariPending: [String: SafariBrowserRequest] = [:]
@@ -39,8 +78,11 @@ private final class BrowserBridge {
             DispatchQueue.global(qos: .utility).async { [weak self] in self?.acceptConnections(listener, safari: false) }
         } catch {
             startupError = error.localizedDescription
+            proxyOwnerActive = BrowserNativeWire.activeOwnerAfterBindError(error, at: BrowserNativeWire.socketPath)
         }
-        if let path = BrowserNativeWire.safariSocketPath {
+        if proxyOwnerActive {
+            safariStartupError = "Safari requests are forwarded to the active MacControl browser bridge owner."
+        } else if let path = BrowserNativeWire.safariSocketPath {
             do {
                 let listener = try BrowserNativeWire.bindAndListen(at: path)
                 DispatchQueue.global(qos: .utility).async { [weak self] in self?.acceptConnections(listener, safari: true) }
@@ -51,23 +93,56 @@ private final class BrowserBridge {
     }
 
     func request(browser: String, payload: [String: Any], cancellation: Cancellation?) throws -> [String: Any] {
+        if proxyOwnerActive {
+            var requestStarted = false
+            do {
+                return try BrowserNativeWire.proxyRequest(browser: browser, payload: payload, cancellation: cancellation,
+                                                          requestStarted: { requestStarted = true })
+            }
+            catch let error as CancelledError { throw error }
+            catch {
+                let isAction = payload["command"] as? String == "action"
+                let outcomeUnknown = isAction && requestStarted
+                var result: [String: Any] = ["browser": browser, "source": "\(browser)-web-extension", "connected": false,
+                                             "user_action_required": true, "busy": true, "owner_active": true,
+                                             "message": outcomeUnknown
+                                                ? "The active browser bridge stopped replying after the action request may have been dispatched. Take a fresh DOM snapshot and inspect the page before retrying. Details: \(error.localizedDescription)"
+                                                : "The active MacControl browser bridge could not answer this request. Details: \(error.localizedDescription)"]
+                if isAction {
+                    result["outcome_unknown"] = outcomeUnknown
+                    result["delivered"] = outcomeUnknown ? NSNull() : false
+                }
+                return result
+            }
+        }
         if browser == "safari" { return try safariRequest(payload, cancellation: cancellation) }
         guard browser == "chrome" || browser == "firefox" else { return ["message": "Unsupported browser source."] }
         lock.lock()
         let peer = peers[browser]
+        let acquired = peer?.acquireUse() ?? false
         let startError = startupError
         lock.unlock()
-        guard let peer else {
+        guard let peer, acquired else {
             let ownerActive = startError?.contains("Another MacControl browser bridge is already running") ?? false
             let suffix = startError.map { " Bridge setup failed: \($0)" } ?? ""
             return ["browser": browser, "source": "\(browser)-web-extension",
                     "connected": false, "user_action_required": true, "busy": ownerActive, "owner_active": ownerActive,
                     "message": "No \(browser.capitalized) extension is connected. In that browser, grant this site in the extension popup and connect MacControl in the extension settings. Then retry.\(suffix)"]
         }
-        peer.ioLock.lock()
+        defer { peer.releaseUse() }
+        while !peer.ioLock.try() {
+            try cancellation?.check()
+            Thread.sleep(forTimeInterval: 0.01)
+        }
         defer { peer.ioLock.unlock() }
+        guard !peer.isRetired else {
+            return ["browser": browser, "source": "\(browser)-web-extension", "connected": false,
+                    "user_action_required": true,
+                    "message": "The \(browser.capitalized) extension reconnected before this request could be sent. Retry the request."]
+        }
         let isAction = payload["command"] as? String == "action"
         var dispatched = false
+        var sent = false
         do {
             var timeout = timeval(tv_sec: 30, tv_usec: 0)
             _ = setsockopt(peer.descriptor, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
@@ -77,9 +152,10 @@ private final class BrowserBridge {
             request["request_id"] = requestID
             try BrowserNativeWire.send(request, to: peer.descriptor, beforeWrite: {
                 try cancellation?.check()
+                sent = true
                 if isAction { dispatched = true }
             })
-            let response = try BrowserNativeWire.receive(from: peer.descriptor)
+            let response = try BrowserNativeWire.receive(from: peer.descriptor, cancellation: cancellation)
             guard response["request_id"] as? String == requestID else {
                 throw NSError(domain: "MacControlBrowser", code: 10,
                               userInfo: [NSLocalizedDescriptionKey: "The browser replied with a mismatched request ID."])
@@ -91,12 +167,10 @@ private final class BrowserBridge {
             if isAction { result["outcome_unknown"] = false }
             return result
         } catch let error as CancelledError {
+            if sent { retire(peer, browser: browser) }
             throw error
         } catch {
-            lock.lock()
-            if peers[browser] === peer { peers[browser] = nil }
-            lock.unlock()
-            close(peer.descriptor)
+            retire(peer, browser: browser)
             let outcomeUnknown = isAction && dispatched
             var result: [String: Any] = ["browser": browser, "source": "\(browser)-web-extension", "connected": false,
                                          "user_action_required": true,
@@ -111,6 +185,13 @@ private final class BrowserBridge {
         }
     }
 
+    private func retire(_ peer: BrowserPeer, browser: String) {
+        lock.lock()
+        if peers[browser] === peer { peers[browser] = nil }
+        lock.unlock()
+        peer.retire()
+    }
+
     private func acceptConnections(_ listener: Int32, safari: Bool) {
         while true {
             let descriptor = accept(listener, nil, nil)
@@ -119,7 +200,7 @@ private final class BrowserBridge {
                 return
             }
             DispatchQueue.global(qos: .utility).async { [weak self] in
-                if safari { self?.handleSafariMessage(descriptor) } else { self?.register(descriptor) }
+                if safari { self?.handleSafariMessage(descriptor) } else { self?.handleNativeMessage(descriptor) }
             }
         }
     }
@@ -148,19 +229,13 @@ private final class BrowserBridge {
         let deadline = Date().addingTimeInterval(30)
         do {
             while request.response == nil && Date() < deadline {
-                if !request.dispatched {
-                    try cancellation?.check()
-                    _ = safariQueue.wait(until: min(deadline, Date().addingTimeInterval(0.05)))
-                } else {
-                    _ = safariQueue.wait(until: deadline)
-                }
+                try cancellation?.check()
+                _ = safariQueue.wait(until: min(deadline, Date().addingTimeInterval(0.05)))
             }
         } catch {
-            if !request.dispatched {
-                safariRequests.removeAll { $0.id == id }
-                safariPending[id] = nil
-                safariQueue.broadcast()
-            }
+            if !request.dispatched { safariRequests.removeAll { $0.id == id } }
+            safariPending[id] = nil
+            safariQueue.broadcast()
             throw error
         }
         let response = request.response
@@ -233,23 +308,49 @@ private final class BrowserBridge {
         safariQueue.broadcast()
     }
 
-    private func register(_ descriptor: Int32) {
+    private func handleNativeMessage(_ descriptor: Int32) {
+        var peerClosed = false
         do {
-            let hello = try BrowserNativeWire.receive(from: descriptor)
-            guard hello["type"] as? String == "hello",
-                  let browser = hello["browser"] as? String,
+            let first = try BrowserNativeWire.receive(from: descriptor)
+            if first["type"] as? String == "proxy_request" {
+                handleProxyRequest(descriptor, message: first)
+                return
+            }
+            guard first["type"] as? String == "hello",
+                  let browser = first["browser"] as? String,
                   browser == "chrome" || browser == "firefox" else {
                 throw NSError(domain: "MacControlBrowser", code: 11,
                               userInfo: [NSLocalizedDescriptionKey: "The native host sent an invalid browser handshake."])
             }
-            try BrowserNativeWire.send(["type": "ready", "browser": browser], to: descriptor)
+            let peer = BrowserPeer(browser: browser, descriptor: descriptor)
             lock.lock()
-            let previous = peers.updateValue(BrowserPeer(browser: browser, descriptor: descriptor), forKey: browser)
-            lock.unlock()
-            if let previous { close(previous.descriptor) }
+            let previous = peers.updateValue(peer, forKey: browser)
+            do {
+                try BrowserNativeWire.send(["type": "ready", "browser": browser], to: descriptor)
+                lock.unlock()
+            } catch {
+                let shouldRetirePeer = peers[browser] === peer
+                if shouldRetirePeer { peers[browser] = previous }
+                lock.unlock()
+                if shouldRetirePeer {
+                    peer.retire()
+                    peerClosed = true
+                }
+                throw error
+            }
+            if let previous { previous.retire() }
         } catch {
-            close(descriptor)
+            if !peerClosed { close(descriptor) }
         }
+    }
+
+    private func handleProxyRequest(_ descriptor: Int32, message: [String: Any]) {
+        defer { close(descriptor) }
+        do {
+            try BrowserNativeWire.serveProxyRequest(on: descriptor, message: message) { browser, payload, cancellation in
+                try self.request(browser: browser, payload: payload, cancellation: cancellation)
+            }
+        } catch { return }
     }
 }
 
@@ -269,6 +370,28 @@ final class BrowserControl {
                     "verified": false, "message": message])
     }
 
+    private func redactURL(_ raw: String) -> String {
+        if var components = URLComponents(string: raw) {
+            components.query = nil
+            components.fragment = nil
+            if let value = components.string { return value }
+        }
+        return String(raw.prefix { $0 != "?" && $0 != "#" })
+    }
+
+    private func redactBrowserURLs(_ result: [String: Any]) -> [String: Any] {
+        var sanitized = result
+        if let url = result["url"] as? String { sanitized["url"] = redactURL(url) }
+        if let tabs = result["tabs"] as? [[String: Any]] {
+            sanitized["tabs"] = tabs.map { tab -> [String: Any] in
+                var sanitizedTab = tab
+                if let url = tab["url"] as? String { sanitizedTab["url"] = redactURL(url) }
+                return sanitizedTab
+            }
+        }
+        return sanitized
+    }
+
     static let tools: [[String: Any]] = {
         let string = ["type": "string"] as [String: Any]
         let integer = ["type": "integer"] as [String: Any]
@@ -281,7 +404,7 @@ final class BrowserControl {
         }
         return [
             ["name": "mac_browser_tabs",
-             "description": "List tabs from one browser extension source. Only explicitly authorized HTTP(S) sites expose their URL and title. An ungranted page is reported without its URL; grant access from that browser's extension controls. Chrome and Firefox use Native Messaging; Safari uses its app extension and the shared App Group. A second MCP server reports the active bridge owner.",
+             "description": "List tabs from one browser extension source. Only explicitly authorized HTTP(S) sites expose their URL and title; URL query and fragment are redacted. An ungranted page is reported without its URL; grant access from that browser's extension controls. Chrome and Firefox use Native Messaging; Safari uses its app extension and the shared App Group. Multiple MCP servers share the active private bridge owner.",
              "inputSchema": ["type": "object", "properties": ["browser": browser], "required": ["browser"], "additionalProperties": false],
              "outputSchema": output(["browser": string, "source": string, "connected": ["type": "boolean"],
                                       "user_action_required": ["type": "boolean"], "busy": ["type": "boolean"],
@@ -289,7 +412,7 @@ final class BrowserControl {
                                      ["browser", "source", "connected", "user_action_required", "message"]),
              "annotations": ["readOnlyHint": true, "openWorldHint": false]],
             ["name": "mac_browser_snapshot",
-             "description": "Read a bounded semantic DOM snapshot from an authorized tab. Password fields and field values are never returned. Snapshot refs can be used with mac_browser_action.",
+             "description": "Read a bounded semantic DOM snapshot from an authorized tab. URL query and fragment, password fields, and field values are never returned. Each new snapshot invalidates prior refs; changed or unsuitable targets are rejected. Snapshot refs can be used with mac_browser_action.",
              "inputSchema": ["type": "object", "properties": ["browser": browser, "tab_id": tab,
                                                                      "max_items": ["type": "integer", "minimum": 1, "maximum": 100,
                                                                                    "description": "Maximum semantic elements to return; capped at 100."]],
@@ -364,9 +487,9 @@ final class BrowserControl {
         default:
             return invalid(browser: browser, message: "Unknown browser tool.")
         }
-        let requestCancellation = name == "mac_browser_action" ? cancellation : nil
+        let requestCancellation = cancellation
         if name == "mac_browser_action" { try cancellation.check() }
-        let result = try bridge.request(browser: browser, payload: payload, cancellation: requestCancellation)
+        let result = redactBrowserURLs(try bridge.request(browser: browser, payload: payload, cancellation: requestCancellation))
         if name == "mac_browser_tabs" {
             return toolResult(["browser": result["browser"] ?? browser, "source": result["source"] ?? "mac-control",
                                "connected": result["connected"] ?? false,

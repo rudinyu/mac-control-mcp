@@ -36,6 +36,7 @@ if [ -x "$embedded_host" ]; then
 else
   swiftc -module-cache-path "$out/module-cache" -parse-as-library \
     "$project_dir/Sources/BrowserHost/main.swift" "$project_dir/Sources/Shared/BrowserNativeWire.swift" \
+    "$project_dir/Sources/Shared/Cancellation.swift" \
     -o "$out/native-host/mac-control-browser-host"
   native_path=$(cd "$out/native-host" && pwd)/mac-control-browser-host
 fi
@@ -73,6 +74,7 @@ if command -v xcrun >/dev/null 2>&1 && xcrun --find safari-web-extension-package
   safari_app="$out/safari-project/MacControl Browser Bridge"
   safari_extension="$safari_app/MacControl Browser Bridge Extension"
   cp "$project_dir/BrowserExtension/safari/SafariWebExtensionHandler.swift" "$safari_extension/SafariWebExtensionHandler.swift"
+  tail -n +3 "$project_dir/Sources/Shared/Cancellation.swift" >> "$safari_extension/SafariWebExtensionHandler.swift"
   tail -n +3 "$project_dir/Sources/Shared/BrowserNativeWire.swift" >> "$safari_extension/SafariWebExtensionHandler.swift"
   cp "$project_dir/BrowserExtension/safari/AppGroup.entitlements" "$safari_extension/MacControlBrowserBridge.entitlements"
   cp "$project_dir/BrowserExtension/safari/AppGroup.entitlements" "$safari_app/MacControlBrowserBridge.entitlements"

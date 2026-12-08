@@ -23,8 +23,10 @@ button.addEventListener("click", async () => {
   try {
     const granted = await api.permissions.request({ origins: [pattern] });
     if (!granted) throw new Error("Safari site permission was not granted.");
-    await api.runtime.sendMessage({ kind: "maccontrol-connect" });
-    status.textContent = "Site permission granted. Safari will poll MacControl while this extension remains enabled.";
+    const connection = await api.runtime.sendMessage({ kind: "maccontrol-connect" });
+    if (connection?.connected) status.textContent = "Site permission granted; Safari is connected to MacControl.";
+    else if (connection?.state === "connecting") status.textContent = `Site permission granted. ${connection.message}`;
+    else status.textContent = `Site permission granted. ${connection?.message || "Safari has not connected to MacControl yet."}`;
   } catch (error) {
     status.textContent = `Setup needs your attention: ${error.message}`;
   } finally {
