@@ -33,6 +33,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.terminate(nil)
             return
         }
+        // Publish reconciled curtain state before setup refreshes or any standalone Helper can use it. In
+        // particular, this runs even when the menu bar menu has never been opened.
+        MainActor.assumeIsolated {
+            CurtainCoordinator.shared.start()
+        }
         Task { @MainActor in ScreenshotEditorModel.shared.installGlobalShortcut() }
         let center = NotificationCenter.default
         // Only the setup window brings back the Dock icon; the menu bar menu and alerts are windows too.

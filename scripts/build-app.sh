@@ -55,8 +55,8 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers" "$app/Contents/Resources/
 cp "$project_dir/App/Info.plist" "$app/Contents/Info.plist"
 cp "$out/obj/MacControl" "$app/Contents/MacOS/MacControl"
 cp "$out/obj/mac-exec-mcp" "$app/Contents/Helpers/"
-# mac-control runs from its own small app, so macOS lists it as "MacControlHelper" under Accessibility and
-# Screen Recording, and MacControl can ask for and check those permissions in its name.
+# Keep a signed helper app in the bundle as the source copied into Application Support on first use, where it
+# has an independent TCC identity under Accessibility and Screen Recording.
 helper="$app/Contents/Helpers/MacControlHelper.app"
 mkdir -p "$helper/Contents/MacOS" "$helper/Contents/Resources"
 cp "$project_dir/App/HelperInfo.plist" "$helper/Contents/Info.plist"
@@ -66,6 +66,7 @@ cp "$project_dir/App/HelperInfo.plist" "$helper/Contents/Info.plist"
 cp "$out/obj/mac-control-mcp" "$helper/Contents/MacOS/mac-control-mcp"
 cp "$out/obj/mac-control-browser-host" "$helper/Contents/MacOS/mac-control-browser-host"
 cp "$project_dir/App/AppIcon.icns" "$helper/Contents/Resources/AppIcon.icns"
+cp "$project_dir/THIRD_PARTY_NOTICES.md" "$helper/Contents/Resources/THIRD_PARTY_NOTICES.md"
 cp "$project_dir/sandbox/Dockerfile" "$app/Contents/Resources/sandbox/Dockerfile"
 cp "$project_dir/App/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
 # Translations are kept as JSON; a binary plist is a valid .strings file and needs no escaping.

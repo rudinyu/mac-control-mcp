@@ -130,7 +130,7 @@ final class SetupModel: ObservableObject {
     }
 
     func checkOldServers() {
-        oldServers = RunningServers.old(programs: [paths.controlServer, paths.execServer])
+        oldServers = RunningServers.old(programs: [paths.controlServer, paths.bundledControlServer, paths.execServer])
         if let message = oldServersMessage { note(message, show: false) }
     }
     // Set when the permissions turned on while MacControl was running: desktop clients need a restart.
@@ -139,12 +139,29 @@ final class SetupModel: ObservableObject {
     var helperPermissionsMissing: Bool { needsHelperPermissions && helperPermissions?.complete == false }
 
     var accessibilityPaneName: String {
-        PrivacyPane.accessibilityRenamed(macOSMajor: ProcessInfo.processInfo.operatingSystemVersion.majorVersion)
-            ? String(localized: "Device Control and Data Access") : String(localized: "Accessibility")
+        switch PrivacyPane.accessibilitySection(macOSVersion: ProcessInfo.processInfo.operatingSystemVersion) {
+        case .accessibility: return String(localized: "Accessibility")
+        case .deviceControlAndDataAccess: return String(localized: "Device Control and Data Access")
+        case .systemAndAppProtectionOverride: return String(localized: "System & App Protection Override")
+        }
     }
 
     // The helper is started through Launch Services, so macOS checks the helper itself rather than MacControl.
+    private func ensureControlHelperInstalled() throws {
+        if try Installer.installControlHelper() {
+            // The previous release stored this after asking for the embedded helper's permissions. The
+            // external app is a new TCC client, so let macOS ask for its permissions once as well.
+            defaults.removeObject(forKey: "askedForHelperPermissions")
+        }
+    }
+
     private func runHelper(_ arguments: [String], timeout: TimeInterval, background: Bool = true) async -> Bool {
+        do {
+            try ensureControlHelperInstalled()
+        } catch {
+            note(String(localized: "Could not install MacControlHelper.app: \(error.localizedDescription)"))
+            return false
+        }
         var openArguments = ["-W", "-n"]
         if background { openArguments.append("-g") }
         openArguments += [paths.controlHelperApp.path, "--args"] + arguments
@@ -173,22 +190,29 @@ final class SetupModel: ObservableObject {
         helperPermissions = checked
     }
 
-    // macOS does not let an app turn these on; this shows its prompts and puts MacControlHelper in both
-    // lists, so only the switches are left for the user.
-    // macOS shows its prompts only once per app. The first request shows them; after that, the switches are
-    // only in System Settings, so that page opens instead.
+    // macOS does not let an app turn these on. Ask the installed Helper to request each permission, then
+    // take the user to the relevant settings section if either permission still needs their approval.
     func requestHelperPermissions() async {
         if defaults.bool(forKey: "askedForHelperPermissions") {
             await checkHelperPermissions()
-            if let state = helperPermissions, !state.complete {
-                openPrivacyPane(state.accessibility ? "Privacy_ScreenCapture" : "Privacy_Accessibility")
+            if defaults.bool(forKey: "askedForHelperPermissions") {
+                if let destination = PrivacyPane.nextUnapprovedPermission(
+                    accessibilityGranted: helperPermissions?.accessibility == true,
+                    screenRecordingGranted: helperPermissions?.screenRecording == true) {
+                    openPrivacyPane(destination)
+                }
+                return
             }
-            return
         }
         note(String(localized: "Asking macOS for permissions for MacControlHelper…"))
         // Only a request that ran counts, so Set Up tries again after a failure. Remove clears this setting.
         if await runHelper(["--request-permissions"], timeout: 60, background: false) { defaults.set(true, forKey: "askedForHelperPermissions") }
         await checkHelperPermissions()
+        if let destination = PrivacyPane.nextUnapprovedPermission(
+            accessibilityGranted: helperPermissions?.accessibility == true,
+            screenRecordingGranted: helperPermissions?.screenRecording == true) {
+            openPrivacyPane(destination)
+        }
     }
 
     // MacControl uses Screen Recording for its screenshot editor, so request access in this app's TCC identity.
@@ -209,7 +233,7 @@ final class SetupModel: ObservableObject {
         let helperLaunchFinished = await runHelper(["--request-screen-recording"], timeout: 60, background: false)
         await checkHelperPermissions()
         helperScreenRecordingRequestAttempted = helperLaunchFinished
-        if helperLaunchFinished { openPrivacyPane("Privacy_ScreenCapture") }
+        if helperLaunchFinished { openPrivacyPane(.screenRecording) }
     }
 
     func revealHelperApp() {
@@ -382,8 +406,11 @@ final class SetupModel: ObservableObject {
         for service in ["Accessibility", "ScreenCapture"] {
             _ = try? await Installer.run("/usr/bin/tccutil", ["reset", service, PrivacyPane.helperBundleID], timeout: 30)
         }
+        // Check whether Screen Recording remains before removing the standalone helper from Application Support.
+        await checkHelperPermissions()
+        let screenRecordingLeft = helperPermissions?.screenRecording == true
         if failures.isEmpty, FileManager.default.fileExists(atPath: paths.support.path) {
-            do { try FileManager.default.removeItem(at: paths.support) } catch { failures.append(String(localized: "the downloaded tools")) }
+            do { try FileManager.default.removeItem(at: paths.support) } catch { failures.append(String(localized: "MacControl's support files")) }
         }
         guard failures.isEmpty else {
             let list = ListFormatter.localizedString(byJoining: failures)
@@ -392,13 +419,11 @@ final class SetupModel: ObservableObject {
         }
         if openAtLogin { setOpenAtLogin(false) }
         // tccutil may leave Screen Recording on (seen on macOS 26), so show the user where to turn it off.
-        await checkHelperPermissions()
-        let screenRecordingLeft = helperPermissions?.screenRecording == true
         if let domain = Bundle.main.bundleIdentifier { defaults.removePersistentDomain(forName: domain) }
         note(String(localized: "Removed. Your workspace and logs were kept. Move MacControl from Applications to the Trash to finish."))
         if screenRecordingLeft {
             note(String(localized: "macOS kept Screen Recording on for MacControlHelper. Select it in System Settings and click – to remove it."))
-            openPrivacyPane("Privacy_ScreenCapture")
+            openPrivacyPane(.screenRecording)
         }
         NSWorkspace.shared.activateFileViewerSelecting([paths.bundle])
         try? await Task.sleep(nanoseconds: 1_500_000_000)
@@ -696,13 +721,14 @@ final class SetupModel: ObservableObject {
     }
 
     func connect(_ client: Client) async {
-        // Clients store the helper paths, so they must point into /Applications, not a copy that may move.
+        // Install before writing the standalone helper path into a client's configuration.
         guard location.isDone else {
             clients[client] = .needsAction(String(localized: "Move MacControl to Applications first, then connect."))
             return
         }
         clients[client] = .working(String(localized: "Connecting…"))
         do {
+            try ensureControlHelperInstalled()
             if enableExec { try requireUsableWorkspace() }
             switch client {
             case .claudeDesktop:
@@ -880,8 +906,10 @@ final class SetupModel: ObservableObject {
         }
     }
 
-    func openPrivacyPane(_ pane: String) {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") { NSWorkspace.shared.open(url) }
+    func openPrivacyPane(_ destination: PrivacyPane.Destination) {
+        if let url = PrivacyPane.settingsURL(for: destination, macOSVersion: ProcessInfo.processInfo.operatingSystemVersion) {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     func chooseWorkspace() {

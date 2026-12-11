@@ -37,6 +37,11 @@ enum ScreenshotMarkupError: LocalizedError {
 // Shared by the MacControl app and MCP server. Coordinates are normalized to the image, with (0, 0) at its
 // top-left. The returned image and PNG contain only rendered pixels; source pixels are never included separately.
 enum ScreenshotMarkup {
+    struct WindowPair: Equatable {
+        let accessibilityIndex: Int
+        let screenWindowID: UInt32
+    }
+
     struct Point {
         let x: Double
         let y: Double
@@ -92,6 +97,77 @@ enum ScreenshotMarkup {
     }
 
     static let maximumShapes = 50
+
+    // A selected AX window may be chosen from a larger app window set only when the match is one-to-one in
+    // both directions. Without a ref, the image must identify exactly one pair for the app.
+    static func uniqueWindowPair(_ pairs: [WindowPair], selecting accessibilityIndex: Int?) -> WindowPair? {
+        guard let accessibilityIndex else { return pairs.count == 1 ? pairs.first : nil }
+        let selected = pairs.filter { $0.accessibilityIndex == accessibilityIndex }
+        guard selected.count == 1, let pair = selected.first else { return nil }
+        let reverse = pairs.filter { $0.screenWindowID == pair.screenWindowID }
+        guard reverse.count == 1, reverse[0].accessibilityIndex == accessibilityIndex else { return nil }
+        return pair
+    }
+
+    // An explicit AX ref may use a direct title+geometry match even when the app has sibling windows.
+    // Without a ref, the app-wide request must have exactly one geometry pair; one title match must not
+    // hide a second plausible window whose titles differ between the APIs.
+    static func selectedWindowPair(geometryPairs: [WindowPair], titlePairs: [WindowPair],
+                                   selecting accessibilityIndex: Int?) -> WindowPair? {
+        if let accessibilityIndex {
+            if let direct = uniqueWindowPair(titlePairs, selecting: accessibilityIndex) { return direct }
+            return uniqueWindowPair(geometryPairs, selecting: accessibilityIndex)
+        }
+        return uniqueWindowPair(geometryPairs, selecting: nil)
+    }
+
+    // The renderer rounds redactions out to whole pixels. Keep the same top-left pixel bounds so coordinate
+    // input cannot act on a pixel the returned image has covered.
+    static func redactionPixelRects(_ redactions: [UnitRect], width: Int, height: Int) -> [CGRect] {
+        guard width > 0, height > 0 else { return [] }
+        return redactions.map { redaction in
+            let minX = floor(redaction.x * Double(width))
+            let maxX = ceil((redaction.x + redaction.width) * Double(width))
+            let minY = floor(redaction.y * Double(height))
+            let maxY = ceil((redaction.y + redaction.height) * Double(height))
+            return CGRect(x: CGFloat(minX), y: CGFloat(minY), width: CGFloat(maxX - minX), height: CGFloat(maxY - minY))
+                .insetBy(dx: -0.5, dy: -0.5)
+        }
+    }
+
+    static func pointIntersectsRedaction(_ point: CGPoint, rects: [CGRect]) -> Bool {
+        rects.contains { $0.contains(point) }
+    }
+
+    static func segmentIntersectsRedaction(from start: CGPoint, to end: CGPoint, rects: [CGRect]) -> Bool {
+        rects.contains { segmentIntersectsRectangle(from: start, to: end, rectangle: $0) }
+    }
+
+    private static func segmentIntersectsRectangle(from start: CGPoint, to end: CGPoint,
+                                                   rectangle: CGRect) -> Bool {
+        let dx = end.x - start.x
+        let dy = end.y - start.y
+        var lower: CGFloat = 0
+        var upper: CGFloat = 1
+        let p = [-dx, dx, -dy, dy]
+        let q = [start.x - rectangle.minX, rectangle.maxX - start.x,
+                 start.y - rectangle.minY, rectangle.maxY - start.y]
+        for index in p.indices {
+            if p[index] == 0 {
+                if q[index] < 0 { return false }
+                continue
+            }
+            let ratio = q[index] / p[index]
+            if p[index] < 0 {
+                if ratio > upper { return false }
+                lower = max(lower, ratio)
+            } else {
+                if ratio < lower { return false }
+                upper = min(upper, ratio)
+            }
+        }
+        return lower <= upper
+    }
 
     // The optional recognizer is only a test seam. The normal app and MCP path use Vision on the final raster.
     static func process(source: CGImage, annotations: [Annotation], redactions: [UnitRect], recognizeText: Bool,

@@ -96,11 +96,11 @@ macOS 的權限是給「負責伺服器的那個程序」。在終端機裡跑�
 | 你使用的是 | 要授權的 App |
 | --- | --- |
 | 在終端機裡跑 Claude Code 或 Codex | 那個終端機 App，例如「終端機」或 iTerm2 |
-| Claude Desktop 或 Codex 桌面 App | 伺服器本身：你 build 出來的 `mac-control-mcp`，或由 MacControl.app 設定時的 **MacControlHelper.app** |
+| Claude Desktop 或 Codex 桌面 App | 伺服器本身：你 build 出來的 `mac-control-mcp`，或由 MacControl.app 設定時獨立安裝在 `~/Library/Application Support/MacControl/MacControlHelper.app` 的 **MacControlHelper.app** |
 
 到 **系統設定 → 隱私權與安全性**，在下面兩個項目都把該 App 打開：
 
-- **輔助使用**（macOS 27 叫 **Device Control and Data Access**）：滑鼠、鍵盤、文字輸入和 UI 樹工具需要。
+- **輔助使用**（macOS 27 以前）、**Device Control and Data Access**（macOS 27.0–27.2）或 **System & App Protection Override**（macOS 27.3 起）：滑鼠、鍵盤、文字輸入和 UI 樹工具需要。如果清單沒有列出負責的 App，請按「+」並在這個區段選取它。
 - **螢幕與系統音訊錄製**：截圖和螢幕錄影需要。
 
 接著完全結束並重新打開那個 App。macOS 只會把權限套用到新啟動的程序。

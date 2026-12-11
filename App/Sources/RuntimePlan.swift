@@ -150,8 +150,46 @@ enum AppVersion {
 enum PrivacyPane {
     static let helperBundleID = "tw.com.eaman.MacControl.control"
 
-    // macOS 27 renamed Privacy & Security > Accessibility to Device Control and Data Access.
-    static func accessibilityRenamed(macOSMajor: Int) -> Bool { macOSMajor >= 27 }
+    enum Destination: Equatable {
+        case accessibility
+        case screenRecording
+    }
+
+    enum AccessibilitySection: String, Equatable {
+        case accessibility = "Accessibility"
+        case deviceControlAndDataAccess = "Device Control and Data Access"
+        case systemAndAppProtectionOverride = "System & App Protection Override"
+    }
+
+    static func nextUnapprovedPermission(accessibilityGranted: Bool, screenRecordingGranted: Bool) -> Destination? {
+        if !accessibilityGranted { return .accessibility }
+        if !screenRecordingGranted { return .screenRecording }
+        return nil
+    }
+
+    // macOS 27.3 moved UI-automation apps from Accessibility into System & App Protection Override.
+    static func accessibilitySection(macOSVersion: OperatingSystemVersion) -> AccessibilitySection {
+        if isAtLeast(macOSVersion, major: 27, minor: 3) { return .systemAndAppProtectionOverride }
+        if macOSVersion.majorVersion >= 27 { return .deviceControlAndDataAccess }
+        return .accessibility
+    }
+
+    // The old Privacy & Security anchors remain useful before 27.3. In 27.3 and later they can open the
+    // wrong place, so take the user to Privacy & Security and let them choose the current section.
+    static func settingsURL(for destination: Destination, macOSVersion: OperatingSystemVersion) -> URL? {
+        let root = "x-apple.systempreferences:com.apple.preference.security"
+        guard !isAtLeast(macOSVersion, major: 27, minor: 3) else { return URL(string: root) }
+        let anchor: String
+        switch destination {
+        case .accessibility: anchor = "Privacy_Accessibility"
+        case .screenRecording: anchor = "Privacy_ScreenCapture"
+        }
+        return URL(string: "\(root)?\(anchor)")
+    }
+
+    private static func isAtLeast(_ version: OperatingSystemVersion, major: Int, minor: Int) -> Bool {
+        version.majorVersion > major || (version.majorVersion == major && version.minorVersion >= minor)
+    }
 }
 
 // A client keeps running the mac-control and mac-exec it started until it is restarted, even after the

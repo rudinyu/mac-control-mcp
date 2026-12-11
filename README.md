@@ -15,14 +15,18 @@ The repository also contains **mac-exec**, a separate MCP server that runs comma
 | Tool | What it does |
 | --- | --- |
 | `mac_status` | Reports the display, the frontmost app, and permission status |
+| `mac_list_apps` | Lists running apps, including apps with no open window |
+| `mac_launch_app` | Opens the installed app with the specified bundle ID |
 | `mac_curtain_status` | Reports the local Screen Curtain, which MacControl.app draws over every display (see [docs/USAGE.md](docs/USAGE.md#mac_curtain_status)) |
+| `mac_curtain_enable` | Asks MacControl.app to cover every display without locking macOS; supported app Accessibility control remains available, and only local Control-Option-Command-F12 restores the displays |
 | `mac_request_screen_recording` | Triggers the macOS Screen Recording permission prompt |
-| `mac_screenshot` | Captures the main display, or another one, and returns a JPEG to the model |
+| `mac_screenshot` | Captures a display or a single background window as JPEG |
 | `mac_screenshot_markup` | Returns an annotated PNG with opaque redactions and local Apple Vision OCR |
 | `mac_ui_tree` | Reads Accessibility elements of the frontmost app, or of the app named by `app`, with password field values hidden |
+| `mac_prepare_web_accessibility` | Asks a named running app to expose its web controls and returns the resulting AX tree |
 | `mac_find` | Searches an app's windows for elements by role and text, returning refs |
 | `mac_wait` | Waits until a matching element appears or goes away |
-| `mac_ax_action` | Presses, sets, focuses, selects, expands, or checks an element by its ref, without moving the pointer or changing the front app |
+| `mac_ax_action` | Operates a specific Accessibility element by ref. Apps may come to the front when handling an action |
 | `mac_window` | Lists windows, and focuses, moves, resizes, minimizes, or restores one |
 | `mac_mouse` | Moves, clicks, double-clicks, right-clicks, and drags |
 | `mac_scroll` | Scrolls vertically or horizontally |
@@ -30,9 +34,13 @@ The repository also contains **mac-exec**, a separate MCP server that runs comma
 | `mac_key` | Presses Enter, arrow keys, letter keys, and combinations with Command and other modifiers |
 | `mac_record_start` / `mac_record_status` / `mac_record_stop` | Records the main display to a local MOV file, up to 120 seconds at a time |
 
-Mouse coordinates are **positions in the most recent `mac_screenshot` image**, which is the size of the screen in points unless `full_resolution` is set. Take a new screenshot after the screen resolution changes. Recordings are saved in `~/Movies/MacControl/` with MacControl.app, or in `.build/recordings/` (not tracked by Git) for a source build, and the recording tools return the file path for local viewing or further processing. Recordings do not capture the microphone or system audio.
+Use coordinates from the latest `mac_screenshot` or `mac_screenshot_markup`. In a background window capture, `(0, 0)` is the top-left of the image. If AX cannot operate a visible control, identify it in that image and pass its `screenshot_id` and coordinates to `mac_mouse` with the same `app`, `background: true`, and `method: "mouse"`. Capture the result before typing or pressing Enter.
 
-`mac_screenshot`, `mac_mouse`, `mac_scroll`, `mac_type_text`, `mac_key`, and `mac_ui_tree` accept an `app` parameter: the name or bundle ID of a running app with a Dock icon, such as `TextEdit` or `com.apple.TextEdit`. If a name matches several apps, the one in front is chosen; if none of them is in front, the tool reports an error that lists the candidates, and you should use a bundle ID instead. `mac_screenshot`, `mac_mouse`, `mac_scroll`, `mac_type_text`, and `mac_key` bring the app to the front first and check again just before sending. If another app has taken focus by then, no input is sent and the tool reports an error. `mac_mouse` with `app` also refuses to click when the last screenshot was not taken with that app in front, when its window has moved or resized since, or when the point is over another app; `mac_scroll` refuses when the pointer is over another app. With `app`, `mac_ui_tree` only reads and does not change which app is in front. When the agent runs in a terminal, focus often returns to the terminal between tool calls, so always pass `app`.
+Chrome and Electron apps can expose additional controls when `mac_prepare_web_accessibility` requests their web accessibility tree. [App compatibility](docs/USAGE.md#app-compatibility)
+
+Recordings are saved in `~/Movies/MacControl/` with MacControl.app, or in `.build/recordings/` for a source build. The recording tools return the local file path and capture video only.
+
+Pass the target app's name or bundle ID, such as `TextEdit` or `com.apple.TextEdit`. To inspect an app while you keep working, use `mac_ui_tree` or capture its window with `mac_screenshot` and `background: true`. For foreground mouse input the server checks the screenshot, window geometry and app under the point. `mac_scroll` checks the app under the pointer.
 
 `mac_ui_tree`, `mac_find`, and `mac_wait` give each element that can be acted on a `ref`, such as `k3f9q2.12`, with the actions it offers. The part before the dot is the snapshot ID. It stays the same across reads, so an element read again keeps its ref; it is random, so a ref kept from before mac-control restarted is refused instead of naming another element. `mac_ax_action` acts on that exact element through Accessibility. In a large window, read `mac_ui_tree` with a small `max_depth`, then pass a ref as `root` to read below it, or use `mac_find`. A ref stops working when the element goes away, when the app quits or relaunches, or after the app's snapshot has given out 5000 refs; the tool then sends nothing and asks for a new `mac_ui_tree`. If `app` is given, it must be the ref's app. Afterwards `mac_ax_action` reads the element back where there is a state to read, and its result says whether the outcome was `verified`, and lists any menu, sheet, dialog, popover, panel, or window the action opened or closed, with refs.
 
@@ -97,7 +105,7 @@ The project build never runs the Claude CLI; the second command is only there if
 
 ## macOS permissions
 
-`mac_status` shows `screen_recording` and `accessibility`. If Screen Recording is not granted, call `mac_request_screen_recording` and allow it in the macOS prompt or in System Settings > Privacy & Security > Screen & System Audio Recording. Keyboard, mouse, and Accessibility elements need System Settings > Privacy & Security > Accessibility (Device Control and Data Access on macOS 27). With Claude Desktop or the Codex app, grant both to the server itself (MacControlHelper.app when installed by MacControl.app); with a terminal client, grant them to the terminal app. macOS may require restarting Claude Code, Codex, or their host app before the permission takes effect.
+`mac_status` shows `screen_recording` and `accessibility`. If Screen Recording is not granted, call `mac_request_screen_recording` and approve it in the macOS request or in System Settings > Privacy & Security > Screen & System Audio Recording. Keyboard, mouse, and Accessibility elements need System Settings > Privacy & Security > Accessibility before macOS 27, Device Control and Data Access on macOS 27.0–27.2, or System & App Protection Override on macOS 27.3 and later. If the responsible app is missing from a section, add it with +. With Claude Desktop or the Codex app, grant both to the server itself (the standalone MacControlHelper.app installed at `~/Library/Application Support/MacControl/MacControlHelper.app`); with a terminal client, grant them to the terminal app. macOS may require restarting Claude Code, Codex, or their host app before the permission takes effect.
 
 The server must run in a **logged-in Mac desktop session**. CI and some sandboxes have no graphical display, so the tests check only the MCP protocol and input validation and never click or record. Screenshots and recordings hand screen contents to the agent, so close private windows you do not want to share first.
 
@@ -105,6 +113,6 @@ The MacControl app also has a local screenshot editor: press **Control-Option-Co
 
 ## Usage
 
-Call `mac_status` first, then `mac_screenshot`. To click, call `mac_mouse` with positions from the screenshot. Type text with `mac_type_text` and press shortcuts with `mac_key`, for example `{"key":"c","modifiers":["cmd"]}`.
+Call `mac_status` first. After sending a key or pressing a control, use `mac_wait`, read its AX state, or take a fresh screenshot to verify the expected change.
 
 Recording example: call `mac_record_start` with `{"duration_seconds":10}` and keep the returned `recording_id`, then check it with `mac_record_status`. When the state is `ready`, it returns the absolute path of the MOV file. Call `mac_record_stop` to stop early. If macOS has not granted permission, the recording tools report the missing permission.

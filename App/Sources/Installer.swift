@@ -21,8 +21,10 @@ struct AppPaths {
     var marker: URL { runtime.appendingPathComponent("installed-versions") }
 
     var helpers: URL { bundle.appendingPathComponent("Contents/Helpers") }
-    // mac-control lives in its own app so macOS lists it by name for its permissions.
-    var controlHelperApp: URL { helpers.appendingPathComponent("MacControlHelper.app") }
+    // The signed helper is bundled as an install source, then copied outside MacControl.app so it gets its own TCC identity.
+    var bundledControlHelperApp: URL { helpers.appendingPathComponent("MacControlHelper.app") }
+    var bundledControlServer: URL { bundledControlHelperApp.appendingPathComponent("Contents/MacOS/mac-control-mcp") }
+    var controlHelperApp: URL { support.appendingPathComponent("MacControlHelper.app") }
     var controlServer: URL { controlHelperApp.appendingPathComponent("Contents/MacOS/mac-control-mcp") }
     var execServer: URL { helpers.appendingPathComponent("mac-exec-mcp") }
     var sandboxContext: URL { bundle.appendingPathComponent("Contents/Resources/sandbox") }
@@ -40,6 +42,55 @@ enum Installer {
 
     static var installedVersions: String {
         "colima \(Manifest.colimaVersion), lima \(Manifest.limaVersion), docker \(Manifest.dockerVersion)"
+    }
+
+    // Install the already-signed helper outside MacControl.app. Keep its bundle ID and signature intact so
+    // Launch Services and TCC treat it as the same Developer ID app at its new, independent location.
+    @discardableResult
+    static func installControlHelper() throws -> Bool {
+        let fm = FileManager.default
+        let source = paths.bundledControlHelperApp
+        let destination = paths.controlHelperApp
+        guard let sourceBundle = Bundle(url: source),
+              sourceBundle.bundleIdentifier == PrivacyPane.helperBundleID,
+              let version = sourceBundle.infoDictionary?["CFBundleVersion"] as? String,
+              fm.isExecutableFile(atPath: paths.bundledControlServer.path) else {
+            throw InstallFailure(description: String(localized: "MacControlHelper.app is missing or invalid in MacControl.app. Reinstall MacControl and try again."))
+        }
+
+        if let installedBundle = Bundle(url: destination),
+           installedBundle.bundleIdentifier == PrivacyPane.helperBundleID,
+           installedBundle.infoDictionary?["CFBundleVersion"] as? String == version,
+           fm.isExecutableFile(atPath: paths.controlServer.path) {
+            return false
+        }
+
+        try fm.createDirectory(at: paths.support, withIntermediateDirectories: true)
+        let staging = paths.support.appendingPathComponent("MacControlHelper-\(UUID().uuidString).app")
+        let previous = paths.support.appendingPathComponent("MacControlHelper-previous-\(UUID().uuidString).app")
+        defer {
+            try? fm.removeItem(at: staging)
+            try? fm.removeItem(at: previous)
+        }
+        try fm.copyItem(at: source, to: staging)
+        let stagedServer = staging.appendingPathComponent("Contents/MacOS/mac-control-mcp")
+        guard let stagedBundle = Bundle(url: staging),
+              stagedBundle.bundleIdentifier == PrivacyPane.helperBundleID,
+              stagedBundle.infoDictionary?["CFBundleVersion"] as? String == version,
+              fm.isExecutableFile(atPath: stagedServer.path) else {
+            throw InstallFailure(description: String(localized: "The MacControlHelper.app copy is incomplete, so it was not installed."))
+        }
+
+        let hadPrevious = fm.fileExists(atPath: destination.path)
+        if hadPrevious { try fm.moveItem(at: destination, to: previous) }
+        do {
+            try fm.moveItem(at: staging, to: destination)
+        } catch {
+            if hadPrevious { try? fm.moveItem(at: previous, to: destination) }
+            throw error
+        }
+        if hadPrevious { try? fm.removeItem(at: previous) }
+        return !hadPrevious
     }
 
     // MARK: Running programs

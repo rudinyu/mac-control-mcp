@@ -4,6 +4,25 @@ import Carbon.HIToolbox
 import Darwin
 import SwiftUI
 
+// The durable Application Support marker is private to the menu app. Standalone servers use only the
+// app-neutral CurtainIPCStore publication and one-shot request files.
+private enum CurtainOwnerStateStore {
+    static var fileURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support", isDirectory: true)
+            .appendingPathComponent("MacControl", isDirectory: true)
+            .appendingPathComponent("curtain-state", isDirectory: false)
+    }
+
+    static func reading(now: Date = Date()) -> CurtainReading {
+        CurtainStateStore.reading(at: fileURL, now: now)
+    }
+
+    static func write(_ phase: CurtainPhase, now: Date = Date()) throws {
+        try CurtainStateStore.write(phase, at: fileURL, now: now)
+    }
+}
+
 @MainActor
 final class CurtainCoordinator: ObservableObject {
     static let shared = CurtainCoordinator()
@@ -19,6 +38,9 @@ final class CurtainCoordinator: ObservableObject {
     private var eventHandler: EventHandlerRef?
     private let inputLock = SharedLock("input")
     private let recordingLock = SharedLock("recording")
+    private let coordinatorID = UUID().uuidString
+    private var ownerStartedAt: TimeInterval = 0
+    private var isStarted = false
     private var hiddenForNativeLock = false
     private var lastHeartbeat = Date.distantPast
     // Lock when used at the Mac: input from the keyboard or mouse after armedAt locks the Mac, and the unlock
@@ -44,9 +66,18 @@ final class CurtainCoordinator: ObservableObject {
     }
 
     private init() {
+        phase = .off
+    }
+
+    // SwiftUI may create an observed coordinator in a duplicate app process before AppDelegate checks.
+    // Keep construction inert; only the process that passes the single-instance check calls start().
+    func start() {
+        guard !isStarted else { return }
+        isStarted = true
         // The recorded phase, not the checked one: after a crash the marker is stale, and the curtain
         // that was on should come back instead of being left as a fault.
-        phase = CurtainStateStore.reading().recorded
+        ownerStartedAt = NSRunningApplication(processIdentifier: getpid())?.launchDate?.timeIntervalSince1970 ?? 0
+        phase = CurtainOwnerStateStore.reading().recorded
         installRecoveryHotKey()
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
@@ -58,10 +89,18 @@ final class CurtainCoordinator: ObservableObject {
                 self?.updateForNativeLock()
                 self?.confirmCoverage()
                 self?.watchForLocalUse()
+                self?.consumeEnableRequest()
             }
         }
         if phase == .active || phase == .preparing || phase == .releasing {
             beginTransition(to: .active)
+        } else {
+            do {
+                try record(phase)
+            } catch {
+                phase = .fault
+                try? record(.fault)
+            }
         }
     }
 
@@ -102,18 +141,30 @@ final class CurtainCoordinator: ObservableObject {
         beginTransition(to: .off)
     }
 
-    private func beginTransition(to target: CurtainPhase) {
+    private func beginTransition(to target: CurtainPhase, until deadline: Date? = nil) {
         guard target == .active || target == .off, !sessionIsLocked else { return }
+        if let deadline, Date() >= deadline { return }
+        let previousPhase = phase
         let interim: CurtainPhase = target == .active ? .preparing : .releasing
         do {
             try record(interim)
             phase = interim
             transitionTarget = target
-            transitionDeadline = Date().addingTimeInterval(10)
+            transitionDeadline = min(Date().addingTimeInterval(10), deadline ?? .distantFuture)
             advanceTransition()
         } catch {
-            phase = .fault
-            try? record(.fault)
+            // No panel transition starts unless the non-off state is published. Keep the existing
+            // confirmed phase and restore its IPC view; the owner marker was not changed.
+            phase = previousPhase
+            do {
+                // record(interim) writes IPC first, so the durable owner marker still holds previousPhase.
+                try CurtainIPCStore.publish(previousPhase, coordinatorID: coordinatorID,
+                                            ownerStartedAt: ownerStartedAt)
+                lastHeartbeat = Date()
+            } catch {
+                SetupModel.shared.note("Screen Curtain: could not restore the previous private status publication (\(error.localizedDescription)); helpers will fail closed until it can be refreshed.", show: false)
+            }
+            SetupModel.shared.note("Screen Curtain: could not publish the transition; the previous curtain state remains in effect (\(error.localizedDescription)).", show: false)
         }
     }
 
@@ -141,10 +192,22 @@ final class CurtainCoordinator: ObservableObject {
             transitionTimer?.invalidate()
             transitionTimer = nil
             transitionTarget = nil
+            guard Date() < (transitionDeadline ?? .distantPast) else { throw CurtainError.requestExpired }
+            if sessionIsLocked {
+                panels.forEach { $0.orderOut(nil) }
+                hiddenForNativeLock = true
+                throw CurtainError.nativeSessionLocked
+            }
             if target == .active {
                 guard try recordingLock.tryLock() else { throw CurtainError.recordingInProgress }
                 defer { recordingLock.unlock() }
                 try showPanels()
+                if sessionIsLocked {
+                    panels.forEach { $0.orderOut(nil) }
+                    hiddenForNativeLock = true
+                    throw CurtainError.nativeSessionLocked
+                }
+                guard Date() < (transitionDeadline ?? .distantPast) else { throw CurtainError.requestExpired }
                 try record(.active)
                 phase = .active
                 armedAt = Date().addingTimeInterval(localUseGraceSeconds)
@@ -159,6 +222,22 @@ final class CurtainCoordinator: ObservableObject {
             phase = .fault
             try? record(.fault)
         }
+    }
+
+    private func consumeEnableRequest() {
+        let deadline: Date?
+        do {
+            deadline = try CurtainIPCStore.consumeEnableRequest(coordinatorID: coordinatorID)
+        } catch {
+            phase = .fault
+            try? record(.fault)
+            return
+        }
+        guard let deadline else { return }
+        // The MCP server checks this too. Check again here because the session may lock between its request and
+        // this timer tick; consuming while locked discards the request so unlocking cannot activate it later.
+        guard phase == .off, !sessionIsLocked, Date() < deadline else { return }
+        beginTransition(to: .active, until: deadline)
     }
 
     private func showPanels() throws {
@@ -263,9 +342,8 @@ final class CurtainCoordinator: ObservableObject {
         }
     }
 
-    // The servers trust the marker only while this keeps rewriting it, so a crashed or hung app cannot
-    // leave agents working behind panels that are gone. Coverage that no longer matches the displays is
-    // rebuilt instead of confirmed.
+    // Active and transitioning states need a fresh heartbeat so a crashed or hung app cannot leave agents
+    // working behind panels that are gone. Off and fault are published on phase changes only.
     private func confirmCoverage() {
         guard phase != .off, phase != .fault else { return }
         if phase == .active, !hiddenForNativeLock,
@@ -274,13 +352,37 @@ final class CurtainCoordinator: ObservableObject {
             return
         }
         guard Date().timeIntervalSince(lastHeartbeat) >= CurtainStateStore.heartbeatSeconds else { return }
-        // A failed write is tried again on the next tick; until one succeeds, the marker ages and the
-        // servers already treat it as a fault.
-        try? record(phase)
+        // If a heartbeat write fails, enter fault and try to publish fault; the non-off publication ages out
+        // if that write also fails, so both helper generations fail closed.
+        do {
+            try record(phase)
+        } catch {
+            phase = .fault
+            try? record(.fault)
+        }
     }
 
     private func record(_ phase: CurtainPhase) throws {
-        try CurtainStateStore.write(phase)
+        func publishIPC() throws {
+            try CurtainIPCStore.publish(phase, coordinatorID: coordinatorID, ownerStartedAt: ownerStartedAt)
+        }
+        switch phase {
+        case .preparing, .releasing, .active:
+            // Invalidate an off publication before a panel can appear. If the owner marker write then fails,
+            // new helpers still pause and older helpers retain the previous (uncovered or covered) truth.
+            try publishIPC()
+            try CurtainOwnerStateStore.write(phase)
+        case .off:
+            // Panels are already removed. Persist off for old helpers, then for new helpers. If the IPC write
+            // fails, old helpers see off with no panels while new helpers retain the prior non-off publication.
+            try CurtainOwnerStateStore.write(phase)
+            try publishIPC()
+        case .fault:
+            var firstError: Error?
+            do { try CurtainOwnerStateStore.write(phase) } catch { firstError = error }
+            do { try publishIPC() } catch { if firstError == nil { firstError = error } }
+            if let firstError { throw firstError }
+        }
         lastHeartbeat = Date()
     }
 
@@ -307,6 +409,8 @@ private enum CurtainError: Error {
     case noDisplays
     case coverageUnavailable
     case recordingInProgress
+    case nativeSessionLocked
+    case requestExpired
 }
 
 private let curtainHotKeyHandler: EventHandlerUPP = { _, event, _ in

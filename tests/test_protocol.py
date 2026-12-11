@@ -1,6 +1,7 @@
 import json
 import os
 import plistlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -16,11 +17,41 @@ SERVER = os.environ.get(
 # The version the server reports comes from here when it is built.
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "App", "Info.plist"), "rb") as info:
     APP_VERSION = plistlib.load(info)["CFBundleShortVersionString"]
+MENU_APP_BUNDLE_ID = "tw.com.eaman.MacControl"
+LEGACY_BUILD_CUTOFF = 41
+LEGACY_OWNER_MISMATCH = "does not match the running MacControl.app"
+
+
+def running_menu_app_build():
+    try:
+        result = subprocess.run(
+            ["/usr/bin/lsappinfo", "info", "-only", "CFBundleVersion", MENU_APP_BUNDLE_ID],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    match = re.search(r'\bVersion\s*=\s*["\']?(\d+)["\']?(?=\s|$)', result.stdout)
+    return int(match.group(1)) if match else None
+
+
+def is_verified_legacy_mixture(build, status, curtain):
+    return (
+        build is not None
+        and build < LEGACY_BUILD_CUTOFF
+        and status.get("curtain_state") == "fault"
+        and curtain.get("state") == "fault"
+        and LEGACY_OWNER_MISMATCH in curtain.get("message", "")
+    )
 
 
 class MCPProtocolTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls.menu_app_build = running_menu_app_build()
         cls.process = subprocess.Popen(
             [SERVER],
             stdin=subprocess.PIPE,
@@ -30,6 +61,32 @@ class MCPProtocolTests(unittest.TestCase):
             bufsize=1,
         )
         cls.next_id = 0
+        cls.initialize_response = cls.request("initialize", {"protocolVersion": "2025-11-25"})
+        if "result" not in cls.initialize_response:
+            raise AssertionError("MCP initialization failed before protocol tests began")
+        cls.process.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+        cls.process.stdin.flush()
+        cls.initial_status_response = cls.request("tools/call", {"name": "mac_status", "arguments": {}})
+        cls.initial_curtain_response = cls.request("tools/call", {"name": "mac_curtain_status", "arguments": {}})
+        status = json.loads(cls.initial_status_response["result"]["content"][0]["text"])
+        curtain = json.loads(cls.initial_curtain_response["result"]["content"][0]["text"])
+        cls.legacy_incompatible_owner = is_verified_legacy_mixture(cls.menu_app_build, status, curtain)
+        if curtain["state"] == "fault" and not cls.legacy_incompatible_owner:
+            raise AssertionError(
+                "unexpected curtain fault; only a positively observed pre-build-41 menu app "
+                "with the incompatible-owner diagnostic is a legacy mixture"
+            )
+        if LEGACY_OWNER_MISMATCH in curtain["message"] and not cls.legacy_incompatible_owner:
+            raise AssertionError("incompatible-owner diagnostic did not match independently observed legacy metadata")
+        if cls.legacy_incompatible_owner and "paused" not in curtain["message"].lower():
+            raise AssertionError("verified legacy-owner fault did not report that agent actions are paused")
+
+    def require_compatible_curtain_owner(self, behavior):
+        if self.__class__.legacy_incompatible_owner:
+            self.skipTest(
+                f"{behavior} requires a compatible curtain owner; "
+                "the verified legacy-owner branch is covered by test_20"
+            )
 
     @classmethod
     def tearDownClass(cls):
@@ -51,27 +108,55 @@ class MCPProtocolTests(unittest.TestCase):
         return result
 
     def test_01_initialize_and_tools(self):
-        response = self.request("initialize", {"protocolVersion": "2025-11-25"})
+        response = self.__class__.initialize_response
         self.assertEqual(response["result"]["protocolVersion"], "2025-11-25")
         self.assertIn("tools", response["result"]["capabilities"])
         self.assertEqual(response["result"]["serverInfo"]["version"], APP_VERSION)
+        instructions = response["result"]["instructions"]
+        self.assertIn("inspect the returned image", instructions)
+        self.assertIn("method=mouse", instructions)
+        self.assertIn("fresh screenshot_id", instructions)
+        self.assertIn("do not blindly repeat Enter", instructions)
+        self.assertIn("Secure Event Input", instructions)
+        self.assertIn("each visual screenshot authorizes only one input attempt", instructions)
+        self.assertIn("process-targeted key events", instructions)
+        self.assertIn("may be unavailable", instructions)
+        self.assertIn("call mac_prepare_web_accessibility for that named app", instructions)
 
-        self.process.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
-        self.process.stdin.flush()
         listed = self.request("tools/list")["result"]["tools"]
         self.assertEqual(
             {tool["name"] for tool in listed},
             {
-                "mac_status", "mac_curtain_status", "mac_screenshot", "mac_screenshot_markup", "mac_request_screen_recording", "mac_ui_tree", "mac_ax_action", "mac_find", "mac_wait", "mac_window", "mac_record_start",
+                "mac_status", "mac_curtain_status", "mac_curtain_enable", "mac_list_apps", "mac_launch_app", "mac_screenshot", "mac_screenshot_markup", "mac_request_screen_recording", "mac_ui_tree", "mac_prepare_web_accessibility", "mac_ax_action", "mac_find", "mac_wait", "mac_window", "mac_record_start",
                 "mac_record_status", "mac_record_stop", "mac_mouse", "mac_scroll", "mac_type_text", "mac_key",
                 "mac_browser_tabs", "mac_browser_snapshot", "mac_browser_action",
             },
         )
         check_tool_descriptions(self, listed)
         check_output_schemas(self, listed)
+        curtain_enable = next(tool for tool in listed if tool["name"] == "mac_curtain_enable")
+        self.assertEqual(curtain_enable["inputSchema"], {"type": "object", "properties": {}, "additionalProperties": False})
+        self.assertEqual(curtain_enable["outputSchema"]["properties"]["state"]["enum"], ["active"])
+        self.assertFalse(curtain_enable["annotations"]["readOnlyHint"])
+        self.assertFalse(curtain_enable["annotations"]["destructiveHint"])
+        self.assertFalse(curtain_enable["annotations"]["openWorldHint"])
+        self.assertNotIn("mac_curtain_disable", {tool["name"] for tool in listed})
+
+        list_apps = next(tool for tool in listed if tool["name"] == "mac_list_apps")
+        self.assertTrue(list_apps["annotations"]["readOnlyHint"])
+        self.assertEqual(list_apps["outputSchema"]["properties"]["apps"]["items"]["properties"]["activation_policy"]["enum"], ["regular", "accessory"])
+        launch_app = next(tool for tool in listed if tool["name"] == "mac_launch_app")
+        self.assertEqual(launch_app["inputSchema"]["required"], ["bundle_id"])
+        self.assertIn("Default true", launch_app["inputSchema"]["properties"]["background"]["description"])
+        self.assertIn("without a reopen event", launch_app["outputSchema"]["properties"]["launched"]["description"])
+        self.assertIn("Accessibility confirms this PID", launch_app["outputSchema"]["properties"]["active"]["description"])
+        self.assertFalse(launch_app["annotations"]["readOnlyHint"])
+        self.assertFalse(launch_app["annotations"]["destructiveHint"])
+        self.assertFalse(launch_app["annotations"]["openWorldHint"])
+        self.assertFalse(launch_app["annotations"]["idempotentHint"])
 
     def test_02_status_reports_permissions_without_requesting_them(self):
-        response = self.request("tools/call", {"name": "mac_status", "arguments": {}})
+        response = self.__class__.initial_status_response
         listed = {tool["name"]: tool for tool in self.request("tools/list")["result"]["tools"]}
         check_structured_result(self, listed["mac_status"], response["result"])
         info = json.loads(response["result"]["content"][0]["text"])
@@ -87,15 +172,22 @@ class MCPProtocolTests(unittest.TestCase):
             self.assertTrue(info["displays"][0]["main"])
             self.assertEqual(sum(d["main"] for d in info["displays"]), 1)
 
-        curtain_response = self.request("tools/call", {"name": "mac_curtain_status", "arguments": {}})
+        curtain_response = self.__class__.initial_curtain_response
         check_structured_result(self, listed["mac_curtain_status"], curtain_response["result"])
         curtain = json.loads(curtain_response["result"]["content"][0]["text"])
         self.assertIn(curtain["state"], {"off", "preparing", "active", "releasing", "fault"})
         self.assertIsInstance(curtain["native_screen_locked"], bool)
         self.assertIsInstance(curtain["display_count"], int)
+        self.assertEqual(info["curtain_state"], curtain["state"])
 
-    def test_browser_tools_explain_unconnected_extension_and_keep_schema(self):
+        self.assertEqual(
+            self.__class__.legacy_incompatible_owner,
+            is_verified_legacy_mixture(self.__class__.menu_app_build, info, curtain),
+        )
+
+    def test_browser_tools_reach_unconnected_extension_with_compatible_owner(self):
         listed = {tool["name"]: tool for tool in self.request("tools/list")["result"]["tools"]}
+        self.require_compatible_curtain_owner("browser extension result")
         response = self.request("tools/call", {"name": "mac_browser_tabs", "arguments": {"browser": "chrome"}})["result"]
         check_structured_result(self, listed["mac_browser_tabs"], response)
         result = json.loads(response["content"][0]["text"])
@@ -103,6 +195,25 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertTrue(result["user_action_required"])
         self.assertEqual(result["tabs"], [])
         self.assertIn("extension popup", result["message"])
+
+    def test_list_apps_returns_running_gui_inventory_without_windows(self):
+        listed = {tool["name"]: tool for tool in self.request("tools/list")["result"]["tools"]}
+        status_response = self.request("tools/call", {"name": "mac_status", "arguments": {}})["result"]
+        status = json.loads(status_response["content"][0]["text"])
+        if self.__class__.legacy_incompatible_owner:
+            self.skipTest("GUI app inventory requires a compatible curtain owner; see test_20")
+        if status["curtain_state"] in {"preparing", "releasing"}:
+            self.skipTest("the current session cannot safely query GUI app inventory")
+        self.assertNotEqual(status["curtain_state"], "fault", "an unclassified curtain fault must fail")
+        response = self.request("tools/call", {"name": "mac_list_apps", "arguments": {}})["result"]
+        check_structured_result(self, listed["mac_list_apps"], response)
+        result = json.loads(response["content"][0]["text"])
+        self.assertEqual(result["count"], len(result["apps"]))
+        for app in result["apps"]:
+            self.assertIn(app["activation_policy"], {"regular", "accessory"})
+            self.assertIsInstance(app["pid"], int)
+            self.assertIsInstance(app["active"], bool)
+            self.assertIsInstance(app["hidden"], bool)
 
     def test_03_invalid_actions_cannot_send_input(self):
         calls = [
@@ -113,6 +224,21 @@ class MCPProtocolTests(unittest.TestCase):
             ("mac_record_start", {"duration_seconds": 121}),
             ("mac_record_status", {"recording_id": "missing"}),
             ("mac_ui_tree", {"max_depth": 9}),
+            ("mac_ui_tree", {"root": "zzzzzz.1", "children_offset": True}),
+            ("mac_ui_tree", {"root": "zzzzzz.1", "children_offset": 1.5}),
+            ("mac_ui_tree", {"root": "zzzzzz.1", "children_offset": 1, "max_depth": 2}),
+            ("mac_ui_tree", {"children_offset": 1}),
+            ("mac_ui_tree", {"enable_web_accessibility": True}),
+            ("mac_prepare_web_accessibility", {}),
+            ("mac_prepare_web_accessibility", {"app": 42}),
+            ("mac_prepare_web_accessibility", {"app": "TextEdit", "max_depth": True}),
+            ("mac_prepare_web_accessibility", {"app": "TextEdit", "max_depth": 9}),
+            ("mac_prepare_web_accessibility", {"app": "TextEdit", "root": "zzzzzz.1"}),
+            ("mac_prepare_web_accessibility", {"app": "TextEdit", "children_offset": 0}),
+            ("mac_launch_app", {"bundle_id": "/Applications/TextEdit.app"}),
+            ("mac_launch_app", {"bundle_id": "https://example.com"}),
+            ("mac_launch_app", {"bundle_id": "com.apple.TextEdit", "background": 1}),
+            ("mac_launch_app", {"bundle_id": "com.apple.TextEdit", "url": "https://example.com"}),
             ("mac_screenshot_markup", {"redactions": [{"x": 0.9, "y": 0.2, "width": 0.2, "height": 0.2}]}),
             ("mac_screenshot_markup", {"annotations": [{"type": "rectangle", "x1": -0.1, "y1": 0.1, "x2": 0.5, "y2": 0.5}]}),
             ("mac_screenshot_markup", {"ocr": "yes"}),
@@ -129,8 +255,9 @@ class MCPProtocolTests(unittest.TestCase):
                 response = self.request("tools/call", {"name": name, "arguments": arguments})
                 self.assertTrue(response["result"]["isError"])
 
-    def test_07_target_app_is_checked_before_anything_else(self):
+    def test_07_compatible_owner_checks_target_before_anything_else(self):
         # These fail on the app alone, before the screenshot, permission, or coordinate checks.
+        self.require_compatible_curtain_owner("target-app validation ordering")
         for name, arguments in [
             ("mac_mouse", {"action": "click", "x": 0, "y": 0}),
             ("mac_scroll", {"vertical": 1}),
@@ -145,14 +272,16 @@ class MCPProtocolTests(unittest.TestCase):
 
     def test_04_input_tools_accept_target_app(self):
         listed = {tool["name"]: tool for tool in self.request("tools/list")["result"]["tools"]}
-        for name in ("mac_type_text", "mac_key", "mac_ui_tree", "mac_mouse", "mac_scroll", "mac_screenshot", "mac_screenshot_markup"):
+        for name in ("mac_type_text", "mac_key", "mac_ui_tree", "mac_prepare_web_accessibility", "mac_mouse", "mac_scroll", "mac_screenshot", "mac_screenshot_markup"):
             with self.subTest(name=name):
                 self.assertEqual(listed[name]["inputSchema"]["properties"]["app"]["type"], "string")
 
-    def test_14_keyboard_window_must_be_a_window_ref(self):
+    def test_14_compatible_owner_keyboard_window_must_be_a_window_ref(self):
         listed = {tool["name"]: tool for tool in self.request("tools/list")["result"]["tools"]}
         for name, arguments in [("mac_type_text", {"text": "x"}), ("mac_key", {"key": "a"})]:
             self.assertEqual(listed[name]["inputSchema"]["properties"]["window"]["type"], "string")
+        self.require_compatible_curtain_owner("window-reference validation")
+        for name, arguments in [("mac_type_text", {"text": "x"}), ("mac_key", {"key": "a"})]:
             for window, expected in [
                 (7, "window must be"),
                 ("3.12", "3.12 is not a ref; no input was sent"),
@@ -170,8 +299,9 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertIn("dy", text)
         self.assertIn("vertical", text)
 
-    def test_08_ax_action_refuses_bad_arguments_and_unknown_refs(self):
+    def test_08_compatible_owner_ax_action_refuses_bad_arguments_and_unknown_refs(self):
         # All of these fail before Accessibility permission is checked, so they hold on any machine.
+        self.require_compatible_curtain_owner("post-guard AX argument validation")
         for arguments, expected in [
             ({"ref": "1.1", "action": "launch"}, "Invalid action"),
             ({"ref": "1.1", "action": "set_value"}, "needs value"),
@@ -208,13 +338,26 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertTrue(error.pop("message"))
         return error
 
-    def test_10_errors_carry_code_delivery_and_retry(self):
+    def test_10_compatible_owner_errors_carry_code_delivery_and_retry(self):
         # None of these reach Accessibility, so they behave the same with or without permission.
+        self.require_compatible_curtain_owner("post-guard error-code and retry validation")
         for name, arguments, code, retry in [
             ("mac_scroll", {"dy": -5}, "INVALID_ARGS", "fix"),
             ("no_such_tool", {}, "INVALID_ARGS", "fix"),
             ("mac_key", {"key": "launchpad"}, "INVALID_ARGS", "fix"),
             ("mac_key", {"key": "☃"}, "INVALID_ARGS", "fix"),
+            ("mac_key", {"key": "enter", "modifiers": "cmd"}, "INVALID_ARGS", "fix"),
+            ("mac_key", {"key": "enter", "key_method": "sky_key", "app": "TextEdit", "background": False,
+                          "screenshot_id": "capture"}, "INVALID_ARGS", "fix"),
+            ("mac_key", {"key": "enter", "key_method": "sky_key", "app": "TextEdit", "background": True},
+             "STALE_SCREENSHOT", "refresh"),
+            ("mac_type_text", {"text": "x", "key_method": "sky_key", "app": "TextEdit", "background": True},
+             "STALE_SCREENSHOT", "refresh"),
+            ("mac_mouse", {"action": "click", "x": 1, "y": 1, "method": "sky_click",
+                            "app": "TextEdit", "background": True}, "STALE_SCREENSHOT", "refresh"),
+            ("mac_screenshot", {"capture_method": "skylight"}, "INVALID_ARGS", "fix"),
+            ("mac_screenshot", {"capture_method": "skylight", "display": 1}, "INVALID_ARGS", "fix"),
+            ("mac_screenshot_markup", {"capture_method": "unknown"}, "INVALID_ARGS", "fix"),
             ("mac_key", {"key": "a", "app": "No Such App 7f3c"}, "APP_NOT_FOUND", "fix"),
             ("mac_ax_action", {"ref": "zzzzzz.1", "action": "press"}, "STALE_REF", "refresh"),
             ("mac_ax_action", {"ref": "3.12", "action": "press"}, "INVALID_ARGS", "fix"),
@@ -223,10 +366,19 @@ class MCPProtocolTests(unittest.TestCase):
             ("mac_type_text", {"text": "x", "background": "yes"}, "INVALID_ARGS", "fix"),
             ("mac_type_text", {"text": "x", "background": True}, "INVALID_ARGS", "fix"),
             ("mac_type_text", {"text": "x", "background": True, "window": "w1"}, "INVALID_ARGS", "fix"),
+            ("mac_type_text", {"text": "x", "field": "k3f9q2.1"}, "INVALID_ARGS", "fix"),
             ("mac_key", {"key": "a", "background": True}, "INVALID_ARGS", "fix"),
+            ("mac_key", {"key": "a", "screenshot_id": "capture"}, "INVALID_ARGS", "fix"),
+            ("mac_key", {"key": "a", "background": True, "screenshot_id": "capture"}, "INVALID_ARGS", "fix"),
+            ("mac_key", {"key": "a", "background": 1, "app": "TextEdit", "screenshot_id": "capture"}, "INVALID_ARGS", "fix"),
+            ("mac_key", {"key": "a", "background": True, "app": "TextEdit", "screenshot_id": "capture", "field": "k3f9q2.1"}, "INVALID_ARGS", "fix"),
+            ("mac_type_text", {"text": "x", "background": True, "app": "TextEdit", "screenshot_id": "capture", "window": "zzzzzz.1"}, "INVALID_ARGS", "fix"),
+            ("mac_type_text", {"text": "x", "background": True, "app": "TextEdit", "screenshot_id": 7}, "INVALID_ARGS", "fix"),
+            ("mac_key", {"key": "a", "background": True, "app": "No Such App 7f3c", "screenshot_id": "capture"}, "APP_NOT_FOUND", "fix"),
             ("mac_key", {"key": "z", "modifiers": ["cmd"], "background": True}, "INVALID_ARGS", "fix"),
             ("mac_key", {"key": "z", "modifiers": ["cmd"], "background": True, "app": "No Such App 7f3c", "window": "zzzzzz.1"}, "INVALID_ARGS", "fix"),
             ("mac_key", {"key": "z", "modifiers": ["cmd"], "background": True, "app": "No Such App 7f3c"}, "APP_NOT_FOUND", "fix"),
+            ("mac_key", {"key": "enter", "field": "k3f9q2.1"}, "INVALID_ARGS", "fix"),
             ("mac_ax_action", {"ref": "zzzzzz.1", "action": "press", "background": "yes"}, "INVALID_ARGS", "fix"),
             ("mac_ax_action", {"ref": "zzzzzz.1", "action": "press", "background": True}, "INVALID_ARGS", "fix"),
             ("mac_ax_action", {"ref": "zzzzzz.1", "action": "press", "background": True, "app": "No Such App 7f3c"}, "APP_NOT_FOUND", "fix"),
@@ -240,8 +392,9 @@ class MCPProtocolTests(unittest.TestCase):
                 details = self.error_details(name, arguments)
                 self.assertEqual(details, {"code": code, "delivered": False, "retry": retry})
 
-    def test_11_find_and_wait_refuse_bad_queries_before_reading(self):
+    def test_11_compatible_owner_find_and_wait_refuse_bad_queries_before_reading(self):
         # All of these fail before Accessibility permission is checked.
+        self.require_compatible_curtain_owner("post-guard find/wait argument validation")
         for name, arguments, expected in [
             ("mac_find", {}, "Give role, text, or both"),
             ("mac_find", {"role": ""}, "role must be text"),
@@ -265,7 +418,8 @@ class MCPProtocolTests(unittest.TestCase):
                 self.assertTrue(response["result"]["isError"])
                 self.assertIn(expected, response["result"]["content"][0]["text"])
 
-    def test_12_window_refuses_bad_arguments_before_reading(self):
+    def test_12_compatible_owner_window_refuses_bad_arguments_before_reading(self):
+        self.require_compatible_curtain_owner("post-guard window argument validation")
         for arguments, expected in [
             ({"action": "close"}, "Invalid action"),
             ({"action": "move", "app": "Finder"}, "Missing or invalid x"),
@@ -287,14 +441,43 @@ class MCPProtocolTests(unittest.TestCase):
         for action in ("scroll_to_visible", "select", "deselect", "expand", "collapse", "check", "uncheck"):
             self.assertIn(action, actions)
         tree = listed["mac_ui_tree"]["description"]
-        for word in ("complete", "stopped_by", "element_limit", "time_limit", "app_not_answering", "unanswered", "more_children"):
+        for word in ("complete", "stopped_by", "element_limit", "time_limit", "app_not_answering", "read_error", "unanswered", "more_children", "children_offset", "next_offset"):
             self.assertIn(word, tree)
+        self.assertTrue(listed["mac_ui_tree"]["annotations"]["readOnlyHint"])
+        self.assertNotIn("enable_web_accessibility", listed["mac_ui_tree"]["inputSchema"]["properties"])
+        self.assertNotIn("web_accessibility", listed["mac_ui_tree"]["outputSchema"]["properties"])
+        prepare = listed["mac_prepare_web_accessibility"]
+        self.assertEqual(prepare["inputSchema"]["required"], ["app"])
+        self.assertEqual(set(prepare["inputSchema"]["properties"]), {"app", "max_depth"})
+        self.assertFalse(prepare["annotations"]["readOnlyHint"])
+        self.assertIn("does not activate", prepare["description"].lower())
+        self.assertIn("AXManualAccessibility", prepare["description"])
+        self.assertIn("AXEnhancedUserInterface", prepare["description"])
+        self.assertIn("web_accessibility", prepare["outputSchema"]["properties"])
+        web_report = prepare["outputSchema"]["properties"]["web_accessibility"]
+        self.assertEqual(web_report["properties"]["AXManualAccessibility"]["properties"]["status"]["enum"],
+                         ["already_enabled", "accepted", "unsupported", "failed", "timed_out", "permission_denied", "not_attempted"])
+        self.assertEqual(web_report["properties"]["AXManualAccessibility"]["properties"]["readback"]["enum"],
+                         ["enabled", "disabled", "unknown"])
+        self.assertIn("accepted", prepare["outputSchema"]["properties"]["web_accessibility"]["properties"]["AXManualAccessibility"]["properties"]["status"]["enum"])
         self.assertIn("stopped_by", listed["mac_find"]["outputSchema"]["required"])
         self.assertIn("app_not_answering", listed["mac_find"]["description"])
+        self.assertIn("read_error", listed["mac_find"]["description"])
+        self.assertIn("match_limit", listed["mac_find"]["description"])
+        self.assertIn("Finder's desktop surface", listed["mac_find"]["description"])
+        self.assertIn("empty result includes visual_recovery", listed["mac_find"]["description"])
         self.assertIn("APP_UNRESPONSIVE", listed["mac_wait"]["description"])
+        self.assertIn("no-match timeouts include visual_recovery", listed["mac_wait"]["description"])
+        self.assertIn("visual_recovery", listed["mac_ui_tree"]["outputSchema"]["properties"])
+        self.assertIn("visual_recovery", listed["mac_find"]["outputSchema"]["properties"])
+        self.assertIn("partial AX result never proves an element is absent", listed["mac_find"]["description"])
+        self.assertIn("complete", listed["mac_window"]["outputSchema"]["properties"])
+        self.assertIn("failed_apps", listed["mac_window"]["outputSchema"]["properties"])
+        self.assertIn("verifies roles", listed["mac_window"]["description"])
         description = listed["mac_ax_action"]["description"] + listed["mac_ax_action"]["inputSchema"]["properties"]["action"]["description"]
         for word in ("delivered", "verified", "checked", "OUTCOME_UNKNOWN", "opened", "closed"):
             self.assertIn(word, description)
+        self.require_compatible_curtain_owner("unknown AX-ref validation")
         response = self.request("tools/call", {"name": "mac_ax_action", "arguments": {"ref": "zzzzzz.1", "action": "check"}})
         self.assertIn("Unknown or expired ref", response["result"]["content"][0]["text"])
 
@@ -304,22 +487,40 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertEqual(schema["required"], ["ref", "action"])
         self.assertEqual(schema["properties"]["app"]["type"], "string")
         self.assertEqual(schema["properties"]["background"]["type"], "boolean")
-        self.assertIn("foreground PID stayed unchanged", listed["mac_ax_action"]["description"])
+        self.assertIn("actions other than focus and raise use the background AX path by default", listed["mac_ax_action"]["description"])
+        self.assertIn("foreground_changed", listed["mac_ax_action"]["outputSchema"]["properties"])
         self.assertIn("set_value", schema["properties"]["action"]["enum"])
 
     def test_16_background_key_schema(self):
         listed = {tool["name"]: tool for tool in self.request("tools/list")["result"]["tools"]}
         schema = listed["mac_key"]["inputSchema"]
         self.assertEqual(schema["properties"]["background"]["type"], "boolean")
+        self.assertEqual(schema["properties"]["key_method"]["enum"], ["auto", "sky_key"])
+        self.assertEqual(schema["properties"]["field"]["type"], "string")
+        self.assertIn("expected AX ref", schema["properties"]["field"]["description"])
+        self.assertEqual(schema["properties"]["screenshot_id"]["type"], "string")
+        text_schema = listed["mac_type_text"]["inputSchema"]["properties"]
+        self.assertEqual(text_schema["key_method"]["enum"], ["auto", "sky_key"])
+        self.assertEqual(text_schema["field"]["type"], "string")
+        self.assertEqual(text_schema["screenshot_id"]["type"], "string")
         self.assertEqual(schema["properties"]["modifiers"]["items"]["enum"], ["cmd", "shift", "alt", "ctrl"])
-        self.assertIn("If modifiers include cmd or ctrl", schema["properties"]["background"]["description"])
-        self.assertIn("only shift and/or alt", schema["properties"]["background"]["description"])
-        self.assertIn("different, known app", schema["properties"]["background"]["description"])
-        self.assertIn("containing cmd or ctrl, this is always false", listed["mac_key"]["outputSchema"]["properties"]["verified"]["description"])
+        self.assertIn("Without screenshot_id", schema["properties"]["background"]["description"])
+        self.assertIn("With screenshot_id, all modifiers", schema["properties"]["background"]["description"])
+        self.assertIn("another known app must be in front", schema["properties"]["background"]["description"])
+        self.assertIn("Secure Event Input must be off", schema["properties"]["background"]["description"])
+        self.assertIn("field and window", schema["properties"]["screenshot_id"]["description"])
+        self.assertIn("first keyboard post consumes it", schema["properties"]["screenshot_id"]["description"])
+        self.assertIn("process-targeted", listed["mac_key"]["description"])
+        self.assertIn("Inspect before another effect", listed["mac_key"]["description"])
+        self.assertIn("window-numbered key pair", schema["properties"]["background"]["description"])
+        self.assertIn("visual keyboard fallback, and foreground input always return false", listed["mac_key"]["outputSchema"]["properties"]["verified"]["description"].lower())
+        self.assertIn("background shortcuts", listed["mac_key"]["outputSchema"]["properties"]["verified"]["description"])
+        self.assertIn("not confirmation that", listed["mac_key"]["outputSchema"]["properties"]["event_posted"]["description"])
 
-    def test_17_background_key_accepts_supported_modifiers_before_app_lookup(self):
+    def test_17_compatible_owner_background_key_accepts_supported_modifiers_before_app_lookup(self):
         # An unknown app fails before any event can be posted. Reaching APP_NOT_FOUND proves that
         # each combination passed mac_key's argument checks rather than being rejected as unsupported.
+        self.require_compatible_curtain_owner("post-guard background-key validation")
         for modifiers in (["cmd"], ["alt"], ["ctrl"], ["shift"], ["cmd", "shift", "alt", "ctrl"]):
             with self.subTest(modifiers=modifiers):
                 error = self.error_details("mac_key", {
@@ -353,21 +554,145 @@ class MCPProtocolTests(unittest.TestCase):
     def test_18_markup_schema_is_additive_and_uses_normalized_regions(self):
         listed = {tool["name"]: tool for tool in self.request("tools/list")["result"]["tools"]}
         screenshot = listed["mac_screenshot"]
-        self.assertEqual(set(screenshot["inputSchema"]["properties"]), {"app", "display", "full_resolution"})
+        self.assertEqual(set(screenshot["inputSchema"]["properties"]),
+                         {"app", "background", "window", "display", "full_resolution", "capture_method"})
         self.assertEqual(screenshot["outputSchema"]["required"],
-                         ["width", "height", "full_resolution", "display", "front_app", "message"])
+                         ["width", "height", "full_resolution", "display", "display_id", "coordinate_space",
+                          "background", "screenshot_id", "window", "window_id", "window_frame", "front_app", "message"])
+        self.assertEqual(screenshot["outputSchema"]["properties"]["screenshot_id"]["type"], "string")
+        self.assertEqual(screenshot["inputSchema"]["properties"]["capture_method"]["enum"], ["auto", "skylight"])
+        self.assertEqual(screenshot["outputSchema"]["properties"]["capture_method"]["enum"],
+                         ["screen_capture_kit", "skylight"])
         self.assertNotIn("ocr", screenshot["outputSchema"]["properties"])
 
         markup = listed["mac_screenshot_markup"]
         properties = markup["inputSchema"]["properties"]
-        self.assertEqual(set(properties), {"app", "display", "full_resolution", "annotations", "redactions", "ocr"})
+        self.assertEqual(set(properties),
+                         {"app", "background", "window", "display", "full_resolution", "annotations", "redactions", "ocr",
+                          "capture_method"})
+        self.assertEqual(properties["capture_method"]["enum"], ["auto", "skylight"])
         self.assertEqual(properties["redactions"]["items"]["required"], ["x", "y", "width", "height"])
         self.assertEqual(properties["annotations"]["items"]["required"], ["type", "x1", "y1", "x2", "y2"])
         self.assertEqual(markup["outputSchema"]["properties"]["recognized_text"]["type"], "array")
+        self.assertEqual(markup["outputSchema"]["properties"]["coordinate_space"]["enum"], ["display", "window"])
+        self.assertEqual(markup["outputSchema"]["properties"]["screenshot_id"]["type"], "string")
+        self.assertEqual(markup["outputSchema"]["properties"]["capture_method"]["enum"],
+                         ["screen_capture_kit", "skylight"])
+        self.assertIn("background", listed["mac_mouse"]["inputSchema"]["properties"])
+        mouse_input = listed["mac_mouse"]["inputSchema"]["properties"]
+        self.assertEqual(mouse_input["method"]["enum"], ["auto", "mouse", "sky_click"])
+        self.assertNotIn("screenshot_id", listed["mac_mouse"]["inputSchema"]["required"])
+        self.assertIn("screenshot_id", mouse_input)
+        self.assertIn("verified", listed["mac_mouse"]["outputSchema"]["properties"])
+        self.assertEqual(listed["mac_mouse"]["outputSchema"]["properties"]["method"]["enum"],
+                         ["ax_press", "mouse", "sky_click"])
+        self.assertIn("event_posted", listed["mac_mouse"]["outputSchema"]["properties"])
+        self.assertEqual(listed["mac_mouse"]["outputSchema"]["required"],
+                         ["action", "app", "method", "event_posted", "delivered", "verified", "window", "foreground_app_before",
+                          "foreground_app_after", "foreground_changed", "message"])
 
         response = self.request("tools/call", {"name": "mac_screenshot_markup", "arguments": {"secret": "x"}})
         self.assertTrue(response["result"]["isError"])
         self.assertIn("mac_screenshot_markup does not take secret", response["result"]["content"][0]["text"])
+
+    def test_19_non_browser_status_calls_do_not_access_curtain_or_browser_state(self):
+        sandbox_exec = "/usr/bin/sandbox-exec"
+        protected_paths = [
+            os.path.join(os.path.expanduser("~"), "Library", "Application Support", "MacControl", "curtain-state"),
+            os.path.join(os.path.expanduser("~"), "Library", "Application Support", "MacControl", "curtain-enable-request"),
+            os.path.join(os.path.expanduser("~"), "Library", "Group Containers", "group.tw.com.eaman.MacControlBrowser"),
+        ]
+        denied_paths = " ".join(f"(subpath {json.dumps(path)})" for path in protected_paths)
+        profile = f"(version 1) (allow default) (deny file-read* file-write* {denied_paths} (with send-signal SIGKILL))"
+
+        # A harmless command distinguishes a sandbox-exec/profile-application denial from a
+        # real server access violation. The actual MCP child below is never retried or skipped.
+        try:
+            preflight = subprocess.run(
+                [sandbox_exec, "-p", profile, "/usr/bin/true"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=5,
+            )
+        except subprocess.TimeoutExpired:
+            self.fail("sandbox-exec preflight timed out")
+        if preflight.returncode != 0:
+            diagnostic = preflight.stderr.lower()
+            if any(marker in diagnostic for marker in ("sandbox_apply", "sandbox_init", "operation not permitted")):
+                self.skipTest("the system refused to apply the restrictive sandbox")
+            self.fail(f"sandbox-exec preflight failed with status {preflight.returncode}")
+
+        requests = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "mac_status", "arguments": {}}},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "mac_curtain_status", "arguments": {}}},
+        ]
+        try:
+            completed = subprocess.run(
+                [sandbox_exec, "-p", profile, os.path.abspath(SERVER)],
+                input="".join(json.dumps(request) + "\n" for request in requests),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=15,
+            )
+        except subprocess.TimeoutExpired:
+            self.fail("the sandboxed MCP server did not finish its status calls")
+
+        self.assertNotIn(completed.returncode, (-9, 128 + 9), "the sandboxed MCP child was killed")
+        self.assertEqual(completed.returncode, 0, "the sandboxed MCP server exited unsuccessfully")
+        responses = [json.loads(line) for line in completed.stdout.splitlines()]
+        self.assertEqual([response.get("id") for response in responses], [1, 2, 3])
+
+        initialized = responses[0]["result"]
+        self.assertEqual(initialized["protocolVersion"], "2025-11-25")
+        self.assertIn("tools", initialized["capabilities"])
+
+        status_result = responses[1]["result"]
+        self.assertFalse(status_result.get("isError", False))
+        status = status_result["structuredContent"]
+        self.assertEqual(json.loads(status_result["content"][0]["text"]), status)
+        self.assertIsInstance(status["screen_recording"], bool)
+        self.assertIsInstance(status["accessibility"], bool)
+        self.assertIsInstance(status["display_available"], bool)
+        self.assertIsInstance(status["screen_locked"], bool)
+        self.assertIn(status["curtain_state"], {"off", "preparing", "active", "releasing", "fault"})
+
+        curtain_result = responses[2]["result"]
+        self.assertFalse(curtain_result.get("isError", False))
+        curtain = curtain_result["structuredContent"]
+        self.assertEqual(json.loads(curtain_result["content"][0]["text"]), curtain)
+        self.assertIn(curtain["state"], {"off", "preparing", "active", "releasing", "fault"})
+        self.assertIsInstance(curtain["native_screen_locked"], bool)
+        self.assertIsInstance(curtain["display_count"], int)
+
+    def test_20_verified_legacy_owner_fault_pauses_actions_without_delivery(self):
+        if not self.__class__.legacy_incompatible_owner:
+            self.skipTest("legacy branch requires lsappinfo pre-build-41 metadata and the matching MCP diagnostic")
+
+        def curtain_status():
+            response = self.request("tools/call", {"name": "mac_curtain_status", "arguments": {}})["result"]
+            self.assertFalse(response.get("isError", False))
+            status = response["structuredContent"]
+            self.assertEqual(json.loads(response["content"][0]["text"]), status)
+            self.assertEqual(status["state"], "fault")
+            self.assertIn(LEGACY_OWNER_MISMATCH, status["message"])
+            self.assertIn("paused", status["message"].lower())
+            return status
+
+        curtain_status()
+        for name, arguments in [
+            ("mac_key", {"key": "☃"}),
+            ("mac_type_text", {"text": "", "app": "No Such App 7f3c"}),
+            ("mac_ax_action", {"ref": "bad-ref", "action": "not-an-action"}),
+        ]:
+            with self.subTest(name=name, arguments=arguments):
+                self.assertEqual(self.error_details(name, arguments), {
+                    "code": "SETUP_PROBLEM", "delivered": False, "retry": "user",
+                })
+        curtain_status()
 
 if __name__ == "__main__":
     if len(sys.argv) > 1:

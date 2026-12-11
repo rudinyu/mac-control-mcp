@@ -56,6 +56,8 @@ private enum ScreenshotMarkupTests {
     static func main() {
         testRasterOrderAndOpaqueRedaction()
         testBadRegionsAreRejected()
+        testRedactionsBlockMouseCoordinates()
+        testScreenshotWindowPairSelection()
         if ProcessInfo.processInfo.environment["MACCONTROL_TEST_VISION"] == "1" {
             testVisionReadsOnlyTheRedactedOutput()
         } else {
@@ -146,6 +148,72 @@ private enum ScreenshotMarkupTests {
         } catch {
             check("reject out-of-range line width with width error", false)
         }
+    }
+
+    private static func testRedactionsBlockMouseCoordinates() {
+        let redactions = [ScreenshotMarkup.UnitRect(x: 0.25, y: 0.25, width: 0.25, height: 0.50)]
+        let rects = ScreenshotMarkup.redactionPixelRects(redactions, width: 64, height: 64)
+        check("redaction pixel bounds match the rendered region", rects == [CGRect(x: 15.5, y: 15.5, width: 17, height: 33)])
+        check("click inside redaction is refused", ScreenshotMarkup.pointIntersectsRedaction(CGPoint(x: 20, y: 30), rects: rects))
+        check("click outside redaction is allowed", !ScreenshotMarkup.pointIntersectsRedaction(CGPoint(x: 10, y: 30), rects: rects))
+        check("drag crossing redaction is refused", ScreenshotMarkup.segmentIntersectsRedaction(
+            from: CGPoint(x: 5, y: 30), to: CGPoint(x: 50, y: 30), rects: rects))
+        check("drag missing redaction is allowed", !ScreenshotMarkup.segmentIntersectsRedaction(
+            from: CGPoint(x: 5, y: 5), to: CGPoint(x: 10, y: 55), rects: rects))
+    }
+
+    private static func testScreenshotWindowPairSelection() {
+        let pairA = ScreenshotMarkup.WindowPair(accessibilityIndex: 0, screenWindowID: 101)
+        let pairB = ScreenshotMarkup.WindowPair(accessibilityIndex: 1, screenWindowID: 202)
+        let distinct = [pairA, pairB]
+        check("explicit ref selects one of two distinct app windows",
+              ScreenshotMarkup.uniqueWindowPair(distinct, selecting: 0) == pairA)
+        check("explicit ref selects the other distinct app window",
+              ScreenshotMarkup.uniqueWindowPair(distinct, selecting: 1) == pairB)
+        check("app-wide selection refuses multiple windows",
+              ScreenshotMarkup.uniqueWindowPair(distinct, selecting: nil) == nil)
+        check("same AX frame/title mapping to two SC windows is ambiguous",
+              ScreenshotMarkup.uniqueWindowPair([
+                .init(accessibilityIndex: 0, screenWindowID: 101),
+                .init(accessibilityIndex: 0, screenWindowID: 202)
+              ], selecting: 0) == nil)
+        check("same SC window mapping to two AX windows is ambiguous",
+              ScreenshotMarkup.uniqueWindowPair([
+                .init(accessibilityIndex: 0, screenWindowID: 101),
+                .init(accessibilityIndex: 1, screenWindowID: 101)
+              ], selecting: 0) == nil)
+        check("same-title same-frame windows fail closed in both directions",
+              ScreenshotMarkup.uniqueWindowPair([
+                .init(accessibilityIndex: 0, screenWindowID: 101),
+                .init(accessibilityIndex: 1, screenWindowID: 101),
+                .init(accessibilityIndex: 0, screenWindowID: 202),
+                .init(accessibilityIndex: 1, screenWindowID: 202)
+              ], selecting: 0) == nil)
+
+        let mixedGeometry = [pairA, pairB]
+        check("app-wide screenshot refuses a second full-frame pair despite one exact title",
+              ScreenshotMarkup.selectedWindowPair(geometryPairs: mixedGeometry, titlePairs: [pairA], selecting: nil) == nil)
+        check("explicit ref uses its direct title+frame match",
+              ScreenshotMarkup.selectedWindowPair(geometryPairs: mixedGeometry, titlePairs: [pairA], selecting: 0) == pairA)
+        check("explicit ref uses unique full-frame mapping when its API titles differ",
+              ScreenshotMarkup.selectedWindowPair(geometryPairs: mixedGeometry, titlePairs: [pairA], selecting: 1) == pairB)
+
+        let maximizedGeometry: [ScreenshotMarkup.WindowPair] = [
+            .init(accessibilityIndex: 0, screenWindowID: 101),
+            .init(accessibilityIndex: 0, screenWindowID: 202),
+            .init(accessibilityIndex: 1, screenWindowID: 101),
+            .init(accessibilityIndex: 1, screenWindowID: 202)
+        ]
+        let maximizedTitles: [ScreenshotMarkup.WindowPair] = [
+            ScreenshotMarkup.WindowPair(accessibilityIndex: 0, screenWindowID: 101),
+            ScreenshotMarkup.WindowPair(accessibilityIndex: 1, screenWindowID: 202)
+        ]
+        check("explicit refs distinguish maximized windows with consistent titles",
+              ScreenshotMarkup.selectedWindowPair(geometryPairs: maximizedGeometry,
+                                                   titlePairs: maximizedTitles, selecting: 1) == pairB)
+        check("app-wide selection refuses maximized sibling windows",
+              ScreenshotMarkup.selectedWindowPair(geometryPairs: maximizedGeometry,
+                                                   titlePairs: maximizedTitles, selecting: nil) == nil)
     }
 
     private static func testVisionReadsOnlyTheRedactedOutput() {

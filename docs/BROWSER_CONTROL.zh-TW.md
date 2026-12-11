@@ -15,7 +15,7 @@ sh scripts/package-browser-extensions.sh /絕對路徑/mac-control-browser-packa
 - Chrome：將 `com.openai.maccontrol.browser.chrome.json` 放入 `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/`
 - Firefox：將 `com.openai.maccontrol.browser.firefox.json` 放入 `~/Library/Application Support/Mozilla/NativeMessagingHosts/`
 
-主機 manifest 指向套件資料夾中的執行檔，因此請維持套件路徑不變。如果已建置 `MacControl.app`，manifest 會改指向 `MacControlHelper.app` 內的執行檔。
+主機 manifest 指向套件資料夾中的執行檔，因此請維持套件路徑不變。如果已建置 `MacControl.app`，manifest 會改指向已封裝的 `MacControlHelper.app` 中、已簽署的 browser-host 執行檔。MacControl 也會把已簽署的 Helper 複製到 `~/Library/Application Support/MacControl/MacControlHelper.app`，讓它取得獨立的 macOS 權限。
 
 開啟一般的 HTTP 或 HTTPS 網頁，點選擴充功能按鈕，授權該網站並連接 MacControl。擴充功能只會要求目前網站的選擇性主機權限。`activeTab` 僅用於工具列點擊後辨識目前頁面，本身不會授予 MCP 背景存取權。每個網站都要分別授權。瀏覽器設定頁、內部頁面與本機檔案網址不支援控制。
 
@@ -27,9 +27,9 @@ sh scripts/package-browser-extensions.sh /絕對路徑/mac-control-browser-packa
 BUILD_SAFARI_PROJECT=1 sh scripts/package-browser-extensions.sh /絕對路徑/新的套件資料夾
 ```
 
-Safari app 與 app extension 共用 `group.tw.com.eaman.MacControlBrowser`。這個 App Group 必須由簽署團隊註冊；若團隊使用其他群組 ID，請同步修改 `Sources/Shared/BrowserNativeWire.swift`、`App/Helper.entitlements` 與 `BrowserExtension/safari/AppGroup.entitlements`。Safari 原生 app extension 會透過 App Group socket 長輪詢，將受限請求轉給背景腳本。套件中的 `MacControlHelper.app` 也帶有相同群組 entitlement。使用者仍須在 Safari 啟用擴充功能，並在 Safari 擴充功能控制項中授權網站。
+Safari app 與 app extension 共用 `group.tw.com.eaman.MacControlBrowser`。這個 App Group 必須由簽署團隊註冊；若團隊使用其他群組 ID，請同步修改 `Sources/Shared/BrowserNativeWire.swift`、`App/Helper.entitlements` 與 `BrowserExtension/safari/AppGroup.entitlements`。Safari 原生 app extension 會透過 App Group socket 長輪詢，將受限請求轉給背景腳本。封裝的 Helper 與它複製到 Application Support 的已簽署版本都帶有相同群組 entitlement。使用者仍須在 Safari 啟用擴充功能，並在 Safari 擴充功能控制項中授權網站。
 
-未簽署 entitlement 的獨立 `mac-control-mcp` 程序無法使用 App Group 路徑。Safari 需透過已封裝的 helper 執行。App Group 路徑已完成編譯檢查，但尚未做執行期測試；該測試需要簽署並啟用 Safari 擴充功能與 MacControlHelper。
+第一次呼叫瀏覽器工具並指定 `browser: "safari"` 時，Helper 才會開啟 Safari 的 App Group 連線。請使用 MacControl 安裝的已簽署 MacControlHelper。已啟用的 Safari 擴充功能與 Helper 都用同一個 App Group 簽署後，兩者的實際連線仍待驗證。
 
 ## 使用
 

@@ -164,7 +164,7 @@ struct SetupView: View {
             Button("Remove", role: .destructive) { Task { await model.removeEverything() } }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This disconnects every client, deletes the sandbox (MacControl's Linux VM, or the sandbox image in your own Docker or in Apple container) and the tools MacControl downloaded, and resets its settings and permissions. Your workspace, your logs, your own Docker, and Apple container stay. Afterwards, move MacControl to the Trash.")
+            Text("This disconnects every client, deletes the sandbox (MacControl's Linux VM, or the sandbox image in your own Docker or in Apple container), the downloaded tools, and the standalone MacControlHelper.app. It resets MacControl's settings and permissions. Your workspace, your logs, your own Docker, and Apple container stay. Afterwards, move MacControl to the Trash.")
         }
         .alert("Allow commands outside the sandbox?", isPresented: $confirmHostExec) {
             Button("Allow host_exec", role: .destructive) { model.allowHost = true }
@@ -327,8 +327,8 @@ struct SetupView: View {
 
     private var paneButtons: some View {
         HStack {
-            Button(model.accessibilityPaneName) { model.openPrivacyPane("Privacy_Accessibility") }
-            Button("Screen Recording") { model.openPrivacyPane("Privacy_ScreenCapture") }
+            Button(model.accessibilityPaneName) { model.openPrivacyPane(.accessibility) }
+            Button("Screen Recording") { model.openPrivacyPane(.screenRecording) }
         }
     }
 
@@ -343,7 +343,7 @@ struct SetupView: View {
                         .foregroundStyle(granted ? .green : .blue).accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("MacControlHelper").font(.headline)
-                        Text("Used when Claude Desktop or the Codex app runs mac-control.").font(.callout).foregroundStyle(.secondary)
+                        Text("Standalone helper for Claude Desktop and the Codex app's mac-control server.").font(.callout).foregroundStyle(.secondary)
                         if granted, model.helperGrantedThisRun {
                             Text("Quit and reopen Claude Desktop or the Codex app so it uses these permissions.")
                                 .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
@@ -355,11 +355,15 @@ struct SetupView: View {
                             }
                             .font(.callout).foregroundStyle(.secondary)
                         }
+                        if !granted {
+                            Text("If MacControlHelper.app isn't listed under this section, click + and choose ~/Library/Application Support/MacControl/MacControlHelper.app.")
+                                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                     Spacer()
                     if !granted {
                         Button("Ask macOS") { Task { await model.requestHelperPermissions() } }.disabled(model.busy)
-                            .help("Shows the macOS prompts and adds MacControlHelper to both lists, or opens System Settings if macOS asked before.")
+                            .help("Asks macOS to request these permissions. You must approve each one in System Settings; if MacControlHelper.app isn't listed, add it there with +.")
                     }
                     paneButtons
                 }
@@ -417,7 +421,7 @@ struct SetupView: View {
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             if helperRequestAttempted {
-                Text("Confirm MacControl.app and MacControlHelper.app both appear in Screen & System Audio Recording in System Settings, and turn on both switches. If MacControlHelper.app is missing, click + below the list in System Settings, browse through Applications, MacControl.app, Contents, and Helpers, then select MacControlHelper.app. Use Show Helper in Finder to help locate it.")
+                Text("In Screen & System Audio Recording, turn on the switches for MacControl.app and the standalone MacControlHelper.app if they are listed. If either app is missing, click + below the list and add MacControl.app from Applications or MacControlHelper.app from ~/Library/Application Support/MacControl. Use Show Helper in Finder to reveal the helper.")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             HStack {
@@ -429,7 +433,7 @@ struct SetupView: View {
                         .disabled(model.busy)
                 }
                 Button("Open Screen & System Audio Recording Settings…") {
-                    model.openPrivacyPane("Privacy_ScreenCapture")
+                    model.openPrivacyPane(.screenRecording)
                 }
                 if helperRequestAttempted {
                     Button("Show Helper in Finder") { model.revealHelperApp() }

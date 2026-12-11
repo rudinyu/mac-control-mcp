@@ -10,10 +10,11 @@ You normally do not call these tools yourself. You describe a task, and the agen
 
 ## The basic loop
 
-1. **`mac_status`**: checks permissions and reports the frontmost app.
-2. **`mac_screenshot`**: shows the agent the screen.
-3. **Act**: click with `mac_mouse`, type with `mac_type_text` or `mac_key`, or read controls with `mac_ui_tree` and act on one by its ref with `mac_ax_action`.
-4. **`mac_screenshot` again**: confirms the result before the next step.
+1. Call `mac_status` and use `mac_list_apps` to identify the target app.
+2. Read the target app with `mac_find` or `mac_ui_tree`. If you need to see the window, use `mac_screenshot` or `mac_screenshot_markup` with `app` and `background: true`.
+3. Pass the control’s `ref`, its `app`, and `background: true` to `mac_ax_action`. Use `set_value` for a writable field, `press` for a button, or `confirm` when the control supports it.
+4. If AX cannot find the control or reports that the action was never sent, capture the named window with `mac_screenshot` or `mac_screenshot_markup` and `background: true`. Inspect the returned image and use the visible control’s center for `x` and `y`. Pass its `screenshot_id`, the same `app`, `background: true`, and `method: "mouse"` to `mac_mouse` for a real click. Capture the window again to verify the result. For a custom editor, visually confirm that the intended input is selected, then pass the new image’s `screenshot_id` to `mac_type_text` or `mac_key`. If an earlier action might have taken effect, inspect the result before repeating it.
+5. For a chat message, check the conversation header before sending and look for the new outgoing bubble in the transcript afterwards.
 
 Example requests:
 
@@ -25,13 +26,13 @@ Example requests:
 
 ## Two rules that prevent most mistakes
 
-**Mouse coordinates come from the latest screenshot.** `mac_mouse` uses positions in the most recent `mac_screenshot` image. The image is the size of the screen in points, as `mac_status` reports it, for example 1920 × 1080, so its positions are also the units of `mac_window` frames. With `full_resolution` it keeps every pixel of a Retina display, usually twice the width and height, and `mac_mouse` then takes pixel positions. Always go by the size the screenshot reports. Take a new screenshot after anything moves, and after the resolution changes.
+**Use the latest image for coordinates.** Both `mac_screenshot` and `mac_screenshot_markup` return image dimensions. `(0, 0)` is the top-left corner of the captured display or window. On a Retina display, `full_resolution` returns more pixels for the same screen area. Take a fresh screenshot whenever the target moves or changes.
 
-**Always name the target app.** When the agent runs in a terminal or in Claude Desktop, focus often returns to that window between two tool calls. Input sent without a target then lands in the agent's own window, or in whatever app came to the front. Pass `app` to `mac_screenshot`, `mac_mouse`, `mac_scroll`, `mac_type_text`, and `mac_key`. The server brings that app to the front, checks again just before sending, and sends nothing if another app has taken focus. For `mac_mouse`, it also refuses to click when the last screenshot was not taken with that app in front, when its window has moved or resized since, or when the point is over another app, such as a window on top, the Dock, or a menu bar icon. `mac_scroll` refuses when the pointer is over another app. Some panels, such as Open and Save in sandboxed apps, run in a separate process; to click in one, leave out `app` for that click.
+**Name the target app.** In the background, use `mac_find` to identify the element and act directly on its ref. A screenshot is optional unless you need a visual check or a coordinate-based click. In foreground mode `mac_mouse` checks the app under the point and its window against the display screenshot. `mac_scroll` checks the app under the pointer. Some system panels belong to a separate process.
 
 Without `app`, the server still refuses input that would reach the app the agent itself runs in, such as the terminal, Claude, or Codex: keys and text while that app is in front, and clicks and scrolls over it. Pass `app` with that app's name to send input there on purpose. A click without `app` also needs the app that was in front for the last screenshot to still be in front, with its window unchanged. The app running the agent is found through the server's parent processes, so it is not found when the server runs under tmux or a similar tool.
 
-To make sure keys and text go to one window of an app, such as one document of several, pass `window` with a ref from `mac_window list`. Nothing is sent unless that window is the app's focused window; use `mac_window` `focus` first. The results of `mac_type_text` and `mac_key` name the window that had focus.
+For foreground keyboard input to a particular document, pass its `window` ref from `mac_window list`. That window must have focus. In background mode pass `app` and the expected `field` ref. To write directly to a field that lacks keyboard focus, use `mac_ax_action` with `set_value` when the field offers it.
 
 Add a line like this to your request:
 
@@ -47,25 +48,36 @@ A successful call returns one JSON object, as the result's `structuredContent` a
 
 Reports Accessibility and Screen Recording permission, whether the screen is locked (`screen_locked` and `screen_locked_reason`), the Screen Curtain's state (`curtain_state`), the frontmost app, the main display's size, every display in use (`displays`), the cursor position, and the size of the last screenshot. It takes no parameters and changes nothing. Call it first in every session.
 
+### `mac_list_apps` and `mac_launch_app`
+
+Call `mac_list_apps` with `{}` to discover running GUI apps, including those with no open windows. Each row identifies the app by name, bundle ID and PID, and includes its activation policy, active state and hidden state. Most control tools target regular apps with Dock icons. The inventory also includes accessory apps such as menu bar utilities.
+
+Call `mac_launch_app` with an installed app's `bundle_id`, for example `{"bundle_id":"com.apple.TextEdit"}`. Background launch is the default. Pass `background: false` to bring the app forward. The result identifies the running process and reports its active state. Use `mac_window list` to check whether it opened a window.
+
 ### `mac_screenshot`
 
-Captures the main display, or another one, as a JPEG, scaled to the screen's size in points. The image size sets the coordinate space for `mac_mouse` until the next screenshot, and the result's `width`, `height`, `full_resolution`, and `display` say what it is. It needs Screen Recording permission. While the [Screen Curtain](#mac_curtain_status) is active, the image leaves out the curtain and shows the desktop beneath it; `app` is refused then, and mouse input stays paused.
+The default display capture returns a JPEG. Naming an `app` in this mode activates it before capture. For a background visual check, pass `app`, `background: true` and the window ref from `mac_window list`. This needs Accessibility and Screen Recording. While the [Screen Curtain](#mac_curtain_status) is active, a display capture without `app` shows the desktop beneath it and pointer input stays paused.
+
+When ScreenCaptureKit reports a reduced frame, the server can try SkyLight for the same window. It checks the window’s identity and full image dimensions before returning coordinates. If Stage Manager supplies only a thumbnail, use the app’s AX controls. Choose points directly in the returned window image, including on Retina displays.
 
 | Parameter | Type | Notes |
 | --- | --- | --- |
-| `app` | string | App to bring to the front before capturing, as for `mac_type_text`. Also brings its window back from the Stage Manager strip; an app with no open window may open a new one. Needs Accessibility permission. |
+| `app` | string | Running app name or bundle ID. Required for a background window capture. |
+| `background` | boolean | Capture the target window without activating the app. Default `false`. |
+| `capture_method` | string | For background windows, `auto` uses ScreenCaptureKit first. Use `skylight` to request the window image from WindowServer. The result identifies the method that supplied the pixels. |
+| `window` | string | AX window ref for background capture when you need a particular window. Get the ref from `mac_window list`. |
 | `display` | integer | The `index` of a display in `mac_status` `displays`, which lists the main display first. Default 1. `mac_mouse` then takes positions on that display. |
 | `full_resolution` | boolean | Keep every pixel of a Retina display, for reading small text. The image is about four times the data, and `mac_mouse` takes positions in its pixels. Default false. |
 
 ### `mac_screenshot_markup`
 
-Captures the same display as `mac_screenshot`, then returns a PNG with any annotations and opaque black redactions applied. Coordinates are normalized fractions of the output image, with `(0, 0)` at its top-left and `(1, 1)` at its bottom-right. Redactions cover the screenshot and every annotation beneath them; Apple Vision runs locally on those final pixels. `recognized_text` contains the OCR lines, including Traditional Chinese and English when supported by the installed macOS. The raw screenshot is never included in the result.
+Accepts the same display or window target as `mac_screenshot`. It returns a PNG with annotations and opaque black redactions applied. Redaction and annotation positions are fractions of the image, from `(0, 0)` at the top-left to `(1, 1)` at the bottom-right. Apple Vision reads the final pixels locally. `recognized_text` holds the OCR lines, including Traditional Chinese and English when supported.
 
-This tool does not change the `mac_mouse` screenshot baseline. Call `mac_screenshot` before using coordinates with `mac_mouse`.
+Use the returned image directly for the next `mac_mouse` call. Choose a visible point outside all redactions. A drag must also stay clear of redactions along its path.
 
 | Parameter | Type | Notes |
 | --- | --- | --- |
-| `app` | string | Optional app to bring to the front before capture, as for `mac_screenshot`. |
+| `app`, `background`, `window`, `capture_method` | as above | Select the display or a particular app window as for `mac_screenshot`. |
 | `display` | integer | Display index from `mac_status`; default 1. |
 | `full_resolution` | boolean | Keep every display pixel. Default false; very large PNG results are refused. |
 | `annotations` | array, up to 50 | Optional rectangle and arrow marks. Each item needs `type`, `x1`, `y1`, `x2`, and `y2`; `color` can be `red`, `orange`, `yellow`, `green`, `blue`, or `white`, and `line_width` is 1–32 output pixels (default 4). A rectangle uses the bounding box between its two points; an arrow points from the first to the second. |
@@ -96,7 +108,10 @@ Shows the macOS Screen Recording permission prompt. Use it once if `mac_status` 
 | `action` | string, required | `move`, `click`, `double_click`, `right_click`, or `drag` |
 | `x`, `y` | number, required | Position in the latest screenshot: screen points, or pixels with `full_resolution` |
 | `to_x`, `to_y` | number | End position, required for `drag` |
-| `app` | string | App the click is meant for. Take the screenshot with the same `app` first. |
+| `app` | string | Use the app that owns the target. |
+| `background` | boolean | Target the named app through its latest window capture. |
+| `screenshot_id` | string | ID of the exact image used to pick the point. Required for `method: "mouse"`. |
+| `method` | string | `auto` prefers an AX press for a background click. `mouse` sends an event to the target process. `sky_click` requests a left click in the window shown by the supplied `screenshot_id`. |
 
 ```json
 {"action": "click", "x": 1039, "y": 2097}
@@ -126,7 +141,10 @@ It scrolls wherever the pointer is, so move the pointer over the target with `ma
 | `text` | string, required | 1 to 2000 characters; any Unicode, including Chinese and emoji |
 | `app` | string | Name or bundle ID of a running app to type into, such as `TextEdit` or `com.apple.TextEdit` |
 | `window` | string | A window ref from `mac_window list`; nothing is pasted unless it is its app's focused window |
-| `background` | boolean | Type into `app`'s focused text field without bringing `app` to the front and without the clipboard. See [Background input](#background-input). |
+| `field` | string | Optional expected AX text-field ref for background input. The field must already have focus in the named app. |
+| `background` | boolean | Post text to the named app without using the clipboard. |
+| `screenshot_id` | string | For visual background input, use the latest window image showing the selected editor. Omit `field` and `window` in this mode. |
+| `key_method` | string | Use `sky_key` with a background window screenshot to request temporary keyboard focus inside the target app. |
 
 ```json
 {"text": "測試中文 abc", "app": "TextEdit"}
@@ -134,7 +152,7 @@ It scrolls wherever the pointer is, so move the pointer over the target with `ma
 
 The text is pasted: the server puts it on the clipboard, presses Command-V, and then restores your previous clipboard. Pasting works with input methods such as Zhuyin, where simulated key presses would not. If another app changes the clipboard during the paste, the server leaves that change alone. A clipboard over 40 MB, or one that cannot be saved exactly, cancels the input instead of losing your data.
 
-The result names the app that received the text, for example `Inserted 8 characters into TextEdit via Command-V.`, and in `window` the title of its focused window.
+The result reports the target app and its focused window. For foreground input, Command-V posts the paste. Read back the field when you need to confirm its contents.
 
 ### `mac_key`
 
@@ -144,29 +162,52 @@ The result names the app that received the text, for example `Inserted 8 charact
 | `modifiers` | array | Any of `cmd`, `shift`, `alt`, `ctrl` |
 | `app` | string | Same as for `mac_type_text` |
 | `window` | string | Same as for `mac_type_text` |
-| `background` | boolean | Press a key without bringing `app` to the front. Ordinary keys and combinations containing only `shift` and/or `alt` use its focused text field; combinations containing `cmd` or `ctrl` use a process-targeted shortcut attempt and require a different, known app in front. See [Background input](#background-input). |
+| `field` | string | For a background key that uses a text field, require this exact AX field to have focus. |
+| `background` | boolean | Post directly to `app`. See [Background input](#background-input). |
+| `screenshot_id` | string | For visual background input, bind this key to the window you just inspected. Omit `field` and `window`. |
+| `key_method` | string | With a fresh background window screenshot, `sky_key` posts an editing key to the selected editor. It accepts ordinary characters, navigation and editing keys, and optional Shift. Use the existing shortcut path for Command, Option or Control. |
 
 ```json
 {"key": "n", "modifiers": ["cmd"], "app": "TextEdit"}
 {"key": "enter"}
 ```
 
-A character is found on the keyboard layout in use, so `cmd`+`z` presses the key marked Z on AZERTY or Dvorak too. With a non-Latin layout, such as Russian, the Latin layout macOS uses for shortcuts is used. A digit is the top-row key even on AZERTY, where that key types the digit only with `shift`, since macOS matches shortcuts such as `cmd`+`1` to it; to type digits there, use `mac_type_text`. For a character that needs `shift` or `alt`, give the key and the modifier, such as `1` with `shift` for `!` on a US keyboard, or type it with `mac_type_text`. Media keys, such as volume, are not supported.
+Foreground `mac_key` checks the target before posting. `event_posted: true` records the Core Graphics call. It returns `verified: false` because the app's handling of the key is unknown. Use `mac_wait`, an AX read, or a fresh screenshot to check the effect before repeating a key such as Enter.
+
+A character uses the current keyboard layout. For example, `cmd`+`z` uses the key marked Z on AZERTY and Dvorak. On a non-Latin layout, macOS's Latin shortcut layout is used. A digit refers to the top-row key, including on AZERTY. To type literal digits or characters that require a modifier, use `mac_type_text`, or give the base key and the modifier. Media keys are unsupported.
 
 ### Background input
 
-With `background: true`, `mac_type_text` and `mac_key` send their input to `app`'s own process, so `app` stays where it is and whatever you are using keeps the keyboard. It needs `app`, and does not take `window`.
+With `background: true`, `mac_type_text` and `mac_key` post events to the specified app process. An app can activate itself while handling them. Pass `app` and omit `window`.
 
-- `mac_type_text` and background `mac_key` input without `cmd` or `ctrl` require `app`'s focused element to be a text field, text area, combo box, or search field, and not a password field. This includes `alt` combinations, which can produce text. Focus one first, for example with `mac_ax_action` `focus`.
+- For text and keys without `cmd` or `ctrl`, inspect the target's focused text field, text area, combo box or search field. When it has no focused field, use `mac_find` to locate the intended control and inspect its `actions`. Some address bars expose `press` to enter editing mode. After a background AX press, verify the field and foreground state before typing.
 - Text goes in as typed characters, without the clipboard and without the input method, so Chinese and emoji arrive as given.
 - For `mac_key`, combinations containing `cmd` or `ctrl` take the app-level path. They require an explicit running `app`, but do not require a focused text field. The server must confirm a different, known app in front; it sends events only to the target process, does not activate it, and does not use global HID. If the foreground app is unknown or is the target, no shortcut is sent. Combinations with only `shift` and/or `alt` stay on the text-field-safe path because `alt` can produce text.
 - Process-targeted shortcuts are best-effort. Core Graphics provides no delivery or app-handling acknowledgment, so this path always returns `verified: false`; inspect the app before retrying. For text input and `mac_key` combinations containing only `shift` and/or `alt`, `verified` checks whether read-back showed the text or changed the focused field's text or selection. A key such as `end`, which only scrolls a text area, reports `verified: false`.
-- It also works while the [Screen Curtain](#mac_curtain_status) is active, when other keyboard input is paused.
-- `mac_mouse` and `mac_scroll` use the real pointer and cannot target a background app. Background pointer movement, clicking, dragging, and scrolling are not simulated; use `mac_ax_action` on an Accessibility element instead.
+- While the [Screen Curtain](#mac_curtain_status) is active, use the existing background keyboard path. Visual input requires a fresh capture with the curtain inactive.
+- For a background click, choose a visible point outside redactions and pass the image’s `screenshot_id`. The server posts events to the target process and supplies the window-local point through `CGEventSetWindowLocation`. macOS exports this function without declaring it in the public SDK headers. If it is unavailable, the tool reports that before posting. Some controls accept clicks only when their window is active. After `event_posted: true`, capture the window again to verify the effect and obtain a new ID for the next visual action.
 
-For background Accessibility actions, pass `background: true` and `app` with the app that owns the ref. The server requires a different, known app to be in front and does not activate the target. `focus` and `raise` are refused in this mode. Some apps can still activate themselves while handling an Accessibility action, so the result reports whether the original foreground PID stayed unchanged. If focus changed or could not be checked, the result says so; mac-control never restores focus.
+When a custom editor has no accessible text field, click it using its screenshot coordinates. Take another background screenshot, confirm the editor and use its new `screenshot_id` with `mac_type_text` or `mac_key`. The server checks the window and the foreground app before posting keyboard events to the target process. Secure Event Input blocks this mode. Some windows ignore background keys. Verify the text or action in the next image before continuing.
 
-Background text input was checked with TextEdit. Process-targeted shortcuts are best-effort and may be ignored or handled differently by each app, especially browsers and Electron apps. Since shortcut delivery and app handling cannot be confirmed, inspect the app before retrying.
+For an editor that requires an active window, request `method: "sky_click"` at the visible control, inspect a new screenshot, then pass its ID and `key_method: "sky_key"` to the keyboard tool. The result reports the route used. `sky_key` requests temporary key-window focus inside the target app through a private macOS interface. For a custom editor whose window is verified but whose key-window status is uncertain, `windowed` sends the event directly to that window's process with its window number. MacControl chooses the route before posting. Read back the result before repeating a click or key that may have taken effect.
+
+For background Accessibility actions, pass `app`, `ref` and `background: true`. The tool checks that the ref belongs to the app and that another known app has the foreground. The `foreground_app_before`, `foreground_app_after` and `foreground_changed` fields describe the observations around the action. `null` means the relevant observation was unavailable. If the target took focus, inspect it before continuing. In this mode `focus` and `raise` are refused.
+
+### App compatibility
+
+Background capture depends on what WindowServer retains for the selected window. On a 2× display, SkyLight returned a complete 2582 × 1280 image of a 1291 × 640-point WeChat window while another app was in front. In another Stage Manager layout the same window yielded only 268 × 212 pixels. LINE yielded 214 × 222 pixels for a 1065 × 766-point window. MacControl refused both thumbnails as click targets. Background AX search remained available in both apps.
+
+`mac_list_apps` includes apps with Dock icons and accessory apps such as menu-bar utilities. The desktop input tools target running apps with Dock icons by name or bundle ID. Finder, Chrome and LINE expose AX windows. Individual controls vary even between two windows of the same app. If a custom control has no AX action, use its window image for the click and check the next image for the expected change.
+
+On macOS 27.2.1 a background AppKit document window received a screenshot-positioned click, Unicode text across two key events, and one Return in its custom editor. A separate run recorded one `sky_click` in that editor, followed by the exact text and one Return via `windowed`, while the original foreground app kept focus. A nonactivating `NSPanel` received the click and observed the keyboard events in its process, but its editor stayed empty. Check the visible result before trying another key.
+
+In LINE 26.6.0, the chat-list search control was an `AXTextField` labelled `搜尋聊天和訊息`. In WeChat 4.2.1, the search control was an `AXTextArea` labelled `Search`, alongside a separate chat editor. Both accepted a short background `set_value`, allowed an independent readback, and returned to an empty search field after clearing. In the LINE test a 26-character query read back as its first 20 characters. Read the resulting value before repeating an action.
+
+TextEdit has been checked for background text input. For a chat app, confirm the conversation header before sending and look for the outgoing message in that conversation after Enter.
+
+### `mac_prepare_web_accessibility`
+
+Chrome and Electron apps such as Slack and VS Code can build their web accessibility tree on demand. If only the window shell appears, call `mac_prepare_web_accessibility` with a running app name or bundle ID, for example `{"app":"com.google.Chrome","max_depth":5}`. The tool requests accessibility from that app, then returns its tree. The optional `max_depth` has the same range as in `mac_ui_tree`. The `web_accessibility` report records each flag’s status and readback. Look in the tree for the actual control, then use `mac_find` as usual. Ordinary `mac_ui_tree` calls remain read-only. Chrome also supports DOM control through the browser extension. [Browser DOM control](BROWSER_CONTROL.md)
 
 ### `mac_ui_tree`
 
@@ -174,11 +215,12 @@ Background text input was checked with TextEdit. Process-targeted shortcuts are 
 | --- | --- | --- |
 | `max_depth` | integer, 0 to 8 | How deep to read; default 5 |
 | `root` | string | A ref to read below, instead of the focused window |
+| `children_offset` | integer | With `root`, read a shallow page of direct children starting at this zero-based index. |
 | `app` | string | App to read; default is the frontmost app |
 
 Returns the Accessibility tree of the app's focused window as JSON, with each element's role, title, description, and value, plus the element that has keyboard focus. Use it to find buttons and fields by name instead of by pixel position. It reads at most 200 elements for at most 5 seconds, and cuts each value to 200 characters. Password field values are never included. With `app`, it reads that app without bringing it to the front.
 
-Each element that can be acted on also has a `ref`, such as `"ref": "k3f9q2.12"`, and `actions`, the `mac_ax_action` actions it offers. An element whose children are not all listed shows `more_children`, the number left out, and also has a `ref`. Pass that ref as `root` to read below it. That happens for two reasons: `max_depth`, which you chose, and the read stopping early.
+Each actionable element has a `ref` and `actions`. A node with omitted children carries its own `ref` and `more_children`. To reach a sibling past the 200-element budget, pass that node's ref as `root` and set `children_offset` to `0`. Pass the returned `next_offset` with the same root to continue until it is `null`. Read each child ref separately when you need its descendants.
 
 The result says whether the read stopped early:
 
@@ -186,7 +228,7 @@ The result says whether the read stopped early:
 | --- | --- |
 | `complete` | `true` when everything down to `max_depth` was read. Elements left out only because of `max_depth` do not make it `false`. |
 | `truncated` | `true` when the read stopped early |
-| `stopped_by` | Why it stopped: `element_limit` (200 elements), `time_limit` (5 seconds), or `app_not_answering`; `null` when it did not |
+| `stopped_by` | `element_limit` (200 elements), `time_limit` (5 seconds), `app_not_answering`, or `read_error`. A completed read returns `null`. |
 | `elements_read` | How many elements were read |
 | `unanswered` | How many elements the app did not answer for within 2 seconds. Each is marked `"unanswered": true`. |
 
@@ -214,7 +256,8 @@ Give `role`, `text`, or both. Searches every window of the app, the focused one 
 
 - `element_limit` or `time_limit`: narrow the search with `root`.
 - `app_not_answering`: the app is busy or hung, and the search stopped at its first unanswered question instead of waiting on every element.
-- `null`: the search finished, but went no deeper than 40 levels somewhere, or could not read an element.
+- `read_error` means window discovery or an element read was incomplete.
+- `match_limit` means the requested match count was reached with elements still to inspect. A depth-limited search can also return `complete: false` with `stopped_by: null`.
 
 ```json
 {"app": "TextEdit", "role": "button", "text": "Save"}
@@ -246,7 +289,7 @@ Checks about four times a second, looking up the app's windows each time, so a d
 | `width`, `height` | number | For `resize` |
 | `app` | string | For `list`, the app to list; otherwise, act on this app's focused window when `window` is left out |
 
-`list` returns each window's app, title, `frame`, `minimized`, `main`, and `focused`, and a `ref`. Without `app` it lists the windows of every app with a Dock icon, up to 100. Frames are in screen points, the units of `main_display` in `mac_status`, the same units as the default `mac_screenshot` image.
+`list` checks the focused window, main window and Accessibility window list. When they yield no windows, it also checks the app’s direct AX children. Each result includes the app, title, `frame` in screen points, `minimized`, `main`, `focused` and `ref`. With no `app`, it enumerates regular apps with Dock icons. `truncated` marks the 100-window cap. If `complete` is false, check `stopped_by` and `failed_apps` before interpreting a partial or empty list.
 
 `focus` restores a minimized window, raises it, and brings its app to the front. `move` and `resize` return the window with `as_requested`, which is `false` when the app placed or sized it differently, for example to keep it on screen. A window whose size is fixed is refused with `ACTION_UNSUPPORTED`. `minimize` and `restore` send nothing when the window is already in that state. With Stage Manager on, macOS can ignore them; the tool then reports `OUTCOME_UNKNOWN`.
 
@@ -264,7 +307,7 @@ Checks about four times a second, looking up the app's windows each time, so a d
 | `action` | string, required | `press`, `show_menu`, `increment`, `decrement`, `confirm`, `cancel`, `raise`, `scroll_to_visible`, `set_value`, `focus`, `select`, `deselect`, `expand`, `collapse`, `check`, or `uncheck` |
 | `value` | string, up to 2000 characters | The text for `set_value`; not allowed with other actions |
 | `app` | string | If given, must be the ref's app; required with `background: true` |
-| `background` | boolean | Act on the ref without activating its app. Requires `app` to match the ref and a different, known app in front. `focus` and `raise` are refused. The result reports whether the original foreground PID stayed unchanged; an Accessibility action may still activate the target, and focus is never restored. Default `false` |
+| `background` | boolean | Set `true` to require a different known app in front. This requires a matching `app` and excludes `focus` and `raise`. When omitted, ordinary actions with a named `app` use AX directly and report the foreground before and after, including when the target is already in front. |
 
 Acts on the element through Accessibility, so it works without coordinates, does not move the pointer, does not intentionally activate the app, and does not use the clipboard. Before sending, it checks that the app has not quit or relaunched, that the element still exists with the same role, and that it still offers the action. Password fields cannot be set. `select` and `deselect` set whether a row or item is selected; `expand` and `collapse` open or close an outline row or disclosure; `check` and `uncheck` press a checkbox only when it is not already in that state. These four pairs send nothing when the element is already in the asked-for state. `scroll_to_visible` scrolls the element into view; it is mostly offered by web content. `set_value` sends a number to an element that holds one, such as a slider or stepper, and refuses anything other than a finite decimal number there. Some apps may activate themselves while handling an Accessibility action; with `background: true`, mac-control reports the foreground after the action and does not try to switch back.
 
@@ -321,7 +364,9 @@ A menu bar item from `mac_find` with `scope` `menubar` can be pressed without op
 
 Reports the local Screen Curtain: `state`, `native_screen_locked`, `display_count`, and a `message` that says why agents are paused, if they are. It takes no parameters and changes nothing.
 
-The Screen Curtain is a black cover that MacControl.app puts over every display, so people near the Mac do not see what the agent is doing. Only the person at the Mac turns it on and off, by pressing Control-Option-Command-F12; no tool can. It is a visual cover, not the macOS lock screen, and does not stop someone at the Mac from using it.
+After an upgrade, reopen the updated MacControl.app so it can restore the previous curtain state and publish it to the Helper. While an older copy of the menu bar app is still running, a new Helper can report `fault` and pause input until the updated app takes over.
+
+The Screen Curtain is a black cover that MacControl.app puts over every display, so people near the Mac do not see what the agent is doing. `mac_curtain_enable` can ask the already-running app to cover the displays; it does not launch the app and returns success only after full coverage is verified while macOS is unlocked. No tool can uncover the displays. The person at the Mac restores them with Control-Option-Command-F12. The curtain is a visual cover, not the macOS lock screen, and does not stop someone at the Mac from using it.
 
 | `state` | What agents can do |
 | --- | --- |
@@ -333,6 +378,10 @@ The Screen Curtain is a black cover that MacControl.app puts over every display,
 With **Lock the Mac When Someone Uses It** on in the MacControl menu, any keyboard or mouse input at the Mac while the curtain is active, other than its shortcut and the modifier keys, locks the Mac within about half a second, as Control-Command-Q does. That first key or click still reaches the app behind the curtain. Unlocking it then restores the displays, since the person who unlocked it is you. Input from another program that posts keyboard or mouse events also counts, while agents' background input does not. If the Mac does not lock within 3 seconds, the curtain stays and agents pause. The setting is off by default.
 
 A recording that is running when the curtain goes up can still be stopped, but its file is not returned. While macOS is locked, the curtain stays hidden behind the lock screen, and the lock's own limits apply.
+
+### `mac_curtain_enable`
+
+Asks the already-running MacControl.app to activate the Screen Curtain. It takes no parameters and returns only after the app's panels are verified to cover every display. The request fails if MacControl.app is not running, the native session is locked, or full coverage cannot be confirmed. It is one-way: use Control-Option-Command-F12 at the Mac to uncover the displays.
 
 ### `mac_record_start`, `mac_record_status`, `mac_record_stop`
 

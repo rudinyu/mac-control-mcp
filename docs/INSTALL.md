@@ -96,11 +96,11 @@ macOS grants permissions to the process responsible for the server. A terminal a
 | You use | Grant permission to |
 | --- | --- |
 | Claude Code or Codex in a terminal | That terminal app, such as Terminal or iTerm2 |
-| Claude Desktop, or the Codex desktop app | The server itself: `mac-control-mcp` from your build, or **MacControlHelper.app** when MacControl.app set it up |
+| Claude Desktop, or the Codex desktop app | The server itself: `mac-control-mcp` from your build, or the standalone **MacControlHelper.app** at `~/Library/Application Support/MacControl/MacControlHelper.app` when MacControl.app set it up |
 
 In **System Settings > Privacy & Security**, turn the app on under both:
 
-- **Accessibility** (called **Device Control and Data Access** on macOS 27): needed for the mouse, keyboard, text input, and UI tree tools.
+- **Accessibility** before macOS 27; **Device Control and Data Access** on macOS 27.0–27.2; **System & App Protection Override** on macOS 27.3 and later: needed for the mouse, keyboard, text input, and UI tree tools. If the responsible app is not listed, click **+** and choose it in this section.
 - **Screen & System Audio Recording**: needed for screenshots and screen recording.
 
 Then quit and reopen that app. macOS applies these permissions only to newly started processes.

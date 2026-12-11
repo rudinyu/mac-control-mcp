@@ -2,40 +2,181 @@ import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
 import CoreGraphics
+import Darwin
 import Foundation
 import ScreenCaptureKit
 
 private struct BackgroundField {
     let element: AXUIElement
+    let ref: AXRef?
+    let refName: String?
     let role: String
     let value: String?
     let selection: CFRange?
     let window: String?
 }
 
+private struct ForegroundObservation {
+    let before: NSRunningApplication?
+    let after: NSRunningApplication?
+
+    var fields: [String: Any] {
+        let changed: Any
+        if let before, let after {
+            changed = before.processIdentifier != after.processIdentifier
+        } else {
+            changed = NSNull()
+        }
+        return ["foreground_app_before": before?.localizedName ?? NSNull(),
+                "foreground_app_after": after?.localizedName ?? NSNull(),
+                "foreground_changed": changed]
+    }
+}
+
 private final class CaptureBox<T>: @unchecked Sendable {
     var result: Result<T, Error>?
 }
 
+// Internal signal used only when AX conclusively did not send a press and window-targeted mouse input may proceed.
+private struct AXMouseUnavailable: Error {}
+
+// CoreGraphics exports this window-local coordinate setter on current macOS releases, but omits it from the
+// public SDK headers. Resolve it only for the explicit visual mouse path; if absent, fail before posting.
+private enum QuartzWindowLocation {
+    typealias Setter = @convention(c) (UnsafeRawPointer, Double, Double) -> Void
+    private static let framework = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY | RTLD_LOCAL)
+    private static let symbol = framework.flatMap { dlsym($0, "CGEventSetWindowLocation") }
+
+    static func set(_ event: CGEvent, topLeftPoint: CGPoint) -> Bool {
+        guard let symbol else { return false }
+        let setter = unsafeBitCast(symbol, to: Setter.self)
+        setter(Unmanaged.passUnretained(event).toOpaque(), Double(topLeftPoint.x), Double(topLeftPoint.y))
+        return true
+    }
+}
+
+private final class MouseEventNumberCounter {
+    private let lock = NSLock()
+    private var value = 0
+
+    func next() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        value = value == Int.max ? 1 : value + 1
+        return value
+    }
+}
+
+private let mouseEventNumberCounter = MouseEventNumberCounter()
+
+private struct DisplayGeometry: Equatable {
+    let id: CGDirectDisplayID
+    let bounds: CGRect
+    let pixelWidth: Int
+    let pixelHeight: Int
+    let modePixelWidth: Int
+    let modePixelHeight: Int
+    let backingScaleFactor: CGFloat?
+    let rotation: Double
+}
+
+private struct ScreenshotWindowTarget {
+    let pid: pid_t
+    let processStart: timeval
+    let appName: String
+    let appQuery: String
+    let windowID: CGWindowID
+    let accessibilityWindowID: CGWindowID?
+    let windowRef: String?
+    let element: AXUIElement?
+    let screenWindow: SCWindow
+    var quartzWindow: SkyLightWindowCapture.QuartzWindow?
+    let accessibilityMinimized: Bool?
+    let title: String?
+    let accessibilityTitle: String?
+    let frame: CGRect
+    var captureMethod: BackgroundWindowCaptureMethod? = nil
+}
+
+private enum BackgroundWindowCapturePreference: String {
+    case auto
+    case skyLight = "skylight"
+}
+
+private enum BackgroundWindowCaptureMethod: String {
+    case screenCaptureKit = "screen_capture_kit"
+    case skyLight = "skylight"
+}
+
+private struct BackgroundWindowCapture {
+    let image: CGImage
+    let method: BackgroundWindowCaptureMethod
+    let quartzWindow: SkyLightWindowCapture.QuartzWindow?
+}
+
+private enum ScreenCaptureKitWindowAttempt {
+    case image(CGImage)
+    case geometryMismatch(String)
+}
+
+private enum ScreenshotCoordinateSpace {
+    case display(id: CGDirectDisplayID, bounds: CGRect, topology: [DisplayGeometry])
+    case window(ScreenshotWindowTarget, topology: [DisplayGeometry])
+}
+
 private struct CaptureSize {
+    let screenshotID: String
     let width: Int
     let height: Int
-    let displayBounds: CGRect
+    let coordinates: ScreenshotCoordinateSpace
     // The app in front and its window when the screenshot was taken, so a click aimed at an app can be
     // refused when the screen it lands on is no longer the one in the screenshot.
     let focusedPID: pid_t?
+    let focusedProcessStart: timeval?
     let windowFrame: CGRect?
+    let focusedWindowElement: AXUIElement?
+    var redactedRects: [CGRect] = []
 }
 
 private struct ScreenshotCapture {
+    let screenshotID: String
     let image: NSBitmapImageRep
     let jpeg: Data
     let info: [String: Any]
+    let coordinateCapture: CaptureSize?
 }
+
+private typealias VisualKeyboardExpectation = (
+    targetPID: pid_t,
+    windowID: CGWindowID,
+    foregroundPID: pid_t,
+    responder: AXUIElement?
+)
 
 // The app parameter: a running app with a Dock icon, and what the tool does with it.
 private func appProperty(_ use: String) -> [String: Any] {
     ["type": "string", "description": "A running app with a Dock icon, by name or bundle ID, such as TextEdit. \(use)"]
+}
+
+private func screenshotValidWindowFrame(_ frame: CGRect) -> Bool {
+    frame.origin.x.isFinite && frame.origin.y.isFinite && frame.width.isFinite && frame.height.isFinite
+        && frame.width > 0 && frame.height > 0
+}
+
+private func screenshotFramesMatch(_ first: CGRect, _ second: CGRect) -> Bool {
+    screenshotValidWindowFrame(first) && screenshotValidWindowFrame(second)
+        && abs(first.minX - second.minX) <= 1 && abs(first.minY - second.minY) <= 1
+        && abs(first.width - second.width) <= 1 && abs(first.height - second.height) <= 1
+}
+
+private func screenshotWindowTitle(_ title: String?) -> String? {
+    guard let title else { return nil }
+    let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.isEmpty ? nil : trimmed
+}
+
+private func screenshotWindowTitlesMatch(_ screenTitle: String?, _ accessibilityTitle: String?) -> Bool {
+    screenshotWindowTitle(screenTitle) == screenshotWindowTitle(accessibilityTitle)
 }
 
 private let activationTimeout: TimeInterval = 2
@@ -72,6 +213,27 @@ private struct Recording {
     var isRunning: Bool { process?.isRunning ?? false }
 }
 
+private final class ApplicationOpenResult: @unchecked Sendable {
+    private let lock = NSLock()
+    private var application: NSRunningApplication?
+    private var errorDescription: String?
+    private var didComplete = false
+
+    func finish(_ application: NSRunningApplication?, error: Error?) {
+        lock.lock()
+        defer { lock.unlock() }
+        self.application = application
+        self.errorDescription = error?.localizedDescription
+        didComplete = true
+    }
+
+    var result: (application: NSRunningApplication?, errorDescription: String?, didComplete: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (application, errorDescription, didComplete)
+    }
+}
+
 // How much of an app mac_ui_tree reads, and why it stopped early. Elements whose children are not all listed
 // carry more_children and a ref, so the agent can read below them with root.
 private struct TreeBudget {
@@ -82,6 +244,8 @@ private struct TreeBudget {
     var observed = 0
     // Elements the app did not answer for in time.
     var unanswered = 0
+    // AX calls that failed without being a normal missing/unsupported attribute.
+    var readErrors = 0
 
     // Whether another element may be read, recording why not.
     mutating func allows() -> Bool {
@@ -91,6 +255,8 @@ private struct TreeBudget {
         return stopped == nil
     }
 }
+
+private typealias WebAccessibilityRequest = (report: [String: Any], stoppedBy: String?, unanswered: Int, readErrors: Int)
 
 // An Accessibility call that fails with cannotComplete only counts as the app not answering when it took at
 // least this long; apps also return that error at once for other reasons.
@@ -105,6 +271,7 @@ private func timedOut(_ call: () -> AXError) -> (error: AXError, timedOut: Bool)
 
 // mac_ui_tree reads at most this many elements, for at most this long, so a huge or slow app cannot stall it.
 private let treeElementLimit = 200
+private let treeDirectChildPageLimit = treeElementLimit - 1
 private let treeTimeLimit: TimeInterval = 5
 
 // mac_find and mac_wait stop after this many elements or this depth, so a huge app cannot stall them.
@@ -131,8 +298,9 @@ private let scrollLimit = 20
 private let mouseActions = ["move", "click", "double_click", "right_click", "drag"]
 private let windowActions = ["list", "focus", "move", "resize", "minimize", "restore"]
 private let keyModifiers = ["cmd", "shift", "alt", "ctrl"]
-// Tools that send input, and how long one waits while another client's server is sending input.
-private let inputTools: Set<String> = ["mac_mouse", "mac_scroll", "mac_type_text", "mac_key", "mac_ax_action", "mac_browser_action", "mac_screenshot", "mac_record_start", "mac_request_screen_recording"]
+// Tools that send input or perform a bounded per-app mutation, and how long another server's operation is serialized.
+private let inputTools: Set<String> = ["mac_mouse", "mac_scroll", "mac_type_text", "mac_key", "mac_ax_action", "mac_browser_action", "mac_screenshot", "mac_record_start", "mac_request_screen_recording", "mac_launch_app", "mac_prepare_web_accessibility"]
+private let appLaunchWaitSeconds: TimeInterval = 10
 private let inputLockSeconds: TimeInterval = 10
 // MacControl.app, whose screen-saver-level windows are the Screen Curtain's panels.
 private let curtainAppBundleID = "tw.com.eaman.MacControl"
@@ -228,7 +396,7 @@ private let axMessagingTimeout: Float = 2
 
 private final class MacControlServer: MCPServer {
     let name = "mac-control"
-    let instructions = "Use mac_status first. Use mac_screenshot before mac_mouse; mouse coordinates use the most recent screenshot. When mac_ui_tree or mac_find gives the element a ref, mac_ax_action can act on it without coordinates or focus; use mac_wait to wait for the result. Pass app with the name of the app you are working in to mac_screenshot, mac_mouse, mac_scroll, mac_type_text, and mac_key, so input cannot land in another app. A failed call also returns JSON with code, delivered, and retry; follow retry, and check the app before repeating an action whose retry is \"check\", since it may have happened. A mac_ax_action result says whether it was verified; when verified is false, read the app before relying on the result. Ask the user before irreversible actions."
+    let instructions = "Use mac_status first. For a named app, use mac_find or mac_ui_tree without activating it, then mac_ax_action with the same app and background:true. If a Chromium/Electron app has a sparse Accessibility tree, call mac_prepare_web_accessibility for that named app, then inspect its returned tree. If Accessibility cannot find or operate a visible control, call mac_screenshot or mac_screenshot_markup with app and background:true, inspect the returned image, and use its screenshot_id with mac_mouse background:true, method=mouse, at the visible control's image coordinates. method=sky_click is an explicit experimental SkyLight route for a left click or double-click in that exact visible background window; it requires the exact fresh screenshot_id, app, and background:true. It does not move the hardware cursor and only posts to the named window process. Capture and inspect a fresh background screenshot after the click before typing. Then use mac_key or mac_type_text with background:true, the same app, and that fresh screenshot_id. key_method=auto keeps existing AX/process routing. Explicit key_method=sky_key uses a temporary target-only key-window state and ordinary process-targeted key events for a non-secure text field or focused AXGroup in the captured window. For an AXGroup or AX-less custom editor with only a proven sole window, it uses the existing window-numbered process route and reports key_method=windowed unless the AX window positively confirms key focus. It is limited to editing keys and does not support menu shortcuts. Secure Event Input must be off. The real foreground app must be known and unchanged from the screenshot. SkyLight input requires runtime SPI support and macOS event-post authorization and may be unavailable. Posting is not receipt confirmation; each visual screenshot authorizes only one input attempt. Default visual keyboard input and key_method=windowed consume the screenshot on the first key post; sky_key consumes it when the target-only focus attempt begins. Never use a display screenshot ID or reuse an older ID. SkyLight keyboard results have verified=false; inspect the app before another effect and do not blindly repeat Enter, Return, or a call whose retry is check. Protected authentication UI, hidden/minimized windows, stale scope, and secure fields are refused. Default display screenshots use display coordinates. Never use a window screenshot's coordinates as desktop coordinates. A failed call also returns JSON with code, delivered, and retry; follow retry, and check the app before repeating an action whose retry is \"check\", since it may have happened. A mac_ax_action result says whether it was verified; when verified is false, read the app before relying on the result. Ask the user before irreversible actions."
 
     private var lastCapture: CaptureSize?
     private lazy var lastCurtainPhase = curtainCheck().phase
@@ -287,6 +455,7 @@ private final class MacControlServer: MCPServer {
         let recordingID: [String: Any] = ["type": "string", "description": "The ID from mac_record_start."]
         // Input tools can do anything the user could, in any app.
         let sendsInput: [String: Any] = ["readOnlyHint": false, "destructiveHint": true, "openWorldHint": true]
+        let localAction: [String: Any] = ["readOnlyHint": false, "destructiveHint": false, "openWorldHint": false]
         let readsOnly: [String: Any] = ["readOnlyHint": true, "openWorldHint": false]
 
         // Output schemas name the fields agents rely on. Objects stay open, so a field added later is no error.
@@ -298,19 +467,38 @@ private final class MacControlServer: MCPServer {
         let integer: [String: Any] = ["type": "integer"]
         let optionalString: [String: Any] = ["type": ["string", "null"]]
         let message: [String: Any] = ["type": "string", "description": "What happened, in a sentence."]
-        let inputApp: [String: Any] = ["type": "string", "description": "The app in front when the input was sent."]
-        let keyReceiverApp: [String: Any] = ["type": "string", "description": "The app whose process received the key event."]
-        let inputWindow: [String: Any] = ["type": ["string", "null"], "description": "The title of the focused window when the input was sent."]
+        let inputApp: [String: Any] = ["type": "string", "description": "The selected target app or frontmost app when input was sent."]
+        let keyReceiverApp: [String: Any] = ["type": "string", "description": "The app process the tool targeted with the key event; this does not confirm receipt."]
+        let inputWindow: [String: Any] = ["type": ["string", "null"], "description": "The title of the current AX key window, or the captured sole-window route when AX does not expose one; null when unavailable."]
         let keyboardWindow: [String: Any] = ["type": "string", "description": "A window ref from mac_window list. Nothing is sent unless it is the focused window of its app; use mac_window focus with it first. Its app is used when app is left out."]
-        let backgroundProperty: [String: Any] = ["type": "boolean", "description": "Send to app's focused text field without bringing app to the front, posting to its process instead of the system. Requires app, not window. Nothing is sent unless that field takes text and is not a password field; the field is read back afterwards. Works while the local Screen Curtain is active. Default false."]
-        let verified: [String: Any] = ["type": "boolean", "description": "With background, whether reading back the focused field showed the text or a change in its text or selection. For shortcut-like modifier combinations containing cmd or ctrl, this is always false because delivery and app handling cannot be confirmed."]
+        let backgroundProperty: [String: Any] = ["type": "boolean", "description": "With no screenshot_id, send to the app's focused, non-password AX text field without bringing it to the front; it must take text and is read back afterwards. With screenshot_id, explicitly use the visual keyboard fallback for the exact latest background window screenshot; the app's current key window or sole-window routing must match, no AX text field is required, another known app must be in front, and Secure Event Input must be off. Requires app. Works while the local Screen Curtain is active only for the legacy AX path; visual fallback requires the curtain off. Default false."]
+        let expectedField: [String: Any] = ["type": "string", "description": "Optional expected AX ref from mac_ui_tree, mac_find, or mac_wait. Requires background and app; input is sent only if this exact, current, non-password text field is focused in that app. Mutually exclusive with screenshot_id. It never focuses or presses the field for you. If focus is missing, use set_value for direct content changes when available; use press only if you know it enters edit mode. A focus action may activate the app. For Enter, verify focus first or use an exposed AX submit control."]
+        let visualScreenshotID: [String: Any] = ["type": "string", "description": "Explicit visual keyboard fallback only: the opaque ID from the latest successful mac_screenshot or mac_screenshot_markup of this app with background:true. Requires background:true and app; mutually exclusive with field and window. Capture and inspect a fresh window screenshot after a visual mouse click, then use that new ID. Its first keyboard post consumes it; get a new screenshot before another key or text call. A stale or different target is refused."]
+        let verified: [String: Any] = ["type": "boolean", "description": "True only when Accessibility read-back shows the expected observable field change for the legacy background AX field path; background shortcuts, visual keyboard fallback, and foreground input always return false. False does not confirm that a posted event was ignored."]
+        let eventPosted: [String: Any] = ["type": "boolean", "description": "Whether the tool called the Core Graphics event posting API. This is not confirmation that the process received or handled the event."]
+        let foregroundApp: [String: Any] = ["type": ["string", "null"], "description": "The foreground app observed before or after the operation; null means it could not be determined."]
+        let foregroundChanged: [String: Any] = ["type": ["boolean", "null"], "description": "Whether the foreground process changed; null means either observation was unavailable."]
         let snapshot: [String: Any] = ["type": ["string", "null"], "description": "The snapshot the refs belong to."]
+        let webAXFlag = output([
+            "status": ["type": "string", "enum": ["already_enabled", "accepted", "unsupported", "failed", "timed_out", "permission_denied", "not_attempted"]],
+            "readback": ["type": "string", "enum": ["enabled", "disabled", "unknown"]]
+        ], required: ["status", "readback"])
+        let webAXRole = output([
+            "status": ["type": "string", "enum": ["read", "unsupported", "failed", "timed_out", "permission_denied", "not_attempted"]],
+            "value": optionalString
+        ], required: ["status", "value"])
+        let webAccessibility = output([
+            "status": ["type": "string", "enum": ["complete", "app_not_answering", "permission_denied", "read_error", "time_limit"]],
+            "AXManualAccessibility": webAXFlag,
+            "AXEnhancedUserInterface": webAXFlag,
+            "AXRole": webAXRole
+        ], required: ["status", "AXManualAccessibility", "AXEnhancedUserInterface", "AXRole"])
         let elementProperties: [String: Any] = [
             "role": string, "title": string, "value": string, "description": string,
             "ref": ["type": "string", "description": "Given when the element can be acted on, or has children not listed."],
             "actions": ["type": "array", "items": string, "description": "What mac_ax_action can do with the ref."],
             "children": ["type": "array", "description": "The elements below it, each like this one."],
-            "more_children": ["type": "integer", "description": "Children not listed; pass the ref as root to read them."],
+            "more_children": ["type": "integer", "description": "Children not listed. For a wide parent, pass its ref as root with children_offset to page through direct children."],
             "unanswered": ["type": "boolean", "description": "The app did not answer for this element."]
         ]
         let element: [String: Any] = ["type": "object", "properties": elementProperties, "required": ["role"]]
@@ -329,12 +517,42 @@ private final class MacControlServer: MCPServer {
             "properties": ["app": string, "bundle_id": string, "title": string, "frame": ["type": ["object", "null"], "description": "x, y, width, and height in screen points."],
                            "minimized": boolean, "main": boolean, "focused": boolean, "ref": string]
         ]
+        let runningApp: [String: Any] = [
+            "type": "object", "properties": [
+                "name": string, "bundle_id": string, "pid": integer,
+                "activation_policy": ["type": "string", "enum": ["regular", "accessory"]],
+                "active": boolean, "hidden": boolean
+            ], "required": ["name", "bundle_id", "pid", "activation_policy", "active", "hidden"]
+        ]
         let recording = output([
             "recording_id": string, "state": ["type": "string", "enum": ["recording", "ready", "failed"]],
             "duration_seconds": integer, "elapsed_seconds": integer,
             "path": ["type": "string", "description": "The MOV file, once state is ready."], "bytes": integer
         ], required: ["recording_id", "state", "duration_seconds", "elapsed_seconds", "path", "bytes"])
         return BrowserControl.tools + [
+            [
+                "name": "mac_list_apps",
+                "description": "List running GUI apps independently of their windows. Includes regular Dock apps and accessory GUI apps; mac_window targets only regular apps. Requires neither Screen Recording nor Accessibility permission.",
+                "inputSchema": ["type": "object", "properties": [:], "additionalProperties": false],
+                "outputSchema": output(["apps": ["type": "array", "items": runningApp], "count": integer], required: ["apps", "count"]),
+                "annotations": readsOnly
+            ],
+            [
+                "name": "mac_launch_app",
+                "description": "Open an installed app selected by its exact registered bundle ID, using Launch Services only. Does not accept a path, URL, or command. Defaults to background launch to preserve the current foreground app; set background false to opt into activation. Refuses a locked session, Screen Curtain, or ambiguous installed/running copies, and returns only with a confirmed PID.",
+                "inputSchema": ["type": "object", "properties": [
+                    "bundle_id": ["type": "string", "description": "Exact registered bundle ID of one installed app, such as com.apple.TextEdit."],
+                    "background": ["type": "boolean", "description": "Do not activate the app or take foreground focus. Default true; set false to opt into activation after a unique process is confirmed."]
+                ], "required": ["bundle_id"], "additionalProperties": false],
+                "outputSchema": output([
+                    "launched": ["type": "boolean", "description": "True for a newly opened process; false when the unique existing process was reused without a reopen event."],
+                    "name": string, "bundle_id": string,
+                    "pid": ["type": "integer", "description": "The confirmed running process ID."],
+                    "active": ["type": "boolean", "description": "True only when Accessibility confirms this PID is in front; false when inactive or unconfirmed."],
+                    "message": message
+                ], required: ["launched", "name", "bundle_id", "pid", "active", "message"]),
+                "annotations": ["readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false]
+            ],
             [
                 "name": "mac_status",
                 "description": "Report macOS Screen Recording and Accessibility permission, whether the screen is locked, the frontmost app, and the displays. Call this before controlling the Mac. While screen_locked is true, mouse and keyboard tools refuse to send input.",
@@ -346,8 +564,8 @@ private final class MacControlServer: MCPServer {
                     "screen_locked_reason": optionalString, "frontmost_app": optionalString, "frontmost_bundle_id": optionalString,
                     "main_display": rectangle.merging(["description": "In screen points."]) { $1 },
                     "displays": ["type": "array", "description": "Displays in use, main display first; pass index as mac_screenshot display. Frames are in screen points.",
-                                 "items": ["type": "object", "properties": ["index": integer, "main": boolean, "x": number, "y": number, "width": number, "height": number],
-                                           "required": ["index", "main", "x", "y", "width", "height"]]],
+                                 "items": ["type": "object", "properties": ["index": integer, "id": integer, "main": boolean, "x": number, "y": number, "width": number, "height": number],
+                                           "required": ["index", "id", "main", "x", "y", "width", "height"]]],
                     "last_screenshot": ["type": ["object", "null"], "properties": ["width": integer, "height": integer],
                                         "description": "The image size of the last mac_screenshot."],
                     "cursor_display": point, "cursor_screenshot": point
@@ -365,14 +583,27 @@ private final class MacControlServer: MCPServer {
                 "annotations": readsOnly
             ],
             [
+                "name": "mac_curtain_enable",
+                "description": "Ask the already-running MacControl.app to cover every display. Returns only after full coverage is verified; this tool cannot uncover displays. Control-Option-Command-F12 at the Mac remains the recovery shortcut.",
+                "inputSchema": ["type": "object", "properties": [:], "additionalProperties": false],
+                "outputSchema": output([
+                    "state": ["type": "string", "enum": ["active"]],
+                    "native_screen_locked": boolean, "display_count": integer, "message": message
+                ], required: ["state", "native_screen_locked", "display_count", "message"]),
+                "annotations": localAction
+            ],
+            [
                 "name": "mac_screenshot_markup",
-                "description": "Capture a display as a PNG, add rectangles or arrows, cover private regions with opaque black pixels, and run local Apple Vision OCR on the final redacted image. Annotation points and redaction rectangles use normalized 0-to-1 coordinates from the image's top-left. Redactions cover every mark beneath them. Requires Screen Recording permission, and Accessibility permission when app is given.",
+                "description": "Capture a display or one app window as a PNG, add rectangles or arrows, cover private regions with opaque black pixels, and run local Apple Vision OCR on the final redacted image. Set background:true with app to capture its window without bringing it forward; pass window from mac_window list when needed. The returned screenshot_id binds background mouse and visual keyboard actions to these pixels. Annotation points and redaction rectangles use normalized 0-to-1 coordinates from the image's top-left. Redactions cover every mark beneath them and cannot be clicked through. Requires Screen Recording and Accessibility permission.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
-                        "app": appProperty("It is brought to the front before capture. It is not brought to the front while the Screen Curtain is active."),
-                        "display": ["type": "integer", "minimum": 1, "description": "The index of a display in mac_status displays. Default 1, the main display."],
-                        "full_resolution": ["type": "boolean", "description": "Keep every pixel of a Retina display. Default false. Large PNG outputs may be refused."],
+                        "app": appProperty("Required with background:true. That mode does not activate the app and captures one window. Without it, the existing foreground capture behavior applies."),
+                        "background": ["type": "boolean", "description": "With app, capture one app window without bringing it to the front. Coordinates are relative to the image of that window for background mouse and visual keyboard input. Requires Accessibility; curtain mode is refused. Default false."],
+                        "capture_method": ["type": "string", "enum": ["auto", "skylight"], "description": "Select the background-window capture path. auto uses the supported default; skylight requests the experimental SkyLight capture and fails closed if unavailable. Requires app and background:true. Default auto."],
+                        "window": ["type": "string", "description": "Optional AXWindow ref from mac_window list to select one window when app has more than one matching window. Used only with background:true."],
+                        "display": ["type": "integer", "minimum": 1, "description": "The index of a display in mac_status displays. Default 1, the main display. Not used with background:true."],
+                        "full_resolution": ["type": "boolean", "description": "Keep the background window's native ScreenCaptureKit pixel resolution; otherwise the image uses screen-point dimensions. Default false. Large PNG outputs may be refused."],
                         "annotations": ["type": "array", "maxItems": ScreenshotMarkup.maximumShapes,
                                         "description": "Optional rectangle or arrow marks. Each item has type, x1, y1, x2, y2, and optional color and line_width. Points are normalized to 0...1 from the top-left.",
                                         "items": ["type": "object", "properties": [
@@ -397,33 +628,51 @@ private final class MacControlServer: MCPServer {
                     "additionalProperties": false
                 ],
                 "outputSchema": output([
-                    "width": integer, "height": integer, "full_resolution": boolean, "display": integer,
+                    "width": integer, "height": integer, "full_resolution": boolean,
+                    "screenshot_id": ["type": "string", "description": "Opaque ID for this capture. Pass it to background mouse or visual keyboard input to bind the action to these exact pixels."],
+                    "display": ["type": ["integer", "null"], "description": "Display index, or null for a window screenshot."],
+                    "display_id": ["type": ["integer", "null"], "description": "Captured display ID, or null for a window screenshot."],
+                    "coordinate_space": ["type": "string", "enum": ["display", "window"]], "background": boolean,
+                    "window": optionalString, "window_id": ["type": ["integer", "null"]],
+                    "window_frame": ["type": ["object", "null"], "properties": ["x": number, "y": number, "width": number, "height": number]],
+                    "capture_method": ["type": "string", "enum": ["screen_capture_kit", "skylight"], "description": "The actual background-window capture path. Display screenshots omit this field."],
                     "front_app": optionalString, "changed_during_capture": boolean,
                     "ocr": boolean, "recognized_text": ["type": "array", "items": string], "message": message
-                ], required: ["width", "height", "full_resolution", "display", "front_app", "ocr", "recognized_text", "message"]),
+                ], required: ["width", "height", "full_resolution", "display", "display_id", "coordinate_space", "background",
+                             "screenshot_id", "window", "window_id", "window_frame", "front_app", "ocr", "recognized_text", "message"]),
                 "annotations": ["readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false]
             ],
             [
                 "name": "mac_screenshot",
-                "description": "Capture the main display, or the display given by display. While the local Screen Curtain is active, the image leaves out the curtain and shows the desktop beneath it, and mouse input stays paused. The image is the size of the screen in points, the units of mac_window frames, and its x/y positions are the coordinates for mac_mouse until the next screenshot. Requires Screen Recording permission, and Accessibility permission when app is given.",
+                "description": "Capture a display, or opt in to a single app window with background:true. Background capture never activates the app, has window-relative image coordinates, and requires app; pass window from mac_window list when needed. The returned screenshot_id binds background mouse and visual keyboard actions to these pixels. Background input is targeted to the named app and never posts to the global pointer. Display images keep the existing display coordinate behavior. Screen Curtain display capture leaves out the curtain and pauses pointer input. Requires Screen Recording; Accessibility is required for app windows.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
-                        "app": appProperty("It is brought to the front first, which also brings back a window from the Stage Manager strip; an app with no open window may open a new one. mac_mouse with the same app then checks that its window has not changed since."),
-                        "display": ["type": "integer", "minimum": 1, "description": "The index of a display in mac_status displays. Default 1, the main display."],
-                        "full_resolution": ["type": "boolean", "description": "Keep every pixel of a Retina display, for reading small text. The image is then larger, usually twice the width and height, and mac_mouse takes positions in it. Default false."]
+                        "app": appProperty("Required with background:true. That mode captures one matching window without raising the app. Without it, the existing foreground capture behavior applies."),
+                        "background": ["type": "boolean", "description": "With app, capture one window without bringing it to the front. Coordinates are relative to the image of that window for background mouse and visual keyboard input. Requires Accessibility; refused while the Screen Curtain is active. Default false."],
+                        "capture_method": ["type": "string", "enum": ["auto", "skylight"], "description": "Select the background-window capture path. auto uses the supported default; skylight requests the experimental SkyLight capture and fails closed if unavailable. Requires app and background:true. Default auto."],
+                        "window": ["type": "string", "description": "Optional AXWindow ref from mac_window list to select one window when app has more than one matching window. Used only with background:true."],
+                        "display": ["type": "integer", "minimum": 1, "description": "The index of a display in mac_status displays. Default 1, the main display. Not used with background:true."],
+                        "full_resolution": ["type": "boolean", "description": "Keep the background window's native ScreenCaptureKit pixel resolution. Coordinates use the returned image's pixel or point units. Default false."]
                     ],
                     "additionalProperties": false
                 ],
                 "outputSchema": output([
                     "width": ["type": "integer", "description": "Image width, the x range for mac_mouse."],
                     "height": ["type": "integer", "description": "Image height, the y range for mac_mouse."],
+                    "screenshot_id": ["type": "string", "description": "Opaque ID for this capture. Pass it to background mouse or visual keyboard input to bind the action to these exact pixels."],
                     "full_resolution": ["type": "boolean", "description": "The image keeps every pixel, so its positions are pixels, not screen points."],
-                    "display": ["type": "integer", "description": "The index of the captured display in mac_status displays."],
+                    "display": ["type": ["integer", "null"], "description": "Index of the captured display, or null for a window screenshot."],
+                    "display_id": ["type": ["integer", "null"]],
+                    "coordinate_space": ["type": "string", "enum": ["display", "window"]], "background": boolean,
+                    "window": optionalString, "window_id": ["type": ["integer", "null"]],
+                    "window_frame": ["type": ["object", "null"], "properties": ["x": number, "y": number, "width": number, "height": number]],
+                    "capture_method": ["type": "string", "enum": ["screen_capture_kit", "skylight"], "description": "The actual background-window capture path. Display screenshots omit this field."],
                     "front_app": optionalString,
                     "changed_during_capture": ["type": "boolean", "description": "The front app or its window changed during the capture; take another screenshot before clicking with app. Missing without Accessibility permission."],
                     "message": message
-                ], required: ["width", "height", "full_resolution", "display", "front_app", "message"]),
+                ], required: ["width", "height", "full_resolution", "display", "display_id", "coordinate_space", "background",
+                             "screenshot_id", "window", "window_id", "window_frame", "front_app", "message"]),
                 "annotations": ["readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false]
             ],
             [
@@ -435,12 +684,13 @@ private final class MacControlServer: MCPServer {
             ],
             [
                 "name": "mac_ui_tree",
-                "description": "Read a limited Accessibility tree of an app's focused window and focused element: at most \(treeElementLimit) elements, for at most \(Int(treeTimeLimit)) seconds. Elements that can be acted on get a ref and their actions, for mac_ax_action. An element read again keeps its ref, and refs keep working until the element goes away, the app quits or relaunches, or the app's refs reach \(snapshotRefLimit). For a large window, read with a small max_depth, then pass a ref as root. In the result, more_children counts the children not listed; complete is false when the read stopped early (stopped_by: element_limit, time_limit, or app_not_answering) or an element is marked unanswered, but not for children left out by max_depth. Password values are left out. Does not change which app is in front. Requires Accessibility permission.",
+                "description": "Read an app's focused-window Accessibility tree, up to 200 elements/5 seconds. If focus is absent, try main then AXWindows; if no window is found, read the app root and report discovery errors. Actionable or truncated elements get stable refs until the app/tree changes or its 5000-ref snapshot is replaced. Page wide parents with more_children: pass its ref as root and children_offset; continue with next_offset or follow a child ref to expand. Returns complete, truncated, stopped_by, elements_read, unanswered; stopped_by: element_limit, time_limit, app_not_answering, read_error. max_depth omissions do not make complete false. Password values are omitted. Incomplete reads include visual_recovery; don't treat unreadable controls as absent. Does not activate the app; requires Accessibility.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
                         "max_depth": ["type": "integer", "minimum": 0, "maximum": treeDepthLimit, "description": "Levels to read below the window or root. Default \(treeDefaultDepth). Deeper children are counted in more_children."],
                         "root": ["type": "string", "description": "A ref to read below instead of the focused window, such as one with more_children. This adds to the app's current snapshot instead of starting a new one."],
+                        "children_offset": ["type": "integer", "minimum": 0, "maximum": 1000000, "description": "With root, read a shallow page of its direct children starting here. Use the returned next_offset with the same root ref to continue; follow a child ref as root to expand it."],
                         "app": readApp
                     ],
                     "additionalProperties": false
@@ -449,16 +699,44 @@ private final class MacControlServer: MCPServer {
                     "app": string, "bundle_id": string, "snapshot": snapshot, "tree": element,
                     "focused": ["type": ["object", "null"], "description": "The focused element, read separately."],
                     "root": string,
+                    "children_offset": integer,
+                    "next_offset": ["type": ["integer", "null"], "description": "Next direct-child offset for a paginated root read; null when the page reaches the end."],
                     "complete": ["type": "boolean", "description": "false when the read stopped early or an element is unanswered; children left out only by max_depth do not count."],
                     "truncated": boolean,
-                    "stopped_by": ["type": ["string", "null"], "description": "element_limit, time_limit, or app_not_answering when the read stopped early."],
-                    "elements_read": integer, "unanswered": integer
+                    "stopped_by": ["type": ["string", "null"], "description": "element_limit, time_limit, app_not_answering, or read_error when the read stopped early."],
+                    "elements_read": integer, "unanswered": integer,
+                    "visual_recovery": ["type": "array", "items": string, "description": "Fresh background screenshot, inspect, optional visual mouse click, recapture and inspect, then visual keyboard with the new screenshot_id; present when AX reading failed or the app did not answer."]
                 ], required: ["app", "snapshot", "tree", "complete", "truncated", "stopped_by", "elements_read", "unanswered"]),
                 "annotations": readsOnly
             ],
             [
+                "name": "mac_prepare_web_accessibility",
+                "description": "For a sparse Chromium/Electron Accessibility tree, request AXManualAccessibility and AXEnhancedUserInterface on the explicitly named running app, read its AXRole, then return its bounded tree and per-flag status/readback. Unsupported flags do not stop the tree read; acceptance does not guarantee more controls. Does not activate the app or change global settings. Requires Accessibility, an unlocked desktop, and the Screen Curtain off.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "app": appProperty("Required. The runtime flags are requested only for this app; it is not activated."),
+                        "max_depth": ["type": "integer", "minimum": 0, "maximum": treeDepthLimit, "description": "Levels to read below the window or root. Default \(treeDefaultDepth). Deeper children are counted in more_children."]
+                    ],
+                    "required": ["app"],
+                    "additionalProperties": false
+                ],
+                "outputSchema": output([
+                    "app": string, "bundle_id": string, "snapshot": snapshot, "tree": element,
+                    "focused": ["type": ["object", "null"], "description": "The focused element, read separately."],
+                    "complete": ["type": "boolean", "description": "false when the read stopped early or an element is unanswered; children left out only by max_depth do not count."],
+                    "truncated": boolean,
+                    "stopped_by": ["type": ["string", "null"], "description": "element_limit, time_limit, app_not_answering, or read_error when the read stopped early."],
+                    "elements_read": integer, "unanswered": integer,
+                    "web_accessibility": ["type": "object", "description": "Per-flag status/readback and the app's AXRole; accepted flags do not guarantee that additional controls are exposed.", "properties": webAccessibility["properties"]!, "required": webAccessibility["required"]!],
+                    "visual_recovery": ["type": "array", "items": string, "description": "Fresh background screenshot, inspect, optional visual mouse click, recapture and inspect, then visual keyboard with the new screenshot_id; present when AX reading failed or the app did not answer."],
+                    "message": message
+                ], required: ["app", "bundle_id", "snapshot", "tree", "complete", "truncated", "stopped_by", "elements_read", "unanswered", "web_accessibility"]),
+                "annotations": ["readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false]
+            ],
+            [
                 "name": "mac_find",
-                "description": "Search an app for elements by role and/or text, up to \(searchNodeLimit) elements deep, far deeper than mac_ui_tree. With scope menubar it searches the app's menu bar menus instead, such as for File > Export. Returns the matches with refs for mac_ax_action, keeping the app's existing refs. complete is false when the search was cut short; stopped_by says why, and app_not_answering means the app is busy or hung. Does not change which app is in front. Requires Accessibility permission.",
+                "description": "Search an app's verified AXWindow roots and other role-confirmed AXWindows roots such as Finder's desktop surface; a windowless app falls back to its app root. Searches by role and/or text, up to \(searchNodeLimit) elements deep. With scope menubar it searches menus instead, such as for File > Export. Matches get refs for mac_ax_action. complete is false when cut short; stopped_by includes match_limit, read_error, or app_not_answering. A partial AX result never proves an element is absent. An empty result includes visual_recovery steps for a visible control that cannot be reached through AX. Does not activate the app; requires Accessibility permission.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
@@ -471,13 +749,14 @@ private final class MacControlServer: MCPServer {
                 "outputSchema": output([
                     "app": string, "snapshot": snapshot, "matches": elements,
                     "complete": ["type": "boolean", "description": "false when the search was cut short, so a missing match is not certain."],
-                    "stopped_by": ["type": ["string", "null"], "description": "element_limit, time_limit, or app_not_answering when the search stopped early. null with complete false means it went no deeper than 40 levels or an element could not be read."]
+                    "stopped_by": ["type": ["string", "null"], "description": "element_limit, time_limit, match_limit, app_not_answering, or read_error when the search stopped early. null with complete false means it went no deeper than 40 levels."],
+                    "visual_recovery": ["type": "array", "items": string, "description": "Fresh background screenshot, inspect, optional visual mouse click, recapture and inspect, then visual keyboard with the new screenshot_id; present for an empty result or when AX search failed or the app did not answer."]
                 ], required: ["app", "snapshot", "matches", "complete", "stopped_by"]),
                 "annotations": readsOnly
             ],
             [
                 "name": "mac_wait",
-                "description": "Wait until an element matching role and/or text is present, or until none is left, checking about four times a second. Use it after an action instead of polling with mac_ui_tree, such as to wait for a dialog or for a spinner to go away. Returns the matches with refs, or fails with TIMEOUT, or with APP_UNRESPONSIVE when the app stopped answering. Does not change which app is in front. Requires Accessibility permission.",
+                "description": "Wait until an element matching role and/or text is present, or until none is left, checking about four times a second. Use it after an action instead of polling with mac_ui_tree, such as to wait for a dialog or spinner to go away. With absent, a partial read, match_limit, or read_error never confirms absence. Returns matches with refs, or fails with TIMEOUT, or APP_UNRESPONSIVE when the app stopped answering. AX read failures and no-match timeouts include visual_recovery steps; unknown action outcomes must be inspected before another effect. Does not change which app is in front. Requires Accessibility permission.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
@@ -497,7 +776,7 @@ private final class MacControlServer: MCPServer {
             ],
             [
                 "name": "mac_window",
-                "description": "List or arrange windows. Frames are in screen points, as in mac_status main_display and the default mac_screenshot image. With Stage Manager on, macOS may ignore move, resize, minimize, and restore, which is reported as OUTCOME_UNKNOWN. Requires Accessibility permission.",
+                "description": "List or arrange windows. Listing verifies roles and orders focused, main, and AXWindows AXWindow results, deduplicated; AXChildren is checked only when those sources yield no AXWindow. complete and stopped_by report failed reads, and truncated is true only when a 101st window exists. If no windows are reported, use mac_list_apps to confirm the app is running; a running app can be windowless or expose no AXWindow. Frames are in screen points. Requires Accessibility permission.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
@@ -513,7 +792,9 @@ private final class MacControlServer: MCPServer {
                 ],
                 "outputSchema": output((window["properties"] as! [String: Any]).merging([
                     "windows": ["type": "array", "items": window, "description": "For list."],
-                    "truncated": boolean, "action": string,
+                    "truncated": boolean, "complete": boolean, "stopped_by": optionalString,
+                    "failed_apps": ["type": "array", "items": ["type": "object", "properties": ["app": string, "bundle_id": string, "stopped_by": string], "required": ["app", "bundle_id", "stopped_by"]]],
+                    "action": string,
                     "delivered": ["type": "boolean", "description": "false when the window was already in the state asked for, so nothing was sent."],
                     "as_requested": ["type": "boolean", "description": "For move and resize: whether the app took the frame asked for."],
                     "message": message
@@ -522,7 +803,7 @@ private final class MacControlServer: MCPServer {
             ],
             [
                 "name": "mac_ax_action",
-                "description": "Act on a current ref from mac_ui_tree, mac_find, mac_wait, or mac_window. The server does not activate the app, move the pointer, or use the clipboard. With background true, supply app matching the ref and keep a different, known app in front; focus and raise are refused. After an action, the result reports whether the original foreground PID stayed unchanged. Some apps may activate themselves; focus is never restored. A ref goes stale if its element or app changes. Result fields say whether it was delivered, verified, checked, and which surfaces opened or closed. OUTCOME_UNKNOWN means the action may have happened; check the app. Requires Accessibility permission.",
+                "description": "Act on a current Accessibility ref without activating its app, moving the pointer, or using the clipboard. With app, actions other than focus and raise use the background AX path by default; background:false opts out. focus and raise stay deliberate. Results report delivered, verified, checked, opened/closed surfaces, and foreground_app_before, foreground_app_after, and foreground_changed. Some apps may activate themselves; focus is never restored. Expired refs are refused. AX errors include ax_error; ambiguous failures include visual_recovery steps. OUTCOME_UNKNOWN means the action may have happened; inspect the app before trying again. Requires Accessibility permission.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
@@ -530,7 +811,7 @@ private final class MacControlServer: MCPServer {
                         "action": ["type": "string", "enum": axAllActions, "description": "press, show_menu, confirm, cancel, raise, and scroll_to_visible leave nothing to read back, so they are never verified; read the app again to see their result. select, deselect, expand, collapse, check, and uncheck do nothing when the element is already in that state. These, focus, and set_value with text fail with OUTCOME_UNKNOWN when the element reads back differently. set_value with a number, increment, decrement, and a focus the element does not report return verified false instead, since a slider can round and a stepper can be at its limit."],
                         "value": ["type": "string", "maxLength": textLimit, "description": "For set_value: the text, or a number for an element that holds one, such as a slider."],
                         "app": appProperty("If given, it must be the ref's app. Required with background true."),
-                        "background": ["type": "boolean", "description": "Act on the ref without activating its app. Requires app to match the ref and a different, known app in front. focus and raise are refused. The result reports whether the original foreground PID stayed unchanged; Accessibility may still activate the target, and focus is never restored. Default false."]
+                        "background": ["type": "boolean", "description": "Act on the ref without activating its app. Requires app to match the ref and a known app in front; with explicit background:true the target app must not already be frontmost. focus and raise are refused. Structured foreground_app_before, foreground_app_after, and foreground_changed fields report any foreground change; Accessibility may still activate the target, and focus is never restored. When omitted, app-named actions other than focus and raise use this mode by default; target already frontmost is allowed. Default false when app is omitted."]
                     ],
                     "required": ["ref", "action"], "additionalProperties": false
                 ],
@@ -542,8 +823,10 @@ private final class MacControlServer: MCPServer {
                                "description": "Menus, sheets, dialogs, popovers, panels, and windows the action opened, each with a ref and its direct children."],
                     "closed": ["type": "array", "items": closedSurface,
                                "description": "Those it closed."],
+                    "foreground_app_before": foregroundApp, "foreground_app_after": foregroundApp,
+                    "foreground_changed": foregroundChanged,
                     "message": message
-                ], required: ["delivered", "verified", "checked", "opened", "closed", "message"]),
+                ], required: ["delivered", "verified", "checked", "opened", "closed", "foreground_app_before", "foreground_app_after", "foreground_changed", "message"]),
                 "annotations": sendsInput
             ],
             [
@@ -581,7 +864,7 @@ private final class MacControlServer: MCPServer {
             ],
             [
                 "name": "mac_mouse",
-                "description": "Move, click, double-click, right-click, or drag on the main display, at a position in the most recent mac_screenshot image. Requires Accessibility permission.",
+                "description": "Display screenshots use global pointer events. For background windows, auto tries AXPress first for click and falls back to window-targeted mouse only when AX has no usable target or rejects before delivery; other gestures use window-targeted mouse. Unknown outcomes are never retried. method=mouse skips AX and requires the latest screenshot_id. method=sky_click opts into experimental per-window SkyLight left/double-click without moving the cursor; it requires app, background:true, and that screenshot_id. The named visible window and known foreground must remain unchanged; redacted points and stale IDs are refused. event_posted reports a posting attempt, not receipt or handling. Requires Accessibility, macOS event-post authorization, and runtime SkyLight support.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
@@ -590,12 +873,24 @@ private final class MacControlServer: MCPServer {
                         "y": ["type": "number", "description": "From the top of the most recent mac_screenshot image, in the same units."],
                         "to_x": ["type": "number", "description": "For drag: where it ends, in the same units."],
                         "to_y": ["type": "number", "description": "For drag: where it ends, in the same units."],
-                        "app": appProperty("It is brought to the front first, and nothing is sent unless it is still in front, the last mac_screenshot was taken with it in front, its window has not moved or resized since, and the point is over it. Without app, a click needs the app that was in front for the last mac_screenshot to still be in front with its window unchanged, and may not land on the app running this agent.")
+                        "app": appProperty("For display screenshots, it is brought to the front before global pointer input and then checked against the screenshot. With background:true, it must match the app owning the latest background window screenshot; no activation or global pointer event is sent."),
+                        "background": ["type": "boolean", "description": "Use the captured app window without activating it or posting to the global pointer. A known different app must be in front for window-targeted mouse events. Default false."],
+                        "screenshot_id": ["type": "string", "description": "Optional guard returned by mac_screenshot or mac_screenshot_markup. It must match the latest capture. Required with background:true and method=mouse."],
+                        "method": ["type": "string", "enum": ["auto", "mouse", "sky_click"], "description": "With background:true, auto tries AXPress first for click and falls back only when AX cannot provide a target or explicitly rejects the press before delivery; other gestures use window-targeted mouse directly. It never retries an unknown outcome. mouse skips AXPress and requires screenshot_id. sky_click explicitly uses SkyLight for a left click or double-click in the exact visible captured window, without moving the hardware cursor; it requires app, background:true, and the latest screenshot_id. A known unchanged app must remain in front. Default auto."]
                     ],
                     "required": ["action", "x", "y"],
                     "additionalProperties": false
                 ],
-                "outputSchema": output(["action": string, "app": inputApp, "message": message], required: ["action", "app", "message"]),
+                "outputSchema": output(["action": string, "app": inputApp,
+                                         "method": ["type": "string", "enum": ["ax_press", "mouse", "sky_click"], "description": "AXPress or a window-targeted mouse attempt. Does not imply that a posted mouse event was received."],
+                                         "event_posted": ["type": "boolean", "description": "Whether Core Graphics mouse events were posted. False for AXPress."],
+                                         "delivered": ["type": ["boolean", "string"], "enum": [true, false, "unknown"],
+                                                       "description": "Whether an AX action was delivered; unknown for posted mouse events because receipt and handling are not confirmed."], "verified": boolean,
+                                         "window": optionalString,
+                                         "foreground_app_before": foregroundApp, "foreground_app_after": foregroundApp,
+                                         "foreground_changed": foregroundChanged, "message": message],
+                                       required: ["action", "app", "method", "event_posted", "delivered", "verified", "window",
+                                                  "foreground_app_before", "foreground_app_after", "foreground_changed", "message"]),
                 "annotations": sendsInput
             ],
             [
@@ -615,23 +910,33 @@ private final class MacControlServer: MCPServer {
             ],
             [
                 "name": "mac_type_text",
-                "description": "Insert Unicode text into the focused field by placing it on the clipboard for a moment and pressing Command-V, then restore the prior clipboard when possible. With background, type it into app's focused text field instead, without the clipboard and without bringing app to the front. Requires Accessibility permission.",
+                "description": "Insert Unicode via clipboard paste, restoring prior contents when possible. Without screenshot_id, background input uses the focused AX field without clipboard or activation. With screenshot_id, auto keeps visual process routing and consumes on the first key post. sky_key targets only the captured window and consumes on focus setup; runtime support may be unavailable. A non-secure text field uses sky_key. For an AXGroup or AX-less editor with only sole-window proof, the existing window-numbered route is used and reported as key_method=windowed. Requires background:true, named app, and exact screenshot_id. Menu shortcuts are unsupported. Posting is unverified; inspect before another effect.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
                         "text": ["type": "string", "maxLength": textLimit, "description": "The text to insert."],
                         "app": appProperty("It is brought to the front first, and nothing is pasted unless it is still in front; with background it stays where it is. Without app or window, nothing is pasted while the app running this agent is in front."),
                         "window": keyboardWindow,
-                        "background": backgroundProperty
+                        "background": backgroundProperty,
+                        "field": expectedField,
+                        "screenshot_id": visualScreenshotID,
+                        "key_method": ["type": "string", "enum": ["auto", "sky_key"], "description": "auto retains AX/process behavior and consumes on the first key post. sky_key targets only the latest captured window and consumes on focus setup. For an AXGroup or AX-less editor with only sole-window proof, it uses window-numbered process keys once and returns key_method=windowed. Requires background:true, app, exact screenshot_id, and runtime support; text fields must be non-secure."]
                     ],
                     "required": ["text"], "additionalProperties": false
                 ],
-                "outputSchema": output(["characters": integer, "app": inputApp, "window": inputWindow, "background": boolean, "verified": verified, "message": message], required: ["characters", "app", "window", "message"]),
+                "outputSchema": output(["characters": integer, "app": inputApp, "window": inputWindow, "background": boolean,
+                                         "key_method": ["type": "string", "enum": ["auto", "sky_key", "windowed"]],
+                                         "delivered": ["type": "string", "enum": ["unknown"], "description": "Events were posted, but receipt or handling was not confirmed."],
+                                         "verified": verified, "event_posted": eventPosted,
+                                         "foreground_app_before": foregroundApp, "foreground_app_after": foregroundApp,
+                                         "foreground_changed": foregroundChanged, "message": message],
+                                       required: ["characters", "app", "window", "background", "verified", "event_posted",
+                                                  "foreground_app_before", "foreground_app_after", "foreground_changed", "message"]),
                 "annotations": sendsInput
             ],
             [
                 "name": "mac_key",
-                "description": "Press a key, optionally with modifiers. Examples: key enter; key c with modifiers [cmd]. Requires Accessibility permission.",
+                "description": "Press a key with optional modifiers. With background:true and screenshot_id, auto keeps visual process-targeted routing, consumes on first key post, and some windows may ignore it. sky_key targets only the captured window and consumes on focus setup. For an AXGroup or AX-less editor with only sole-window proof, sky_key uses the existing window-numbered process route once and reports key_method=windowed. Requires named app and exact fresh screenshot. Text fields must be non-secure; menu shortcuts are unsupported. Posting is unverified. Inspect before another effect.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
@@ -639,11 +944,22 @@ private final class MacControlServer: MCPServer {
                         "modifiers": ["type": "array", "items": ["type": "string", "enum": keyModifiers], "uniqueItems": true, "description": "Keys to hold down while pressing key."],
                         "app": appProperty("It is brought to the front first, and no key is sent unless it is still in front; with background it stays where it is. Without app or window, no key is sent while the app running this agent is in front."),
                         "window": keyboardWindow,
-                        "background": backgroundProperty.merging(["description": "For ordinary keys and combinations containing only shift and/or alt, send to app's focused text field without bringing it to the front; that field must take text and must not be a password field. If modifiers include cmd or ctrl, attempt an app-level shortcut by posting only to app's process, without requiring a focused text field or sending system-wide input. This requires a different, known app to be in front; the target is not activated. Shortcut delivery and app handling cannot be confirmed, so verified is always false; inspect the app before retrying. As in front, enter or return may submit a form or send a message. Requires app, not window. Works while the local Screen Curtain is active. Default false."]) { $1 }
+                        "field": expectedField,
+                        "screenshot_id": visualScreenshotID,
+                        "key_method": ["type": "string", "enum": ["auto", "sky_key"], "description": "auto retains existing behavior and consumes on the first key post; some windows may ignore it. sky_key targets only the captured window and consumes on focus setup. For an AXGroup or AX-less editor with only sole-window proof, it uses window-numbered process keys once and reports key_method=windowed. Requires background:true, app, exact screenshot_id, and runtime support. Text fields must be non-secure; menu shortcuts are out of scope."],
+                        "background": backgroundProperty.merging(["description": "Without screenshot_id, ordinary keys and combinations containing only shift and/or alt use the app's focused, non-password AX text field. Without screenshot_id, cmd/ctrl shortcuts retain the process-targeted background shortcut behavior. With screenshot_id, all modifiers use the explicit visual path and post a window-numbered key pair only to the named process after confirming the latest screenshot, session, and matching focused/sole window; no AX field is required, and another known app must be in front. Secure Event Input must be off. It does not activate the app or send system-wide input, and it cannot confirm receipt or handling. The default visual path consumes the screenshot on its first key post; sky_key consumes on its target-only focus attempt. Some windows may ignore the events. Enter or Return may submit a form or send a message; inspect before any further effect. Requires app. The visual path requires the Screen Curtain off. Default false."]) { $1 }
                     ],
                     "required": ["key"], "additionalProperties": false
                 ],
-                "outputSchema": output(["keys": ["type": "string", "description": "The key combination the server attempted to send, such as cmd+c."], "app": keyReceiverApp, "window": inputWindow, "background": boolean, "verified": verified, "message": message], required: ["keys", "app", "window", "message"]),
+                "outputSchema": output(["keys": ["type": "string", "description": "The key combination the server attempted to send, such as cmd+c."],
+                                         "key_method": ["type": "string", "enum": ["auto", "sky_key", "windowed"]],
+                                         "delivered": ["type": "string", "enum": ["unknown"], "description": "Events were posted, but receipt or handling was not confirmed."],
+                                         "app": keyReceiverApp, "window": inputWindow, "background": boolean,
+                                         "verified": verified, "event_posted": eventPosted,
+                                         "foreground_app_before": foregroundApp, "foreground_app_after": foregroundApp,
+                                         "foreground_changed": foregroundChanged, "message": message],
+                                       required: ["keys", "app", "window", "background", "verified", "event_posted",
+                                                  "foreground_app_before", "foreground_app_after", "foreground_changed", "message"]),
                 "annotations": sendsInput
             ]
         ]
@@ -670,41 +986,55 @@ private final class MacControlServer: MCPServer {
                 throw ToolFailure("\(name) does not take \(unknown.sorted().joined(separator: ", ")). It accepts: \(accepted.isEmpty ? "no parameters" : accepted).")
             }
         }
-        let curtainPhase = curtainCheck().phase
+        let curtainState = curtainCheck()
+        let curtainPhase = curtainState.phase
         if curtainPhase != lastCurtainPhase {
             lastCapture = nil
             lastCurtainPhase = curtainPhase
         }
         if [.preparing, .releasing, .fault].contains(curtainPhase), name != "mac_status", name != "mac_curtain_status" {
             if !(curtainPhase == .fault && ["mac_record_status", "mac_record_stop"].contains(name)) {
-                throw ToolFailure("The local Screen Curtain is changing, or MacControl.app cannot confirm that it covers the displays. All agent actions are paused; restore it at the Mac with MacControl.app or its recovery shortcut, Control-Option-Command-F12.", .setup)
+                let message: String
+                if let problem = curtainState.problem {
+                    message = "\(problem) Agent actions are paused."
+                } else if curtainPhase == .fault {
+                    message = "The local Screen Curtain cannot be confirmed. Agent actions are paused; open MacControl.app at the Mac to recover its saved state or restore the desktop."
+                } else {
+                    message = "The local Screen Curtain is \(curtainPhase.rawValue). Agent actions are paused while it changes. Check mac_curtain_status; if it stays there, reopen MacControl.app at the Mac."
+                }
+                throw ToolFailure(message, .setup)
             }
         }
         if curtainPhase == .active && name == "mac_request_screen_recording" {
             throw ToolFailure("Screen Recording permission prompts are unavailable while the local Screen Curtain is active.", .unsupported)
         }
-        // Input from two servers must not interleave, and one must not restore the clipboard over another's paste.
-        // Every mac_window action but list changes a window; a call without a valid action is locked to be safe.
-        let sendsInput = inputTools.contains(name) || (name == "mac_window" && args["action"] as? String != "list")
-        if sendsInput {
+        // Input and the opt-in app mutation are serialized across server instances; every mac_window action but
+        // list changes a window, and a call without a valid action is locked to be safe.
+        let requiresMutationLock = inputTools.contains(name) || (name == "mac_window" && args["action"] as? String != "list")
+        if requiresMutationLock {
             guard try inputLock.lock(timeout: inputLockSeconds, cancellation: cancellation) else {
                 throw ToolFailure("Another mac-control server, started by another client, has been sending input for \(Int(inputLockSeconds)) seconds; nothing was sent. Try again.", .busy)
             }
         }
-        defer { if sendsInput { inputLock.unlock() } }
+        defer { if requiresMutationLock { inputLock.unlock() } }
         switch name {
+        case "mac_list_apps": return toolResult(listApps())
+        case "mac_launch_app": return toolResult(try launchApp(args))
         case "mac_status": return toolResult(status())
         case "mac_curtain_status": return toolResult(curtainStatus())
+        case "mac_curtain_enable": return toolResult(try enableCurtain())
         case "mac_browser_tabs", "mac_browser_snapshot", "mac_browser_action":
             return try browserControl.call(name, arguments: args, cancellation: cancellation)
         case "mac_screenshot": return try screenshot(args)
         case "mac_screenshot_markup": return try screenshotMarkup(args)
         case "mac_request_screen_recording":
-            // Keep the response immediate; report access only after the ScreenCaptureKit probe succeeds.
+            // Request access for this server's TCC identity, then run the ScreenCaptureKit probe in the background.
+            _ = CGRequestScreenCaptureAccess()
             _ = startScreenRecordingAccessProbe()
-            let granted = screenRecordingProbeState.hasSucceeded
-            return toolResult(["granted": granted, "message": granted ? "Screen Recording access is granted." : "Screen Recording access has not yet been confirmed by ScreenCaptureKit. Complete the macOS permission prompt if shown. \(PermissionHint.screenRecording)"])
+            let granted = CGPreflightScreenCaptureAccess()
+            return toolResult(["granted": granted, "message": granted ? "Screen Recording access is granted." : "Screen Recording access is not yet granted. Complete the macOS permission prompt if shown. \(PermissionHint.screenRecording)"])
         case "mac_ui_tree": return toolResult(try uiTree(args))
+        case "mac_prepare_web_accessibility": return toolResult(try prepareWebAccessibility(args))
         case "mac_ax_action": return toolResult(try axAction(args).report)
         case "mac_find": return toolResult(try find(args))
         case "mac_window": return toolResult(try window(args))
@@ -739,15 +1069,17 @@ private final class MacControlServer: MCPServer {
         info["curtain_state"] = curtainCheck().phase.rawValue
         info["displays"] = displayList().enumerated().map { index, id -> [String: Any] in
             let frame = CGDisplayBounds(id)
-            return ["index": index + 1, "main": id == display, "x": frame.origin.x, "y": frame.origin.y,
+            return ["index": index + 1, "id": Int(id), "main": id == display, "x": frame.origin.x, "y": frame.origin.y,
                     "width": frame.width, "height": frame.height]
         }
         if let cursor = CGEvent(source: nil)?.location {
             info["cursor_display"] = ["x": cursor.x, "y": cursor.y]
-            if let capture = lastCapture, capture.displayBounds.width > 0, capture.displayBounds.height > 0 {
+            if let capture = lastCapture,
+               case .display(_, let bounds, _) = capture.coordinates,
+               bounds.width > 0, bounds.height > 0 {
                 info["cursor_screenshot"] = [
-                    "x": (cursor.x - capture.displayBounds.origin.x) * Double(capture.width) / capture.displayBounds.width,
-                    "y": (cursor.y - capture.displayBounds.origin.y) * Double(capture.height) / capture.displayBounds.height
+                    "x": (cursor.x - bounds.origin.x) * Double(capture.width) / bounds.width,
+                    "y": (cursor.y - bounds.origin.y) * Double(capture.height) / bounds.height
                 ]
             }
         }
@@ -761,16 +1093,90 @@ private final class MacControlServer: MCPServer {
         let message: String
         switch phase {
         case .fault where check.problem != nil:
-            message = "\(check.problem ?? "") Agent actions are paused; check MacControl.app at the Mac."
+            message = "\(check.problem ?? "") Agent actions are paused."
         case .off:
             message = "The local Screen Curtain is off."
         case .active:
             message = "The local Screen Curtain is active. AX actions remain available while macOS is unlocked, and mac_screenshot leaves out the curtain; coordinate input, keyboard input, and recording are paused."
         case .preparing, .releasing, .fault:
-            message = "Curtain coverage is changing or could not be confirmed. Agent actions are paused; recover at the Mac."
+            message = "Curtain coverage is changing or could not be confirmed. Agent actions are paused; check mac_curtain_status, then reopen MacControl.app at the Mac if it stays there."
         }
         return ["state": phase.rawValue, "native_screen_locked": locked,
                 "display_count": NSScreen.screens.count, "message": message]
+    }
+
+    private func enableCurtain() throws -> [String: Any] {
+        if let reason = inputBlockReason() { throw ToolFailure(reason, .screenLocked) }
+        let initialCheck = curtainCheck()
+        switch initialCheck.phase {
+        case .active:
+            return try confirmedActiveCurtainResult(initialCheck)
+        case .off:
+            break
+        case .preparing, .releasing, .fault:
+            throw ToolFailure("The local Screen Curtain is changing or cannot be confirmed. Check mac_curtain_status before trying again.", .setup)
+        }
+
+        guard let runningApp = runningCurtainApps().first else {
+            throw ToolFailure("MacControl.app is not running, so it cannot cover the displays. Open MacControl.app at the Mac, then try again.", .setup)
+        }
+
+        let publication: CurtainPublication
+        do {
+            guard let current = try CurtainIPCStore.readPublication(),
+                  current.phase == .off,
+                  current.ownerPID == runningApp.processIdentifier,
+                  CurtainPublicationOwnerDecision.evaluate(current, running: curtainProcessIdentities())
+                    == .currentCoordinator else {
+                throw ToolFailure("MacControl.app is running without a ready Screen Curtain coordinator. Update or relaunch MacControl.app and MacControlHelper so their versions match; actions remain paused.", .setup)
+            }
+            publication = current
+        } catch let failure as ToolFailure {
+            throw failure
+        } catch {
+            throw ToolFailure("Could not read MacControl.app's private Screen Curtain status: \(error.localizedDescription). Actions remain paused.", .setup)
+        }
+
+        let requestDeadline: Date
+        do {
+            requestDeadline = try CurtainIPCStore.writeEnableRequest(coordinatorID: publication.coordinatorID)
+        } catch {
+            throw ToolFailure("Could not send a private Screen Curtain request to MacControl.app: \(error.localizedDescription)", .setup)
+        }
+
+        // Do not take inputLock here. MacControl.app needs that lock to cover the displays safely.
+        let waitDeadline = requestDeadline.addingTimeInterval(1)
+        while Date() < waitDeadline {
+            try cancellation.check()
+            if let reason = inputBlockReason() { throw ToolFailure(reason, .screenLocked) }
+
+            let check = curtainCheck()
+            if check.phase == .active {
+                return try confirmedActiveCurtainResult(check)
+            }
+            if check.phase == .fault || check.phase == .releasing {
+                throw ToolFailure(check.problem ?? "MacControl.app could not confirm full-display curtain coverage. Check mac_curtain_status.", .setup)
+            }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+
+        if let reason = inputBlockReason() { throw ToolFailure(reason, .screenLocked) }
+        let finalCheck = curtainCheck()
+        if finalCheck.phase == .active { return try confirmedActiveCurtainResult(finalCheck) }
+        throw ToolFailure("MacControl.app did not report verified coverage of every display before the request expired. No success is claimed; check mac_curtain_status.", .timeout)
+    }
+
+    private func confirmedActiveCurtainResult(_ check: CurtainCheck) throws -> [String: Any] {
+        guard check.phase == .active, check.problem == nil else {
+            throw ToolFailure(check.problem ?? "MacControl.app could not confirm full-display curtain coverage.", .setup)
+        }
+        if let reason = inputBlockReason() { throw ToolFailure(reason, .screenLocked) }
+        let status = curtainStatus()
+        guard status["state"] as? String == CurtainPhase.active.rawValue,
+              status["native_screen_locked"] as? Bool == false else {
+            throw ToolFailure("The native session locked or full-display curtain coverage changed before confirmation.", .screenLocked)
+        }
+        return status
     }
 
     private func screenshot(_ args: [String: Any]) throws -> [String: Any] {
@@ -779,16 +1185,15 @@ private final class MacControlServer: MCPServer {
     }
 
     private func screenshotMarkup(_ args: [String: Any]) throws -> [String: Any] {
+        lastCapture = nil
         let annotations = try parseMarkupAnnotations(args["annotations"])
         let redactions = try parseMarkupRedactions(args["redactions"])
         let recognizeText = try markupBoolean(args["ocr"], name: "ocr", defaultValue: true)
-        let capture: ScreenshotCapture = try {
-            guard try inputLock.lock(timeout: inputLockSeconds, cancellation: cancellation) else {
-                throw ToolFailure("Another mac-control server, started by another client, has been sending input for \(Int(inputLockSeconds)) seconds; nothing was captured. Try again.", .busy)
-            }
-            defer { inputLock.unlock() }
-            return try captureScreenshot(args, rememberForInput: false)
-        }()
+        guard try inputLock.lock(timeout: inputLockSeconds, cancellation: cancellation) else {
+            throw ToolFailure("Another mac-control server, started by another client, has been sending input for \(Int(inputLockSeconds)) seconds; nothing was captured. Try again.", .busy)
+        }
+        defer { inputLock.unlock() }
+        let capture = try captureScreenshot(args, rememberForInput: false)
         guard let source = capture.image.cgImage else {
             throw ToolFailure("The screenshot could not be read for annotation.", .internalError)
         }
@@ -812,13 +1217,51 @@ private final class MacControlServer: MCPServer {
         info["height"] = rendered.height
         info["ocr"] = recognizeText
         info["recognized_text"] = rendered.recognizedText
-        info["message"] = recognizeText
+        var description = recognizeText
             ? "Returned a PNG with annotations and opaque black redactions. Apple Vision recognized text locally from the final redacted pixels."
             : "Returned a PNG with annotations and opaque black redactions. Local OCR was not requested."
+        if capture.info["coordinate_space"] as? String == "window" {
+            description += " This is a background window image; its screenshot_id can guard a window-targeted mouse action or visual keyboard input. Inspect a fresh screenshot after clicking and before typing."
+        } else {
+            description += " This marked display image remains the latest coordinate baseline; clicks and drags over its redactions are refused."
+        }
+        if capture.info["changed_during_capture"] as? Bool == true {
+            description += " changed_during_capture is true; verify the app state and recapture before acting."
+        }
+        info["message"] = description
+        if var coordinateCapture = capture.coordinateCapture {
+            coordinateCapture.redactedRects = ScreenshotMarkup.redactionPixelRects(redactions,
+                                                                                    width: rendered.width,
+                                                                                    height: rendered.height)
+            lastCapture = coordinateCapture
+        }
         return toolResult(info, images: [["type": "image", "data": rendered.png.base64EncodedString(), "mimeType": "image/png"]])
     }
 
     private func captureScreenshot(_ args: [String: Any], rememberForInput: Bool) throws -> ScreenshotCapture {
+        lastCapture = nil
+        let background = try backgroundFlag(args)
+        let requestedCaptureMethod: BackgroundWindowCapturePreference
+        if let rawCaptureMethod = args["capture_method"] {
+            guard background else { throw ToolFailure("capture_method is only used with background:true window screenshots.") }
+            guard let value = rawCaptureMethod as? String,
+                  let parsed = BackgroundWindowCapturePreference(rawValue: value) else {
+                throw ToolFailure("capture_method must be auto or skylight.")
+            }
+            requestedCaptureMethod = parsed
+        } else {
+            requestedCaptureMethod = .auto
+        }
+        let windowRef: String?
+        if let rawWindow = args["window"] {
+            guard background else { throw ToolFailure("window is only used with background:true.") }
+            guard let value = rawWindow as? String, !value.isEmpty else {
+                throw ToolFailure("window must be a non-empty AXWindow ref from mac_window list.")
+            }
+            windowRef = value
+        } else {
+            windowRef = nil
+        }
         // Under the curtain the panels are left out of the image, so the curtain may be active; any other phase
         // has already been refused before the call got here.
         let curtain = curtainCheck().phase
@@ -828,6 +1271,80 @@ private final class MacControlServer: MCPServer {
         }
         if let value = args["full_resolution"], !(value is Bool) { throw ToolFailure("full_resolution must be true or false.") }
         let fullResolution = args["full_resolution"] as? Bool ?? false
+        if background {
+            guard args["display"] == nil else { throw ToolFailure("display is not used with background:true.") }
+            guard args["app"] != nil, let target = try targetApp(args),
+                  let appQuery = args["app"] as? String else {
+                throw ToolFailure("background:true requires app to name one running app.")
+            }
+            guard curtain == .off else {
+                throw ToolFailure("Background app screenshots are paused while the local Screen Curtain is active or changing.", .unsupported)
+            }
+            try requireAccessibility()
+            try requireUnlocked()
+            guard CGPreflightScreenCaptureAccess() else {
+                throw ToolFailure("Screen Recording permission is missing. \(PermissionHint.screenRecording)", .permissionDenied)
+            }
+            let topology = displayGeometryList()
+            guard !topology.isEmpty else {
+                throw ToolFailure("No Mac display is available to this process. Run the MCP host in a logged-in local desktop session.", .setup)
+            }
+            let selected = try selectScreenshotWindow(app: target, appQuery: appQuery, windowRef: windowRef)
+            let before = focusedApp()
+            let beforeFrame = before.flatMap(windowFrame)
+            let beforeStart = before.flatMap { processStartTime($0.processIdentifier) }
+            try requireUnlocked()
+            try requireCurtainOff("background window screenshots")
+            let capturedWindow = try captureBackgroundWindow(selected, topology: topology,
+                                                              fullResolution: fullResolution,
+                                                              preference: requestedCaptureMethod)
+            var capturedTarget = selected
+            capturedTarget.captureMethod = capturedWindow.method
+            capturedTarget.quartzWindow = capturedWindow.quartzWindow ?? selected.quartzWindow
+            try requireUnlocked()
+            guard curtainCheck().phase == .off else {
+                throw ToolFailure("The local Screen Curtain changed during the background window capture; no image was returned.", .unsupported)
+            }
+            _ = try validateBackgroundWindow(capturedTarget, topology: topology)
+            let after = focusedApp()
+            let afterFrame = after.flatMap(windowFrame)
+            let afterStart = after.flatMap { processStartTime($0.processIdentifier) }
+            let frontSteady: Bool
+            if let before, let after, let beforeStart, let afterStart {
+                frontSteady = after.processIdentifier == before.processIdentifier
+                    && afterFrame == beforeFrame
+                    && afterStart.tv_sec == beforeStart.tv_sec && afterStart.tv_usec == beforeStart.tv_usec
+            } else {
+                frontSteady = false
+            }
+            let image = NSBitmapImageRep(cgImage: capturedWindow.image)
+            guard let jpeg = image.representation(using: .jpeg, properties: [.compressionFactor: 0.8]) else {
+                throw ToolFailure("The background window screenshot could not be encoded.", .internalError)
+            }
+            let screenshotID = UUID().uuidString
+            let coordinateCapture = CaptureSize(screenshotID: screenshotID,
+                                                width: image.pixelsWide, height: image.pixelsHigh,
+                                                coordinates: .window(capturedTarget, topology: topology),
+                                                focusedPID: frontSteady ? before?.processIdentifier : nil,
+                                                focusedProcessStart: frontSteady ? beforeStart : nil,
+                                                windowFrame: selected.frame,
+                                                focusedWindowElement: nil)
+            if rememberForInput { lastCapture = coordinateCapture }
+            let changed = !frontSteady
+            let units = fullResolution ? "pixels" : "screen points"
+            var description = "Captured \(selected.appName)'s window without bringing it to the front using \(capturedWindow.method.rawValue): \(image.pixelsWide) x \(image.pixelsHigh) \(units). Coordinates are relative to this window image. Use this screenshot_id for explicit window-targeted mouse or visual keyboard input; capture and inspect a fresh screenshot after clicking and before typing."
+            if changed { description += " The foreground app or its window changed during capture; verify the current app before acting." }
+            let info: [String: Any] = [
+                "width": image.pixelsWide, "height": image.pixelsHigh, "full_resolution": fullResolution,
+                "screenshot_id": screenshotID,
+                "capture_method": capturedWindow.method.rawValue,
+                "display": NSNull(), "display_id": NSNull(), "coordinate_space": "window", "background": true,
+                "window": selected.windowRef.map { $0 as Any } ?? NSNull(), "window_id": Int(selected.windowID), "window_frame": frameJSON(selected.frame),
+                "front_app": before?.localizedName ?? NSNull(), "changed_during_capture": changed, "message": description
+            ]
+            return ScreenshotCapture(screenshotID: screenshotID, image: image, jpeg: jpeg, info: info, coordinateCapture: coordinateCapture)
+        }
+        guard windowRef == nil else { throw ToolFailure("window is only used with background:true.") }
         let displays = displayList()
         var index = 1
         if let value = args["display"] {
@@ -846,7 +1363,7 @@ private final class MacControlServer: MCPServer {
         }
         let chosen = displays[index - 1]
         if target != nil && curtain == .active {
-            throw ToolFailure("While the local Screen Curtain is active, mac_screenshot does not bring an app to the front. Call it without app.", .unsupported)
+            throw ToolFailure("While the local Screen Curtain is active, a display screenshot cannot bring an app to the front. Call it without app or restore the desktop at the Mac.", .unsupported)
         }
         guard CGPreflightScreenCaptureAccess() else {
             throw ToolFailure("Screen Recording permission is missing. \(PermissionHint.screenRecording)", .permissionDenied)
@@ -858,8 +1375,10 @@ private final class MacControlServer: MCPServer {
         // Read before capturing, so a window that moves during the capture is not recorded as unchanged.
         let trusted = AXIsProcessTrusted()
         let focused = trusted ? focusedApp() : nil
+        let focusedWindowElement = focused.flatMap(primaryAccessibleWindow)
         let frame = focused.flatMap(windowFrame)
         let bounds = CGDisplayBounds(chosen)
+        let topology = displayGeometryList(displays)
         let captured: NSBitmapImageRep, data: Data
         if curtain == .off && chosen == display {
             (captured, data) = try captureMainDisplay()
@@ -870,10 +1389,27 @@ private final class MacControlServer: MCPServer {
         // display, under the size clients shrink images to, and in the units of window frames.
         let (image, jpeg) = try fullResolution ? (captured, data) : scaled(captured, data, to: bounds.size)
         let after = trusted ? focusedApp() : nil
-        let steady = after?.processIdentifier == focused?.processIdentifier && after.flatMap(windowFrame) == frame
+        let afterWindowElement = after.flatMap(primaryAccessibleWindow)
+        let sameWindow: Bool
+        if let focusedWindowElement, let afterWindowElement {
+            sameWindow = CFEqual(focusedWindowElement, afterWindowElement)
+        } else {
+            sameWindow = focusedWindowElement == nil && afterWindowElement == nil
+        }
+        let steady = after?.processIdentifier == focused?.processIdentifier
+            && after.flatMap(windowFrame) == frame && sameWindow
+        let topologySteady = displayGeometryList() == topology
+        let screenshotID = UUID().uuidString
+        let coordinateCapture = topologySteady
+            ? CaptureSize(screenshotID: screenshotID, width: image.pixelsWide, height: image.pixelsHigh,
+                          coordinates: .display(id: chosen, bounds: bounds, topology: topology),
+                          focusedPID: steady ? focused?.processIdentifier : nil,
+                          focusedProcessStart: steady ? focused.flatMap { processStartTime($0.processIdentifier) } : nil,
+                          windowFrame: steady ? frame : nil,
+                          focusedWindowElement: steady ? focusedWindowElement : nil)
+            : nil
         if rememberForInput {
-            lastCapture = CaptureSize(width: image.pixelsWide, height: image.pixelsHigh, displayBounds: bounds,
-                                      focusedPID: steady ? focused?.processIdentifier : nil, windowFrame: steady ? frame : nil)
+            lastCapture = coordinateCapture
         }
         let units = fullResolution ? "pixels" : "screen points"
         let name = chosen == display ? "Main display" : "Display \(index)"
@@ -883,11 +1419,15 @@ private final class MacControlServer: MCPServer {
         }
         if let focused { description += " \(focused.localizedName ?? "An app") is in front." }
         if trusted, !steady { description += " The front app or its window changed during the capture; take another screenshot before clicking with app." }
+        if !topologySteady { description += " The display topology changed during capture; no mouse coordinate baseline was kept." }
         var info: [String: Any] = ["width": image.pixelsWide, "height": image.pixelsHigh, "full_resolution": fullResolution,
-                                   "display": index, "front_app": focused?.localizedName ?? NSNull(), "message": description]
+                                   "screenshot_id": screenshotID,
+                                   "display": index, "display_id": Int(chosen), "coordinate_space": "display", "background": false,
+                                   "window": NSNull(), "window_id": NSNull(), "window_frame": NSNull(),
+                                   "front_app": focused?.localizedName ?? NSNull(), "message": description]
         // Only known with Accessibility permission.
-        if trusted { info["changed_during_capture"] = !steady }
-        return ScreenshotCapture(image: image, jpeg: jpeg, info: info)
+        if trusted { info["changed_during_capture"] = !steady || !topologySteady }
+        return ScreenshotCapture(screenshotID: screenshotID, image: image, jpeg: jpeg, info: info, coordinateCapture: coordinateCapture)
     }
 
     private func parseMarkupAnnotations(_ raw: Any?) throws -> [ScreenshotMarkup.Annotation] {
@@ -977,6 +1517,932 @@ private final class MacControlServer: MCPServer {
         return value.boolValue
     }
 
+    private func selectScreenshotWindow(app: NSRunningApplication, appQuery: String,
+                                        windowRef: String?) throws -> ScreenshotWindowTarget {
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(appElement, axMessagingTimeout)
+        let discovery = discoverWindows(appElement)
+        let axWindows = discovery.windows
+        if windowRef == nil && axWindows.isEmpty {
+            return try selectScreenshotWindowWithoutAX(app: app, appQuery: appQuery)
+        }
+        if let stoppedBy = discovery.stoppedBy {
+            throw ToolFailure("Accessibility window discovery stopped at \(stoppedBy), so the server cannot prove a unique AX-to-ScreenCaptureKit window match. The app remains in the background; try mac_find, mac_ui_tree, or mac_ax_action with background:true.", .appUnresponsive)
+        }
+
+        let selectedRefElement: AXUIElement?
+        if let windowRef {
+            let ref = try resolveRef(["window": windowRef, "app": appQuery], key: "window", outcome: "no screenshot was captured")
+            guard ref.role == kAXWindowRole else {
+                throw ToolFailure("Ref \(windowRef) has role \(ref.role), not AXWindow. Use a ref from mac_window list.")
+            }
+            guard ref.pid == app.processIdentifier else {
+                throw ToolFailure("Ref \(windowRef) is no longer one of \(app.localizedName ?? "the app")'s current windows; no screenshot was captured.", .staleRef)
+            }
+            selectedRefElement = ref.element
+        } else {
+            selectedRefElement = nil
+        }
+
+        let content = try screenshotShareableContent()
+        let candidates = content.windows.filter { $0.owningApplication?.processID == app.processIdentifier }
+        var matches: [(window: SCWindow, element: AXUIElement, frame: CGRect,
+                       screenTitle: String?, accessibilityTitle: String?, axIndex: Int,
+                       accessibilityWindowID: CGWindowID?)] = []
+        for screenWindow in candidates {
+            for (axIndex, axWindow) in axWindows.enumerated() {
+                guard let axFrame = frame(of: axWindow), screenshotValidWindowFrame(axFrame),
+                      screenshotValidWindowFrame(screenWindow.frame) else { continue }
+                let accessibilityWindowID = SkyLightWindowCapture.nativeWindowID(for: axWindow)
+                // The runtime AX window-number bridge is authoritative when available, including when
+                // Stage Manager exposes the same window as a reduced ScreenCaptureKit thumbnail. Keep
+                // the old full-geometry pairing only when macOS does not expose that private symbol.
+                guard accessibilityWindowID == screenWindow.windowID
+                        || (accessibilityWindowID == nil && screenshotFramesMatch(screenWindow.frame, axFrame)) else {
+                    continue
+                }
+                matches.append((screenWindow, axWindow, axFrame,
+                                screenshotWindowTitle(screenWindow.title),
+                                screenshotWindowTitle(attribute(axWindow, kAXTitleAttribute as CFString) as? String),
+                                axIndex, accessibilityWindowID))
+            }
+        }
+        let requestedAXIndex: Int?
+        if let selectedRefElement {
+            guard let index = axWindows.firstIndex(where: { CFEqual($0, selectedRefElement) }) else {
+                throw ToolFailure("The supplied AXWindow ref is no longer in the complete Accessibility window list; no screenshot was captured.", .staleRef)
+            }
+            requestedAXIndex = index
+        } else {
+            requestedAXIndex = nil
+        }
+        let geometryPairs = matches.map {
+            ScreenshotMarkup.WindowPair(accessibilityIndex: $0.axIndex, screenWindowID: $0.window.windowID)
+        }
+        let titleMatches = matches.filter {
+            screenshotWindowTitlesMatch($0.screenTitle, $0.accessibilityTitle)
+        }
+        let titlePairs = titleMatches.map {
+            ScreenshotMarkup.WindowPair(accessibilityIndex: $0.axIndex, screenWindowID: $0.window.windowID)
+        }
+        let pair = ScreenshotMarkup.selectedWindowPair(geometryPairs: geometryPairs, titlePairs: titlePairs,
+                                                       selecting: requestedAXIndex)
+        guard let pair,
+              let match = matches.first(where: { $0.axIndex == pair.accessibilityIndex && $0.window.windowID == pair.screenWindowID }) else {
+            if matches.count > 1 {
+                throw ToolFailure("More than one AX window or ScreenCaptureKit window can match this screenshot by title and full frame, or by full frame alone when titles differ. Pass a current window ref only if it uniquely identifies one pair; duplicate windows remain ambiguous.", .unsupported)
+            }
+            let detail: String
+            if candidates.isEmpty {
+                detail = "ScreenCaptureKit does not expose a matching window."
+            } else {
+                detail = "ScreenCaptureKit exposes only a window whose owner or full frame does not match the Accessibility window. It may be represented as a Stage Manager thumbnail."
+            }
+            throw ToolFailure("Found \(app.localizedName ?? "the app") and its Accessibility window, but no safe full-window screenshot is available. \(detail) The app remains in the background; use mac_find, mac_ui_tree, or mac_ax_action with background:true to inspect or operate exposed controls.", .unsupported)
+        }
+        if let selectedRefElement, !CFEqual(match.element, selectedRefElement) {
+            throw ToolFailure("The supplied AXWindow ref does not uniquely match its current ScreenCaptureKit window. Refresh mac_window list and retry; no screenshot was captured.", .staleRef)
+        }
+        guard let owner = refs.owner(app.processIdentifier),
+              let processStart = processStartTime(app.processIdentifier),
+              owner.start.tv_sec == processStart.tv_sec, owner.start.tv_usec == processStart.tv_usec else {
+            throw ToolFailure("Could not confirm the current run of \(app.localizedName ?? "the app"); no screenshot was captured.", .staleRef)
+        }
+        let quartzWindow = SkyLightWindowCapture.publicQuartzWindow(windowID: match.window.windowID,
+                                                                     ownerPID: app.processIdentifier)
+        let ref = refs.ref(for: match.element, role: kAXWindowRole, owner: owner)
+        return ScreenshotWindowTarget(pid: app.processIdentifier, processStart: processStart,
+                                      appName: app.localizedName ?? appQuery, appQuery: appQuery,
+                                      windowID: match.window.windowID,
+                                      accessibilityWindowID: match.accessibilityWindowID,
+                                      windowRef: ref, element: match.element,
+                                      screenWindow: match.window, quartzWindow: quartzWindow,
+                                      accessibilityMinimized: boolState(match.element, kAXMinimizedAttribute),
+                                      title: match.screenTitle,
+                                      accessibilityTitle: match.accessibilityTitle, frame: match.frame)
+    }
+
+    // Some apps expose no AXWindow for a visible custom surface. In that case, only accept one public
+    // ScreenCaptureKit window whose identity, title, and full frame also appear in the on-screen Quartz list.
+    // This positive window-server match rejects Stage Manager thumbnails and minimized proxies without
+    // guessing from a size threshold.
+    private func selectScreenshotWindowWithoutAX(app: NSRunningApplication,
+                                                 appQuery: String) throws -> ScreenshotWindowTarget {
+        let content = try screenshotShareableContent()
+        let candidates = content.windows.filter { $0.owningApplication?.processID == app.processIdentifier }
+        let visible = onScreenQuartzWindows().filter { $0.pid == app.processIdentifier }
+        let matches: [SCWindow] = candidates.filter { screenWindow in
+            guard let title = screenshotWindowTitle(screenWindow.title),
+                  screenshotValidWindowFrame(screenWindow.frame) else { return false }
+            let pair = visible.filter {
+                $0.windowID == screenWindow.windowID
+                    && screenshotFramesMatch($0.frame, screenWindow.frame)
+                    && screenshotWindowTitlesMatch($0.title, title)
+            }
+            return pair.count == 1
+        }
+        guard visible.count == 1, matches.count == 1, let match = matches.first else {
+            throw ToolFailure("Found \(app.localizedName ?? appQuery), but no unique visible full-window capture could be matched to the public window-server list. The app remains in the background; use mac_find, mac_ui_tree, or mac_ax_action with background:true where Accessibility is available.", .unsupported)
+        }
+        guard let processStart = processStartTime(app.processIdentifier) else {
+            throw ToolFailure("Could not confirm the current run of \(app.localizedName ?? appQuery); no screenshot was captured.", .staleRef)
+        }
+        let quartzWindow = SkyLightWindowCapture.publicQuartzWindow(windowID: match.windowID,
+                                                                     ownerPID: app.processIdentifier)
+        return ScreenshotWindowTarget(pid: app.processIdentifier, processStart: processStart,
+                                      appName: app.localizedName ?? appQuery, appQuery: appQuery,
+                                      windowID: match.windowID, accessibilityWindowID: nil,
+                                      windowRef: nil, element: nil,
+                                      screenWindow: match, quartzWindow: quartzWindow,
+                                      accessibilityMinimized: nil,
+                                      title: screenshotWindowTitle(match.title),
+                                      accessibilityTitle: nil, frame: match.frame)
+    }
+
+    private struct OnScreenQuartzWindow {
+        let pid: pid_t
+        let windowID: CGWindowID
+        let title: String?
+        let frame: CGRect
+    }
+
+    private func onScreenQuartzWindows() -> [OnScreenQuartzWindow] {
+        guard let raw = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        return raw.compactMap { item in
+            guard let pid = (item[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  let number = (item[kCGWindowNumber as String] as? NSNumber),
+                  let layer = (item[kCGWindowLayer as String] as? NSNumber)?.intValue, layer == 0,
+                  let alpha = (item[kCGWindowAlpha as String] as? NSNumber)?.doubleValue, alpha > 0.01,
+                  (item[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue == true,
+                  let bounds = item[kCGWindowBounds as String] as? [String: Any],
+                  let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+                  screenshotValidWindowFrame(frame) else { return nil }
+            return OnScreenQuartzWindow(pid: pid, windowID: number.uint32Value,
+                                        title: screenshotWindowTitle(item[kCGWindowName as String] as? String), frame: frame)
+        }
+    }
+
+    private func screenshotShareableContent() throws -> SCShareableContent {
+        try awaitCapture {
+            // Include occluded and other-space windows for exact app targeting; capture still uses only the
+            // selected desktop-independent SCWindow and never falls back to a display or desktop image.
+            try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
+        }
+    }
+
+    private func captureBackgroundWindow(_ target: ScreenshotWindowTarget, topology: [DisplayGeometry],
+                                         fullResolution: Bool,
+                                         preference: BackgroundWindowCapturePreference) throws -> BackgroundWindowCapture {
+        guard screenshotValidWindowFrame(target.frame) else {
+            throw ToolFailure("The selected window has no usable frame, so it cannot be captured safely.", .unsupported)
+        }
+        if preference == .skyLight {
+            return try captureSkyLightWindow(target, topology: topology, fullResolution: fullResolution)
+        }
+
+        switch try captureScreenCaptureKitWindow(target, topology: topology, fullResolution: fullResolution) {
+        case .image(let image):
+            return BackgroundWindowCapture(image: image, method: .screenCaptureKit,
+                                           quartzWindow: target.quartzWindow)
+        case .geometryMismatch(let reason):
+            guard preference == .auto else {
+                throw ToolFailure("\(reason) No screenshot or coordinate baseline was kept.", .unsupported)
+            }
+            return try captureSkyLightWindow(target, topology: topology, fullResolution: fullResolution)
+        }
+    }
+
+    private func captureScreenCaptureKitWindow(_ target: ScreenshotWindowTarget,
+                                              topology: [DisplayGeometry],
+                                              fullResolution: Bool) throws -> ScreenCaptureKitWindowAttempt {
+        let screenFrameIsFull = screenshotFramesMatch(target.screenWindow.frame, target.frame)
+        if !screenFrameIsFull {
+            // Stage Manager can expose a reduced SCWindow.frame while a content filter still resolves
+            // the native window's full content bounds. Probe that public SCK geometry before falling back.
+            guard target.accessibilityWindowID == target.windowID,
+                  let initialQuartz = target.quartzWindow, initialQuartz.isPubliclyShareable,
+                  let currentQuartz = SkyLightWindowCapture.publicQuartzWindow(windowID: target.windowID,
+                                                                               ownerPID: target.pid),
+                  currentQuartz.isPubliclyShareable,
+                  currentQuartz.sharingState == initialQuartz.sharingState,
+                  screenshotFramesMatch(currentQuartz.frame, initialQuartz.frame) else {
+                return .geometryMismatch("ScreenCaptureKit exposes a reduced window without matching public Quartz sharing evidence.")
+            }
+            let currentContent = try screenshotShareableContent()
+            let currentMatches = currentContent.windows.filter {
+                $0.windowID == target.windowID && $0.owningApplication?.processID == target.pid
+                    && screenshotFramesMatch($0.frame, target.screenWindow.frame)
+            }
+            guard currentMatches.count == 1 else {
+                return .geometryMismatch("ScreenCaptureKit no longer exposes the same exact reduced window.")
+            }
+        }
+        let display = topology.filter { displayIntersectionArea($0.bounds, target.frame) > 0 }
+            .max(by: { displayIntersectionArea($0.bounds, target.frame) < displayIntersectionArea($1.bounds, target.frame) })
+        if fullResolution && display == nil {
+            if #unavailable(macOS 14.0) {
+                throw ToolFailure("Could not determine the Retina scale for this offscreen window; retry with full_resolution:false.", .unsupported)
+            }
+        }
+        let filter = SCContentFilter(desktopIndependentWindow: target.screenWindow)
+        let pointPixelScale: CGFloat
+        if #available(macOS 14.0, *) {
+            let contentRect = filter.contentRect
+            guard screenshotValidWindowFrame(contentRect),
+                  abs(contentRect.width - target.frame.width) <= 1,
+                  abs(contentRect.height - target.frame.height) <= 1 else {
+                return .geometryMismatch("ScreenCaptureKit's window content bounds do not match the selected Accessibility window.")
+            }
+            pointPixelScale = CGFloat(filter.pointPixelScale)
+            if !screenFrameIsFull {
+                guard let independentScale = independentDisplayScale(for: target.frame, topology: topology),
+                      abs(pointPixelScale - independentScale) <= 0.01 else {
+                    return .geometryMismatch("ScreenCaptureKit's native pixel scale does not agree with the independent active-display scale.")
+                }
+            }
+        } else {
+            let scaleX = display.map { CGFloat($0.pixelWidth) / $0.bounds.width } ?? 1
+            let scaleY = display.map { CGFloat($0.pixelHeight) / $0.bounds.height } ?? 1
+            guard scaleX.isFinite, scaleY.isFinite, scaleX > 0, scaleY > 0,
+                  abs(scaleX - scaleY) <= 0.01 else {
+                throw ToolFailure("Could not determine a consistent pixel scale for the selected window.", .unsupported)
+            }
+            pointPixelScale = scaleX
+        }
+        guard pointPixelScale.isFinite, pointPixelScale > 0 else {
+            throw ToolFailure("ScreenCaptureKit did not provide a valid pixel scale for the selected window.", .unsupported)
+        }
+        let outputScale = fullResolution ? pointPixelScale : 1
+        // When SCWindow.frame is a thumbnail but the filter proves full AX bounds, ask SCK for the native
+        // backing dimensions first. Only verified full pixels may be reduced to point-sized output.
+        let captureScale = fullResolution || !screenFrameIsFull ? pointPixelScale : 1
+        let captureWidthValue = ceil(target.frame.width * captureScale)
+        let captureHeightValue = ceil(target.frame.height * captureScale)
+        let outputWidthValue = ceil(target.frame.width * outputScale)
+        let outputHeightValue = ceil(target.frame.height * outputScale)
+        guard captureWidthValue.isFinite, captureHeightValue.isFinite,
+              outputWidthValue.isFinite, outputHeightValue.isFinite,
+              captureWidthValue > 0, captureHeightValue > 0,
+              outputWidthValue > 0, outputHeightValue > 0,
+              captureWidthValue <= 16_384, captureHeightValue <= 16_384,
+              outputWidthValue <= 16_384, outputHeightValue <= 16_384,
+              captureWidthValue * captureHeightValue <= 40_000_000,
+              outputWidthValue * outputHeightValue <= 40_000_000 else {
+            throw ToolFailure("The selected window is too large to capture safely.", .unsupported)
+        }
+        let captureWidth = Int(captureWidthValue)
+        let captureHeight = Int(captureHeightValue)
+        let outputWidth = Int(outputWidthValue)
+        let outputHeight = Int(outputHeightValue)
+
+        guard let processStart = processStartTime(target.pid),
+              processStart.tv_sec == target.processStart.tv_sec,
+              processStart.tv_usec == target.processStart.tv_usec else {
+            throw ToolFailure("The target app quit or relaunched before ScreenCaptureKit could capture its selected window; no image was returned.", .staleScreenshot)
+        }
+        let image = try awaitCapture { () async throws -> CGImage in
+            if #available(macOS 26.0, *), fullResolution {
+                let configuration = SCScreenshotConfiguration()
+                configuration.showsCursor = false
+                configuration.ignoreClipping = true
+                configuration.ignoreShadows = true
+                configuration.dynamicRange = .sdr
+                let output: SCScreenshotOutput = try await withCheckedThrowingContinuation {
+                    (continuation: CheckedContinuation<SCScreenshotOutput, Error>) in
+                    SCScreenshotManager.captureScreenshot(contentFilter: filter, configuration: configuration) { output, error in
+                        if let error {
+                            continuation.resume(throwing: error)
+                        } else if let output {
+                            continuation.resume(returning: output)
+                        } else {
+                            continuation.resume(throwing: ToolFailure("ScreenCaptureKit returned no screenshot output.", .unsupported))
+                        }
+                    }
+                }
+                guard let nativeImage = output.sdrImage else {
+                    throw ToolFailure("ScreenCaptureKit did not return a native SDR window image; no screenshot or coordinate baseline was kept.", .unsupported)
+                }
+                return nativeImage
+            }
+            let configuration = SCStreamConfiguration()
+            configuration.width = captureWidth
+            configuration.height = captureHeight
+            configuration.showsCursor = false
+            configuration.captureResolution = .best
+            configuration.ignoreShadowsSingleWindow = true
+            configuration.ignoreGlobalClipSingleWindow = true
+            return try await SCScreenshotManager.captureImage(
+                contentFilter: filter, configuration: configuration)
+        }
+        guard image.width > 0, image.height > 0,
+              image.width <= 16_384, image.height <= 16_384,
+              image.width <= 40_000_000 / image.height else {
+            throw ToolFailure("ScreenCaptureKit returned an invalid or oversized window image.", .unsupported)
+        }
+        guard image.width == captureWidth, image.height == captureHeight else {
+            return .geometryMismatch("ScreenCaptureKit returned a reduced or mismatched window image (\(image.width) x \(image.height)); the expected full Accessibility window is \(captureWidth) x \(captureHeight).")
+        }
+        if captureWidth != outputWidth || captureHeight != outputHeight {
+            guard let resized = resizeWindowImage(image, width: outputWidth, height: outputHeight) else {
+                throw ToolFailure("The verified ScreenCaptureKit window image could not be resized safely.", .internalError)
+            }
+            return .image(resized)
+        }
+        return .image(image)
+    }
+
+    private func captureSkyLightWindow(_ target: ScreenshotWindowTarget, topology: [DisplayGeometry],
+                                       fullResolution: Bool) throws -> BackgroundWindowCapture {
+        guard target.element != nil,
+              target.accessibilityWindowID == target.windowID,
+              target.accessibilityMinimized == false,
+              NSRunningApplication(processIdentifier: target.pid)?.isHidden == false else {
+            throw ToolFailure("SkyLight capture requires the exact current AX window identity, a non-hidden app, a non-minimized window, and public sharing permission.", .unsupported)
+        }
+        guard CGPreflightScreenCaptureAccess() else {
+            throw ToolFailure("Screen Recording permission is missing. \(PermissionHint.screenRecording)", .permissionDenied)
+        }
+        guard let currentQuartz = SkyLightWindowCapture.publicQuartzWindow(windowID: target.windowID,
+                                                                           ownerPID: target.pid),
+              currentQuartz.isEligibleForPrivateCapture else {
+            throw ToolFailure("Quartz no longer confirms public sharing for the exact selected window; no screenshot was captured.", .unsupported)
+        }
+        if let initialQuartz = target.quartzWindow {
+            guard initialQuartz.isEligibleForPrivateCapture else {
+                throw ToolFailure("Quartz marked the selected window as excluded, non-shareable, or secure; no private capture was attempted.", .unsupported)
+            }
+            guard currentQuartz.sharingState == initialQuartz.sharingState,
+                  currentQuartz.layer == initialQuartz.layer,
+                  abs(currentQuartz.alpha - initialQuartz.alpha) <= 0.01,
+                  screenshotFramesMatch(currentQuartz.frame, initialQuartz.frame) else {
+                throw ToolFailure("Quartz window metadata changed before the private capture; no screenshot was captured.", .staleScreenshot)
+            }
+        }
+        let currentContent = try screenshotShareableContent()
+        let currentScreenWindows = currentContent.windows.filter {
+            $0.windowID == target.windowID && $0.owningApplication?.processID == target.pid
+        }
+        guard currentScreenWindows.count == 1, let currentScreenWindow = currentScreenWindows.first,
+              screenshotFramesMatch(currentScreenWindow.frame, target.screenWindow.frame),
+              screenshotWindowTitlesMatch(currentScreenWindow.title, target.screenWindow.title) else {
+            throw ToolFailure("ScreenCaptureKit no longer exposes the exact selected shareable window; no screenshot was captured.", .staleScreenshot)
+        }
+        guard let processStart = processStartTime(target.pid),
+              processStart.tv_sec == target.processStart.tv_sec,
+              processStart.tv_usec == target.processStart.tv_usec else {
+            throw ToolFailure("The target app quit or relaunched before SkyLight could capture its selected window; no image was returned.", .staleScreenshot)
+        }
+        guard let displayScale = independentDisplayScale(for: target.frame, topology: topology),
+              let expectedRawSize = SkyLightWindowCapture.expectedRawSize(windowFrame: target.frame,
+                                                                         displayScale: displayScale) else {
+            throw ToolFailure("Could not prove a bounded full-window pixel size from the AX frame and active display scale.", .unsupported)
+        }
+        guard let currentApp = NSRunningApplication(processIdentifier: target.pid),
+              !currentApp.isHidden,
+              let currentElement = target.element,
+              boolState(currentElement, kAXMinimizedAttribute) == false else {
+            throw ToolFailure("The target app became hidden or its AX window became minimized before private capture; no image was returned.", .unsupported)
+        }
+        guard SkyLightWindowCapture.nativeWindowID(for: currentElement) == target.windowID,
+              let currentStart = processStartTime(target.pid),
+              currentStart.tv_sec == target.processStart.tv_sec,
+              currentStart.tv_usec == target.processStart.tv_usec else {
+            throw ToolFailure("The target app or native AX window identity changed before private capture; take a fresh screenshot.", .staleScreenshot)
+        }
+        guard let rawImage = SkyLightWindowCapture.capture(windowID: target.windowID, ownerPID: target.pid) else {
+            throw ToolFailure("SkyLight did not return a full-window backing image for the selected window.", .unsupported)
+        }
+        guard let outputSize = SkyLightWindowCapture.verifiedOutputSize(rawWidth: rawImage.width,
+                                                                        rawHeight: rawImage.height,
+                                                                        windowFrame: target.frame,
+                                                                        displayScale: displayScale,
+                                                                        fullResolution: fullResolution) else {
+            throw ToolFailure("SkyLight returned \(rawImage.width) x \(rawImage.height) pixels, which do not prove the full AX window at display scale (expected \(expectedRawSize.width) x \(expectedRawSize.height)); no screenshot was returned.", .unsupported)
+        }
+        let image: CGImage
+        if outputSize.width == rawImage.width && outputSize.height == rawImage.height {
+            image = rawImage
+        } else {
+            guard let resized = resizeWindowImage(rawImage, width: outputSize.width, height: outputSize.height) else {
+                throw ToolFailure("The verified SkyLight window image could not be resized safely.", .internalError)
+            }
+            image = resized
+        }
+        return BackgroundWindowCapture(image: image, method: .skyLight, quartzWindow: currentQuartz)
+    }
+
+    private func independentDisplayScale(for frame: CGRect, topology: [DisplayGeometry]) -> CGFloat? {
+        let intersecting = topology.compactMap { display -> (display: DisplayGeometry, area: CGFloat, scaleX: CGFloat, scaleY: CGFloat)? in
+            let area = displayIntersectionArea(display.bounds, frame)
+            guard area > 0, display.bounds.width > 0, display.bounds.height > 0 else { return nil }
+            var candidates: [CGFloat] = []
+            if let backingScale = display.backingScaleFactor,
+               backingScale.isFinite, backingScale > 0 {
+                candidates.append(backingScale)
+            }
+            if display.modePixelWidth > 0, display.modePixelHeight > 0 {
+                let normalizedRotation = abs(display.rotation).truncatingRemainder(dividingBy: 180)
+                let swapsAxes = abs(normalizedRotation - 90) <= 0.01
+                let modeWidth = swapsAxes ? display.modePixelHeight : display.modePixelWidth
+                let modeHeight = swapsAxes ? display.modePixelWidth : display.modePixelHeight
+                let modeScaleX = CGFloat(modeWidth) / display.bounds.width
+                let modeScaleY = CGFloat(modeHeight) / display.bounds.height
+                guard modeScaleX.isFinite, modeScaleY.isFinite, modeScaleX > 0, modeScaleY > 0,
+                      abs(modeScaleX - modeScaleY) <= 0.01 else { return nil }
+                candidates.append(modeScaleX)
+            }
+            guard let scale = candidates.first,
+                  candidates.allSatisfy({ abs($0 - scale) <= 0.01 }) else { return nil }
+            return (display, area, scale, scale)
+        }.sorted { $0.area > $1.area }
+        guard let selected = intersecting.first else { return nil }
+        if intersecting.count > 1, abs(intersecting[0].area - intersecting[1].area) <= 1,
+           abs(intersecting[0].scaleX - intersecting[1].scaleX) > 0.01 {
+            return nil
+        }
+        return selected.scaleX
+    }
+
+    private func resizeWindowImage(_ image: CGImage, width: Int, height: Int) -> CGImage? {
+        guard width > 0, height > 0, width <= 16_384, height <= 16_384,
+              width <= 40_000_000 / height,
+              let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: width, height: height,
+                                      bitsPerComponent: 8, bytesPerRow: 0, space: colorSpace,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        context.interpolationQuality = .high
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return context.makeImage()
+    }
+
+    private func validateBackgroundWindow(_ target: ScreenshotWindowTarget,
+                                          topology: [DisplayGeometry]) throws -> AXRef? {
+        guard displayGeometryList() == topology else {
+            throw ToolFailure("The display topology changed during capture; take another screenshot before using coordinates.", .staleScreenshot)
+        }
+        guard let processStart = processStartTime(target.pid),
+              processStart.tv_sec == target.processStart.tv_sec,
+              processStart.tv_usec == target.processStart.tv_usec else {
+            throw ToolFailure("The target app quit or relaunched during capture; take another screenshot.", .staleScreenshot)
+        }
+        let requiresPrivateChecks = target.captureMethod == .skyLight
+        if requiresPrivateChecks {
+            guard target.accessibilityWindowID == target.windowID,
+                  target.accessibilityMinimized == false,
+                  NSRunningApplication(processIdentifier: target.pid)?.isHidden == false,
+                  let capturedQuartz = target.quartzWindow,
+                  capturedQuartz.isEligibleForPrivateCapture,
+                  let currentQuartz = SkyLightWindowCapture.publicQuartzWindow(windowID: target.windowID,
+                                                                               ownerPID: target.pid),
+                  currentQuartz.isEligibleForPrivateCapture,
+                  currentQuartz.sharingState == capturedQuartz.sharingState,
+                  screenshotFramesMatch(currentQuartz.frame, capturedQuartz.frame) else {
+                throw ToolFailure("The selected window no longer has the same exact AX identity and public capture permission; no coordinate baseline was kept.", .staleScreenshot)
+            }
+        }
+        let ref: AXRef?
+        if let element = target.element, let windowRef = target.windowRef {
+            let resolved = try resolveRef(["window": windowRef, "app": target.appQuery],
+                                          key: "window", outcome: "no background input was sent")
+            guard resolved.pid == target.pid, resolved.role == kAXWindowRole, CFEqual(resolved.element, element),
+                  let axFrame = frame(of: resolved.element), screenshotFramesMatch(axFrame, target.frame),
+                  target.accessibilityWindowID == nil
+                    || SkyLightWindowCapture.nativeWindowID(for: resolved.element) == target.accessibilityWindowID,
+                  !requiresPrivateChecks || boolState(resolved.element, kAXMinimizedAttribute) == false,
+                  screenshotWindowTitlesMatch(target.accessibilityTitle,
+                                              attribute(resolved.element, kAXTitleAttribute as CFString) as? String) else {
+                throw ToolFailure("The selected AX window moved or changed during capture; take another screenshot.", .staleScreenshot)
+            }
+            let appElement = AXUIElementCreateApplication(target.pid)
+            AXUIElementSetMessagingTimeout(appElement, axMessagingTimeout)
+            let discovery = discoverWindows(appElement)
+            guard discovery.stoppedBy == nil else {
+                throw ToolFailure("Accessibility could not revalidate a unique app window after capture; no coordinate baseline was kept.", .staleScreenshot)
+            }
+            let matchingAX = discovery.windows.filter {
+                guard let candidateFrame = frame(of: $0), screenshotFramesMatch(candidateFrame, target.frame) else { return false }
+                if let expectedWindowID = target.accessibilityWindowID,
+                   SkyLightWindowCapture.nativeWindowID(for: $0) != expectedWindowID { return false }
+                return screenshotWindowTitlesMatch(attribute($0, kAXTitleAttribute as CFString) as? String,
+                                                   target.accessibilityTitle)
+            }
+            guard matchingAX.count == 1, let currentAX = matchingAX.first, CFEqual(currentAX, resolved.element) else {
+                throw ToolFailure("The selected AX window is no longer the unique window with this title and full frame; no coordinate baseline was kept.", .staleScreenshot)
+            }
+            ref = resolved
+        } else {
+            guard target.element == nil, target.windowRef == nil else {
+                throw ToolFailure("The captured window has incomplete Accessibility identity; no background input was sent.", .staleScreenshot)
+            }
+            let visible = onScreenQuartzWindows().filter {
+                $0.pid == target.pid && $0.windowID == target.windowID
+                    && screenshotFramesMatch($0.frame, target.frame)
+                    && screenshotWindowTitlesMatch($0.title, target.title)
+            }
+            guard visible.count == 1 else {
+                throw ToolFailure("The captured custom window is no longer the same unique visible window; no background input was sent.", .staleScreenshot)
+            }
+            ref = nil
+        }
+        let content = try screenshotShareableContent()
+        let sameID = content.windows.filter { $0.windowID == target.windowID }
+        let sameOwner = sameID.filter { $0.owningApplication?.processID == target.pid }
+        let sameFrame = sameOwner.filter { screenshotFramesMatch($0.frame, target.screenWindow.frame) }
+        let sameTitle = sameFrame.filter { screenshotWindowTitlesMatch($0.title, target.title) }
+        guard sameTitle.count == 1 else {
+            throw ToolFailure("The selected window could not be revalidated after capture (SC window ID: \(sameID.count > 0 ? "present" : "missing"), owner PID: \(sameOwner.count > 0 ? "matched" : "changed"), full frame: \(sameFrame.count > 0 ? "matched" : "changed"), title: \(sameTitle.count == 1 ? "matched" : "changed or ambiguous")). No coordinate baseline was kept; capture the window again.", .staleScreenshot)
+        }
+        if target.element == nil {
+            let visible = onScreenQuartzWindows().filter {
+                $0.pid == target.pid && $0.windowID == target.windowID
+                    && screenshotFramesMatch($0.frame, target.frame)
+                    && screenshotWindowTitlesMatch($0.title, target.title)
+            }
+            guard visible.count == 1 else {
+                throw ToolFailure("The selected custom window is no longer uniquely visible in the public window-server list; no input was sent.", .staleScreenshot)
+            }
+        }
+        return ref
+    }
+
+    private func validateScreenshotID(_ args: [String: Any], required: Bool) throws {
+        guard let capture = lastCapture else {
+            throw ToolFailure("Call mac_screenshot or mac_screenshot_markup before background mouse input.", .staleScreenshot)
+        }
+        guard let raw = args["screenshot_id"] else {
+            if required {
+                throw ToolFailure("background:true with method=mouse requires screenshot_id from the latest mac_screenshot or mac_screenshot_markup result.", .staleScreenshot)
+            }
+            return
+        }
+        guard let screenshotID = raw as? String, !screenshotID.isEmpty else {
+            throw ToolFailure("screenshot_id must be the opaque string returned by the latest screenshot.")
+        }
+        guard screenshotID == capture.screenshotID else {
+            throw ToolFailure("screenshot_id does not match the latest successful screenshot; no input was sent. Capture the target window again.", .staleScreenshot)
+        }
+    }
+
+    private func backgroundInputWindow(_ args: [String: Any], requireScreenshotID: Bool,
+                                       forSkyLightInput: Bool = false)
+        throws -> (target: NSRunningApplication, window: ScreenshotWindowTarget) {
+        guard try backgroundFlag(args) else {
+            throw ToolFailure("Background window input requires background:true.")
+        }
+        guard let appQuery = args["app"] as? String,
+              !appQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw ToolFailure("background:true requires app to name one running app.", .appNotFound)
+        }
+        if forSkyLightInput {
+            try validateScreenshotID(args, required: true)
+            guard let capture = lastCapture, case .window = capture.coordinates else {
+                throw ToolFailure("SkyLight background input requires the exact latest window screenshot; no input was sent.", .staleScreenshot)
+            }
+        }
+        let target: NSRunningApplication
+        do {
+            guard let resolved = try targetApp(args) else {
+                throw ToolFailure("background:true requires app to name one running app.", .appNotFound)
+            }
+            target = resolved
+        } catch let failure as ToolFailure where forSkyLightInput && failure.kind == .appNotFound {
+            throw ToolFailure("The named app does not match a running owner for the exact latest window screenshot; capture that app again before input.", .staleScreenshot)
+        }
+        if !forSkyLightInput { try validateScreenshotID(args, required: requireScreenshotID) }
+        guard let capture = lastCapture, case .window(let window, let topology) = capture.coordinates else {
+            throw ToolFailure("background:true requires the latest screenshot to be one app window; no global pointer event was sent.", .staleScreenshot)
+        }
+        guard target.processIdentifier == window.pid else {
+            throw ToolFailure("background:true app must match the owner of the latest window screenshot; no input was sent.", .staleScreenshot)
+        }
+        try requireAccessibility()
+        try requireUnlocked()
+        try requireCurtainOff("background window input")
+        _ = try validateBackgroundWindow(window, topology: topology)
+        return (target, window)
+    }
+
+    // Shared with background keyboard tools. It validates a named app and the exact screenshot before a
+    // caller targets the captured window, without activating the app or posting any event itself.
+    private func visualInputWindow(_ args: [String: Any], forSkyLightInput: Bool = false) throws
+        -> (target: NSRunningApplication, window: ScreenshotWindowTarget) {
+        try backgroundInputWindow(args, requireScreenshotID: true, forSkyLightInput: forSkyLightInput)
+    }
+
+    private func skyLightInputTarget(_ args: [String: Any], requireKeyboardRoute: Bool) throws ->
+        (target: NSRunningApplication, window: ScreenshotWindowTarget, capture: CaptureSize,
+         foreground: NSRunningApplication, focusedWindow: AXUIElement?, responder: AXUIElement?,
+         keyWindowConfirmed: Bool) {
+        let (target, window) = try visualInputWindow(args, forSkyLightInput: true)
+        let route = requireKeyboardRoute ? try visualKeyboardRoute(target, window) : nil
+        guard let capture = lastCapture, capture.screenshotID == (args["screenshot_id"] as? String),
+              case .window = capture.coordinates else {
+            throw ToolFailure("SkyLight input requires the exact latest background-window screenshot; no input was sent.", .staleScreenshot)
+        }
+        let currentForeground = try validateSkyLightInputContext(target, window: window, capture: capture)
+        guard route == nil || currentForeground.processIdentifier == route?.foregroundApp.processIdentifier else {
+            throw ToolFailure("The foreground app changed while SkyLight input was being prepared; no input was sent.", .staleScreenshot)
+        }
+        return (target, window, capture, currentForeground, route?.window, route?.focusedElement,
+                route?.keyWindowConfirmed ?? false)
+    }
+
+    private func validateSkyLightInputContext(_ target: NSRunningApplication, window: ScreenshotWindowTarget,
+                                              capture: CaptureSize) throws -> NSRunningApplication {
+        try requireAccessibility()
+        try requireUnlocked()
+        try requireCurtainOff("SkyLight background input")
+        try SkyLightInputSPI.shared.requirePostEventAccess()
+        guard let capturedForegroundPID = capture.focusedPID,
+              let capturedForegroundStart = capture.focusedProcessStart,
+              let foreground = frontmostFromWorkspace(), !foreground.isTerminated,
+              foreground.processIdentifier != target.processIdentifier,
+              foreground.processIdentifier == capturedForegroundPID,
+              let liveForegroundStart = processStartTime(capturedForegroundPID),
+              liveForegroundStart.tv_sec == capturedForegroundStart.tv_sec,
+              liveForegroundStart.tv_usec == capturedForegroundStart.tv_usec else {
+            throw ToolFailure("The foreground app is unknown, changed since the screenshot, or is the named target; SkyLight input was not sent.", .staleScreenshot)
+        }
+        guard !target.isTerminated,
+              let liveTarget = NSRunningApplication(processIdentifier: target.processIdentifier),
+              !liveTarget.isTerminated, !liveTarget.isHidden,
+              let targetStart = processStartTime(target.processIdentifier),
+              targetStart.tv_sec == window.processStart.tv_sec,
+              targetStart.tv_usec == window.processStart.tv_usec,
+              window.accessibilityMinimized == false else {
+            throw ToolFailure("The captured target is terminated, hidden, minimized, or its state cannot be confirmed; no SkyLight input was sent.", .staleScreenshot)
+        }
+        guard !SkyLightInputPolicy.isProtectedAuthenticationTarget(bundleIdentifier: liveTarget.bundleIdentifier) else {
+            throw ToolFailure("SkyLight input is disabled for a system authentication process.", .unsupported)
+        }
+        let capturedQuartz = window.quartzWindow
+        guard let currentQuartz = SkyLightWindowCapture.publicQuartzWindow(windowID: window.windowID,
+                                                                            ownerPID: target.processIdentifier),
+              currentQuartz.windowID == window.windowID,
+              currentQuartz.ownerPID == target.processIdentifier,
+              currentQuartz.isEligibleForPrivateCapture,
+              (window.accessibilityWindowID == nil || window.accessibilityWindowID == window.windowID),
+              capturedQuartz.map({
+                  $0.windowID == currentQuartz.windowID && $0.ownerPID == currentQuartz.ownerPID
+                      && currentQuartz.sharingState == $0.sharingState && currentQuartz.layer == $0.layer
+                      && abs(currentQuartz.alpha - $0.alpha) <= 0.01
+                      && screenshotFramesMatch(currentQuartz.frame, $0.frame)
+              }) ?? screenshotFramesMatch(currentQuartz.frame, window.frame) else {
+            throw ToolFailure("Quartz no longer confirms the same publicly shareable window and owner; no SkyLight input was sent.", .staleScreenshot)
+        }
+        guard let topology = windowTopology(capture) else {
+            throw ToolFailure("SkyLight input requires a window screenshot; no input was sent.", .staleScreenshot)
+        }
+        _ = try validateBackgroundWindow(window, topology: topology)
+        try requireSkyLightWindowIdentityNotProtected(target, window: window)
+        return foreground
+    }
+
+    private func windowTopology(_ capture: CaptureSize) -> [DisplayGeometry]? {
+        guard case .window(_, let topology) = capture.coordinates else { return nil }
+        return topology
+    }
+
+    private func requireSkyLightWindowIdentityNotProtected(_ target: NSRunningApplication,
+                                                           window: ScreenshotWindowTarget) throws {
+        guard !SkyLightInputPolicy.isProtectedAuthenticationTarget(bundleIdentifier: target.bundleIdentifier) else {
+            throw ToolFailure("SkyLight input is disabled for a system authentication process.", .unsupported)
+        }
+        guard let element = window.element else { return }
+        let roleRead = readWindowRole(element)
+        guard roleRead.1 == .success, let role = roleRead.0 else {
+            throw ToolFailure("Accessibility could not confirm the captured window role; no SkyLight input was sent.", .appUnresponsive)
+        }
+        var rawSubrole: CFTypeRef?
+        let subroleError = timedOut { AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &rawSubrole) }.error
+        let subrole: String?
+        switch subroleError {
+        case .success:
+            guard let value = rawSubrole as? String else {
+                throw ToolFailure("Accessibility returned an unreadable window subrole; no SkyLight input was sent.", .appUnresponsive)
+            }
+            subrole = value
+        case .noValue, .attributeUnsupported:
+            subrole = nil
+        default:
+            throw ToolFailure("Accessibility could not confirm the captured window subrole; no SkyLight input was sent.", .appUnresponsive)
+        }
+        if SkyLightInputPolicy.isProtectedAXRole(role: role, subrole: subrole) {
+            throw ToolFailure("SkyLight input is disabled for a protected system dialog.", .unsupported)
+        }
+    }
+
+    private func requireSkyLightClickPointNotProtected(_ target: NSRunningApplication,
+                                                       window: ScreenshotWindowTarget,
+                                                       screenPoint: CGPoint,
+                                                       capture: CaptureSize) throws {
+        try requireSkyLightWindowIdentityNotProtected(target, window: window)
+        guard let windowElement = window.element else { return }
+        guard let topology = windowTopology(capture) else {
+            throw ToolFailure("SkyLight click requires the exact captured window topology; no input was sent.", .staleScreenshot)
+        }
+        try revalidateSkyLightClickWindow(target, window: window, windowElement: windowElement,
+                                          capture: capture, topology: topology)
+        let appElement = AXUIElementCreateApplication(target.processIdentifier)
+        AXUIElementSetMessagingTimeout(appElement, axMessagingTimeout)
+        var hitElement: AXUIElement?
+        let hitError = AXUIElementCopyElementAtPosition(appElement, Float(screenPoint.x), Float(screenPoint.y), &hitElement)
+        if hitError == .apiDisabled {
+            throw ToolFailure("Accessibility permission is missing. \(PermissionHint.accessibility)", .permissionDenied)
+        }
+        if hitError == .cannotComplete {
+            throw ToolFailure("The target app did not answer the screenshot-point AX check; no SkyLight click was sent.", .appUnresponsive)
+        }
+        if hitError != .success && hitError != .noValue && hitError != .attributeUnsupported {
+            throw ToolFailure("Accessibility could not determine the screenshot-point control; no SkyLight click was sent.", .appUnresponsive)
+        }
+        if hitError == .success, let hitElement,
+           isPreciseSkyLightClickHit(hitElement, target: target, window: window,
+                                    windowElement: windowElement, screenPoint: screenPoint) {
+            try requireSkyLightClickElementNotProtected(hitElement, target: target, window: window,
+                                                       windowElement: windowElement, screenPoint: screenPoint)
+            return
+        }
+
+        // App-wide hit testing can return a foreground/root element or a coarse node without useful geometry.
+        // Reprove the exact captured AX window first, then inspect only that window's descendants.
+        try revalidateSkyLightClickWindow(target, window: window, windowElement: windowElement,
+                                          capture: capture, topology: topology)
+        if let localHit = try skyLightAXElementAtPoint(windowElement, target: target, window: window,
+                                                      screenPoint: screenPoint) {
+            try requireSkyLightClickElementNotProtected(localHit, target: target, window: window,
+                                                        windowElement: windowElement, screenPoint: screenPoint)
+        }
+    }
+
+    private func isPreciseSkyLightClickHit(_ element: AXUIElement, target: NSRunningApplication,
+                                           window: ScreenshotWindowTarget, windowElement: AXUIElement,
+                                           screenPoint: CGPoint) -> Bool {
+        var hitPID: pid_t = 0
+        guard AXUIElementGetPid(element, &hitPID) == .success,
+              hitPID == target.processIdentifier,
+              elementIsWithinWindow(element, windowElement),
+              let hitFrame = frame(of: element), screenshotValidWindowFrame(hitFrame),
+              hitFrame.intersection(window.frame).contains(screenPoint),
+              let role = attribute(element, kAXRoleAttribute as CFString) as? String,
+              !role.isEmpty else { return false }
+        if role == kAXWindowRole as String || role == "AXApplication" { return false }
+        if role == "AXGroup", screenshotFramesMatch(hitFrame, window.frame) { return false }
+        return true
+    }
+
+    private func revalidateSkyLightClickWindow(_ target: NSRunningApplication,
+                                               window: ScreenshotWindowTarget,
+                                               windowElement: AXUIElement,
+                                               capture: CaptureSize,
+                                               topology: [DisplayGeometry]) throws {
+        _ = try validateSkyLightInputContext(target, window: window, capture: capture)
+        guard let current = try validateBackgroundWindow(window, topology: topology),
+              CFEqual(current.element, windowElement),
+              let currentFrame = frame(of: current.element),
+              screenshotFramesMatch(currentFrame, window.frame) else {
+            throw ToolFailure("The exact screenshot window or its AX frame changed during point resolution; no SkyLight click was sent.", .staleScreenshot)
+        }
+    }
+
+    private func skyLightAXElementAtPoint(_ windowElement: AXUIElement, target: NSRunningApplication,
+                                          window: ScreenshotWindowTarget,
+                                          screenPoint: CGPoint) throws -> AXUIElement? {
+        struct Candidate {
+            let element: AXUIElement
+            let depth: Int
+            let ancestors: [AXUIElement]
+        }
+        let nodeLimit = 240
+        let depthLimit = 32
+        let timeLimit: TimeInterval = 0.8
+        let deadline = Date().addingTimeInterval(timeLimit)
+        AXUIElementSetMessagingTimeout(windowElement, 0.25)
+        var stack: [(element: AXUIElement, depth: Int, ancestors: [AXUIElement])] = [(windowElement, 0, [])]
+        var candidates: [Candidate] = []
+        var visited = 0
+
+        while let node = stack.popLast() {
+            guard visited < nodeLimit, Date() <= deadline else {
+                throw ToolFailure("The selected window's AX point search exceeded its bounded limit; no SkyLight click was sent.", .appUnresponsive)
+            }
+            visited += 1
+            AXUIElementSetMessagingTimeout(node.element, 0.25)
+            if node.depth > 0, let nodeFrame = frame(of: node.element), screenshotValidWindowFrame(nodeFrame),
+               nodeFrame.contains(screenPoint) {
+                guard nodeFrame.intersection(window.frame).contains(screenPoint) else {
+                    throw ToolFailure("The selected window's AX point geometry conflicts with the captured frame; no SkyLight click was sent.", .staleScreenshot)
+                }
+                var pid: pid_t = 0
+                guard AXUIElementGetPid(node.element, &pid) == .success else {
+                    throw ToolFailure("Accessibility could not confirm ownership of the screenshot-point node; no SkyLight click was sent.", .appUnresponsive)
+                }
+                guard pid == target.processIdentifier else {
+                    throw ToolFailure("The selected window's AX point tree contains a foreign-process node; no SkyLight click was sent.", .staleScreenshot)
+                }
+                if let index = candidates.firstIndex(where: { CFEqual($0.element, node.element) }) {
+                    if node.depth > candidates[index].depth {
+                        candidates[index] = Candidate(element: node.element, depth: node.depth,
+                                                      ancestors: node.ancestors)
+                    }
+                } else {
+                    candidates.append(Candidate(element: node.element, depth: node.depth,
+                                                ancestors: node.ancestors))
+                }
+            }
+            guard node.depth < depthLimit else { continue }
+            var rawChildren: CFTypeRef?
+            let childrenError = timedOut {
+                AXUIElementCopyAttributeValue(node.element, kAXChildrenAttribute as CFString, &rawChildren)
+            }.error
+            switch childrenError {
+            case .success:
+                guard let children = rawChildren as? [AXUIElement] else {
+                    throw ToolFailure("Accessibility returned an unreadable child list during screenshot-point resolution; no SkyLight click was sent.", .appUnresponsive)
+                }
+                let childAncestors = node.ancestors + [node.element]
+                for child in children.reversed() {
+                    stack.append((child, node.depth + 1, childAncestors))
+                }
+            case .noValue, .attributeUnsupported:
+                continue
+            case .apiDisabled:
+                throw ToolFailure("Accessibility permission is missing. \(PermissionHint.accessibility)", .permissionDenied)
+            default:
+                throw ToolFailure("The selected window's AX point tree could not be confirmed; no SkyLight click was sent.", .appUnresponsive)
+            }
+        }
+        guard let deepest = candidates.map(\.depth).max() else { return nil }
+        let matches = candidates.filter { $0.depth == deepest }
+        guard matches.count == 1, let match = matches.first,
+              candidates.allSatisfy({ candidate in
+                  candidate.depth == deepest || match.ancestors.contains(where: { CFEqual($0, candidate.element) })
+                      || CFEqual(match.element, candidate.element)
+              }) else {
+            throw ToolFailure("The selected-window AX hit is on multiple overlapping branches at the screenshot point; no SkyLight click was sent.", .staleScreenshot)
+        }
+        return match.element
+    }
+
+    private func requireSkyLightClickElementNotProtected(_ hitElement: AXUIElement,
+                                                          target: NSRunningApplication,
+                                                          window: ScreenshotWindowTarget,
+                                                          windowElement: AXUIElement,
+                                                          screenPoint: CGPoint) throws {
+        var hitPID: pid_t = 0
+        guard AXUIElementGetPid(hitElement, &hitPID) == .success,
+              hitPID == target.processIdentifier,
+              elementIsWithinWindow(hitElement, windowElement),
+              let hitFrame = frame(of: hitElement), screenshotValidWindowFrame(hitFrame),
+              hitFrame.intersection(window.frame).contains(screenPoint) else {
+            throw ToolFailure("The resolved AX point does not belong to the exact screenshot window and point; no SkyLight click was sent.", .staleScreenshot)
+        }
+        var current = hitElement
+        for _ in 0..<64 {
+            let roleRead = readWindowRole(current)
+            guard roleRead.1 == .success, let role = roleRead.0 else {
+                throw ToolFailure("Accessibility could not confirm the screenshot-point control role; no SkyLight click was sent.", .appUnresponsive)
+            }
+            var rawSubrole: CFTypeRef?
+            let subroleError = timedOut { AXUIElementCopyAttributeValue(current, kAXSubroleAttribute as CFString, &rawSubrole) }.error
+            let subrole: String?
+            switch subroleError {
+            case .success:
+                guard let value = rawSubrole as? String else {
+                    throw ToolFailure("Accessibility returned an unreadable control subrole; no SkyLight click was sent.", .appUnresponsive)
+                }
+                subrole = value
+            case .noValue, .attributeUnsupported:
+                subrole = nil
+            default:
+                throw ToolFailure("Accessibility could not confirm a control subrole that may mark secure input; no SkyLight click was sent.", .appUnresponsive)
+            }
+            if SkyLightInputPolicy.isProtectedAXRole(role: role, subrole: subrole) {
+                throw ToolFailure("The screenshot point targets a secure or protected system control; SkyLight click was refused.", .unsupported)
+            }
+            if backgroundTextRoles.contains(role) {
+                guard let secure = secureState(current, role: role) else {
+                    throw ToolFailure("Accessibility could not confirm the screenshot-point text control's password status; no SkyLight click was sent.", .appUnresponsive)
+                }
+                guard !secure else {
+                    throw ToolFailure("The screenshot point targets a password field; SkyLight click was refused.", .unsupported)
+                }
+            }
+            if CFEqual(current, windowElement) { return }
+            guard let parent = elementAttribute(current, kAXParentAttribute as CFString),
+                  !CFEqual(parent, current) else { break }
+            current = parent
+        }
+        throw ToolFailure("The screenshot-point control could not be proven to belong to the captured window; no SkyLight click was sent.", .staleScreenshot)
+    }
+
+    private func displayIntersectionArea(_ display: CGRect, _ window: CGRect) -> CGFloat {
+        let intersection = display.intersection(window)
+        return intersection.isNull ? 0 : intersection.width * intersection.height
+    }
+
     // Displays in use, main display first, then by position; a display that mirrors another is left out.
     private func displayList() -> [CGDirectDisplayID] {
         var count: UInt32 = 0
@@ -988,6 +2454,20 @@ private final class MacControlServer: MCPServer {
             if (a == main) != (b == main) { return a == main }
             let fa = CGDisplayBounds(a), fb = CGDisplayBounds(b)
             return (fa.minX, fa.minY) < (fb.minX, fb.minY)
+        }
+    }
+
+    private func displayGeometryList(_ ids: [CGDirectDisplayID]? = nil) -> [DisplayGeometry] {
+        (ids ?? displayList()).map { id in
+            let screenNumberKey = NSDeviceDescriptionKey("NSScreenNumber")
+            let screenScale = NSScreen.screens.first {
+                ($0.deviceDescription[screenNumberKey] as? NSNumber)?.uint32Value == id
+            }?.backingScaleFactor
+            let mode = CGDisplayCopyDisplayMode(id)
+            return DisplayGeometry(id: id, bounds: CGDisplayBounds(id), pixelWidth: Int(CGDisplayPixelsWide(id)),
+                                   pixelHeight: Int(CGDisplayPixelsHigh(id)),
+                                   modePixelWidth: mode?.pixelWidth ?? 0, modePixelHeight: mode?.pixelHeight ?? 0,
+                                   backingScaleFactor: screenScale, rotation: CGDisplayRotation(id))
         }
     }
 
@@ -1237,10 +2717,48 @@ private final class MacControlServer: MCPServer {
     }
 
     private func curtainCheck() -> CurtainCheck {
-        let reading = CurtainStateStore.reading()
         let locked = (CGSessionCopyCurrentDictionary() as? [String: Any])
             .flatMap { ($0["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue } == true
-        return CurtainCheck.evaluate(reading, sessionLocked: locked, coverage: curtainCoverage())
+        let coverage = curtainCoverage()
+        do {
+            let publication = try CurtainIPCStore.readPublication()
+            let ownership = CurtainPublicationOwnerDecision.evaluate(publication, running: curtainProcessIdentities())
+            switch ownership {
+            case .noPublicationAndNoCoordinator:
+                return CurtainCheck.evaluate(CurtainReading(recorded: .off, stale: false),
+                                             sessionLocked: locked, coverage: coverage)
+            case .coordinatorExitedWhileOff:
+                guard let publication else { break }
+                return CurtainCheck.evaluate(publication.reading, sessionLocked: locked, coverage: coverage)
+            case .currentCoordinator:
+                guard let publication else { break }
+                return CurtainCheck.evaluate(publication.reading, sessionLocked: locked, coverage: coverage)
+            case .noPublicationWhileCoordinatorRuns, .replacedCoordinatorWhileAppRuns:
+                return CurtainCheck(phase: .fault,
+                                    problem: "The Screen Curtain publication does not match the running MacControl.app. Relaunch the updated MacControl.app, then reconnect MCP so it starts the matching MacControlHelper.")
+            case .coordinatorExitedWhileCurtainMayBeOn:
+                return CurtainCheck(phase: .fault,
+                                    problem: "The previous MacControl.app owner has exited while its published curtain state may still be active. Open MacControl.app at the Mac to reconcile and recover the saved state.")
+            }
+            return CurtainCheck(phase: .fault,
+                                problem: "The Screen Curtain publication could not be matched to an owner.")
+        } catch {
+            return CurtainCheck(phase: .fault,
+                                problem: "The private Screen Curtain status could not be read securely (\(error.localizedDescription)).")
+        }
+    }
+
+    private func runningCurtainApps() -> [NSRunningApplication] {
+        NSWorkspace.shared.runningApplications.filter {
+            $0.bundleIdentifier == curtainAppBundleID && !$0.isTerminated
+        }
+    }
+
+    private func curtainProcessIdentities() -> [CurtainProcessIdentity] {
+        runningCurtainApps().map { application in
+            CurtainProcessIdentity(pid: application.processIdentifier,
+                                   startedAt: application.launchDate?.timeIntervalSince1970)
+        }
     }
 
     // Finds MacControl.app's curtain panels through the window server, which no file write can change: windows
@@ -1328,6 +2846,152 @@ private final class MacControlServer: MCPServer {
         return NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular && !$0.isTerminated }
     }
 
+    private func guiApps() -> [NSRunningApplication] {
+        catchUpWithWorkspace()
+        return NSWorkspace.shared.runningApplications.filter {
+            !$0.isTerminated && ($0.activationPolicy == .regular || $0.activationPolicy == .accessory)
+        }
+    }
+
+    private func listApps() -> [String: Any] {
+        let apps = guiApps().sorted { lhs, rhs in
+            let nameOrder = (lhs.localizedName ?? "").localizedCaseInsensitiveCompare(rhs.localizedName ?? "")
+            if nameOrder != .orderedSame { return nameOrder == .orderedAscending }
+            let bundleOrder = (lhs.bundleIdentifier ?? "").localizedCaseInsensitiveCompare(rhs.bundleIdentifier ?? "")
+            if bundleOrder != .orderedSame { return bundleOrder == .orderedAscending }
+            return lhs.processIdentifier < rhs.processIdentifier
+        }.map { app -> [String: Any] in
+            ["name": app.localizedName ?? "Unknown", "bundle_id": app.bundleIdentifier ?? "",
+             "pid": app.processIdentifier,
+             "activation_policy": app.activationPolicy == .regular ? "regular" : "accessory",
+             "active": app.isActive, "hidden": app.isHidden]
+        }
+        return ["apps": apps, "count": apps.count]
+    }
+
+    private func launchApp(_ args: [String: Any]) throws -> [String: Any] {
+        guard let rawBundleID = args["bundle_id"] as? String else { throw ToolFailure("bundle_id must be text.") }
+        let bundleID = rawBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let allowedBundleCharacters = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-")
+        guard !bundleID.isEmpty, bundleID.count <= 255, bundleID.unicodeScalars.allSatisfy(allowedBundleCharacters.contains),
+              bundleID.split(separator: ".", omittingEmptySubsequences: false).count >= 2,
+              bundleID.split(separator: ".", omittingEmptySubsequences: false).allSatisfy({ !$0.isEmpty }) else {
+            throw ToolFailure("bundle_id must be an exact registered bundle ID; paths, URLs, and commands are not accepted.")
+        }
+        let background: Bool
+        if let rawBackground = args["background"] {
+            guard let value = rawBackground as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID() else {
+                throw ToolFailure("background must be true or false.")
+            }
+            background = value.boolValue
+        } else {
+            background = true
+        }
+        try requireCurtainOff("launching apps")
+        try requireUnlocked()
+
+        let applicationURLs = NSWorkspace.shared.urlsForApplications(withBundleIdentifier: bundleID)
+            .map { $0.resolvingSymlinksInPath().standardizedFileURL }
+        var uniqueURLs: [URL] = []
+        for url in applicationURLs where !uniqueURLs.contains(url) { uniqueURLs.append(url) }
+        guard !uniqueURLs.isEmpty else { throw ToolFailure("No installed app has bundle ID \(bundleID).", .appNotFound) }
+        guard uniqueURLs.count == 1 else {
+            throw ToolFailure("Bundle ID \(bundleID) resolves to \(uniqueURLs.count) installed app copies, so none was opened. Remove or disambiguate the duplicate copies.", .appAmbiguous)
+        }
+        let applicationURL = uniqueURLs[0]
+        guard applicationURL.pathExtension == "app", Bundle(url: applicationURL)?.bundleIdentifier == bundleID else {
+            throw ToolFailure("Launch Services did not resolve \(bundleID) to an exact GUI .app bundle; nothing was opened.", .appNotFound)
+        }
+        let existing = guiApps().filter { $0.bundleIdentifier == bundleID && !$0.isTerminated }
+        guard existing.count <= 1 else {
+            let pids = existing.map { String($0.processIdentifier) }.joined(separator: ", ")
+            throw ToolFailure("Bundle ID \(bundleID) already has multiple running GUI processes (PIDs \(pids), so none was activated. Use mac_list_apps and close duplicate copies first.", .appAmbiguous)
+        }
+        if let running = existing.first {
+            guard let runningURL = running.bundleURL?.resolvingSymlinksInPath().standardizedFileURL,
+                  runningURL == applicationURL else {
+                throw ToolFailure("A running process for \(bundleID) belongs to a different or unknown app copy, so it was not activated.", .appAmbiguous)
+            }
+            var activationMessage = "The app was already running, so no reopen event was sent."
+            if !background {
+                try cancellation.check()
+                try requireCurtainOff("activating apps")
+                try requireUnlocked()
+                if running.isHidden { _ = running.unhide() }
+                _ = running.activate()
+                _ = waitUntilFocused(running)
+                activationMessage = "The existing app process was activated only after its PID and bundle URL were confirmed."
+            }
+            let active = focusedApp()?.processIdentifier == running.processIdentifier
+            let message = active
+                ? "\(activationMessage) Accessibility confirmed \(running.localizedName ?? bundleID) is active at PID \(running.processIdentifier)."
+                : "\(activationMessage) PID \(running.processIdentifier) is confirmed; foreground state was not confirmed."
+            return ["launched": false, "name": running.localizedName ?? "Unknown", "bundle_id": bundleID,
+                    "pid": running.processIdentifier, "active": active, "message": message]
+        }
+
+        let result = ApplicationOpenResult()
+        let deadline = Date().addingTimeInterval(appLaunchWaitSeconds)
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = false
+        configuration.createsNewApplicationInstance = false
+        configuration.allowsRunningApplicationSubstitution = false
+        configuration.addsToRecentItems = false
+        configuration.promptsUserIfNeeded = false
+        NSWorkspace.shared.openApplication(at: applicationURL, configuration: configuration) { app, error in
+            result.finish(app, error: error)
+        }
+        while !result.result.didComplete, Date() < deadline {
+            try cancellation.check()
+            RunLoop.current.run(until: min(deadline, Date().addingTimeInterval(0.05)))
+        }
+        let opened = result.result
+        guard opened.didComplete else {
+            throw ToolFailure("Launch Services was asked to open \(bundleID), but did not confirm within \(Int(appLaunchWaitSeconds)) seconds. The app may have started; check mac_list_apps before retrying.", .outcomeUnknown, delivered: true)
+        }
+        if let error = opened.errorDescription {
+            throw ToolFailure("Launch Services was asked to open \(bundleID) but returned an error: \(error). The process state may have changed; check mac_list_apps before retrying.", .outcomeUnknown, delivered: true)
+        }
+        guard let returnedApp = opened.application, returnedApp.bundleIdentifier == bundleID, !returnedApp.isTerminated,
+              returnedApp.activationPolicy == .regular || returnedApp.activationPolicy == .accessory else {
+            throw ToolFailure("Launch Services was asked to open \(bundleID), but did not return a running GUI process with that bundle ID. Check mac_list_apps before retrying.", .outcomeUnknown, delivered: true)
+        }
+        var matches = guiApps().filter { $0.bundleIdentifier == bundleID && !$0.isTerminated }
+        while matches.isEmpty, Date() < deadline {
+            try cancellation.check()
+            RunLoop.current.run(until: min(deadline, Date().addingTimeInterval(0.05)))
+            matches = guiApps().filter { $0.bundleIdentifier == bundleID && !$0.isTerminated }
+        }
+        guard !matches.isEmpty else {
+            throw ToolFailure("Launch Services returned PID \(returnedApp.processIdentifier) for \(bundleID), but the running GUI process list did not confirm it before the deadline. Check mac_list_apps before retrying.", .outcomeUnknown, delivered: true)
+        }
+        guard matches.count == 1, let app = matches.first, app.processIdentifier == returnedApp.processIdentifier,
+              let appURL = app.bundleURL?.resolvingSymlinksInPath().standardizedFileURL, appURL == applicationURL else {
+            let pids = matches.map { String($0.processIdentifier) }.joined(separator: ", ")
+            throw ToolFailure("Launch Services returned PID \(returnedApp.processIdentifier), but \(bundleID) now has an ambiguous or different app copy (PIDs \(pids)). Nothing was activated; check mac_list_apps before retrying.", .outcomeUnknown, delivered: true)
+        }
+        var activationMessage = "Launch Services opened the app without activating it."
+        if !background {
+            do {
+                try cancellation.check()
+                try requireCurtainOff("activating apps")
+                try requireUnlocked()
+                if app.isHidden { _ = app.unhide() }
+                _ = app.activate()
+                _ = waitUntilFocused(app)
+                activationMessage = "Launch Services opened the app, then activation was requested for the confirmed PID."
+            } catch let failure as ToolFailure where failure.kind == .screenLocked || failure.kind == .unsupported {
+                activationMessage = "Launch Services opened the app, but activation was skipped because the session became unavailable: \(failure.description)"
+            }
+        }
+        let active = focusedApp()?.processIdentifier == app.processIdentifier
+        let message = active
+            ? "\(activationMessage) Accessibility confirmed \(app.localizedName ?? bundleID) is active at PID \(app.processIdentifier)."
+            : "\(activationMessage) PID \(app.processIdentifier) is confirmed; foreground state was not confirmed."
+        return ["launched": true, "name": app.localizedName ?? "Unknown", "bundle_id": bundleID,
+                "pid": app.processIdentifier, "active": active, "message": message]
+    }
+
     // Asks Accessibility rather than NSWorkspace, whose frontmostApplication can be stale without a run loop.
     // Returns nil when focus is unknown, so focus checks before input fail closed.
     private func focusedApp() -> NSRunningApplication? {
@@ -1386,7 +3050,120 @@ private final class MacControlServer: MCPServer {
         throw focusFailure(app, focusedApp())
     }
 
-    // The app's focused window, or nil when it has none or does not answer.
+    private struct WindowDiscoveryReading {
+        let windows: [AXUIElement]
+        let searchRoots: [AXUIElement]
+        let focused: AXUIElement?
+        let statuses: [AXWindowReadStatus]
+        var stoppedBy: String? { AXWindowDiscovery.stoppedBy(statuses) }
+    }
+
+    private func readWindowElement(_ appElement: AXUIElement, _ attribute: String) -> (AXUIElement?, AXWindowReadStatus) {
+        var value: CFTypeRef?
+        let call = timedOut { AXUIElementCopyAttributeValue(appElement, attribute as CFString, &value) }
+        switch call.error {
+        case .success:
+            guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else {
+                return (nil, .readError)
+            }
+            let element = unsafeBitCast(value, to: AXUIElement.self)
+            return (element, .success)
+        case .noValue: return (nil, .noValue)
+        case .attributeUnsupported: return (nil, .unsupported)
+        case .cannotComplete: return (nil, call.timedOut ? .appNotAnswering : .readError)
+        default: return (nil, .readError)
+        }
+    }
+
+    private func readWindowElements(_ appElement: AXUIElement, _ attribute: String) -> ([AXUIElement], AXWindowReadStatus) {
+        var value: CFTypeRef?
+        let call = timedOut { AXUIElementCopyAttributeValue(appElement, attribute as CFString, &value) }
+        switch call.error {
+        case .success:
+            guard let elements = value as? [AXUIElement] else { return ([], .readError) }
+            return (elements, .success)
+        case .noValue: return ([], .noValue)
+        case .attributeUnsupported: return ([], .unsupported)
+        case .cannotComplete: return ([], call.timedOut ? .appNotAnswering : .readError)
+        default: return ([], .readError)
+        }
+    }
+
+    private func readWindowRole(_ element: AXUIElement) -> (String?, AXWindowReadStatus) {
+        var value: CFTypeRef?
+        AXUIElementSetMessagingTimeout(element, axMessagingTimeout)
+        let call = timedOut { AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &value) }
+        switch call.error {
+        case .success:
+            guard let role = value as? String else { return (nil, .readError) }
+            return (role, .success)
+        case .noValue: return (nil, .readError)
+        case .attributeUnsupported: return (nil, .readError)
+        case .cannotComplete: return (nil, call.timedOut ? .appNotAnswering : .readError)
+        default: return (nil, .readError)
+        }
+    }
+
+    // The standard window attributes are tried in order; app children are checked only if none found a
+    // window. Once an AX request times out, no further request is made to that app.
+    private func discoverWindows(_ appElement: AXUIElement) -> WindowDiscoveryReading {
+        AXUIElementSetMessagingTimeout(appElement, axMessagingTimeout)
+        let focused = readWindowElement(appElement, kAXFocusedWindowAttribute as String)
+        var statuses = [focused.1]
+        var main: (AXUIElement?, AXWindowReadStatus) = (nil, .noValue)
+        var listed: ([AXUIElement], AXWindowReadStatus) = ([], .noValue)
+        if focused.1 != .appNotAnswering {
+            main = readWindowElement(appElement, kAXMainWindowAttribute as String)
+            statuses.append(main.1)
+        }
+        if focused.1 != .appNotAnswering && main.1 != .appNotAnswering {
+            listed = readWindowElements(appElement, kAXWindowsAttribute as String)
+            statuses.append(listed.1)
+        }
+        let primaryCandidates = AXWindowDiscovery.ordered(focused: focused.0, main: main.0, windows: listed.0,
+                                                          fallbackChildren: [], equals: { CFEqual($0, $1) })
+        var checkedPrimary: [AXWindowRoleCandidate<AXUIElement>] = []
+        var verifiedFocused: AXUIElement?
+        for candidate in primaryCandidates {
+            if statuses.contains(.appNotAnswering) { break }
+            let role = readWindowRole(candidate)
+            checkedPrimary.append(AXWindowRoleCandidate(element: candidate, role: role.0, status: role.1))
+            if role.1 == .success, role.0 == kAXWindowRole, let focusedElement = focused.0,
+               CFEqual(candidate, focusedElement) {
+                verifiedFocused = candidate
+            }
+            if role.1 == .appNotAnswering { break }
+        }
+        let primary = AXWindowDiscovery.verifiedWindows(
+            candidates: checkedPrimary, windowRole: kAXWindowRole as String,
+            includeOtherRoles: { candidate in listed.0.contains(where: { CFEqual($0, candidate) }) },
+            equals: { CFEqual($0, $1) })
+        statuses.append(contentsOf: primary.statuses)
+        guard primary.elements.isEmpty, !statuses.contains(.appNotAnswering) else {
+            return WindowDiscoveryReading(windows: primary.elements,
+                                          searchRoots: primary.elements + primary.otherSearchRoots,
+                                          focused: verifiedFocused, statuses: statuses)
+        }
+
+        let children = readWindowElements(appElement, kAXChildrenAttribute as String)
+        statuses.append(children.1)
+        var checkedFallback: [AXWindowRoleCandidate<AXUIElement>] = []
+        if children.1 != .appNotAnswering {
+            for child in children.0 {
+                let role = readWindowRole(child)
+                checkedFallback.append(AXWindowRoleCandidate(element: child, role: role.0, status: role.1))
+                if role.1 == .appNotAnswering { break }
+            }
+        }
+        let fallback = AXWindowDiscovery.verifiedWindows(candidates: checkedFallback, windowRole: kAXWindowRole as String,
+                                                         equals: { CFEqual($0, $1) })
+        statuses.append(contentsOf: fallback.statuses)
+        return WindowDiscoveryReading(windows: fallback.elements,
+                                      searchRoots: fallback.elements + primary.otherSearchRoots,
+                                      focused: nil, statuses: statuses)
+    }
+
+    // The focused window for input routing, or nil when the app has none or does not answer.
     private func focusedWindow(_ pid: pid_t) -> AXUIElement? {
         let appElement = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appElement, axMessagingTimeout)
@@ -1407,6 +3184,11 @@ private final class MacControlServer: MCPServer {
         return CGRect(origin: origin, size: extent)
     }
 
+    private func primaryAccessibleWindow(_ app: NSRunningApplication) -> AXUIElement? {
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        return discoverWindows(appElement).windows.first
+    }
+
     // A click aimed at an app must land on the screen the agent saw: the app was in front for the last
     // screenshot and its window has not moved or resized since.
     private func requireUnchangedSinceScreenshot(_ app: NSRunningApplication) throws {
@@ -1414,8 +3196,20 @@ private final class MacControlServer: MCPServer {
         guard let capture = lastCapture, capture.focusedPID == app.processIdentifier else {
             throw ToolFailure("\(name) was not steadily in front for the last mac_screenshot; no input was sent. Call mac_screenshot with app \"\(name)\" first.", .staleScreenshot)
         }
+        guard case .display = capture.coordinates else {
+            throw ToolFailure("The latest screenshot shows an app window, not the desktop; no global mouse input was sent. Use mac_mouse with background:true for an AX press.", .staleScreenshot)
+        }
+        guard let capturedStart = capture.focusedProcessStart,
+              let currentStart = processStartTime(app.processIdentifier),
+              capturedStart.tv_sec == currentStart.tv_sec, capturedStart.tv_usec == currentStart.tv_usec else {
+            throw ToolFailure("\(name) quit or relaunched since the last mac_screenshot; no input was sent. Capture it again.", .staleScreenshot)
+        }
         guard let frame = capture.windowFrame, windowFrame(app) == frame else {
             throw ToolFailure("\(name)'s window moved, resized, or changed since the last mac_screenshot, or could not be read; no input was sent. Call mac_screenshot with app \"\(name)\" again.", .staleScreenshot)
+        }
+        guard let originalWindow = capture.focusedWindowElement,
+              let currentWindow = primaryAccessibleWindow(app), CFEqual(originalWindow, currentWindow) else {
+            throw ToolFailure("\(name)'s focused window changed since the last mac_screenshot; no input was sent. Capture that window again before clicking.", .staleScreenshot)
         }
     }
 
@@ -1456,15 +3250,28 @@ private final class MacControlServer: MCPServer {
         guard let capture = lastCapture, let pid = capture.focusedPID else {
             throw ToolFailure("The front app or its window changed during the last mac_screenshot, or Accessibility could not tell which app was in front; no input was sent. Call mac_screenshot again.", .staleScreenshot)
         }
+        guard case .display = capture.coordinates else {
+            throw ToolFailure("The latest screenshot shows an app window, not the desktop; no global mouse input was sent. Use mac_mouse with background:true for an AX press.", .staleScreenshot)
+        }
         let front = focusedApp()
         guard front?.processIdentifier == pid, let app = front else {
             let was = NSRunningApplication(processIdentifier: pid)?.localizedName ?? "another app"
             throw ToolFailure("\(front?.localizedName ?? "Another app") is in front, but \(was) was in front for the last mac_screenshot; no input was sent. Call mac_screenshot again, or pass app.", .staleScreenshot)
         }
-        // Both are nil when the app has no window, as when Finder's desktop is in front; that has not changed either.
+        guard let capturedStart = capture.focusedProcessStart,
+              let currentStart = processStartTime(pid),
+              capturedStart.tv_sec == currentStart.tv_sec, capturedStart.tv_usec == currentStart.tv_usec else {
+            throw ToolFailure("\(app.localizedName ?? "The front app") quit or relaunched since the last mac_screenshot; no input was sent. Capture it again.", .staleScreenshot)
+        }
         guard windowFrame(app) == capture.windowFrame else {
             throw ToolFailure("\(app.localizedName ?? "The front app")'s window moved, resized, or changed since the last mac_screenshot; no input was sent. Call mac_screenshot again.", .staleScreenshot)
         }
+        let currentWindow = primaryAccessibleWindow(app)
+        if let originalWindow = capture.focusedWindowElement, let currentWindow, CFEqual(originalWindow, currentWindow) {
+            return
+        }
+        if capture.focusedWindowElement == nil, currentWindow == nil { return }
+        throw ToolFailure("\(app.localizedName ?? "The front app")'s focused window changed since the last mac_screenshot; no input was sent. Call mac_screenshot again.", .staleScreenshot)
     }
 
     // The window ref a keyboard tool was given, and its app.
@@ -1523,17 +3330,460 @@ private final class MacControlServer: MCPServer {
         return n
     }
 
-    private func point(_ args: [String: Any], xKey: String = "x", yKey: String = "y") throws -> CGPoint {
+    private func validateDisplayCapture(_ capture: CaptureSize) throws {
+        guard case .display(let id, let bounds, let topology) = capture.coordinates else {
+            throw ToolFailure("The latest screenshot shows an app window, not the desktop; global mouse input was not sent. Use background:true for an AX press.", .staleScreenshot)
+        }
+        guard displayGeometryList() == topology,
+              topology.contains(where: { $0.id == id && $0.bounds == bounds }) else {
+            throw ToolFailure("The display identity or topology changed since the last screenshot; no mouse input was sent. Capture the display again.", .staleScreenshot)
+        }
+    }
+
+    private func imagePoint(_ args: [String: Any], xKey: String = "x", yKey: String = "y") throws -> CGPoint {
         guard let capture = lastCapture else { throw ToolFailure("Call mac_screenshot before mac_mouse.", .staleScreenshot) }
         let x = try number(args, xKey)
         let y = try number(args, yKey)
         guard x >= 0, y >= 0, x < Double(capture.width), y < Double(capture.height) else {
             throw ToolFailure("Mouse coordinates are outside the last screenshot (\(capture.width) x \(capture.height)).")
         }
+        return CGPoint(x: x, y: y)
+    }
+
+    private func point(_ args: [String: Any], xKey: String = "x", yKey: String = "y") throws -> CGPoint {
+        guard let capture = lastCapture else { throw ToolFailure("Call mac_screenshot before mac_mouse.", .staleScreenshot) }
+        let imagePoint = try imagePoint(args, xKey: xKey, yKey: yKey)
+        let bounds: CGRect
+        switch capture.coordinates {
+        case .display(_, let displayBounds, _): bounds = displayBounds
+        case .window(let window, _): bounds = window.frame
+        }
         return CGPoint(
-            x: capture.displayBounds.origin.x + x * capture.displayBounds.width / Double(capture.width),
-            y: capture.displayBounds.origin.y + y * capture.displayBounds.height / Double(capture.height)
+            x: bounds.origin.x + imagePoint.x * bounds.width / Double(capture.width),
+            y: bounds.origin.y + imagePoint.y * bounds.height / Double(capture.height)
         )
+    }
+
+    private func requireUnredactedMousePath(action: String, start: CGPoint, end: CGPoint?, capture: CaptureSize) throws {
+        let blocked: Bool
+        switch action {
+        case "click", "double_click", "right_click":
+            blocked = ScreenshotMarkup.pointIntersectsRedaction(start, rects: capture.redactedRects)
+        case "drag":
+            guard let end else { throw ToolFailure("Missing drag destination.") }
+            blocked = ScreenshotMarkup.segmentIntersectsRedaction(from: start, to: end, rects: capture.redactedRects)
+        default:
+            blocked = false
+        }
+        if blocked {
+            throw ToolFailure("The requested click or drag intersects an opaque redaction in the latest screenshot; no mouse input was sent.", .unsupported)
+        }
+    }
+
+    private func backgroundMouse(_ args: [String: Any], action: String,
+                                 target: NSRunningApplication?) throws -> [String: Any] {
+        guard action == "click" else {
+            throw AXMouseUnavailable()
+        }
+        for key in ["to_x", "to_y"] where args[key] != nil {
+            throw ToolFailure("\(key) is not used with a background AX click.")
+        }
+        guard let capture = lastCapture, case .window(let window, let topology) = capture.coordinates else {
+            throw ToolFailure("background:true requires the latest screenshot to be one app window; no global pointer event was sent.", .staleScreenshot)
+        }
+        guard args["app"] != nil, let appQuery = args["app"] as? String,
+              let target, target.processIdentifier == window.pid else {
+            throw ToolFailure("background:true app must match the owner of the latest window screenshot; no action was sent.", .staleScreenshot)
+        }
+        guard let windowElement = window.element else { throw AXMouseUnavailable() }
+        let imagePoint = try imagePoint(args)
+        try requireUnredactedMousePath(action: action, start: imagePoint, end: nil, capture: capture)
+        let screenPoint = try point(args)
+        try requireAccessibility()
+        try requireUnlocked()
+        try requireCurtainOff("background mouse input")
+        _ = try validateBackgroundWindow(window, topology: topology)
+
+        let appElement = AXUIElementCreateApplication(target.processIdentifier)
+        AXUIElementSetMessagingTimeout(appElement, axMessagingTimeout)
+        var hitElement: AXUIElement?
+        let hitError = AXUIElementCopyElementAtPosition(appElement, Float(screenPoint.x), Float(screenPoint.y), &hitElement)
+        guard hitError == .success, let hitElement else {
+            if hitError == .apiDisabled {
+                throw ToolFailure("Accessibility permission is missing. \(PermissionHint.accessibility)", .permissionDenied)
+            }
+            if hitError == .noValue || hitError == .attributeUnsupported {
+                try requireCapturedAXMouseWindowStillCurrent(window, element: windowElement, topology: topology)
+                throw AXMouseUnavailable()
+            }
+            if hitError == .cannotComplete {
+                guard let currentWindow = try validateBackgroundWindow(window, topology: topology),
+                      CFEqual(currentWindow.element, windowElement) else {
+                    throw ToolFailure("The read-only AX hit-test timed out and the captured window could not be revalidated; no input was sent.", .staleScreenshot)
+                }
+                throw AXMouseUnavailable()
+            }
+            throw ToolFailure("Accessibility could not determine the hit-test result for \(window.appName); no action was sent. Check the app before retrying.", .appUnresponsive)
+        }
+        var hitPID: pid_t = 0
+        guard AXUIElementGetPid(hitElement, &hitPID) == .success, hitPID == window.pid,
+              elementIsWithinWindow(hitElement, windowElement) else {
+            try requireCapturedAXMouseWindowStillCurrent(window, element: windowElement, topology: topology)
+            throw AXMouseUnavailable()
+        }
+        guard let hitFrame = frame(of: hitElement), screenshotValidWindowFrame(hitFrame),
+              hitFrame.intersection(window.frame).contains(screenPoint) else {
+            // App-level point hit tests may return a coarse root/group with no usable bounds. Do not press it;
+            // once the exact screenshot window and AX frame still match, let the window-targeted fallback act.
+            try requireCapturedAXMouseWindowStillCurrent(window, element: windowElement, topology: topology)
+            throw AXMouseUnavailable()
+        }
+        guard let role = attribute(hitElement, kAXRoleAttribute as CFString) as? String, !role.isEmpty else {
+            try requireCapturedAXMouseWindowStillCurrent(window, element: windowElement, topology: topology)
+            throw AXMouseUnavailable()
+        }
+        if role == kAXWindowRole as String || role == "AXApplication"
+            || (role == "AXGroup" && screenshotFramesMatch(hitFrame, window.frame)) {
+            try requireCapturedAXMouseWindowStillCurrent(window, element: windowElement, topology: topology)
+            throw AXMouseUnavailable()
+        }
+        guard availableActions(hitElement, role: role).contains("press") else {
+            throw AXMouseUnavailable()
+        }
+
+        guard let owner = refs.owner(window.pid) else {
+            throw ToolFailure("Could not confirm the target app run; no background action was sent.", .staleRef)
+        }
+        let hitRef = refs.ref(for: hitElement, role: role, owner: owner)
+
+        // Recheck every coordinate premise after hit-testing and immediately before the shared AX action path.
+        try requireUnredactedMousePath(action: action, start: imagePoint, end: nil, capture: capture)
+        try requireCurtainOff("background mouse input")
+        try requireUnlocked()
+        guard let currentWindow = try validateBackgroundWindow(window, topology: topology),
+              CFEqual(currentWindow.element, windowElement), elementIsWithinWindow(hitElement, currentWindow.element),
+              let currentHitFrame = frame(of: hitElement), screenshotValidWindowFrame(currentHitFrame),
+              currentHitFrame.intersection(window.frame).contains(screenPoint) else {
+            throw ToolFailure("The target control or its window changed after hit-testing; no action was sent. Capture the window again.", .staleScreenshot)
+        }
+        try cancellation.check()
+        let outcome: AXActionOutcome
+        do {
+            outcome = try axAction(["action": "press", "ref": hitRef, "app": appQuery, "background": true])
+        } catch {
+            let failure = error as? ToolFailure
+            let provenNotSentAXErrors: Set<Int> = [
+                Int(AXError.actionUnsupported.rawValue),
+                Int(AXError.notImplemented.rawValue),
+                Int(AXError.illegalArgument.rawValue)
+            ]
+            if let failure, failure.kind == .unsupported, failure.delivered != true,
+               let axError = failure.details["ax_error"] as? Int,
+               provenNotSentAXErrors.contains(axError) {
+                throw AXMouseUnavailable()
+            }
+            if failure?.delivered != false || failure?.kind == .outcomeUnknown || failure == nil {
+                lastCapture = nil
+            }
+            throw error
+        }
+        guard outcome.delivered else {
+            throw AXMouseUnavailable()
+        }
+        lastCapture = nil
+        let foreground = outcome.foreground?.fields ?? ["foreground_app_before": NSNull(),
+                                                          "foreground_app_after": NSNull(),
+                                                          "foreground_changed": NSNull()]
+        return ["action": action, "app": target.localizedName ?? appQuery, "method": "ax_press",
+                "event_posted": false, "delivered": outcome.delivered,
+                "verified": outcome.verified, "window": window.windowRef.map { $0 as Any } ?? NSNull(),
+                "message": "Used AXPress on the \(role) exposed at the screenshot coordinate in \(window.appName)'s captured window. \(outcome.message)"]
+            .merging(foreground) { $1 }
+    }
+
+    private func requireCapturedAXMouseWindowStillCurrent(_ window: ScreenshotWindowTarget,
+                                                          element: AXUIElement,
+                                                          topology: [DisplayGeometry]) throws {
+        guard let current = try validateBackgroundWindow(window, topology: topology),
+              CFEqual(current.element, element),
+              let currentFrame = frame(of: current.element),
+              screenshotFramesMatch(currentFrame, window.frame) else {
+            throw ToolFailure("The captured window or its AX frame changed during the point hit-test; take a new screenshot before input.", .staleScreenshot)
+        }
+    }
+
+    private func windowMouseEvent(_ type: NSEvent.EventType, at imagePoint: CGPoint,
+                                  capture: CaptureSize, window: ScreenshotWindowTarget,
+                                  clickCount: Int = 1) throws -> CGEvent {
+        guard capture.width > 0, capture.height > 0,
+              screenshotValidWindowFrame(window.frame),
+              imagePoint.x >= 0, imagePoint.y >= 0,
+              imagePoint.x < CGFloat(capture.width), imagePoint.y < CGFloat(capture.height) else {
+            throw ToolFailure("The screenshot point or captured window geometry is invalid; no mouse event was sent.", .staleScreenshot)
+        }
+        // NSEvent's mouse constructor takes lower-left window coordinates. The capture is top-left image space;
+        // scale from the returned pixels (including Retina) back to points, then invert y within this window.
+        let windowPoint = CGPoint(x: imagePoint.x * window.frame.width / CGFloat(capture.width),
+                                  y: imagePoint.y * window.frame.height / CGFloat(capture.height))
+        let location = CGPoint(x: windowPoint.x, y: window.frame.height - windowPoint.y)
+        guard let source = CGEventSource(stateID: .combinedSessionState),
+              let nsEvent = NSEvent.mouseEvent(with: type, location: location, modifierFlags: [],
+                                              timestamp: ProcessInfo.processInfo.systemUptime,
+                                              windowNumber: Int(window.windowID), context: nil,
+                                              eventNumber: mouseEventNumberCounter.next(), clickCount: clickCount,
+                                              pressure: type == .leftMouseUp || type == .rightMouseUp ? 0 : 1),
+              nsEvent.windowNumber == Int(window.windowID),
+              let event = nsEvent.cgEvent else {
+            throw ToolFailure("Could not create a mouse event for the captured app window; no input was sent.", .internalError)
+        }
+        let screenPoint = CGPoint(x: window.frame.origin.x + windowPoint.x,
+                                  y: window.frame.origin.y + windowPoint.y)
+        event.setSource(source)
+        event.location = screenPoint
+        event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(window.windowID))
+        event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(window.windowID))
+        event.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(window.pid))
+        // This must be the final mutation: setting CGEvent.location after it clears AppKit's local point.
+        guard QuartzWindowLocation.set(event, topLeftPoint: windowPoint) else {
+            throw ToolFailure("This macOS version does not expose a window-local event coordinate setter; no mouse event was posted.", .unsupported)
+        }
+        return event
+    }
+
+    private func backgroundMouseEvents(action: String, start: CGPoint, end: CGPoint?,
+                                       capture: CaptureSize, window: ScreenshotWindowTarget) throws -> [CGEvent] {
+        switch action {
+        case "move":
+            let event = try windowMouseEvent(.mouseMoved, at: start, capture: capture, window: window)
+            event.setIntegerValueField(.mouseEventNumber, value: Int64(mouseEventNumberCounter.next()))
+            return [event]
+        case "click":
+            let number = Int64(mouseEventNumberCounter.next())
+            return markMouseEventNumber([
+                try windowMouseEvent(.leftMouseDown, at: start, capture: capture, window: window),
+                try windowMouseEvent(.leftMouseUp, at: start, capture: capture, window: window)
+            ], number: number)
+        case "double_click":
+            var events: [CGEvent] = []
+            for count in 1...2 {
+                let number = Int64(mouseEventNumberCounter.next())
+                events += markMouseEventNumber([
+                    try windowMouseEvent(.leftMouseDown, at: start, capture: capture, window: window, clickCount: count),
+                    try windowMouseEvent(.leftMouseUp, at: start, capture: capture, window: window, clickCount: count)
+                ], number: number)
+            }
+            return events
+        case "right_click":
+            let number = Int64(mouseEventNumberCounter.next())
+            return markMouseEventNumber([
+                try windowMouseEvent(.rightMouseDown, at: start, capture: capture, window: window),
+                try windowMouseEvent(.rightMouseUp, at: start, capture: capture, window: window)
+            ], number: number)
+        case "drag":
+            guard let end else { throw ToolFailure("Missing drag destination.") }
+            var events = [try windowMouseEvent(.leftMouseDown, at: start, capture: capture, window: window)]
+            for step in 1...12 {
+                let t = CGFloat(step) / 12
+                let point = CGPoint(x: start.x + (end.x - start.x) * t,
+                                    y: start.y + (end.y - start.y) * t)
+                events.append(try windowMouseEvent(.leftMouseDragged, at: point, capture: capture, window: window))
+            }
+            events.append(try windowMouseEvent(.leftMouseUp, at: end, capture: capture, window: window))
+            return markMouseEventNumber(events, number: Int64(mouseEventNumberCounter.next()))
+        default:
+            throw ToolFailure("Unsupported background mouse action.", .unsupported)
+        }
+    }
+
+    private func markMouseEventNumber(_ events: [CGEvent], number: Int64) -> [CGEvent] {
+        for event in events { event.setIntegerValueField(.mouseEventNumber, value: number) }
+        return events
+    }
+
+    private func backgroundVisualMouse(_ args: [String: Any], action: String,
+                                       target: NSRunningApplication,
+                                       window: ScreenshotWindowTarget) throws -> [String: Any] {
+        guard let capture = lastCapture else {
+            throw ToolFailure("The screenshot baseline expired before mouse input; no event was sent.", .staleScreenshot)
+        }
+        guard case .window(_, let topology) = capture.coordinates else {
+            throw ToolFailure("A window-targeted mouse event requires a background window screenshot.", .staleScreenshot)
+        }
+        if action != "drag" {
+            for key in ["to_x", "to_y"] where args[key] != nil {
+                throw ToolFailure("\(key) is only used with action=drag.")
+            }
+        }
+        let start = try imagePoint(args)
+        let end = action == "drag" ? try imagePoint(args, xKey: "to_x", yKey: "to_y") : nil
+        try requireUnredactedMousePath(action: action, start: start, end: end, capture: capture)
+        try requireUnlocked()
+        try requireCurtainOff("background mouse input")
+        _ = try validateBackgroundWindow(window, topology: topology)
+        try cancellation.check()
+        var events = try backgroundMouseEvents(action: action, start: start, end: end,
+                                               capture: capture, window: window)
+        if action != "move" {
+            let move = try windowMouseEvent(.mouseMoved, at: start, capture: capture, window: window)
+            move.setIntegerValueField(.mouseEventNumber, value: Int64(mouseEventNumberCounter.next()))
+            events.insert(move, at: 0)
+        }
+        try requireUnlocked()
+        try requireCurtainOff("background mouse input")
+        _ = try validateBackgroundWindow(window, topology: topology)
+        try cancellation.check()
+        guard let before = focusedApp(), !before.isTerminated,
+              before.processIdentifier != target.processIdentifier else {
+            throw ToolFailure("The foreground app is unknown or is the named target, so background mouse routing cannot be confirmed; no event was sent and the screenshot_id remains available. Retry only while another app is known to be in front.", .focusLost)
+        }
+        // The UI may change without moving the window. Never reuse these coordinates after any mouse event.
+        lastCapture = nil
+        for (index, event) in events.enumerated() {
+            event.postToPid(target.processIdentifier)
+            if index < events.count - 1 { usleep(5_000) }
+            if action == "drag", index > 0, index < events.count - 1 { usleep(12_000) }
+        }
+        let after = focusedApp()
+        let foreground = ForegroundObservation(before: before, after: after).fields
+        var message = "Posted window-targeted mouse events to PID \(target.processIdentifier) for window \(window.windowID), at the screenshot-relative point. Core Graphics does not confirm event receipt or app handling; inspect the app before retrying."
+        if after?.processIdentifier == target.processIdentifier {
+            message += " The target became frontmost while handling the event; inspect the app before sending any further input."
+        }
+        return ["action": action, "app": target.localizedName ?? window.appName, "method": "mouse",
+                "event_posted": true, "delivered": "unknown", "verified": false,
+                "window": window.windowRef.map { $0 as Any } ?? NSNull(),
+                "message": message]
+            .merging(foreground) { $1 }
+    }
+
+    private func skyLightBackgroundMouse(_ args: [String: Any], action: String,
+                                         target: NSRunningApplication,
+                                         window: ScreenshotWindowTarget) throws -> [String: Any] {
+        guard let clickCount = SkyLightInputPolicy.clickCount(for: action) else {
+            throw ToolFailure("method=sky_click supports only left click and double-click; no input was sent.", .unsupported)
+        }
+        for key in ["to_x", "to_y"] where args[key] != nil {
+            throw ToolFailure("\(key) is not used with method=sky_click; no input was sent.")
+        }
+        let (checkedTarget, checkedWindow, capture, foregroundBefore, _, _, _) = try skyLightInputTarget(args, requireKeyboardRoute: false)
+        guard checkedTarget.processIdentifier == target.processIdentifier,
+              checkedWindow.windowID == window.windowID,
+              case .window = capture.coordinates else {
+            throw ToolFailure("SkyLight click scope does not match the exact captured app window; no input was sent.", .staleScreenshot)
+        }
+        let image = try skyLightImagePoint(args, capture: capture)
+        try requireUnredactedMousePath(action: action, start: image, end: nil, capture: capture)
+        let windowPoint = CGPoint(x: image.x * window.frame.width / CGFloat(capture.width),
+                                  y: image.y * window.frame.height / CGFloat(capture.height))
+        let screenPoint = CGPoint(x: window.frame.minX + windowPoint.x,
+                                  y: window.frame.minY + windowPoint.y)
+        try requireSkyLightClickPointNotProtected(target, window: window, screenPoint: screenPoint, capture: capture)
+        guard screenshotValidWindowFrame(window.frame),
+              windowPoint.x >= 0, windowPoint.y >= 0,
+              windowPoint.x < window.frame.width, windowPoint.y < window.frame.height,
+              [windowPoint.x, windowPoint.y, screenPoint.x, screenPoint.y].allSatisfy(\.isFinite) else {
+            throw ToolFailure("The SkyLight click point is outside the exact captured window; no input was sent.")
+        }
+
+        let spi = SkyLightInputSPI.shared
+        guard spi.mouseCapability.isAvailable else {
+            throw ToolFailure("method=sky_click is unavailable: \(spi.mouseCapability.unavailableReason); no input was sent.", .unsupported)
+        }
+        let clickGroupID = Int64(ProcessInfo.processInfo.systemUptime * 1_000_000_000) % 1_000_000_000
+        var pairs: [(down: CGEvent, up: CGEvent)] = []
+        for state in 1...clickCount {
+            let down = try spi.makeMouseEvent(type: .leftMouseDown, pid: target.processIdentifier,
+                                              windowID: window.windowID, screenPoint: screenPoint,
+                                              windowPoint: windowPoint, clickState: Int64(state),
+                                              clickGroupID: clickGroupID)
+            let up = try spi.makeMouseEvent(type: .leftMouseUp, pid: target.processIdentifier,
+                                            windowID: window.windowID, screenPoint: screenPoint,
+                                            windowPoint: windowPoint, clickState: Int64(state),
+                                            clickGroupID: clickGroupID)
+            pairs.append((down, up))
+        }
+
+        var focus: SkyLightTargetFocus?
+        var posted = 0
+        var restorationError: Error?
+        do {
+            try cancellation.check()
+            let targetFocus = try spi.makeTargetFocus(pid: target.processIdentifier, windowID: window.windowID)
+            focus = targetFocus
+            consumeVisualScreenshot(args)
+            try spi.beginTargetFocus(targetFocus)
+            _ = try validateSkyLightInputContext(target, window: window, capture: capture)
+            for pair in pairs {
+                try cancellation.check()
+                _ = try validateSkyLightInputContext(target, window: window, capture: capture)
+                try requireSkyLightClickPointNotProtected(target, window: window, screenPoint: screenPoint, capture: capture)
+                try spi.requirePostEventAccess()
+                try spi.postMouseEvent(pair.down, to: target.processIdentifier)
+                posted += 1
+                usleep(backgroundKeyMicroseconds)
+                // Always pair an accepted down with its up before checking cancellation or focus again.
+                try spi.postMouseEvent(pair.up, to: target.processIdentifier)
+                posted += 1
+                usleep(backgroundKeyMicroseconds)
+            }
+            guard let activeFocus = focus else {
+                throw ToolFailure("SkyLight focus state was not created; no mouse event was sent.", .internalError)
+            }
+            try restoreSkyLightTargetFocus(activeFocus)
+            _ = try validateSkyLightInputContext(target, window: window, capture: capture)
+            focus = nil
+        } catch {
+            if let activeFocus = focus {
+                focus = nil
+                do {
+                    try restoreSkyLightTargetFocus(activeFocus)
+                    _ = try validateSkyLightInputContext(target, window: window, capture: capture)
+                }
+                catch { restorationError = error }
+            }
+            if posted > 0 {
+                throw ToolFailure("SkyLight posted part or all of the click sequence, but its effect or focus restoration could not be confirmed. Inspect the app before retrying. Original error: \(error.localizedDescription)", .outcomeUnknown)
+            }
+            if let restorationError {
+                throw ToolFailure("No click event was posted, but temporary target focus restoration or post-restoration validation failed: \(restorationError.localizedDescription)", .internalError)
+            }
+            throw error
+        }
+
+        let after = frontmostFromWorkspace()
+        let foreground = ForegroundObservation(before: foregroundBefore, after: after)
+        return ["action": action, "app": target.localizedName ?? window.appName, "method": "sky_click",
+                "event_posted": posted > 0, "delivered": "unknown", "verified": false,
+                "window": window.windowRef.map { $0 as Any } ?? NSNull()]
+            .merging(foreground.fields) { $1 }
+            .merging(["message": "Posted a left-click sequence to the captured window of \(target.localizedName ?? window.appName) through the per-PID SkyLight path. The hardware cursor was not moved. Posting does not confirm receipt or handling; inspect the app before another effect."]) { $1 }
+    }
+
+    private func skyLightImagePoint(_ args: [String: Any], capture: CaptureSize) throws -> CGPoint {
+        let x = try markupNumber(args["x"], name: "x")
+        let y = try markupNumber(args["y"], name: "y")
+        guard x >= 0, y >= 0, x < Double(capture.width), y < Double(capture.height) else {
+            throw ToolFailure("Mouse coordinates are outside the exact background screenshot; no input was sent.")
+        }
+        return CGPoint(x: x, y: y)
+    }
+
+    private func restoreSkyLightTargetFocus(_ focus: SkyLightTargetFocus) throws {
+        // A real user switch to the target wins over cleanup of synthetic state; do not alter their foreground.
+        guard let current = frontmostFromWorkspace(), !current.isTerminated,
+              current.processIdentifier != focus.pid else { return }
+        try SkyLightInputSPI.shared.restoreTargetFocus(focus)
+    }
+
+    private func elementIsWithinWindow(_ element: AXUIElement, _ window: AXUIElement) -> Bool {
+        var current = element
+        for _ in 0..<64 {
+            if CFEqual(current, window) { return true }
+            guard let parent = elementAttribute(current, kAXParentAttribute as CFString),
+                  !CFEqual(parent, current) else { return false }
+            current = parent
+        }
+        return false
     }
 
     private func mouseEvent(_ type: CGEventType, at point: CGPoint, button: CGMouseButton = .left, clickCount: Int64 = 1) throws -> CGEvent {
@@ -1550,13 +3800,52 @@ private final class MacControlServer: MCPServer {
         guard mouseActions.contains(action) else {
             throw ToolFailure("Invalid mouse action")
         }
+        let method: String
+        if let raw = args["method"] {
+            guard let value = raw as? String else { throw ToolFailure("method must be auto, mouse, or sky_click.") }
+            method = value
+        } else {
+            method = "auto"
+        }
+        guard method == "auto" || method == "mouse" || method == "sky_click" else {
+            throw ToolFailure("method must be auto, mouse, or sky_click.")
+        }
+        let background = try backgroundFlag(args)
+        if method == "sky_click" {
+            guard background else { throw ToolFailure("method=sky_click requires background:true.") }
+            let (visualTarget, window) = try visualInputWindow(args, forSkyLightInput: true)
+            return try skyLightBackgroundMouse(args, action: action, target: visualTarget, window: window)
+        }
+        if method == "mouse" {
+            guard background else { throw ToolFailure("method=mouse is only available with background:true.") }
+            let (visualTarget, window) = try visualInputWindow(args)
+            return try backgroundVisualMouse(args, action: action, target: visualTarget, window: window)
+        }
+        if background {
+            let (visualTarget, window) = try backgroundInputWindow(args, requireScreenshotID: false)
+            do {
+                return try backgroundMouse(args, action: action, target: visualTarget)
+            } catch is AXMouseUnavailable {
+                // AXPress is attempted only after all identity, window, redaction, and lock checks. Only an
+                // explicit no-target result or AX error that proves no action ran reaches this fallback.
+                return try backgroundVisualMouse(args, action: action, target: visualTarget, window: window)
+            }
+        }
         let target = try targetApp(args)
+        guard let capture = lastCapture else { throw ToolFailure("Call mac_screenshot before mac_mouse.", .staleScreenshot) }
+        try validateScreenshotID(args, required: false)
+        try validateDisplayCapture(capture)
+        let startImage = try imagePoint(args)
+        let endImage = action == "drag" ? try imagePoint(args, xKey: "to_x", yKey: "to_y") : nil
+        try requireUnredactedMousePath(action: action, start: startImage, end: endImage, capture: capture)
         let start = try point(args)
         let end = action == "drag" ? try point(args, xKey: "to_x", yKey: "to_y") : nil
         try requireAccessibility()
         try requireUnlocked()
+        let foregroundBefore = focusedApp()
         if let target { try bringToFront(target) }
-        let receiver = try confirmFocus(target).app
+        let focused = try confirmFocus(target)
+        let receiver = focused.app
         if let target {
             try requireUnchangedSinceScreenshot(target)
             // Moving the pointer sends nothing to an app; a drag may end over another app, as a drop onto Finder does.
@@ -1566,6 +3855,7 @@ private final class MacControlServer: MCPServer {
             try requireSameFrontSinceScreenshot()
             try refuseHost(appAt(start), "The \(action.replacingOccurrences(of: "_", with: " "))")
         }
+        try validateDisplayCapture(capture)
         // Every event is created before any is posted, so a failure cannot leave half a click or a button held down.
         var events: [CGEvent] = []
         switch action {
@@ -1597,8 +3887,13 @@ private final class MacControlServer: MCPServer {
             // Spaces the drag steps out so apps see movement rather than a jump.
             if action == "drag", index > 0, index < events.count - 1 { usleep(12_000) }
         }
-        return ["action": action, "app": receiver,
-                "message": target == nil ? "Mouse \(action) completed." : "Mouse \(action) completed in \(receiver)."]
+        let foregroundAfter = focusedApp()
+        let foreground = ForegroundObservation(before: foregroundBefore, after: foregroundAfter).fields
+        return ["action": action, "app": receiver, "method": "mouse", "event_posted": true,
+                "delivered": "unknown", "verified": false, "window": focused.window.map { $0 as Any } ?? NSNull(),
+                "message": target == nil ? "Posted mouse \(action). Core Graphics does not confirm event receipt or app handling; inspect the app before retrying."
+                    : "Posted mouse \(action) in \(receiver). Core Graphics does not confirm event receipt or app handling; inspect the app before retrying."]
+            .merging(foreground) { $1 }
     }
 
     private func scroll(_ args: [String: Any]) throws -> [String: Any] {
@@ -1634,12 +3929,25 @@ private final class MacControlServer: MCPServer {
 
     private func typeText(_ args: [String: Any]) throws -> [String: Any] {
         let background = try backgroundFlag(args)
+        guard args["field"] == nil || background else {
+            throw ToolFailure("field is only used with background: true; no input was sent.")
+        }
+        let keyMethod = try selectedKeyMethod(args)
         if !background { try requireCurtainOff("keyboard input") }
         guard let value = args["text"] as? String, !value.isEmpty, value.count <= textLimit else {
             throw ToolFailure("text must contain 1 to \(textLimit) characters.")
         }
+        if keyMethod == "sky_key" {
+            guard background else { throw ToolFailure("key_method=sky_key requires background:true.") }
+            guard args["window"] == nil, args["field"] == nil else {
+                throw ToolFailure("key_method=sky_key uses the exact screenshot window and cannot be combined with window or field.")
+            }
+            return try skyLightTypeText(value, args: args)
+        }
+        let visual = try visualInputRequested(args)
+        if visual { return try visualTypeText(value, args: args) }
         if background {
-            let (target, field) = try backgroundTarget(args)
+            let (target, field, foregroundBefore) = try backgroundTarget(args)
             // Up to backgroundUnitsPerEvent UTF-16 units go in one key event, split only between characters.
             var chunks: [String] = [], chunk = ""
             for character in value {
@@ -1665,19 +3973,54 @@ private final class MacControlServer: MCPServer {
                 events.append((down, up))
             }
             try cancellation.check()
-            // Focus is checked again before every piece, so text never follows focus into another field.
-            for (index, pair) in events.enumerated() {
-                try requireBackgroundFocus(target, field, sent: index * backgroundUnitsPerEvent)
+            // Each down/up pair stays together so an interrupted focus check cannot strand a key-down.
+            var posted = 0
+            for pair in events {
+                do {
+                    try cancellation.check()
+                    try requireUnlocked()
+                    try requireBackgroundFocus(target, field, sent: posted)
+                } catch {
+                    throw partialBackgroundFailure(error, eventsPosted: posted)
+                }
                 pair.down.postToPid(target.processIdentifier); usleep(backgroundKeyMicroseconds)
+                posted += 1
                 pair.up.postToPid(target.processIdentifier); usleep(backgroundKeyMicroseconds)
+                posted += 1
             }
             usleep(backgroundSettleMicroseconds)
-            let after = backgroundState(field.element).value ?? ""
-            let shown = after != (field.value ?? "") && after.contains(value)
+            try requireBackgroundField(target, field, sent: posted)
+            let after = backgroundState(field.element)
+            let shown: Bool
+            if let before = field.value, let current = after.value {
+                if let selection = field.selection, selection.location >= 0, selection.length >= 0,
+                   selection.location <= before.utf16.count,
+                   selection.length <= before.utf16.count - selection.location {
+                    let expected = (before as NSString).replacingCharacters(
+                        in: NSRange(location: selection.location, length: selection.length), with: value)
+                    shown = current == expected
+                } else {
+                    // No reliable selection range: require newly visible text and a changed value. This is
+                    // conservative when the requested text was already present elsewhere in the field.
+                    shown = current != before && current.contains(value) && !before.contains(value)
+                }
+            } else {
+                shown = false
+            }
+            let foreground = ForegroundObservation(before: foregroundBefore, after: focusedApp())
             let name = target.localizedName ?? "the app"
-            return ["characters": value.count, "app": name, "window": field.window ?? NSNull(), "background": true, "verified": shown,
-                    "message": shown ? "Typed \(value.count) characters into \(name)'s focused \(field.role) in the background; reading it back shows the text."
-                                     : "Typed \(value.count) characters into \(name)'s focused \(field.role) in the background, but reading it back did not show the text. Read the field before typing again."]
+            let verification: String
+            if shown {
+                verification = "AX read-back shows the field text changed and contains the requested text."
+            } else if field.value == nil || after.value == nil {
+                verification = "The field text was not readable both before and after, so the result is unverified."
+            } else {
+                verification = "AX read-back did not show the requested text as a new field value, so the result is unverified."
+            }
+            return ["characters": value.count, "app": name, "window": field.window ?? NSNull(), "background": true,
+                    "verified": shown, "event_posted": true]
+                .merging(foreground.fields) { $1 }
+                .merging(["message": "Posted text events to \(name)'s focused \(field.role) in the background. \(verification) Core Graphics posting does not confirm event receipt; inspect the field before retrying."]) { $1 }
         }
         let window = try inputWindow(args)
         let target = try targetApp(args) ?? window?.app
@@ -1727,13 +4070,17 @@ private final class MacControlServer: MCPServer {
             throw ToolFailure("Could not create a paste keyboard event.", .internalError)
         }
         let receiver = try confirmFocus(target, window: window?.element, keyboard: true)
+        let foregroundBefore = focusedApp()
         down.flags = .maskCommand
         up.flags = .maskCommand
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
         usleep(pasteSettleMicroseconds)
+        let foreground = ForegroundObservation(before: foregroundBefore, after: focusedApp())
         return ["characters": value.count, "app": receiver.app, "window": receiver.window ?? NSNull(),
-                "message": "Inserted \(value.count) characters into \(receiver.app) via Command-V."]
+                "background": false, "verified": false, "event_posted": true]
+            .merging(foreground.fields) { $1 }
+            .merging(["message": "Posted Command-V after placing \(value.count) characters on the clipboard for \(receiver.app). Core Graphics does not confirm that the app received or handled the paste; inspect the field before retrying."]) { $1 }
     }
 
 
@@ -1751,18 +4098,41 @@ private final class MacControlServer: MCPServer {
         } else {
             throw ToolFailure("Unsupported key. Use a character, such as a, 7, or /, or one of \(namedKeys.joined(separator: ", ")).")
         }
+        guard args["modifiers"] == nil || args["modifiers"] is [String] else {
+            throw ToolFailure("modifiers must be an array of modifier names; no key was sent.")
+        }
         let names = args["modifiers"] as? [String] ?? []
         guard names.count <= keyModifiers.count, Set(names).count == names.count,
               names.allSatisfy({ keyModifiers.contains($0) }) else {
             throw ToolFailure("Invalid modifiers")
         }
+        let background = try backgroundFlag(args)
+        guard args["field"] == nil || background else {
+            throw ToolFailure("field is only used with background: true; no key was sent.")
+        }
+        let keyMethod = try selectedKeyMethod(args)
         var flags: CGEventFlags = []
         if names.contains("cmd") { flags.insert(.maskCommand) }
         if names.contains("shift") { flags.insert(.maskShift) }
         if names.contains("alt") { flags.insert(.maskAlternate) }
         if names.contains("ctrl") { flags.insert(.maskControl) }
-        if try backgroundFlag(args) {
+        if keyMethod == "sky_key" {
+            guard background else { throw ToolFailure("key_method=sky_key requires background:true.") }
+            guard args["window"] == nil, args["field"] == nil else {
+                throw ToolFailure("key_method=sky_key uses the exact screenshot window and cannot be combined with window or field.")
+            }
+            guard SkyLightInputPolicy.supportsEditingKey(keyName, modifiers: names) else {
+                throw ToolFailure("key_method=sky_key supports text editing keys with optional shift only; menu shortcuts and other chords are out of scope and no key was sent.", .unsupported)
+            }
+            return try skyLightKey(keyName, code: code, modifiers: names, flags: flags, args: args)
+        }
+        let visual = try visualInputRequested(args)
+        if background {
+            if visual { return try visualKey(keyName, code: code, modifiers: names, flags: flags, args: args) }
             if names.contains(where: { ["cmd", "ctrl"].contains($0) }) {
+                guard args["field"] == nil else {
+                    throw ToolFailure("field cannot be combined with a background cmd/ctrl shortcut, which does not target a text field; no key was sent.")
+                }
                 let target = try backgroundShortcutApp(args)
                 guard let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
                       let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) else {
@@ -1783,11 +4153,13 @@ private final class MacControlServer: MCPServer {
                 usleep(backgroundSettleMicroseconds)
                 let keys = (names + [keyName]).joined(separator: "+")
                 let name = target.localizedName ?? "the app"
-                let foregroundNote = backgroundShortcutForegroundNote(original: originalForeground, target: target)
-                return ["keys": keys, "app": name, "window": NSNull(), "background": true, "verified": false,
-                        "message": "Attempted to send \(keys) only to \(name)'s process. Core Graphics does not confirm delivery or app handling; inspect the app before retrying.\(foregroundNote)"]
+                let foreground = backgroundShortcutForegroundNote(original: originalForeground, target: target)
+                return ["keys": keys, "app": name, "window": NSNull(), "background": true,
+                        "verified": false, "event_posted": true]
+                    .merging(foreground.evidence.fields) { $1 }
+                    .merging(["message": "Posted a process-targeted attempt for \(keys) to \(name). Core Graphics does not confirm event receipt or app handling; inspect the app before retrying.\(foreground.note)"]) { $1 }
             }
-            let (target, field) = try backgroundTarget(args)
+            let (target, field, foregroundBefore) = try backgroundTarget(args)
             guard let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
                   let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) else {
                 throw ToolFailure("Could not create a keyboard event.", .internalError)
@@ -1800,14 +4172,31 @@ private final class MacControlServer: MCPServer {
             usleep(backgroundKeyMicroseconds)
             up.postToPid(target.processIdentifier)
             usleep(backgroundSettleMicroseconds)
+            try requireBackgroundField(target, field, sent: 2)
             let after = backgroundState(field.element)
-            let changed = after.value != field.value || after.selection?.location != field.selection?.location
-                || after.selection?.length != field.selection?.length
+            let valueChanged: Bool
+            if let before = field.value, let current = after.value { valueChanged = current != before }
+            else { valueChanged = false }
+            let selectionChanged: Bool
+            if let before = field.selection, let current = after.selection {
+                selectionChanged = current.location != before.location || current.length != before.length
+            } else { selectionChanged = false }
+            let changed = valueChanged || selectionChanged
+            let foreground = ForegroundObservation(before: foregroundBefore, after: focusedApp())
             let keys = (names + [keyName]).joined(separator: "+")
             let name = target.localizedName ?? "the app"
-            return ["keys": keys, "app": name, "window": field.window ?? NSNull(), "background": true, "verified": changed,
-                    "message": changed ? "Pressed \(keys) in \(name)'s focused \(field.role) in the background; its text or selection changed."
-                                       : "Pressed \(keys) in \(name)'s focused \(field.role) in the background, but its text and selection did not change, so the result does not verify what the key did. Check the app before pressing it again."]
+            let verification: String
+            if changed {
+                verification = "AX read-back shows the focused field's text or selection changed."
+            } else if (field.value == nil || after.value == nil) && (field.selection == nil || after.selection == nil) {
+                verification = "The field text and selection could not be compared before and after, so the result is unverified."
+            } else {
+                verification = "AX read-back shows no text or selection change; this does not confirm or rule out the key's effect."
+            }
+            return ["keys": keys, "app": name, "window": field.window ?? NSNull(), "background": true,
+                    "verified": changed, "event_posted": true]
+                .merging(foreground.fields) { $1 }
+                .merging(["message": "Posted \(keys) to \(name)'s focused \(field.role) in the background. \(verification) Core Graphics posting does not confirm event receipt or app handling; inspect before retrying."]) { $1 }
         }
         try requireCurtainOff("keyboard input")
         let window = try inputWindow(args)
@@ -1820,18 +4209,755 @@ private final class MacControlServer: MCPServer {
             throw ToolFailure("Could not create a keyboard event.", .internalError)
         }
         let receiver = try confirmFocus(target, window: window?.element, keyboard: true)
+        let foregroundBefore = focusedApp()
         down.flags = flags
         up.flags = flags
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
+        let foreground = ForegroundObservation(before: foregroundBefore, after: focusedApp())
         let keys = (names + [keyName]).joined(separator: "+")
-        return ["keys": keys, "app": receiver.app, "window": receiver.window ?? NSNull(), "message": "Pressed \(keys) in \(receiver.app)."]
+        return ["keys": keys, "app": receiver.app, "window": receiver.window ?? NSNull(), "background": false,
+                "verified": false, "event_posted": true]
+            .merging(foreground.fields) { $1 }
+            .merging(["message": "Posted key events for \(keys) to the system input stream while \(receiver.app) was focused. Core Graphics does not confirm event receipt or app handling; inspect before retrying."]) { $1 }
     }
 
     private func backgroundFlag(_ args: [String: Any]) throws -> Bool {
         guard let value = args["background"] else { return false }
         guard let flag = value as? Bool else { throw ToolFailure("background must be true or false.") }
         return flag
+    }
+
+    private func selectedKeyMethod(_ args: [String: Any]) throws -> String {
+        guard let raw = args["key_method"] else { return "auto" }
+        guard let value = raw as? String, value == "auto" || value == "sky_key" else {
+            throw ToolFailure("key_method must be auto or sky_key.")
+        }
+        return value
+    }
+
+    private func visualInputRequested(_ args: [String: Any]) throws -> Bool {
+        guard let rawID = args["screenshot_id"] else { return false }
+        guard let screenshotID = rawID as? String,
+              !screenshotID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw ToolFailure("screenshot_id must be the opaque ID from a fresh successful background window screenshot; no key was sent.")
+        }
+        guard let rawBackground = args["background"] as? NSNumber,
+              CFGetTypeID(rawBackground) == CFBooleanGetTypeID(), rawBackground.boolValue else {
+            throw ToolFailure("screenshot_id is only used with background:true; no keyboard input was sent.")
+        }
+        guard args["app"] is String else {
+            throw ToolFailure("The visual keyboard fallback requires app to name the screenshot's running app; no key was sent.")
+        }
+        guard args["window"] == nil else {
+            throw ToolFailure("screenshot_id cannot be combined with window; it names the exact latest captured window. No keyboard input was sent.")
+        }
+        guard args["field"] == nil else {
+            throw ToolFailure("screenshot_id and field are separate safeguards and cannot be combined. Use field for the exact AX ref path, or screenshot_id for the explicit visual path; no keyboard input was sent.")
+        }
+        return true
+    }
+
+    private func consumeVisualScreenshot(_ args: [String: Any]) {
+        guard let screenshotID = args["screenshot_id"] as? String,
+              let capture = lastCapture, capture.screenshotID == screenshotID else { return }
+        // A visual screenshot authorizes one input attempt. Consume it before temporary focus or the first
+        // posted event so a partial focus/error path cannot reuse the same visual baseline.
+        lastCapture = nil
+    }
+
+    private func visualRecoverySteps(_ appName: String) -> [String] {
+        [
+            "If the visible target is still uncertain, inspect it with mac_ui_tree or mac_find; a partial AX result does not prove an element is absent.",
+            "Call mac_screenshot or mac_screenshot_markup with app \"\(appName)\" and background:true, then inspect the returned image and screenshot_id.",
+            "If needed, use mac_mouse with background:true, method:\"mouse\", the same app, that screenshot_id, and coordinates from the image.",
+            "After the click, capture and inspect a new background window screenshot; use its new screenshot_id for mac_key or mac_type_text.",
+            "Inspect the app before another effect. Never repeat Enter, Return, or an OUTCOME_UNKNOWN action without checking whether it already happened."
+        ]
+    }
+
+    private func visualKeyboardFailure(_ message: String, _ kind: FailureKind, appName: String) -> ToolFailure {
+        var failure = ToolFailure(message, kind)
+        failure.details["visual_recovery"] = visualRecoverySteps(appName)
+        return failure
+    }
+
+    private func visualBackgroundTarget(_ args: [String: Any],
+                                        expectedRoute: VisualKeyboardExpectation? = nil) throws ->
+        (target: NSRunningApplication, window: ScreenshotWindowTarget,
+         foregroundBefore: NSRunningApplication, focusedElement: AXUIElement?) {
+        let (target, window) = try visualInputWindow(args)
+        if let expectedRoute,
+           (target.processIdentifier != expectedRoute.targetPID || window.windowID != expectedRoute.windowID) {
+            throw visualKeyboardFailure("The screenshot no longer identifies the exact app window selected for the visual key attempt; no key was sent.", .staleScreenshot, appName: target.localizedName ?? window.appName)
+        }
+        try requireAccessibility()
+        try requireUnlocked()
+        try requireCurtainOff("visual background keyboard input")
+        let route = try visualKeyboardRoute(target, window,
+                                            expectedForegroundPID: expectedRoute?.foregroundPID)
+        if let expectedRoute, !sameVisualResponder(expectedRoute.responder, route.focusedElement) {
+            throw visualKeyboardFailure("The keyboard responder changed after the visual target was selected; no key was sent.", .focusLost, appName: target.localizedName ?? window.appName)
+        }
+        return (target, window, route.foregroundApp, route.focusedElement)
+    }
+
+    // The visual path validates this exact current key window or the app's unique visible window before
+    // each process-targeted event. The event carries the captured window number, but posting never confirms
+    // that the app received or handled it.
+    private func visualKeyboardRoute(_ target: NSRunningApplication, _ window: ScreenshotWindowTarget,
+                                    expectedForegroundPID: pid_t? = nil) throws ->
+        (window: AXUIElement?, focusedElement: AXUIElement?, foregroundApp: NSRunningApplication,
+         keyWindowConfirmed: Bool) {
+        let name = target.localizedName ?? window.appName
+        guard target.processIdentifier == window.pid,
+              let processStart = processStartTime(window.pid),
+              processStart.tv_sec == window.processStart.tv_sec,
+              processStart.tv_usec == window.processStart.tv_usec else {
+            throw visualKeyboardFailure("The app quit or relaunched after the screenshot; no keyboard input was sent. Capture it again.", .staleScreenshot, appName: name)
+        }
+        try requireUnlocked()
+        try requireCurtainOff("visual background keyboard input")
+        guard !IsSecureEventInputEnabled() else {
+            throw visualKeyboardFailure("Secure Event Input is active, so visual keyboard input is refused; no key was sent.", .unsupported, appName: name)
+        }
+        guard let foregroundApp = frontmostFromWorkspace(), !foregroundApp.isTerminated,
+              foregroundApp.processIdentifier != target.processIdentifier else {
+            throw visualKeyboardFailure("The foreground app is unknown or is the named target, so background routing cannot be confirmed; no keyboard input was sent. Check focus and retry only while another app is known to be in front.", .focusLost, appName: name)
+        }
+        if let expectedForegroundPID,
+           foregroundApp.processIdentifier != expectedForegroundPID {
+            throw visualKeyboardFailure("The foreground app changed during visual keyboard input; no later key was sent. Inspect the app before retrying.", .focusLost, appName: name)
+        }
+        let appElement = AXUIElementCreateApplication(target.processIdentifier)
+        AXUIElementSetMessagingTimeout(appElement, axMessagingTimeout)
+
+        let focusWindowRead = readWindowElement(appElement, kAXFocusedWindowAttribute as String)
+        let routeWindow: AXUIElement?
+        var keyWindowConfirmed = false
+        switch focusWindowRead.1 {
+        case .success:
+            guard let focusedWindow = focusWindowRead.0, try visualWindowMatches(focusedWindow, window) else {
+                throw visualKeyboardFailure("\(name)'s current key window is not the exact window in the latest screenshot; no keyboard input was sent. Click the intended visible field, capture a fresh window screenshot, and inspect it.", .focusLost, appName: name)
+            }
+            routeWindow = focusedWindow
+            keyWindowConfirmed = true
+        case .noValue, .unsupported:
+            try requireSoleVisualWindow(target, window, appElement: appElement)
+            routeWindow = window.element
+        case .appNotAnswering, .readError:
+            throw visualKeyboardFailure("\(name) did not answer the focused-window Accessibility query, so keyboard routing is ambiguous; no input was sent. Inspect a fresh screenshot and try again only after confirming the target.", .appUnresponsive, appName: name)
+        }
+
+        let focusedRead = readWindowElement(appElement, kAXFocusedUIElementAttribute as String)
+        let focusedElement: AXUIElement?
+        switch focusedRead.1 {
+        case .success:
+            guard let focused = focusedRead.0,
+                  let routeWindow,
+                  elementIsWithinWindow(focused, routeWindow),
+                  let role = shortString(attribute(focused, kAXRoleAttribute as CFString)), !role.isEmpty else {
+                throw visualKeyboardFailure("\(name)'s reported keyboard responder cannot be proven to belong to the captured window; no keyboard input was sent. Check the app and recapture the intended window.", .focusLost, appName: name)
+            }
+            guard let secure = secureState(focused, role: role) else {
+                throw visualKeyboardFailure("\(name)'s reported keyboard responder has an unreadable password status; no keyboard input was sent.", .appUnresponsive, appName: name)
+            }
+            guard !secure else {
+                throw visualKeyboardFailure("\(name)'s reported keyboard responder is a password field; visual keyboard input is refused.", .unsupported, appName: name)
+            }
+            focusedElement = focused
+        case .noValue, .unsupported:
+            // Custom-drawn editors may have no AX focused element. The window route above is still mandatory.
+            focusedElement = nil
+        case .appNotAnswering, .readError:
+            throw visualKeyboardFailure("\(name) did not answer the focused-element Accessibility query; the target may be a secure field, so no keyboard input was sent.", .appUnresponsive, appName: name)
+        }
+        let customResponder = focusedElement == nil
+            || focusedElement.flatMap { shortString(attribute($0, kAXRoleAttribute as CFString)) } == "AXGroup"
+        if let routeWindow, customResponder {
+            keyWindowConfirmed = axWindowReportsFocused(routeWindow)
+        }
+        return (routeWindow, focusedElement, foregroundApp, keyWindowConfirmed)
+    }
+
+    private func axWindowReportsFocused(_ window: AXUIElement) -> Bool {
+        var raw: CFTypeRef?
+        guard timedOut({ AXUIElementCopyAttributeValue(window, kAXFocusedAttribute as CFString, &raw) }).error == .success,
+              let value = raw as? NSNumber else { return false }
+        return value.boolValue
+    }
+
+    private func sameVisualResponder(_ first: AXUIElement?, _ next: AXUIElement?) -> Bool {
+        switch (first, next) {
+        case (nil, nil): return true
+        case let (first?, next?): return CFEqual(first, next)
+        default: return false
+        }
+    }
+
+    private func appKitModifiers(_ flags: CGEventFlags) -> NSEvent.ModifierFlags {
+        var result: NSEvent.ModifierFlags = []
+        if flags.contains(.maskCommand) { result.insert(.command) }
+        if flags.contains(.maskShift) { result.insert(.shift) }
+        if flags.contains(.maskAlternate) { result.insert(.option) }
+        if flags.contains(.maskControl) { result.insert(.control) }
+        return result
+    }
+
+    private func windowBoundVisualEvent(window: ScreenshotWindowTarget, keyDown: Bool,
+                                        characters: String, charactersIgnoringModifiers: String,
+                                        unicodePayload: String? = nil,
+                                        keyCode: CGKeyCode, flags: CGEventFlags) throws -> (source: NSEvent, event: CGEvent) {
+        let windowNumber = Int(window.windowID)
+        guard let source = NSEvent.keyEvent(with: keyDown ? .keyDown : .keyUp,
+                                            location: .zero,
+                                            modifierFlags: appKitModifiers(flags),
+                                            timestamp: ProcessInfo.processInfo.systemUptime,
+                                            windowNumber: windowNumber,
+                                            context: nil,
+                                            characters: characters,
+                                            charactersIgnoringModifiers: charactersIgnoringModifiers,
+                                            isARepeat: false,
+                                            keyCode: keyCode),
+              source.windowNumber == windowNumber,
+              let event = source.cgEvent else {
+            throw ToolFailure("Could not create a key event for the captured window; no keyboard input was sent.", .internalError)
+        }
+        event.flags = flags
+        if let unicodePayload {
+            var units = Array(unicodePayload.utf16)
+            event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
+        }
+        return (source, event)
+    }
+
+    private func translatedVisualKeyCharacters(code: CGKeyCode, flags: CGEventFlags) ->
+        (characters: String, charactersIgnoringModifiers: String)? {
+        guard let source = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue(),
+              let property = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return nil }
+        let data = Unmanaged<CFData>.fromOpaque(property).takeUnretainedValue()
+        guard let bytes = CFDataGetBytePtr(data) else { return nil }
+        return withExtendedLifetime(source) {
+            bytes.withMemoryRebound(to: UCKeyboardLayout.self, capacity: 1) { layout in
+                func translate(_ flags: CGEventFlags) -> (text: String, isDeadKey: Bool)? {
+                    var modifiers: UInt32 = 0
+                    if flags.contains(.maskShift) { modifiers |= UInt32(shiftKey >> 8) & 0xFF }
+                    if flags.contains(.maskAlternate) { modifiers |= UInt32(optionKey >> 8) & 0xFF }
+                    if flags.contains(.maskControl) { modifiers |= UInt32(controlKey >> 8) & 0xFF }
+                    var deadKeys: UInt32 = 0
+                    var length = 0
+                    var characters = [UniChar](repeating: 0, count: 16)
+                    let status = UCKeyTranslate(layout, UInt16(code), UInt16(kUCKeyActionDown), modifiers,
+                                                UInt32(LMGetKbdType()), 0, &deadKeys,
+                                                characters.count, &length, &characters)
+                    guard status == noErr, length >= 0, length <= characters.count else { return nil }
+                    return (String(utf16CodeUnits: characters, count: length), deadKeys != 0)
+                }
+                var noOptionOrControl = CGEventFlags()
+                if flags.contains(.maskShift) { noOptionOrControl.insert(.maskShift) }
+                guard let actual = translate(flags), let basic = translate(noOptionOrControl) else { return nil }
+                return (actual.isDeadKey ? "" : actual.text, basic.text)
+            }
+        }
+    }
+
+    private func visualKeyCharacters(_ keyName: String, code: CGKeyCode, flags: CGEventFlags) ->
+        (characters: String, charactersIgnoringModifiers: String)? {
+        let special: String?
+        switch keyName {
+        case "enter", "return": special = "\r"
+        case "tab": special = "\t"
+        case "space": special = " "
+        case "backspace": special = "\u{8}"
+        case "escape", "esc": special = "\u{1B}"
+        case "delete", "forwarddelete": special = "\u{F728}"
+        case "help": special = "\u{F746}"
+        case "home": special = "\u{F729}"
+        case "end": special = "\u{F72B}"
+        case "pageup": special = "\u{F72C}"
+        case "pagedown": special = "\u{F72D}"
+        case "up": special = "\u{F700}"
+        case "down": special = "\u{F701}"
+        case "left": special = "\u{F702}"
+        case "right": special = "\u{F703}"
+        default:
+            if keyName.hasPrefix("f"), let number = Int(keyName.dropFirst()), (1...20).contains(number),
+               let scalar = UnicodeScalar(UInt32(0xF703 + number)) {
+                special = String(scalar)
+            } else {
+                special = nil
+            }
+        }
+        if let special { return (special, special) }
+        return translatedVisualKeyCharacters(code: code, flags: flags)
+    }
+
+    private func visualWindowMatches(_ candidate: AXUIElement, _ window: ScreenshotWindowTarget) throws -> Bool {
+        guard let role = readWindowRole(candidate).0, role == kAXWindowRole,
+              let candidateFrame = frame(of: candidate), screenshotFramesMatch(candidateFrame, window.frame),
+              screenshotWindowTitlesMatch(attribute(candidate, kAXTitleAttribute as CFString) as? String,
+                                           window.accessibilityTitle) else {
+            return false
+        }
+        if let capturedElement = window.element { return CFEqual(candidate, capturedElement) }
+        let appElement = AXUIElementCreateApplication(window.pid)
+        AXUIElementSetMessagingTimeout(appElement, axMessagingTimeout)
+        let discovery = discoverWindows(appElement)
+        guard discovery.stoppedBy == nil else { return false }
+        let matching = discovery.windows.filter {
+            guard let candidateFrame = frame(of: $0), screenshotFramesMatch(candidateFrame, window.frame) else { return false }
+            return screenshotWindowTitlesMatch(attribute($0, kAXTitleAttribute as CFString) as? String,
+                                               window.accessibilityTitle)
+        }
+        return matching.count == 1 && CFEqual(matching[0], candidate)
+    }
+
+    private func requireSoleVisualWindow(_ target: NSRunningApplication, _ window: ScreenshotWindowTarget,
+                                         appElement: AXUIElement) throws {
+        let name = target.localizedName ?? window.appName
+        let visibleAppWindows = onScreenQuartzWindows().filter { $0.pid == target.processIdentifier }
+        let matchingVisible = visibleAppWindows.filter {
+            $0.windowID == window.windowID && screenshotFramesMatch($0.frame, window.frame)
+                && screenshotWindowTitlesMatch($0.title, window.title)
+        }
+        guard visibleAppWindows.count == 1, matchingVisible.count == 1 else {
+            throw visualKeyboardFailure("\(name) does not report a focused window, and the captured window is not its sole current visible window; no keyboard input was sent.", .focusLost, appName: name)
+        }
+        if let capturedElement = window.element {
+            let discovery = discoverWindows(appElement)
+            guard discovery.stoppedBy == nil, discovery.windows.count == 1,
+                  CFEqual(discovery.windows[0], capturedElement) else {
+                throw visualKeyboardFailure("\(name) does not report a focused window, and its captured window is not the sole current AXWindow; no keyboard input was sent.", .focusLost, appName: name)
+            }
+        }
+    }
+
+    private func skyLightTypeText(_ value: String, args: [String: Any]) throws -> [String: Any] {
+        let (target, window, capture, foreground, focusedWindow, responder, keyWindowConfirmed) = try skyLightInputTarget(args, requireKeyboardRoute: true)
+        _ = try requireSkyLightEditingResponder(responder, routeWindow: focusedWindow,
+                                               appName: target.localizedName ?? window.appName)
+        let expectedRoute: VisualKeyboardExpectation = (
+            targetPID: target.processIdentifier,
+            windowID: window.windowID,
+            foregroundPID: foreground.processIdentifier,
+            responder: responder
+        )
+        if shouldUseWindowedSkyLightRoute(keyWindowConfirmed: keyWindowConfirmed, responder: responder) {
+            return try runWindowedSkyLightRoute(appName: target.localizedName ?? window.appName) {
+                try visualTypeText(value, args: args, expectedRoute: expectedRoute)
+            }
+        }
+        var chunks: [String] = []
+        var chunk = ""
+        for character in value {
+            let piece = String(character)
+            let units = piece.utf16.count
+            guard units <= backgroundUnitsPerEvent else {
+                throw ToolFailure("The text contains a character sequence too long for one process-targeted key event; no text was sent.")
+            }
+            if chunk.utf16.count + units > backgroundUnitsPerEvent, !chunk.isEmpty {
+                chunks.append(chunk)
+                chunk = ""
+            }
+            chunk.append(character)
+        }
+        if !chunk.isEmpty { chunks.append(chunk) }
+
+        var pairFactories: [() throws -> (down: CGEvent, up: CGEvent)] = []
+        for piece in chunks {
+            pairFactories.append { try self.skyLightUnicodeKeyPair(piece) }
+        }
+        return try dispatchSkyLightKeyboard(pairFactories: pairFactories, args: args, target: target, window: window,
+                                            capture: capture, foreground: foreground, responder: responder,
+                                            report: ["characters": value.count], actionDescription: "Unicode text")
+    }
+
+    private func skyLightKey(_ keyName: String, code: CGKeyCode, modifiers: [String], flags: CGEventFlags,
+                             args: [String: Any]) throws -> [String: Any] {
+        let (target, window, capture, foreground, focusedWindow, responder, keyWindowConfirmed) = try skyLightInputTarget(args, requireKeyboardRoute: true)
+        _ = try requireSkyLightEditingResponder(responder, routeWindow: focusedWindow,
+                                               appName: target.localizedName ?? window.appName)
+        let expectedRoute: VisualKeyboardExpectation = (
+            targetPID: target.processIdentifier,
+            windowID: window.windowID,
+            foregroundPID: foreground.processIdentifier,
+            responder: responder
+        )
+        if shouldUseWindowedSkyLightRoute(keyWindowConfirmed: keyWindowConfirmed, responder: responder) {
+            return try runWindowedSkyLightRoute(appName: target.localizedName ?? window.appName) {
+                try visualKey(keyName, code: code, modifiers: modifiers, flags: flags,
+                              args: args, expectedRoute: expectedRoute)
+            }
+        }
+        guard let characters = visualKeyCharacters(keyName, code: code, flags: flags) else {
+            throw ToolFailure("Could not translate the editing key for the current keyboard layout; no key was sent.", .unsupported)
+        }
+        let pairFactory: () throws -> (down: CGEvent, up: CGEvent) = {
+            try self.skyLightEditingKeyPair(code: code, characters: characters.characters, flags: flags)
+        }
+        let keys = (modifiers + [keyName]).joined(separator: "+")
+        return try dispatchSkyLightKeyboard(pairFactories: [pairFactory],
+                                            args: args, target: target, window: window, capture: capture,
+                                            foreground: foreground, responder: responder,
+                                            report: ["keys": keys], actionDescription: keys)
+    }
+
+    private func shouldUseWindowedSkyLightRoute(keyWindowConfirmed: Bool, responder: AXUIElement?) -> Bool {
+        guard !keyWindowConfirmed else { return false }
+        guard let responder else { return true }
+        return shortString(attribute(responder, kAXRoleAttribute as CFString)) == "AXGroup"
+    }
+
+    private func markWindowedSkyLightResult(_ result: [String: Any], appName: String) -> [String: Any] {
+        var result = result
+        result["key_method"] = "windowed"
+        result["delivered"] = "unknown"
+        result["verified"] = false
+        let detail = result["message"] as? String ?? "The result is unverified; inspect the app before another effect."
+        result["message"] = "AX did not positively confirm the target as key, so the existing window-numbered process route was selected before sending any event to \(appName). No private focus attempt was made. \(detail)"
+        return result
+    }
+
+    private func runWindowedSkyLightRoute(appName: String,
+                                          action: () throws -> [String: Any]) throws -> [String: Any] {
+        do {
+            return markWindowedSkyLightResult(try action(), appName: appName)
+        } catch {
+            var failure = error as? ToolFailure
+                ?? ToolFailure("The window-numbered input attempt failed without a verifiable result: \(error.localizedDescription)", .outcomeUnknown)
+            failure.details["key_method"] = "windowed"
+            failure.details["verified"] = false
+            if failure.details["event_posted"] == nil {
+                failure.details["event_posted"] = (failure.details["events_posted"] as? Int ?? 0) > 0
+            }
+            throw failure
+        }
+    }
+
+    private func skyLightUnicodeKeyPair(_ text: String) throws -> (down: CGEvent, up: CGEvent) {
+        guard let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) else {
+            throw ToolFailure("Could not create Unicode events for the captured edit target; no key was sent.", .internalError)
+        }
+        var units = Array(text.utf16)
+        guard !units.isEmpty else {
+            throw ToolFailure("The Unicode key chunk is empty; no key was sent.", .invalidArgs)
+        }
+        down.flags = []
+        up.flags = []
+        down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
+        up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
+        return (down, up)
+    }
+
+    private func skyLightEditingKeyPair(code: CGKeyCode, characters: String,
+                                        flags: CGEventFlags) throws -> (down: CGEvent, up: CGEvent) {
+        guard let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) else {
+            throw ToolFailure("Could not create editing-key events for the captured target; no key was sent.", .internalError)
+        }
+        down.flags = flags
+        up.flags = flags
+        if !characters.isEmpty {
+            var units = Array(characters.utf16)
+            down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
+            up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
+        }
+        return (down, up)
+    }
+
+    private func requireSkyLightEditingResponder(_ responder: AXUIElement?, routeWindow: AXUIElement?,
+                                                 appName: String) throws -> String? {
+        // A missing focused AX element is valid for a custom-drawn editor only because visualKeyboardRoute
+        // already proved the exact current key window (or sole-window route) from the fresh screenshot.
+        guard let responder else { return nil }
+        guard let role = shortString(attribute(responder, kAXRoleAttribute as CFString)), !role.isEmpty else {
+            throw ToolFailure("\(appName)'s focused responder has no readable AX role; no key was sent.", .appUnresponsive)
+        }
+        let isTextRole = backgroundTextRoles.contains(role)
+        let isGroup = role == "AXGroup"
+        guard isTextRole || isGroup else {
+            throw ToolFailure("\(appName)'s focused responder is \(role), not an editable text field or editor group; no SkyLight key was sent.", .unsupported)
+        }
+        guard let secure = secureState(responder, role: role) else {
+            throw ToolFailure("\(appName)'s focused responder has an unreadable password status; no SkyLight key was sent.", .appUnresponsive)
+        }
+        guard !secure else {
+            throw ToolFailure("\(appName)'s focused responder is a password field; SkyLight keyboard input was refused.", .unsupported)
+        }
+        try requireSkyLightResponderHasSafeAncestry(responder, routeWindow: routeWindow, appName: appName,
+                                                    inspectAncestors: isGroup)
+        return role
+    }
+
+    private func requireSkyLightResponderHasSafeAncestry(_ responder: AXUIElement,
+                                                         routeWindow: AXUIElement?, appName: String,
+                                                         inspectAncestors: Bool) throws {
+        let confirmedRouteWindow: AXUIElement?
+        if inspectAncestors {
+            guard let routeWindow else {
+                throw ToolFailure("\(appName)'s focused responder has no confirmed key-window route; no SkyLight key was sent.", .focusLost)
+            }
+            confirmedRouteWindow = routeWindow
+        } else {
+            confirmedRouteWindow = routeWindow
+        }
+        var current = responder
+        let limit = inspectAncestors ? 64 : 1
+        for _ in 0..<limit {
+            let roleRead = readWindowRole(current)
+            guard roleRead.1 == .success, let role = roleRead.0 else {
+                throw ToolFailure("Accessibility could not confirm the focused responder's protected status; no SkyLight key was sent.", .appUnresponsive)
+            }
+            var rawSubrole: CFTypeRef?
+            let subroleError = timedOut { AXUIElementCopyAttributeValue(current, kAXSubroleAttribute as CFString, &rawSubrole) }.error
+            let subrole: String?
+            switch subroleError {
+            case .success:
+                guard let value = rawSubrole as? String else {
+                    throw ToolFailure("Accessibility returned an unreadable focused responder subrole; no SkyLight key was sent.", .appUnresponsive)
+                }
+                subrole = value
+            case .noValue, .attributeUnsupported:
+                subrole = nil
+            default:
+                throw ToolFailure("Accessibility could not confirm a protected focused responder subrole; no SkyLight key was sent.", .appUnresponsive)
+            }
+            guard !SkyLightInputPolicy.isProtectedAXRole(role: role, subrole: subrole) else {
+                throw ToolFailure("The focused responder or its ancestry is secure or a protected system dialog; SkyLight keyboard input was refused.", .unsupported)
+            }
+            if backgroundTextRoles.contains(role) {
+                guard let ancestorSecure = secureState(current, role: role) else {
+                    throw ToolFailure("Accessibility could not confirm password status in the focused responder ancestry; no SkyLight key was sent.", .appUnresponsive)
+                }
+                guard !ancestorSecure else {
+                    throw ToolFailure("The focused responder ancestry contains a password field; SkyLight keyboard input was refused.", .unsupported)
+                }
+            }
+            if let confirmedRouteWindow, CFEqual(current, confirmedRouteWindow) { return }
+            if !inspectAncestors { return }
+            guard let parent = elementAttribute(current, kAXParentAttribute as CFString),
+                  !CFEqual(parent, current) else {
+                throw ToolFailure("The focused responder cannot be proven to belong to the exact captured key window; no SkyLight key was sent.", .focusLost)
+            }
+            current = parent
+        }
+        throw ToolFailure("The focused AXGroup ancestry did not reach the exact captured key window; no SkyLight key was sent.", .focusLost)
+    }
+
+    private func dispatchSkyLightKeyboard(
+        pairFactories: [() throws -> (down: CGEvent, up: CGEvent)],
+        args: [String: Any], target: NSRunningApplication, window: ScreenshotWindowTarget,
+        capture: CaptureSize, foreground: NSRunningApplication, responder: AXUIElement?,
+        report: [String: Any], actionDescription: String
+    ) throws -> [String: Any] {
+        let spi = SkyLightInputSPI.shared
+        guard spi.keyboardCapability.isAvailable else {
+            throw ToolFailure("key_method=sky_key is unavailable: \(spi.keyboardCapability.unavailableReason); no key was sent.", .unsupported)
+        }
+        var focus: SkyLightTargetFocus?
+        var posted = 0
+        var restorationError: Error?
+        do {
+            try cancellation.check()
+            let targetFocus = try spi.makeTargetFocus(pid: target.processIdentifier, windowID: window.windowID)
+            focus = targetFocus
+            consumeVisualScreenshot(args)
+            try spi.beginTargetFocus(targetFocus)
+            _ = try validateSkyLightInputContext(target, window: window, capture: capture)
+            guard let activeFocus = focus else {
+                throw ToolFailure("SkyLight could not establish target-only temporary focus; no key was sent.", .unsupported)
+            }
+            try spi.makeTargetWindowKey(activeFocus)
+            usleep(10_000)
+            let focusedRoute = try visualKeyboardRoute(target, window,
+                                                       expectedForegroundPID: foreground.processIdentifier)
+            _ = try requireSkyLightEditingResponder(focusedRoute.focusedElement,
+                                                    routeWindow: focusedRoute.window,
+                                                    appName: target.localizedName ?? window.appName)
+            guard sameVisualResponder(responder, focusedRoute.focusedElement) else {
+                throw ToolFailure("The focused responder changed while SkyLight made the captured window key; no key was sent.", .focusLost)
+            }
+
+            for pairFactory in pairFactories {
+                try cancellation.check()
+                _ = try validateSkyLightInputContext(target, window: window, capture: capture)
+                let route = try visualKeyboardRoute(target, window,
+                                                    expectedForegroundPID: foreground.processIdentifier)
+                _ = try requireSkyLightEditingResponder(route.focusedElement,
+                                                        routeWindow: route.window,
+                                                        appName: target.localizedName ?? window.appName)
+                guard sameVisualResponder(responder, route.focusedElement) else {
+                    throw ToolFailure("The focused responder changed before the next SkyLight key chunk; no later key was sent.", .focusLost)
+                }
+                try spi.requirePostEventAccess()
+                // Build ordinary process-addressed events after target-only key-window focus settles so
+                // their timestamps cannot predate the authorized focus transition.
+                let pair = try pairFactory()
+                pair.down.postToPid(target.processIdentifier)
+                posted += 1
+                usleep(backgroundKeyMicroseconds)
+                pair.up.postToPid(target.processIdentifier)
+                posted += 1
+                usleep(backgroundKeyMicroseconds)
+
+                _ = try validateSkyLightInputContext(target, window: window, capture: capture)
+                let afterRoute = try visualKeyboardRoute(target, window,
+                                                         expectedForegroundPID: foreground.processIdentifier)
+                _ = try requireSkyLightEditingResponder(afterRoute.focusedElement,
+                                                        routeWindow: afterRoute.window,
+                                                        appName: target.localizedName ?? window.appName)
+                guard sameVisualResponder(responder, afterRoute.focusedElement) else {
+                    throw ToolFailure("The focused responder changed after a SkyLight key event; stop and inspect the app before retrying.", .focusLost)
+                }
+            }
+            usleep(backgroundSettleMicroseconds)
+            guard let activeFocus = focus else {
+                throw ToolFailure("SkyLight temporary focus state was lost; inspect the app.", .internalError)
+            }
+            try restoreSkyLightTargetFocus(activeFocus)
+            _ = try validateSkyLightInputContext(target, window: window, capture: capture)
+            focus = nil
+        } catch {
+            if let activeFocus = focus {
+                focus = nil
+                do {
+                    try restoreSkyLightTargetFocus(activeFocus)
+                    _ = try validateSkyLightInputContext(target, window: window, capture: capture)
+                }
+                catch { restorationError = error }
+            }
+            if posted > 0 {
+                throw ToolFailure("SkyLight posted a key attempt for \(actionDescription), but its effect, current responder, or focus restoration could not be confirmed. Inspect the app before retrying. Original error: \(error.localizedDescription)", .outcomeUnknown)
+            }
+            if let restorationError {
+                throw ToolFailure("No keyboard event was posted, but temporary target focus restoration or post-restoration validation failed: \(restorationError.localizedDescription)", .internalError)
+            }
+            throw error
+        }
+        let foregroundAfter = frontmostFromWorkspace()
+        let foregroundObservation = ForegroundObservation(before: foreground, after: foregroundAfter)
+        var result: [String: Any] = report
+        result["app"] = target.localizedName ?? window.appName
+        result["window"] = window.windowRef.map { $0 as Any } ?? NSNull()
+        result["background"] = true
+        result["key_method"] = "sky_key"
+        result["delivered"] = "unknown"
+        result["verified"] = false
+        result["event_posted"] = posted > 0
+        result.merge(foregroundObservation.fields) { $1 }
+        result["message"] = "Posted \(actionDescription) only to \(target.localizedName ?? window.appName) after temporarily making the captured window key inside that app. The real foreground app was not activated. Posting does not confirm receipt or handling; inspect before another effect."
+        return result
+    }
+
+    private func visualTypeText(_ value: String, args: [String: Any],
+                                expectedRoute: VisualKeyboardExpectation? = nil) throws -> [String: Any] {
+        var chunks: [String] = []
+        var chunk = ""
+        for character in value {
+            let units = String(character).utf16.count
+            guard units <= backgroundUnitsPerEvent else {
+                throw ToolFailure("The text has a character of \(units) UTF-16 units, which process-targeted input cannot type whole; no input was sent. Split the text around it.")
+            }
+            if chunk.utf16.count + units > backgroundUnitsPerEvent, !chunk.isEmpty {
+                chunks.append(chunk)
+                chunk = ""
+            }
+            chunk.append(character)
+        }
+        if !chunk.isEmpty { chunks.append(chunk) }
+
+        let (target, window, foregroundBefore, initialResponder) = try visualBackgroundTarget(
+            args, expectedRoute: expectedRoute)
+        var events: [(downSource: NSEvent, down: CGEvent, upSource: NSEvent, up: CGEvent)] = []
+        for piece in chunks {
+            let down = try windowBoundVisualEvent(window: window, keyDown: true, characters: piece,
+                                                  charactersIgnoringModifiers: piece, unicodePayload: piece,
+                                                  keyCode: 0, flags: [])
+            let up = try windowBoundVisualEvent(window: window, keyDown: false, characters: piece,
+                                                charactersIgnoringModifiers: piece, unicodePayload: piece,
+                                                keyCode: 0, flags: [])
+            events.append((down.source, down.event, up.source, up.event))
+        }
+
+        var posted = 0
+        var pinnedResponder = initialResponder
+        var hasPinnedResponder = initialResponder != nil
+        try cancellation.check()
+        for pair in events {
+            do {
+                try cancellation.check()
+                try requireUnlocked()
+                let route = try visualKeyboardRoute(
+                    target, window,
+                    expectedForegroundPID: foregroundBefore.processIdentifier)
+                if let expectedRoute,
+                   !sameVisualResponder(expectedRoute.responder, route.focusedElement) {
+                    throw visualKeyboardFailure("The keyboard responder changed after the visual target was selected; no later text was sent.", .focusLost, appName: target.localizedName ?? window.appName)
+                }
+                if !hasPinnedResponder {
+                    pinnedResponder = route.focusedElement
+                    hasPinnedResponder = true
+                } else if !sameVisualResponder(pinnedResponder, route.focusedElement) {
+                    throw visualKeyboardFailure("The keyboard responder changed after an earlier text chunk; no later text was sent. Inspect the app before retrying.", .focusLost, appName: target.localizedName ?? window.appName)
+                }
+            } catch {
+                throw partialBackgroundFailure(error, eventsPosted: posted)
+            }
+            // Keep each down/up pair together. A focus change stops later chunks while preserving the key-up.
+            pair.down.postToPid(target.processIdentifier)
+            if posted == 0 { consumeVisualScreenshot(args) }
+            posted += 1
+            usleep(backgroundKeyMicroseconds)
+            pair.up.postToPid(target.processIdentifier)
+            posted += 1
+        }
+        usleep(backgroundSettleMicroseconds)
+        let name = target.localizedName ?? window.appName
+        let foreground = ForegroundObservation(before: foregroundBefore, after: frontmostFromWorkspace())
+        return ["characters": value.count, "app": name, "window": window.title ?? NSNull(), "background": true,
+                "verified": false, "event_posted": posted > 0]
+            .merging(foreground.fields) { $1 }
+            .merging(["message": "Posted Unicode key events with the captured window number to the process for \(name). Posting does not confirm receipt or that the app applied the text; inspect it before another effect."]) { $1 }
+    }
+
+    private func visualKey(_ keyName: String, code: CGKeyCode, modifiers: [String], flags: CGEventFlags,
+                           args: [String: Any],
+                           expectedRoute: VisualKeyboardExpectation? = nil) throws -> [String: Any] {
+        let (target, window, foregroundBefore, initialResponder) = try visualBackgroundTarget(
+            args, expectedRoute: expectedRoute)
+        guard let characters = visualKeyCharacters(keyName, code: code, flags: flags) else {
+            throw visualKeyboardFailure("Could not translate the key for the current keyboard layout; no key was sent.", .unsupported, appName: target.localizedName ?? window.appName)
+        }
+        let down = try windowBoundVisualEvent(window: window, keyDown: true, characters: characters.characters,
+                                              charactersIgnoringModifiers: characters.charactersIgnoringModifiers,
+                                              keyCode: code, flags: flags)
+        let up = try windowBoundVisualEvent(window: window, keyDown: false, characters: characters.characters,
+                                            charactersIgnoringModifiers: characters.charactersIgnoringModifiers,
+                                            keyCode: code, flags: flags)
+        try cancellation.check()
+        try requireUnlocked()
+        let route = try visualKeyboardRoute(target, window,
+                                            expectedForegroundPID: foregroundBefore.processIdentifier)
+        if let expectedRoute,
+           !sameVisualResponder(expectedRoute.responder, route.focusedElement) {
+            throw visualKeyboardFailure("The keyboard responder changed after the visual target was selected; no key was sent.", .focusLost, appName: target.localizedName ?? window.appName)
+        }
+        if let initialResponder, !sameVisualResponder(initialResponder, route.focusedElement) {
+            throw visualKeyboardFailure("The keyboard responder changed before the key was sent; no key was sent. Inspect the app and capture it again.", .focusLost, appName: target.localizedName ?? window.appName)
+        }
+        let keys = (modifiers + [keyName]).joined(separator: "+")
+        let name = target.localizedName ?? window.appName
+        down.event.postToPid(target.processIdentifier)
+        consumeVisualScreenshot(args)
+        usleep(backgroundKeyMicroseconds)
+        up.event.postToPid(target.processIdentifier)
+        usleep(backgroundSettleMicroseconds)
+        let foreground = ForegroundObservation(before: foregroundBefore, after: frontmostFromWorkspace())
+        return ["keys": keys, "app": name, "window": window.title ?? NSNull(), "background": true,
+                "verified": false, "event_posted": true]
+            .merging(foreground.fields) { $1 }
+            .merging(["message": "Posted a process-targeted attempt for \(keys) to \(name) with the captured window number. Some windows may ignore process-targeted keys. Posting does not confirm receipt or handling; inspect the app before another effect, especially after Enter or Return."]) { $1 }
     }
 
     // Shortcut-like combinations do not need a focused text field, but still require an explicit
@@ -1851,24 +4977,26 @@ private final class MacControlServer: MCPServer {
         return target
     }
 
-    private func backgroundShortcutForegroundNote(original: NSRunningApplication, target: NSRunningApplication) -> String {
+    private func backgroundShortcutForegroundNote(original: NSRunningApplication, target: NSRunningApplication) -> (note: String, evidence: ForegroundObservation) {
         let originalName = original.localizedName ?? "the original foreground app"
-        guard let current = focusedApp() else {
-            return " Could not determine which app is in front after the shortcut attempt; focus was not restored."
+        let current = focusedApp()
+        let evidence = ForegroundObservation(before: original, after: current)
+        guard let current else {
+            return (" Could not determine which app is in front after the shortcut attempt; focus was not restored.", evidence)
         }
         if current.processIdentifier == original.processIdentifier {
-            return " The original foreground app \(originalName) is still in front."
+            return (" The original foreground app \(originalName) is still in front.", evidence)
         }
         let currentName = current.localizedName ?? "another app"
         if current.processIdentifier == target.processIdentifier {
-            return " The target app \(currentName) is now in front; the original foreground app \(originalName) was not restored."
+            return (" The target app \(currentName) is now in front; the original foreground app \(originalName) was not restored.", evidence)
         }
-        return " Foreground changed from \(originalName) to \(currentName); focus was not restored."
+        return (" Foreground changed from \(originalName) to \(currentName); focus was not restored.", evidence)
     }
 
     // The app and its focused text field for background input, checked before anything is sent: the app is named,
     // the Mac is unlocked, and the field takes text and is not a password field.
-    private func backgroundTarget(_ args: [String: Any]) throws -> (NSRunningApplication, BackgroundField) {
+    private func backgroundTarget(_ args: [String: Any]) throws -> (NSRunningApplication, BackgroundField, NSRunningApplication?) {
         guard args["window"] == nil else {
             throw ToolFailure("With background, pass app instead of window; the input goes to app's focused field.")
         }
@@ -1877,34 +5005,146 @@ private final class MacControlServer: MCPServer {
         }
         try requireAccessibility()
         try requireUnlocked()
+        let foregroundBefore = focusedApp()
         let appElement = AXUIElementCreateApplication(target.processIdentifier)
         AXUIElementSetMessagingTimeout(appElement, axMessagingTimeout)
         let name = target.localizedName ?? "The app"
-        guard let element = elementAttribute(appElement, kAXFocusedUIElementAttribute as CFString) else {
-            throw ToolFailure("\(name) reports no focused element, so the input has nowhere to go; no input was sent. Focus a text field first, for example with mac_ax_action focus.", .unsupported)
+        let expectedRef: AXRef?
+        if args["field"] != nil {
+            expectedRef = try resolveRef(args, key: "field", outcome: "no input was sent")
+        } else {
+            expectedRef = nil
+        }
+        let focused = elementAttribute(appElement, kAXFocusedUIElementAttribute as CFString)
+        let element: AXUIElement
+        if let expectedRef {
+            guard expectedRef.pid == target.processIdentifier else {
+                throw ToolFailure("The field ref belongs to another app; no input was sent. Use a current text-field ref from \(name)'s Accessibility tree.", .staleRef)
+            }
+            element = expectedRef.element
+        } else if let focused {
+            element = focused
+        } else {
+            throw visualKeyboardFailure("\(name) reports no focused element, so the AX keyboard path sent no input. A visible custom-drawn input may use the explicit screenshot_id visual path after you click it and verify the current screenshot.", .focusLost, appName: name)
         }
         let role = shortString(attribute(element, kAXRoleAttribute as CFString)) ?? "unknown"
-        guard !isSecure(element, role: role) else {
+        guard let secure = secureState(element, role: role) else {
+            throw ToolFailure("\(name) did not provide a readable AXSubrole for the selected field, so its password status is unknown; no input was sent. Refresh the Accessibility tree and try again.", .appUnresponsive)
+        }
+        guard !secure else {
             throw ToolFailure("\(name)'s focused element is a password field; background input does not type into password fields. No input was sent.", .unsupported)
         }
         guard backgroundTextRoles.contains(role) else {
-            throw ToolFailure("\(name)'s focused element is \(role), not a text field, so background input could do something else; no input was sent. Focus a text field first, for example with mac_ax_action focus.", .unsupported)
+            throw visualKeyboardFailure("\(name)'s focused element is \(role), not a supported AX text field, so the AX keyboard path sent no input. If the intended input is visible but custom-drawn, click it through the screenshot_id visual mouse path, recapture and inspect, then use visual keyboard input.", .unsupported, appName: name)
         }
-        let state = backgroundState(element)
+        if let expectedRef, let focused, !CFEqual(focused, expectedRef.element) {
+            let recovery = backgroundFieldRecovery(expectedRef.element, role: role)
+            throw ToolFailure("The expected field ref is not currently focused in \(name); no input was sent. \(recovery) Retry with the current ref only after it is focused.", .focusLost)
+        } else if let expectedRef, focused == nil {
+            let recovery = backgroundFieldRecovery(expectedRef.element, role: role)
+            throw ToolFailure("\(name) reports no focused element matching the expected field ref; no input was sent. \(recovery) Read the focused element again before retrying.", .focusLost)
+        }
+        var ownerPID: pid_t = 0
+        guard AXUIElementGetPid(element, &ownerPID) == .success, ownerPID == target.processIdentifier else {
+            throw ToolFailure("The selected text field is no longer owned by \(name); no input was sent. Refresh the Accessibility tree and use a current field ref.", .staleRef)
+        }
         let window = elementAttribute(appElement, kAXFocusedWindowAttribute as CFString).flatMap(windowTitle)
-        return (target, BackgroundField(element: element, role: role, value: state.value, selection: state.selection, window: window))
+        let field = BackgroundField(element: element, ref: expectedRef,
+                                    refName: args["field"] as? String, role: role,
+                                    value: nil, selection: nil, window: window)
+        try requireBackgroundField(target, field, sent: 0)
+        let confirmedState = backgroundState(element)
+        return (target, BackgroundField(element: element, ref: expectedRef,
+                                        refName: args["field"] as? String, role: role,
+                                        value: confirmedState.value, selection: confirmedState.selection, window: window), foregroundBefore)
     }
 
-    // The field checked before sending must still have focus; otherwise nothing more is sent.
+    private func backgroundFieldRecovery(_ element: AXUIElement, role: String) -> String {
+        var suggestions: [String] = []
+        let actions = availableActions(element, role: role)
+        if backgroundTextRoles.contains(role), isSettable(element, kAXValueAttribute as CFString) {
+            suggestions.append("If you only need to change its contents, mac_ax_action set_value with this ref can update it directly without keyboard focus.")
+        }
+        if actions.contains("press") {
+            suggestions.append("For keyboard input, use mac_ax_action press only if you know it enters edit mode, then verify this ref is focused.")
+        }
+        if actions.contains("focus") {
+            suggestions.append("mac_ax_action focus is deliberate and may activate the app; use it only if that is acceptable, then verify focus.")
+        }
+        suggestions.append("To send Enter, verify this exact ref is focused first or use an exposed Accessibility submit control.")
+        return suggestions.joined(separator: " ")
+    }
+
+    // Re-check the specific element, owner, role, enabled state, and password status both before posting and
+    // before reading it back. A ref may have expired or the app may reuse its AX element during a request.
+    private func requireBackgroundField(_ target: NSRunningApplication, _ field: BackgroundField, sent: Int) throws {
+        let name = target.localizedName ?? "The app"
+        func fail(_ message: String, _ kind: FailureKind) -> ToolFailure {
+            var failure = ToolFailure(message, kind)
+            if sent > 0 {
+                failure.details["cause_code"] = kind.rawValue
+                failure.details["event_posted"] = true
+                failure.details["events_posted"] = sent
+            }
+            return failure
+        }
+        if let ref = field.ref, !refs.confirmCurrentRun(ref) {
+            throw fail("The expected field ref expired before input or read-back; no more events were sent. Read the Accessibility tree again and check the field.",
+                       sent == 0 ? .staleRef : .outcomeUnknown)
+        }
+        var ownerPID: pid_t = 0
+        guard AXUIElementGetPid(field.element, &ownerPID) == .success, ownerPID == target.processIdentifier else {
+            throw fail("The selected field is no longer owned by \(name); no more events were sent or field text read back. Refresh its Accessibility tree.",
+                       sent == 0 ? .staleRef : .outcomeUnknown)
+        }
+        guard let role = shortString(attribute(field.element, kAXRoleAttribute as CFString)),
+              role == field.role, backgroundTextRoles.contains(role),
+              (attribute(field.element, kAXEnabledAttribute as CFString) as? NSNumber)?.boolValue != false else {
+            throw fail("The selected field in \(name) is no longer an available non-password text field; no more events were sent or field text read back. Refresh its Accessibility tree and inspect the field.",
+                       sent == 0 ? .focusLost : .outcomeUnknown)
+        }
+        guard let secure = secureState(field.element, role: role) else {
+            throw fail("\(name) did not provide a readable AXSubrole for the selected field, so its password status is unknown; no more events were sent or field text read back.",
+                       sent == 0 ? .appUnresponsive : .outcomeUnknown)
+        }
+        guard !secure else {
+            throw fail("The selected field in \(name) is now a password field; no more events were sent or field text read back.",
+                       sent == 0 ? .unsupported : .outcomeUnknown)
+        }
+    }
+
+    // Called directly before each event. Key down/up are posted as one pair after this check, so an Enter or Tab
+    // key that changes focus does not cause its release event to be stranded.
     private func requireBackgroundFocus(_ target: NSRunningApplication, _ field: BackgroundField, sent: Int) throws {
+        try requireBackgroundField(target, field, sent: sent)
+        let name = target.localizedName ?? "The app"
         let appElement = AXUIElementCreateApplication(target.processIdentifier)
         AXUIElementSetMessagingTimeout(appElement, axMessagingTimeout)
         guard let now = elementAttribute(appElement, kAXFocusedUIElementAttribute as CFString), CFEqual(now, field.element) else {
-            let name = target.localizedName ?? "The app"
-            throw ToolFailure(sent == 0 ? "\(name)'s focus moved away from the field; no input was sent."
-                                        : "\(name)'s focus moved away from the field after part of the text was typed; the rest was not sent. Read the field before typing again.",
-                              sent == 0 ? .focusLost : .outcomeUnknown)
+            var failure = ToolFailure(sent == 0 ? "\(name)'s focus moved away from the field; no input was sent."
+                                                : "\(name)'s focus moved away after part of the event sequence was posted; no more events were sent. Read the field before retrying.",
+                                      sent == 0 ? .focusLost : .outcomeUnknown)
+            if sent > 0 {
+                failure.details["cause_code"] = FailureKind.outcomeUnknown.rawValue
+                failure.details["event_posted"] = true
+                failure.details["events_posted"] = sent
+            }
+            throw failure
         }
+    }
+
+    private func partialBackgroundFailure(_ error: Error, eventsPosted: Int) -> ToolFailure {
+        let prior = error as? ToolFailure ?? ToolFailure(String(describing: error), .outcomeUnknown)
+        let description = eventsPosted == 0 ? prior.description :
+            "\(prior.description) Part of the background input event sequence was posted; whether the app accepted it is unknown. Read the field before retrying."
+        var failure = ToolFailure(description, eventsPosted == 0 ? prior.kind : .outcomeUnknown)
+        failure.details = prior.details
+        if eventsPosted > 0 {
+            failure.details["cause_code"] = prior.kind.rawValue
+            failure.details["event_posted"] = true
+            failure.details["events_posted"] = eventsPosted
+        }
+        return failure
     }
 
     private func backgroundState(_ element: AXUIElement) -> (value: String?, selection: CFRange?) {
@@ -1937,57 +5177,345 @@ private final class MacControlServer: MCPServer {
         return cleanCellText(string, limit: limit)
     }
 
-    private func uiTree(_ args: [String: Any]) throws -> [String: Any] {
+    // Chromium/Electron apps sometimes expose almost no AX nodes until these per-process flags are requested.
+    // Keep this opt-in bounded and scoped to the explicitly named running app; any cannotComplete response
+    // stops the sequence so a busy app is not queried repeatedly.
+    private func requestWebAccessibility(_ app: NSRunningApplication) -> WebAccessibilityRequest {
+        let attributes = ["AXManualAccessibility", "AXEnhancedUserInterface"]
+        var flagReports: [String: [String: Any]] = Dictionary(uniqueKeysWithValues: attributes.map {
+            ($0, ["status": "not_attempted", "readback": "unknown"])
+        })
+        var roleReport: [String: Any] = ["status": "not_attempted", "value": NSNull()]
+        var status = "complete"
+        var stoppedBy: String?
+        var unanswered = 0
+        var readErrors = 0
+        let deadline = Date().addingTimeInterval(2.5)
+        let pid = app.processIdentifier
+        let expectedStart = processStartTime(pid)
+        let element = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(element, 0.35)
+
+        func currentRunMatches() -> Bool {
+            guard let expectedStart,
+                  let current = NSRunningApplication(processIdentifier: pid), !current.isTerminated,
+                  current.bundleIdentifier == app.bundleIdentifier,
+                  let currentStart = processStartTime(pid) else { return false }
+            return currentStart.tv_sec == expectedStart.tv_sec && currentStart.tv_usec == expectedStart.tv_usec
+        }
+
+        func stopForTimeout(_ attribute: String) {
+            flagReports[attribute] = ["status": "timed_out", "readback": flagReports[attribute]?["readback"] ?? "unknown"]
+            status = "app_not_answering"
+            stoppedBy = "app_not_answering"
+            unanswered = 1
+        }
+        func stopForPermission(_ attribute: String) {
+            flagReports[attribute] = ["status": "permission_denied", "readback": flagReports[attribute]?["readback"] ?? "unknown"]
+            status = "permission_denied"
+            stoppedBy = "read_error"
+            readErrors = 1
+        }
+        func stopForTimeLimit(_ attribute: String) {
+            if flagReports[attribute]?["status"] as? String == "not_attempted" {
+                flagReports[attribute] = ["status": "not_attempted", "readback": "unknown"]
+            }
+            status = "time_limit"
+            stoppedBy = "time_limit"
+        }
+        func stopForRunChange(_ attribute: String, status flagStatus: String = "failed") {
+            flagReports[attribute] = ["status": flagStatus, "readback": flagReports[attribute]?["readback"] ?? "unknown"]
+            status = "read_error"
+            stoppedBy = "read_error"
+            readErrors = 1
+        }
+
+        for attribute in attributes {
+            guard Date() < deadline else { stopForTimeLimit(attribute); break }
+            guard currentRunMatches() else { stopForRunChange(attribute); break }
+            var currentValue: CFTypeRef?
+            let readError = AXUIElementCopyAttributeValue(element, attribute as CFString, &currentValue)
+            var readback = "unknown"
+            switch readError {
+            case .success:
+                guard let number = currentValue as? NSNumber,
+                      CFGetTypeID(number) == CFBooleanGetTypeID() else {
+                    flagReports[attribute] = ["status": "failed", "readback": "unknown"]
+                    continue
+                }
+                if number.boolValue {
+                    flagReports[attribute] = ["status": "already_enabled", "readback": "enabled"]
+                    continue
+                }
+                readback = "disabled"
+            case .noValue, .attributeUnsupported:
+                break
+            case .cannotComplete:
+                stopForTimeout(attribute)
+                break
+            case .apiDisabled:
+                stopForPermission(attribute)
+                break
+            default:
+                flagReports[attribute] = ["status": "failed", "readback": "unknown"]
+                continue
+            }
+            if stoppedBy != nil { break }
+            flagReports[attribute] = ["status": "not_attempted", "readback": readback]
+            guard Date() < deadline else { stopForTimeLimit(attribute); break }
+            guard currentRunMatches() else { stopForRunChange(attribute); break }
+
+            let setError = AXUIElementSetAttributeValue(element, attribute as CFString, kCFBooleanTrue)
+            switch setError {
+            case .success:
+                flagReports[attribute] = ["status": "accepted", "readback": "unknown"]
+                guard Date() < deadline else { stopForTimeLimit(attribute); break }
+                guard currentRunMatches() else { stopForRunChange(attribute, status: "accepted"); break }
+                var readbackValue: CFTypeRef?
+                let readbackError = AXUIElementCopyAttributeValue(element, attribute as CFString, &readbackValue)
+                switch readbackError {
+                case .success:
+                    var observedReadback = "unknown"
+                    if let number = readbackValue as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
+                        observedReadback = number.boolValue ? "enabled" : "disabled"
+                    }
+                    flagReports[attribute] = ["status": "accepted", "readback": observedReadback]
+                case .noValue, .attributeUnsupported:
+                    flagReports[attribute] = ["status": "accepted", "readback": "unknown"]
+                case .cannotComplete:
+                    flagReports[attribute] = ["status": "accepted", "readback": "unknown"]
+                    status = "app_not_answering"
+                    stoppedBy = "app_not_answering"
+                    unanswered = 1
+                case .apiDisabled:
+                    flagReports[attribute] = ["status": "accepted", "readback": "unknown"]
+                    status = "permission_denied"
+                    stoppedBy = "read_error"
+                    readErrors = 1
+                default:
+                    flagReports[attribute] = ["status": "accepted", "readback": "unknown"]
+                }
+            case .attributeUnsupported, .actionUnsupported, .notImplemented, .illegalArgument, .noValue:
+                flagReports[attribute] = ["status": "unsupported", "readback": readback]
+            case .cannotComplete:
+                stopForTimeout(attribute)
+            case .apiDisabled:
+                stopForPermission(attribute)
+            case .invalidUIElement:
+                flagReports[attribute] = ["status": "failed", "readback": readback]
+                status = "read_error"
+                stoppedBy = "read_error"
+                readErrors = 1
+            default:
+                flagReports[attribute] = ["status": "failed", "readback": readback]
+            }
+            if stoppedBy != nil { break }
+        }
+
+        if stoppedBy == nil {
+            guard Date() < deadline else {
+                status = "time_limit"
+                stoppedBy = "time_limit"
+                return (["status": status,
+                         "AXManualAccessibility": flagReports[attributes[0]]!,
+                         "AXEnhancedUserInterface": flagReports[attributes[1]]!,
+                         "AXRole": roleReport], stoppedBy, unanswered, readErrors)
+            }
+            guard currentRunMatches() else {
+                status = "read_error"
+                stoppedBy = "read_error"
+                readErrors = 1
+                roleReport = ["status": "failed", "value": NSNull()]
+                let report: [String: Any] = ["status": status,
+                                             "AXManualAccessibility": flagReports[attributes[0]]!,
+                                             "AXEnhancedUserInterface": flagReports[attributes[1]]!,
+                                             "AXRole": roleReport]
+                return (report, stoppedBy, unanswered, readErrors)
+            }
+            var roleValue: CFTypeRef?
+            let roleError = AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleValue)
+            switch roleError {
+            case .success:
+                if let role = shortString(roleValue, limit: 100), !role.isEmpty {
+                    roleReport = ["status": "read", "value": role]
+                } else {
+                    roleReport = ["status": "failed", "value": NSNull()]
+                }
+            case .noValue, .attributeUnsupported:
+                roleReport = ["status": "unsupported", "value": NSNull()]
+            case .cannotComplete:
+                roleReport = ["status": "timed_out", "value": NSNull()]
+                status = "app_not_answering"
+                stoppedBy = "app_not_answering"
+                unanswered = 1
+            case .apiDisabled:
+                roleReport = ["status": "permission_denied", "value": NSNull()]
+                status = "permission_denied"
+                stoppedBy = "read_error"
+                readErrors = 1
+            default:
+                roleReport = ["status": "failed", "value": NSNull()]
+            }
+        }
+
+        let report: [String: Any] = ["status": status,
+                                     "AXManualAccessibility": flagReports[attributes[0]]!,
+                                     "AXEnhancedUserInterface": flagReports[attributes[1]]!,
+                                     "AXRole": roleReport]
+        return (report, stoppedBy, unanswered, readErrors)
+    }
+
+    private func prepareWebAccessibility(_ args: [String: Any]) throws -> [String: Any] {
+        let allowed = Set(["app", "max_depth"])
+        let unknown = Set(args.keys).subtracting(allowed)
+        guard unknown.isEmpty else {
+            throw ToolFailure("mac_prepare_web_accessibility does not take \(unknown.sorted().joined(separator: ", ")).")
+        }
+        guard let appName = (args["app"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !appName.isEmpty else {
+            throw ToolFailure("app must be a non-empty app name or bundle ID.")
+        }
+        let depth: Double
+        if let rawDepth = args["max_depth"] {
+            guard let number = rawDepth as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else {
+                throw ToolFailure("max_depth must be 0 to \(treeDepthLimit).")
+            }
+            depth = number.doubleValue
+        } else {
+            depth = Double(treeDefaultDepth)
+        }
+        guard depth.isFinite, depth.rounded() == depth, depth >= 0, depth <= Double(treeDepthLimit) else {
+            throw ToolFailure("max_depth must be 0 to \(treeDepthLimit).")
+        }
+
+        // appToRead resolves the required running target and checks Accessibility trust before any write.
+        let app = try appToRead(args)
+        try requireUnlocked()
+        try requireCurtainOff("web Accessibility setup")
+        let report = requestWebAccessibility(app)
+        return try uiTree(args, appOverride: app, webAccessibility: report)
+    }
+
+    private func uiTree(_ args: [String: Any], appOverride: NSRunningApplication? = nil,
+                        webAccessibility: WebAccessibilityRequest? = nil) throws -> [String: Any] {
+        guard args["enable_web_accessibility"] == nil else {
+            throw ToolFailure("mac_ui_tree does not take enable_web_accessibility; use mac_prepare_web_accessibility with a named app.")
+        }
         let depth = try args["max_depth"].map { _ in try number(args, "max_depth") } ?? Double(treeDefaultDepth)
         guard depth.rounded() == depth, depth >= 0, depth <= Double(treeDepthLimit) else { throw ToolFailure("max_depth must be 0 to \(treeDepthLimit).") }
+        let childrenOffset: Int?
+        if let rawOffset = args["children_offset"] {
+            guard args["root"] != nil else { throw ToolFailure("children_offset requires root.") }
+            guard let offsetNumber = rawOffset as? NSNumber, CFGetTypeID(offsetNumber) != CFBooleanGetTypeID() else {
+                throw ToolFailure("children_offset must be an integer from 0 to 1000000.")
+            }
+            let value = try number(args, "children_offset")
+            guard value.rounded() == value, value >= 0, value <= 1_000_000 else {
+                throw ToolFailure("children_offset must be an integer from 0 to 1000000.")
+            }
+            guard args["max_depth"] == nil || depth == 1 else {
+                throw ToolFailure("A paginated read is shallow and requires max_depth 1; follow a child ref as root to read deeper.")
+            }
+            childrenOffset = Int(value)
+        } else {
+            childrenOffset = nil
+        }
         var budget = TreeBudget(remaining: treeElementLimit, deadline: Date().addingTimeInterval(treeTimeLimit))
         guard args["root"] != nil else {
-            let app = try appToRead(args)
+            let app: NSRunningApplication
+            if let appOverride { app = appOverride } else { app = try appToRead(args) }
             let pid = app.processIdentifier
+            if let webAccessibility, let stoppedBy = webAccessibility.stoppedBy {
+                budget.observed = 1
+                budget.unanswered = webAccessibility.unanswered
+                budget.readErrors = webAccessibility.readErrors
+                budget.stopped = stoppedBy == "read_error" ? nil : stoppedBy
+                var result: [String: Any] = ["app": app.localizedName ?? "Unknown", "bundle_id": app.bundleIdentifier ?? "",
+                                             "snapshot": NSNull(), "focused": NSNull(),
+                                             "tree": ["role": "AXApplication", "unanswered": webAccessibility.unanswered > 0],
+                                             "message": stoppedBy == "app_not_answering"
+                                                ? "The opted-in Accessibility setup timed out. No tree snapshot or further Accessibility reads were requested."
+                                                : stoppedBy == "time_limit"
+                                                    ? "The opted-in Accessibility setup reached its time limit. No tree snapshot was read."
+                                                    : "The opted-in Accessibility setup could not safely continue. No tree snapshot or further Accessibility reads were requested.",
+                                             "web_accessibility": webAccessibility.report]
+                result.merge(treeStatus(budget)) { $1 }
+                if stoppedBy == "app_not_answering" { result["visual_recovery"] = visualRecoverySteps(app.localizedName ?? "Unknown") }
+                return result
+            }
             let owner = refs.owner(pid)
             let appElement = AXUIElementCreateApplication(pid)
             // Elements obtained through the app element use its timeout, so a hung app cannot stall the tree.
             AXUIElementSetMessagingTimeout(appElement, axMessagingTimeout)
-            // An app that does not answer for its focused window is busy, so nothing more is asked of it.
-            var windowValue: CFTypeRef?
-            if timedOut({ AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &windowValue) }).timedOut {
+            let discovery = discoverWindows(appElement)
+            if discovery.stoppedBy == "app_not_answering" {
                 budget.observed = 1
                 budget.unanswered = 1
                 budget.stopped = "app_not_answering"
-                return ["app": app.localizedName ?? "Unknown", "bundle_id": app.bundleIdentifier ?? "",
-                        "snapshot": owner?.snapshot ?? NSNull(), "focused": NSNull(),
-                        "tree": ["role": "AXApplication", "unanswered": true]].merging(treeStatus(budget)) { $1 }
+                var result: [String: Any] = ["app": app.localizedName ?? "Unknown", "bundle_id": app.bundleIdentifier ?? "",
+                                             "snapshot": owner?.snapshot ?? NSNull(), "focused": NSNull(),
+                                             "tree": ["role": "AXApplication", "unanswered": true],
+                                             "message": "Window discovery stopped because the app did not answer. No further Accessibility reads were sent; inspect a fresh background screenshot before deciding what to do next."]
+                if let webAccessibility { result["web_accessibility"] = webAccessibility.report }
+                result.merge(treeStatus(budget)) { $1 }
+                result["visual_recovery"] = visualRecoverySteps(app.localizedName ?? "Unknown")
+                return result
             }
-            let focusedWindow = windowValue.flatMap { CFGetTypeID($0) == AXUIElementGetTypeID() ? ($0 as! AXUIElement) : nil }
-            let root = focusedWindow ?? elementAttribute(appElement, kAXMainWindowAttribute as CFString) ?? appElement
+            let root = discovery.windows.first ?? appElement
             let tree = describeElement(root, depth: Int(depth), budget: &budget, owner: owner)
             // The focused element has its own small allowance, but not past the time limit.
             var focusBudget = TreeBudget(remaining: 20, deadline: budget.deadline)
-            let focused = budget.stopped == "time_limit" || budget.unanswered > 0 ? nil : elementAttribute(appElement, kAXFocusedUIElementAttribute as CFString).map {
-                describeElement($0, depth: 1, budget: &focusBudget, owner: owner)
-            }
+            let focusedRead = budget.stopped == "time_limit" || budget.unanswered > 0
+                ? (nil, AXWindowReadStatus.appNotAnswering)
+                : readWindowElement(appElement, kAXFocusedUIElementAttribute as String)
+            let focused = focusedRead.0.map { describeElement($0, depth: 1, budget: &focusBudget, owner: owner) }
+            if focusedRead.1 == .appNotAnswering { focusBudget.unanswered += 1 }
+            if focusedRead.1 == .readError { focusBudget.readErrors += 1 }
             budget.unanswered += focusBudget.unanswered
+            budget.readErrors += focusBudget.readErrors
             if budget.stopped == nil, let stopped = focusBudget.stopped, stopped != "element_limit" { budget.stopped = stopped }
-            return ["app": app.localizedName ?? "Unknown", "bundle_id": app.bundleIdentifier ?? "",
-                    "snapshot": owner?.snapshot ?? NSNull(),
-                    "focused": focused ?? NSNull(), "tree": tree].merging(treeStatus(budget)) { $1 }
+            if budget.stopped == nil, let stopped = discovery.stoppedBy { budget.stopped = stopped }
+            var result: [String: Any] = ["app": app.localizedName ?? "Unknown", "bundle_id": app.bundleIdentifier ?? "",
+                                         "snapshot": owner?.snapshot ?? NSNull(), "focused": focused ?? NSNull(), "tree": tree]
+            if let webAccessibility { result["web_accessibility"] = webAccessibility.report }
+            if discovery.windows.isEmpty {
+                result["message"] = discovery.stoppedBy == nil
+                    ? "The app reports no Accessibility windows. It may be windowless; use mac_list_apps to confirm it is running, or read the app tree below this ref if one is available."
+                    : "Window discovery could not be completed (stopped_by: \(discovery.stoppedBy!)); do not treat the missing window as proof that the app is windowless. Check mac_window list and retry."
+            }
+            var output = result.merging(treeStatus(budget)) { $1 }
+            if let stoppedBy = output["stopped_by"] as? String,
+               ["app_not_answering", "read_error"].contains(stoppedBy) {
+                output["visual_recovery"] = visualRecoverySteps(app.localizedName ?? "Unknown")
+            }
+            return output
         }
         // Reading below a ref keeps the app's refs, so the agent can map a large window first and then open
         // one part of it.
         let ref = try resolveRef(args, key: "root", outcome: "nothing was read")
         let app = NSRunningApplication(processIdentifier: ref.pid)
         let owner = refs.owner(ref.pid)
-        let tree = describeElement(ref.element, depth: Int(depth), budget: &budget, owner: owner)
-        return ["app": app?.localizedName ?? "Unknown", "bundle_id": app?.bundleIdentifier ?? "",
-                "snapshot": owner?.snapshot ?? NSNull(),
-                "root": args["root"] ?? NSNull(), "tree": tree].merging(treeStatus(budget)) { $1 }
+        let tree = describeElement(ref.element, depth: childrenOffset == nil ? Int(depth) : 1, budget: &budget,
+                                  owner: owner, childPageOffset: childrenOffset)
+        var result: [String: Any] = ["app": app?.localizedName ?? "Unknown", "bundle_id": app?.bundleIdentifier ?? "",
+                                     "snapshot": owner?.snapshot ?? NSNull(), "root": args["root"] ?? NSNull(), "tree": tree]
+        if let childrenOffset {
+            result["children_offset"] = childrenOffset
+            result["next_offset"] = tree["next_offset"] ?? NSNull()
+        }
+        var output = result.merging(treeStatus(budget)) { $1 }
+        if let stoppedBy = output["stopped_by"] as? String,
+           ["app_not_answering", "read_error"].contains(stoppedBy) {
+            output["visual_recovery"] = visualRecoverySteps(app?.localizedName ?? "Unknown")
+        }
+        return output
     }
 
     // complete is false when the read stopped early or the app did not answer for some elements; elements
     // left out only because of max_depth do not count.
     private func treeStatus(_ budget: TreeBudget) -> [String: Any] {
-        ["complete": budget.stopped == nil && budget.unanswered == 0, "truncated": budget.stopped != nil,
-         "stopped_by": budget.stopped ?? NSNull(), "elements_read": budget.observed, "unanswered": budget.unanswered]
+        let stoppedBy = budget.stopped ?? (budget.readErrors > 0 ? "read_error" : nil)
+        return ["complete": stoppedBy == nil && budget.unanswered == 0, "truncated": stoppedBy != nil,
+                "stopped_by": stoppedBy ?? NSNull(), "elements_read": budget.observed, "unanswered": budget.unanswered]
     }
 
     // The app named by app, otherwise the frontmost app. A stale NSWorkspace answer is acceptable here
@@ -2002,7 +5530,7 @@ private final class MacControlServer: MCPServer {
     }
 
     private func describeElement(_ element: AXUIElement, depth: Int, budget: inout TreeBudget, owner: AXOwner?,
-                                 alwaysRef: Bool = false) -> [String: Any] {
+                                 alwaysRef: Bool = false, childPageOffset: Int? = nil) -> [String: Any] {
         budget.remaining -= 1
         budget.observed += 1
         // Elements do not reliably take the timeout of the app element they came from.
@@ -2014,6 +5542,7 @@ private final class MacControlServer: MCPServer {
             var value: CFTypeRef?
             let call = timedOut { AXUIElementCopyAttributeValue(element, name as CFString, &value) }
             if call.timedOut { answered = false }
+            else if call.error != .success && call.error != .noValue && call.error != .attributeUnsupported { budget.readErrors += 1 }
             return call.error == .success ? value : nil
         }
         let role = shortString(read(kAXRoleAttribute)) ?? "unknown"
@@ -2025,6 +5554,7 @@ private final class MacControlServer: MCPServer {
         var subroleValue: CFTypeRef?
         let subrole = answered ? timedOut { AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subroleValue) } : (.cannotComplete, false)
         if subrole.timedOut { answered = false }
+        else if subrole.error != .success && subrole.error != .noValue && subrole.error != .attributeUnsupported { budget.readErrors += 1 }
         let subroleKnown = subrole.error == .success || subrole.error == .noValue || subrole.error == .attributeUnsupported
         if answered, role != "unknown", subroleKnown, role != "AXSecureTextField",
            shortString(subrole.error == .success ? subroleValue : nil) != "AXSecureTextField",
@@ -2043,30 +5573,69 @@ private final class MacControlServer: MCPServer {
         let counted = timedOut { AXUIElementGetAttributeValueCount(element, kAXChildrenAttribute as CFString, &count) }
         switch counted.error {
         case .success where count > 0:
-            hidden = count
+            hidden = max(0, count - CFIndex(childPageOffset ?? 0))
             // The budget is only spent on an element that has children, so a whole tree that ends exactly at
             // the limit is still complete.
             guard depth > 0, budget.allows() else { break }
-            var childrenValue: CFTypeRef?
-            let copied = timedOut { AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenValue) }
-            guard copied.error == .success, let children = childrenValue as? [AXUIElement] else {
+            let children: [AXUIElement]
+            let pageSize: Int?
+            let copied: (error: AXError, timedOut: Bool)?
+            if let childPageOffset {
+                let limit = min(treeDirectChildPageLimit, max(0, budget.remaining))
+                let page = AXWindowDiscovery.pageRange(totalCount: Int(count), offset: childPageOffset, limit: limit)
+                pageSize = page.count
+                if page.count == 0 {
+                    children = []
+                    copied = nil
+                } else {
+                    var values: CFArray?
+                    let read = timedOut {
+                        AXUIElementCopyAttributeValues(element, kAXChildrenAttribute as CFString,
+                                                        CFIndex(page.offset), CFIndex(page.count), &values)
+                    }
+                    copied = read
+                    children = read.error == .success ? (values as? [AXUIElement] ?? []) : []
+                }
+            } else {
+                pageSize = nil
+                var values: CFTypeRef?
+                let read = timedOut { AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &values) }
+                copied = read
+                children = read.error == .success ? (values as? [AXUIElement] ?? []) : []
+            }
+            if let copied, copied.error != .success {
                 if copied.timedOut {
                     budget.unanswered += 1
                     result["unanswered"] = true
+                } else {
+                    budget.readErrors += 1
                 }
                 break
             }
+            if let pageSize, children.count < pageSize,
+               AXWindowDiscovery.pageRange(totalCount: Int(count), offset: childPageOffset ?? 0,
+                                           limit: children.count).remaining > 0 { budget.readErrors += 1 }
             var entries: [[String: Any]] = []
             for child in children {
                 guard budget.allows() else { break }
-                entries.append(describeElement(child, depth: depth - 1, budget: &budget, owner: owner))
+                entries.append(describeElement(child, depth: childPageOffset == nil ? depth - 1 : 0,
+                                               budget: &budget, owner: owner, alwaysRef: childPageOffset != nil))
             }
             result["children"] = entries
-            hidden = CFIndex(children.count - entries.count)
+            if let childPageOffset {
+                let page = AXWindowDiscovery.pageRange(totalCount: Int(count), offset: childPageOffset, limit: entries.count)
+                hidden = CFIndex(page.remaining)
+                result["children_offset"] = childPageOffset
+                result["next_offset"] = page.nextOffset ?? NSNull()
+            } else {
+                hidden = CFIndex(max(0, children.count - entries.count))
+            }
         case .cannotComplete where counted.timedOut:
             budget.unanswered += 1
             result["unanswered"] = true
-        default: break
+        case .success, .noValue, .attributeUnsupported: break
+        case .cannotComplete: budget.readErrors += 1
+        default: budget.readErrors += 1
         }
         if hidden > 0 { result["more_children"] = hidden }
         // The ref is given after the children are read, since only then is it known whether some were left out.
@@ -2147,49 +5716,64 @@ private final class MacControlServer: MCPServer {
         return SearchQuery(role: role, text: text, exact: args["exact"] as? Bool ?? false)
     }
 
-    private func matches(_ element: AXUIElement, role: String, _ query: SearchQuery) -> Bool {
+    private func matches(_ element: AXUIElement, role: String, _ query: SearchQuery) -> (matched: Bool, readable: Bool, answered: Bool) {
         // AXButton and button name the same role.
         if let wanted = query.role, role.caseInsensitiveCompare(wanted) != .orderedSame,
            role.caseInsensitiveCompare("AX" + wanted) != .orderedSame {
-            return false
+            return (false, true, true)
         }
-        guard let text = query.text else { return true }
+        guard let text = query.text else { return (true, true, true) }
         var fields = [kAXTitleAttribute, kAXDescriptionAttribute]
         if !isSecure(element, role: role) { fields.append(kAXValueAttribute) }
-        return fields.contains { name in
-            let raw = attribute(element, name as CFString)
-            guard let field = raw as? String ?? (raw as? NSNumber)?.stringValue else { return false }
+        var readable = true
+        for name in fields {
+            let fieldRead = searchAttribute(element, name as String)
+            readable = readable && fieldRead.readable
+            guard fieldRead.answered else { return (false, false, false) }
+            let raw = fieldRead.value
+            guard let field = raw as? String ?? (raw as? NSNumber)?.stringValue else { continue }
             let options: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
-            return query.exact ? field.compare(text, options: options) == .orderedSame : field.range(of: text, options: options) != nil
+            let match = query.exact ? field.compare(text, options: options) == .orderedSame : field.range(of: text, options: options) != nil
+            if match { return (true, readable, true) }
         }
+        return (false, readable, true)
     }
 
-    // The roots to search: the ref's element, the app's menu bar, or every window of the app with the focused
-    // one first. nil when the app did not answer or its menu bar could not be read, so the search stops there.
-    private func searchRoots(_ pid: pid_t, root: AXRef?, menuBar: Bool) -> [AXUIElement]? {
-        if let root { return [root.element] }
+    private struct SearchRootReading {
+        let elements: [AXUIElement]
+        let stoppedBy: String?
+    }
+
+    // The roots to search: the ref's element, the app's menu bar, or verified windows plus role-confirmed
+    // nonwindow AXWindows roots. A windowless app also gets its app root. Errors keep the result incomplete.
+    private func searchRoots(_ pid: pid_t, root: AXRef?, menuBar: Bool) -> SearchRootReading {
+        if let root { return SearchRootReading(elements: [root.element], stoppedBy: nil) }
         let appElement = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appElement, axMessagingTimeout)
         if menuBar {
             var bar: CFTypeRef?
-            // Only an app that has no menu bar gives an empty search; any other failure leaves the search
-            // incomplete, so mac_wait cannot report a menu item as gone when the menu bar could not be read.
-            switch AXUIElementCopyAttributeValue(appElement, kAXMenuBarAttribute as CFString, &bar) {
-            case .success: return bar.flatMap { CFGetTypeID($0) == AXUIElementGetTypeID() ? [$0 as! AXUIElement] : nil } ?? []
-            case .noValue, .attributeUnsupported: return []
-            default: return nil
+            let call = timedOut { AXUIElementCopyAttributeValue(appElement, kAXMenuBarAttribute as CFString, &bar) }
+            switch call.error {
+            case .success:
+                guard let bar, CFGetTypeID(bar) == AXUIElementGetTypeID() else {
+                    return SearchRootReading(elements: [], stoppedBy: "read_error")
+                }
+                return SearchRootReading(elements: [bar as! AXUIElement], stoppedBy: nil)
+            case .noValue, .attributeUnsupported:
+                return SearchRootReading(elements: [], stoppedBy: nil)
+            case .cannotComplete:
+                return SearchRootReading(elements: [], stoppedBy: call.timedOut ? "app_not_answering" : "read_error")
+            default:
+                return SearchRootReading(elements: [], stoppedBy: "read_error")
             }
         }
-        var focused: CFTypeRef?
-        if timedOut({ AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &focused) }).timedOut { return nil }
-        var roots: [AXUIElement] = focused.flatMap { CFGetTypeID($0) == AXUIElementGetTypeID() ? [$0 as! AXUIElement] : nil } ?? []
-        var windows: CFTypeRef?
-        if timedOut({ AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windows) }).timedOut { return nil }
-        for window in windows as? [AXUIElement] ?? []
-        where !roots.contains(where: { CFEqual($0, window) }) {
-            roots.append(window)
+        let discovery = discoverWindows(appElement)
+        if discovery.windows.isEmpty, discovery.stoppedBy != "app_not_answering" {
+            // Keep a windowless app readable like mac_ui_tree does, while retaining any role-confirmed AXWindows
+            // roots such as Finder's desktop surface. Discovery errors stay attached, so wait-absent stays partial.
+            return SearchRootReading(elements: discovery.searchRoots + [appElement], stoppedBy: discovery.stoppedBy)
         }
-        return roots.isEmpty ? [appElement] : roots
+        return SearchRootReading(elements: discovery.searchRoots, stoppedBy: discovery.stoppedBy)
     }
 
     // Reads an attribute the search depends on. nil with readable true means the element simply has none;
@@ -2207,7 +5791,7 @@ private final class MacControlServer: MCPServer {
     private struct SearchResult {
         var found: [AXUIElement] = []
         var complete = true
-        // "element_limit", "time_limit", or "app_not_answering" when the search stopped early.
+        // "element_limit", "time_limit", "match_limit", "read_error", or "app_not_answering" when search stopped early.
         var stoppedBy: String?
     }
 
@@ -2221,8 +5805,10 @@ private final class MacControlServer: MCPServer {
             result.stoppedBy = reason
             return result
         }
-        guard let roots = searchRoots(scope.pid, root: scope.root, menuBar: scope.menuBar) else { return stop("app_not_answering") }
-        var stack = roots.reversed().map { ($0, 0) }
+        let rootRead = searchRoots(scope.pid, root: scope.root, menuBar: scope.menuBar)
+        if rootRead.stoppedBy == "app_not_answering" { return stop("app_not_answering") }
+        if let issue = rootRead.stoppedBy { result.complete = false; result.stoppedBy = issue }
+        var stack = rootRead.elements.reversed().map { ($0, 0) }
         var visited = 0
         // Some apps list an element among its own descendants, such as Calculator giving its application element
         // as a window, so elements already searched are skipped instead of searched again until the limit.
@@ -2240,15 +5826,37 @@ private final class MacControlServer: MCPServer {
             guard role.answered else { return stop("app_not_answering") }
             let childList = searchAttribute(element, kAXChildrenAttribute)
             guard childList.answered else { return stop("app_not_answering") }
-            if !role.readable || !childList.readable { result.complete = false }
-            if let role = role.value as? String, matches(element, role: role, query) {
-                result.found.append(element)
-                if result.found.count >= limit {
-                    result.complete = result.complete && stack.isEmpty
-                    return result
+            if !role.readable || !childList.readable {
+                result.complete = false
+                result.stoppedBy = result.stoppedBy ?? "read_error"
+            }
+            let roleName = role.value as? String
+            let children = childList.value as? [AXUIElement]
+            if (role.value != nil && roleName == nil) || (childList.value != nil && children == nil) {
+                result.complete = false
+                result.stoppedBy = result.stoppedBy ?? "read_error"
+            }
+            if let roleName {
+                let match = matches(element, role: roleName, query)
+                if !match.readable {
+                    result.complete = false
+                    result.stoppedBy = result.stoppedBy ?? "read_error"
+                }
+                if !match.answered { return stop("app_not_answering") }
+                if match.matched {
+                    result.found.append(element)
+                    if result.found.count >= limit {
+                        let currentHasChildren = children.map { !$0.isEmpty } ?? (childList.value == nil && childList.readable ? false : true)
+                        if AXWindowDiscovery.searchLimitHasUnvisitedElements(hasQueuedElements: !stack.isEmpty,
+                                                                             currentHasChildren: currentHasChildren) {
+                            result.complete = false
+                            result.stoppedBy = result.stoppedBy ?? "match_limit"
+                        }
+                        return result
+                    }
                 }
             }
-            guard let children = childList.value as? [AXUIElement], !children.isEmpty else { continue }
+            guard let children, !children.isEmpty else { continue }
             if depth >= searchDepthLimit {
                 result.complete = false
                 continue
@@ -2300,7 +5908,16 @@ private final class MacControlServer: MCPServer {
         var output: [String: Any] = ["app": scope.app?.localizedName ?? "Unknown", "snapshot": refs.snapshot(of: scope.pid) ?? NSNull(),
                                      "matches": matches, "complete": result.complete, "stopped_by": result.stoppedBy ?? NSNull()]
         if result.stoppedBy == "app_not_answering" {
-            output["message"] = "\(scope.app?.localizedName ?? "The app") stopped answering Accessibility requests, so the search ended early. It may be busy; try again shortly."
+            output["message"] = "\(scope.app?.localizedName ?? "The app") stopped answering Accessibility requests, so the search ended early. It may be busy; do not treat a missing match as absent."
+            output["visual_recovery"] = visualRecoverySteps(scope.app?.localizedName ?? "Unknown")
+        } else if result.stoppedBy == "read_error" {
+            output["message"] = "An Accessibility query failed during window discovery or tree search. The results are partial; a missing match is not confirmed absent."
+            output["visual_recovery"] = visualRecoverySteps(scope.app?.localizedName ?? "Unknown")
+        } else if matches.isEmpty {
+            output["message"] = result.complete
+                ? "The Accessibility search completed without a matching element. If the intended control is visible, it may be custom-drawn or outside the searched scope; inspect a fresh background screenshot."
+                : "The partial Accessibility search returned no match, which does not prove the visible control is absent; inspect a fresh background screenshot."
+            output["visual_recovery"] = visualRecoverySteps(scope.app?.localizedName ?? "Unknown")
         }
         return output
     }
@@ -2322,8 +5939,9 @@ private final class MacControlServer: MCPServer {
         return ["x": rect.origin.x, "y": rect.origin.y, "width": rect.width, "height": rect.height]
     }
 
-    private func describeWindow(_ element: AXUIElement, app: NSRunningApplication, appElement: AXUIElement) -> [String: Any] {
-        let focused = elementAttribute(appElement, kAXFocusedWindowAttribute as CFString)
+    private func describeWindow(_ element: AXUIElement, app: NSRunningApplication, appElement: AXUIElement,
+                                focusedWindow: AXUIElement? = nil, focusWasRead: Bool = false) -> [String: Any] {
+        let focused = focusWasRead ? focusedWindow : elementAttribute(appElement, kAXFocusedWindowAttribute as CFString)
         var result: [String: Any] = [
             "app": app.localizedName ?? "Unknown", "bundle_id": app.bundleIdentifier ?? "",
             "title": shortString(attribute(element, kAXTitleAttribute as CFString)) ?? "",
@@ -2336,6 +5954,64 @@ private final class MacControlServer: MCPServer {
             result["ref"] = refs.ref(for: element, role: kAXWindowRole, owner: owner)
         }
         return result
+    }
+
+    private func readWindowAttribute(_ element: AXUIElement, _ attribute: String) -> (CFTypeRef?, AXWindowReadStatus) {
+        var value: CFTypeRef?
+        AXUIElementSetMessagingTimeout(element, axMessagingTimeout)
+        let call = timedOut { AXUIElementCopyAttributeValue(element, attribute as CFString, &value) }
+        switch call.error {
+        case .success: return (value, .success)
+        case .noValue: return (nil, .noValue)
+        case .attributeUnsupported: return (nil, .unsupported)
+        case .cannotComplete: return (nil, call.timedOut ? .appNotAnswering : .readError)
+        default: return (nil, .readError)
+        }
+    }
+
+    private func describeWindowForList(_ element: AXUIElement, app: NSRunningApplication,
+                                       focusedWindow: AXUIElement?) -> (window: [String: Any], stoppedBy: String?) {
+        var statuses: [AXWindowReadStatus] = []
+        var answered = true
+        func read(_ attribute: String) -> CFTypeRef? {
+            guard answered else { return nil }
+            let result = readWindowAttribute(element, attribute)
+            statuses.append(result.1)
+            if result.1 == .readError || result.1 == .appNotAnswering { answered = false }
+            return result.0
+        }
+        let title = shortString(read(kAXTitleAttribute)) ?? ""
+        let position = read(kAXPositionAttribute)
+        let size = read(kAXSizeAttribute)
+        var frameValue: CGRect?
+        if let position, let size, CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID() {
+            var origin = CGPoint.zero
+            var extent = CGSize.zero
+            if AXValueGetValue(position as! AXValue, .cgPoint, &origin), AXValueGetValue(size as! AXValue, .cgSize, &extent) {
+                frameValue = CGRect(origin: origin, size: extent)
+            } else {
+                statuses.append(.readError)
+            }
+        } else if position != nil || size != nil {
+            statuses.append(.readError)
+        }
+        let minimizedValue = read(kAXMinimizedAttribute)
+        let mainValue = read(kAXMainAttribute)
+        func boolValue(_ value: CFTypeRef?) -> Bool? {
+            if let flag = value as? Bool { return flag }
+            guard let number = value as? NSNumber, number.intValue == 0 || number.intValue == 1 else { return nil }
+            return number.intValue == 1
+        }
+        var result: [String: Any] = [
+            "app": app.localizedName ?? "Unknown", "bundle_id": app.bundleIdentifier ?? "",
+            "title": title, "frame": frameJSON(frameValue),
+            "minimized": boolValue(minimizedValue) ?? false, "main": boolValue(mainValue) ?? false,
+            "focused": focusedWindow.map { CFEqual($0, element) } ?? false
+        ]
+        if let owner = refs.owner(app.processIdentifier) {
+            result["ref"] = refs.ref(for: element, role: kAXWindowRole, owner: owner)
+        }
+        return (result, AXWindowDiscovery.stoppedBy(statuses))
     }
 
     private func window(_ args: [String: Any]) throws -> [String: Any] {
@@ -2367,14 +6043,49 @@ private final class MacControlServer: MCPServer {
             }
             try requireAccessibility()
             var windows: [[String: Any]] = []
-            for app in apps where windows.count < 100 {
+            var failedApps: [[String: Any]] = []
+            var truncated = false
+            appLoop: for app in apps {
                 let appElement = AXUIElementCreateApplication(app.processIdentifier)
-                AXUIElementSetMessagingTimeout(appElement, axMessagingTimeout)
-                for element in attribute(appElement, kAXWindowsAttribute as CFString) as? [AXUIElement] ?? [] where windows.count < 100 {
-                    windows.append(describeWindow(element, app: app, appElement: appElement))
+                let reading = discoverWindows(appElement)
+                var appStoppedBy = reading.stoppedBy
+                guard appStoppedBy != "app_not_answering" else {
+                    failedApps.append(["app": app.localizedName ?? "Unknown", "bundle_id": app.bundleIdentifier ?? "", "stopped_by": appStoppedBy!])
+                    continue
                 }
+                for element in reading.windows {
+                    if AXWindowDiscovery.hasExceededLimit(observedCount: windows.count + 1, limit: 100) {
+                        truncated = true
+                        break
+                    }
+                    let described = describeWindowForList(element, app: app, focusedWindow: reading.focused)
+                    windows.append(described.window)
+                    if let issue = described.stoppedBy {
+                        appStoppedBy = AXWindowDiscovery.stoppedBy([appStoppedBy == "app_not_answering" || issue == "app_not_answering" ? .appNotAnswering : .readError])
+                    }
+                    if described.stoppedBy == "app_not_answering" { break }
+                }
+                if let appStoppedBy {
+                    failedApps.append(["app": app.localizedName ?? "Unknown", "bundle_id": app.bundleIdentifier ?? "", "stopped_by": appStoppedBy])
+                }
+                if truncated { break appLoop }
             }
-            return ["windows": windows, "truncated": windows.count >= 100]
+            let stoppedBy = truncated ? "limit" : AXWindowDiscovery.stoppedBy(failedApps.compactMap {
+                ($0["stopped_by"] as? String) == "app_not_answering" ? .appNotAnswering : .readError
+            })
+            let complete = failedApps.isEmpty && !truncated
+            let message: String
+            if truncated {
+                message = "The window list reached its 100-window limit; call mac_window with app to read one app at a time."
+            } else if !failedApps.isEmpty {
+                message = "Window discovery is partial: " + failedApps.map { "\($0["app"] as? String ?? "Unknown") stopped_by \($0["stopped_by"] as? String ?? "read_error")" }.joined(separator: "; ") + "."
+            } else if windows.isEmpty {
+                message = "No Accessibility windows were reported. Use mac_list_apps to confirm the process is running; a running GUI app may be windowless."
+            } else {
+                message = "Listed \(windows.count) Accessibility windows."
+            }
+            return ["windows": windows, "truncated": truncated, "complete": complete,
+                    "stopped_by": stoppedBy ?? NSNull(), "failed_apps": failedApps, "message": message]
         }
         guard args["window"] != nil || args["app"] != nil else {
             throw ToolFailure("Give window, a ref from mac_window list, or app to use its focused window.")
@@ -2392,10 +6103,13 @@ private final class MacControlServer: MCPServer {
             let app = try targetApp(args)!
             try requireAccessibility()
             let appElement = AXUIElementCreateApplication(app.processIdentifier)
-            AXUIElementSetMessagingTimeout(appElement, axMessagingTimeout)
-            guard let focused = elementAttribute(appElement, kAXFocusedWindowAttribute as CFString)
-                    ?? elementAttribute(appElement, kAXMainWindowAttribute as CFString) else {
-                throw ToolFailure("\(app.localizedName ?? "The app") has no focused window. Use mac_window list and pass a window ref.", .appNotFound)
+            let discovery = discoverWindows(appElement)
+            if discovery.stoppedBy == "app_not_answering" {
+                throw ToolFailure("\(app.localizedName ?? "The app") stopped answering while its window was being found. No window action was sent; try mac_window list again.", .appUnresponsive)
+            }
+            guard let focused = discovery.windows.first else {
+                let issue = discovery.stoppedBy.map { " Window discovery stopped_by \($0), so no absence is claimed." } ?? ""
+                throw ToolFailure("\(app.localizedName ?? "The app") has no Accessibility window available. Use mac_list_apps to confirm it is running, then mac_window list and pass a window ref.\(issue)", discovery.stoppedBy == nil ? .appNotFound : .timeout)
             }
             AXUIElementSetMessagingTimeout(focused, axMessagingTimeout)
             (element, pid, refName) = (focused, app.processIdentifier, "")
@@ -2418,7 +6132,7 @@ private final class MacControlServer: MCPServer {
         case "focus":
             if boolState(element, kAXMinimizedAttribute) == true { try set(kAXMinimizedAttribute, kCFBooleanFalse) }
             let raised = AXUIElementPerformAction(element, kAXRaiseAction as CFString)
-            guard raised == .success else { throw axFailure(raised, "focus", refName: refName, appName: name) }
+            guard raised == .success else { throw axFailure(raised, "focus", refName: refName, appName: name, actionMayHaveRun: true) }
             try bringToFront(app)
             guard settles({ elementAttribute(appElement, kAXFocusedWindowAttribute as CFString).map { CFEqual($0, element) } ?? false }) else {
                 throw ToolFailure("\(name) came to the front, but \(label) did not become its focused window. Call mac_window list to check.", .outcomeUnknown, delivered: true)
@@ -2470,6 +6184,7 @@ private final class MacControlServer: MCPServer {
         let deadline = started.addingTimeInterval(seconds)
         var sawIncomplete = false
         var unanswered = false
+        var sawReadError = false
         repeat {
             try cancellation.check()
             var rootRole: CFTypeRef?
@@ -2485,29 +6200,49 @@ private final class MacControlServer: MCPServer {
                         "snapshot": refs.snapshot(of: scope.pid) ?? NSNull(), "matches": matches]
             }
             // An element is only gone when the whole search finished without finding it.
-            if state == "absent", result.found.isEmpty, result.complete {
+            if state == "absent", AXWindowDiscovery.confirmsAbsent(matchCount: result.found.count, complete: result.complete) {
                 return ["app": scope.app?.localizedName ?? "Unknown", "state": state,
                         "waited_seconds": (Date().timeIntervalSince(started) * 10).rounded() / 10]
             }
             try cancellation.check()
             sawIncomplete = sawIncomplete || !result.complete
             unanswered = result.stoppedBy == "app_not_answering"
+            sawReadError = sawReadError || result.stoppedBy == "read_error"
             if NSRunningApplication(processIdentifier: scope.pid) == nil {
                 throw ToolFailure("The app quit while waiting.", .staleRef)
             }
             RunLoop.current.run(until: min(deadline, Date().addingTimeInterval(0.25)))
         } while Date() < deadline
         if unanswered {
-            throw ToolFailure("\(scope.app?.localizedName ?? "The app") did not answer Accessibility requests during the last check, so after \(seconds) seconds it is not known whether \(state == "present" ? "a matching element appeared" : "the matching elements went away"). It may be busy; check it with mac_screenshot.", .appUnresponsive)
+            throw visualKeyboardFailure("\(scope.app?.localizedName ?? "The app") did not answer Accessibility requests during the last check, so after \(seconds) seconds it is not known whether \(state == "present" ? "a matching element appeared" : "the matching elements went away"). It may be busy; inspect a fresh background screenshot before any further input.", .appUnresponsive, appName: scope.app?.localizedName ?? "Unknown")
+        }
+        if sawReadError {
+            throw visualKeyboardFailure("An Accessibility window or tree query failed during the last check, so after \(seconds) seconds it is not known whether \(state == "present" ? "a matching element appeared" : "the matching elements went away"). No absence is claimed; inspect a fresh background screenshot before another effect.", .timeout, appName: scope.app?.localizedName ?? "Unknown")
         }
         let note = sawIncomplete ? " The app's tree was too large or slow to search fully; narrow it with root." : ""
         let outcome = state == "present" ? "No matching element appeared" : "A matching element was still there"
-        throw ToolFailure("\(outcome) after \(seconds) seconds.\(note)", .timeout)
+        throw visualKeyboardFailure("\(outcome) after \(seconds) seconds.\(note) If the intended control is visible but absent from Accessibility, inspect a fresh background screenshot.", .timeout, appName: scope.app?.localizedName ?? "Unknown")
     }
 
     // A password field reports AXSecureTextField as its role or, for NSSecureTextField, as its subrole.
     private func isSecure(_ element: AXUIElement, role: String) -> Bool {
-        role == "AXSecureTextField" || shortString(attribute(element, kAXSubroleAttribute as CFString)) == "AXSecureTextField"
+        secureState(element, role: role) ?? true
+    }
+
+    // Background input reads field contents for verification, so an inaccessible AXSubrole must fail closed.
+    // A genuinely absent or unsupported subrole is distinct from a failed Accessibility request.
+    private func secureState(_ element: AXUIElement, role: String) -> Bool? {
+        if role == "AXSecureTextField" { return true }
+        var subrole: CFTypeRef?
+        switch AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subrole) {
+        case .success:
+            guard let value = subrole as? String else { return nil }
+            return value == "AXSecureTextField"
+        case .noValue, .attributeUnsupported:
+            return false
+        default:
+            return nil
+        }
     }
 
     private func isSettable(_ element: AXUIElement, _ name: CFString) -> Bool {
@@ -2549,10 +6284,15 @@ private final class MacControlServer: MCPServer {
     }
 
     // The failure for an Accessibility call that did not succeed. what names the action in messages.
-    private func axFailure(_ error: AXError, _ what: String, refName: String, appName: String) -> ToolFailure {
+    private func axFailure(_ error: AXError, _ what: String, refName: String, appName: String,
+                           actionMayHaveRun: Bool = false) -> ToolFailure {
         switch error {
-        case .actionUnsupported, .attributeUnsupported, .notImplemented:
-            return ToolFailure("\(appName) reported that the element of ref \(refName) does not support \(what), so it was not done.", .unsupported)
+        case .actionUnsupported, .notImplemented:
+            return visualKeyboardFailure("\(appName) reported that the element of ref \(refName) does not support \(what), so it was not done.", .unsupported, appName: appName)
+        case .attributeUnsupported where actionMayHaveRun:
+            return visualKeyboardFailure("\(appName) returned attributeUnsupported while performing \(what) on ref \(refName). That error can arrive after an AX action takes effect, so its outcome is unknown; inspect the app before trying again.", .outcomeUnknown, appName: appName)
+        case .attributeUnsupported:
+            return visualKeyboardFailure("\(appName) does not support the attribute needed for \(what) on ref \(refName), so the attribute change was not made.", .unsupported, appName: appName)
         case .illegalArgument:
             return ToolFailure("\(appName) rejected \(what) for ref \(refName), so it was not done.", .unsupported)
         case .invalidUIElement:
@@ -2561,9 +6301,9 @@ private final class MacControlServer: MCPServer {
         case .apiDisabled:
             return ToolFailure("Accessibility permission is missing. \(PermissionHint.accessibility)", .permissionDenied)
         case .cannotComplete:
-            return ToolFailure("\(appName) did not answer in time, so \(what) may or may not have happened. Call mac_ui_tree to check before trying again.", .outcomeUnknown)
+            return visualKeyboardFailure("\(appName) did not answer in time, so \(what) may or may not have happened. Inspect the app before trying again.", .outcomeUnknown, appName: appName)
         default:
-            return ToolFailure("\(what) returned Accessibility error \(error.rawValue), so it may or may not have happened. Call mac_ui_tree to check before trying again.", .outcomeUnknown)
+            return visualKeyboardFailure("\(what) returned Accessibility error \(error.rawValue), so it may or may not have happened. Inspect the app before trying again.", .outcomeUnknown, appName: appName)
         }
     }
 
@@ -2679,48 +6419,58 @@ private final class MacControlServer: MCPServer {
         let verified: Bool
         var opened: [[String: Any]] = []
         var closed: [[String: Any]] = []
+        var foreground: ForegroundObservation? = nil
         var report: [String: Any] {
-            ["delivered": delivered, "verified": verified, "checked": checked ?? NSNull(), "opened": opened, "closed": closed,
-             "message": message]
+            let foregroundFields = foreground?.fields ?? ["foreground_app_before": NSNull(),
+                                                          "foreground_app_after": NSNull(),
+                                                          "foreground_changed": NSNull()]
+            return ["delivered": delivered, "verified": verified, "checked": checked ?? NSNull(), "opened": opened, "closed": closed,
+                    "message": message].merging(foregroundFields) { $1 }
         }
     }
 
     // Checks focus after an Accessibility action requested in background mode. Never tries to restore it:
     // some apps activate themselves while handling AX actions, and that must be reported as it happened.
-    private func backgroundAXForegroundNote(original: NSRunningApplication, target: NSRunningApplication) -> String {
+    private func backgroundAXForegroundNote(original: NSRunningApplication?, target: NSRunningApplication) -> (note: String, evidence: ForegroundObservation) {
+        let current = focusedApp()
+        let evidence = ForegroundObservation(before: original, after: current)
+        guard let original else {
+            return (" Could not determine which app was in front before the background Accessibility action.", evidence)
+        }
         let originalName = original.localizedName ?? "the original foreground app"
-        guard let current = focusedApp() else {
-            return " Could not determine which app is in front after the background Accessibility action; focus was not restored."
+        guard let current else {
+            return (" Could not determine which app is in front after the background Accessibility action; focus was not restored.", evidence)
         }
         if current.processIdentifier == original.processIdentifier {
-            return " Verified that the foreground PID still matches the original app \(originalName) after the background Accessibility action."
+            return (" Verified that the foreground PID still matches the original app \(originalName) after the background Accessibility action.", evidence)
         }
         let currentName = current.localizedName ?? "another app"
         if current.processIdentifier == target.processIdentifier {
-            return " The target app \(currentName) is now in front after the background Accessibility action; the original foreground app \(originalName) was not restored."
+            return (" The target app \(currentName) is now in front after the background Accessibility action; the original foreground app \(originalName) was not restored.", evidence)
         }
-        return " Foreground changed from \(originalName) to \(currentName) during the background Accessibility action; focus was not restored."
+        return (" Foreground changed from \(originalName) to \(currentName) during the background Accessibility action; focus was not restored.", evidence)
     }
 
     private func axAction(_ args: [String: Any]) throws -> AXActionOutcome {
         guard let action = args["action"] as? String, axAllActions.contains(action) else {
             throw ToolFailure("Invalid action. Use \(axAllActions.joined(separator: ", ")).")
         }
-        let background = try backgroundFlag(args)
+        let explicitBackground = try backgroundFlag(args)
+        let hasBackgroundArgument = args["background"] != nil
+        let hasNamedApp = args["app"] != nil
+        let deliberateForegroundAction = ["focus", "raise"].contains(action)
+        let background = hasBackgroundArgument ? explicitBackground : hasNamedApp && !deliberateForegroundAction
         if background, ["focus", "raise"].contains(action) {
             throw ToolFailure("With background, mac_ax_action cannot use focus or raise because they can activate the target app; no action was sent.", .unsupported)
         }
-        let requestedApp: NSRunningApplication?
-        if background {
+        let requiresNamedApp = background || hasNamedApp
+        if requiresNamedApp {
             guard args["app"] != nil else {
                 throw ToolFailure("With background, app is required and must name the app that owns ref; no action was sent.")
             }
-            guard let target = try targetApp(args) else {
-                throw ToolFailure("With background, app is required and must name a running app; no action was sent.")
+            guard let appName = (args["app"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !appName.isEmpty else {
+                throw ToolFailure("app must be a non-empty app name or bundle ID.")
             }
-            requestedApp = target
-        } else {
-            requestedApp = nil
         }
         let value = args["value"] as? String
         if action == "set_value" {
@@ -2728,26 +6478,54 @@ private final class MacControlServer: MCPServer {
         } else if args["value"] != nil {
             throw ToolFailure("value is only used with set_value.")
         }
-        let ref = try resolveRef(args, key: "ref", outcome: "no action was sent")
-        if let target = requestedApp, ref.pid != target.processIdentifier {
-            let ownerName = NSRunningApplication(processIdentifier: ref.pid)?.localizedName ?? "the ref's app"
-            throw ToolFailure("Ref \(args["ref"] as? String ?? "") belongs to \(ownerName), not \(target.localizedName ?? "that app"); no action was sent.")
+        let ref: AXRef
+        let requestedApp: NSRunningApplication?
+        if requiresNamedApp && hasBackgroundArgument && explicitBackground {
+            guard let target = try targetApp(args) else {
+                throw ToolFailure("With background, app is required and must name a running app; no action was sent.")
+            }
+            ref = try resolveRef(args, key: "ref", outcome: "no action was sent")
+            guard target.processIdentifier == ref.pid else {
+                throw ToolFailure("The selected ref no longer belongs to the named app process; no action was sent. Refresh the Accessibility tree.", .staleRef)
+            }
+            requestedApp = target
+        } else {
+            ref = try resolveRef(args, key: "ref", outcome: "no action was sent")
+            if requiresNamedApp {
+                guard let target = NSRunningApplication(processIdentifier: ref.pid), !target.isTerminated else {
+                    throw ToolFailure("The named app process for this ref has quit; no action was sent. Refresh the Accessibility tree.", .staleRef)
+                }
+                requestedApp = target
+            } else {
+                requestedApp = nil
+            }
         }
+        let shouldObserveForeground = requestedApp != nil && !deliberateForegroundAction
         try requireUnlocked()
         let originalForeground: NSRunningApplication?
-        if let target = requestedApp {
+        if background, let target = requestedApp {
             guard let current = focusedApp() else {
                 throw ToolFailure("Could not determine which app is in front, so the background Accessibility action was not sent. Check Accessibility permission.", .focusLost)
             }
-            guard current.processIdentifier != target.processIdentifier else {
+            guard !hasBackgroundArgument || current.processIdentifier != target.processIdentifier else {
                 throw ToolFailure("\(target.localizedName ?? "The target app") is already in front; background Accessibility actions require a different known app in front. No action was sent.", .unsupported)
             }
             originalForeground = current
+        } else if hasNamedApp && !deliberateForegroundAction {
+            originalForeground = focusedApp()
         } else {
             originalForeground = nil
         }
         let refName = args["ref"] as? String ?? ""
         let name = NSRunningApplication(processIdentifier: ref.pid)?.localizedName ?? "The app"
+        if action == "set_value" {
+            guard let secure = secureState(ref.element, role: ref.role) else {
+                throw ToolFailure("The password status of ref \(refName) could not be determined from AXSubrole, so set_value was not sent.", .appUnresponsive)
+            }
+            guard !secure else {
+                throw ToolFailure("set_value is refused for password fields; no value was changed.", .unsupported)
+            }
+        }
         guard availableActions(ref.element, role: ref.role).contains(action) else {
             throw ToolFailure("The element of ref \(refName) does not offer \(action) now; no action was sent. Call mac_ui_tree again to see its actions.", .unsupported)
         }
@@ -2763,8 +6541,12 @@ private final class MacControlServer: MCPServer {
             target = (kAXValueAttribute, action == "check")
         }
         if let target, boolState(ref.element, target.attribute) == target.value {
-            return AXActionOutcome(message: "The \(ref.role) ref \(refName) in \(name) is already in that state, so nothing was sent.",
-                                   delivered: false, checked: target.attribute, verified: true)
+            var result = AXActionOutcome(message: "The \(ref.role) ref \(refName) in \(name) is already in that state, so nothing was sent.",
+                                         delivered: false, checked: target.attribute, verified: true)
+            if shouldObserveForeground {
+                result.foreground = ForegroundObservation(before: originalForeground, after: focusedApp())
+            }
+            return result
         }
         // A slider or stepper holds a number and rejects text, so a number is sent to an element that has one.
         let asked = action == "set_value" && numberValue(ref.element) != nil ? parseNumber(value!) : nil
@@ -2778,6 +6560,12 @@ private final class MacControlServer: MCPServer {
         let error: AXError
         switch action {
         case "set_value":
+            guard let secure = secureState(ref.element, role: ref.role) else {
+                throw ToolFailure("The password status of ref \(refName) became unavailable from AXSubrole, so set_value was not sent.", .appUnresponsive)
+            }
+            guard !secure else {
+                throw ToolFailure("set_value is refused for password fields; no value was changed.", .unsupported)
+            }
             let newValue: CFTypeRef = asked.map { NSNumber(value: $0) } ?? value! as CFString
             error = AXUIElementSetAttributeValue(ref.element, kAXValueAttribute as CFString, newValue)
         case "focus": error = AXUIElementSetAttributeValue(ref.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
@@ -2792,7 +6580,11 @@ private final class MacControlServer: MCPServer {
             }
         }
         guard error == .success else {
-            var failure = axFailure(error, action, refName: refName, appName: name)
+            let actionMayHaveRun = action == "check" || action == "uncheck"
+                || (target == nil && axActionNames[action] != nil)
+            var failure = axFailure(error, action, refName: refName, appName: name,
+                                    actionMayHaveRun: actionMayHaveRun)
+            failure.details["ax_error"] = Int(error.rawValue)
             // An app can hold the reply until a modal dialog the action opened is up, so what opened tells
             // whether the action happened.
             if failure.kind == .outcomeUnknown, let before = surfacesBefore, let after = surfaces(ref.pid, near: ref.element) {
@@ -2801,11 +6593,13 @@ private final class MacControlServer: MCPServer {
                     let sheet = changes.opened.contains { ["sheet", "dialog"].contains($0["kind"] as? String ?? "") }
                     failure.description += surfaceSentence(changes.opened, changes.closed)
                         + (sheet ? " A sheet or dialog that opened this way usually means \(action) happened; check that it is the one expected." : "")
-                    failure.details = ["opened": changes.opened, "closed": changes.closed]
+                    failure.details.merge(["opened": changes.opened, "closed": changes.closed]) { $1 }
                 }
             }
-            if let originalForeground, let target = requestedApp {
-                failure.description += backgroundAXForegroundNote(original: originalForeground, target: target)
+            if shouldObserveForeground, let target = requestedApp {
+                let foreground = backgroundAXForegroundNote(original: originalForeground, target: target)
+                failure.description += foreground.note
+                failure.details.merge(foreground.evidence.fields) { $1 }
             }
             throw failure
         }
@@ -2813,31 +6607,35 @@ private final class MacControlServer: MCPServer {
         let outcome = Result { try checkAXAction(action: action, ref: ref, refName: refName, name: name, target: target, value: value, asked: asked, numberBefore: numberBefore) }
         let changes: (opened: [[String: Any]], closed: [[String: Any]]) =
             surfacesBefore.map { waitForSurfaceChanges(ref: ref, action: action, before: $0) } ?? ([], [])
-        let foregroundNote: String?
-        if let originalForeground, let target = requestedApp {
-            foregroundNote = backgroundAXForegroundNote(original: originalForeground, target: target)
+        let foreground: (note: String, evidence: ForegroundObservation)?
+        if shouldObserveForeground, let target = requestedApp {
+            foreground = backgroundAXForegroundNote(original: originalForeground, target: target)
         } else {
-            foregroundNote = nil
+            foreground = nil
         }
         switch outcome {
         case .success(var result):
             result.opened = changes.opened
             result.closed = changes.closed
-            result.message += surfaceSentence(changes.opened, changes.closed) + (foregroundNote ?? "")
+            result.foreground = foreground?.evidence
+            result.message += surfaceSentence(changes.opened, changes.closed) + (foreground?.note ?? "")
             return result
         case .failure(let error):
             guard var failure = error as? ToolFailure else {
-                if let foregroundNote {
-                    throw ToolFailure("\(error)\(foregroundNote)", .outcomeUnknown, delivered: true)
+                if let foreground {
+                    var wrapped = ToolFailure("\(error)\(foreground.note)", .outcomeUnknown, delivered: true)
+                    wrapped.details.merge(foreground.evidence.fields) { $1 }
+                    throw wrapped
                 }
                 throw error
             }
             if !changes.opened.isEmpty || !changes.closed.isEmpty {
                 // Appended in place, so the failure keeps whether the action was delivered.
                 failure.description += surfaceSentence(changes.opened, changes.closed)
-                failure.details = ["opened": changes.opened, "closed": changes.closed]
+                failure.details.merge(["opened": changes.opened, "closed": changes.closed]) { $1 }
             }
-            failure.description += foregroundNote ?? ""
+            failure.description += foreground?.note ?? ""
+            if let foreground { failure.details.merge(foreground.evidence.fields) { $1 } }
             throw failure
         }
     }
@@ -2925,10 +6723,14 @@ private final class MacControlServer: MCPServer {
 
 // Where to grant the permissions. macOS gives them to the process that is responsible for this server: the
 // terminal app for a command-line client, or this server itself when a desktop app such as Claude starts
-// it on its own behalf. macOS 27 renamed the Accessibility pane.
+// it on its own behalf. macOS 27.3 moved UI-automation apps into System & App Protection Override.
 enum PermissionHint {
     static var accessibilityPane: String {
-        ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27 ? "Device Control and Data Access" : "Accessibility"
+        let version = ProcessInfo.processInfo.operatingSystemVersion
+        if version.majorVersion > 27 || (version.majorVersion == 27 && version.minorVersion >= 3) {
+            return "System & App Protection Override"
+        }
+        return version.majorVersion >= 27 ? "Device Control and Data Access" : "Accessibility"
     }
     static let grantee = "Turn it on for MacControlHelper when Claude Desktop or another desktop app runs this server, or for your terminal app when a command-line client does"
     static var accessibility: String {
@@ -2939,34 +6741,6 @@ enum PermissionHint {
 
 // Enumerating shareable content can succeed without Screen Recording permission. Request access through
 // the actual screenshot operation, but keep only a one-pixel image long enough to verify the result.
-private final class ScreenRecordingProbeState: @unchecked Sendable {
-    private let lock = NSLock()
-    private var generation: UInt64 = 0
-    private var succeeded = false
-
-    var hasSucceeded: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return succeeded
-    }
-
-    func begin() -> UInt64 {
-        lock.lock()
-        defer { lock.unlock() }
-        generation &+= 1
-        succeeded = false
-        return generation
-    }
-
-    func finish(_ succeeded: Bool, generation requestGeneration: UInt64) {
-        lock.lock()
-        defer { lock.unlock() }
-        if generation == requestGeneration { self.succeeded = succeeded }
-    }
-}
-
-private let screenRecordingProbeState = ScreenRecordingProbeState()
-
 private func requestScreenRecordingAccessWithScreenCaptureKit() async -> Bool {
     do {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
@@ -2984,11 +6758,8 @@ private func requestScreenRecordingAccessWithScreenCaptureKit() async -> Bool {
 }
 
 private func startScreenRecordingAccessProbe() -> Task<Bool, Never> {
-    let generation = screenRecordingProbeState.begin()
     return Task.detached {
-        let succeeded = await requestScreenRecordingAccessWithScreenCaptureKit()
-        screenRecordingProbeState.finish(succeeded, generation: generation)
-        return succeeded
+        await requestScreenRecordingAccessWithScreenCaptureKit()
     }
 }
 
@@ -3003,6 +6774,9 @@ private enum Main {
     }
 
     private static func requestScreenRecordingAccess() async {
+        // This public Core Graphics request identifies the signed app as the requester. The tiny capture
+        // verifies that ScreenCaptureKit can read a display after the user responds.
+        _ = CGRequestScreenCaptureAccess()
         _ = await startScreenRecordingAccessProbe().value
     }
 
@@ -3012,7 +6786,8 @@ private enum Main {
         // MacControl.app starts the helper app with these through Launch Services, so macOS treats the
         // helper as responsible for itself, as it is when a desktop client runs it.
         case "--request-permissions":
-            // Shows the macOS prompts and adds "MacControlHelper" to both lists, ready to be turned on.
+            // Ask for Accessibility and Screen Recording as the installed Helper; macOS still requires the user
+            // to approve the requests and may require manually adding the app in System Settings.
             let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
             _ = AXIsProcessTrustedWithOptions(options)
             await requestScreenRecordingAccess()
@@ -3027,6 +6802,7 @@ private enum Main {
         default:
             // Ask on normal MCP startup so a desktop client can use screen tools immediately.
             if isMacControlHelperApp, !CGPreflightScreenCaptureAccess() {
+                _ = CGRequestScreenCaptureAccess()
                 _ = startScreenRecordingAccessProbe()
             }
             // A client that quits closes standard input or sends one of these signals. Either way the running

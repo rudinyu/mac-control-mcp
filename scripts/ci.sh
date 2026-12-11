@@ -34,6 +34,12 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/MacControl/RefRegistry.swift" "$project_dir/tests/RefRegistryTests.swift" \
   -o "$project_dir/.build/ref-registry-tests"
 swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/Sources/MacControl/WindowDiscovery.swift" "$project_dir/tests/WindowDiscoveryTests.swift" \
+  -o "$project_dir/.build/window-discovery-tests"
+swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/Sources/MacControl/SkyLightWindowCapture.swift" "$project_dir/tests/SkyLightWindowCaptureTests.swift" \
+  -o "$project_dir/.build/skylight-window-capture-tests"
+swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/Shared/BrowserNativeWire.swift" "$project_dir/Sources/Shared/Cancellation.swift" \
   "$project_dir/tests/BrowserNativeWireTests.swift" \
   -o "$project_dir/.build/browser-native-wire-tests"
@@ -60,6 +66,8 @@ swiftc -module-cache-path "$cache" -parse-as-library \
 "$project_dir/.build/failure-tests"
 "$project_dir/.build/screenshot-markup-tests"
 "$project_dir/.build/ref-registry-tests"
+"$project_dir/.build/window-discovery-tests"
+"$project_dir/.build/skylight-window-capture-tests"
 "$project_dir/.build/browser-native-wire-tests"
 "$project_dir/.build/shared-lock-tests"
 "$project_dir/.build/recording-script-tests"

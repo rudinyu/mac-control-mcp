@@ -33,7 +33,7 @@ After Set Up finishes, the window closes and MacControl stays in the **menu bar*
 
 The header shows one line about the whole setup, such as "Ready: 3 clients connected, sandbox running." Each client has a switch: turning it on connects it, and turning it off asks first, then removes `mac-control` and `mac-exec` from that client. When you change a setting, a banner lists the clients that still use the old settings, and **Apply** updates them. Clients can only be connected once MacControl is in Applications, so they never point at a copy in Downloads.
 
-The **Help** section shows the version and opens the release notes, this guide, the workspace, the command log (every sandbox and `host_exec` command), and MacControl's own setup log. When MacControl runs its own Linux VM, the Sandbox row shows its CPUs and memory, with **Stop VM** to free the memory; the VM starts again by itself when an agent needs it. With Apple container, the row has **Start** and **Stop** for the container service in the same way. On Apple silicon, Set Up downloads the Apple container installer, checks that Apple signed and notarized it, and opens it; once you finish the installer, setup continues by itself. If a step fails, **Copy Error** and **Show Log** give you the full message. **Remove from This Mac…** (in the **More** menu) disconnects every client, deletes the sandbox and the downloaded tools, and resets the settings and MacControlHelper's permissions, keeping your workspace, logs, and recordings in `~/Movies/MacControl`. If macOS keeps Screen Recording on for MacControlHelper, MacControl opens that page so you can remove it with –. The sandbox means MacControl's own Linux VM, or the `mac-exec-sandbox` image when you use your own Docker or Apple container; your Docker and Apple container stay installed. Apple container can be removed separately with `/usr/local/bin/uninstall-container.sh` if nothing else uses it. Dragging MacControl to the Trash without Remove leaves all of this behind.
+The **Help** section shows the version and opens the release notes, this guide, the workspace, the command log (every sandbox and `host_exec` command), and MacControl's own setup log. When MacControl runs its own Linux VM, the Sandbox row shows its CPUs and memory, with **Stop VM** to free the memory; the VM starts again by itself when an agent needs it. With Apple container, the row has **Start** and **Stop** for the container service in the same way. On Apple silicon, Set Up downloads the Apple container installer, checks that Apple signed and notarized it, and opens it; once you finish the installer, setup continues by itself. If a step fails, **Copy Error** and **Show Log** give you the full message. **Remove from This Mac…** (in the **More** menu) disconnects every client, deletes the sandbox, downloaded tools, and standalone MacControlHelper.app, and resets the settings and helper permissions, keeping your workspace, logs, and recordings in `~/Movies/MacControl`. If macOS keeps Screen Recording on for MacControlHelper, MacControl opens that page so you can remove the entry with –. The sandbox means MacControl's own Linux VM, or the `mac-exec-sandbox` image when you use your own Docker or Apple container; your Docker and Apple container stay installed. Apple container can be removed separately with `/usr/local/bin/uninstall-container.sh` if nothing else uses it. Dragging MacControl to the Trash without Remove leaves all of this behind.
 
 When MacControl runs its own Linux VM, macOS may show a notification that "colima" can run in the background; that is the VM, and it is expected.
 
@@ -60,7 +60,7 @@ Restart the client, or start a new session, in two cases: when updating from 0.9
 
 For MCP control, macOS grants Accessibility and Screen Recording to whichever process is responsible for mac-control. That is never MacControl itself:
 
-- **Claude Desktop, and the Codex app**: they run mac-control on its own behalf, so turn on **MacControlHelper.app**. Set Up asks macOS for these permissions once, which adds MacControlHelper.app to both lists; you only turn on the switches. **Ask macOS** in the Permissions section does the same again, or opens System Settings once macOS has already asked, and the section shows whether each permission is on. Until both are on, MacControl does not report Ready.
+- **Claude Desktop, and the Codex app**: they run mac-control on its own behalf, so turn on the standalone **MacControlHelper.app**. MacControl copies its signed helper from the app bundle to `~/Library/Application Support/MacControl/MacControlHelper.app`, outside MacControl.app, so macOS gives it a separate TCC identity. Set Up asks macOS to request these permissions; macOS presents the approval flow and you must approve each permission in System Settings. If MacControlHelper.app is not listed in a permission section, click **+** there and choose it from `~/Library/Application Support/MacControl`. **Ask macOS** starts the request when needed, or opens the relevant System Settings section after a previous request. The section shows whether each permission is on, and **Show Helper in Finder** reveals the installed copy. After updating from 0.14.5, click Set Up to update client configurations to this path, then turn on the helper's switches and restart those clients. Until both permissions are on, MacControl does not report Ready.
 - **Claude Code, or Codex in a terminal**: the terminal app you run it in, such as Terminal or iTerm2.
 
 A permission prompt names the app that asks, which is not always the one you expect:
@@ -72,7 +72,7 @@ A permission prompt names the app that asks, which is not always the one you exp
 | **Claude** or **ChatGPT** / **Codex** itself | A feature of that app, such as its own computer use, not mac-control | mac-control does not need it; allow it only if you use that feature. |
 | **mac-control-mcp** | A copy of mac-control built from source and started by a desktop app | Allow it if you set that up yourself. |
 
-macOS does not let any app turn these switches on for you. After turning them on, quit and reopen the client, and ask the agent to call `mac_status` to confirm. On macOS 27, Accessibility is called **Device Control and Data Access**.
+macOS does not let any app turn these switches on for you. After turning them on, quit and reopen the client, and ask the agent to call `mac_status` to confirm. The section for UI automation is **Accessibility** before macOS 27, **Device Control and Data Access** on macOS 27.0–27.2, and **System & App Protection Override** starting with macOS 27.3. On macOS 27.3 and later, MacControl opens Privacy & Security rather than relying on the older section deep links.
 
 The screenshot editor is separate from MCP control. Open it from the menu bar's **Capture Screenshot…** command or press **Control-Option-Command-5**. The first capture asks for Screen Recording permission for **MacControl.app** itself, separately from **MacControlHelper.app**. The editor leaves MacControl's own windows out of the image and refuses capture while the native screen is locked or the Screen Curtain is active. **Save PNG** and **Copy Image** export the rendered image with opaque redactions. **Copy Text** runs local Apple Vision OCR on that final redacted image and copies the result.
 
@@ -92,7 +92,8 @@ You do not need to open MacControl again. When an agent sends its first sandbox 
 
 | Item | Location |
 | --- | --- |
-| The servers | `/Applications/MacControl.app/Contents/Helpers/`: `MacControlHelper.app` (mac-control) and `mac-exec-mcp` |
+| mac-control server | `~/Library/Application Support/MacControl/MacControlHelper.app/` (copied from the signed helper bundled with MacControl.app) |
+| mac-exec server | `/Applications/MacControl.app/Contents/Helpers/mac-exec-mcp` |
 | Settings | `~/Library/Preferences/tw.com.eaman.MacControl.plist` |
 | Setup log | `~/Library/Logs/MacControl/setup.log` |
 | Colima, Lima, Docker CLI (when installed by the app) | `~/Library/Application Support/MacControl/runtime/` |
@@ -164,7 +165,7 @@ Each step is safe to run when that part is not installed.
    defaults delete tw.com.eaman.MacControl
    ```
 
-5. Remove the permission entries. In **System Settings > Privacy & Security > Accessibility** (called **Device Control and Data Access** on macOS 27), select **MacControlHelper.app**, or `mac-control-mcp` if you added it by hand for an older version, and click **–**. Do the same under **Screen & System Audio Recording**. If **Open at Login** was on, also remove MacControl under **System Settings > General > Login Items**.
+5. Remove the permission entries. In **System Settings > Privacy & Security > Accessibility** before macOS 27, **Device Control and Data Access** on macOS 27.0–27.2, or **System & App Protection Override** on macOS 27.3 and later, select **MacControlHelper.app**, or `mac-control-mcp` if you added it by hand for an older version, and click **–**. Do the same under **Screen & System Audio Recording**. If **Open at Login** was on, also remove MacControl under **System Settings > General > Login Items**.
 
 6. Move MacControl.app to the Trash:
 

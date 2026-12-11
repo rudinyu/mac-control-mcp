@@ -12,9 +12,8 @@ enum CurtainPhase: String, Equatable {
     var allowsAccessibility: Bool { self == .active }
 }
 
-// What the marker says, and what the servers act on. MacControl.app rewrites the marker about once a second
-// while the curtain is on; if it crashes or hangs, the panels may be gone, so a marker that has not been
-// confirmed recently counts as a fault instead of being trusted.
+// A phase and its heartbeat age. Active or transitioning states that have not been confirmed recently
+// count as a fault because a crashed or hung coordinator may have left the displays uncovered.
 struct CurtainReading: Equatable {
     let recorded: CurtainPhase
     let stale: Bool
@@ -23,29 +22,22 @@ struct CurtainReading: Equatable {
 }
 
 enum CurtainStateStore {
-    private static let directoryName = "MacControl"
-    private static let fileName = "curtain-state"
     static let heartbeatSeconds: TimeInterval = 1
     static let staleAfterSeconds: TimeInterval = 3
 
-    static var fileURL: URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support", isDirectory: true)
-            .appendingPathComponent(directoryName, isDirectory: true)
-            .appendingPathComponent(fileName, isDirectory: false)
-    }
-
-    static func read() -> CurtainPhase {
-        reading().phase
-    }
-
-    static func reading() -> CurtainReading {
-        reading(at: fileURL, now: Date())
-    }
-
+    // The URL overload is used only by the menu app's owner-marker adapter. Helper processes read
+    // CurtainIPCStore instead and never inspect Application Support.
     static func reading(at url: URL, now: Date) -> CurtainReading {
-        guard FileManager.default.fileExists(atPath: url.path) else { return CurtainReading(recorded: .off, stale: false) }
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else {
+        let data: Data
+        do {
+            guard let contents = try CurtainPrivateFile.read(url) else {
+                return CurtainReading(recorded: .off, stale: false)
+            }
+            data = contents
+        } catch {
+            return CurtainReading(recorded: .fault, stale: false)
+        }
+        guard let text = String(data: data, encoding: .utf8) else {
             return CurtainReading(recorded: .fault, stale: false)
         }
         let lines = text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
@@ -63,22 +55,320 @@ enum CurtainStateStore {
         return CurtainReading(recorded: phase, stale: abs(age) > staleAfterSeconds)
     }
 
-    static func write(_ phase: CurtainPhase) throws {
-        try write(phase, at: fileURL, now: Date())
-    }
-
     static func write(_ phase: CurtainPhase, at url: URL, now: Date) throws {
         let directory = url.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
-                                                attributes: [.posixPermissions: 0o700])
+        try CurtainPrivateFile.ensurePrivateDirectory(directory)
         // Off is written without a time: it needs no confirmation, and servers from before the time was added
         // read only a bare phase, so they would otherwise see a fault and stay paused after the curtain is off.
         let text = phase == .off ? "off\n"
             : phase.rawValue + "\n" + String(format: "%.3f", now.timeIntervalSince1970) + "\n"
-        try Data(text.utf8).write(to: url, options: .atomic)
-        guard chmod(url.path, 0o600) == 0 else {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno),
-                          userInfo: [NSFilePathErrorKey: url.path])
+        try CurtainPrivateFile.writeAtomically(Data(text.utf8), to: url)
+    }
+}
+
+struct CurtainPublication {
+    let reading: CurtainReading
+    let ownerPID: pid_t
+    let ownerStartedAt: TimeInterval
+    let coordinatorID: String
+
+    var phase: CurtainPhase { reading.phase }
+}
+
+struct CurtainProcessIdentity: Equatable {
+    let pid: pid_t
+    let startedAt: TimeInterval?
+}
+
+enum CurtainPublicationOwnerDecision: Equatable {
+    case noPublicationAndNoCoordinator
+    case noPublicationWhileCoordinatorRuns
+    case currentCoordinator
+    case replacedCoordinatorWhileAppRuns
+    case coordinatorExitedWhileOff
+    case coordinatorExitedWhileCurtainMayBeOn
+
+    static func evaluate(_ publication: CurtainPublication?, running: [CurtainProcessIdentity]) -> Self {
+        guard let publication else {
+            return running.isEmpty ? .noPublicationAndNoCoordinator : .noPublicationWhileCoordinatorRuns
+        }
+        guard running.count <= 1 else { return .replacedCoordinatorWhileAppRuns }
+        if let current = running.first {
+            guard current.pid == publication.ownerPID,
+                  let startedAt = current.startedAt,
+                  abs(startedAt - publication.ownerStartedAt) <= 0.01 else {
+                return .replacedCoordinatorWhileAppRuns
+            }
+            return .currentCoordinator
+        }
+        return publication.reading.recorded == .off
+            ? .coordinatorExitedWhileOff : .coordinatorExitedWhileCurtainMayBeOn
+    }
+}
+
+// App and raw/packaged Helper processes share this app-neutral, per-user coordination directory. The
+// Application Support owner marker is deliberately absent from this type: only MacControl.app owns it.
+enum CurtainIPCStore {
+    static let lifetimeSeconds: TimeInterval = 5
+    private static let directoryName = "tw.com.eaman.MacControl.curtain"
+    private static let publicationFileName = "status"
+    private static let requestFileName = "enable-request"
+    private static let maxFileBytes = 4096
+
+    static func readPublication(at baseDirectory: URL? = nil, now: Date = Date()) throws -> CurtainPublication? {
+        guard let directory = try verifiedDirectory(baseDirectory: baseDirectory, create: false) else { return nil }
+        let file = directory.appendingPathComponent(publicationFileName, isDirectory: false)
+        guard let data = try CurtainPrivateFile.read(file, maxBytes: maxFileBytes) else { return nil }
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw CurtainPrivateFile.error(EINVAL, path: file.path)
+        }
+        let lines = text.split(whereSeparator: \.isNewline)
+        guard lines.count == 5,
+              let phase = CurtainPhase(rawValue: String(lines[0])),
+              let timestamp = Double(lines[1]), timestamp.isFinite,
+              let pidValue = Int32(lines[2]), pidValue > 0,
+              let ownerStartedAt = Double(lines[3]), ownerStartedAt.isFinite, ownerStartedAt > 0,
+              let coordinatorID = validCoordinatorID(String(lines[4])) else {
+            throw CurtainPrivateFile.error(EINVAL, path: file.path)
+        }
+        let age = now.timeIntervalSince1970 - timestamp
+        guard age.isFinite else { throw CurtainPrivateFile.error(EINVAL, path: file.path) }
+        let reading = CurtainReading(recorded: phase,
+                                     stale: phase == .off ? false : abs(age) > CurtainStateStore.staleAfterSeconds)
+        return CurtainPublication(reading: reading, ownerPID: pid_t(pidValue),
+                                  ownerStartedAt: ownerStartedAt, coordinatorID: coordinatorID)
+    }
+
+    static func publish(_ phase: CurtainPhase, coordinatorID: String, ownerStartedAt: TimeInterval,
+                        ownerPID: pid_t = getpid(),
+                        at baseDirectory: URL? = nil, now: Date = Date()) throws {
+        guard let coordinatorID = validCoordinatorID(coordinatorID) else {
+            throw CurtainPrivateFile.error(EINVAL, path: "curtain coordinator ID")
+        }
+        let timestamp = now.timeIntervalSince1970
+        guard timestamp.isFinite, ownerPID > 0, ownerStartedAt.isFinite, ownerStartedAt > 0 else {
+            throw CurtainPrivateFile.error(EINVAL, path: "curtain publication")
+        }
+        guard let directory = try verifiedDirectory(baseDirectory: baseDirectory, create: true) else {
+            throw CurtainPrivateFile.error(ENOENT, path: "curtain IPC directory")
+        }
+        let file = directory.appendingPathComponent(publicationFileName, isDirectory: false)
+        let text = "\(phase.rawValue)\n\(timestamp)\n\(ownerPID)\n\(ownerStartedAt)\n\(coordinatorID)\n"
+        try CurtainPrivateFile.writeAtomically(Data(text.utf8), to: file)
+    }
+
+    @discardableResult
+    static func writeEnableRequest(coordinatorID: String, at baseDirectory: URL? = nil,
+                                   now: Date = Date()) throws -> Date {
+        guard let coordinatorID = validCoordinatorID(coordinatorID) else {
+            throw CurtainPrivateFile.error(EINVAL, path: "curtain coordinator ID")
+        }
+        let requestedAt = now.timeIntervalSince1970
+        guard requestedAt.isFinite else { throw CurtainPrivateFile.error(EINVAL, path: "curtain request time") }
+        guard let directory = try verifiedDirectory(baseDirectory: baseDirectory, create: false) else {
+            throw CurtainPrivateFile.error(ENOENT, path: "curtain IPC directory")
+        }
+        let file = directory.appendingPathComponent(requestFileName, isDirectory: false)
+        let text = "\(coordinatorID)\n\(requestedAt)\n"
+        try CurtainPrivateFile.writeAtomically(Data(text.utf8), to: file)
+        return Date(timeIntervalSince1970: requestedAt + lifetimeSeconds)
+    }
+
+    // Rename first so that each request can be consumed once, without deleting a newer atomic write.
+    // The coordinator UUID prevents a request left by a previous app run from reactivating after restart.
+    static func consumeEnableRequest(coordinatorID: String, at baseDirectory: URL? = nil,
+                                     now: Date = Date()) throws -> Date? {
+        guard let expectedID = validCoordinatorID(coordinatorID) else {
+            throw CurtainPrivateFile.error(EINVAL, path: "curtain coordinator ID")
+        }
+        guard let directory = try verifiedDirectory(baseDirectory: baseDirectory, create: false) else { return nil }
+        let source = directory.appendingPathComponent(requestFileName, isDirectory: false)
+        let consumed = directory.appendingPathComponent(".consumed-\(UUID().uuidString)", isDirectory: false)
+        guard rename(source.path, consumed.path) == 0 else {
+            if errno == ENOENT { return nil }
+            throw CurtainPrivateFile.error(errno, path: source.path)
+        }
+        defer { _ = unlink(consumed.path) }
+
+        guard let data = try CurtainPrivateFile.read(consumed, maxBytes: maxFileBytes) else {
+            throw CurtainPrivateFile.error(ENOENT, path: consumed.path)
+        }
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw CurtainPrivateFile.error(EINVAL, path: consumed.path)
+        }
+        let lines = text.split(whereSeparator: \.isNewline)
+        guard lines.count == 2,
+              let requestCoordinatorID = validCoordinatorID(String(lines[0])),
+              let requestedAt = Double(lines[1]), requestedAt.isFinite else {
+            return nil
+        }
+        let age = now.timeIntervalSince1970 - requestedAt
+        guard requestCoordinatorID == expectedID, age.isFinite, age >= 0, age <= lifetimeSeconds else { return nil }
+        return Date(timeIntervalSince1970: requestedAt + lifetimeSeconds)
+    }
+
+    static func directoryURL(baseDirectory: URL? = nil, create: Bool = false) throws -> URL? {
+        try verifiedDirectory(baseDirectory: baseDirectory, create: create)
+    }
+
+    private static func validCoordinatorID(_ value: String) -> String? {
+        UUID(uuidString: value)?.uuidString
+    }
+
+    private static func verifiedDirectory(baseDirectory: URL?, create: Bool) throws -> URL? {
+        let root = try baseDirectory ?? darwinUserDirectory()
+        try CurtainPrivateFile.verifyDirectory(root)
+        let directory = root.appendingPathComponent(directoryName, isDirectory: true)
+        var info = stat()
+        if lstat(directory.path, &info) != 0 {
+            guard errno == ENOENT else { throw CurtainPrivateFile.error(errno, path: directory.path) }
+            guard create else { return nil }
+            guard mkdir(directory.path, mode_t(0o700)) == 0 || errno == EEXIST else {
+                throw CurtainPrivateFile.error(errno, path: directory.path)
+            }
+            if lstat(directory.path, &info) != 0 {
+                throw CurtainPrivateFile.error(errno, path: directory.path)
+            }
+        }
+        try CurtainPrivateFile.verifyDirectory(directory, permissions: mode_t(0o700))
+        return directory
+    }
+
+    private static func darwinUserDirectory() throws -> URL {
+        errno = 0
+        let size = confstr(_CS_DARWIN_USER_DIR, nil, 0)
+        guard size > 1, size <= 4096 else {
+            throw CurtainPrivateFile.error(errno == 0 ? EINVAL : errno, path: "_CS_DARWIN_USER_DIR")
+        }
+        var buffer = [CChar](repeating: 0, count: Int(size))
+        errno = 0
+        let copied = confstr(_CS_DARWIN_USER_DIR, &buffer, buffer.count)
+        guard copied > 1, copied <= size else {
+            throw CurtainPrivateFile.error(errno == 0 ? EINVAL : errno, path: "_CS_DARWIN_USER_DIR")
+        }
+        let value = String(cString: buffer)
+        guard value.hasPrefix("/"), !value.isEmpty else {
+            throw CurtainPrivateFile.error(EINVAL, path: "_CS_DARWIN_USER_DIR")
+        }
+        return URL(fileURLWithPath: value, isDirectory: true)
+    }
+}
+
+private enum CurtainPrivateFile {
+    private static let owner = geteuid()
+
+    static func error(_ code: Int32, path: String) -> NSError {
+        NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [NSFilePathErrorKey: path])
+    }
+
+    static func verifyDirectory(_ url: URL, permissions: mode_t? = nil) throws {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else {
+            throw error(errno, path: url.path)
+        }
+        guard info.st_uid == owner, (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR) else {
+            throw error(EACCES, path: url.path)
+        }
+        if (info.st_mode & mode_t(0o022)) != 0 {
+            throw error(EPERM, path: url.path)
+        }
+        if let permissions, (info.st_mode & mode_t(0o777)) != permissions {
+            throw error(EPERM, path: url.path)
+        }
+    }
+
+    static func ensurePrivateDirectory(_ url: URL) throws {
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        try verifyDirectory(url)
+    }
+
+    static func read(_ url: URL, maxBytes: Int = 4096) throws -> Data? {
+        let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else {
+            if errno == ENOENT { return nil }
+            throw error(errno, path: url.path)
+        }
+        defer { _ = close(descriptor) }
+
+        var info = stat()
+        guard fstat(descriptor, &info) == 0 else { throw error(errno, path: url.path) }
+        guard info.st_uid == owner,
+              (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+              (info.st_mode & mode_t(0o777)) == mode_t(0o600) else {
+            throw error(EACCES, path: url.path)
+        }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: min(1024, maxBytes + 1))
+        while true {
+            let count = buffer.withUnsafeMutableBytes { bytes in
+                Darwin.read(descriptor, bytes.baseAddress, bytes.count)
+            }
+            guard count >= 0 else {
+                if errno == EINTR { continue }
+                throw error(errno, path: url.path)
+            }
+            if count == 0 { break }
+            guard data.count + count <= maxBytes else { throw error(EFBIG, path: url.path) }
+            data.append(contentsOf: buffer.prefix(count))
+        }
+        return data
+    }
+
+    static func writeAtomically(_ data: Data, to url: URL) throws {
+        let directory = url.deletingLastPathComponent()
+        try verifyDirectory(directory)
+        var existing = stat()
+        if lstat(url.path, &existing) == 0 {
+            guard existing.st_uid == owner,
+                  (existing.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+                  (existing.st_mode & mode_t(0o777)) == mode_t(0o600) else {
+                throw error(EACCES, path: url.path)
+            }
+        } else if errno != ENOENT {
+            throw error(errno, path: url.path)
+        }
+
+        let temporary = directory.appendingPathComponent(".\(url.lastPathComponent)-\(UUID().uuidString)",
+                                                         isDirectory: false)
+        let descriptor = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+        guard descriptor >= 0 else { throw error(errno, path: temporary.path) }
+        var shouldRemoveTemporary = true
+        defer { if shouldRemoveTemporary { _ = unlink(temporary.path) } }
+
+        let writeResult = data.withUnsafeBytes { bytes -> Int32 in
+            guard let base = bytes.baseAddress else { return 0 }
+            var offset = 0
+            while offset < bytes.count {
+                let written = Darwin.write(descriptor, base.advanced(by: offset), bytes.count - offset)
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    return errno
+                }
+                guard written > 0 else { return EIO }
+                offset += written
+            }
+            return 0
+        }
+        guard writeResult == 0 else {
+            _ = close(descriptor)
+            throw error(writeResult, path: temporary.path)
+        }
+        guard fchmod(descriptor, mode_t(0o600)) == 0, fsync(descriptor) == 0 else {
+            let code = errno
+            _ = close(descriptor)
+            throw error(code, path: temporary.path)
+        }
+        guard close(descriptor) == 0 else { throw error(errno, path: temporary.path) }
+        guard rename(temporary.path, url.path) == 0 else { throw error(errno, path: url.path) }
+        shouldRemoveTemporary = false
+
+        var published = stat()
+        guard lstat(url.path, &published) == 0,
+              published.st_uid == owner,
+              (published.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+              (published.st_mode & mode_t(0o777)) == mode_t(0o600) else {
+            throw error(errno == 0 ? EACCES : errno, path: url.path)
         }
     }
 }
@@ -91,11 +381,9 @@ enum CurtainCoverage: Equatable {
     case full
 }
 
-// The marker is a file any process of this user can write, so the servers do not take it on its own word:
-// a curtain the marker calls active must be on every display, and a marker that says off while curtain
-// panels are still showing is not believed. Writing the file can therefore never lift the curtain's limits
-// while the curtain is up. While the session is locked, the app hides its panels behind the lock screen,
-// and the marker alone decides.
+// A status file alone cannot set coverage policy: an active curtain must be on every display, and an off
+// status while curtain panels remain visible is a fault. While the session is locked, the app hides its
+// panels behind the lock screen, and the checked status decides.
 struct CurtainCheck: Equatable {
     let phase: CurtainPhase
     let problem: String?

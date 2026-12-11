@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Security
 
 private let browserNames = ["chrome", "firefox", "safari"]
 
@@ -65,12 +66,15 @@ private final class BrowserBridge {
     private let lock = NSLock()
     private var peers: [String: BrowserPeer] = [:]
     private var startupError: String?
-    private var safariStartupError: String?
+    private let safariSetupLock = NSLock()
+    private var safariSetupAttempted = false
+    private var safariSetupError: String?
     private var proxyOwnerActive = false
     private let safariQueue = NSCondition()
     private var safariRequests: [SafariBrowserRequest] = []
     private var safariPending: [String: SafariBrowserRequest] = [:]
     private var safariPollers = 0
+    private var safariPollerGraceDeadline: Date?
 
     init() {
         do {
@@ -80,16 +84,34 @@ private final class BrowserBridge {
             startupError = error.localizedDescription
             proxyOwnerActive = BrowserNativeWire.activeOwnerAfterBindError(error, at: BrowserNativeWire.socketPath)
         }
-        if proxyOwnerActive {
-            safariStartupError = "Safari requests are forwarded to the active MacControl browser bridge owner."
-        } else if let path = BrowserNativeWire.safariSocketPath {
-            do {
-                let listener = try BrowserNativeWire.bindAndListen(at: path)
-                DispatchQueue.global(qos: .utility).async { [weak self] in self?.acceptConnections(listener, safari: true) }
-            } catch { safariStartupError = error.localizedDescription }
-        } else {
-            safariStartupError = "This MacControl server has no Safari app-group entitlement. Use the packaged MacControlHelper or configure the shared App Group."
+    }
+
+    private func hasSafariAppGroupEntitlement() -> Bool {
+        guard let task = SecTaskCreateFromSelf(nil),
+              let groups = SecTaskCopyValueForEntitlement(
+                task, "com.apple.security.application-groups" as CFString, nil
+              ) as? [String] else { return false }
+        return groups.contains(BrowserNativeWire.safariAppGroup)
+    }
+
+    private func ensureSafariListener() -> String? {
+        safariSetupLock.lock()
+        defer { safariSetupLock.unlock() }
+        guard !safariSetupAttempted else { return safariSetupError }
+        safariSetupAttempted = true
+        guard hasSafariAppGroupEntitlement() else {
+            safariSetupError = "This MacControl server has no Safari app-group entitlement. Use the packaged MacControlHelper or configure the shared App Group."
+            return safariSetupError
         }
+        guard let path = BrowserNativeWire.safariSocketPath else {
+            safariSetupError = "This MacControl server has no Safari app-group entitlement. Use the packaged MacControlHelper or configure the shared App Group."
+            return safariSetupError
+        }
+        do {
+            let listener = try BrowserNativeWire.bindAndListen(at: path)
+            DispatchQueue.global(qos: .utility).async { [weak self] in self?.acceptConnections(listener, safari: true) }
+        } catch { safariSetupError = error.localizedDescription }
+        return safariSetupError
     }
 
     func request(browser: String, payload: [String: Any], cancellation: Cancellation?) throws -> [String: Any] {
@@ -206,17 +228,27 @@ private final class BrowserBridge {
     }
 
     private func safariRequest(_ payload: [String: Any], cancellation: Cancellation?) throws -> [String: Any] {
-        guard safariStartupError == nil else {
-            let ownerActive = safariStartupError?.contains("Another MacControl browser bridge is already running") ?? false
+        try cancellation?.check()
+        let setupError = ensureSafariListener()
+        guard setupError == nil else {
+            let ownerActive = setupError?.contains("Another MacControl browser bridge is already running") ?? false
             return ["browser": "safari", "source": "safari-web-extension", "connected": false,
                     "user_action_required": true, "busy": ownerActive, "owner_active": ownerActive,
-                    "message": "Safari bridge is not available. Enable the generated Safari app extension and run MacControlHelper with the shared App Group entitlement. Details: \(safariStartupError ?? "unknown setup error")"]
+                    "message": "Safari bridge is not available. Enable the generated Safari app extension and run MacControlHelper with the shared App Group entitlement. Details: \(setupError ?? "unknown setup error")"]
         }
         try cancellation?.check()
         let id = UUID().uuidString
         let request = SafariBrowserRequest(id: id, payload: payload, cancellation: cancellation)
         safariQueue.lock()
         defer { safariQueue.unlock() }
+        if safariPollerGraceDeadline == nil {
+            safariPollerGraceDeadline = Date().addingTimeInterval(3)
+        }
+        let pollDeadline = safariPollerGraceDeadline ?? Date()
+        while safariPollers == 0 && Date() < pollDeadline {
+            try cancellation?.check()
+            _ = safariQueue.wait(until: min(pollDeadline, Date().addingTimeInterval(0.05)))
+        }
         guard safariPollers > 0 else {
             return ["browser": "safari", "source": "safari-web-extension", "connected": false,
                     "user_action_required": true,
@@ -270,6 +302,7 @@ private final class BrowserBridge {
             case "poll":
                 safariQueue.lock()
                 safariPollers += 1
+                safariQueue.broadcast()
                 let deadline = Date().addingTimeInterval(25)
                 while safariRequests.isEmpty && safariQueue.wait(until: deadline) {}
                 let request = safariRequests.isEmpty ? nil : safariRequests.removeFirst()

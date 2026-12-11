@@ -3,7 +3,7 @@ import Foundation
 // A server the app registers with an MCP client.
 struct ServerSpec: Equatable {
     let name: String            // as Claude names it: "mac-control" or "mac-exec"
-    let command: String         // absolute path of the helper inside the app
+    let command: String         // absolute path of the installed server executable
     let environment: [String: String]
 
     // Codex names servers with underscores.

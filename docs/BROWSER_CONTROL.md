@@ -15,7 +15,7 @@ Load `chrome/` as an unpacked extension from `chrome://extensions`, or load `fir
 - Chrome: `com.openai.maccontrol.browser.chrome.json` in `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/`
 - Firefox: `com.openai.maccontrol.browser.firefox.json` in `~/Library/Application Support/Mozilla/NativeMessagingHosts/`
 
-The host manifest points to the native host executable in the package directory, so keep that directory at the same path. If `MacControl.app` has already been built, the package manifest points to the executable inside `MacControlHelper.app` instead.
+The host manifest points to the native host executable in the package directory, so keep that directory at the same path. If `MacControl.app` has already been built, the package manifest points to the signed browser-host executable inside the bundled `MacControlHelper.app`. MacControl also copies that signed helper to `~/Library/Application Support/MacControl/MacControlHelper.app` for its independent macOS permissions.
 
 Open a normal HTTP or HTTPS page and click the extension button. Grant that site and connect MacControl. The extension asks for only the current site’s optional host permission. `activeTab` is used to identify the page after the toolbar click; it does not grant unattended MCP access by itself. Repeat for each site. Browser settings, internal browser pages, and file URLs are not controllable.
 
@@ -27,9 +27,9 @@ The package script uses Apple’s Safari Web Extension packager to generate an X
 BUILD_SAFARI_PROJECT=1 sh scripts/package-browser-extensions.sh /absolute/path/to/new-package
 ```
 
-The Safari app and app extension use the shared group `group.tw.com.eaman.MacControlBrowser`. That identifier must be registered for the signing team; change it consistently in `Sources/Shared/BrowserNativeWire.swift`, `App/Helper.entitlements`, and `BrowserExtension/safari/AppGroup.entitlements` if the team uses another group. Safari’s native app extension long-polls the App Group socket and relays bounded requests to its background script. The packaged `MacControlHelper.app` carries the same group entitlement. Safari still requires the user to enable the extension and grant site access in Safari’s extension controls.
+The Safari app and app extension use the shared group `group.tw.com.eaman.MacControlBrowser`. That identifier must be registered for the signing team; change it consistently in `Sources/Shared/BrowserNativeWire.swift`, `App/Helper.entitlements`, and `BrowserExtension/safari/AppGroup.entitlements` if the team uses another group. Safari’s native app extension long-polls the App Group socket and relays bounded requests to its background script. Both the bundled helper and its signed copy in Application Support carry the same group entitlement. Safari still requires the user to enable the extension and grant site access in Safari’s extension controls.
 
-The App Group path is unavailable to an unentitled standalone `mac-control-mcp` process. Use the packaged helper for Safari. App Group access was compile-checked but not runtime-tested because that requires a signed, enabled Safari extension and MacControlHelper.
+The Helper opens the Safari App Group connection on the first browser tool call with `browser: "safari"`. Use the signed MacControlHelper installed by MacControl for Safari. Live access with a signed, enabled Safari extension and a Helper with the matching App Group entitlement still needs verification.
 
 ## Use
 

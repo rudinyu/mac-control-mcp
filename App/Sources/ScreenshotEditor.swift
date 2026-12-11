@@ -430,7 +430,8 @@ final class ScreenshotEditorModel: NSObject, ObservableObject, NSWindowDelegate 
             alert.addButton(withTitle: String(localized: "Open Screen Recording Settings…"))
             alert.addButton(withTitle: String(localized: "Cancel"))
             if alert.runModal() == .alertFirstButtonReturn,
-               let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+               let url = PrivacyPane.settingsURL(for: .screenRecording,
+                                                macOSVersion: ProcessInfo.processInfo.operatingSystemVersion) {
                 NSWorkspace.shared.open(url)
             }
         } else {

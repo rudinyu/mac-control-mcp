@@ -10,10 +10,11 @@ Chrome、Firefox 和 Safari 的網頁操作方式，請參閱[瀏覽器 DOM 控�
 
 ## 基本流程
 
-1. **`mac_status`**：檢查權限，回報目前在前景的 App。
-2. **`mac_screenshot`**：讓代理看到畫面。
-3. **操作**：用 `mac_mouse` 點擊，用 `mac_type_text` 或 `mac_key` 輸入，或用 `mac_ui_tree` 讀取介面元素，再用 `mac_ax_action` 依 ref 操作。
-4. **再次 `mac_screenshot`**：確認結果，再進行下一步。
+1. 呼叫 `mac_status`，再用 `mac_list_apps` 確認目標 App。
+2. 用 `mac_find` 或 `mac_ui_tree` 讀取目標 App。需要看畫面時，在 `mac_screenshot` 或 `mac_screenshot_markup` 同時指定 `app` 和 `background: true`。
+3. 將控制項的 `ref`、所屬 `app` 和 `background: true` 傳給 `mac_ax_action`。可用 `set_value` 寫入欄位、`press` 按下按鈕，或用 `confirm` 操作支援確認的控制項。
+4. 如果 AX 找不到控制項，或已確認動作尚未送出，就用 `mac_screenshot` 或 `mac_screenshot_markup` 擷取指定 App 的背景視窗。從回傳影像辨認控制項，將中心點 `x`、`y`、該圖的 `screenshot_id`、相同的 `app`、`background: true` 和 `method: "mouse"` 傳給 `mac_mouse`。點擊後重新截圖確認結果。若是自繪編輯器，看到預期欄位進入編輯狀態後，將新圖的 `screenshot_id` 傳給 `mac_type_text` 或 `mac_key`。先前動作若可能已生效，請先從畫面核對結果再決定是否重試。
+5. 傳訊息時，送出前先核對聊天室標頭，送出後再查看對話紀錄是否出現新的己方訊息。
 
 指示範例：
 
@@ -25,13 +26,13 @@ Chrome、Firefox 和 Safari 的網頁操作方式，請參閱[瀏覽器 DOM 控�
 
 ## 避免大部分錯誤的兩條規則
 
-**滑鼠座標以最新的截圖為準。** `mac_mouse` 使用最近一次 `mac_screenshot` 影像裡的位置。影像的大小就是 `mac_status` 回報的螢幕尺寸（以點為單位），例如 1920 × 1080，所以影像上的位置也就是 `mac_window` 視窗座標的單位。加上 `full_resolution` 時會保留 Retina 螢幕的每個像素，寬高通常是兩倍，`mac_mouse` 這時改用像素位置。請一律以截圖回報的尺寸為準。畫面有任何移動，或解析度改變之後，都要重新截圖。
+**滑鼠座標以最新的截圖為準。** `mac_screenshot` 和 `mac_screenshot_markup` 都會回傳影像尺寸。座標 `(0, 0)` 代表該顯示器或視窗影像的左上角。在 Retina 螢幕上，`full_resolution` 會以更多像素呈現同一範圍。目標移動或內容改變後請重新截圖。
 
-**一定要指定目標 App。** 代理在終端機或 Claude Desktop 裡執行時，焦點常常會在兩次工具呼叫之間回到那個視窗。沒有指定目標的輸入，就會送進代理自己的視窗，或剛好跑到前景的 App。請在 `mac_screenshot`、`mac_mouse`、`mac_scroll`、`mac_type_text` 和 `mac_key` 加上 `app`。伺服器會先把該 App 切到前景，送出前再確認一次；如果焦點已經被其他 App 搶走，就什麼都不送。`mac_mouse` 另外會檢查：上一張截圖不是在該 App 位於前景時拍的，或它的視窗之後移動或改變了大小，或那個位置上是其他 App（例如蓋在上面的視窗、Dock 或選單列圖示），就不點擊。`mac_scroll` 在游標位於其他 App 上時不會捲動。有些面板（例如沙盒 App 的「打開」和「儲存」）在另一個程序裡執行；要點擊這種面板時，那一次點擊不要加 `app`。
+**請指定目標 App。** 在背景用 `mac_find` 找到元素後，就能直接操作它的 ref。需要看畫面或依座標點擊時，再擷取背景視窗。前景操作時，`mac_mouse` 會核對點位所屬的 App 和顯示器截圖裡的視窗，`mac_scroll` 會核對游標下方的 App。有些系統面板屬於獨立程序。
 
 沒有加 `app` 時，伺服器仍會拒絕送到代理本身所在 App（例如終端機、Claude 或 Codex）的輸入：那個 App 在前景時不送按鍵和文字，也不在它上面點擊或捲動。真的要送到那裡時，請在 `app` 寫上那個 App 的名稱。沒有加 `app` 的點擊，還需要上一張截圖時位於前景的 App 仍在前景、視窗也沒有改變。代理所在的 App 是從伺服器的上層程序找出來的，所以伺服器在 tmux 之類的工具底下執行時找不到。
 
-要確保按鍵和文字送進某個 App 的特定視窗（例如好幾份文件中的一份），請在 `window` 傳入 `mac_window list` 的 ref。只有那個視窗是該 App 的焦點視窗時才會送出；請先對它使用 `mac_window` 的 `focus`。`mac_type_text` 和 `mac_key` 的結果會寫出當時的焦點視窗。
+在前景對特定文件使用鍵盤時，可傳入從 `mac_window list` 取得的 `window` ref，該視窗必須已取得焦點。背景鍵盤輸入可指定 `app` 和預期的 `field` ref。要寫入沒有鍵盤焦點的欄位，若它提供 `set_value`，可直接用 `mac_ax_action` 寫入。
 
 可以在指示裡加一句：
 
@@ -47,13 +48,24 @@ Chrome、Firefox 和 Safari 的網頁操作方式，請參閱[瀏覽器 DOM 控�
 
 回報輔助使用和螢幕錄製權限、螢幕是否鎖定（`screen_locked` 和 `screen_locked_reason`）、螢幕簾幕狀態（`curtain_state`）、前景 App、主螢幕尺寸、使用中的所有顯示器（`displays`）、游標位置，以及上一張截圖的尺寸。沒有參數，也不會改變任何東西。每個工作階段都先呼叫它。
 
+### `mac_list_apps` 和 `mac_launch_app`
+
+以 `{}` 呼叫 `mac_list_apps` 可列出執行中的圖形介面 App，包含目前沒有視窗的 App。每筆提供名稱、bundle ID、PID、啟用類型，以及是否位於前景或隱藏。一般控制工具支援有 Dock 圖示的 App。此清單也包含選單列工具等輔助型 App。
+
+將已安裝 App 的 `bundle_id` 傳給 `mac_launch_app`，例如 `{"bundle_id":"com.apple.TextEdit"}`。預設會在背景啟動。需要切到前景時才傳入 `background: false`。結果會回報實際執行的 PID 和前景狀態，可用 `mac_window list` 確認是否有視窗。
+
 ### `mac_screenshot`
 
-把主螢幕或其他顯示器擷取成 JPEG，縮放成螢幕以點為單位的大小。影像尺寸就是下一次截圖之前 `mac_mouse` 使用的座標系，結果裡的 `width`、`height`、`full_resolution` 和 `display` 會說明是哪一種。需要螢幕錄製權限。[螢幕簾幕](#mac_curtain_status)開啟時，影像會排除簾幕，顯示簾幕底下的桌面；這時不接受 `app`，滑鼠輸入仍暫停。
+預設會將指定顯示器擷取為 JPEG，在此模式指定 `app` 會先將它切到前景。要在背景查看畫面，請提供 `app`、`background: true` 和 `mac_window list` 取得的視窗 ref。這需要輔助使用和螢幕錄製權限。啟用螢幕簾幕時，省略 `app` 可擷取簾幕底下的桌面，游標操作會暫停。
+
+當 ScreenCaptureKit 回報縮小的視窗時，工具可透過 SkyLight 再擷取同一個視窗。確認視窗身分和完整影像尺寸後，才會提供可操作的座標。幕前調度只提供縮圖時，可繼續用該 App 的 AX 控制項。在 Retina 顯示器上也請直接以回傳影像的解析度選點。
 
 | 參數 | 型別 | 說明 |
 | --- | --- | --- |
-| `app` | 字串 | 截圖前要切到前景的 App，用法同 `mac_type_text`。也會把它的視窗從「幕前調度」側邊帶回來；沒有開啟視窗的 App 可能會開一個新視窗。需要輔助使用權限。 |
+| `app` | 字串 | 執行中 App 的名稱或 bundle ID。背景視窗截圖必填。 |
+| `background` | 布林 | 擷取目標視窗時讓目前的 App 繼續留在前景。預設 `false`。 |
+| `capture_method` | 字串 | 背景視窗預設使用 `auto`，優先透過 ScreenCaptureKit 擷取。可指定 `skylight` 向 WindowServer 取得該視窗的影像。結果會列出實際擷取方式。 |
+| `window` | 字串 | 背景截圖時，用來選擇特定視窗的 AX ref。可從 `mac_window list` 取得。 |
 | `display` | 整數 | `mac_status` 的 `displays` 裡顯示器的 `index`，主螢幕排第一。預設 1。之後 `mac_mouse` 使用該顯示器上的位置。 |
 | `full_resolution` | 布林 | 保留 Retina 螢幕的每個像素，用來看清小字。資料量約為四倍，`mac_mouse` 這時使用它的像素位置。預設 false。 |
 
@@ -61,11 +73,11 @@ Chrome、Firefox 和 Safari 的網頁操作方式，請參閱[瀏覽器 DOM 控�
 
 擷取方式與 `mac_screenshot` 相同，接著回傳加上標註與不透明黑色遮蔽的 PNG。座標是相對於輸出影像的 0 到 1 比例，`(0, 0)` 在左上角、`(1, 1)` 在右下角。遮蔽會蓋住截圖和它底下的所有標註；Apple Vision 會在本機辨識這些最終像素。macOS 支援時，`recognized_text` 會包含繁體中文和英文 OCR 結果。結果不會附上未處理的原始截圖。
 
-此工具不會改變 `mac_mouse` 使用的截圖基準。要依座標操作滑鼠，請先呼叫 `mac_screenshot`。
+可直接使用回傳的影像呼叫 `mac_mouse`。請選擇遮蔽區以外的可見位置。拖曳路徑也必須避開遮蔽區。
 
 | 參數 | 型別 | 說明 |
 | --- | --- | --- |
-| `app` | 字串 | 可選；擷取前要切到前景的 App，用法同 `mac_screenshot`。 |
+| `app`、`background`、`window`、`capture_method` | 同上 | 與 `mac_screenshot` 一樣，可選擇顯示器或特定 App 視窗。 |
 | `display` | 整數 | `mac_status` 的顯示器索引；預設 1。 |
 | `full_resolution` | 布林 | 保留顯示器的每個像素。預設 false；過大的 PNG 會被拒絕。 |
 | `annotations` | 陣列，最多 50 個 | 可選的矩形和箭頭。每個項目必須有 `type`、`x1`、`y1`、`x2`、`y2`；`color` 可用 `red`、`orange`、`yellow`、`green`、`blue` 或 `white`，`line_width` 是輸出像素的 1 到 32（預設 4）。矩形取兩點的外框；箭頭由第一點指向第二點。 |
@@ -96,7 +108,10 @@ Chrome、Firefox 和 Safari 的網頁操作方式，請參閱[瀏覽器 DOM 控�
 | `action` | 字串，必填 | `move`、`click`、`double_click`、`right_click` 或 `drag` |
 | `x`、`y` | 數字，必填 | 最新截圖裡的位置：螢幕的點，加上 `full_resolution` 時則是像素 |
 | `to_x`、`to_y` | 數字 | 終點位置，`drag` 時必填 |
-| `app` | 字串 | 要點擊的 App。請先用同一個 `app` 截圖。 |
+| `app` | 字串 | 要操作的 App。 |
+| `background` | 布林 | 使用該 App 最近一次的背景視窗截圖操作指定位置。 |
+| `screenshot_id` | 字串 | 用來選擇點位的截圖 ID。`method: "mouse"` 必填。 |
+| `method` | 字串 | 背景點擊預設使用 `auto`，優先使用控制項的 AX 按壓動作。`mouse` 將事件送到目標程序。`sky_click` 可在 `screenshot_id` 指定的背景視窗中送出左鍵點擊。 |
 
 ```json
 {"action": "click", "x": 1039, "y": 2097}
@@ -126,7 +141,10 @@ Chrome、Firefox 和 Safari 的網頁操作方式，請參閱[瀏覽器 DOM 控�
 | `text` | 字串，必填 | 1 到 2000 個字元；任何 Unicode 都可以，包括中文和 emoji |
 | `app` | 字串 | 要輸入的執行中 App 名稱或 bundle ID，例如 `TextEdit` 或 `com.apple.TextEdit` |
 | `window` | 字串 | `mac_window list` 的視窗 ref；只有它是所屬 App 的焦點視窗時才會貼上 |
-| `background` | 布林 | 打進 `app` 的焦點文字欄位，不把 `app` 切到前景，也不經過剪貼簿。見[背景輸入](#背景輸入)。 |
+| `field` | 字串 | 背景輸入可指定預期的 AX 文字欄位 ref。該欄位必須已在目標 App 內取得焦點。 |
+| `background` | 布林 | 將文字事件送往指定 App，不會使用剪貼簿。 |
+| `screenshot_id` | 字串 | 依畫面輸入時，使用可確認編輯欄位已選取的最新背景視窗截圖 ID，並省略 `field` 和 `window`。 |
+| `key_method` | 字串 | 搭配背景視窗截圖使用 `sky_key`，可讓視窗在該 App 內暫時取得鍵盤焦點。 |
 
 ```json
 {"text": "測試中文 abc", "app": "TextEdit"}
@@ -134,7 +152,7 @@ Chrome、Firefox 和 Safari 的網頁操作方式，請參閱[瀏覽器 DOM 控�
 
 文字是用貼上的方式輸入：伺服器把文字放到剪貼簿、按下 Command-V，再還原你原本的剪貼簿內容。所以用注音等輸入法時也能正常輸入，模擬按鍵就做不到。如果貼上期間有其他 App 改了剪貼簿，伺服器不會覆蓋那個變更。剪貼簿內容超過 40 MB，或無法完整保存時，會取消輸入，避免你的資料遺失。
 
-結果會寫出收到文字的 App，例如 `Inserted 8 characters into TextEdit via Command-V.`，並在 `window` 寫出它焦點視窗的標題。
+結果會寫出目標 App 和當時的焦點視窗。前景輸入會送出 Command-V，需要確認欄位內容時可再讀回。
 
 ### `mac_key`
 
@@ -144,41 +162,65 @@ Chrome、Firefox 和 Safari 的網頁操作方式，請參閱[瀏覽器 DOM 控�
 | `modifiers` | 陣列 | `cmd`、`shift`、`alt`、`ctrl` 任意組合 |
 | `app` | 字串 | 同 `mac_type_text` |
 | `window` | 字串 | 同 `mac_type_text` |
-| `background` | 布林 | 按鍵時不把 `app` 切到前景。一般按鍵和只含 `shift`、`alt` 的組合使用焦點文字欄位；含 `cmd` 或 `ctrl` 的組合鍵會嘗試直接送到程序，並要求另一個已確認的 App 位於前景。見[背景輸入](#背景輸入)。 |
+| `field` | 字串 | 對使用文字欄位的背景按鍵，要求指定的 AX 欄位已取得焦點。 |
+| `background` | 布林 | 直接將事件送往 `app`。請見[背景輸入](#背景輸入)。 |
+| `screenshot_id` | 字串 | 依畫面送按鍵時，使用剛核對過的背景視窗截圖 ID，並省略 `field` 和 `window`。 |
+| `key_method` | 字串 | 搭配最新的背景視窗截圖使用 `sky_key`，可將一般字元、游標移動鍵和編輯鍵送到所選的編輯區，也可搭配 Shift。Command、Option 或 Control 組合鍵請使用既有的快捷鍵方式。 |
 
 ```json
 {"key": "n", "modifiers": ["cmd"], "app": "TextEdit"}
 {"key": "enter"}
 ```
 
-字元會依目前使用的鍵盤配置找到對應的按鍵，所以在 AZERTY 或 Dvorak 上，`cmd`+`z` 也會按下標著 Z 的鍵。使用俄文等非拉丁字母配置時，會改用 macOS 處理快速鍵時搭配的拉丁字母配置。數字一律對應最上排的鍵，即使在 AZERTY 上那排要加 `shift` 才打得出數字也一樣，因為 macOS 會把 `cmd`+`1` 等快速鍵對應到那排鍵；要在那種配置上輸入數字，請用 `mac_type_text`。需要 `shift` 或 `alt` 才能打出的字元，請給按鍵加上修飾鍵，例如在美式鍵盤上用 `1` 加 `shift` 打出 `!`，或改用 `mac_type_text` 輸入。不支援音量等多媒體鍵。
+前景 `mac_key` 會先檢查目標。`event_posted: true` 代表已呼叫 Core Graphics 送出按鍵事件，App 是否處理仍待確認，因此回報 `verified: false`。需要再次按 Enter 時，請先用 `mac_wait`、讀回輔助使用元素或擷取背景視窗確認結果。
+
+字元會依目前的鍵盤配置尋找對應按鍵，例如 `cmd`+`z` 在 AZERTY 和 Dvorak 上都會按下標示 Z 的鍵。非拉丁文字配置採用 macOS 的拉丁快捷鍵配置。數字代表最上排的鍵，即使在 AZERTY 也一樣。如需輸入特定數字或須使用修飾鍵的字元，可使用 `mac_type_text`，或指定底層按鍵與修飾鍵。多媒體鍵目前不支援。
 
 ### 背景輸入
 
-加上 `background: true` 時，`mac_type_text` 和 `mac_key` 會把輸入直接送給 `app` 的程序，`app` 不會切到前景，你正在用的 App 仍保有鍵盤。必須給 `app`，不接受 `window`。
+加上 `background: true` 時，`mac_type_text` 和 `mac_key` 會將事件送往指定的 App 程序。App 在處理事件時可能自行切到前景。請提供 `app` 並省略 `window`。
 
-- `mac_type_text` 和不含 `cmd`、`ctrl` 的背景 `mac_key` 輸入，只有在 `app` 的焦點元素是文字欄位、文字區、組合方塊或搜尋欄位，而且不是密碼欄位時才會送出。這也包括可能產生文字的 `alt` 組合。可以先用 `mac_ax_action` 的 `focus` 把焦點移過去。
+- 輸入文字或傳送不含 `cmd`、`ctrl` 的按鍵前，先確認目標 App 的焦點在文字欄位、文字區、組合方塊或搜尋欄位。如果目前沒有焦點欄位，可用 `mac_find` 找出要操作的控制項並檢查 `actions`。有些網址列可用 `press` 進入編輯模式。執行背景 AX 按壓後，請確認焦點欄位和前景狀態再輸入。
 - 文字以打字的方式送入，不經過剪貼簿，也不經過輸入法，所以中文和 emoji 會照原樣送達。
 - `mac_key` 含 `cmd` 或 `ctrl` 的組合鍵會走 App 層級路徑。必須明確指定執行中的 `app`，但不需要焦點文字欄位。伺服器必須確認另一個已知 App 位於前景；事件只送到目標程序，不會啟動目標，也不會送到全域 HID。若無法確認前景 App，或目標 App 已在前景，就不會送出快捷鍵。只含 `shift` 和／或 `alt` 的組合仍使用文字欄位安全路徑，因為 `alt` 可能輸入文字。
 - 程序定向的快捷鍵屬於盡力嘗試。Core Graphics 不會確認事件是否送達或 App 是否處理，因此這條路徑一律回報 `verified: false`；重試前請先查看 App。文字輸入及 `mac_key` 不含 `cmd`、`ctrl` 的組合會讀回欄位，`verified` 表示欄位是否顯示文字，或焦點欄位的文字、選取範圍是否改變。像 `end` 這種在文字區只會捲動的按鍵，也會回報 `verified: false`。
-- [螢幕簾幕](#mac_curtain_status)開啟、其他鍵盤輸入暫停時也能使用。
-- `mac_mouse` 和 `mac_scroll` 使用實際游標，無法操作背景 App；不會模擬背景游標移動、點擊、拖曳或捲動。請改用 `mac_ax_action` 操作輔助使用元素。
+- [螢幕簾幕](#mac_curtain_status)開啟時，可以使用原有的背景鍵盤輸入。依截圖操作需要在簾幕關閉時重新擷取視窗。
+- 背景點擊時，從截圖選擇遮蔽區外的可見位置，並傳入該圖的 `screenshot_id`。工具會將事件送到目標程序，透過 `CGEventSetWindowLocation` 指定視窗內的點位。macOS 有匯出這個函式，但公開 SDK 標頭沒有宣告它。系統缺少這個函式時，工具會在送出前回報。有些控制項只接受作用中視窗的點擊。看到 `event_posted: true` 後，請重新截圖確認結果，並用新圖的 ID 執行下一個依畫面判斷的動作。
 
-要在背景執行輔助使用動作，請加上 `background: true`，並在 `app` 指定 ref 所屬的 App。伺服器必須確認另一個 App 正在前景，而且不會主動啟動目標 App。這種模式不接受 `focus` 和 `raise`。有些 App 處理輔助使用動作時仍可能自行切到前景，因此結果會回報原前景 PID 是否保持不變；如果焦點改變或無法確認，結果也會說明。mac-control 不會把焦點切回。
+遇到沒有 AX 文字欄位的自繪編輯區，先從截圖定位並點選，再擷取一張背景視窗截圖。確認編輯區後，將新圖的 `screenshot_id` 交給 `mac_type_text` 或 `mac_key`。工具會先確認視窗與前景 App，再將鍵盤事件送到目標程序。系統啟用「安全鍵盤輸入」時會拒絕操作。有些視窗會忽略背景按鍵，請從下一張截圖確認文字或動作結果。
 
-背景文字輸入曾在 TextEdit 驗證。送到程序的背景快捷鍵屬於盡力嘗試，各 App 的處理方式可能不同，也可能被忽略，尤其是瀏覽器和 Electron App。事件送達與 App 處理結果都無法確認，重試前請先查看 App。
+如果編輯區需要作用中的視窗，可對畫面上的控制項指定 `method: "sky_click"`。點選後再截圖確認，將新圖的 ID 和 `key_method: "sky_key"` 交給鍵盤工具。回傳的 `key_method` 會列出實際採用的方式。`sky_key` 會透過 macOS 非公開介面，讓視窗在目標 App 裡暫時取得鍵盤焦點。若已核對自繪編輯區所屬視窗，仍無法確認該視窗取得鍵盤焦點，`windowed` 會將帶有視窗編號的按鍵直接送到該程序。MacControl 會在送出前選定方式。如果先前的點擊或按鍵可能已經生效，請先讀回結果再決定是否重試。
+
+執行背景輔助使用動作時，請同時提供 `app`、`ref` 和 `background: true`。工具會確認 ref 屬於目標 App，而且當時有另一個已知 App 位於前景。`foreground_app_before`、`foreground_app_after` 和 `foreground_changed` 記錄操作前後的前景狀態，`null` 表示當時無法確認。若目標 App 自行切到前景，請先查看它的狀態。背景模式會拒絕 `focus` 和 `raise`。
+
+### App 相容性
+
+背景截圖取決於 WindowServer 當下保留的視窗影像。在 2 倍顯示器上，WeChat 位於背景時，SkyLight 曾取得 1291 × 640 點視窗的完整 2582 × 1280 像素影像。幕前調度的配置改變後，同一扇視窗只取得 268 × 212 像素。LINE 的 1065 × 766 點視窗也曾只取得 214 × 222 像素。MacControl 都拒絕使用縮圖定位點擊。兩個 App 仍可透過 AX 操作搜尋欄。
+
+`mac_list_apps` 會列出有 Dock 圖示的 App，也會列出選單列工具等輔助 App。桌面輸入工具以名稱或 bundle ID 操作有 Dock 圖示的執行中 App。Finder、Chrome 和 LINE 都能提供 AX 視窗；同一個 App 的不同視窗也可能提供不同控制項。自繪控制項若沒有 AX 動作，可從視窗截圖定位點擊，再用下一張截圖確認畫面變化。
+
+在 macOS 27.2.1 的背景 AppKit 文件視窗，自繪編輯區收到依截圖定位的點擊、分兩次送出的完整 Unicode 文字，以及一次 Enter。另一次使用 `sky_click` 的實測中，編輯區收到一次點擊，接著透過 `windowed` 收到完整文字和一次 Enter，前景 App 全程相同。同一個控制項放在非啟用式工具面板（`NSPanel`）時，可以點擊，程序也觀察得到按鍵，但編輯區仍是空的。這種情況應先讀回畫面，再決定下一步。
+
+LINE 26.6.0 的聊天列表搜尋欄是標為「搜尋聊天和訊息」的 `AXTextField`。WeChat 4.2.1 的搜尋欄和聊天輸入框都是 `AXTextArea`，其中搜尋欄標為 `Search`。兩個 App 的搜尋欄都已通過背景 `set_value`、獨立讀回及清空驗證。LINE 測試中，26 字元的查詢只讀回前 20 個字元。遇到這種情況，先看欄位實際留下的內容。
+
+TextEdit 已驗證可接受背景文字輸入。對聊天 App，送出前先核對聊天室標頭，按下 Enter 後再查看該聊天室是否出現剛送出的訊息。
+
+### `mac_prepare_web_accessibility`
+
+Chrome 及 Slack、VS Code 等 Electron App 有時要等收到要求，才會建立網頁內容的 AX 樹。若只看到視窗外框，可用 App 名稱或 bundle ID 呼叫 `mac_prepare_web_accessibility`，例如 `{"app":"com.google.Chrome","max_depth":5}`。工具會向該 App 要求輔助使用支援，再回傳 AX 樹。`max_depth` 可省略，範圍與 `mac_ui_tree` 相同。`web_accessibility` 會列出各項要求的回應與讀回值。請從樹中確認是否出現需要的控制項，再用 `mac_find` 定位。一般的 `mac_ui_tree` 查詢仍是唯讀。Chrome 也可以透過擴充功能操作網頁 DOM。[瀏覽器控制](BROWSER_CONTROL.zh-TW.md)
 
 ### `mac_ui_tree`
 
 | 參數 | 型別 | 說明 |
 | --- | --- | --- |
 | `max_depth` | 整數，0 到 8 | 讀取深度；預設 5 |
-| `root` | 字串 | 改從這個 ref 往下讀，而不是焦點視窗 |
+| `root` | 字串 | 從指定的 ref 往下讀 |
+| `children_offset` | 整數 | 與 `root` 一起使用，從指定的索引（從 0 起算）讀取一頁直接子元素。 |
 | `app` | 字串 | 要讀取的 App；預設是前景 App |
 
 以 JSON 回傳該 App 焦點視窗的輔助使用樹，包括每個元素的角色、標題、描述和值，以及目前取得鍵盤焦點的元素。可以用名稱找按鈕和欄位，不必靠像素位置。最多讀 200 個元素、最多 5 秒，每個值截到 200 個字元。密碼欄位的內容一律不會回傳。指定 `app` 時只讀取，不會把該 App 切到前景。
 
-可以操作的元素另外會有 `ref`（例如 `"ref": "k3f9q2.12"`）和 `actions`，也就是它支援的 `mac_ax_action` 動作。子元素沒有全部列出的元素，會顯示 `more_children`（沒有列出的數量），也會有 `ref`；把這個 ref 當作 `root` 傳入，就能往下讀。原因有兩種：你指定的 `max_depth`，以及讀取提早停止。ref 由快照 ID、一個點和元素在該快照中的編號組成；結果的 `snapshot` 欄位就是快照 ID。每次讀取（包括讀取整棵 `mac_ui_tree`、`mac_find`、`mac_wait` 和 `mac_window list`）都把 ref 加進該 App 目前的快照：再次讀到的元素沿用原本的 ref，先前的 ref 在元素消失前都有效。一個 App 的快照發出 5000 個 ref 之後，下一次讀取會開始新的快照，舊的 ref 隨之失效。快照 ID 是隨機產生的，所以 mac-control 重新啟動前留下的 ref 會被拒絕，不會誤指到別的元素。視窗很大時，先用較小的 `max_depth` 讀概況，再往下展開。
+可操作的元素會提供 `ref` 和 `actions`。有子元素尚未列出的節點會提供自己的 `ref` 和 `more_children`。若要查看超過 200 個元素上限的同層項目，將該節點的 ref 當作 `root`，從 `children_offset: 0` 開始讀，再以同一個 `root` 和回傳的 `next_offset` 讀下一頁，直到 `next_offset` 為 `null`。需要某個子項目的下一層時，可用它的 ref 另查。
 
 結果會說明讀取是否提早停止：
 
@@ -186,7 +228,7 @@ Chrome、Firefox 和 Safari 的網頁操作方式，請參閱[瀏覽器 DOM 控�
 | --- | --- |
 | `complete` | 讀完 `max_depth` 以內的所有元素時為 `true`。只因 `max_depth` 而沒有列出的元素不會讓它變成 `false`。 |
 | `truncated` | 讀取提早停止時為 `true` |
-| `stopped_by` | 停止的原因：`element_limit`（200 個元素）、`time_limit`（5 秒）或 `app_not_answering`；沒有提早停止時為 `null` |
+| `stopped_by` | 可能是 `element_limit`（200 個元素）、`time_limit`（5 秒）、`app_not_answering` 或 `read_error`。完整讀取時為 `null`。 |
 | `elements_read` | 讀了多少個元素 |
 | `unanswered` | App 在 2 秒內沒有回應的元素數，每個都標示 `"unanswered": true` |
 
@@ -214,7 +256,8 @@ App 停止回應時（例如忙碌或當掉），讀取會在那裡停止，不�
 
 - `element_limit` 或 `time_limit`：請用 `root` 縮小範圍。
 - `app_not_answering`：App 忙碌或沒有回應，搜尋在第一個沒得到回答的問題就停止，不會逐一等待每個元素。
-- `null`：搜尋跑完了，但有些地方只搜到 40 層，或有元素讀不到。
+- `read_error` 表示視窗或元素的資料未能完整讀取。
+- `match_limit` 表示已達要求的筆數，而且還有元素尚未搜尋。遇到深度上限時，結果也可能是 `complete: false` 且 `stopped_by: null`。
 
 ```json
 {"app": "TextEdit", "role": "button", "text": "Save"}
@@ -246,7 +289,7 @@ App 停止回應時（例如忙碌或當掉），讀取會在那裡停止，不�
 | `width`、`height` | 數字 | `resize` 用 |
 | `app` | 字串 | `list` 時是要列出的 App；其他動作沒有給 `window` 時，操作這個 App 的焦點視窗 |
 
-`list` 回傳每個視窗的 App、標題、`frame`、`minimized`、`main`、`focused` 和 `ref`。沒有給 `app` 時，列出所有有 Dock 圖示的 App 的視窗，最多 100 個。座標單位是螢幕的點，也就是 `mac_status` 裡 `main_display` 的單位，和預設的 `mac_screenshot` 影像單位相同。
+`list` 會查詢焦點視窗、主視窗與輔助使用的視窗清單。如果都沒有結果，也會檢查 App 的直屬 AX 子元素。每個視窗只回傳一次，包含 App、標題、以螢幕點為單位的 `frame`、`minimized`、`main`、`focused` 和 `ref`。省略 `app` 時會查詢所有具 Dock 圖示的 App。`truncated` 表示超過 100 個視窗。若 `complete` 為 `false`，可透過 `stopped_by` 與 `failed_apps` 確認哪些資料尚未讀取。
 
 `focus` 會還原最小化的視窗、把它移到最上層，並把它的 App 切到前景。`move` 和 `resize` 會回傳視窗和 `as_requested`；App 把視窗放到或調成不同的位置或大小時（例如為了留在螢幕內），它是 `false`。大小固定的視窗會以 `ACTION_UNSUPPORTED` 拒絕。視窗已經是要求的狀態時，`minimize` 和 `restore` 不會送出任何東西。開啟「幕前調度」（Stage Manager）時，macOS 可能會忽略這兩個動作，工具會回報 `OUTCOME_UNKNOWN`。
 
@@ -264,7 +307,7 @@ App 停止回應時（例如忙碌或當掉），讀取會在那裡停止，不�
 | `action` | 字串，必填 | `press`、`show_menu`、`increment`、`decrement`、`confirm`、`cancel`、`raise`、`scroll_to_visible`、`set_value`、`focus`、`select`、`deselect`、`expand`、`collapse`、`check` 或 `uncheck` |
 | `value` | 字串，最多 2000 個字元 | `set_value` 要設定的文字；其他動作不能使用 |
 | `app` | 字串 | 如果指定，必須是 ref 所屬的 App；`background: true` 時必填 |
-| `background` | 布林 | 不啟動 ref 所屬 App，直接操作元素。必須指定與 ref 相同的 `app`，而且要有另一個已確認的前景 App。這種模式不接受 `focus` 和 `raise`。結果會回報原前景 PID 是否保持不變；輔助使用動作仍可能讓目標 App 自行切到前景，而且不會把焦點切回。預設 `false` |
+| `background` | 布林 | 設為 `true` 時，必須指定與 ref 相符的 `app` 且有另一個已確認的 App 在前景，這時不接受 `focus` 或 `raise`。省略此參數且指定 `app` 時，一般動作直接走 AX，並回報操作前後的前景 App，包括目標本來就在前景的情況。 |
 
 透過輔助使用直接操作元素，所以不需要座標，不會移動游標，不會主動啟動 App，也不會使用剪貼簿。送出前會確認 App 沒有結束或重新開啟、元素仍然存在且角色相同，而且仍支援該動作。密碼欄位不能設定。`select` 和 `deselect` 設定列或項目是否被選取；`expand` 和 `collapse` 展開或收合大綱列或展開三角形；`check` 和 `uncheck` 只在核取方塊不是要求的狀態時才按下它。這四組動作在元素已經是要求的狀態時不會送出任何東西。`scroll_to_visible` 會把元素捲動到可見範圍，主要由網頁內容提供。對存放數字的元素（例如滑桿或步進器），`set_value` 會送出數字，有限十進位數字以外的值會被拒絕。有些 App 處理輔助使用動作時可能自行切到前景；加上 `background: true` 時，mac-control 會回報動作後的前景狀態，不會嘗試切回原本的 App。
 
@@ -321,7 +364,9 @@ App 停止回應時（例如忙碌或當掉），讀取會在那裡停止，不�
 
 回報本機螢幕簾幕：`state`、`native_screen_locked`、`display_count`，以及說明代理為何暫停的 `message`（若有暫停）。沒有參數，也不會改變任何東西。
 
-螢幕簾幕是 MacControl.app 蓋在每部顯示器上的黑色遮罩，讓 Mac 旁邊的人看不到代理在做什麼。只有在 Mac 前的人能按 Control-Option-Command-F12 開關它，任何工具都不能。它只遮住畫面，不是 macOS 鎖定畫面，也不能阻止在 Mac 前的人使用電腦。
+升級後，請重新開啟新版 MacControl.app，讓它恢復先前的簾幕狀態並通知 Helper。如果選單列仍在執行舊版主程式，新版 Helper 可能會回報 `fault` 並暫停輸入，直到新版主程式接手。
+
+螢幕簾幕是 MacControl.app 蓋在每部顯示器上的黑色遮罩，讓 Mac 旁邊的人看不到代理在做什麼。`mac_curtain_enable` 可以請已在執行的 MacControl.app 蓋住所有顯示器；不會啟動 App，只有在 macOS 未鎖定且已確認每部顯示器都被遮住時才回報成功。任何工具都不能移除簾幕；只能由 Mac 前的人按 Control-Option-Command-F12 恢復畫面。簾幕只遮住畫面，不是 macOS 鎖定畫面，也不能阻止在 Mac 前的人使用電腦。
 
 | `state` | 代理能做什麼 |
 | --- | --- |
@@ -333,6 +378,10 @@ App 停止回應時（例如忙碌或當掉），讀取會在那裡停止，不�
 在 MacControl 選單開啟「**有人使用這台 Mac 時鎖定**」後，簾幕開著時只要在 Mac 上有任何鍵盤或滑鼠輸入（快捷鍵本身和修飾鍵除外），就會在約半秒內像按 Control-Command-Q 一樣鎖定 Mac。這第一個按鍵或點擊仍會送到簾幕後面的 App。之後用密碼解鎖會恢復畫面，因為能解鎖的就是你本人。其他程式送出的鍵盤或滑鼠事件也算在內，但代理的背景輸入不算。若 3 秒內沒有鎖定成功，簾幕保留，代理暫停。此設定預設關閉。
 
 簾幕蓋上時正在進行的錄影仍可停止，但不會回傳檔案。macOS 鎖定期間，簾幕藏在鎖定畫面後，由鎖定本身的限制決定代理能做什麼。
+
+### `mac_curtain_enable`
+
+請已在執行的 MacControl.app 開啟螢幕簾幕。沒有參數；只有在 App 確認簾幕蓋住每部顯示器後才會回報成功。若 MacControl.app 未執行、原生工作階段已鎖定，或無法確認完整覆蓋，要求會失敗。這是單向操作；只能在 Mac 前按 Control-Option-Command-F12 移除簾幕。
 
 ### `mac_record_start`、`mac_record_status`、`mac_record_stop`
 

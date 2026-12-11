@@ -47,11 +47,31 @@ if ! codesign --verify --deep --strict "$app" 2>/dev/null || ! codesign -dvv "$a
   echo "$app is not signed with Developer ID. Build it with: sh scripts/build-app.sh --sign" >&2
   exit 1
 fi
+helper="$app/Contents/Helpers/MacControlHelper.app"
+if [ ! -d "$helper" ]; then
+  echo "The signed app is missing its MacControlHelper.app bundle: $helper" >&2
+  exit 1
+fi
 out=$(dirname -- "$app")
 version=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "$app/Contents/Info.plist")
 work=$(mktemp -d)
 mount="$work/mount"
 trap 'hdiutil detach -quiet "$mount" 2>/dev/null; rm -rf "$work"' EXIT
+
+# The Helper is copied into Application Support as its own app, so give that bundle its own ticket.
+helper_copy="$work/MacControlHelper.app"
+ditto "$helper" "$helper_copy"
+helper_zip="$work/MacControlHelper-$version.zip"
+ditto -c -k --keepParent "$helper_copy" "$helper_zip"
+submit "$helper_zip"
+xcrun stapler staple "$helper_copy"
+xcrun stapler validate "$helper_copy"
+
+# Embed the stapled Helper and re-sign only the outer app, preserving its identifier and signature metadata.
+rm -rf "$helper"
+ditto "$helper_copy" "$helper"
+codesign --force --timestamp --preserve-metadata=identifier,entitlements,requirements,flags,runtime --sign "$identity" "$app"
+codesign --verify --deep --strict "$app"
 
 # The app, sent as a ZIP since notarytool does not take a bundle.
 zip="$work/MacControl-$version.zip"
@@ -59,6 +79,8 @@ ditto -c -k --keepParent "$app" "$zip"
 submit "$zip"
 xcrun stapler staple "$app"
 xcrun stapler validate "$app"
+xcrun stapler validate "$helper"
+codesign --verify --deep --strict "$app"
 
 # The DMG, made from the stapled app.
 staging="$work/dmg"
@@ -78,5 +100,6 @@ hdiutil attach -quiet -nobrowse -readonly -mountpoint "$mount" "$dmg"
 spctl --assess --type execute -vv "$mount/MacControl.app"
 codesign --verify --deep --strict "$mount/MacControl.app"
 xcrun stapler validate "$mount/MacControl.app"
+xcrun stapler validate "$mount/MacControl.app/Contents/Helpers/MacControlHelper.app"
 spctl --assess --type open --context context:primary-signature -vv "$dmg"
 echo "Notarized and stapled: $app and $dmg"

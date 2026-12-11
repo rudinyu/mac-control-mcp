@@ -1,0 +1,98 @@
+import Foundation
+
+// Results of reading an app's Accessibility window attributes. Missing or unsupported optional attributes are
+// normal; other errors make a negative window/search result incomplete.
+enum AXWindowReadStatus: Equatable {
+    case success
+    case noValue
+    case unsupported
+    case readError
+    case appNotAnswering
+}
+
+struct AXWindowPageRange {
+    let offset: Int
+    let count: Int
+    let nextOffset: Int?
+    let remaining: Int
+}
+
+struct AXWindowRoleCandidate<Element> {
+    let element: Element
+    let role: String?
+    let status: AXWindowReadStatus
+}
+
+enum AXWindowDiscovery {
+    // Keep focus and main windows first, then AXWindows order. The caller separately checks AXChildren when the
+    // standard sources yield no confirmed windows.
+    static func ordered<Element>(focused: Element?, main: Element?, windows: [Element], fallbackChildren: [Element],
+                                 equals: (Element, Element) -> Bool) -> [Element] {
+        var result: [Element] = []
+        let candidates = [focused, main].compactMap { $0 } + windows
+        for element in candidates.isEmpty ? fallbackChildren : candidates {
+            if !result.contains(where: { equals($0, element) }) { result.append(element) }
+        }
+        return result
+    }
+
+    // Only confirmed AXWindow roles may enter the window list or window refs. Other successfully read roles are
+    // ordinary elements; callers can retain them as separate search roots. An unreadable role makes discovery partial.
+    static func verifiedWindows<Element>(candidates: [AXWindowRoleCandidate<Element>], windowRole: String,
+                                         includeOtherRoles: (Element) -> Bool = { _ in false },
+                                         equals: (Element, Element) -> Bool)
+        -> (elements: [Element], otherSearchRoots: [Element], statuses: [AXWindowReadStatus]) {
+        var elements: [Element] = []
+        var otherSearchRoots: [Element] = []
+        var statuses: [AXWindowReadStatus] = []
+        for candidate in candidates {
+            switch candidate.status {
+            case .success:
+                if candidate.role == windowRole {
+                    if !elements.contains(where: { equals($0, candidate.element) }) { elements.append(candidate.element) }
+                } else if includeOtherRoles(candidate.element),
+                          !otherSearchRoots.contains(where: { equals($0, candidate.element) }) {
+                    otherSearchRoots.append(candidate.element)
+                }
+            case .readError, .appNotAnswering:
+                statuses.append(candidate.status)
+            case .noValue, .unsupported:
+                // These are only normal for optional window attributes, not for an element role read.
+                statuses.append(.readError)
+            }
+        }
+        return (elements, otherSearchRoots, statuses)
+    }
+
+    // Errors from any required window query are retained even when another attribute yielded usable windows.
+    // A timeout is the most useful explanation when both kinds of error occurred.
+    static func stoppedBy(_ statuses: [AXWindowReadStatus]) -> String? {
+        if statuses.contains(.appNotAnswering) { return "app_not_answering" }
+        if statuses.contains(.readError) { return "read_error" }
+        return nil
+    }
+
+    // Compute a bounded direct-child range before asking AX to copy any values.
+    static func pageRange(totalCount: Int, offset: Int, limit: Int) -> AXWindowPageRange {
+        let start = min(max(offset, 0), max(totalCount, 0))
+        let count = min(max(totalCount - start, 0), max(limit, 0))
+        let end = start + count
+        return AXWindowPageRange(offset: start, count: count, nextOffset: count > 0 && end < totalCount ? end : nil,
+                                 remaining: max(totalCount - end, 0))
+    }
+
+    // Callers increment observedCount for each candidate and stop only when a candidate beyond the cap exists.
+    static func hasExceededLimit(observedCount: Int, limit: Int) -> Bool {
+        observedCount > max(limit, 0)
+    }
+
+    // mac_wait may only report absent after every required window and tree read succeeded.
+    static func confirmsAbsent(matchCount: Int, complete: Bool) -> Bool {
+        matchCount == 0 && complete
+    }
+
+    // Reaching the requested match count is complete only if no queued root/sibling or current child remains.
+    static func searchLimitHasUnvisitedElements(hasQueuedElements: Bool, currentHasChildren: Bool) -> Bool {
+        hasQueuedElements || currentHasChildren
+    }
+}

@@ -157,6 +157,30 @@ class BrowserExtensionTests(unittest.TestCase):
         self.assertIn("secondary cancellation reaches the primary request promptly", tests)
         self.assertIn("secondary client proxies a request", tests)
 
+    def test_safari_app_group_listener_is_deferred_until_a_safari_request(self):
+        control = (ROOT / "Sources/MacControl/BrowserControl.swift").read_text(encoding="utf-8")
+        bridge = control[control.index("private final class BrowserBridge"):control.index("final class BrowserControl")]
+        initializer = bridge[bridge.index("    init() {"):bridge.index("    private func ensureSafariListener")]
+        setup = bridge[bridge.index("    private func ensureSafariListener"):bridge.index("    func request(")]
+        request = bridge[bridge.index("    func request("):bridge.index("    private func retire(")]
+        safari_request = bridge[bridge.index("    private func safariRequest"):bridge.index("    private func handleSafariMessage")]
+
+        self.assertIn("BrowserNativeWire.bindAndListen()", initializer)
+        self.assertNotIn("safariSocketPath", initializer)
+        self.assertNotIn("bindAndListen(at:", initializer)
+        self.assertIn("safariSetupLock.lock()", setup)
+        self.assertLess(setup.index("hasSafariAppGroupEntitlement()"), setup.index("BrowserNativeWire.safariSocketPath"))
+        self.assertIn("BrowserNativeWire.safariSocketPath", setup)
+        self.assertIn("BrowserNativeWire.bindAndListen(at: path)", setup)
+        self.assertLess(safari_request.index("try cancellation?.check()"), safari_request.index("ensureSafariListener()"))
+        self.assertIn("ensureSafariListener()", safari_request)
+        self.assertLess(request.index("if proxyOwnerActive"), request.index('if browser == "safari"'))
+        self.assertIn("private var safariPollerGraceDeadline: Date?", bridge)
+        self.assertIn("if safariPollerGraceDeadline == nil", safari_request)
+        self.assertIn("let pollDeadline = safariPollerGraceDeadline ?? Date()", safari_request)
+        self.assertNotIn("let pollDeadline = Date().addingTimeInterval(3)", safari_request)
+        self.assertIn("while safariPollers == 0 && Date() < pollDeadline", safari_request)
+
     def test_browser_tool_urls_redact_query_and_fragment_and_docs_explain_it(self):
         core = (EXTENSION / "shared/background-core.js").read_text(encoding="utf-8")
         control = (ROOT / "Sources/MacControl/BrowserControl.swift").read_text(encoding="utf-8")

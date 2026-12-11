@@ -33,7 +33,7 @@ Set Up 完成後，視窗會關閉，MacControl 會常駐在**選單列**。選�
 
 視窗頂端會用一行字說明整體狀態，例如「Ready: 3 clients connected, sandbox running.」。每個客戶端都有一個開關：打開就會連接；關閉時會先詢問，再從該客戶端移除 `mac-control` 和 `mac-exec`。修改設定後，橫幅會列出還在用舊設定的客戶端，按 **Apply** 就會更新。MacControl 必須放在「應用程式」裡才能連接客戶端，以免客戶端指到「下載項目」裡的副本。
 
-**說明**區塊會顯示版本，並可以打開版本說明、這份使用說明、工作資料夾、指令紀錄（每一個 sandbox 和 `host_exec` 指令），以及 MacControl 自己的設定紀錄。當 MacControl 使用自己管理的 Linux VM 時，Sandbox 那一列會顯示它的 CPU 和記憶體，並有**停止 VM** 可以釋放記憶體；代理需要時 VM 會自己再啟動。使用 Apple container 時，這一列同樣有**啟動**和**停止**，用來控制 container 服務。在 Apple Silicon 上，「開始設定」會下載 Apple container 安裝程式，確認它經過 Apple 簽章和公證後打開；你完成安裝程式後，設定會自己接著進行。某個步驟失敗時，**拷貝錯誤訊息**和**顯示紀錄**可以看到完整的錯誤。**從這台 Mac 移除…**（在**更多**選單裡）會中斷所有客戶端、刪除 sandbox 和下載的工具，並重設設定和 MacControlHelper 的權限，你的工作資料夾、紀錄，以及 `~/Movies/MacControl` 裡的錄影檔會保留。如果 macOS 仍保留 MacControlHelper 的螢幕錄製權限，MacControl 會打開那一頁，讓你用「–」移除。sandbox 指的是 MacControl 自己的 Linux VM；如果用的是你自己的 Docker 或 Apple container，則是裡面的 `mac-exec-sandbox` image，Docker 和 Apple container 本身會保留。如果沒有其他程式在用 Apple container，可以另外執行 `/usr/local/bin/uninstall-container.sh` 移除。沒有先按「移除」就把 MacControl 丟到垃圾桶，這些都會留在 Mac 上。
+**說明**區塊會顯示版本，並可以打開版本說明、這份使用說明、工作資料夾、指令紀錄（每一個 sandbox 和 `host_exec` 指令），以及 MacControl 自己的設定紀錄。當 MacControl 使用自己管理的 Linux VM 時，Sandbox 那一列會顯示它的 CPU 和記憶體，並有**停止 VM**可以釋放記憶體；代理需要時 VM 會自己再啟動。使用 Apple container 時，這一列同樣有**啟動**和**停止**，用來控制 container 服務。在 Apple Silicon 上，「開始設定」會下載 Apple container 安裝程式，確認它經過 Apple 簽章和公證後打開；你完成安裝程式後，設定會自己接著進行。某個步驟失敗時，**拷貝錯誤訊息**和**顯示紀錄**可以看到完整的錯誤。**從這台 Mac 移除…**（在**更多**選單裡）會中斷所有客戶端，刪除 sandbox、下載的工具和獨立安裝的 MacControlHelper.app，並重設 MacControl 的設定和 Helper 權限；你的工作資料夾、紀錄，以及 `~/Movies/MacControl` 裡的錄影檔會保留。如果 macOS 仍保留 MacControlHelper 的螢幕錄製權限，MacControl 會打開那一頁，讓你用「–」移除權限項目。sandbox 指的是 MacControl 自己的 Linux VM；如果用的是你自己的 Docker 或 Apple container，則是裡面的 `mac-exec-sandbox` image，Docker 和 Apple container 本身會保留。如果沒有其他程式在用 Apple container，可以另外執行 `/usr/local/bin/uninstall-container.sh` 移除。沒有先按「移除」就把 MacControl 丟到垃圾桶，這些都會留在 Mac 上。
 
 MacControl 使用自己管理的 Linux VM 時，macOS 可能會通知「colima」可以在背景執行，那就是這台 VM，屬於正常現象。
 
@@ -60,7 +60,7 @@ MacControl 不會自己替換自己。更新步驟：
 
 對 MCP 控制而言，macOS 的輔助使用和螢幕錄製權限，是給「負責 mac-control 的那個程序」，不是 MacControl 本身：
 
-- **Claude Desktop 和 Codex App**：它們以 mac-control 自己的名義啟動它，所以要開 **MacControlHelper.app**。「設定」會向 macOS 要求一次權限，MacControlHelper.app 就會出現在兩個清單裡，你只要打開開關。Permissions 區塊的**向 macOS 要求**可以再要求一次；如果 macOS 已經問過，則直接打開系統設定。區塊也會顯示每個權限是否已開啟，兩個都開啟之前，MacControl 不會顯示「已就緒」。
+- **Claude Desktop 和 Codex App**：它們以 mac-control 自己的名義啟動它，所以要開獨立安裝的 **MacControlHelper.app**。MacControl 會把已簽署的 Helper 從 App 內複製到 `~/Library/Application Support/MacControl/MacControlHelper.app`，放在 MacControl.app 外，讓 macOS 將它列為獨立的 TCC 權限項目。「開始設定」會請 macOS 要求這些權限；由 macOS 顯示核准流程，你必須在「系統設定」中逐一核准。如果權限區段沒有列出 MacControlHelper.app，請按「+」，從 `~/Library/Application Support/MacControl` 選取它。Permissions 區塊的**向 macOS 要求**會在需要時啟動權限請求；先前已請求過時則開啟對應的系統設定區段。區塊也會顯示每個權限是否已開啟；**在 Finder 顯示 Helper** 會開啟已安裝的複本。從 0.14.5 更新後，請按「開始設定」更新客戶端設定中的伺服器路徑，再開啟 Helper 的權限開關並重新啟動客戶端。兩個權限都開啟之前，MacControl 不會顯示「已就緒」。
 - **在終端機裡跑的 Claude Code 或 Codex**：你執行它的終端機 App，例如「終端機」或 iTerm2。
 
 權限提示顯示的是「提出要求的 App」，不一定是你以為的那一個：
@@ -72,7 +72,7 @@ MacControl 不會自己替換自己。更新步驟：
 | **Claude**、**ChatGPT** 或 **Codex** 本身 | 那個 App 自己的功能，例如它內建的電腦操作，不是 mac-control | mac-control 不需要；只有你要用那個功能才允許。 |
 | **mac-control-mcp** | 從原始碼建置、由桌面 App 啟動的 mac-control | 如果是你自己這樣設定的就允許。 |
 
-macOS 不允許任何 App 代替你打開這些開關。打開後，完全結束並重開客戶端，請代理呼叫 `mac_status` 確認。在 macOS 27，「輔助使用」改名為 **Device Control and Data Access**。
+macOS 不允許任何 App 代替你打開這些開關。打開後，完全結束並重開客戶端，請代理呼叫 `mac_status` 確認。UI 自動化使用的區段在 macOS 27 以前是 **輔助使用**，macOS 27.0–27.2 是 **Device Control and Data Access**，macOS 27.3 起是 **System & App Protection Override**。macOS 27.3 起，MacControl 會開啟「隱私權與安全性」主頁，不使用舊的區段直達連結。
 
 螢幕截圖編輯器與 MCP 控制分開。可從選單列的 **Capture Screenshot…** 開啟，或按 **Control-Option-Command-5**。第一次擷取時，MacControl.app 會要求自己的螢幕錄製權限，這和 **MacControlHelper.app** 的權限分開。編輯器會排除 MacControl 自己的視窗，並在原生鎖定畫面或螢幕簾幕開啟時拒絕擷取。**Save PNG** 和 **Copy Image** 匯出已套用不透明遮蔽的最終影像。**Copy Text** 會在這張遮蔽後的影像上執行本機 Apple Vision OCR，並複製結果。
 
@@ -92,7 +92,8 @@ macOS 不允許任何 App 代替你打開這些開關。打開後，完全結束
 
 | 項目 | 位置 |
 | --- | --- |
-| 伺服器 | `/Applications/MacControl.app/Contents/Helpers/`：`MacControlHelper.app`（mac-control）和 `mac-exec-mcp` |
+| mac-control 伺服器 | `~/Library/Application Support/MacControl/MacControlHelper.app/`（從 MacControl.app 內已簽署的 Helper 複製） |
+| mac-exec 伺服器 | `/Applications/MacControl.app/Contents/Helpers/mac-exec-mcp` |
 | 設定 | `~/Library/Preferences/tw.com.eaman.MacControl.plist` |
 | 設定紀錄 | `~/Library/Logs/MacControl/setup.log` |
 | Colima、Lima、Docker CLI（由 App 安裝時） | `~/Library/Application Support/MacControl/runtime/` |
@@ -164,7 +165,7 @@ macOS 不允許任何 App 代替你打開這些開關。打開後，完全結束
    defaults delete tw.com.eaman.MacControl
    ```
 
-5. 移除權限項目。在**系統設定 → 隱私權與安全性 → 輔助使用**（macOS 27 叫 **Device Control and Data Access**）選取 **MacControlHelper.app**；如果你曾為舊版手動加入 `mac-control-mcp`，也選取它，按 **–**。**螢幕與系統音訊錄製**也照做一次。如果開過**登入時打開**，也到**系統設定 → 一般 → 登入項目**移除 MacControl。
+5. 移除權限項目。在**系統設定 → 隱私權與安全性**中的 **輔助使用**（macOS 27 以前）、**Device Control and Data Access**（macOS 27.0–27.2）或 **System & App Protection Override**（macOS 27.3 起），選取 **MacControlHelper.app**；如果你曾為舊版手動加入 `mac-control-mcp`，也選取它，按 **–**。**螢幕與系統音訊錄製**也照做一次。如果開過**登入時打開**，也到**系統設定 → 一般 → 登入項目**移除 MacControl。
 
 6. 把 MacControl.app 丟到垃圾桶：
 

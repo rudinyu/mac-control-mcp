@@ -22,7 +22,7 @@ private func json(_ data: Data) -> [String: Any] {
 @main
 private enum AppLogicTests {
     static func main() async {
-        let control = ServerSpec(name: "mac-control", command: "/Applications/MacControl.app/Contents/Helpers/MacControlHelper.app/Contents/MacOS/mac-control-mcp", environment: [:])
+        let control = ServerSpec(name: "mac-control", command: "/Users/me/Library/Application Support/MacControl/MacControlHelper.app/Contents/MacOS/mac-control-mcp", environment: [:])
         let exec = ServerSpec(name: "mac-exec", command: "/Applications/MacControl.app/Contents/Helpers/mac-exec-mcp",
                               environment: ["MAC_EXEC_WORKSPACE": "/Users/me/Agent Workspace", "MAC_EXEC_ALLOW_HOST": "1"])
 
@@ -58,7 +58,7 @@ private enum AppLogicTests {
             "zeta": 1,
             "mcpServers": {
                 "other": {"command": "/bin/other"},
-                "mac-control": {"command": "/Applications/MacControl.app/Contents/Helpers/MacControlHelper.app/Contents/MacOS/mac-control-mcp"}
+                "mac-control": {"command": "/Users/me/Library/Application Support/MacControl/MacControlHelper.app/Contents/MacOS/mac-control-mcp"}
             },
             "alpha": [1, 2]
         }
@@ -115,7 +115,7 @@ private enum AppLogicTests {
           Scope: User config (available in all your projects)
           Status: ✔ Connected
           Type: stdio
-          Command: /Users/me/My Apps/MacControl.app/Contents/Helpers/MacControlHelper.app/Contents/MacOS/mac-control-mcp
+          Command: /Users/me/Library/Application Support/MacControl/MacControlHelper.app/Contents/MacOS/mac-control-mcp
           Args:
 
         To remove this server, run: claude mcp remove "mac-control" -s user
@@ -217,9 +217,47 @@ private enum AppLogicTests {
         check("missing parts count as zero", !AppVersion.isNewer("0.4", than: "0.4.0") && AppVersion.isNewer("0.4.1", than: "0.4"))
         check("suffix ignored", !AppVersion.isNewer("v0.3.3-beta", than: "0.3.3"))
 
-        // Privacy pane name
-        check("Accessibility keeps its name on macOS 26", !PrivacyPane.accessibilityRenamed(macOSMajor: 26))
-        check("Accessibility is renamed on macOS 27", PrivacyPane.accessibilityRenamed(macOSMajor: 27))
+        // Permission section names and Settings routes use the full OS version.
+        func macOS(_ major: Int, _ minor: Int = 0, _ patch: Int = 0) -> OperatingSystemVersion {
+            OperatingSystemVersion(majorVersion: major, minorVersion: minor, patchVersion: patch)
+        }
+        check("macOS Sequoia 15.8.3 uses Accessibility",
+              PrivacyPane.accessibilitySection(macOSVersion: macOS(15, 8, 3)) == .accessibility)
+        check("macOS 26.0 baseline uses Accessibility",
+              PrivacyPane.accessibilitySection(macOSVersion: macOS(26, 0)) == .accessibility)
+        check("macOS Tahoe 26.7.3 uses Accessibility",
+              PrivacyPane.accessibilitySection(macOSVersion: macOS(26, 7, 3)) == .accessibility)
+        check("macOS 27.0 uses Device Control and Data Access",
+              PrivacyPane.accessibilitySection(macOSVersion: macOS(27, 0)) == .deviceControlAndDataAccess)
+        check("macOS 27.2.1 still uses Device Control and Data Access",
+              PrivacyPane.accessibilitySection(macOSVersion: macOS(27, 2, 1)) == .deviceControlAndDataAccess)
+        check("macOS 27.3 uses System and App Protection Override",
+              PrivacyPane.accessibilitySection(macOSVersion: macOS(27, 3)) == .systemAndAppProtectionOverride)
+        check("later macOS versions keep the System and App Protection Override guidance",
+              PrivacyPane.accessibilitySection(macOSVersion: macOS(28)) == .systemAndAppProtectionOverride)
+        check("permission request opens Accessibility first when neither grant is present",
+              PrivacyPane.nextUnapprovedPermission(accessibilityGranted: false, screenRecordingGranted: false) == .accessibility)
+        check("permission request opens Screen Recording after Accessibility is granted",
+              PrivacyPane.nextUnapprovedPermission(accessibilityGranted: true, screenRecordingGranted: false) == .screenRecording)
+        check("permission request opens no section after both grants are present",
+              PrivacyPane.nextUnapprovedPermission(accessibilityGranted: true, screenRecordingGranted: true) == nil)
+        for (release, version) in [("macOS Sequoia 15.8.3", macOS(15, 8, 3)),
+                                   ("macOS 26.0 baseline", macOS(26, 0)),
+                                   ("macOS Tahoe 26.7.3", macOS(26, 7, 3)),
+                                   ("macOS 27.2.1", macOS(27, 2, 1))] {
+            check("\(release) selects the Accessibility Settings anchor",
+                  PrivacyPane.settingsURL(for: .accessibility, macOSVersion: version)?.absoluteString
+                    == "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+            check("\(release) selects the Screen Recording Settings anchor",
+                  PrivacyPane.settingsURL(for: .screenRecording, macOSVersion: version)?.absoluteString
+                    == "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+        }
+        check("macOS 27.3 sends Accessibility guidance to the Privacy and Security root",
+              PrivacyPane.settingsURL(for: .accessibility, macOSVersion: macOS(27, 3))?.absoluteString
+                == "x-apple.systempreferences:com.apple.preference.security")
+        check("macOS 27.3 sends Screen Recording guidance to the Privacy and Security root",
+              PrivacyPane.settingsURL(for: .screenRecording, macOSVersion: macOS(27, 3))?.absoluteString
+                == "x-apple.systempreferences:com.apple.preference.security")
 
         // Servers left running from before an update
         check("Claude Desktop through disclaimer", OldServers.clientName(ancestors: [

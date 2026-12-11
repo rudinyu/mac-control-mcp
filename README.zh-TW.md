@@ -15,14 +15,18 @@
 | 工具 | 功能 |
 | --- | --- |
 | `mac_status` | 查看顯示器、前景 App 和權限狀態 |
+| `mac_list_apps` | 列出執行中的 App，包含目前沒有視窗的 App |
+| `mac_launch_app` | 依 bundle ID 開啟已安裝的 App |
 | `mac_curtain_status` | 回報 MacControl.app 蓋在所有顯示器上的本機螢幕簾幕狀態（見 [docs/USAGE.zh-TW.md](docs/USAGE.zh-TW.md#mac_curtain_status)） |
+| `mac_curtain_enable` | 請 MacControl.app 遮住所有顯示器，不會鎖定 macOS；仍可使用支援的 App 輔助使用操作，只能在本機按 Control-Option-Command-F12 恢復畫面 |
 | `mac_request_screen_recording` | 觸發 macOS 螢幕錄製權限提示 |
-| `mac_screenshot` | 擷取主螢幕或其他顯示器，回傳 JPEG 給模型 |
+| `mac_screenshot` | 擷取顯示器或單一背景視窗，回傳 JPEG |
 | `mac_screenshot_markup` | 回傳加上不透明遮蔽的標註 PNG，並在本機執行 Apple Vision OCR |
 | `mac_ui_tree` | 讀取前景 App（或用 `app` 指定的 App）的輔助使用元素，遮蔽密碼欄位內容 |
+| `mac_prepare_web_accessibility` | 要求指定的執行中 App 提供網頁控制項，並讀回 AX 樹 |
 | `mac_find` | 依角色和文字搜尋 App 的視窗，回傳 ref |
 | `mac_wait` | 等到符合的元素出現或消失 |
-| `mac_ax_action` | 用 ref 按下、設定、聚焦、選取、展開或勾選元素，不移動游標，也不切換前景 App |
+| `mac_ax_action` | 依 ref 操作指定的輔助使用元素。App 處理動作時可能自行切到前景 |
 | `mac_window` | 列出視窗，以及聚焦、移動、調整大小、最小化或還原視窗 |
 | `mac_mouse` | 移動、點擊、雙擊、右鍵點擊、拖曳 |
 | `mac_scroll` | 垂直或水平捲動 |
@@ -30,9 +34,15 @@
 | `mac_key` | 按 Enter、方向鍵、字母鍵及 Command 等組合鍵 |
 | `mac_record_start` / `mac_record_status` / `mac_record_stop` | 錄製主螢幕影片到本機 MOV 檔，單次最長 120 秒 |
 
-滑鼠座標使用**最近一次 `mac_screenshot` 影像上的位置**；除非指定 `full_resolution`，影像大小就是螢幕以點為單位的大小。螢幕解析度變動後，請先重新截圖。使用 MacControl.app 時錄影檔存於 `~/Movies/MacControl/`，從原始碼建置時存於 `.build/recordings/`（不會進入 Git）；錄影工具回傳的檔案路徑可供本機查看或後續處理。影片沒有額外錄製麥克風或系統音訊。
+滑鼠座標取自最近一次 `mac_screenshot` 或 `mac_screenshot_markup`。背景視窗截圖以影像左上角為原點。如果 AX 無法操作畫面上的控制項，從截圖辨認位置，再用相同的 `app`、`background: true`、`method: "mouse"`、該圖的 `screenshot_id` 和座標呼叫 `mac_mouse`。點擊後重新截圖，核對欄位再輸入或按 Enter。
 
-`mac_screenshot`、`mac_mouse`、`mac_scroll`、`mac_type_text`、`mac_key` 和 `mac_ui_tree` 都可以加上 `app` 參數，填執行中、有 Dock 圖示的 App 名稱或 bundle ID（例如 `TextEdit` 或 `com.apple.TextEdit`）。名稱同時符合多個 App 時，會選目前在前景的那個；都不在前景就回報錯誤並列出候選，請改用 bundle ID。`mac_screenshot`、`mac_mouse`、`mac_scroll`、`mac_type_text` 和 `mac_key` 會先把該 App 切到前景，送出前再確認一次；如果焦點已經被其他 App 搶走，就不會送出任何輸入，並回報錯誤。`mac_mouse` 指定 `app` 時，如果上一張截圖不是在該 App 位於前景時拍的，或它的視窗之後移動或改變了大小，或那個位置上是其他 App，也不會點擊；`mac_scroll` 在游標位於其他 App 上時也不會捲動。`mac_ui_tree` 指定 `app` 時只讀取，不會切換前景 App。代理在終端機裡執行時，焦點常在兩次工具呼叫之間回到終端機，所以建議一律指定 `app`。iTerm2 等終端機在輔助使用文字裡用 NUL 代表寬字元的補位和空白格：寬字元後的補位會移除，其他 NUL 轉成空格，每行結尾的空白會去掉。
+Chrome 和 Electron App 有時要等 `mac_prepare_web_accessibility` 要求網頁輔助使用支援，才會提供更多控制項。[各 App 的操作方式](docs/USAGE.zh-TW.md#app-相容性)
+
+MacControl.app 將錄影存到 `~/Movies/MacControl/`，從原始碼建置時則存到 `.build/recordings/`。錄影工具會回傳本機檔案路徑，只錄製影像。
+
+請用 App 名稱或 bundle ID 指定操作目標，例如 `TextEdit` 或 `com.apple.TextEdit`。要在繼續使用其他 App 時查看目標，可呼叫 `mac_ui_tree`，或在 `mac_screenshot` 加上 `background: true` 擷取目標視窗。前景滑鼠操作會核對截圖、視窗位置和點位所屬的 App。`mac_scroll` 也會確認游標下方的 App。
+
+iTerm2 等終端機在輔助使用文字裡用 NUL 為寬字元補位，也用它表示空白格。mac-control 會移除寬字元後的補位，將其他 NUL 轉成空格，並去除行尾空白。
 
 `mac_ui_tree`、`mac_find` 和 `mac_wait` 會給每個可以操作的元素一個 `ref`（例如 `k3f9q2.12`），並列出它支援的動作。句點前面的部分是快照 ID，重新讀取時不會改變，所以再次讀到的元素沿用原本的 ref；它是隨機產生的，所以 mac-control 重新啟動前留下的 ref 會被拒絕，不會誤指到別的元素。`mac_ax_action` 透過輔助使用直接操作那個元素。視窗很大時，先用較小的 `max_depth` 讀 `mac_ui_tree`，再把 ref 當作 `root` 往下讀，或改用 `mac_find`。元素消失、App 結束或重新開啟，或該 App 的快照發出 5000 個 ref 之後，ref 就失效；這時工具不會送出任何動作，並要求重新讀取 `mac_ui_tree`。如果指定 `app`，必須是 ref 所屬的 App。動作送出後，只要元素上有狀態可讀，`mac_ax_action` 就會讀回確認，結果會說明是否已確認（`verified`），並列出動作開啟或關閉的選單、工作表、對話框、彈出框、面板或視窗，附上 ref。
 
@@ -95,7 +105,7 @@ claude mcp add --scope user --transport stdio mac-control -- /bin/sh /path/to/ma
 
 ## macOS 權限
 
-`mac_status` 會顯示 `screen_recording` 和 `accessibility`。若螢幕錄製未授權，請呼叫 `mac_request_screen_recording`，並在 macOS 的提示或「系統設定 → 隱私權與安全性 → 螢幕與系統音訊錄製」中授權。鍵盤、滑鼠和輔助使用元素需要「系統設定 → 隱私權與安全性 → 輔助使用」權限（macOS 27 叫 Device Control and Data Access）。使用 Claude Desktop 或 Codex App 時，兩個權限都要給伺服器本身（由 MacControl.app 安裝時是 MacControlHelper.app）；在終端機裡使用時，則給終端機 App。macOS 可能要求重啟 Claude Code、Codex 或其宿主程式後權限才生效。
+`mac_status` 會顯示 `screen_recording` 和 `accessibility`。若螢幕錄製未授權，請呼叫 `mac_request_screen_recording`，並在 macOS 的提示或「系統設定 → 隱私權與安全性 → 螢幕與系統音訊錄製」中核准。鍵盤、滑鼠和輔助使用元素需要「系統設定 → 隱私權與安全性」中的對應權限：macOS 27 以前是「輔助使用」，macOS 27.0–27.2 是 Device Control and Data Access，macOS 27.3 起是 System & App Protection Override。若清單沒有列出負責的 App，請按「+」加入。使用 Claude Desktop 或 Codex App 時，兩個權限都要給伺服器本身（獨立安裝在 `~/Library/Application Support/MacControl/MacControlHelper.app` 的 MacControlHelper.app）；在終端機裡使用時，則給終端機 App。macOS 可能要求重啟 Claude Code、Codex 或其宿主程式後權限才生效。
 
 伺服器需要在**已登入的 Mac 桌面工作階段**執行。CI 和某些沙盒環境沒有圖形顯示器，因此測試只驗證 MCP 協定和輸入檢查，不會實際點擊或錄影。螢幕截圖及錄影會把畫面內容交給代理；請先關閉你不想分享的私人視窗。
 
@@ -103,6 +113,6 @@ MacControl App 也有本機截圖編輯器：按 **Control-Option-Command-5**，
 
 ## 操作方式
 
-先呼叫 `mac_status`，然後 `mac_screenshot`。需要點擊時，使用截圖上的位置呼叫 `mac_mouse`。輸入文字使用 `mac_type_text`，快捷鍵使用 `mac_key`，例如 `{"key":"c","modifiers":["cmd"]}`。
+先呼叫 `mac_status`。送出按鍵或操作控制項後，用 `mac_wait`、讀回輔助使用元素，或再截一張圖，確認預期結果。
 
 錄影範例：呼叫 `mac_record_start` 並傳入 `{"duration_seconds":10}`，保存回傳的 `recording_id`；之後用 `mac_record_status` 查詢。狀態為 `ready` 時會回傳 MOV 檔絕對路徑。要提前結束可呼叫 `mac_record_stop`。若 macOS 尚未授權，錄影工具會回報缺少權限。
