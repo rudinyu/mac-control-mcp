@@ -4,6 +4,21 @@ import CoreServices
 import Foundation
 import ImageIO
 
+private func fixtureSRGBBitmap(from image: CGImage) -> NSBitmapImageRep? {
+    guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+          let context = CGContext(data: nil, width: image.width, height: image.height,
+                                  bitsPerComponent: 8, bytesPerRow: image.width * 4,
+                                  space: colorSpace,
+                                  bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue
+                                    | CGImageAlphaInfo.premultipliedLast.rawValue) else {
+        return nil
+    }
+    context.interpolationQuality = .none
+    context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+    guard let converted = context.makeImage() else { return nil }
+    return NSBitmapImageRep(cgImage: converted)
+}
+
 private struct FixtureMarkerColor: Equatable {
     let red: CGFloat
     let green: CGFloat
@@ -51,9 +66,18 @@ private enum FixtureScreenshotMarker {
         return Array(palette.prefix(2)) + uuidColors
     }
 
-    static func verify(imageData: Data, suffix: String, windowFrameWidth: Double,
-                       windowFrameHeight: Double, expectedPixelWidth: Int,
-                       expectedPixelHeight: Int) -> Bool {
+    static func diagnostic(imageData: Data, suffix: String, windowFrameWidth: Double,
+                           windowFrameHeight: Double, expectedPixelWidth: Int,
+                           expectedPixelHeight: Int) -> [String: Any] {
+        var report: [String: Any] = [
+            "image_byte_count": imageData.count,
+            "expected_pixel_size": ["width": expectedPixelWidth, "height": expectedPixelHeight],
+            "expected_window_points": ["width": windowFrameWidth, "height": windowFrameHeight],
+            "expected_marker_squares": markerCount,
+            "detected_marker_squares": 0,
+            "sampled_squares": [],
+            "sampling_color_space": "sRGB"
+        ]
         guard isUUIDSuffix(suffix), windowFrameWidth.isFinite, windowFrameHeight.isFinite,
               windowFrameWidth > 0, windowFrameHeight > 0,
               expectedPixelWidth > 0, expectedPixelHeight > 0,
@@ -62,37 +86,71 @@ private enum FixtureScreenshotMarker {
               let contentType = CGImageSourceGetType(source) as String?,
               contentType == "public.png" || contentType == "public.jpeg",
               let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
-            return false
+            report["reason"] = "image_decode_or_metadata"
+            report["valid"] = false
+            return report
         }
 
-        let bitmap = NSBitmapImageRep(cgImage: image)
-        guard bitmap.pixelsWide == expectedPixelWidth, bitmap.pixelsHigh == expectedPixelHeight else { return false }
+        guard let bitmap = fixtureSRGBBitmap(from: image) else {
+            report["reason"] = "srgb_conversion_failed"
+            report["valid"] = false
+            return report
+        }
+        report["actual_pixel_size"] = ["width": bitmap.pixelsWide, "height": bitmap.pixelsHigh]
+        guard bitmap.pixelsWide == expectedPixelWidth, bitmap.pixelsHigh == expectedPixelHeight else {
+            report["reason"] = "pixel_dimensions_mismatch"
+            report["valid"] = false
+            return report
+        }
         let scaleX = Double(bitmap.pixelsWide) / windowFrameWidth
         let scaleY = Double(bitmap.pixelsHigh) / windowFrameHeight
-        guard scaleX.isFinite, scaleY.isFinite, scaleX > 0, scaleY > 0 else { return false }
+        guard scaleX.isFinite, scaleY.isFinite, scaleX > 0, scaleY > 0 else {
+            report["reason"] = "invalid_point_to_pixel_scale"
+            report["valid"] = false
+            return report
+        }
 
         let colors = orderedColors(for: suffix)
+        let tolerance = contentType == "public.jpeg" ? CGFloat(0.18) : sampleTolerance
+        var matchedCount = 0
+        var samples: [[String: Any]] = []
         for (index, expected) in colors.enumerated() {
             let centerX = Double(origin.x + CGFloat(index) * (squareSize + gap) + squareSize / 2)
             let centerY = Double(origin.y + squareSize / 2)
             let pixelX = Int((centerX * scaleX).rounded(.down))
             let pixelYFromBottom = Int((centerY * scaleY).rounded(.down))
             let pixelY = bitmap.pixelsHigh - 1 - pixelYFromBottom
+            let expectedPaletteIndex = palette.firstIndex(of: expected) ?? -1
             guard pixelX >= 0, pixelX < bitmap.pixelsWide,
                   pixelY >= 0, pixelY < bitmap.pixelsHigh,
-                  let color = bitmap.colorAt(x: pixelX, y: pixelY)?.usingColorSpace(.deviceRGB) else {
-                return false
+                  let color = bitmap.colorAt(x: pixelX, y: pixelY)?.usingColorSpace(NSColorSpace.sRGB) else {
+                samples.append(["index": index, "pixel_x": pixelX, "pixel_y": pixelY,
+                                "expected_palette_index": expectedPaletteIndex, "in_bounds": false,
+                                "matched": false])
+                continue
             }
 
             let actual = FixtureMarkerColor(red: color.redComponent, green: color.greenComponent,
                                             blue: color.blueComponent)
-            let tolerance = contentType == "public.jpeg" ? CGFloat(0.48) : sampleTolerance
-            guard let nearest = palette.min(by: { actual.distance(to: $0) < actual.distance(to: $1) }),
-                  nearest == expected, actual.distance(to: expected) <= tolerance else {
-                return false
+            let nearest = palette.enumerated().min {
+                actual.distance(to: $0.element) < actual.distance(to: $1.element)
             }
+            let distance = actual.distance(to: expected)
+            let matched = nearest?.element == expected && distance <= tolerance
+            if matched { matchedCount += 1 }
+            samples.append(["index": index, "pixel_x": pixelX, "pixel_y": pixelY,
+                            "expected_palette_index": expectedPaletteIndex,
+                            "nearest_palette_index": nearest?.offset ?? -1,
+                            "actual_rgb_bin": [Int((actual.red * 10).rounded()),
+                                               Int((actual.green * 10).rounded()),
+                                               Int((actual.blue * 10).rounded())],
+                            "distance": Double(distance), "matched": matched])
         }
-        return true
+        report["detected_marker_squares"] = matchedCount
+        report["sampled_squares"] = samples
+        report["valid"] = matchedCount == markerCount
+        if matchedCount != markerCount { report["reason"] = "randomized_marker_color_mismatch" }
+        return report
     }
 
     private static func isUUIDSuffix(_ suffix: String) -> Bool {
@@ -107,6 +165,25 @@ private enum FixtureScreenshotMarker {
         case 97...102: return Int(byte - 97 + 10)
         default: return nil
         }
+    }
+}
+
+private struct FixtureBadgeSample {
+    let visible: Bool
+    let tolerance: CGFloat
+    let distance: CGFloat
+    let expectedPixel: (x: Int, y: Int)
+    let closestPixel: (x: Int, y: Int)
+    let actualColor: FixtureMarkerColor
+
+    var diagnostic: [String: Any] {
+        ["visible": visible, "tolerance": Double(tolerance), "distance": Double(distance),
+         "expected_pixel": ["x": expectedPixel.x, "y": expectedPixel.y],
+         "closest_pixel": ["x": closestPixel.x, "y": closestPixel.y],
+         "actual_rgb_bin": [Int((actualColor.red * 255).rounded()),
+                            Int((actualColor.green * 255).rounded()),
+                            Int((actualColor.blue * 255).rounded())]
+        ]
     }
 }
 
@@ -126,28 +203,39 @@ private enum FixtureMouseTarget {
     }
 
     static func inspect(png: Data) -> (x: Double, y: Double, width: Double, height: Double,
-                                       clicked: Bool, textVisible: Bool, enterVisible: Bool)? {
+                                       clicked: Bool, textVisible: Bool, enterVisible: Bool,
+                                       textSample: FixtureBadgeSample?, enterSample: FixtureBadgeSample?,
+                                       scaleX: Double, scaleY: Double,
+                                       bounds: (minX: Int, minY: Int, maxX: Int, maxY: Int))? {
         guard let source = CGImageSourceCreateWithData(png as CFData, nil),
               CGImageSourceGetCount(source) == 1,
-              CGImageSourceGetType(source) as String? == "public.png",
+              let contentType = CGImageSourceGetType(source) as String?,
+              contentType == "public.png" || contentType == "public.jpeg",
               let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
-        let bitmap = NSBitmapImageRep(cgImage: image)
+        guard let bitmap = fixtureSRGBBitmap(from: image) else { return nil }
         guard bitmap.pixelsWide > 0, bitmap.pixelsHigh > 0 else { return nil }
+        // After color-managed sRGB conversion, the 0.9-quality JPEG retains target fills within
+        // this bound. A broad JPEG threshold also classifies cyan UUID swatches as the clicked
+        // teal target and merges unrelated parts of the window into one false component.
+        let tolerance: CGFloat = contentType == "public.jpeg" ? 0.12 : sampleTolerance
+        // Badge sampling is constrained to a 3×3 pixel patch around each known interior point.
+        // The separate magenta Enter badge measures a 0.151 sRGB distance in the recorded JPEG.
+        let badgeTolerance: CGFloat = contentType == "public.jpeg" ? 0.18 : sampleTolerance
 
         var bounds: (minX: Int, minY: Int, maxX: Int, maxY: Int)?
         var clicked = false
         for y in 0..<bitmap.pixelsHigh {
             for x in 0..<bitmap.pixelsWide {
-                guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { continue }
+                guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(NSColorSpace.sRGB) else { continue }
                 let actual = FixtureMarkerColor(red: color.redComponent, green: color.greenComponent,
                                                 blue: color.blueComponent)
-                if actual.distance(to: startingColor) <= sampleTolerance {
+                if actual.distance(to: startingColor) <= tolerance {
                     if let old = bounds {
                         bounds = (min(old.minX, x), min(old.minY, y), max(old.maxX, x), max(old.maxY, y))
                     } else {
                         bounds = (x, y, x, y)
                     }
-                } else if actual.distance(to: clickedColor) <= sampleTolerance {
+                } else if actual.distance(to: clickedColor) <= tolerance {
                     clicked = true
                     if let old = bounds {
                         bounds = (min(old.minX, x), min(old.minY, y), max(old.maxX, x), max(old.maxY, y))
@@ -167,25 +255,26 @@ private enum FixtureMouseTarget {
               abs(scaleX - scaleY) <= max(0.05, scale * 0.12) else {
             return nil
         }
-        let textVisible = badgeColorVisible(textColor, at: NSPoint(x: size.width - 23.5, y: 29.5),
-                                            targetBounds: bounds, bitmap: bitmap)
-        let enterVisible = badgeColorVisible(enterColor, at: NSPoint(x: size.width - 9.5, y: 29.5),
-                                             targetBounds: bounds, bitmap: bitmap)
+        let textSample = badgeColorSample(textColor, at: NSPoint(x: size.width - 23.5, y: 29.5),
+                                          targetBounds: bounds, bitmap: bitmap, tolerance: badgeTolerance)
+        let enterSample = badgeColorSample(enterColor, at: NSPoint(x: size.width - 9.5, y: 29.5),
+                                           targetBounds: bounds, bitmap: bitmap, tolerance: badgeTolerance)
         return (Double(bounds.minX + bounds.maxX + 1) / 2,
                 Double(bounds.minY + bounds.maxY + 1) / 2,
                 Double(bounds.maxX - bounds.minX + 1), Double(bounds.maxY - bounds.minY + 1),
-                clicked, textVisible, enterVisible)
+                clicked, textSample?.visible ?? false, enterSample?.visible ?? false,
+                textSample, enterSample, Double(scaleX), Double(scaleY), bounds)
     }
 
-    private static func badgeColorVisible(_ expected: FixtureMarkerColor, at point: NSPoint,
-                                          targetBounds: (minX: Int, minY: Int, maxX: Int, maxY: Int),
-                                          bitmap: NSBitmapImageRep) -> Bool {
+    private static func badgeColorSample(_ expected: FixtureMarkerColor, at point: NSPoint,
+                                         targetBounds: (minX: Int, minY: Int, maxX: Int, maxY: Int),
+                                         bitmap: NSBitmapImageRep, tolerance: CGFloat) -> FixtureBadgeSample? {
         let targetPixelWidth = targetBounds.maxX - targetBounds.minX + 1
         let targetPixelHeight = targetBounds.maxY - targetBounds.minY + 1
-        guard targetPixelWidth > 0, targetPixelHeight > 0 else { return false }
+        guard targetPixelWidth > 0, targetPixelHeight > 0 else { return nil }
         let scaleX = CGFloat(targetPixelWidth) / size.width
         let scaleY = CGFloat(targetPixelHeight) / size.height
-        guard scaleX.isFinite, scaleY.isFinite, scaleX > 0, scaleY > 0 else { return false }
+        guard scaleX.isFinite, scaleY.isFinite, scaleX > 0, scaleY > 0 else { return nil }
 
         let centerX = targetBounds.minX + Int((point.x * scaleX).rounded(.down))
         let centerY = targetBounds.maxY - Int((point.y * scaleY).rounded(.down))
@@ -193,19 +282,26 @@ private enum FixtureMouseTarget {
         // each scaled center avoids matching similarly colored UUID palette swatches elsewhere.
         let radiusX = max(1, Int(scaleX.rounded(.down)))
         let radiusY = max(1, Int(scaleY.rounded(.down)))
+        var closest: (point: (x: Int, y: Int), color: FixtureMarkerColor, distance: CGFloat)?
         for y in (centerY - radiusY)...(centerY + radiusY) {
             for x in (centerX - radiusX)...(centerX + radiusX) {
                 guard x >= targetBounds.minX, x <= targetBounds.maxX,
                       y >= targetBounds.minY, y <= targetBounds.maxY,
-                      let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else {
+                      let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(NSColorSpace.sRGB) else {
                     continue
                 }
                 let actual = FixtureMarkerColor(red: color.redComponent, green: color.greenComponent,
                                                 blue: color.blueComponent)
-                if actual.distance(to: expected) <= sampleTolerance { return true }
+                let distance = actual.distance(to: expected)
+                if closest == nil || distance < closest!.distance {
+                    closest = ((x, y), actual, distance)
+                }
             }
         }
-        return false
+        guard let closest else { return nil }
+        return FixtureBadgeSample(visible: closest.distance <= tolerance, tolerance: tolerance,
+                                  distance: closest.distance, expectedPixel: (centerX, centerY),
+                                  closestPixel: closest.point, actualColor: closest.color)
     }
 }
 
@@ -233,9 +329,12 @@ private final class FixtureMarkerView: NSView {
 private final class FixtureMouseTargetView: NSView {
     private let receiptURL: URL
     private let expectedTargetFrame: NSRect
+    private let accessibilityWindowsExposedCount: Int
     private var mouseDownCount = 0
     private var mouseUpCount = 0
     private var clickCount = 0
+    private var scrollWheelCount = 0
+    private var scrollWheelEvents: [[String: Any]] = []
     private var enterCount = 0
     private var enteredText = ""
     private var awaitingMouseUp = false
@@ -247,9 +346,10 @@ private final class FixtureMouseTargetView: NSView {
     private var lifecycleNotifications: [[String: Any]] = []
     private var nativeToggleCenterWindow: [String: Double]?
 
-    init(frame: NSRect, receiptURL: URL, suffix: String) {
+    init(frame: NSRect, receiptURL: URL, suffix: String, axOpaque: Bool) {
         self.receiptURL = receiptURL
         self.expectedTargetFrame = frame
+        self.accessibilityWindowsExposedCount = axOpaque ? 0 : 1
         super.init(frame: frame)
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
@@ -304,6 +404,23 @@ private final class FixtureMouseTargetView: NSView {
         clickCount += 1
         needsDisplay = true
         _ = window?.makeFirstResponder(self)
+        writeReceipt()
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        scrollWheelCount += 1
+        let point = event.locationInWindow
+        scrollWheelEvents.append([
+            "window_number": event.windowNumber,
+            "scrolling_delta_y": Double(event.scrollingDeltaY),
+            "scrolling_delta_x": Double(event.scrollingDeltaX),
+            "delta_y": Double(event.deltaY),
+            "delta_x": Double(event.deltaX),
+            "has_precise_scrolling_deltas": event.hasPreciseScrollingDeltas,
+            "window_local_x": point.x,
+            "window_local_y": point.y
+        ])
+        if scrollWheelEvents.count > 16 { scrollWheelEvents.removeFirst() }
         writeReceipt()
     }
 
@@ -385,6 +502,8 @@ private final class FixtureMouseTargetView: NSView {
             "mouse_down_count": mouseDownCount,
             "mouse_up_count": mouseUpCount,
             "click_count": clickCount,
+            "scroll_wheel_count": scrollWheelCount,
+            "scroll_wheel_events": scrollWheelEvents,
             "text": enteredText,
             "enter_count": enterCount,
             "focused": window?.firstResponder === self,
@@ -406,7 +525,9 @@ private final class FixtureMouseTargetView: NSView {
             "first_responder_exists": window?.firstResponder != nil,
             "first_responder_is_target": window?.firstResponder === self,
             "hit_test_is_target": hitTestIsTarget as Any? ?? NSNull(),
-            "hit_test_result_class": hitTestResultClass as Any? ?? NSNull()
+            "hit_test_result_class": hitTestResultClass as Any? ?? NSNull(),
+            "ax_opaque": accessibilityWindowsExposedCount == 0,
+            "accessibility_windows_exposed_count": accessibilityWindowsExposedCount
         ]
         guard JSONSerialization.isValidJSONObject(receipt),
               let data = try? JSONSerialization.data(withJSONObject: receipt, options: [.sortedKeys]) else { return }
@@ -472,8 +593,9 @@ private final class BackgroundFixtureDelegate: NSObject, NSApplicationDelegate {
 
         let receiptURL = Bundle.main.bundleURL.deletingLastPathComponent()
             .appendingPathComponent("fixture-receipt.json", isDirectory: false)
+        let axOpaque = Bundle.main.object(forInfoDictionaryKey: "MACCONTROLFixtureAXOpaque") as? Bool ?? false
         let visualTarget = FixtureMouseTargetView(frame: FixtureMouseTarget.frame(for: suffix),
-                                                   receiptURL: receiptURL, suffix: suffix)
+                                                   receiptURL: receiptURL, suffix: suffix, axOpaque: axOpaque)
 
         let toggle = NSButton(checkboxWithTitle: "Toggle fixture state", target: self,
                               action: #selector(toggleChanged(_:)))
@@ -488,7 +610,9 @@ private final class BackgroundFixtureDelegate: NSObject, NSApplicationDelegate {
         content.addSubview(fieldB)
         content.addSubview(toggle)
         window.contentView = content
-        NSApplication.shared.setAccessibilityWindows([window])
+        // In visual-only acceptance mode the app deliberately exposes no AX windows. The
+        // screenshot and input test must still work using rendered pixels and the responder.
+        NSApplication.shared.setAccessibilityWindows(axOpaque ? [] : [window])
         visualTarget.recordNativeToggleCenterWindow(
             toggle.convert(NSPoint(x: toggle.bounds.midX, y: toggle.bounds.midY), to: nil)
         )
@@ -531,6 +655,8 @@ private final class BackgroundFixtureDelegate: NSObject, NSApplicationDelegate {
         // non-activating panel behavior for comparison. Neither mode forwards or synthesizes input locally.
         _ = window.makeFirstResponder(fieldA)
         window.orderBack(nil)
+        window.contentView?.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
         self.fixtureWindow = window
         let stopPath = ProcessInfo.processInfo.environment["MACCONTROL_FIXTURE_STOP_PATH"]
             ?? Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("stop-fixture").path
@@ -573,23 +699,40 @@ private enum BackgroundInputFixtureMain {
                 exit(2)
             }
             let imageData = FileHandle.standardInput.readDataToEndOfFile()
-            guard FixtureScreenshotMarker.verify(imageData: imageData, suffix: arguments[2],
-                                                 windowFrameWidth: frameWidth,
-                                                 windowFrameHeight: frameHeight,
-                                                 expectedPixelWidth: pixelWidth,
-                                                 expectedPixelHeight: pixelHeight) else {
-                exit(1)
+            let report = FixtureScreenshotMarker.diagnostic(
+                imageData: imageData, suffix: arguments[2], windowFrameWidth: frameWidth,
+                windowFrameHeight: frameHeight, expectedPixelWidth: pixelWidth,
+                expectedPixelHeight: pixelHeight)
+            guard JSONSerialization.isValidJSONObject(report),
+                  let encoded = try? JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]) else {
+                exit(2)
             }
+            FileHandle.standardOutput.write(encoded)
+            FileHandle.standardOutput.write(Data([0x0A]))
+            guard report["valid"] as? Bool == true else { exit(1) }
             return
         }
-        if arguments.contains("--inspect-target") {
-            guard arguments.count == 2, arguments[1] == "--inspect-target",
-                  let result = FixtureMouseTarget.inspect(png: FileHandle.standardInput.readDataToEndOfFile()),
-                  let data = try? JSONSerialization.data(withJSONObject: [
-                    "x": result.x, "y": result.y, "width": result.width, "height": result.height,
-                    "clicked": result.clicked, "text_visible": result.textVisible,
-                    "enter_visible": result.enterVisible
-                  ], options: [.sortedKeys]),
+        if arguments.contains("--inspect-target") || arguments.contains("--inspect-target-diagnostic") {
+            let diagnosticMode = arguments.count == 2 && arguments[1] == "--inspect-target-diagnostic"
+            guard arguments.count == 2,
+                  arguments[1] == "--inspect-target" || diagnosticMode,
+                  let result = FixtureMouseTarget.inspect(png: FileHandle.standardInput.readDataToEndOfFile()) else {
+                exit(1)
+            }
+            var report: [String: Any] = [
+                "x": result.x, "y": result.y, "width": result.width, "height": result.height,
+                "clicked": result.clicked, "text_visible": result.textVisible,
+                "enter_visible": result.enterVisible
+            ]
+            if diagnosticMode {
+                report["target_bounds_pixels"] = ["min_x": result.bounds.minX, "min_y": result.bounds.minY,
+                                                   "max_x": result.bounds.maxX, "max_y": result.bounds.maxY]
+                report["scale_x"] = result.scaleX
+                report["scale_y"] = result.scaleY
+                report["text_badge_sample"] = result.textSample?.diagnostic as Any? ?? NSNull()
+                report["enter_badge_sample"] = result.enterSample?.diagnostic as Any? ?? NSNull()
+            }
+            guard let data = try? JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]),
                   let output = String(data: data, encoding: .utf8) else { exit(1) }
             print(output)
             return

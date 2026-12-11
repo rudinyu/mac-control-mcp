@@ -129,6 +129,7 @@ class MCPProtocolTests(unittest.TestCase):
             {
                 "mac_status", "mac_curtain_status", "mac_curtain_enable", "mac_list_apps", "mac_launch_app", "mac_screenshot", "mac_screenshot_markup", "mac_request_screen_recording", "mac_ui_tree", "mac_prepare_web_accessibility", "mac_ax_action", "mac_find", "mac_wait", "mac_window", "mac_record_start",
                 "mac_record_status", "mac_record_stop", "mac_mouse", "mac_scroll", "mac_type_text", "mac_key",
+                "mac_computer_use",
                 "mac_browser_tabs", "mac_browser_snapshot", "mac_browser_action",
             },
         )
@@ -221,6 +222,15 @@ class MCPProtocolTests(unittest.TestCase):
             ("mac_scroll", {"vertical": 21}),
             ("mac_type_text", {"text": ""}),
             ("mac_key", {"key": "launchpad"}),
+            ("mac_computer_use", {}),
+            ("mac_computer_use", {"app": "TextEdit"}),
+            ("mac_computer_use", {"app": "TextEdit", "action": "launch"}),
+            ("mac_computer_use", {"app": "TextEdit", "action": "screenshot", "unknown": True}),
+            ("mac_computer_use", {"app": "TextEdit", "action": "screenshot", "window_id": True}),
+            ("mac_computer_use", {"app": "TextEdit", "action": "click", "x": True, "y": 10,
+                                   "screenshot_id": "fixture"}),
+            ("mac_computer_use", {"app": "TextEdit", "action": "type", "text": "x" * 2001,
+                                   "screenshot_id": "fixture"}),
             ("mac_record_start", {"duration_seconds": 121}),
             ("mac_record_status", {"recording_id": "missing"}),
             ("mac_ui_tree", {"max_depth": 9}),
@@ -275,6 +285,41 @@ class MCPProtocolTests(unittest.TestCase):
         for name in ("mac_type_text", "mac_key", "mac_ui_tree", "mac_prepare_web_accessibility", "mac_mouse", "mac_scroll", "mac_screenshot", "mac_screenshot_markup"):
             with self.subTest(name=name):
                 self.assertEqual(listed[name]["inputSchema"]["properties"]["app"]["type"], "string")
+
+    def test_21_computer_use_schema(self):
+        listed = {tool["name"]: tool for tool in self.request("tools/list")["result"]["tools"]}
+        tool = listed["mac_computer_use"]
+        schema = tool["inputSchema"]
+        properties = schema["properties"]
+        self.assertEqual(schema["required"], ["app", "action"])
+        self.assertFalse(schema["additionalProperties"])
+        self.assertEqual(properties["action"]["enum"],
+                         ["screenshot", "click", "double_click", "right_click", "move", "drag", "scroll", "type", "key"])
+        self.assertEqual(properties["app"]["type"], "string")
+        self.assertEqual(properties["screenshot_id"]["type"], "string")
+        self.assertEqual(properties["background"]["type"], "boolean")
+        self.assertEqual(properties["full_resolution"]["type"], "boolean")
+        self.assertEqual(properties["window_id"]["type"], "integer")
+        self.assertEqual(properties["text"]["maxLength"], 2000)
+        self.assertIn("screenshot_id", tool["description"])
+        self.assertFalse(tool["annotations"]["readOnlyHint"])
+        self.assertFalse(tool["annotations"].get("idempotentHint", False))
+        output = tool["outputSchema"]
+        for name in ("bundle_id", "pid", "window_id", "background", "full_resolution", "coordinate_space",
+                     "mode", "window_frame", "presentation_frame", "width", "height", "screenshot_id",
+                     "keyboard_ready", "event_posted", "delivered", "verified", "foreground_changed"):
+            self.assertIn(name, output["properties"])
+        self.assertEqual(output["properties"]["mode"]["enum"], ["background_window", "visible_desktop"])
+
+    def test_22_computer_use_stale_input_guards(self):
+        self.require_compatible_curtain_owner("computer-use stale screenshot guards")
+        for arguments, code in [
+            ({"app": "TextEdit", "action": "click", "x": 10, "y": 10}, "STALE_SCREENSHOT"),
+            ({"app": "TextEdit", "action": "type", "text": "x", "screenshot_id": "not-captured"},
+             "STALE_SCREENSHOT"),
+        ]:
+            with self.subTest(arguments=arguments):
+                self.assertEqual(self.error_details("mac_computer_use", arguments)["code"], code)
 
     def test_14_compatible_owner_keyboard_window_must_be_a_window_ref(self):
         listed = {tool["name"]: tool for tool in self.request("tools/list")["result"]["tools"]}

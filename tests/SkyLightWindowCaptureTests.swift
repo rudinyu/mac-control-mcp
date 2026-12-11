@@ -75,6 +75,63 @@ struct SkyLightWindowCaptureTests {
             "non-finite AX frames must be rejected"
         )
 
+        let smallWindow = CGRect(x: 40, y: 70, width: 107, height: 119)
+        precondition(
+            SkyLightWindowCapture.verifiedNativeWindowOutputSize(
+                presentationFrame: smallWindow, windowServerFrame: smallWindow,
+                rawWidth: 214, rawHeight: 238, displayScale: 2, fullResolution: false
+            ) == .init(width: 107, height: 119),
+            "a small window with matching presentation and backing geometry should accept its normal frame"
+        )
+        precondition(
+            SkyLightWindowCapture.verifiedNativeWindowOutputSize(
+                presentationFrame: smallWindow, windowServerFrame: smallWindow,
+                rawWidth: 214, rawHeight: 238, displayScale: 2, fullResolution: true
+            ) == .init(width: 214, height: 238),
+            "a small window with matching presentation and backing geometry should accept full resolution"
+        )
+
+        let stageManagerPresentation = CGRect(x: 12, y: 40, width: 107, height: 119)
+        let stageManagerBacking = CGRect(x: 12, y: 40, width: 1065, height: 766)
+        precondition(
+            SkyLightWindowCapture.verifiedNativeWindowOutputSize(
+                presentationFrame: stageManagerPresentation, windowServerFrame: stageManagerBacking,
+                rawWidth: 214, rawHeight: 238, displayScale: 2, fullResolution: false
+            ) == nil,
+            "a Stage Manager thumbnail must not validate pixels that disagree with its independent backing frame"
+        )
+        precondition(
+            SkyLightWindowCapture.verifiedNativeWindowOutputSize(
+                presentationFrame: stageManagerPresentation, windowServerFrame: stageManagerBacking,
+                rawWidth: 2130, rawHeight: 1532, displayScale: 2, fullResolution: true
+            ) == .init(width: 2130, height: 1532),
+            "a recovered Stage Manager backing image should be eligible at full resolution"
+        )
+        precondition(
+            SkyLightWindowCapture.verifiedNativeWindowOutputSize(
+                presentationFrame: stageManagerPresentation, windowServerFrame: stageManagerBacking,
+                rawWidth: 2130, rawHeight: 1532, displayScale: 2, fullResolution: false
+            ) == .init(width: 1065, height: 766),
+            "a recovered Stage Manager backing image should map to its native point dimensions"
+        )
+
+        let fixtureWindow = CGRect(x: 90, y: 120, width: 520, height: 312)
+        precondition(
+            SkyLightWindowCapture.verifiedNativeWindowOutputSize(
+                presentationFrame: fixtureWindow, windowServerFrame: fixtureWindow,
+                rawWidth: 1040, rawHeight: 624, displayScale: 2, fullResolution: false
+            ) == .init(width: 520, height: 312),
+            "a complete fixture window should retain its valid normal-resolution geometry"
+        )
+        precondition(
+            SkyLightWindowCapture.verifiedNativeWindowOutputSize(
+                presentationFrame: CGRect(x: CGFloat.nan, y: 0, width: 520, height: 312),
+                windowServerFrame: fixtureWindow, rawWidth: 1040, rawHeight: 624,
+                displayScale: 2, fullResolution: true
+            ) == nil,
+            "an invalid public presentation frame must remain rejected even when backing pixels match"
+        )
+
         let visible = SkyLightWindowCapture.QuartzWindow(
             windowID: 9, ownerPID: 33, frame: frame, layer: 0,
             alpha: 1, isOnScreen: true, sharingState: Int(CGWindowSharingType.readOnly.rawValue)

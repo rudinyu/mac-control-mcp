@@ -22,6 +22,7 @@
 | `mac_request_screen_recording` | 觸發 macOS 螢幕錄製權限提示 |
 | `mac_screenshot` | 擷取顯示器或單一背景視窗，回傳 JPEG |
 | `mac_screenshot_markup` | 回傳加上不透明遮蔽的標註 PNG，並在本機執行 Apple Vision OCR |
+| `mac_computer_use` | AX 無法操作時，用截圖定位並操作滑鼠和鍵盤，每個動作都回傳新畫面 |
 | `mac_ui_tree` | 讀取前景 App（或用 `app` 指定的 App）的輔助使用元素，遮蔽密碼欄位內容 |
 | `mac_prepare_web_accessibility` | 要求指定的執行中 App 提供網頁控制項，並讀回 AX 樹 |
 | `mac_find` | 依角色和文字搜尋 App 的視窗，回傳 ref |
@@ -34,7 +35,7 @@
 | `mac_key` | 按 Enter、方向鍵、字母鍵及 Command 等組合鍵 |
 | `mac_record_start` / `mac_record_status` / `mac_record_stop` | 錄製主螢幕影片到本機 MOV 檔，單次最長 120 秒 |
 
-滑鼠座標取自最近一次 `mac_screenshot` 或 `mac_screenshot_markup`。背景視窗截圖以影像左上角為原點。如果 AX 無法操作畫面上的控制項，從截圖辨認位置，再用相同的 `app`、`background: true`、`method: "mouse"`、該圖的 `screenshot_id` 和座標呼叫 `mac_mouse`。點擊後重新截圖，核對欄位再輸入或按 Enter。
+如果 AX 無法操作畫面上的控制項，請以目標 `app` 和 `action: "screenshot"` 呼叫 `mac_computer_use`。從截圖找出控制項，將這張圖的 ID 和座標傳給點擊動作，再看回傳的新圖，確認欄位後才打字或按 Enter。預設在背景操作。[依截圖操作滑鼠與鍵盤](docs/USAGE.zh-TW.md#mac_computer_use)
 
 Chrome 和 Electron App 有時要等 `mac_prepare_web_accessibility` 要求網頁輔助使用支援，才會提供更多控制項。[各 App 的操作方式](docs/USAGE.zh-TW.md#app-相容性)
 

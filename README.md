@@ -22,6 +22,7 @@ The repository also contains **mac-exec**, a separate MCP server that runs comma
 | `mac_request_screen_recording` | Triggers the macOS Screen Recording permission prompt |
 | `mac_screenshot` | Captures a display or a single background window as JPEG |
 | `mac_screenshot_markup` | Returns an annotated PNG with opaque redactions and local Apple Vision OCR |
+| `mac_computer_use` | Operates a window by screenshot, mouse, and keyboard when AX controls are unavailable. Returns the next image after each action |
 | `mac_ui_tree` | Reads Accessibility elements of the frontmost app, or of the app named by `app`, with password field values hidden |
 | `mac_prepare_web_accessibility` | Asks a named running app to expose its web controls and returns the resulting AX tree |
 | `mac_find` | Searches an app's windows for elements by role and text, returning refs |
@@ -34,7 +35,7 @@ The repository also contains **mac-exec**, a separate MCP server that runs comma
 | `mac_key` | Presses Enter, arrow keys, letter keys, and combinations with Command and other modifiers |
 | `mac_record_start` / `mac_record_status` / `mac_record_stop` | Records the main display to a local MOV file, up to 120 seconds at a time |
 
-Use coordinates from the latest `mac_screenshot` or `mac_screenshot_markup`. In a background window capture, `(0, 0)` is the top-left of the image. If AX cannot operate a visible control, identify it in that image and pass its `screenshot_id` and coordinates to `mac_mouse` with the same `app`, `background: true`, and `method: "mouse"`. Capture the result before typing or pressing Enter.
+If AX cannot operate a visible control, start `mac_computer_use` with the target `app` and `action: "screenshot"`. Use the returned image to locate the control, pass its ID with a click, and inspect the next image before typing or pressing Enter. The default mode sends input to the target window in the background. [Screenshot-guided input](docs/USAGE.md#mac_computer_use)
 
 Chrome and Electron apps can expose additional controls when `mac_prepare_web_accessibility` requests their web accessibility tree. [App compatibility](docs/USAGE.md#app-compatibility)
 

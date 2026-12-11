@@ -13,7 +13,7 @@ Chrome、Firefox 和 Safari 的網頁操作方式，請參閱[瀏覽器 DOM 控�
 1. 呼叫 `mac_status`，再用 `mac_list_apps` 確認目標 App。
 2. 用 `mac_find` 或 `mac_ui_tree` 讀取目標 App。需要看畫面時，在 `mac_screenshot` 或 `mac_screenshot_markup` 同時指定 `app` 和 `background: true`。
 3. 將控制項的 `ref`、所屬 `app` 和 `background: true` 傳給 `mac_ax_action`。可用 `set_value` 寫入欄位、`press` 按下按鈕，或用 `confirm` 操作支援確認的控制項。
-4. 如果 AX 找不到控制項，或已確認動作尚未送出，就用 `mac_screenshot` 或 `mac_screenshot_markup` 擷取指定 App 的背景視窗。從回傳影像辨認控制項，將中心點 `x`、`y`、該圖的 `screenshot_id`、相同的 `app`、`background: true` 和 `method: "mouse"` 傳給 `mac_mouse`。點擊後重新截圖確認結果。若是自繪編輯器，看到預期欄位進入編輯狀態後，將新圖的 `screenshot_id` 傳給 `mac_type_text` 或 `mac_key`。先前動作若可能已生效，請先從畫面核對結果再決定是否重試。
+4. 如果 App 沒有可用的 AX 控制項，以同一個 `app` 和 `action: "screenshot"` 呼叫 `mac_computer_use`。從圖中找出目標，傳入該圖的 `screenshot_id`、座標和 `action: "click"`。查看點擊後回傳的畫面，再決定要打字或執行哪個動作。如果先前的 AX 動作可能已經生效，先從截圖核對結果。
 5. 傳訊息時，送出前先核對聊天室標頭，送出後再查看對話紀錄是否出現新的己方訊息。
 
 指示範例：
@@ -53,6 +53,16 @@ Chrome、Firefox 和 Safari 的網頁操作方式，請參閱[瀏覽器 DOM 控�
 以 `{}` 呼叫 `mac_list_apps` 可列出執行中的圖形介面 App，包含目前沒有視窗的 App。每筆提供名稱、bundle ID、PID、啟用類型，以及是否位於前景或隱藏。一般控制工具支援有 Dock 圖示的 App。此清單也包含選單列工具等輔助型 App。
 
 將已安裝 App 的 `bundle_id` 傳給 `mac_launch_app`，例如 `{"bundle_id":"com.apple.TextEdit"}`。預設會在背景啟動。需要切到前景時才傳入 `background: false`。結果會回報實際執行的 PID 和前景狀態，可用 `mac_window list` 確認是否有視窗。
+
+### `mac_computer_use`
+
+視窗或編輯區沒有提供可用的輔助使用元素時，可以用這個工具從畫面操作。它透過 WindowServer 找到視窗並回傳影像，每次輸入都使用這個工具最近回傳的截圖。擷取畫面需要 macOS 的螢幕錄製權限，操作滑鼠和鍵盤則需要輔助使用權限。
+
+1. 先呼叫 `{"app":"TextEdit","action":"screenshot"}`。如果需要在多個視窗中指定目標，傳入該視窗的數字 `window_id`。
+2. 從回傳圖片的左上角量出目標座標，以同一個 `app` 呼叫 `action: "click"`，並傳入該圖的 `screenshot_id`、`x` 和 `y`。工具會將圖片像素換算為視窗座標，再回傳點擊後的截圖及新 ID。如果截圖用了 `full_resolution: true`，後續動作也要沿用這個設定。
+3. 從新圖確認選取了預期欄位，再用它的 ID 呼叫 `action: "type"` 並傳入 `text`。從下一張圖核對文字是否出現。每個截圖 ID 只能用於一次輸入。遇到結果不明時，重新截圖確認後再決定是否重試。
+
+支援的動作有 `screenshot`、`click`、`double_click`、`right_click`、`move`、`drag`、`scroll`、`type` 和 `key`。預設在背景操作。若 macOS 只保留縮圖，或 App 忽略背景輸入，任務允許接管可見桌面時，可用 `background: false` 重新截圖，讓目標 App 切到前景。後續輸入沿用同一模式。
 
 ### `mac_screenshot`
 

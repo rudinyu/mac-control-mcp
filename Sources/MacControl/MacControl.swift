@@ -146,6 +146,13 @@ private struct ScreenshotCapture {
     let coordinateCapture: CaptureSize?
 }
 
+private struct ComputerUseSession {
+    let screenshotID: String
+    let appQuery: String
+    let frame: ComputerUseScreen.Frame
+    let keyboardReady: Bool
+}
+
 private typealias VisualKeyboardExpectation = (
     targetPID: pid_t,
     windowID: CGWindowID,
@@ -296,10 +303,11 @@ private let recordingStartAllowance = 1
 private let recordingStopSeconds = Double(recordingKillSeconds + 5)
 private let scrollLimit = 20
 private let mouseActions = ["move", "click", "double_click", "right_click", "drag"]
+private let computerUseActions = ["screenshot", "click", "double_click", "right_click", "move", "drag", "scroll", "type", "key"]
 private let windowActions = ["list", "focus", "move", "resize", "minimize", "restore"]
 private let keyModifiers = ["cmd", "shift", "alt", "ctrl"]
 // Tools that send input or perform a bounded per-app mutation, and how long another server's operation is serialized.
-private let inputTools: Set<String> = ["mac_mouse", "mac_scroll", "mac_type_text", "mac_key", "mac_ax_action", "mac_browser_action", "mac_screenshot", "mac_record_start", "mac_request_screen_recording", "mac_launch_app", "mac_prepare_web_accessibility"]
+private let inputTools: Set<String> = ["mac_mouse", "mac_scroll", "mac_type_text", "mac_key", "mac_ax_action", "mac_browser_action", "mac_screenshot", "mac_computer_use", "mac_record_start", "mac_request_screen_recording", "mac_launch_app", "mac_prepare_web_accessibility"]
 private let appLaunchWaitSeconds: TimeInterval = 10
 private let inputLockSeconds: TimeInterval = 10
 // MacControl.app, whose screen-saver-level windows are the Screen Curtain's panels.
@@ -396,9 +404,10 @@ private let axMessagingTimeout: Float = 2
 
 private final class MacControlServer: MCPServer {
     let name = "mac-control"
-    let instructions = "Use mac_status first. For a named app, use mac_find or mac_ui_tree without activating it, then mac_ax_action with the same app and background:true. If a Chromium/Electron app has a sparse Accessibility tree, call mac_prepare_web_accessibility for that named app, then inspect its returned tree. If Accessibility cannot find or operate a visible control, call mac_screenshot or mac_screenshot_markup with app and background:true, inspect the returned image, and use its screenshot_id with mac_mouse background:true, method=mouse, at the visible control's image coordinates. method=sky_click is an explicit experimental SkyLight route for a left click or double-click in that exact visible background window; it requires the exact fresh screenshot_id, app, and background:true. It does not move the hardware cursor and only posts to the named window process. Capture and inspect a fresh background screenshot after the click before typing. Then use mac_key or mac_type_text with background:true, the same app, and that fresh screenshot_id. key_method=auto keeps existing AX/process routing. Explicit key_method=sky_key uses a temporary target-only key-window state and ordinary process-targeted key events for a non-secure text field or focused AXGroup in the captured window. For an AXGroup or AX-less custom editor with only a proven sole window, it uses the existing window-numbered process route and reports key_method=windowed unless the AX window positively confirms key focus. It is limited to editing keys and does not support menu shortcuts. Secure Event Input must be off. The real foreground app must be known and unchanged from the screenshot. SkyLight input requires runtime SPI support and macOS event-post authorization and may be unavailable. Posting is not receipt confirmation; each visual screenshot authorizes only one input attempt. Default visual keyboard input and key_method=windowed consume the screenshot on the first key post; sky_key consumes it when the target-only focus attempt begins. Never use a display screenshot ID or reuse an older ID. SkyLight keyboard results have verified=false; inspect the app before another effect and do not blindly repeat Enter, Return, or a call whose retry is check. Protected authentication UI, hidden/minimized windows, stale scope, and secure fields are refused. Default display screenshots use display coordinates. Never use a window screenshot's coordinates as desktop coordinates. A failed call also returns JSON with code, delivered, and retry; follow retry, and check the app before repeating an action whose retry is \"check\", since it may have happened. A mac_ax_action result says whether it was verified; when verified is false, read the app before relying on the result. Ask the user before irreversible actions."
+    let instructions = "Use mac_status first. If Accessibility has no usable tree for a named app while OS Accessibility permission is granted, use mac_computer_use with action=screenshot, inspect the image, then perform one action with its screenshot_id; every action returns a fresh image and one-use ID. Default background:true preserves the real foreground app and pointer. Use background:false only when deliberately choosing visible desktop input on the screenshot call, and repeat that mode with every action. Typing and keys require a visual click in that same window and are refused during Secure Event Input or for protected authentication apps. For other named-app work, use mac_find or mac_ui_tree without activating it, then mac_ax_action with the same app and background:true. If a Chromium/Electron app has a sparse Accessibility tree, call mac_prepare_web_accessibility for that named app, then inspect its returned tree. If Accessibility cannot find or operate a visible control through the legacy path, call mac_screenshot or mac_screenshot_markup with app and background:true, inspect the returned image, and use its screenshot_id with mac_mouse background:true, method=mouse, at the visible control's image coordinates. method=sky_click is an explicit experimental SkyLight route for a left click or double-click in that exact visible background window; it requires the exact fresh screenshot_id, app, and background:true. It does not move the hardware cursor and only posts to the named window process. Capture and inspect a fresh background screenshot after the click before typing. Then use mac_key or mac_type_text with background:true, the same app, and that fresh screenshot_id. key_method=auto keeps existing AX/process routing. Explicit key_method=sky_key uses a temporary target-only key-window state and ordinary process-targeted key events for a non-secure text field or focused AXGroup in the captured window. For an AXGroup or AX-less custom editor with only a proven sole window, it uses the existing window-numbered process route and reports key_method=windowed unless the AX window positively confirms key focus. It is limited to editing keys and does not support menu shortcuts. Secure Event Input must be off. The real foreground app must be known and unchanged from the screenshot. SkyLight input requires runtime SPI support and macOS event-post authorization and may be unavailable. Posting is not receipt confirmation; each visual screenshot authorizes only one input attempt. Default visual keyboard input and key_method=windowed consume the screenshot on the first key post; sky_key consumes it when the target-only focus attempt begins. Never use a display screenshot ID or reuse an older ID. SkyLight keyboard results have verified=false; inspect the app before another effect and do not blindly repeat Enter, Return, or a call whose retry is \"check\", since it may have happened. Protected authentication UI, hidden/minimized windows, stale scope, and secure fields are refused. Default display screenshots use display coordinates. Never use a window screenshot's coordinates as desktop coordinates. A failed call also returns JSON with code, delivered, and retry; follow retry, and check the app before repeating an action whose retry is \"check\", since it may have happened. A mac_ax_action result says whether it was verified; when verified is false, read the app before relying on the result. Ask the user before irreversible actions."
 
     private var lastCapture: CaptureSize?
+    private var computerUseSession: ComputerUseSession?
     private lazy var lastCurtainPhase = curtainCheck().phase
     private var recordings: [String: Recording] = [:]
     // A new version could not stop a recording this one started, so a running one is waited for. Ended ones are
@@ -961,6 +970,52 @@ private final class MacControlServer: MCPServer {
                                        required: ["keys", "app", "window", "background", "verified", "event_posted",
                                                   "foreground_app_before", "foreground_app_after", "foreground_changed", "message"]),
                 "annotations": sendsInput
+            ],
+            [
+                "name": "mac_computer_use",
+                "description": "Capture a named app window, perform one screenshot-based action, and return a fresh image each call. Start with screenshot; each later action needs its screenshot_id and consumes it. Default background:true preserves the foreground app and pointer and targets the captured PID/window. Typing and keys require a prior click in that window; secure input and protected authentication apps are refused. For visible desktop input, capture with background:false and repeat it for each action. Coordinates are top-left image pixels; full_resolution keeps native pixels. Requires Screen Recording, Accessibility and event-post permission for input, unlocked session, and Screen Curtain off. Posting does not confirm receipt; inspect OUTCOME_UNKNOWN before retrying.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "app": appProperty("Required; this same running app and exact PID/process/window are required for every action."),
+                        "action": ["type": "string", "enum": computerUseActions, "description": "Capture a screenshot, or perform exactly one action against the exact screenshot_id from the immediately preceding mac_computer_use result."],
+                        "screenshot_id": ["type": "string", "description": "Required for every action except screenshot. Use the fresh one-use ID returned by the previous mac_computer_use call."],
+                        "x": ["type": "number", "description": "Image pixel coordinate from the top-left of the returned screenshot. Required for mouse and scroll actions."],
+                        "y": ["type": "number", "description": "Image pixel coordinate from the top-left of the returned screenshot. Required for mouse and scroll actions."],
+                        "to_x": ["type": "number", "description": "Drag destination x in returned-image pixels."],
+                        "to_y": ["type": "number", "description": "Drag destination y in returned-image pixels."],
+                        "vertical": ["type": "integer", "minimum": -scrollLimit, "maximum": scrollLimit, "description": "For scroll, positive values scroll up. Requires x and y."],
+                        "horizontal": ["type": "integer", "minimum": -scrollLimit, "maximum": scrollLimit, "description": "For scroll, positive values scroll left. Requires x and y."],
+                        "text": ["type": "string", "maxLength": textLimit, "description": "For type: Unicode text entered with direct key events; the system clipboard is not changed."],
+                        "key": ["type": "string", "description": "For key: a character on the active keyboard layout or a named key such as enter, return, tab, escape, backspace, delete, arrows, or F1-F20."],
+                        "modifiers": ["type": "array", "items": ["type": "string", "enum": keyModifiers], "uniqueItems": true, "description": "For key: zero or more cmd, shift, alt, and ctrl modifiers."],
+                        "background": ["type": "boolean", "description": "Must match the screenshot's mode. Default true; background actions do not activate the app or move the hardware pointer. Set false explicitly on the screenshot call to opt into visible desktop input."],
+                        "window_id": ["type": "integer", "minimum": 1, "maximum": 4294967295, "description": "Optional exact window ID from mac_window list or a prior candidate list; the same ID is pinned for every action."],
+                        "full_resolution": ["type": "boolean", "description": "Capture native pixels instead of one image pixel per point. Must match the screenshot mode. Default false."]
+                    ],
+                    "required": ["app", "action"],
+                    "additionalProperties": false
+                ],
+                "outputSchema": output([
+                    "action": ["type": "string", "enum": computerUseActions], "app": string, "bundle_id": optionalString, "pid": integer,
+                    "window_id": integer, "background": boolean,
+                    "mode": ["type": "string", "enum": ["background_window", "visible_desktop"]],
+                    "full_resolution": boolean, "capture_method": string,
+                    "coordinate_space": ["type": "string", "enum": ["image_pixels_top_left"]],
+                    "window_frame": rectangle.merging(["description": "The exact native window frame used for window-local event coordinates, in Quartz points."]) { $1 },
+                    "presentation_frame": rectangle.merging(["description": "The window's visible public Quartz frame used for desktop ownership checks; it may differ from the native window frame for a recovered backing."]) { $1 },
+                    "width": integer, "height": integer,
+                    "screenshot_id": string, "keyboard_ready": boolean,
+                    "event_posted": eventPosted,
+                    "delivered": ["type": ["boolean", "string"], "enum": [true, false, "unknown"], "description": "unknown after a posted input attempt; posting does not confirm receipt or handling."],
+                    "verified": ["type": "boolean", "description": "Always false for input events because receipt or the resulting UI state is not read back."],
+                    "foreground_app_before": foregroundApp, "foreground_app_after": foregroundApp,
+                    "foreground_changed": foregroundChanged, "message": message
+                ], required: ["action", "app", "bundle_id", "pid", "window_id", "background", "mode", "full_resolution",
+                              "capture_method", "coordinate_space", "window_frame", "presentation_frame", "width", "height", "screenshot_id",
+                              "keyboard_ready", "event_posted", "delivered", "verified", "foreground_app_before",
+                    "foreground_app_after", "foreground_changed", "message"]),
+                "annotations": ["readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true]
             ]
         ]
     }()
@@ -986,10 +1041,19 @@ private final class MacControlServer: MCPServer {
                 throw ToolFailure("\(name) does not take \(unknown.sorted().joined(separator: ", ")). It accepts: \(accepted.isEmpty ? "no parameters" : accepted).")
             }
         }
+        if name != "mac_computer_use",
+           inputTools.contains(name) || name == "mac_screenshot_markup"
+            || (name == "mac_window" && args["action"] as? String != "list") {
+            computerUseSession = nil
+        }
+        if name == "mac_computer_use", args["action"] as? String == "screenshot" {
+            computerUseSession = nil
+        }
         let curtainState = curtainCheck()
         let curtainPhase = curtainState.phase
         if curtainPhase != lastCurtainPhase {
             lastCapture = nil
+            computerUseSession = nil
             lastCurtainPhase = curtainPhase
         }
         if [.preparing, .releasing, .fault].contains(curtainPhase), name != "mac_status", name != "mac_curtain_status" {
@@ -1046,6 +1110,7 @@ private final class MacControlServer: MCPServer {
         case "mac_scroll": return toolResult(try scroll(args))
         case "mac_type_text": return toolResult(try typeText(args))
         case "mac_key": return toolResult(try key(args))
+        case "mac_computer_use": return try computerUse(args)
         default: throw ToolFailure("Unknown tool: \(name)")
         }
     }
@@ -1177,6 +1242,727 @@ private final class MacControlServer: MCPServer {
             throw ToolFailure("The native session locked or full-display curtain coverage changed before confirmation.", .screenLocked)
         }
         return status
+    }
+
+    private func computerUse(_ args: [String: Any]) throws -> [String: Any] {
+        guard let action = args["action"] as? String, computerUseActions.contains(action) else {
+            throw ToolFailure("action must be one of \(computerUseActions.joined(separator: ", ")).")
+        }
+        guard let rawApp = args["app"] as? String else {
+            throw ToolFailure("app is required and must name one running app.")
+        }
+        let appQuery = rawApp.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !appQuery.isEmpty else { throw ToolFailure("app must be a non-empty app name or bundle ID.") }
+        let background = try markupBoolean(args["background"], name: "background", defaultValue: true)
+        let fullResolution = try markupBoolean(args["full_resolution"], name: "full_resolution", defaultValue: false)
+        let requestedWindowID = try computerUseWindowID(args["window_id"])
+
+        if action == "screenshot" {
+            try computerUseRejectUnusedArguments(args, allowed: ["app", "action", "background", "window_id", "full_resolution"])
+            return try computerUseScreenshot(appQuery: appQuery, windowID: requestedWindowID,
+                                             background: background, fullResolution: fullResolution)
+        }
+        guard let screenshotID = args["screenshot_id"] as? String, !screenshotID.isEmpty else {
+            throw ToolFailure("Call mac_computer_use with action=screenshot first and pass its fresh screenshot_id; no input was sent.", .staleScreenshot)
+        }
+        guard let session = computerUseSession, session.screenshotID == screenshotID else {
+            throw ToolFailure("screenshot_id is missing, stale, already consumed, or from another tool. Capture the exact app again with mac_computer_use action=screenshot; no input was sent.", .staleScreenshot)
+        }
+        let surface = session.frame.surface
+        guard session.appQuery.caseInsensitiveCompare(appQuery) == .orderedSame else {
+            computerUseSession = nil
+            throw ToolFailure("app must name the same app used for this screenshot; the captured process/window token was invalidated and no input was sent.", .staleScreenshot)
+        }
+        let target: NSRunningApplication
+        do {
+            target = try computerUseTargetApp(appQuery)
+        } catch {
+            computerUseSession = nil
+            throw error
+        }
+        guard target.processIdentifier == surface.pid,
+              let liveStart = processStartTime(target.processIdentifier),
+              liveStart.tv_sec == surface.processStart.tv_sec,
+              liveStart.tv_usec == surface.processStart.tv_usec else {
+            computerUseSession = nil
+            throw ToolFailure("The named app no longer resolves to the exact PID and process start captured by screenshot_id; capture it again before input.", .staleScreenshot)
+        }
+        guard background == surface.background, fullResolution == surface.fullResolution,
+              requestedWindowID == nil || requestedWindowID == surface.windowID else {
+            computerUseSession = nil
+            throw ToolFailure("background, full_resolution, or window_id conflicts with the screenshot token. Capture again using the intended exact window and mode; no input was sent.", .staleScreenshot)
+        }
+
+        try computerUseRejectUnusedArguments(args, allowed: computerUseAllowedArguments(for: action))
+        return try computerUseAction(action, args: args, target: target, session: session)
+    }
+
+    private func computerUseTargetApp(_ query: String) throws -> NSRunningApplication {
+        let apps = regularApps()
+        let byBundle = apps.filter { $0.bundleIdentifier?.caseInsensitiveCompare(query) == .orderedSame }
+        let matches = byBundle.isEmpty
+            ? apps.filter { $0.localizedName?.caseInsensitiveCompare(query) == .orderedSame }
+            : byBundle
+        guard !matches.isEmpty else {
+            throw ToolFailure("No running app with a Dock icon matches \"\(query)\". Launch it first.", .appNotFound)
+        }
+        guard matches.count == 1, let app = matches.first else {
+            let listed = matches.map { "\($0.localizedName ?? "?") (\($0.bundleIdentifier ?? "no bundle ID"), pid \($0.processIdentifier))" }
+            throw ToolFailure("\"\(query)\" matches multiple running apps: \(listed.joined(separator: ", ")). Use a bundle ID or quit the extra copies; no app was selected.", .appAmbiguous)
+        }
+        return app
+    }
+
+    private func computerUseWindowID(_ raw: Any?) throws -> CGWindowID? {
+        guard let raw else { return nil }
+        let value = try markupNumber(raw, name: "window_id")
+        guard value >= 1, value <= Double(UInt32.max), value.rounded(.towardZero) == value else {
+            throw ToolFailure("window_id must be a positive integer window ID.")
+        }
+        return CGWindowID(value)
+    }
+
+    private func computerUseRejectUnusedArguments(_ args: [String: Any], allowed: Set<String>) throws {
+        let unexpected = Set(args.keys).subtracting(allowed)
+        guard unexpected.isEmpty else {
+            throw ToolFailure("\(unexpected.sorted().joined(separator: ", ")) is not used with this mac_computer_use action.")
+        }
+    }
+
+    private func computerUseAllowedArguments(for action: String) -> Set<String> {
+        let common: Set<String> = ["app", "action", "screenshot_id", "background", "window_id", "full_resolution"]
+        switch action {
+        case "click", "double_click", "right_click", "move": return common.union(["x", "y"])
+        case "drag": return common.union(["x", "y", "to_x", "to_y"])
+        case "scroll": return common.union(["x", "y", "vertical", "horizontal"])
+        case "type": return common.union(["text"])
+        case "key": return common.union(["key", "modifiers"])
+        default: return common
+        }
+    }
+
+    private func computerUseScreenshot(appQuery: String, windowID: CGWindowID?, background: Bool,
+                                       fullResolution: Bool) throws -> [String: Any] {
+        computerUseSession = nil
+        try requireUnlocked()
+        try requireCurtainOff("mac_computer_use screenshots")
+        let target = try computerUseTargetApp(appQuery)
+        guard !SkyLightInputPolicy.isProtectedAuthenticationTarget(bundleIdentifier: target.bundleIdentifier) else {
+            throw ToolFailure("Screenshot-driven control is disabled for a system authentication app.", .unsupported)
+        }
+        let foregroundBefore = frontmostFromWorkspace()
+        let frame = try ComputerUseScreen.capture(app: target, windowID: windowID,
+                                                  background: background, fullResolution: fullResolution,
+                                                  allowActivation: !background)
+        guard frame.surface.pid == target.processIdentifier,
+              frame.surface.background == background,
+              frame.surface.fullResolution == fullResolution,
+              windowID == nil || frame.surface.windowID == windowID,
+              frame.image.width > 0, frame.image.height > 0 else {
+            throw ToolFailure("The native screenshot did not preserve the requested app, window, or capture mode; no input token was issued.", .staleScreenshot)
+        }
+        try ComputerUseScreen.validate(frame.surface, for: target, points: [], keyboard: false)
+        let foregroundAfter = frontmostFromWorkspace()
+        return try computerUseResponse(action: "screenshot", appQuery: appQuery, app: target,
+                                       frame: frame, keyboardReady: false, eventPosted: false,
+                                       before: foregroundBefore, after: foregroundAfter,
+                                       message: computerUseScreenshotMessage(app: target, frame: frame))
+    }
+
+    private func computerUseScreenshotMessage(app: NSRunningApplication, frame: ComputerUseScreen.Frame) -> String {
+        let mode = frame.surface.background ? "background window" : "visible desktop window"
+        return "Captured the exact \(mode) for \(app.localizedName ?? "the app") using \(frame.surface.captureMethod), at \(frame.image.width) x \(frame.image.height) image pixels. Use x/y from the image's top-left. This screenshot_id permits one action; its result will contain a fresh image and ID."
+    }
+
+    private func computerUseResponse(action: String, appQuery: String, app: NSRunningApplication,
+                                     frame: ComputerUseScreen.Frame, keyboardReady: Bool,
+                                     eventPosted: Bool, before: NSRunningApplication?, after: NSRunningApplication?,
+                                     message: String) throws -> [String: Any] {
+        guard let jpeg = NSBitmapImageRep(cgImage: frame.image).representation(using: .jpeg,
+                                                                              properties: [.compressionFactor: 0.9]) else {
+            throw ToolFailure("The screenshot pixels could not be encoded as JPEG.", .internalError)
+        }
+        let screenshotID = UUID().uuidString.lowercased()
+        let surface = frame.surface
+        let name = app.localizedName ?? appQuery
+        let foreground = ForegroundObservation(before: before, after: after)
+        let info: [String: Any] = [
+            "action": action,
+            "app": name,
+            "bundle_id": app.bundleIdentifier ?? NSNull(),
+            "pid": Int(surface.pid),
+            "window_id": Int(surface.windowID),
+            "background": surface.background,
+            "mode": surface.background ? "background_window" : "visible_desktop",
+            "full_resolution": surface.fullResolution,
+            "capture_method": surface.captureMethod,
+            "coordinate_space": "image_pixels_top_left",
+            "window_frame": ["x": Double(surface.frame.minX), "y": Double(surface.frame.minY),
+                             "width": Double(surface.frame.width), "height": Double(surface.frame.height)],
+            "presentation_frame": ["x": Double(surface.presentationFrame.minX),
+                                   "y": Double(surface.presentationFrame.minY),
+                                   "width": Double(surface.presentationFrame.width),
+                                   "height": Double(surface.presentationFrame.height)],
+            "width": frame.image.width,
+            "height": frame.image.height,
+            "screenshot_id": screenshotID,
+            "keyboard_ready": keyboardReady,
+            "event_posted": eventPosted,
+            "delivered": eventPosted ? "unknown" : false,
+            "verified": false,
+            "message": message
+        ].merging(foreground.fields) { $1 }
+        computerUseSession = ComputerUseSession(screenshotID: screenshotID, appQuery: appQuery,
+                                                frame: frame, keyboardReady: keyboardReady)
+        return toolResult(info, images: [["type": "image", "data": jpeg.base64EncodedString(), "mimeType": "image/jpeg"]])
+    }
+
+    private struct ComputerUsePoint {
+        let image: CGPoint
+        let window: CGPoint
+        let global: CGPoint
+    }
+
+    private struct ComputerUseEventGroup {
+        let events: [CGEvent]
+        let points: [CGPoint]
+        let keyboard: Bool
+        let beginsMouseDown: Bool
+        let endsMouseDown: Bool
+        let releaseIfAborted: CGEvent?
+    }
+
+    private func computerUsePoint(_ args: [String: Any], xKey: String = "x", yKey: String = "y",
+                                  frame: ComputerUseScreen.Frame) throws -> ComputerUsePoint {
+        let x = try markupNumber(args[xKey], name: xKey)
+        let y = try markupNumber(args[yKey], name: yKey)
+        guard x >= 0, y >= 0, x < Double(frame.image.width), y < Double(frame.image.height) else {
+            throw ToolFailure("\(xKey)/\(yKey) must be inside the exact returned screenshot (\(frame.image.width) x \(frame.image.height) pixels). No input was sent.")
+        }
+        let unitX = CGFloat(x / Double(frame.image.width))
+        let unitY = CGFloat(y / Double(frame.image.height))
+        let local = CGPoint(x: unitX * frame.surface.frame.width,
+                            y: unitY * frame.surface.frame.height)
+        let global = CGPoint(x: frame.surface.presentationFrame.minX + unitX * frame.surface.presentationFrame.width,
+                             y: frame.surface.presentationFrame.minY + unitY * frame.surface.presentationFrame.height)
+        guard [local.x, local.y, global.x, global.y].allSatisfy(\.isFinite),
+              local.x >= 0, local.y >= 0,
+              local.x < frame.surface.frame.width, local.y < frame.surface.frame.height else {
+            throw ToolFailure("The screenshot point did not map to finite coordinates inside the captured window; no input was sent.", .invalidArgs)
+        }
+        return ComputerUsePoint(image: CGPoint(x: x, y: y), window: local, global: global)
+    }
+
+    private func computerUseNSEventType(_ type: CGEventType) throws -> NSEvent.EventType {
+        switch type {
+        case .leftMouseDown: return .leftMouseDown
+        case .leftMouseUp: return .leftMouseUp
+        case .rightMouseDown: return .rightMouseDown
+        case .rightMouseUp: return .rightMouseUp
+        case .mouseMoved: return .mouseMoved
+        case .leftMouseDragged: return .leftMouseDragged
+        case .rightMouseDragged: return .rightMouseDragged
+        default: throw ToolFailure("This mouse event type cannot be routed through an exact window-numbered AppKit event.", .unsupported)
+        }
+    }
+
+    private func computerUseWindowedMouseEvent(_ type: CGEventType, point: ComputerUsePoint,
+                                               surface: ComputerUseScreen.Surface,
+                                               clickCount: Int64, eventNumber: Int64) throws -> CGEvent {
+        let windowNumber = Int(surface.windowID)
+        let lowerLeftLocation = CGPoint(x: point.window.x, y: surface.frame.height - point.window.y)
+        guard lowerLeftLocation.x.isFinite, lowerLeftLocation.y.isFinite,
+              lowerLeftLocation.x >= 0, lowerLeftLocation.y >= 0,
+              let source = CGEventSource(stateID: .combinedSessionState),
+              let appKitEvent = NSEvent.mouseEvent(with: try computerUseNSEventType(type),
+                                                   location: lowerLeftLocation, modifierFlags: [],
+                                                   timestamp: ProcessInfo.processInfo.systemUptime,
+                                                   windowNumber: windowNumber, context: nil,
+                                                   eventNumber: Int(eventNumber), clickCount: Int(clickCount),
+                                                   pressure: type == .leftMouseUp || type == .rightMouseUp ? 0 : 1),
+              appKitEvent.windowNumber == windowNumber,
+              let event = appKitEvent.cgEvent else {
+            throw ToolFailure("Could not create a mouse event bound to the exact captured window; no input was sent.", .unsupported)
+        }
+        event.setSource(source)
+        event.flags = []
+        event.location = point.global
+        event.setIntegerValueField(.mouseEventClickState, value: clickCount)
+        event.setIntegerValueField(.mouseEventNumber, value: eventNumber)
+        event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(surface.windowID))
+        event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(surface.windowID))
+        event.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(surface.pid))
+        // Keep this last: changing the public screen location clears AppKit's window-local point.
+        guard QuartzWindowLocation.set(event, topLeftPoint: point.window),
+              let roundTrip = NSEvent(cgEvent: event), roundTrip.windowNumber == windowNumber else {
+            throw ToolFailure("This macOS version could not preserve the exact window number and local coordinate in a background mouse event; no input was posted.", .unsupported)
+        }
+        return event
+    }
+
+    private func computerUseMouseEvent(_ type: CGEventType, point: ComputerUsePoint,
+                                       surface: ComputerUseScreen.Surface, button: CGMouseButton,
+                                       clickCount: Int64 = 1, eventNumber: Int64) throws -> CGEvent {
+        if surface.background {
+            return try computerUseWindowedMouseEvent(type, point: point, surface: surface,
+                                                     clickCount: clickCount, eventNumber: eventNumber)
+        }
+        guard let source = CGEventSource(stateID: .combinedSessionState),
+              let event = CGEvent(mouseEventSource: source, mouseType: type,
+                                  mouseCursorPosition: point.global, mouseButton: button) else {
+            throw ToolFailure("Could not create a mouse event for the captured window; no input was sent.", .internalError)
+        }
+        event.setSource(source)
+        event.flags = []
+        event.location = point.global
+        event.setIntegerValueField(.mouseEventClickState, value: clickCount)
+        event.setIntegerValueField(.mouseEventNumber, value: eventNumber)
+        return event
+    }
+
+    private func computerUseScrollEvent(vertical: Int, horizontal: Int, point: ComputerUsePoint,
+                                        surface: ComputerUseScreen.Surface) throws -> CGEvent {
+        guard let source = CGEventSource(stateID: .combinedSessionState),
+              let canonical = CGEvent(scrollWheelEvent2Source: source, units: .line, wheelCount: 2,
+                                  wheel1: Int32(vertical), wheel2: Int32(horizontal), wheel3: 0) else {
+            throw ToolFailure("Could not create a scroll event; no input was sent.", .internalError)
+        }
+        if surface.background {
+            let event = try computerUseWindowedMouseEvent(.mouseMoved, point: point, surface: surface,
+                                                          clickCount: 1,
+                                                          eventNumber: Int64(mouseEventNumberCounter.next()))
+            event.type = .scrollWheel
+            let scrollFields: [CGEventField] = [
+                .scrollWheelEventDeltaAxis1, .scrollWheelEventDeltaAxis2, .scrollWheelEventDeltaAxis3,
+                .scrollWheelEventFixedPtDeltaAxis1, .scrollWheelEventFixedPtDeltaAxis2,
+                .scrollWheelEventFixedPtDeltaAxis3,
+                .scrollWheelEventPointDeltaAxis1, .scrollWheelEventPointDeltaAxis2,
+                .scrollWheelEventPointDeltaAxis3, .scrollWheelEventScrollPhase,
+                .scrollWheelEventScrollCount, .scrollWheelEventMomentumPhase,
+                .scrollWheelEventIsContinuous, .scrollWheelEventMomentumOptionPhase,
+                .scrollWheelEventAcceleratedDeltaAxis1, .scrollWheelEventAcceleratedDeltaAxis2,
+                .scrollWheelEventRawDeltaAxis1, .scrollWheelEventRawDeltaAxis2
+            ]
+            for field in scrollFields {
+                event.setIntegerValueField(field, value: canonical.getIntegerValueField(field))
+            }
+            event.setSource(source)
+            event.flags = []
+            event.location = point.global
+            event.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(surface.pid))
+            event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(surface.windowID))
+            event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(surface.windowID))
+            guard QuartzWindowLocation.set(event, topLeftPoint: point.window),
+                  let roundTrip = NSEvent(cgEvent: event), roundTrip.type == .scrollWheel,
+                  roundTrip.windowNumber == Int(surface.windowID) else {
+                throw ToolFailure("This macOS version could not preserve the exact window number and local coordinate in a background scroll event; no scroll event was posted.", .unsupported)
+            }
+            return event
+        }
+        let event = canonical
+        event.flags = []
+        event.location = point.global
+        return event
+    }
+
+    private func computerUseKeyEvent(surface: ComputerUseScreen.Surface, keyDown: Bool,
+                                     characters: String, charactersIgnoringModifiers: String,
+                                     unicodePayload: String? = nil, keyCode: CGKeyCode,
+                                     flags: CGEventFlags) throws -> CGEvent {
+        let windowNumber = Int(surface.windowID)
+        guard let source = NSEvent.keyEvent(with: keyDown ? .keyDown : .keyUp, location: .zero,
+                                            modifierFlags: appKitModifiers(flags),
+                                            timestamp: ProcessInfo.processInfo.systemUptime,
+                                            windowNumber: windowNumber, context: nil,
+                                            characters: characters,
+                                            charactersIgnoringModifiers: charactersIgnoringModifiers,
+                                            isARepeat: false, keyCode: keyCode),
+              source.windowNumber == windowNumber,
+              let event = source.cgEvent else {
+            throw ToolFailure("Could not create a key event for the exact captured window; no keyboard input was sent.", .internalError)
+        }
+        event.flags = flags
+        if let unicodePayload {
+            var units = Array(unicodePayload.utf16)
+            guard !units.isEmpty else { throw ToolFailure("The Unicode key chunk is empty; no input was sent.") }
+            event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
+        }
+        return event
+    }
+
+    private func computerUseTextEventGroups(_ value: String, surface: ComputerUseScreen.Surface) throws -> [ComputerUseEventGroup] {
+        var chunks: [String] = []
+        var chunk = ""
+        for character in value {
+            let piece = String(character)
+            let units = piece.utf16.count
+            guard units <= backgroundUnitsPerEvent else {
+                throw ToolFailure("The text contains a character sequence too long for one Unicode key event; split the text before typing.")
+            }
+            if chunk.utf16.count + units > backgroundUnitsPerEvent, !chunk.isEmpty {
+                chunks.append(chunk)
+                chunk = ""
+            }
+            chunk.append(character)
+        }
+        if !chunk.isEmpty { chunks.append(chunk) }
+        var groups: [ComputerUseEventGroup] = []
+        for piece in chunks {
+            let pair = [
+                try computerUseKeyEvent(surface: surface, keyDown: true,
+                                        characters: piece, charactersIgnoringModifiers: piece,
+                                        unicodePayload: piece, keyCode: 0, flags: []),
+                try computerUseKeyEvent(surface: surface, keyDown: false,
+                                        characters: piece, charactersIgnoringModifiers: piece,
+                                        unicodePayload: piece, keyCode: 0, flags: [])
+            ]
+            groups.append(ComputerUseEventGroup(events: pair, points: [], keyboard: true,
+                                                beginsMouseDown: false, endsMouseDown: false,
+                                                releaseIfAborted: nil))
+        }
+        return groups
+    }
+
+    private func computerUseKeyEvents(_ keyName: String, modifiers: [String],
+                                      surface: ComputerUseScreen.Surface) throws -> ([ComputerUseEventGroup], String) {
+        let code: CGKeyCode
+        if let named = namedKeyCodes[keyName] {
+            code = named
+        } else if keyName.count == 1, let typed = (layoutKeyCodes() ?? usKeyCodes)[keyName] {
+            code = typed
+        } else if keyName.count == 1 {
+            throw ToolFailure("No key on the current keyboard layout types \(keyName) without modifiers. Use mac_computer_use action=type for text.")
+        } else {
+            throw ToolFailure("Unsupported key. Use one character or a named key such as enter, return, escape, arrows, or F1-F20.")
+        }
+        var flags: CGEventFlags = []
+        if modifiers.contains("cmd") { flags.insert(.maskCommand) }
+        if modifiers.contains("shift") { flags.insert(.maskShift) }
+        if modifiers.contains("alt") { flags.insert(.maskAlternate) }
+        if modifiers.contains("ctrl") { flags.insert(.maskControl) }
+        guard let characters = visualKeyCharacters(keyName, code: code, flags: flags) else {
+            throw ToolFailure("Could not translate \(keyName) for the current keyboard layout; no key was sent.", .unsupported)
+        }
+        let events = [
+            try computerUseKeyEvent(surface: surface, keyDown: true,
+                                    characters: characters.characters,
+                                    charactersIgnoringModifiers: characters.charactersIgnoringModifiers,
+                                    keyCode: code, flags: flags),
+            try computerUseKeyEvent(surface: surface, keyDown: false,
+                                    characters: characters.characters,
+                                    charactersIgnoringModifiers: characters.charactersIgnoringModifiers,
+                                    keyCode: code, flags: flags)
+        ]
+        return ([ComputerUseEventGroup(events: events, points: [], keyboard: true,
+                                       beginsMouseDown: false, endsMouseDown: false,
+                                       releaseIfAborted: nil)],
+                (modifiers + [keyName]).joined(separator: "+"))
+    }
+
+    private func computerUseValidate(_ group: ComputerUseEventGroup, target: NSRunningApplication,
+                                     session: ComputerUseSession) throws {
+        let surface = session.frame.surface
+        try cancellation.check()
+        try requireAccessibility()
+        try requireUnlocked()
+        try requireCurtainOff("mac_computer_use input")
+        try SkyLightInputSPI.shared.requirePostEventAccess()
+        if group.keyboard {
+            guard !IsSecureEventInputEnabled() else {
+                throw ToolFailure("Secure Event Input became active; no later keyboard events were sent.", .unsupported)
+            }
+            guard !SkyLightInputPolicy.isProtectedAuthenticationTarget(bundleIdentifier: target.bundleIdentifier) else {
+                throw ToolFailure("Keyboard input is disabled for a system authentication app.", .unsupported)
+            }
+        }
+        try ComputerUseScreen.validate(surface, for: target, points: group.points, keyboard: group.keyboard)
+        guard let foreground = frontmostFromWorkspace(), !foreground.isTerminated,
+              foreground.processIdentifier == surface.foregroundPID,
+              let start = processStartTime(foreground.processIdentifier),
+              start.tv_sec == surface.foregroundProcessStart.tv_sec,
+              start.tv_usec == surface.foregroundProcessStart.tv_usec else {
+            throw ToolFailure("The foreground app or process start changed since the screenshot; no further events were sent.", .focusLost)
+        }
+    }
+
+    private func computerUseAction(_ action: String, args: [String: Any], target: NSRunningApplication,
+                                   session: ComputerUseSession) throws -> [String: Any] {
+        let surface = session.frame.surface
+        let isKeyboard = action == "type" || action == "key"
+        if isKeyboard {
+            guard session.keyboardReady else {
+                throw ToolFailure("Keyboard input requires a fresh screenshot returned after action=click or action=double_click in this exact window. Visually click the intended non-secure field first; no key was sent.", .focusLost)
+            }
+            guard !IsSecureEventInputEnabled() else {
+                throw ToolFailure("Secure Event Input is active, so screenshot-driven keyboard input is refused; no key was sent.", .unsupported)
+            }
+            guard !SkyLightInputPolicy.isProtectedAuthenticationTarget(bundleIdentifier: target.bundleIdentifier) else {
+                throw ToolFailure("Screenshot-driven keyboard input is disabled for a system authentication app.", .unsupported)
+            }
+        }
+
+        var groups: [ComputerUseEventGroup] = []
+        var clickContextPoints: [CGPoint] = []
+        var actionDetail = action
+
+        switch action {
+        case "click", "double_click", "right_click", "move":
+            let point = try computerUsePoint(args, frame: session.frame)
+            let number = Int64(mouseEventNumberCounter.next())
+            switch action {
+            case "click":
+                groups = [ComputerUseEventGroup(events: [
+                    try computerUseMouseEvent(.leftMouseDown, point: point, surface: surface,
+                                              button: .left, eventNumber: number),
+                    try computerUseMouseEvent(.leftMouseUp, point: point, surface: surface,
+                                              button: .left, eventNumber: number)
+                ], points: [point.global], keyboard: false,
+                   beginsMouseDown: false, endsMouseDown: false, releaseIfAborted: nil)]
+                clickContextPoints = [point.global]
+            case "double_click":
+                for clickState: Int64 in 1...2 {
+                    let clickNumber = clickState == 1 ? number : Int64(mouseEventNumberCounter.next())
+                    groups.append(ComputerUseEventGroup(events: [
+                        try computerUseMouseEvent(.leftMouseDown, point: point, surface: surface,
+                                                  button: .left, clickCount: clickState, eventNumber: clickNumber),
+                        try computerUseMouseEvent(.leftMouseUp, point: point, surface: surface,
+                                                  button: .left, clickCount: clickState, eventNumber: clickNumber)
+                    ], points: [point.global], keyboard: false,
+                       beginsMouseDown: false, endsMouseDown: false, releaseIfAborted: nil))
+                }
+                clickContextPoints = [point.global]
+            case "right_click":
+                groups = [ComputerUseEventGroup(events: [
+                    try computerUseMouseEvent(.rightMouseDown, point: point, surface: surface,
+                                              button: .right, eventNumber: number),
+                    try computerUseMouseEvent(.rightMouseUp, point: point, surface: surface,
+                                              button: .right, eventNumber: number)
+                ], points: [point.global], keyboard: false,
+                   beginsMouseDown: false, endsMouseDown: false, releaseIfAborted: nil)]
+                clickContextPoints = [point.global]
+            default:
+                groups = [ComputerUseEventGroup(events: [
+                    try computerUseMouseEvent(.mouseMoved, point: point, surface: surface,
+                                              button: .left, eventNumber: number)
+                ], points: [point.global], keyboard: false,
+                   beginsMouseDown: false, endsMouseDown: false, releaseIfAborted: nil)]
+            }
+            actionDetail = "\(action) at image pixel (\(point.image.x), \(point.image.y))"
+
+        case "drag":
+            let start = try computerUsePoint(args, frame: session.frame)
+            let end = try computerUsePoint(args, xKey: "to_x", yKey: "to_y", frame: session.frame)
+            let number = Int64(mouseEventNumberCounter.next())
+            let releaseAtStart = try computerUseMouseEvent(.leftMouseUp, point: start, surface: surface,
+                                                           button: .left, eventNumber: number)
+            groups.append(ComputerUseEventGroup(events: [
+                try computerUseMouseEvent(.leftMouseDown, point: start, surface: surface,
+                                          button: .left, eventNumber: number)
+            ], points: [start.global], keyboard: false,
+               beginsMouseDown: true, endsMouseDown: false, releaseIfAborted: releaseAtStart))
+            for step in 1...12 {
+                let fraction = CGFloat(step) / 12
+                let image = CGPoint(x: start.image.x + (end.image.x - start.image.x) * fraction,
+                                    y: start.image.y + (end.image.y - start.image.y) * fraction)
+                let window = CGPoint(x: start.window.x + (end.window.x - start.window.x) * fraction,
+                                     y: start.window.y + (end.window.y - start.window.y) * fraction)
+                let global = CGPoint(x: start.global.x + (end.global.x - start.global.x) * fraction,
+                                     y: start.global.y + (end.global.y - start.global.y) * fraction)
+                let point = ComputerUsePoint(image: image, window: window, global: global)
+                let release = try computerUseMouseEvent(.leftMouseUp, point: point, surface: surface,
+                                                        button: .left, eventNumber: number)
+                groups.append(ComputerUseEventGroup(events: [
+                    try computerUseMouseEvent(.leftMouseDragged, point: point, surface: surface,
+                                              button: .left, eventNumber: number)
+                ], points: [point.global], keyboard: false,
+                   beginsMouseDown: false, endsMouseDown: false, releaseIfAborted: release))
+            }
+            groups.append(ComputerUseEventGroup(events: [
+                try computerUseMouseEvent(.leftMouseUp, point: end, surface: surface,
+                                          button: .left, eventNumber: number)
+            ], points: [end.global], keyboard: false,
+               beginsMouseDown: false, endsMouseDown: true, releaseIfAborted: nil))
+            actionDetail = "drag from image pixels (\(start.image.x), \(start.image.y)) to (\(end.image.x), \(end.image.y))"
+
+        case "scroll":
+            let point = try computerUsePoint(args, frame: session.frame)
+            let vertical = try computerUseInteger(args["vertical"], name: "vertical", defaultValue: 0)
+            let horizontal = try computerUseInteger(args["horizontal"], name: "horizontal", defaultValue: 0)
+            guard (-scrollLimit...scrollLimit).contains(vertical), (-scrollLimit...scrollLimit).contains(horizontal),
+                  vertical != 0 || horizontal != 0 else {
+                throw ToolFailure("scroll requires nonzero vertical or horizontal integer values from -\(scrollLimit) to \(scrollLimit).")
+            }
+            groups = [ComputerUseEventGroup(events: [
+                try computerUseScrollEvent(vertical: vertical, horizontal: horizontal,
+                                           point: point, surface: surface)
+            ], points: [point.global], keyboard: false,
+               beginsMouseDown: false, endsMouseDown: false, releaseIfAborted: nil)]
+            actionDetail = "scroll at image pixel (\(point.image.x), \(point.image.y))"
+
+        case "type":
+            guard let text = args["text"] as? String, !text.isEmpty, text.count <= textLimit else {
+                throw ToolFailure("text must contain 1 to \(textLimit) characters.")
+            }
+            groups = try computerUseTextEventGroups(text, surface: surface)
+            actionDetail = "Unicode text (\(text.count) characters)"
+
+        case "key":
+            guard let rawKey = args["key"] as? String else { throw ToolFailure("key must be a character or named key.") }
+            let keyName = rawKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !keyName.isEmpty else { throw ToolFailure("key must be a character or named key.") }
+            var modifiers: [String] = []
+            if let rawModifiers = args["modifiers"] {
+                guard let values = rawModifiers as? [String] else { throw ToolFailure("modifiers must be an array of names.") }
+                modifiers = values
+            }
+            guard modifiers.count <= keyModifiers.count, Set(modifiers).count == modifiers.count,
+                  modifiers.allSatisfy(keyModifiers.contains) else {
+                throw ToolFailure("modifiers may contain unique names from \(keyModifiers.joined(separator: ", ")).")
+            }
+            let (keyGroups, description) = try computerUseKeyEvents(keyName, modifiers: modifiers, surface: surface)
+            groups = keyGroups
+            actionDetail = description
+
+        default:
+            throw ToolFailure("Unsupported computer-use action.", .unsupported)
+        }
+
+        guard !groups.isEmpty else { throw ToolFailure("No input events were created; no action was sent.", .internalError) }
+        let foregroundBefore = frontmostFromWorkspace()
+        guard computerUseForegroundMatches(foregroundBefore, surface: surface) else {
+            computerUseSession = nil
+            throw ToolFailure("The foreground app changed since the screenshot; no input was sent.", .focusLost)
+        }
+
+        var posted = 0
+        var mouseDownIsActive = false
+        var releaseIfAborted: CGEvent?
+        for group in groups {
+            do {
+                try computerUseValidate(group, target: target, session: session)
+            } catch {
+                computerUseSession = nil
+                if mouseDownIsActive, let releaseIfAborted {
+                    if surface.background { releaseIfAborted.postToPid(target.processIdentifier) }
+                    else { releaseIfAborted.post(tap: .cghidEventTap) }
+                    posted += 1
+                }
+                if posted > 0 {
+                    throw computerUseUnknownFailure(action: action, actionDetail: actionDetail,
+                                                    target: target, surface: surface, cause: error,
+                                                    eventCount: posted)
+                }
+                throw error
+            }
+            if posted == 0 { computerUseSession = nil }
+            if group.beginsMouseDown { mouseDownIsActive = true }
+            for (index, event) in group.events.enumerated() {
+                if surface.background { event.postToPid(target.processIdentifier) }
+                else { event.post(tap: .cghidEventTap) }
+                posted += 1
+                if index < group.events.count - 1 { usleep(backgroundKeyMicroseconds) }
+            }
+            if group.endsMouseDown { mouseDownIsActive = false }
+            if mouseDownIsActive { releaseIfAborted = group.releaseIfAborted ?? releaseIfAborted }
+            else { releaseIfAborted = nil }
+        }
+
+        if !clickContextPoints.isEmpty {
+            do {
+                for point in clickContextPoints {
+                    try ComputerUseScreen.validateClickContext(surface, for: target, point: point)
+                }
+            } catch {
+                computerUseSession = nil
+                throw computerUseUnknownFailure(action: action, actionDetail: actionDetail,
+                                                target: target, surface: surface, cause: error,
+                                                eventCount: posted)
+            }
+        }
+
+        let nextFrame: ComputerUseScreen.Frame
+        let foregroundAfter: NSRunningApplication?
+        do {
+            try requireUnlocked()
+            try requireCurtainOff("mac_computer_use post-action capture")
+            nextFrame = try ComputerUseScreen.capture(app: target, windowID: surface.windowID,
+                                                      background: surface.background,
+                                                      fullResolution: surface.fullResolution,
+                                                      allowActivation: false)
+            guard nextFrame.surface.pid == surface.pid,
+                  nextFrame.surface.windowID == surface.windowID,
+                  nextFrame.surface.background == surface.background,
+                  nextFrame.surface.fullResolution == surface.fullResolution else {
+                throw ToolFailure("The post-action capture no longer matches the exact target window or mode.", .staleScreenshot)
+            }
+            try ComputerUseScreen.validate(nextFrame.surface, for: target, points: [], keyboard: false)
+            foregroundAfter = frontmostFromWorkspace()
+            guard nextFrame.surface.foregroundPID == surface.foregroundPID,
+                  nextFrame.surface.foregroundProcessStart.tv_sec == surface.foregroundProcessStart.tv_sec,
+                  nextFrame.surface.foregroundProcessStart.tv_usec == surface.foregroundProcessStart.tv_usec,
+                  computerUseForegroundMatches(foregroundAfter, surface: surface) else {
+                throw ToolFailure("The foreground app or process start changed during the action; no follow-on token is safe.", .focusLost)
+            }
+        } catch {
+            computerUseSession = nil
+            throw computerUseUnknownFailure(action: action, actionDetail: actionDetail,
+                                            target: target, surface: surface, cause: error,
+                                            eventCount: posted)
+        }
+
+        var nextKeyboardReady = session.keyboardReady
+        if action == "click" || action == "double_click" { nextKeyboardReady = true }
+        if action == "right_click" || action == "drag" { nextKeyboardReady = false }
+        if action == "key", let key = args["key"] as? String,
+           ["enter", "return", "tab", "escape", "esc"].contains(key.lowercased()) {
+            nextKeyboardReady = false
+        }
+        let message = "Posted \(actionDetail) to \(target.localizedName ?? "the app") PID \(surface.pid), window \(surface.windowID), through the \(surface.background ? "per-window background" : "explicit visible desktop") route. event_posted means only that Core Graphics was called; receipt and effect are unknown. Returned pixels are the same exact window, captured without activation. Inspect before the next action."
+        do {
+            return try computerUseResponse(action: action, appQuery: session.appQuery, app: target,
+                                           frame: nextFrame, keyboardReady: nextKeyboardReady,
+                                           eventPosted: true, before: foregroundBefore, after: foregroundAfter,
+                                           message: message)
+        } catch {
+            computerUseSession = nil
+            throw computerUseUnknownFailure(action: action, actionDetail: actionDetail,
+                                            target: target, surface: surface, cause: error,
+                                            eventCount: posted)
+        }
+    }
+
+    private func computerUseForegroundMatches(_ app: NSRunningApplication?,
+                                             surface: ComputerUseScreen.Surface) -> Bool {
+        guard let app, !app.isTerminated, app.processIdentifier == surface.foregroundPID,
+              let start = processStartTime(app.processIdentifier) else { return false }
+        return start.tv_sec == surface.foregroundProcessStart.tv_sec
+            && start.tv_usec == surface.foregroundProcessStart.tv_usec
+    }
+
+    private func computerUseUnknownFailure(action: String, actionDetail: String,
+                                           target: NSRunningApplication,
+                                           surface: ComputerUseScreen.Surface,
+                                           cause: Error, eventCount: Int) -> ToolFailure {
+        var failure = ToolFailure("Posted \(actionDetail), but the app/window/foreground changed or a guard stopped the remaining action. The result is unknown; inspect the app and do not retry blindly. No updated token was issued. Cause: \(cause.localizedDescription)", .outcomeUnknown)
+        failure.details["action"] = action
+        failure.details["app"] = target.localizedName ?? "the app"
+        failure.details["bundle_id"] = target.bundleIdentifier ?? NSNull()
+        failure.details["pid"] = Int(surface.pid)
+        failure.details["window_id"] = Int(surface.windowID)
+        failure.details["event_posted"] = eventCount > 0
+        failure.details["events_posted"] = eventCount
+        failure.details["verified"] = false
+        return failure
+    }
+
+    private func computerUseInteger(_ raw: Any?, name: String, defaultValue: Int) throws -> Int {
+        guard let raw else { return defaultValue }
+        let value = try markupNumber(raw, name: name)
+        guard value.rounded(.towardZero) == value,
+              value >= Double(Int32.min), value <= Double(Int32.max) else {
+            throw ToolFailure("\(name) must be an integer.")
+        }
+        return Int(value)
     }
 
     private func screenshot(_ args: [String: Any]) throws -> [String: Any] {
@@ -1527,7 +2313,7 @@ private final class MacControlServer: MCPServer {
             return try selectScreenshotWindowWithoutAX(app: app, appQuery: appQuery)
         }
         if let stoppedBy = discovery.stoppedBy {
-            throw ToolFailure("Accessibility window discovery stopped at \(stoppedBy), so the server cannot prove a unique AX-to-ScreenCaptureKit window match. The app remains in the background; try mac_find, mac_ui_tree, or mac_ax_action with background:true.", .appUnresponsive)
+            throw ToolFailure("Accessibility window discovery stopped at \(stoppedBy), so the legacy screenshot path cannot prove a unique AX-to-ScreenCaptureKit window match. The app remains in the background; use mac_computer_use action=screenshot with the app and, if needed, an exact window_id to inspect pixels without AX tree or hit-test calls. It still requires Screen Recording, and input requires Accessibility and event-post permission.", .appUnresponsive)
         }
 
         let selectedRefElement: AXUIElement?
@@ -1598,7 +2384,7 @@ private final class MacControlServer: MCPServer {
             } else {
                 detail = "ScreenCaptureKit exposes only a window whose owner or full frame does not match the Accessibility window. It may be represented as a Stage Manager thumbnail."
             }
-            throw ToolFailure("Found \(app.localizedName ?? "the app") and its Accessibility window, but no safe full-window screenshot is available. \(detail) The app remains in the background; use mac_find, mac_ui_tree, or mac_ax_action with background:true to inspect or operate exposed controls.", .unsupported)
+            throw ToolFailure("Found \(app.localizedName ?? "the app") and its Accessibility window, but no safe legacy full-window screenshot is available. \(detail) The app remains in the background; try mac_computer_use action=screenshot with this app and an exact window_id to request native window pixels without AX hit-testing. It still requires Screen Recording; input requires Accessibility and event-post permission.", .unsupported)
         }
         if let selectedRefElement, !CFEqual(match.element, selectedRefElement) {
             throw ToolFailure("The supplied AXWindow ref does not uniquely match its current ScreenCaptureKit window. Refresh mac_window list and retry; no screenshot was captured.", .staleRef)
@@ -1642,7 +2428,7 @@ private final class MacControlServer: MCPServer {
             return pair.count == 1
         }
         guard visible.count == 1, matches.count == 1, let match = matches.first else {
-            throw ToolFailure("Found \(app.localizedName ?? appQuery), but no unique visible full-window capture could be matched to the public window-server list. The app remains in the background; use mac_find, mac_ui_tree, or mac_ax_action with background:true where Accessibility is available.", .unsupported)
+            throw ToolFailure("Found \(app.localizedName ?? appQuery), but the legacy path could not prove a unique visible window match. The app remains in the background; try mac_computer_use action=screenshot with this app and an exact window_id to request native window pixels without AX tree or hit-test calls. Screen Recording is required; input still needs Accessibility and event-post permission.", .unsupported)
         }
         guard let processStart = processStartTime(app.processIdentifier) else {
             throw ToolFailure("Could not confirm the current run of \(app.localizedName ?? appQuery); no screenshot was captured.", .staleRef)
@@ -4268,7 +5054,9 @@ private final class MacControlServer: MCPServer {
 
     private func visualRecoverySteps(_ appName: String) -> [String] {
         [
-            "If the visible target is still uncertain, inspect it with mac_ui_tree or mac_find; a partial AX result does not prove an element is absent.",
+            "If AX has no usable tree for a visible target, call mac_computer_use with app \"\(appName)\" and action=screenshot; the native visual path does not use AX tree or hit-test calls. Screen Recording is still required, and input still requires Accessibility and event-post permission.",
+            "Inspect that image, then perform one mac_computer_use action with its screenshot_id; each action consumes the ID and returns updated pixels with a fresh ID. Typing requires a visual click in the same window.",
+            "A partial AX result does not prove an element is absent. When AX exposes the control, inspect it with mac_ui_tree or mac_find and use mac_ax_action.",
             "Call mac_screenshot or mac_screenshot_markup with app \"\(appName)\" and background:true, then inspect the returned image and screenshot_id.",
             "If needed, use mac_mouse with background:true, method:\"mouse\", the same app, that screenshot_id, and coordinates from the image.",
             "After the click, capture and inspect a new background window screenshot; use its new screenshot_id for mac_key or mac_type_text.",
@@ -5025,7 +5813,7 @@ private final class MacControlServer: MCPServer {
         } else if let focused {
             element = focused
         } else {
-            throw visualKeyboardFailure("\(name) reports no focused element, so the AX keyboard path sent no input. A visible custom-drawn input may use the explicit screenshot_id visual path after you click it and verify the current screenshot.", .focusLost, appName: name)
+            throw visualKeyboardFailure("\(name) reports no focused element, so the AX keyboard path sent no input. Use mac_computer_use action=screenshot, visually inspect and click the intended field in the same window, then use the returned fresh screenshot_id for type or key.", .focusLost, appName: name)
         }
         let role = shortString(attribute(element, kAXRoleAttribute as CFString)) ?? "unknown"
         guard let secure = secureState(element, role: role) else {
@@ -5035,7 +5823,7 @@ private final class MacControlServer: MCPServer {
             throw ToolFailure("\(name)'s focused element is a password field; background input does not type into password fields. No input was sent.", .unsupported)
         }
         guard backgroundTextRoles.contains(role) else {
-            throw visualKeyboardFailure("\(name)'s focused element is \(role), not a supported AX text field, so the AX keyboard path sent no input. If the intended input is visible but custom-drawn, click it through the screenshot_id visual mouse path, recapture and inspect, then use visual keyboard input.", .unsupported, appName: name)
+            throw visualKeyboardFailure("\(name)'s focused element is \(role), not a supported AX text field, so the AX keyboard path sent no input. If the intended field is visible, use mac_computer_use action=screenshot, visually click it in this same window, inspect the refreshed image, then use the fresh screenshot_id for type or key.", .unsupported, appName: name)
         }
         if let expectedRef, let focused, !CFEqual(focused, expectedRef.element) {
             let recovery = backgroundFieldRecovery(expectedRef.element, role: role)
@@ -5479,7 +6267,7 @@ private final class MacControlServer: MCPServer {
             if let webAccessibility { result["web_accessibility"] = webAccessibility.report }
             if discovery.windows.isEmpty {
                 result["message"] = discovery.stoppedBy == nil
-                    ? "The app reports no Accessibility windows. It may be windowless; use mac_list_apps to confirm it is running, or read the app tree below this ref if one is available."
+                    ? "The app reports no Accessibility windows. It may be windowless; use mac_list_apps to confirm it is running, or try mac_computer_use action=screenshot with its app and a window_id to inspect native pixels without AX tree or hit-test calls. Screen Recording is required; input still needs Accessibility and event-post permission."
                     : "Window discovery could not be completed (stopped_by: \(discovery.stoppedBy!)); do not treat the missing window as proof that the app is windowless. Check mac_window list and retry."
             }
             var output = result.merging(treeStatus(budget)) { $1 }

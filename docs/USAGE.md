@@ -13,7 +13,7 @@ You normally do not call these tools yourself. You describe a task, and the agen
 1. Call `mac_status` and use `mac_list_apps` to identify the target app.
 2. Read the target app with `mac_find` or `mac_ui_tree`. If you need to see the window, use `mac_screenshot` or `mac_screenshot_markup` with `app` and `background: true`.
 3. Pass the control’s `ref`, its `app`, and `background: true` to `mac_ax_action`. Use `set_value` for a writable field, `press` for a button, or `confirm` when the control supports it.
-4. If AX cannot find the control or reports that the action was never sent, capture the named window with `mac_screenshot` or `mac_screenshot_markup` and `background: true`. Inspect the returned image and use the visible control’s center for `x` and `y`. Pass its `screenshot_id`, the same `app`, `background: true`, and `method: "mouse"` to `mac_mouse` for a real click. Capture the window again to verify the result. For a custom editor, visually confirm that the intended input is selected, then pass the new image’s `screenshot_id` to `mac_type_text` or `mac_key`. If an earlier action might have taken effect, inspect the result before repeating it.
+4. If the app exposes no usable AX control, call `mac_computer_use` with the same `app` and `action: "screenshot"`. Find the control in the image, then send `action: "click"` with its coordinates and `screenshot_id`. Inspect the returned image before typing or choosing the next action. If an earlier AX action may have taken effect, check the screenshot before sending input again.
 5. For a chat message, check the conversation header before sending and look for the new outgoing bubble in the transcript afterwards.
 
 Example requests:
@@ -53,6 +53,16 @@ Reports Accessibility and Screen Recording permission, whether the screen is loc
 Call `mac_list_apps` with `{}` to discover running GUI apps, including those with no open windows. Each row identifies the app by name, bundle ID and PID, and includes its activation policy, active state and hidden state. Most control tools target regular apps with Dock icons. The inventory also includes accessory apps such as menu bar utilities.
 
 Call `mac_launch_app` with an installed app's `bundle_id`, for example `{"bundle_id":"com.apple.TextEdit"}`. Background launch is the default. Pass `background: false` to bring the app forward. The result identifies the running process and reports its active state. Use `mac_window list` to check whether it opened a window.
+
+### `mac_computer_use`
+
+Use this tool when a window or editor exposes no usable Accessibility elements. It locates the window through WindowServer and returns an image. Each input uses the latest image from this tool. macOS Screen Recording permission covers capture, and Accessibility permission covers mouse and keyboard input.
+
+1. Start with `{"app":"TextEdit","action":"screenshot"}`. When more than one window needs disambiguation, pass the numeric `window_id` for the intended window.
+2. Pick coordinates in the returned image, measured from its top-left corner. Pass the same `app`, the image’s `screenshot_id`, `action: "click"`, and the chosen `x` and `y`. The tool maps the image pixels to the window and returns a new image and ID. If you requested `full_resolution: true`, keep that setting on subsequent actions.
+3. Once you see the intended field is selected, pass that new ID with `action: "type"` and `text`. Inspect the resulting image to confirm the text appeared. Each input consumes its image ID. If the outcome is uncertain, take a fresh screenshot before deciding whether to repeat it.
+
+The available actions are `screenshot`, `click`, `double_click`, `right_click`, `move`, `drag`, `scroll`, `type`, and `key`. Background mode is the default. If macOS retains only a thumbnail or the app ignores background input, a new screenshot with `background: false` can bring the target forward. Use that mode when the task allows taking over the visible desktop, and keep the same mode for subsequent input.
 
 ### `mac_screenshot`
 

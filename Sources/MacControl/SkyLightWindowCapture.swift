@@ -1,4 +1,5 @@
 import ApplicationServices
+import AppKit
 import CoreGraphics
 import Darwin
 import Foundation
@@ -38,6 +39,8 @@ enum SkyLightWindowCapture {
     private typealias MainConnectionFunction = @convention(c) () -> UInt32
     private typealias HardwareCaptureWindowListFunction = @convention(c)
         (UInt32, UnsafePointer<CGWindowID>, Int32, UInt32) -> Unmanaged<CFArray>?
+    private typealias GetWindowBoundsFunction = @convention(c)
+        (UInt32, CGWindowID, UnsafeMutablePointer<CGRect>) -> Int32
     private typealias AXElementGetWindowFunction = @convention(c)
         (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
 
@@ -55,6 +58,8 @@ enum SkyLightWindowCapture {
         handle: skyLightHandle, symbol: mainConnectionSymbol)
     private static let captureWindowList: HardwareCaptureWindowListFunction? = resolve(
         handle: skyLightHandle, symbol: hardwareCaptureSymbol)
+    private static let getWindowBounds: GetWindowBoundsFunction? = resolve(
+        handle: skyLightHandle, symbol: "SLSGetWindowBounds")
     private static let axElementGetWindow: AXElementGetWindowFunction? = resolve(
         handle: applicationServicesHandle, symbol: axWindowSymbol)
 
@@ -98,6 +103,22 @@ enum SkyLightWindowCapture {
         return matching[0]
     }
 
+    /// Reads WindowServer's untransformed frame for an already-publicly-shareable, onscreen layer-0 window.
+    /// This detects Stage Manager presentation thumbnails whose Quartz bounds are smaller than the live
+    /// window backing. It is metadata only; Screen Recording permission is still required for pixels.
+    static func windowServerBounds(windowID: CGWindowID, ownerPID: pid_t) -> CGRect? {
+        guard windowID != 0, CGPreflightScreenCaptureAccess(),
+              let app = NSRunningApplication(processIdentifier: ownerPID),
+              !app.isTerminated, !app.isHidden,
+              let quartzWindow = publicQuartzWindow(windowID: windowID, ownerPID: ownerPID),
+              quartzWindow.isEligibleForPrivateCapture, quartzWindow.isOnScreen == true,
+              let mainConnection, let getWindowBounds else { return nil }
+        _ = CGMainDisplayID()
+        var bounds = CGRect.null
+        guard getWindowBounds(mainConnection(), windowID, &bounds) == 0, isValid(bounds) else { return nil }
+        return bounds
+    }
+
     /// Returns the full backing image for one window, or nil when permission, public sharing evidence, or
     /// the private symbols/server do not allow it. Recheck public gates immediately before the private read.
     static func capture(windowID: CGWindowID, ownerPID: pid_t) -> CGImage? {
@@ -135,6 +156,20 @@ enum SkyLightWindowCapture {
               outputWidth <= 16_384, outputHeight <= 16_384,
               outputWidth <= 40_000_000 / outputHeight else { return nil }
         return PixelSize(width: outputWidth, height: outputHeight)
+    }
+
+    /// Requires the captured raw image to match an independent WindowServer backing frame, not just
+    /// the possibly transformed public presentation bounds. The presentation frame is retained as
+    /// an independent identity check and may be a Stage Manager thumbnail.
+    static func verifiedNativeWindowOutputSize(presentationFrame: CGRect, windowServerFrame: CGRect,
+                                               rawWidth: Int, rawHeight: Int,
+                                               displayScale: CGFloat, fullResolution: Bool) -> PixelSize? {
+        guard isValid(presentationFrame), isValid(windowServerFrame),
+              let expected = expectedRawSize(windowFrame: windowServerFrame, displayScale: displayScale),
+              rawWidth == expected.width, rawHeight == expected.height else { return nil }
+        return verifiedOutputSize(rawWidth: rawWidth, rawHeight: rawHeight,
+                                  windowFrame: windowServerFrame, displayScale: displayScale,
+                                  fullResolution: fullResolution)
     }
 
     static func expectedRawSize(windowFrame: CGRect, displayScale: CGFloat) -> PixelSize? {

@@ -5,6 +5,7 @@ Run only after a desktop/TCC preflight with:
     python3 tests/test_background_input_fixture.py
 
 For only the short SkyLight event-receipt case, also set MACCONTROL_FIXTURE_SKYLIGHT_ONLY=1.
+For the AX-opaque `mac_computer_use` acceptance, set MACCONTROL_FIXTURE_COMPUTER_USE_ONLY=1.
 
 The fixture is an isolated, uniquely named app in a private temporary .build directory. All input calls name that
 bundle and use background mode; screenshot bytes stay in MCP memory and go only to the in-memory pixel verifier.
@@ -41,10 +42,15 @@ class MCPStdio:
             stderr=subprocess.DEVNULL, text=True, bufsize=1,
         )
         self.next_id = 0
+        self.tool_calls = []
         self.selector = selectors.DefaultSelector()
         self.selector.register(self.process.stdout, selectors.EVENT_READ)
 
     def request(self, method, params=None, timeout=40):
+        if method == "tools/call" and isinstance(params, dict):
+            name = params.get("name")
+            if isinstance(name, str):
+                self.tool_calls.append(name)
         self.next_id += 1
         request_id = self.next_id
         message = {"jsonrpc": "2.0", "id": request_id, "method": method}
@@ -97,7 +103,7 @@ class MCPStdio:
         self.process.stdout.close()
 
 
-def build_fixture(folder, bundle_id, suffix):
+def build_fixture(folder, bundle_id, suffix, *, ax_opaque=False):
     window_mode = os.environ.get("MACCONTROL_FIXTURE_WINDOW_MODE", "window").strip().lower()
     if window_mode not in {"window", "panel"}:
         raise SystemExit("MACCONTROL_FIXTURE_WINDOW_MODE must be 'window' or 'panel'")
@@ -122,6 +128,7 @@ def build_fixture(folder, bundle_id, suffix):
         "CFBundleVersion": "1",
         "LSMinimumSystemVersion": "13.0",
         "MACCONTROLFixtureWindowMode": window_mode,
+        "MACCONTROLFixtureAXOpaque": ax_opaque,
         "NSHighResolutionCapable": True,
     }
     with (app / "Contents" / "Info.plist").open("wb") as stream:
@@ -388,18 +395,486 @@ def inspect_fixture_target(executable, app, png, *, allow_missing=False):
     return target
 
 
-def verify_screenshot_marker(executable, app, suffix, metadata, png):
-    frame = metadata["window_frame"]
+def screenshot_marker_diagnostic(executable, app, suffix, metadata, png):
+    frame = metadata.get("window_frame")
+    if not isinstance(frame, dict) or not is_positive_finite_number(frame.get("width")) \
+            or not is_positive_finite_number(frame.get("height")) \
+            or not isinstance(metadata.get("width"), int) or not isinstance(metadata.get("height"), int):
+        return {"reason": "invalid_capture_dimensions", "image_byte_count": len(png)}, 2
     try:
         result = subprocess.run([str(executable), "--verify-marker", suffix,
                                  str(frame["width"]), str(frame["height"]),
                                  str(metadata["width"]), str(metadata["height"])],
-                                cwd=app, input=png, stdout=subprocess.DEVNULL,
+                                cwd=app, input=png, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, check=False, timeout=20)
     except (OSError, subprocess.TimeoutExpired):
         raise AssertionError("Synthetic screenshot marker verifier could not run") from None
-    if result.returncode != 0:
-        raise AssertionError("Synthetic pixel marker did not match the actual screenshot")
+    try:
+        report = json.loads(result.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        report = {"reason": "diagnostic_decode_failed"}
+    return report, result.returncode
+
+
+def verify_screenshot_marker(executable, app, suffix, metadata, png):
+    report, returncode = screenshot_marker_diagnostic(executable, app, suffix, metadata, png)
+    if returncode != 0 or report.get("valid") is not True:
+        raise AssertionError(f"Synthetic pixel marker did not match the actual screenshot: {report!r}")
+    return report
+
+
+def frame_diagnostic(metadata, image, marker_report=None, target_report=None):
+    def frame_size(value):
+        if not isinstance(value, dict):
+            return None
+        return {key: value.get(key) for key in ("x", "y", "width", "height")}
+
+    report = {
+        "capture_method": metadata.get("capture_method"),
+        "window_id": metadata.get("window_id"),
+        "native_window_frame": frame_size(metadata.get("window_frame")),
+        "presentation_frame": frame_size(metadata.get("presentation_frame")),
+        "image_dimensions": {"width": metadata.get("width"), "height": metadata.get("height")},
+        "image_byte_count": len(image),
+    }
+    if marker_report is not None:
+        report["marker"] = marker_report
+    if target_report is not None:
+        report["pixel_target_detected"] = target_report is not None
+        if target_report is not None:
+            report["pixel_target_state"] = {
+                key: target_report.get(key) for key in ("clicked", "text_visible", "enter_visible")
+            }
+    return report
+
+
+def marker_summary(report):
+    if not isinstance(report, dict):
+        return None
+    return {key: report.get(key) for key in (
+        "valid", "expected_marker_squares", "detected_marker_squares", "reason")
+    }
+
+
+def save_synthetic_fixture_image(image, metadata, *, fixture_pid, bundle_id, suffix, label):
+    if os.environ.get("MACCONTROL_FIXTURE_SAVE_SYNTHETIC_FAILURE_IMAGE") != "1":
+        return None
+    frame = metadata.get("window_frame")
+    presentation = metadata.get("presentation_frame")
+    safe_image = metadata.get("pid") == fixture_pid \
+        and metadata.get("bundle_id") == bundle_id \
+        and metadata.get("background") is True \
+        and metadata.get("mode") == "background_window" \
+        and isinstance(metadata.get("window_id"), int) and metadata["window_id"] > 0 \
+        and metadata.get("full_resolution") is True \
+        and isinstance(frame, dict) and is_positive_finite_number(frame.get("width")) \
+        and is_positive_finite_number(frame.get("height")) \
+        and isinstance(presentation, dict) and is_positive_finite_number(presentation.get("width")) \
+        and is_positive_finite_number(presentation.get("height")) \
+        and isinstance(metadata.get("width"), int) and not isinstance(metadata.get("width"), bool) \
+        and metadata["width"] > 0 \
+        and isinstance(metadata.get("height"), int) and not isinstance(metadata.get("height"), bool) \
+        and metadata["height"] > 0 \
+        and image.startswith(b"\xff\xd8") and image.endswith(b"\xff\xd9")
+    if not safe_image:
+        return None
+
+    requested_dir = Path(os.environ.get("MACCONTROL_FIXTURE_DIAGNOSTIC_DIR", BUILD_ROOT / "fixture-debug"))
+    if not requested_dir.is_absolute():
+        requested_dir = ROOT / requested_dir
+    debug_dir = requested_dir.resolve()
+    if debug_dir != BUILD_ROOT.resolve() and BUILD_ROOT.resolve() not in debug_dir.parents:
+        raise AssertionError("Synthetic fixture diagnostic directory must remain inside .build")
+    debug_dir.mkdir(parents=True, exist_ok=True)
+    image_path = debug_dir / f"ax-opaque-{suffix}-{label}.jpg"
+    image_path.write_bytes(image)
+    return str(image_path)
+
+
+def wait_for_computer_use_ready(mcp, *, fixture_executable, app, suffix, bundle_id, fixture_pid,
+                                attempts=12, timeout=8.0):
+    """Wait briefly for the isolated background window's first real rendered frame."""
+    deadline = time.monotonic() + timeout
+    last_capture = None
+    last_image = None
+    last_report = None
+    for attempt in range(attempts):
+        if attempt > 0 and time.monotonic() >= deadline:
+            break
+        metadata, image, error = computer_use_request(
+            mcp, bundle_id, "screenshot",
+            background=True, full_resolution=True)
+        if error is not None:
+            raise AssertionError(f"AX-opaque screenshot failed: {error.get('code')}: {error.get('message')}")
+        if metadata.get("pid") != fixture_pid:
+            raise AssertionError("The AX-opaque screenshot selected a different fixture process")
+        last_capture, last_image = metadata, image
+        marker_report = screenshot_marker_diagnostic(
+            fixture_executable, app, suffix, metadata, image)[0] if metadata.get("window_frame") else None
+        target = inspect_fixture_target(fixture_executable, app, image, allow_missing=True)
+        last_report = frame_diagnostic(metadata, image, marker_report, target)
+        if marker_report is not None and marker_report.get("valid") is True and target is not None:
+            return metadata, image, assert_computer_use_frame(
+                fixture_executable, app, suffix, metadata, image, fixture_pid=fixture_pid)
+        if attempt + 1 < attempts and time.monotonic() < deadline:
+            time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+
+    if last_capture is None or last_image is None:
+        raise AssertionError("The AX-opaque fixture did not return a screenshot during its readiness window")
+    saved_path = save_synthetic_fixture_image(
+        last_image, last_capture, fixture_pid=fixture_pid, bundle_id=bundle_id,
+        suffix=suffix, label="startup-failure")
+    diagnostic = {"attempts": min(attempts, attempt + 1), "last_frame": last_report,
+                  "saved_synthetic_fixture_image": saved_path}
+    raise AssertionError(f"AX-opaque fixture frame did not become ready: {json.dumps(diagnostic, sort_keys=True)}")
+
+
+def computer_use_request(mcp, bundle_id, action, **arguments):
+    response = mcp.request("tools/call", {
+        "name": "mac_computer_use",
+        "arguments": {"app": bundle_id, "action": action, **arguments},
+    }, timeout=60)
+    if response.get("isError"):
+        text = response.get("content", [{}])[0].get("text", "")
+        try:
+            payload = json.loads(text)
+            error = payload.get("error", payload)
+        except json.JSONDecodeError:
+            error = {"message": text}
+        return None, None, error
+
+    metadata = response.get("structuredContent")
+    if not isinstance(metadata, dict):
+        raise AssertionError("mac_computer_use returned no structured metadata")
+    image_blocks = [block for block in response.get("content", [])
+                    if isinstance(block, dict) and block.get("type") == "image"]
+    if len(image_blocks) != 1 or image_blocks[0].get("mimeType") != "image/jpeg" \
+            or not isinstance(image_blocks[0].get("data"), str):
+        raise AssertionError("mac_computer_use did not return exactly one JPEG frame")
+    try:
+        image = base64.b64decode(image_blocks[0]["data"], validate=True)
+    except (binascii.Error, ValueError):
+        raise AssertionError("mac_computer_use returned invalid base64 JPEG data") from None
+    if len(image) < 4 or image[:2] != b"\xff\xd8" or image[-2:] != b"\xff\xd9":
+        raise AssertionError("mac_computer_use returned invalid JPEG bytes")
+    return metadata, image, None
+
+
+def assert_computer_use_frame(executable, app, suffix, metadata, image, *, fixture_pid,
+                              background=True, full_resolution=True):
+    if metadata.get("pid") != fixture_pid or metadata.get("background") is not background \
+            or metadata.get("full_resolution") is not full_resolution \
+            or metadata.get("mode") != "background_window" \
+            or metadata.get("coordinate_space") != "image_pixels_top_left":
+        raise AssertionError("mac_computer_use frame did not preserve its app, mode, and pixel-coordinate contract")
+    if not isinstance(metadata.get("keyboard_ready"), bool):
+        raise AssertionError("mac_computer_use frame returned no keyboard readiness state")
+    if not isinstance(metadata.get("window_id"), int) or metadata["window_id"] <= 0:
+        raise AssertionError("mac_computer_use frame returned no native window ID")
+    if not isinstance(metadata.get("screenshot_id"), str) or not metadata["screenshot_id"]:
+        raise AssertionError("mac_computer_use frame returned no screenshot_id")
+    width = metadata.get("width")
+    height = metadata.get("height")
+    frame = metadata.get("window_frame")
+    if not isinstance(width, int) or width <= 0 or not isinstance(height, int) or height <= 0 \
+            or not isinstance(frame, dict) or not is_positive_finite_number(frame.get("width")) \
+            or not is_positive_finite_number(frame.get("height")):
+        raise AssertionError("mac_computer_use frame did not return pixel and window dimensions")
+    if not metadata.get("capture_method"):
+        raise AssertionError("mac_computer_use frame did not report its capture method")
+    verify_screenshot_marker(executable, app, suffix, metadata, image)
+    target = inspect_fixture_target(executable, app, image)
+    return target
+
+
+def run_computer_use_acceptance(mcp, *, fixture_executable, app, suffix, bundle_id,
+                                fixture_pid, receipt_path, original_bundle, original_name):
+    receipt = wait_fixture_receipt(receipt_path, mouse_down=0, mouse_up=0, clicks=0,
+                                   text="", enters=0, focused=None, mcp=mcp,
+                                   bundle_id=bundle_id, expected_pid=fixture_pid)
+    if receipt.get("ax_opaque") is not True or receipt.get("accessibility_windows_exposed_count") != 0:
+        raise AssertionError("The visual-only fixture did not suppress its NSApplication AX window list")
+
+    forbidden = {"mac_ui_tree", "mac_find", "mac_window", "mac_ax_action"}
+    calls_before = len(mcp.tool_calls)
+    pointer_observations = []
+
+    initial, initial_image, initial_target = wait_for_computer_use_ready(
+        mcp, fixture_executable=fixture_executable, app=app, suffix=suffix,
+        bundle_id=bundle_id, fixture_pid=fixture_pid)
+    if initial_target["clicked"] or initial_target["text_visible"] or initial_target["enter_visible"]:
+        raise AssertionError("Fresh AX-opaque screenshot did not show the untouched pixel target")
+    assert_front_unchanged(mcp, original_bundle, original_name, bundle_id)
+    progress("AX-opaque NSApplication window list confirmed; first returned frame marker and target verified")
+
+    def refuse(arguments, expected_code, label):
+        before = wait_fixture_receipt(receipt_path, mouse_down=0, mouse_up=0, clicks=0,
+                                      text="", enters=0, focused=None, mcp=mcp,
+                                      bundle_id=bundle_id, expected_pid=fixture_pid, settle=0.1)
+        _, _, refusal = computer_use_request(mcp, bundle_id, "click", **arguments)
+        if refusal is None or refusal.get("code") != expected_code:
+            raise AssertionError(f"{label} was not refused as {expected_code}: {refusal!r}")
+        assert_input_refused(refusal, label)
+        after = wait_fixture_receipt(receipt_path, mouse_down=0, mouse_up=0, clicks=0,
+                                     text="", enters=0, focused=None, mcp=mcp,
+                                     bundle_id=bundle_id, expected_pid=fixture_pid, settle=0.1)
+        if after != before:
+            raise AssertionError(f"{label} changed the AX-opaque fixture receipt")
+        assert_front_unchanged(mcp, original_bundle, original_name, bundle_id)
+
+    initial_base = {"screenshot_id": initial["screenshot_id"], "x": initial_target["x"],
+                    "y": initial_target["y"], "background": True, "full_resolution": True}
+    refuse({**initial_base, "screenshot_id": "wrong-" + initial["screenshot_id"]},
+           "STALE_SCREENSHOT", "wrong screenshot ID")
+    for change, expected, label in [
+        ({"app": original_bundle}, "STALE_SCREENSHOT", "screenshot ID paired with another running app"),
+        ({"x": -1}, "INVALID_ARGS", "unsuitable out-of-bounds target"),
+        ({"background": False}, "STALE_SCREENSHOT", "background mode mismatch"),
+    ]:
+        negative_capture, negative_image, error = computer_use_request(
+            mcp, bundle_id, "screenshot", background=True, full_resolution=True)
+        if error is not None:
+            raise AssertionError(f"Fresh screenshot before {label} failed: {error.get('code')}")
+        negative_target = assert_computer_use_frame(
+            fixture_executable, app, suffix, negative_capture, negative_image, fixture_pid=fixture_pid)
+        if negative_target["clicked"] or negative_target["text_visible"] or negative_target["enter_visible"]:
+            raise AssertionError(f"{label} started from an already changed target")
+        negative_base = {"screenshot_id": negative_capture["screenshot_id"],
+                         "x": negative_target["x"], "y": negative_target["y"],
+                         "background": True, "full_resolution": True}
+        refuse({**negative_base, **change}, expected, label)
+    progress("wrong screenshot, wrong app, unsuitable bounds, and mode mismatch caused no fixture input")
+
+    capture, capture_image, error = computer_use_request(
+        mcp, bundle_id, "screenshot", background=True, full_resolution=True)
+    if error is not None:
+        raise AssertionError(f"Fresh AX-opaque screenshot after refusals failed: {error.get('code')}")
+    target = assert_computer_use_frame(
+        fixture_executable, app, suffix, capture, capture_image, fixture_pid=fixture_pid)
+    if target["clicked"] or target["text_visible"] or target["enter_visible"]:
+        raise AssertionError("Refused actions changed the AX-opaque target")
+
+    expected_vertical, expected_horizontal = -2, 3
+    scroll_before = wait_fixture_receipt(receipt_path, mouse_down=0, mouse_up=0, clicks=0,
+                                         scroll_count=0, text="", enters=0, focused=None,
+                                         mcp=mcp, bundle_id=bundle_id, expected_pid=fixture_pid)
+    pointer_before = cursor_sample(mcp)
+    scrolled, scroll_image, error = computer_use_request(
+        mcp, bundle_id, "scroll", screenshot_id=capture["screenshot_id"],
+        x=target["x"], y=target["y"], vertical=expected_vertical,
+        horizontal=expected_horizontal, background=True, full_resolution=True)
+    pointer_after = cursor_sample(mcp)
+    pointer_observations.append(cursor_motion_report(pointer_before, pointer_after))
+    accepted_scroll_count = 0
+    if error is not None:
+        if error.get("code") != "ACTION_UNSUPPORTED":
+            raise AssertionError(f"AX-opaque visual scroll failed: {error.get('code')}: {error.get('message')}")
+        assert_input_refused(error, "Unsupported visual scroll", input_kind="scroll")
+        after_scroll_refusal = wait_fixture_receipt(
+            receipt_path, mouse_down=0, mouse_up=0, clicks=0, scroll_count=0,
+            text="", enters=0, focused=None, mcp=mcp, bundle_id=bundle_id,
+            expected_pid=fixture_pid)
+        if after_scroll_refusal != scroll_before:
+            raise AssertionError("An unsupported scroll changed the AX-opaque fixture receipt")
+        assert_front_unchanged(mcp, original_bundle, original_name, bundle_id)
+        progress("background scroll was explicitly refused before dispatch; no receipt changed")
+        capture, capture_image, error = computer_use_request(
+            mcp, bundle_id, "screenshot", background=True, full_resolution=True)
+        if error is not None:
+            raise AssertionError(f"Fresh screenshot after scroll refusal failed: {error.get('code')}")
+        target = assert_computer_use_frame(
+            fixture_executable, app, suffix, capture, capture_image, fixture_pid=fixture_pid)
+    else:
+        if scrolled.get("event_posted") is not True or scrolled.get("delivered") != "unknown" \
+                or scrolled.get("verified") is not False or scrolled.get("keyboard_ready") is not False:
+            raise AssertionError("Visual scroll did not report its unverified event-post status")
+        assert_reported_foreground_unchanged(scrolled, "AX-opaque scroll")
+        assert_front_unchanged(mcp, original_bundle, original_name, bundle_id)
+        scroll_receipt = wait_fixture_receipt(
+            receipt_path, mouse_down=0, mouse_up=0, clicks=0, scroll_count=1,
+            text="", enters=0, focused=None, mcp=mcp, bundle_id=bundle_id,
+            expected_pid=fixture_pid)
+        events = scroll_receipt.get("scroll_wheel_events")
+        if not isinstance(events, list) or len(events) != 1:
+            raise AssertionError("The fixture scrollWheel responder did not receipt exactly one event")
+        event = events[0]
+        window_number = scroll_receipt.get("fixture_window_number")
+        if not isinstance(window_number, int) or window_number <= 0 \
+                or scrolled.get("window_id") != window_number \
+                or event.get("window_number") != window_number:
+            raise AssertionError("The scrollWheel responder did not receive the selected AppKit window number")
+        scrolling_y = event.get("scrolling_delta_y")
+        scrolling_x = event.get("scrolling_delta_x")
+        delta_y = event.get("delta_y")
+        delta_x = event.get("delta_x")
+        if not all(is_finite_number(value) for value in (scrolling_y, scrolling_x, delta_y, delta_x)) \
+                or scrolling_y != expected_vertical or scrolling_x != expected_horizontal \
+                or delta_y == 0 or delta_x == 0 \
+                or math.copysign(1, delta_y) != math.copysign(1, expected_vertical) \
+                or math.copysign(1, delta_x) != math.copysign(1, expected_horizontal) \
+                or event.get("has_precise_scrolling_deltas") is not False:
+            raise AssertionError(f"The scrollWheel responder received the wrong axis/sign conversion: {event!r}")
+        scroll_target = assert_computer_use_frame(
+            fixture_executable, app, suffix, scrolled, scroll_image, fixture_pid=fixture_pid)
+        if scrolled["screenshot_id"] == capture["screenshot_id"] or scroll_target["clicked"] \
+                or scroll_target["text_visible"] or scroll_target["enter_visible"]:
+            raise AssertionError("Scroll did not return a fresh unchanged AX-opaque frame")
+        capture, capture_image, target = scrolled, scroll_image, scroll_target
+        accepted_scroll_count = 1
+        progress("one background scroll reached the same screenshot-located AppKit target with the expected signed axes")
+
+    pointer_before = cursor_sample(mcp)
+    clicked, click_image, error = computer_use_request(
+        mcp, bundle_id, "click", screenshot_id=capture["screenshot_id"],
+        x=target["x"], y=target["y"], background=True, full_resolution=True)
+    pointer_after = cursor_sample(mcp)
+    pointer_observations.append(cursor_motion_report(pointer_before, pointer_after))
+    if error is not None:
+        raise AssertionError(f"AX-opaque visual click failed: {error.get('code')}: {error.get('message')}")
+    if clicked.get("event_posted") is not True or clicked.get("delivered") != "unknown" \
+            or clicked.get("verified") is not False or clicked.get("keyboard_ready") is not True:
+        raise AssertionError("Visual click did not report its unverified event-post status")
+    assert_reported_foreground_unchanged(clicked, "AX-opaque click")
+    assert_front_unchanged(mcp, original_bundle, original_name, bundle_id)
+    click_receipt = wait_fixture_receipt(receipt_path, mouse_down=1, mouse_up=1, clicks=1,
+                                         scroll_count=accepted_scroll_count, text="", enters=0,
+                                         focused=True, mcp=mcp,
+                                         bundle_id=bundle_id, expected_pid=fixture_pid)
+    click_target = assert_computer_use_frame(
+        fixture_executable, app, suffix, clicked, click_image, fixture_pid=fixture_pid)
+    if clicked["screenshot_id"] == capture["screenshot_id"] or not click_target["clicked"] \
+            or click_target["text_visible"] or click_target["enter_visible"] \
+            or click_receipt.get("click_count") != 1:
+        raise AssertionError("Click did not return a new frame with the hue change and one AppKit receipt")
+    progress("one click reached the AppKit responder and the tool returned a new hue-changed frame")
+
+    unicode_text = "AX-opaque-雪-✓"
+    pointer_before = cursor_sample(mcp)
+    typed, type_image, error = computer_use_request(
+        mcp, bundle_id, "type", screenshot_id=clicked["screenshot_id"], text=unicode_text,
+        background=True, full_resolution=True)
+    pointer_after = cursor_sample(mcp)
+    pointer_observations.append(cursor_motion_report(pointer_before, pointer_after))
+    if error is not None:
+        raise AssertionError(f"AX-opaque Unicode input failed: {error.get('code')}: {error.get('message')}")
+    if typed.get("event_posted") is not True or typed.get("delivered") != "unknown" \
+            or typed.get("verified") is not False or typed.get("keyboard_ready") is not True:
+        raise AssertionError("Visual Unicode input did not report its unverified event-post status")
+    assert_reported_foreground_unchanged(typed, "AX-opaque Unicode input")
+    type_receipt = wait_fixture_receipt(receipt_path, mouse_down=1, mouse_up=1, clicks=1,
+                                        scroll_count=accepted_scroll_count, text=unicode_text,
+                                        enters=0, focused=True, mcp=mcp,
+                                        bundle_id=bundle_id, expected_pid=fixture_pid)
+    type_target = assert_computer_use_frame(
+        fixture_executable, app, suffix, typed, type_image, fixture_pid=fixture_pid)
+    if typed["screenshot_id"] == clicked["screenshot_id"] or not type_target["clicked"] \
+            or not type_target["text_visible"] or type_target["enter_visible"] \
+            or type_receipt.get("text") != unicode_text or type_receipt.get("click_count") != 1:
+        raise AssertionError("Unicode input did not return a new frame with exactly one AppKit text receipt")
+    progress("one Unicode input matched the AppKit receipt and appeared in the returned frame")
+
+    pointer_before = cursor_sample(mcp)
+    entered, enter_image, error = computer_use_request(
+        mcp, bundle_id, "key", screenshot_id=typed["screenshot_id"], key="enter",
+        background=True, full_resolution=True)
+    pointer_after = cursor_sample(mcp)
+    pointer_observations.append(cursor_motion_report(pointer_before, pointer_after))
+    if error is not None:
+        raise AssertionError(f"AX-opaque Enter failed: {error.get('code')}: {error.get('message')}")
+    if entered.get("event_posted") is not True or entered.get("delivered") != "unknown" \
+            or entered.get("verified") is not False or entered.get("keyboard_ready") is not False:
+        raise AssertionError("Visual Enter did not report its unverified event-post status")
+    assert_reported_foreground_unchanged(entered, "AX-opaque Enter")
+    assert_front_unchanged(mcp, original_bundle, original_name, bundle_id)
+    final_receipt = wait_fixture_receipt(receipt_path, mouse_down=1, mouse_up=1, clicks=1,
+                                         scroll_count=accepted_scroll_count, text=unicode_text,
+                                         enters=1, focused=True, mcp=mcp,
+                                         bundle_id=bundle_id, expected_pid=fixture_pid)
+    final_target = assert_computer_use_frame(
+        fixture_executable, app, suffix, entered, enter_image, fixture_pid=fixture_pid)
+    entered_id = entered.get("screenshot_id")
+    enter_frame_is_fresh = isinstance(entered_id, str) and bool(entered_id) \
+        and entered_id != typed.get("screenshot_id")
+    enter_frame_has_all_color_states = final_target["clicked"] \
+        and final_target["text_visible"] and final_target["enter_visible"]
+    enter_receipt_has_one_event = final_receipt.get("click_count") == 1 \
+        and final_receipt.get("enter_count") == 1
+    if not enter_frame_is_fresh or not enter_frame_has_all_color_states or not enter_receipt_has_one_event:
+        marker_report, _ = screenshot_marker_diagnostic(
+            fixture_executable, app, suffix, entered, enter_image)
+        enter_frame_report = frame_diagnostic(
+            entered, enter_image, marker_summary(marker_report), final_target)
+        diagnostic = {
+            "action_returned_fresh_screenshot_id": enter_frame_is_fresh,
+            "action_returned_color_states": {
+                "clicked": final_target.get("clicked"),
+                "text_visible": final_target.get("text_visible"),
+                "enter_visible": final_target.get("enter_visible")
+            },
+            "receipt_counts": {
+                "mouse_down": final_receipt.get("mouse_down_count"),
+                "mouse_up": final_receipt.get("mouse_up_count"),
+                "click": final_receipt.get("click_count"),
+                "scroll_wheel": final_receipt.get("scroll_wheel_count"),
+                "enter": final_receipt.get("enter_count"),
+                "text_characters": len(final_receipt.get("text", ""))
+                    if isinstance(final_receipt.get("text"), str) else None,
+                "focused": final_receipt.get("focused")
+            },
+            "action_returned_frame": enter_frame_report,
+            "saved_action_returned_image": save_synthetic_fixture_image(
+                enter_image, entered, fixture_pid=fixture_pid, bundle_id=bundle_id,
+                suffix=suffix, label="enter-returned"),
+            "later_screenshot_only": None
+        }
+
+        # This read-only capture distinguishes a delayed AppKit redraw from a persistent color or
+        # geometry issue. It never retries Enter and does not change the original strict assertion.
+        later, later_image, later_error = computer_use_request(
+            mcp, bundle_id, "screenshot", background=True, full_resolution=True)
+        if later_error is not None:
+            diagnostic["later_screenshot_only"] = {
+                "captured": False, "code": later_error.get("code", "TOOL_ERROR")}
+        else:
+            later_marker, later_marker_returncode = screenshot_marker_diagnostic(
+                fixture_executable, app, suffix, later, later_image)
+            try:
+                later_target = inspect_fixture_target(
+                    fixture_executable, app, later_image, allow_missing=True)
+                later_target_error = False
+            except AssertionError:
+                later_target = None
+                later_target_error = True
+            diagnostic["later_screenshot_only"] = {
+                "captured": True,
+                "fresh_screenshot_id": isinstance(later.get("screenshot_id"), str)
+                    and later.get("screenshot_id") != entered_id,
+                "marker": marker_summary(later_marker),
+                "marker_process_succeeded": later_marker_returncode == 0,
+                "target_inspector_failed": later_target_error,
+                "target_detected": later_target is not None,
+                "target_color_states": None if later_target is None else {
+                    "clicked": later_target.get("clicked"),
+                    "text_visible": later_target.get("text_visible"),
+                    "enter_visible": later_target.get("enter_visible")
+                },
+                "frame": frame_diagnostic(
+                    later, later_image, marker_summary(later_marker), later_target),
+                "saved_image": save_synthetic_fixture_image(
+                    later_image, later, fixture_pid=fixture_pid, bundle_id=bundle_id,
+                    suffix=suffix, label="enter-later-screenshot")
+            }
+        assert_front_unchanged(mcp, original_bundle, original_name, bundle_id)
+        raise AssertionError(
+            "Enter did not satisfy the immediate returned-frame visual assertion; a later screenshot-only frame was recorded: "
+            + json.dumps(diagnostic, sort_keys=True))
+    assert_front_unchanged(mcp, original_bundle, original_name, bundle_id)
+
+    ax_calls = [name for name in mcp.tool_calls[calls_before:] if name in forbidden]
+    if ax_calls:
+        raise AssertionError(f"AX-opaque visual workflow called prohibited AX/window tools: {ax_calls!r}")
+    pointer_report = ", ".join(pointer_observations)
+    progress(f"PASS: AX-opaque pixel screenshot, click, Unicode, and Enter each produced a new verified frame and one AppKit receipt; target AX/window tool calls: 0; cursor samples: {pointer_report}")
 
 
 def fixture_processes_on_timeout(mcp, bundle_id, expected_pid):
@@ -418,10 +893,11 @@ def fixture_processes_on_timeout(mcp, bundle_id, expected_pid):
     return {"expected_pid": expected_pid, "running_fixture_processes": matches}
 
 
-def wait_fixture_receipt(path, *, mouse_down, mouse_up, clicks, text, enters, focused=None,
+def wait_fixture_receipt(path, *, mouse_down, mouse_up, clicks, scroll_count=0, text, enters, focused=None,
                          mcp=None, bundle_id=None, expected_pid=None, timeout=8, settle=0.25):
     expected_counts = {"mouse_down_count": mouse_down, "mouse_up_count": mouse_up,
-                       "click_count": clicks, "enter_count": enters}
+                       "click_count": clicks, "scroll_wheel_count": scroll_count,
+                       "enter_count": enters}
     deadline = time.monotonic() + timeout
     matched_at = None
     latest = None
@@ -589,6 +1065,12 @@ def main():
     if skylight_only_value not in {"0", "1"}:
         raise SystemExit("MACCONTROL_FIXTURE_SKYLIGHT_ONLY must be '0' or '1'")
     skylight_only = skylight_only_value == "1"
+    computer_use_only_value = os.environ.get("MACCONTROL_FIXTURE_COMPUTER_USE_ONLY", "0")
+    if computer_use_only_value not in {"0", "1"}:
+        raise SystemExit("MACCONTROL_FIXTURE_COMPUTER_USE_ONLY must be '0' or '1'")
+    computer_use_only = computer_use_only_value == "1"
+    if skylight_only and computer_use_only:
+        raise SystemExit("Choose either the SkyLight-only or AX-opaque computer-use acceptance")
     server = os.environ.get("MAC_CONTROL_SERVER")
     if not server or not Path(server).is_file():
         raise SystemExit("Set MAC_CONTROL_SERVER to the freshly built MCP server executable")
@@ -604,7 +1086,7 @@ def main():
     bundle_id = f"tw.com.eaman.MacControl.test.backgroundfixture.{suffix}"
     with tempfile.TemporaryDirectory(prefix="background-input-fixture-", dir=BUILD_ROOT) as temp_name:
         folder = Path(temp_name)
-        app, fixture_executable = build_fixture(folder, bundle_id, suffix)
+        app, fixture_executable = build_fixture(folder, bundle_id, suffix, ax_opaque=computer_use_only)
         stop_path = folder / "stop-fixture"
         mcp = None
         fixture_pid = None
@@ -622,7 +1104,7 @@ def main():
             if baseline.get("screen_locked") or baseline.get("curtain_state") != "off":
                 raise AssertionError("Unlock the Mac and turn off Screen Curtain before this GUI regression")
             if not baseline.get("screen_recording") or not baseline.get("accessibility"):
-                raise AssertionError("Screen Recording and Accessibility must already be granted; this test never requests permissions")
+                raise AssertionError("Screen Recording and system Accessibility trust must already be granted; this test never requests permissions")
             original_bundle = baseline.get("frontmost_bundle_id")
             original_name = baseline.get("frontmost_app")
             if not original_bundle or not original_name or original_bundle == bundle_id:
@@ -656,8 +1138,16 @@ def main():
                 raise AssertionError("mac_list_apps did not report exactly the background fixture process")
             assert_front_unchanged(mcp, original_bundle, original_name, bundle_id)
 
-            title = f"Codex Background Input Fixture {suffix}"
             receipt_path = folder / "fixture-receipt.json"
+            if computer_use_only:
+                run_computer_use_acceptance(
+                    mcp, fixture_executable=fixture_executable, app=app, suffix=suffix,
+                    bundle_id=bundle_id, fixture_pid=fixture_pid, receipt_path=receipt_path,
+                    original_bundle=original_bundle, original_name=original_name,
+                )
+                return 0
+
+            title = f"Codex Background Input Fixture {suffix}"
             window_list = None
             windows = []
             discovery_deadline = time.monotonic() + 15
