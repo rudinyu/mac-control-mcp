@@ -135,7 +135,7 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertEqual(
             {tool["name"] for tool in listed},
             {
-                "mac_status", "mac_curtain_status", "mac_curtain_enable", "mac_list_apps", "mac_launch_app", "mac_screenshot", "mac_screenshot_markup", "mac_request_screen_recording", "mac_ui_tree", "mac_prepare_web_accessibility", "mac_ax_action", "mac_find", "mac_wait", "mac_window", "mac_record_start",
+                "mac_status", "mac_diagnostics", "mac_curtain_status", "mac_curtain_enable", "mac_list_apps", "mac_launch_app", "mac_screenshot", "mac_screenshot_markup", "mac_request_screen_recording", "mac_ui_tree", "mac_prepare_web_accessibility", "mac_ax_action", "mac_find", "mac_wait", "mac_window", "mac_record_start",
                 "mac_record_status", "mac_record_stop", "mac_mouse", "mac_scroll", "mac_type_text", "mac_key",
                 "mac_computer_use",
                 "mac_browser_tabs", "mac_browser_snapshot", "mac_browser_action",
@@ -188,11 +188,61 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertIsInstance(curtain["native_screen_locked"], bool)
         self.assertIsInstance(curtain["display_count"], int)
         self.assertEqual(info["curtain_state"], curtain["state"])
-
         self.assertEqual(
             self.__class__.legacy_incompatible_owner,
             is_verified_legacy_mixture(self.__class__.menu_app_build, info, curtain),
         )
+
+    def test_03_capability_diagnostics_are_bounded_and_nonprompting(self):
+        listed = {tool["name"]: tool for tool in self.request("tools/list")["result"]["tools"]}
+        tool = listed["mac_diagnostics"]
+        self.assertTrue(tool["annotations"]["readOnlyHint"])
+        self.assertEqual(tool["inputSchema"], {"type": "object", "properties": {}, "additionalProperties": False})
+        bridge_schemas = tool["outputSchema"]["properties"]["browser_bridges"]["properties"]
+        self.assertEqual(
+            bridge_schemas["chrome"]["properties"]["in_memory_registration_evidence"]["enum"],
+            ["unknown", "no_peer_registered", "peer_registered_unverified"],
+        )
+        self.assertEqual(
+            bridge_schemas["firefox"]["properties"]["in_memory_registration_evidence"]["enum"],
+            ["unknown", "no_peer_registered", "peer_registered_unverified"],
+        )
+        self.assertEqual(
+            bridge_schemas["safari"]["properties"]["in_memory_registration_evidence"]["enum"],
+            ["unknown"],
+        )
+        response = self.request("tools/call", {"name": "mac_diagnostics", "arguments": {}})["result"]
+        check_structured_result(self, tool, response)
+        report = json.loads(response["content"][0]["text"])
+        self.assertEqual(set(report), {
+            "schema_version", "runtime", "installed_helper", "permissions", "browser_bridges",
+            "capture_methods", "client_approval", "app_verifications",
+        })
+        self.assertEqual(report["schema_version"], 1)
+        self.assertEqual(report["runtime"]["version"], APP_VERSION)
+        self.assertEqual(report["installed_helper"]["status"], "unknown")
+        self.assertIsNone(report["installed_helper"]["version"])
+        self.assertIsNone(report["installed_helper"]["matches_runtime"])
+        self.assertIn(report["permissions"]["accessibility"], {"granted", "not_granted"})
+        self.assertIn(report["permissions"]["screen_recording"], {"granted", "not_granted"})
+        for browser, bridge in report["browser_bridges"].items():
+            self.assertEqual(set(bridge), {
+                "server_component_status", "extension_connection_status",
+                "in_memory_registration_evidence", "error_code",
+            })
+            self.assertEqual(bridge["server_component_status"], "included")
+            self.assertEqual(bridge["extension_connection_status"], "unknown")
+            self.assertIn(bridge["in_memory_registration_evidence"], {
+                "unknown", "no_peer_registered", "peer_registered_unverified",
+            })
+            if browser == "safari":
+                self.assertEqual(bridge["in_memory_registration_evidence"], "unknown")
+        for capture in report["capture_methods"].values():
+            self.assertIn(capture["runtime_loadability"], {"available", "unavailable"})
+            self.assertEqual(capture["test_status"], "not_tested")
+        self.assertEqual(report["client_approval"]["status"], "unknown")
+        self.assertEqual(report["app_verifications"]["status"], "unknown")
+        self.assertIsNone(report["app_verifications"]["verified_count"])
 
     def test_browser_tools_reach_unconnected_extension_with_compatible_owner(self):
         listed = {tool["name"]: tool for tool in self.request("tools/list")["result"]["tools"]}
@@ -302,7 +352,7 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertEqual(schema["required"], ["app", "action"])
         self.assertFalse(schema["additionalProperties"])
         self.assertEqual(properties["action"]["enum"],
-                         ["screenshot", "click", "double_click", "right_click", "move", "drag", "scroll", "type", "key"])
+                         ["screenshot", "wait_region", "click", "double_click", "right_click", "move", "drag", "scroll", "type", "key"])
         self.assertEqual(properties["app"]["type"], "string")
         self.assertEqual(properties["pid"]["type"], "integer")
         self.assertEqual(properties["pid"]["minimum"], 1)
@@ -460,6 +510,46 @@ class MCPProtocolTests(unittest.TestCase):
         forged = self.error_details("mac_computer_use", {
             "app": "TextEdit", "action": "click", "wait_after_ms": 125,
             "screenshot_id": "not-a-computer-use-token", "x": 10, "y": 10,
+        })
+        self.assertEqual(forged["code"], "STALE_SCREENSHOT")
+
+    def test_29_computer_use_wait_region_is_opt_in_bounded_and_pixel_only(self):
+        self.require_compatible_curtain_owner("computer-use region stability validation")
+        tool = {item["name"]: item for item in self.request("tools/list")["result"]["tools"]}["mac_computer_use"]
+        self.assertLessEqual(len(tool["description"]), 800)
+        properties = tool["inputSchema"]["properties"]
+        self.assertIn("wait_region", properties["action"]["enum"])
+        self.assertIn("no OCR/AX", tool["description"])
+        self.assertEqual(properties["region"]["type"], "object")
+        self.assertEqual(properties["region"]["required"], ["x", "y", "width", "height"])
+        self.assertEqual(properties["stable_for_ms"]["default"], 500)
+        self.assertEqual(properties["timeout_ms"]["maximum"], 10_000)
+        self.assertIn("shared input-lock waiting", properties["timeout_ms"]["description"])
+        region_result = tool["outputSchema"]["properties"]["region_stability"]
+        self.assertEqual(region_result["properties"]["status"]["enum"], ["stable"])
+        self.assertEqual(region_result["properties"]["pixels_changed"]["type"], "boolean")
+        self.assertEqual(region_result["properties"]["observation_count"]["type"], "integer")
+
+        valid_region = {"x": 4, "y": 5, "width": 20, "height": 30}
+        for arguments in [
+            {"app": "TextEdit", "action": "wait_region"},
+            {"app": "TextEdit", "action": "wait_region", "region": {**valid_region, "x": True}},
+            {"app": "TextEdit", "action": "wait_region", "region": {**valid_region, "width": 0}},
+            {"app": "TextEdit", "action": "wait_region", "region": valid_region, "stable_for_ms": 99},
+            {"app": "TextEdit", "action": "wait_region", "region": valid_region, "timeout_ms": 1000,
+             "stable_for_ms": 1000},
+            {"app": "TextEdit", "action": "wait_region", "region": {**valid_region, "ocr": True}},
+        ]:
+            with self.subTest(arguments=arguments):
+                self.assertEqual(self.error_details("mac_computer_use", arguments)["code"], "INVALID_ARGS")
+
+        missing = self.error_details("mac_computer_use", {
+            "app": "TextEdit", "action": "wait_region", "region": valid_region,
+        })
+        self.assertEqual(missing["code"], "STALE_SCREENSHOT")
+        forged = self.error_details("mac_computer_use", {
+            "app": "TextEdit", "action": "wait_region", "screenshot_id": "not-a-computer-use-token",
+            "region": valid_region,
         })
         self.assertEqual(forged["code"], "STALE_SCREENSHOT")
 

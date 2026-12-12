@@ -164,6 +164,34 @@ private struct ComputerUseSession {
     }
 }
 
+private struct ComputerUseRegionWaitRequest {
+    let x: Int
+    let y: Int
+    let width: Int
+    let height: Int
+    let stableForMilliseconds: Int
+    let timeoutMilliseconds: Int
+}
+
+private struct ComputerUseRegionWaitContext {
+    let request: ComputerUseRegionWaitRequest
+    let startedAtNanoseconds: UInt64
+    let deadline: ComputerUseWaitDeadline
+}
+
+private struct ComputerUseRegionSample {
+    let frame: ComputerUseScreen.Frame
+    let fingerprint: String
+    let capturedAtNanoseconds: UInt64
+    let foregroundBefore: NSRunningApplication
+}
+
+private struct ComputerUseRegionFinalization {
+    let screenshotID: String
+    let frame: ComputerUseScreen.Frame
+    let response: [String: Any]
+}
+
 private struct ComputerUseAccessibilityObservation {
     let complete: Bool?
     let stoppedBy: String?
@@ -358,7 +386,7 @@ private let recordingStartAllowance = 1
 private let recordingStopSeconds = Double(recordingKillSeconds + 5)
 private let scrollLimit = 20
 private let mouseActions = ["move", "click", "double_click", "right_click", "drag"]
-private let computerUseActions = ["screenshot", "click", "double_click", "right_click", "move", "drag", "scroll", "type", "key"]
+private let computerUseActions = ["screenshot", "wait_region", "click", "double_click", "right_click", "move", "drag", "scroll", "type", "key"]
 private let windowActions = ["list", "focus", "move", "resize", "minimize", "restore"]
 private let keyModifiers = ["cmd", "shift", "alt", "ctrl"]
 // Tools that send input or perform a bounded per-app mutation, and how long another server's operation is serialized.
@@ -549,6 +577,9 @@ private final class MacControlServer: MCPServer {
         func output(_ properties: [String: Any], required: [String]) -> [String: Any] {
             ["type": "object", "properties": properties, "required": required]
         }
+        func strictObject(_ properties: [String: Any], required: [String]) -> [String: Any] {
+            ["type": "object", "properties": properties, "required": required, "additionalProperties": false]
+        }
         let string: [String: Any] = ["type": "string"]
         let boolean: [String: Any] = ["type": "boolean"]
         let integer: [String: Any] = ["type": "integer"]
@@ -657,6 +688,70 @@ private final class MacControlServer: MCPServer {
                                         "description": "The image size of the last mac_screenshot."],
                     "cursor_display": point, "cursor_screenshot": point
                 ], required: ["screen_recording", "accessibility", "display_available", "screen_locked", "curtain_state", "main_display", "displays"]),
+                "annotations": readsOnly
+            ],
+            [
+                "name": "mac_diagnostics",
+                "description": "Return a privacy-bounded local capability report. This read-only check does not request TCC permissions, capture the screen, or contact browser extensions. Browser connection stays unknown; the report may include this process's in-memory Chrome or Firefox handshake registration as unverified evidence.",
+                "inputSchema": ["type": "object", "properties": [:], "additionalProperties": false],
+                "outputSchema": strictObject([
+                    "schema_version": integer,
+                    "runtime": strictObject(["version": string], required: ["version"]),
+                    "installed_helper": strictObject([
+                        "status": ["type": "string", "enum": ["unknown"]],
+                        "version": optionalString,
+                        "matches_runtime": ["type": ["boolean", "null"]],
+                        "error_code": ["type": "string", "enum": ["installed_helper_version_not_checked_without_prompt"]]
+                    ], required: ["status", "version", "matches_runtime", "error_code"]),
+                    "permissions": strictObject([
+                        "accessibility": ["type": "string", "enum": ["granted", "not_granted"]],
+                        "screen_recording": ["type": "string", "enum": ["granted", "not_granted"]]
+                    ], required: ["accessibility", "screen_recording"]),
+                    "browser_bridges": strictObject([
+                        "chrome": strictObject([
+                            "server_component_status": ["type": "string", "enum": ["included"], "description": "Only the MCP server-side bridge code is included; this does not show whether a browser extension is installed."],
+                            "extension_connection_status": ["type": "string", "enum": ["unknown"]],
+                            "in_memory_registration_evidence": ["type": "string", "enum": ["unknown", "no_peer_registered", "peer_registered_unverified"], "description": "Anonymous snapshot of this process's owner registry only. A registered peer can be stale; no peer is not a live reachability test. Unknown when this process is a proxy, the snapshot lock is busy, or bridge setup failed."],
+                            "error_code": ["type": "string", "enum": ["extension_connection_not_probed"]]
+                        ], required: ["server_component_status", "extension_connection_status", "in_memory_registration_evidence", "error_code"]),
+                        "firefox": strictObject([
+                            "server_component_status": ["type": "string", "enum": ["included"], "description": "Only the MCP server-side bridge code is included; this does not show whether a browser extension is installed."],
+                            "extension_connection_status": ["type": "string", "enum": ["unknown"]],
+                            "in_memory_registration_evidence": ["type": "string", "enum": ["unknown", "no_peer_registered", "peer_registered_unverified"], "description": "Anonymous snapshot of this process's owner registry only. A registered peer can be stale; no peer is not a live reachability test. Unknown when this process is a proxy, the snapshot lock is busy, or bridge setup failed."],
+                            "error_code": ["type": "string", "enum": ["extension_connection_not_probed"]]
+                        ], required: ["server_component_status", "extension_connection_status", "in_memory_registration_evidence", "error_code"]),
+                        "safari": strictObject([
+                            "server_component_status": ["type": "string", "enum": ["included"], "description": "Only the MCP server-side bridge code is included; this does not show whether a browser extension is installed."],
+                            "extension_connection_status": ["type": "string", "enum": ["unknown"]],
+                            "in_memory_registration_evidence": ["type": "string", "enum": ["unknown"], "description": "Safari poll state is not read because a safe nonblocking snapshot is unavailable."],
+                            "error_code": ["type": "string", "enum": ["extension_connection_not_probed"]]
+                        ], required: ["server_component_status", "extension_connection_status", "in_memory_registration_evidence", "error_code"])
+                    ], required: ["chrome", "firefox", "safari"]),
+                    "capture_methods": strictObject([
+                        "screen_capture_kit": strictObject([
+                            "component_status": ["type": "string", "enum": ["included"]],
+                            "runtime_loadability": ["type": "string", "enum": ["available", "unavailable"]],
+                            "test_status": ["type": "string", "enum": ["not_tested"]],
+                            "error_code": optionalString
+                        ], required: ["component_status", "runtime_loadability", "test_status", "error_code"]),
+                        "skylight_window": strictObject([
+                            "component_status": ["type": "string", "enum": ["included"]],
+                            "runtime_loadability": ["type": "string", "enum": ["available", "unavailable"]],
+                            "test_status": ["type": "string", "enum": ["not_tested"]],
+                            "error_code": optionalString
+                        ], required: ["component_status", "runtime_loadability", "test_status", "error_code"])
+                    ], required: ["screen_capture_kit", "skylight_window"]),
+                    "client_approval": strictObject([
+                        "status": ["type": "string", "enum": ["unknown"]],
+                        "error_code": ["type": "string", "enum": ["client_approval_state_not_exposed"]]
+                    ], required: ["status", "error_code"]),
+                    "app_verifications": strictObject([
+                        "status": ["type": "string", "enum": ["unknown"]],
+                        "verified_count": ["type": ["integer", "null"]],
+                        "error_code": ["type": "string", "enum": ["no_persisted_app_results"]]
+                    ], required: ["status", "verified_count", "error_code"])
+                ], required: ["schema_version", "runtime", "installed_helper", "permissions", "browser_bridges",
+                              "capture_methods", "client_approval", "app_verifications"]),
                 "annotations": readsOnly
             ],
             [
@@ -1051,14 +1146,14 @@ private final class MacControlServer: MCPServer {
             ],
             [
                 "name": "mac_computer_use",
-                "description": "Capture an app window; each input uses its latest one-use screenshot_id and returns a fresh image. background:true preserves foreground/cursor; background:false opts into visible input and must match every action. Coordinates use top-left pixels; full_resolution keeps native pixels. For click/double_click, method=sky_click targets the captured PID/window through SkyLight without AX lookup or cursor movement; it requires background:true and this tool's screenshot_id, separate from mac_mouse IDs. Protected authentication processes and active Secure Event Input are blocked. AX-less visual input cannot identify every third-party password field. Requires Screen Recording, Accessibility/event-post access, unlocked session, and Screen Curtain off. Posting is unverified; inspect before retrying.",
+                "description": "Capture an app window. Inputs consume the latest one-use screenshot_id and return a fresh image. wait_region consumes it and waits for pixel-only region stability (no OCR/AX); late WindowServer calls fail without a new ID. background:true preserves foreground/cursor; background:false opts into visible input and must match each action. full_resolution uses native pixels. method=sky_click (click/double_click only) targets this token's window via SkyLight without AX hit-testing/cursor movement; requires background:true, uses IDs separate from mac_mouse. Auth apps and Secure Event Input are blocked; password fields may be unidentifiable. Requires Screen Recording, unlocked session and Screen Curtain off; input needs Accessibility/event access. Posting is unverified; inspect before retry.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
                         "app": appProperty("Required; this same running app and exact PID/process/window are required for every action."),
                         "pid": ["type": "integer", "minimum": 1, "maximum": Int32.max,
                                 "description": "Optional exact running process ID from mac_list_apps or a prior result. It must match app."],
-                        "action": ["type": "string", "enum": computerUseActions, "description": "Capture a screenshot, or perform exactly one action against the exact screenshot_id from the immediately preceding mac_computer_use result."],
+                        "action": ["type": "string", "enum": computerUseActions, "description": "Capture a screenshot, wait for stable pixels in a bounded region, or perform exactly one input action against the exact screenshot_id from the immediately preceding mac_computer_use result."],
                         "screenshot_id": ["type": "string", "description": "Required for every action except screenshot. Use the fresh one-use ID returned by the previous mac_computer_use call."],
                         "method": ["type": "string", "enum": ["sky_click"], "description": "Optional explicit SkyLight route for action=click or action=double_click only. Requires background:true and the exact fresh mac_computer_use screenshot_id. Targets the exact captured PID/window without AX point lookup or moving the physical cursor. It is not interchangeable with mac_mouse method=sky_click. Protected authentication processes, active Secure Event Input, stale identity, or unavailable runtime SPI are refused. No per-control AX lookup is done, so third-party password fields may be unidentifiable if they do not enable Secure Event Input. A click that activates Secure Event Input may be reported as unknown after posting."],
                         "x": ["type": "number", "description": "Image pixel coordinate from the top-left of the returned screenshot. Required for mouse and scroll actions."],
@@ -1075,6 +1170,15 @@ private final class MacControlServer: MCPServer {
                         "full_resolution": ["type": "boolean", "description": "Capture native pixels instead of one image pixel per point. Must match the screenshot mode. Default false."],
                         "wait_after_ms": ["type": "integer", "minimum": 0, "maximum": ComputerUsePostActionWait.maximumMilliseconds, "default": 0,
                                           "description": "Input actions only: wait this many milliseconds after posting the one action and before its fresh capture. 0–5000; default 0. Does not repeat input."],
+                        "region": ["type": "object", "properties": [
+                            "x": ["type": "integer", "minimum": 0], "y": ["type": "integer", "minimum": 0],
+                            "width": ["type": "integer", "minimum": 1], "height": ["type": "integer", "minimum": 1]
+                        ], "required": ["x", "y", "width", "height"], "additionalProperties": false,
+                                   "description": "For wait_region only: top-left pixel rectangle within the immediately preceding screenshot. Stability compares pixels only; it does not recognize text."],
+                        "stable_for_ms": ["type": "integer", "minimum": 100, "maximum": 5000, "default": 500,
+                                          "description": "For wait_region only: required duration of unchanged region pixels. Default 500."],
+                        "timeout_ms": ["type": "integer", "minimum": 1000, "maximum": 10000, "default": 5000,
+                                       "description": "For wait_region only: deadline starts before shared input-lock waiting and includes queue, capture, and stability checks. Synchronous WindowServer calls can return late; a late result has no screenshot ID. Must exceed stable_for_ms. Default 5000."],
                         "include_accessibility": ["type": "boolean", "description": "For action=screenshot only, also read a bounded Accessibility tree without activating the app. It is marked paired only if it matches the captured process, window ID, and position. If screenshot capture fails but AX succeeds, returns the tree and capture reason without a screenshot_id. Default false."],
                         "keep_alive_when_occluded": ["type": "boolean", "description": "For action=screenshot only, opt in to suppressing WindowServer occlusion notifications for this exact background window after a complete visible screenshot. Requires background:true and runtime SkyLight support. Cleanup and startup recovery attempt to restore the prior value when the helper ends or the window closes; recovery waits when process or window identity cannot be verified. If an app remains running but WindowServer returns no usable row for a closed window, cleanup can remain pending until metadata returns or the app exits. The value is saved after changing SkyLight, so abrupt termination in between can leave notifications disabled without a recovery record. Default false. This experimental option does not guarantee that every app or Space keeps rendering."]
                     ],
@@ -1117,6 +1221,10 @@ private final class MacControlServer: MCPServer {
                     ], "required": ["status", "complete", "stopped_by", "paired_to_image", "window_id", "match_reason", "reason"]],
                     "occlusion_keep_alive": ["type": "object", "properties": ["status": string, "reason": optionalString],
                                               "required": ["status", "reason"]],
+                    "region_stability": ["type": "object", "properties": [
+                        "status": ["type": "string", "enum": ["stable"]], "pixels_changed": boolean,
+                        "stable_observation_count": integer, "observation_count": integer
+                    ], "required": ["status", "pixels_changed", "stable_observation_count", "observation_count"]],
                     "capture_reason": optionalString,
                     "capture_details": ["type": "object", "properties": [
                         "candidates": ["type": "array", "items": ["type": "object", "properties": [
@@ -1170,28 +1278,53 @@ private final class MacControlServer: MCPServer {
             releaseComputerUseOcclusionKeepAlive()
             lastCurtainPhase = curtainPhase
         }
-        if [.preparing, .releasing, .fault].contains(curtainPhase), name != "mac_status", name != "mac_curtain_status" {
-            if !(curtainPhase == .fault && ["mac_record_status", "mac_record_stop"].contains(name)) {
-                let message: String
-                if let problem = curtainState.problem {
-                    message = "\(problem) Agent actions are paused."
-                } else if curtainPhase == .fault {
-                    message = "The local Screen Curtain cannot be confirmed. Agent actions are paused; open MacControl.app at the Mac to recover its saved state or restore the desktop."
-                } else {
-                    message = "The local Screen Curtain is \(curtainPhase.rawValue). Agent actions are paused while it changes. Check mac_curtain_status; if it stays there, reopen MacControl.app at the Mac."
-                }
-                throw ToolFailure(message, .setup)
+        // Keep non-pixel diagnostics callable so a transition or fault can be diagnosed without resuming actions.
+        if !CurtainTransitionToolPolicy.allows(name, during: curtainPhase),
+           !(curtainPhase == .fault && ["mac_record_status", "mac_record_stop"].contains(name)) {
+            let message: String
+            if let problem = curtainState.problem {
+                message = "\(problem) Agent actions are paused."
+            } else if curtainPhase == .fault {
+                message = "The local Screen Curtain cannot be confirmed. Agent actions are paused; open MacControl.app at the Mac to recover its saved state or restore the desktop."
+            } else {
+                message = "The local Screen Curtain is \(curtainPhase.rawValue). Agent actions are paused while it changes. Check mac_curtain_status; if it stays there, reopen MacControl.app at the Mac."
             }
+            throw ToolFailure(message, .setup)
         }
         if curtainPhase == .active && name == "mac_request_screen_recording" {
             throw ToolFailure("Screen Recording permission prompts are unavailable while the local Screen Curtain is active.", .unsupported)
+        }
+        let regionWaitContext: ComputerUseRegionWaitContext?
+        if name == "mac_computer_use", args["action"] as? String == "wait_region" {
+            let request = try computerUseRegionWaitRequest(args)
+            let startedAt = DispatchTime.now().uptimeNanoseconds
+            let timeout = UInt64(request.timeoutMilliseconds) * 1_000_000
+            regionWaitContext = ComputerUseRegionWaitContext(
+                request: request, startedAtNanoseconds: startedAt,
+                deadline: ComputerUseWaitDeadline(uptimeNanoseconds: startedAt &+ timeout))
+        } else {
+            regionWaitContext = nil
         }
         // Input and the opt-in app mutation are serialized across server instances; every mac_window action but
         // list changes a window, and a call without a valid action is locked to be safe.
         let requiresMutationLock = inputTools.contains(name) || (name == "mac_window" && args["action"] as? String != "list")
         if requiresMutationLock {
-            guard try inputLock.lock(timeout: inputLockSeconds, cancellation: cancellation) else {
-                throw ToolFailure("Another mac-control server, started by another client, has been sending input for \(Int(inputLockSeconds)) seconds; nothing was sent. Try again.", .busy)
+            if let regionWaitContext {
+                do {
+                    guard try computerUseWaitRegionLock(deadline: regionWaitContext.deadline) else {
+                        throw ToolFailure("The region pixel stability wait expired while waiting for the shared input lock; no screenshot token was issued.", .timeout)
+                    }
+                } catch let cancellationError as CancelledError {
+                    computerUseWaitRegionExpireQueuedToken(arguments: args)
+                    throw cancellationError
+                } catch let failure as ToolFailure where failure.kind == .timeout {
+                    computerUseWaitRegionExpireQueuedToken(arguments: args)
+                    throw failure
+                }
+            } else {
+                guard try inputLock.lock(timeout: inputLockSeconds, cancellation: cancellation) else {
+                    throw ToolFailure("Another mac-control server, started by another client, has been sending input for \(Int(inputLockSeconds)) seconds; nothing was sent. Try again.", .busy)
+                }
             }
         }
         defer { if requiresMutationLock { inputLock.unlock() } }
@@ -1199,6 +1332,11 @@ private final class MacControlServer: MCPServer {
         case "mac_list_apps": return toolResult(listApps())
         case "mac_launch_app": return toolResult(try launchApp(args))
         case "mac_status": return toolResult(status())
+        case "mac_diagnostics":
+            return toolResult(CapabilityDiagnostics.currentReport(
+                runtimeVersion: productVersion,
+                skyLightCaptureLoadable: SkyLightWindowCapture.isAvailable,
+                browserBridgeEvidence: browserControl.diagnosticRegistrationEvidence))
         case "mac_curtain_status": return toolResult(curtainStatus())
         case "mac_curtain_enable": return toolResult(try enableCurtain())
         case "mac_browser_tabs", "mac_browser_snapshot", "mac_browser_action":
@@ -1225,7 +1363,7 @@ private final class MacControlServer: MCPServer {
         case "mac_type_text": return toolResult(try typeText(args))
         case "mac_key": return toolResult(try key(args))
         case "mac_computer_use":
-            do { return try computerUse(args) }
+            do { return try computerUse(args, regionWaitContext: regionWaitContext) }
             catch { throw computerUseFailure(error) }
         default: throw ToolFailure("Unknown tool: \(name)")
         }
@@ -1360,7 +1498,8 @@ private final class MacControlServer: MCPServer {
         return status
     }
 
-    private func computerUse(_ args: [String: Any]) throws -> [String: Any] {
+    private func computerUse(_ args: [String: Any],
+                             regionWaitContext: ComputerUseRegionWaitContext?) throws -> [String: Any] {
         guard let action = args["action"] as? String, computerUseActions.contains(action) else {
             throw ToolFailure("action must be one of \(computerUseActions.joined(separator: ", ")).")
         }
@@ -1398,6 +1537,15 @@ private final class MacControlServer: MCPServer {
             throw ToolFailure("include_accessibility is only used with action=screenshot.")
         }
         let waitAfterMilliseconds = try ComputerUsePostActionWait.milliseconds(args["wait_after_ms"])
+        let regionWaitRequest: ComputerUseRegionWaitRequest?
+        if action == "wait_region" {
+            guard let regionWaitContext else {
+                throw ToolFailure("The bounded region wait deadline was not initialized.", .internalError)
+            }
+            regionWaitRequest = regionWaitContext.request
+        } else {
+            regionWaitRequest = nil
+        }
         guard let screenshotID = args["screenshot_id"] as? String, !screenshotID.isEmpty else {
             throw ToolFailure("Call mac_computer_use with action=screenshot first and pass its fresh screenshot_id; no input was sent.", .staleScreenshot)
         }
@@ -1434,6 +1582,22 @@ private final class MacControlServer: MCPServer {
         }
 
         try computerUseRejectUnusedArguments(args, allowed: computerUseAllowedArguments(for: action))
+        if action == "wait_region", let request = regionWaitRequest,
+           let regionWaitContext {
+            guard request.x < session.frame.image.width, request.y < session.frame.image.height,
+                  request.width <= session.frame.image.width - request.x,
+                  request.height <= session.frame.image.height - request.y else {
+                throw ToolFailure("region must be a positive pixel rectangle fully inside the screenshot.")
+            }
+            guard request.width <= Int.max / 4,
+                  request.height <= VisualRegionFingerprint.maximumPixelInputBytes / (request.width * 4) else {
+                throw ToolFailure("region exceeds the bounded pixel comparison size.")
+            }
+            // The one-use token is consumed before the first safety check or pixel observation.
+            computerUseSession = nil
+            return try computerUseWaitRegion(appQuery: appQuery, target: target,
+                                             session: session, context: regionWaitContext)
+        }
         return try computerUseAction(action, args: args, target: target, session: session,
                                      skyLightClick: skyLightClick,
                                      waitAfterMilliseconds: waitAfterMilliseconds)
@@ -1513,6 +1677,9 @@ private final class MacControlServer: MCPServer {
     private func computerUseAllowedArguments(for action: String) -> Set<String> {
         let common: Set<String> = ["app", "action", "screenshot_id", "background", "window_id", "full_resolution", "pid", "wait_after_ms"]
         switch action {
+        case "wait_region":
+            return ["app", "action", "screenshot_id", "background", "window_id", "full_resolution", "pid",
+                    "region", "stable_for_ms", "timeout_ms"]
         case "click", "double_click": return common.union(["x", "y", "method"])
         case "right_click", "move": return common.union(["x", "y"])
         case "drag": return common.union(["x", "y", "to_x", "to_y"])
@@ -1851,12 +2018,23 @@ private final class MacControlServer: MCPServer {
                                      accessibility: ComputerUseAccessibilityObservation? = nil,
                                      captureError: Error? = nil,
                                      occlusionKeepAlive: WindowOcclusionKeepAliveOutcome? = nil,
-                                     issueScreenshotID: Bool = true) throws -> [String: Any] {
-        guard let jpeg = NSBitmapImageRep(cgImage: frame.image).representation(using: .jpeg,
-                                                                              properties: [.compressionFactor: 0.9]) else {
-            throw ToolFailure("The screenshot pixels could not be encoded as JPEG.", .internalError)
+                                     preEncodedJPEG: Data? = nil,
+                                     additionalFields: [String: Any] = [:],
+                                     validateBeforeScreenshotToken: (() throws -> Void)? = nil,
+                                     issueScreenshotID: Bool = true,
+                                     preparedScreenshotID: String? = nil,
+                                     registerScreenshotSession: Bool = true) throws -> [String: Any] {
+        let jpeg: Data
+        if let preEncodedJPEG {
+            jpeg = preEncodedJPEG
+        } else {
+            guard let encoded = NSBitmapImageRep(cgImage: frame.image).representation(using: .jpeg,
+                                                                                       properties: [.compressionFactor: 0.9]) else {
+                throw ToolFailure("The screenshot pixels could not be encoded as JPEG.", .internalError)
+            }
+            jpeg = encoded
         }
-        let screenshotID = issueScreenshotID ? UUID().uuidString.lowercased() : nil
+        let screenshotID = issueScreenshotID ? (preparedScreenshotID ?? UUID().uuidString.lowercased()) : nil
         let surface = frame.surface
         let name = app.localizedName ?? appQuery
         let foreground = ForegroundObservation(before: before, after: after)
@@ -1918,7 +2096,7 @@ private final class MacControlServer: MCPServer {
             "reason": responseReason,
             "evidence": responseEvidence,
             "next_step": responseNextStep
-        ].merging(foreground.fields) { $1 }
+        ].merging(additionalFields) { $1 }.merging(foreground.fields) { $1 }
         if let observation { info["observation"] = observation }
         if let accessibility {
             var accessibilityJSON = accessibility.json
@@ -1939,13 +2117,17 @@ private final class MacControlServer: MCPServer {
         }
         if let captureError { info["capture_reason"] = captureError.localizedDescription }
         if let occlusionKeepAlive { info["occlusion_keep_alive"] = occlusionKeepAlive.json }
-        if let screenshotID {
-            computerUseSession = ComputerUseSession(screenshotID: screenshotID, appQuery: appQuery,
-                                                    frame: frame, keyboardReady: keyboardReady)
-        } else {
-            computerUseSession = nil
+        let response = toolResult(info, images: [["type": "image", "data": jpeg.base64EncodedString(), "mimeType": "image/jpeg"]])
+        try validateBeforeScreenshotToken?()
+        if registerScreenshotSession {
+            if let screenshotID {
+                computerUseSession = ComputerUseSession(screenshotID: screenshotID, appQuery: appQuery,
+                                                        frame: frame, keyboardReady: keyboardReady)
+            } else {
+                computerUseSession = nil
+            }
         }
-        return toolResult(info, images: [["type": "image", "data": jpeg.base64EncodedString(), "mimeType": "image/jpeg"]])
+        return response
     }
 
     private struct ComputerUsePoint {
@@ -2321,6 +2503,308 @@ private final class MacControlServer: MCPServer {
         return posted
     }
 
+    private func computerUseWaitRegionExpireQueuedToken(arguments: [String: Any]) {
+        _ = ComputerUseWaitQueuedToken.expireIfMatching(
+            requestedID: arguments["screenshot_id"] as? String,
+            currentID: computerUseSession?.screenshotID) {
+                computerUseSession = nil
+            }
+    }
+
+    private func computerUseWaitRegionLock(deadline: ComputerUseWaitDeadline) throws -> Bool {
+        try ComputerUseWaitDeadlineLock.acquire(
+            deadline: deadline, cancellation: cancellation,
+            now: { DispatchTime.now().uptimeNanoseconds },
+            tryLock: { try inputLock.tryLock() },
+            unlock: { inputLock.unlock() },
+            pause: { nanoseconds in
+                usleep(useconds_t(max(1, nanoseconds / 1_000)))
+            })
+    }
+
+    private func computerUseWaitRegion(appQuery: String, target: NSRunningApplication,
+                                       session: ComputerUseSession,
+                                       context: ComputerUseRegionWaitContext) throws -> [String: Any] {
+        let request = context.request
+        let startedAt = context.startedAtNanoseconds
+        let deadline = context.deadline
+        let timeoutNanoseconds = UInt64(request.timeoutMilliseconds) * 1_000_000
+        let requestCancellation = cancellation
+        let surface = session.frame.surface
+        let expectedSize = (width: session.frame.image.width, height: session.frame.image.height)
+        guard let regionFrame = VisualRegionPixelAdapter.windowRegionFrame(
+            x: request.x, y: request.y, width: request.width, height: request.height,
+            imageWidth: expectedSize.width, imageHeight: expectedSize.height,
+            windowFrame: surface.frame) else {
+            throw ToolFailure("The requested pixel rectangle could not be mapped safely into the selected window frame.", .invalidArgs)
+        }
+        let scope = VisualRegionScope(
+            window: VisualRegionScope.WindowIdentity(
+                pid: Int32(surface.pid),
+                processStartSeconds: Int64(surface.processStart.tv_sec),
+                processStartMicroseconds: Int32(surface.processStart.tv_usec),
+                windowID: surface.windowID),
+            windowFrame: surface.frame,
+            regionFrame: regionFrame)
+        let baseline = try computerUseWaitRegionRunBounded(deadline: deadline,
+                                                           cancellation: requestCancellation) {
+            guard let fingerprint = VisualRegionPixelAdapter.fingerprint(
+                image: session.frame.image, x: request.x, y: request.y,
+                width: request.width, height: request.height),
+                  let metadata = VisualRegionFingerprint.metadataItems([]) else {
+                throw ToolFailure("The requested region could not be fingerprinted within the pixel bound.", .unsupported)
+            }
+            return (fingerprint, metadata)
+        }
+        let baselineFingerprint = baseline.0
+        let metadataFingerprint = baseline.1
+
+        let stableForNanoseconds = UInt64(request.stableForMilliseconds) * 1_000_000
+        let policy = VisualRegionStabilityPolicy(
+            stableForNanoseconds: stableForNanoseconds,
+            noProgressAfterNanoseconds: min(3_000_000_000, timeoutNanoseconds),
+            timeoutAfterNanoseconds: timeoutNanoseconds,
+            maximumObservationAgeNanoseconds: min(2_000_000_000, timeoutNanoseconds),
+            minimumStableObservations: 2,
+            minimumNoProgressObservations: 3,
+            maximumObservations: 120)
+        var engine = VisualRegionStabilityEngine(expectedScope: scope, policy: policy,
+                                                 startedAtNanoseconds: startedAt)
+        var firstSample: ComputerUseRegionSample?
+        var finalSample: ComputerUseRegionSample?
+        var finalDecision: VisualRegionStabilityDecision?
+
+        while true {
+            let sample = try computerUseWaitRegionRunBounded(deadline: deadline,
+                                                            cancellation: requestCancellation) {
+                let foregroundBefore = try self.computerUseWaitRegionValidate(
+                    expected: surface, observed: surface, image: session.frame.image,
+                    size: expectedSize, target: target, deadline: deadline,
+                    cancellation: requestCancellation)
+                let frame = try ComputerUseScreen.capture(app: target, windowID: surface.windowID,
+                                                          background: surface.background,
+                                                          fullResolution: surface.fullResolution,
+                                                          allowActivation: false, deadline: deadline,
+                                                          cancellation: requestCancellation)
+                let capturedAt = DispatchTime.now().uptimeNanoseconds
+                _ = try self.computerUseWaitRegionValidate(
+                    expected: surface, observed: frame.surface, image: frame.image,
+                    size: expectedSize, target: target, deadline: deadline,
+                    cancellation: requestCancellation)
+                guard let fingerprint = VisualRegionPixelAdapter.fingerprint(
+                    image: frame.image, x: request.x, y: request.y,
+                    width: request.width, height: request.height) else {
+                    throw ToolFailure("The requested region could not be fingerprinted within the pixel bound.", .unsupported)
+                }
+                try deadline.check(message: "The region pixel stability wait reached its bounded timeout; no screenshot token was issued.")
+                return ComputerUseRegionSample(frame: frame, fingerprint: fingerprint,
+                                               capturedAtNanoseconds: capturedAt,
+                                               foregroundBefore: foregroundBefore)
+            }
+            if case nil = firstSample { firstSample = sample }
+            let observation = VisualRegionObservation(scope: scope,
+                                                      pixelFingerprint: sample.fingerprint,
+                                                      metadataFingerprint: metadataFingerprint,
+                                                      isComplete: true,
+                                                      capturedAtNanoseconds: sample.capturedAtNanoseconds)
+            let decision = engine.observe(observation, conditionSatisfied: true,
+                                          nowNanoseconds: DispatchTime.now().uptimeNanoseconds)
+            finalSample = sample
+            finalDecision = decision
+            switch decision.status {
+            case .stable:
+                break
+            case .waiting:
+                try computerUseWaitRegionPause(deadline: deadline, cancellation: requestCancellation)
+                continue
+            case let .stopped(reason):
+                throw computerUseWaitRegionFailure(reason)
+            }
+            break
+        }
+
+        guard let firstSample, let finalSample, let finalDecision,
+              case .stable = finalDecision.status else {
+            throw ToolFailure("The requested region did not reach a stable pixel state.", .timeout)
+        }
+        let stability: [String: Any] = [
+            "status": "stable",
+            "pixels_changed": baselineFingerprint != finalSample.fingerprint,
+            "stable_observation_count": finalDecision.stableObservationCount,
+            "observation_count": finalDecision.observationCount
+        ]
+        let message = "The selected region's pixels stayed unchanged through \(finalDecision.observationCount) complete observations. This checks pixels only; it does not confirm text or the effect of an earlier action."
+        let finalization = try computerUseWaitRegionRunBounded(deadline: deadline,
+                                                               cancellation: requestCancellation) {
+            _ = try self.computerUseWaitRegionValidate(expected: surface,
+                                                       observed: finalSample.frame.surface,
+                                                       image: finalSample.frame.image,
+                                                       size: expectedSize, target: target,
+                                                       deadline: deadline,
+                                                       cancellation: requestCancellation)
+            guard let jpeg = NSBitmapImageRep(cgImage: finalSample.frame.image)
+                .representation(using: .jpeg, properties: [.compressionFactor: 0.9]) else {
+                throw ToolFailure("The screenshot pixels could not be encoded as JPEG.", .internalError)
+            }
+            let foregroundAfter = try self.computerUseWaitRegionValidate(expected: surface,
+                                                                           observed: finalSample.frame.surface,
+                                                                           image: finalSample.frame.image,
+                                                                           size: expectedSize, target: target,
+                                                                           deadline: deadline,
+                                                                           cancellation: requestCancellation)
+            let screenshotID = UUID().uuidString.lowercased()
+            let response = try self.computerUseResponse(
+                action: "wait_region", appQuery: appQuery, app: target,
+                frame: finalSample.frame, keyboardReady: false, eventPosted: false,
+                before: firstSample.foregroundBefore, after: foregroundAfter,
+                message: message, preEncodedJPEG: jpeg,
+                additionalFields: ["region_stability": stability],
+                validateBeforeScreenshotToken: {
+                    try requestCancellation.check()
+                    try deadline.check(message: "The region pixel stability wait reached its bounded timeout; no screenshot token was issued.")
+                },
+                preparedScreenshotID: screenshotID, registerScreenshotSession: false)
+            // Payload JSON and image Base64 can take time. Reconfirm the same window, foreground,
+            // curtain, lock state, and capture geometry after all response bytes are prepared.
+            _ = try self.computerUseWaitRegionValidate(expected: surface,
+                                                       observed: finalSample.frame.surface,
+                                                       image: finalSample.frame.image,
+                                                       size: expectedSize, target: target,
+                                                       deadline: deadline,
+                                                       cancellation: requestCancellation)
+            try deadline.check(message: "The region pixel stability wait reached its bounded timeout; no screenshot token was issued.")
+            return ComputerUseRegionFinalization(screenshotID: screenshotID,
+                                                 frame: finalSample.frame,
+                                                 response: response)
+        }
+        try ComputerUseWaitTokenCommit.perform(validate: {
+            try requestCancellation.check()
+            try deadline.check(message: "The region pixel stability wait reached its bounded timeout; no screenshot token was issued.")
+        }, issue: {
+            self.computerUseSession = ComputerUseSession(screenshotID: finalization.screenshotID,
+                                                        appQuery: appQuery,
+                                                        frame: finalization.frame,
+                                                        keyboardReady: false)
+        }, rollback: {
+            if self.computerUseSession?.screenshotID == finalization.screenshotID {
+                self.computerUseSession = nil
+            }
+        })
+        return finalization.response
+    }
+
+    private func computerUseWaitRegionValidate(expected: ComputerUseScreen.Surface,
+                                               observed: ComputerUseScreen.Surface,
+                                               image: CGImage,
+                                               size: (width: Int, height: Int),
+                                               target: NSRunningApplication,
+                                               deadline: ComputerUseWaitDeadline,
+                                               cancellation: Cancellation) throws -> NSRunningApplication {
+        try computerUseWaitRegionCheckDeadline(deadline, cancellation: cancellation)
+        try requireUnlocked()
+        try requireCurtainOff("mac_computer_use region waits")
+        guard computerUseWaitRegionSurfacesMatch(expected, observed),
+              image.width == size.width, image.height == size.height else {
+            throw ToolFailure("The window identity, geometry, capture mode, dimensions, or display topology changed during region waiting; no screenshot token was issued.", .staleScreenshot)
+        }
+        try ComputerUseScreen.validate(observed, for: target, points: [], keyboard: false)
+        guard let foreground = frontmostFromWorkspace(),
+              computerUseForegroundMatches(foreground, surface: expected) else {
+            throw ToolFailure("The frontmost app or its process identity changed during region waiting; no screenshot token was issued.", .focusLost)
+        }
+        try requireUnlocked()
+        try requireCurtainOff("mac_computer_use region waits")
+        try computerUseWaitRegionCheckDeadline(deadline, cancellation: cancellation)
+        return foreground
+    }
+
+    private func computerUseWaitRegionSurfacesMatch(_ expected: ComputerUseScreen.Surface,
+                                                    _ observed: ComputerUseScreen.Surface) -> Bool {
+        expected.pid == observed.pid
+            && expected.processStart.tv_sec == observed.processStart.tv_sec
+            && expected.processStart.tv_usec == observed.processStart.tv_usec
+            && expected.windowID == observed.windowID
+            && expected.frame == observed.frame
+            && expected.presentationFrame == observed.presentationFrame
+            && expected.background == observed.background
+            && expected.fullResolution == observed.fullResolution
+            && expected.topology == observed.topology
+            && expected.displayID == observed.displayID
+            && expected.nativeScale == observed.nativeScale
+            && expected.foregroundPID == observed.foregroundPID
+            && expected.foregroundProcessStart.tv_sec == observed.foregroundProcessStart.tv_sec
+            && expected.foregroundProcessStart.tv_usec == observed.foregroundProcessStart.tv_usec
+    }
+
+    private func computerUseWaitRegionCheckDeadline(_ deadline: ComputerUseWaitDeadline,
+                                                    cancellation: Cancellation) throws {
+        try cancellation.check()
+        try deadline.check(message: "The region pixel stability wait reached its bounded timeout; no screenshot token was issued.")
+    }
+
+    private func computerUseWaitRegionPause(deadline: ComputerUseWaitDeadline,
+                                            cancellation: Cancellation) throws {
+        var remainingPause = min(UInt64(100_000_000),
+                                 deadline.remainingNanoseconds() ?? 0)
+        while remainingPause > 0 {
+            try cancellation.check()
+            let interval = min(10_000_000, remainingPause)
+            usleep(useconds_t(max(1, interval / 1_000)))
+            remainingPause -= interval
+            try deadline.check(message: "The region pixel stability wait reached its bounded timeout; no screenshot token was issued.")
+        }
+    }
+
+    private func computerUseWaitRegionRunBounded<T>(deadline: ComputerUseWaitDeadline,
+                                                    cancellation: Cancellation,
+                                                    operation: @escaping () throws -> T) throws -> T {
+        try cancellation.check()
+        try deadline.check(message: "The region pixel stability wait reached its bounded timeout; no screenshot token was issued.")
+        let captureLock = SharedLock("computer-use-region-capture")
+        guard try captureLock.tryLock() else {
+            throw ToolFailure("A previous read-only region capture is still completing; this wait did not start another capture.", .busy)
+        }
+        let done = DispatchSemaphore(value: 0)
+        let box = CaptureBox<T>()
+        let worker = Thread {
+            let result: Result<T, Error>
+            do { result = .success(try operation()) }
+            catch { result = .failure(error) }
+            box.result = result
+            captureLock.unlock()
+            done.signal()
+        }
+        worker.qualityOfService = .userInitiated
+        worker.start()
+
+        while true {
+            try cancellation.check()
+            guard let remaining = deadline.remainingNanoseconds() else {
+                throw ToolFailure("The region pixel stability wait reached its bounded timeout; no screenshot token was issued.", .timeout)
+            }
+            let interval = min(UInt64(25_000_000), remaining)
+            if done.wait(timeout: .now() + .nanoseconds(Int(interval))) == .success {
+                try cancellation.check()
+                try deadline.check(message: "The region pixel stability wait reached its bounded timeout; no screenshot token was issued.")
+                guard let result = box.result else {
+                    throw ToolFailure("The isolated read-only region capture returned no result.", .internalError)
+                }
+                return try result.get()
+            }
+        }
+    }
+
+    private func computerUseWaitRegionFailure(_ reason: VisualRegionStopReason) -> ToolFailure {
+        switch reason {
+        case .timedOut, .noProgress, .cycleDetected, .observationLimit:
+            return ToolFailure("The region pixels did not reach a stable state before the bounded wait stopped; no screenshot token was issued.", .timeout)
+        case .scopeChanged, .snapshotExpired:
+            return ToolFailure("The selected window or region scope changed during the wait; capture it again before another action.", .staleScreenshot)
+        case .invalidPolicy, .invalidScope, .incompleteObservation, .invalidFingerprint, .invalidTime:
+            return ToolFailure("The region stability observation could not be safely validated; capture a fresh screenshot and retry.", .unsupported)
+        }
+    }
+
     private func computerUseAction(_ action: String, args: [String: Any], target: NSRunningApplication,
                                    session: ComputerUseSession, skyLightClick: Bool,
                                    waitAfterMilliseconds: Int) throws -> [String: Any] {
@@ -2662,6 +3146,47 @@ private final class MacControlServer: MCPServer {
         guard value.rounded(.towardZero) == value,
               value >= Double(Int32.min), value <= Double(Int32.max) else {
             throw ToolFailure("\(name) must be an integer.")
+        }
+        return Int(value)
+    }
+
+    private func computerUseRegionWaitRequest(_ args: [String: Any]) throws -> ComputerUseRegionWaitRequest {
+        guard let region = args["region"] as? [String: Any] else {
+            throw ToolFailure("region is required and must contain integer x, y, width, and height pixel values.")
+        }
+        let unexpected = Set(region.keys).subtracting(["x", "y", "width", "height"])
+        guard unexpected.isEmpty else {
+            throw ToolFailure("region does not take \(unexpected.sorted().joined(separator: ", ")).")
+        }
+        let x = try computerUseRequiredInteger(region["x"], name: "region.x")
+        let y = try computerUseRequiredInteger(region["y"], name: "region.y")
+        let width = try computerUseRequiredInteger(region["width"], name: "region.width")
+        let height = try computerUseRequiredInteger(region["height"], name: "region.height")
+        guard x >= 0, y >= 0, width > 0, height > 0 else {
+            throw ToolFailure("region x and y must be non-negative, and width and height must be positive.")
+        }
+        let stableForMilliseconds = try computerUseInteger(args["stable_for_ms"],
+                                                           name: "stable_for_ms", defaultValue: 500)
+        let timeoutMilliseconds = try computerUseInteger(args["timeout_ms"],
+                                                        name: "timeout_ms", defaultValue: 5_000)
+        guard (100...5_000).contains(stableForMilliseconds) else {
+            throw ToolFailure("stable_for_ms must be from 100 to 5000.")
+        }
+        guard (1_000...10_000).contains(timeoutMilliseconds),
+              timeoutMilliseconds > stableForMilliseconds else {
+            throw ToolFailure("timeout_ms must be from 1000 to 10000 and greater than stable_for_ms.")
+        }
+        return ComputerUseRegionWaitRequest(x: x, y: y, width: width, height: height,
+                                            stableForMilliseconds: stableForMilliseconds,
+                                            timeoutMilliseconds: timeoutMilliseconds)
+    }
+
+    private func computerUseRequiredInteger(_ raw: Any?, name: String) throws -> Int {
+        guard raw != nil else { throw ToolFailure("\(name) is required and must be an integer.") }
+        let value = try markupNumber(raw, name: name)
+        guard value.rounded(.towardZero) == value,
+              value >= 0, value <= Double(Int32.max) else {
+            throw ToolFailure("\(name) must be a non-negative integer.")
         }
         return Int(value)
     }

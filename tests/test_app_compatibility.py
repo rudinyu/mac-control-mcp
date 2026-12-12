@@ -38,6 +38,39 @@ FOCUS_DIAGNOSTIC_MAX_SWEEP_COLUMNS = 512
 FOCUS_DIAGNOSTIC_MAX_SWEEP_ROWS = 511
 FOCUS_DIAGNOSTIC_MAX_TOP_RUNS = 3
 FOCUS_DIAGNOSTIC_LANE_HALF_WIDTH_PX = 3
+VISUAL_LABEL_MIN_CONFIDENCE = 0.82
+WECHAT_SEARCH_FALLBACK_TIMEOUT_SECONDS = 30
+FAILURE_DETAIL_STAGES = frozenset({
+    "wechat_roi_first", "wechat_roi_second", "wechat_roi_agreement",
+    "wechat_full_frame_consistency", "visual_field_empty_check",
+})
+FAILURE_DETAIL_CAUSES = frozenset({
+    "candidate_count_zero", "candidate_count_multiple", "candidate_low_confidence",
+    "geometry_disagrees", "full_frame_unexpected", "field_empty_unproven",
+    "observation_invalid",
+})
+
+
+def visual_failure_detail(stage: str, cause: str) -> dict[str, str] | None:
+    """Return only the fixed, non-content diagnostic vocabulary."""
+    if (not isinstance(stage, str) or not isinstance(cause, str)
+            or stage not in FAILURE_DETAIL_STAGES or cause not in FAILURE_DETAIL_CAUSES):
+        return None
+    return {"stage": stage, "cause": cause}
+
+
+def primary_wechat_failure_detail(reason: str, app_name: str) -> dict[str, str] | None:
+    if app_name != "WeChat":
+        return None
+    cause_by_reason = {
+        "visual_search_label_not_visible": "candidate_count_zero",
+        "visual_search_label_ambiguous": "candidate_count_multiple",
+        "visual_search_label_low_confidence": "candidate_low_confidence",
+        "visual_search_label_outside_expected_header": "full_frame_unexpected",
+        "visual_ocr_observation_invalid": "observation_invalid",
+    }
+    cause = cause_by_reason.get(reason)
+    return visual_failure_detail("wechat_full_frame_consistency", cause) if cause else None
 
 
 class MCPClient:
@@ -459,7 +492,13 @@ def foreground_identity_is_unchanged(status: dict[str, Any], expected_bundle_id:
 
 
 class VisualRouteError(RuntimeError):
-    pass
+    def __init__(self, reason: str, *, failure_detail: dict[str, Any] | None = None) -> None:
+        super().__init__(reason)
+        stage = failure_detail.get("stage") if isinstance(failure_detail, dict) else None
+        cause = failure_detail.get("cause") if isinstance(failure_detail, dict) else None
+        self.failure_detail = visual_failure_detail(stage, cause) if (
+            isinstance(stage, str) and isinstance(cause, str)
+        ) else None
 
 
 class LocalVisionOCR:
@@ -538,6 +577,35 @@ class LocalVisionOCR:
                 or not isinstance(observations, list)):
             raise VisualRouteError("local_vision_ocr_result_invalid")
         return width, height, observations
+
+    def recognize_wechat_search_fallback(
+            self, image_data: bytes) -> tuple[int, int, list[list[dict[str, Any]]]]:
+        """Re-read only the candidate WeChat header with two English-only Vision ROIs."""
+        try:
+            completed = subprocess.run(
+                [str(self.executable), "--wechat-search-fallback"], input=image_data,
+                check=False, capture_output=True, timeout=WECHAT_SEARCH_FALLBACK_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            raise VisualRouteError("local_vision_ocr_fallback_timeout") from None
+        except OSError:
+            raise VisualRouteError("local_vision_ocr_fallback_execution_failed") from None
+        if completed.returncode != 0:
+            raise VisualRouteError(self._helper_failure_reason(completed.stderr))
+        try:
+            payload = json.loads(completed.stdout)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            raise VisualRouteError("local_vision_ocr_result_invalid") from None
+        width = payload.get("image_width") if isinstance(payload, dict) else None
+        height = payload.get("image_height") if isinstance(payload, dict) else None
+        passes = payload.get("passes") if isinstance(payload, dict) else None
+        if (isinstance(width, bool) or not isinstance(width, int) or width <= 0
+                or isinstance(height, bool) or not isinstance(height, int) or height <= 0
+                or not isinstance(passes, list) or len(passes) != 2
+                or any(not isinstance(item, dict) or not isinstance(item.get("observations"), list)
+                       for item in passes)):
+            raise VisualRouteError("local_vision_ocr_result_invalid")
+        return width, height, [item["observations"] for item in passes]
 
     def grayscale_crop(self, image_data: bytes, region: dict[str, Any],
                        surface: dict[str, Any]) -> tuple[int, int, bytes]:
@@ -618,7 +686,7 @@ def visual_field_region(observations: list[dict[str, Any]], labels: tuple[str, .
         raise VisualRouteError("visual_search_label_ambiguous")
     anchor = candidates[0]
     confidence = float(anchor["confidence"])
-    if confidence < 0.82:
+    if confidence < VISUAL_LABEL_MIN_CONFIDENCE:
         raise VisualRouteError("visual_search_label_low_confidence")
     x, y, width, height = visual_observation_bounds(anchor) or (0, 0, 0, 0)
     if y + height / 2 > 0.45 or x + width / 2 > 0.65:
@@ -631,6 +699,151 @@ def visual_field_region(observations: list[dict[str, Any]], labels: tuple[str, .
         "height": min(1.0, y + height + vertical_padding) - max(0.0, y - vertical_padding),
     }
     return {"anchor": anchor, "region": region, "label_keys": normalized_labels}
+
+
+def visual_label_geometry_agrees(first: dict[str, Any], second: dict[str, Any]) -> bool:
+    first_bounds = visual_observation_bounds(first)
+    second_bounds = visual_observation_bounds(second)
+    if first_bounds is None or second_bounds is None:
+        return False
+    x1, y1, w1, h1 = first_bounds
+    x2, y2, w2, h2 = second_bounds
+    intersection_width = max(0.0, min(x1 + w1, x2 + w2) - max(x1, x2))
+    intersection_height = max(0.0, min(y1 + h1, y2 + h2) - max(y1, y2))
+    intersection = intersection_width * intersection_height
+    union = w1 * h1 + w2 * h2 - intersection
+    if union <= 0 or intersection / union < 0.5:
+        return False
+    center_x_delta = abs((x1 + w1 / 2) - (x2 + w2 / 2))
+    center_y_delta = abs((y1 + h1 / 2) - (y2 + h2 / 2))
+    return (center_x_delta <= max(0.003, min(w1, w2) * 0.35)
+            and center_y_delta <= max(0.003, min(h1, h2) * 0.35))
+
+
+def is_exact_visual_label(observation: Any, normalized_labels: set[str]) -> bool:
+    return (isinstance(observation, dict) and isinstance(observation.get("text"), str)
+            and normalize_visual_text(observation["text"]) in normalized_labels)
+
+
+def verified_wechat_search_fallback(
+        primary_observations: list[dict[str, Any]],
+        fallback_passes: list[list[dict[str, Any]]],
+        labels: tuple[str, ...]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Accept an exact label repeated across both ROI passes at matching geometry."""
+    normalized_labels = {normalize_visual_text(label) for label in labels if normalize_visual_text(label)}
+    primary = [item for item in primary_observations if is_exact_visual_label(item, normalized_labels)]
+    if len(primary) > 1:
+        raise VisualRouteError(
+            "visual_search_label_ambiguous",
+            failure_detail=visual_failure_detail(
+                "wechat_full_frame_consistency", "candidate_count_multiple"),
+        )
+    if primary:
+        primary_bounds = visual_observation_bounds(primary[0])
+        if primary_bounds is None:
+            raise VisualRouteError(
+                "visual_search_label_fallback_unverified",
+                failure_detail=visual_failure_detail(
+                    "wechat_full_frame_consistency", "full_frame_unexpected"),
+            )
+        primary_x, primary_y, primary_width, primary_height = primary_bounds
+        if (primary_y + primary_height / 2 > 0.45
+                or primary_x + primary_width / 2 > 0.65
+                or float(primary[0]["confidence"]) >= VISUAL_LABEL_MIN_CONFIDENCE):
+            raise VisualRouteError(
+                "visual_search_label_fallback_unverified",
+                failure_detail=visual_failure_detail(
+                    "wechat_full_frame_consistency", "full_frame_unexpected"),
+            )
+    if len(fallback_passes) != 2:
+        raise VisualRouteError(
+            "visual_search_label_fallback_unverified",
+            failure_detail=visual_failure_detail(
+                "wechat_roi_agreement", "observation_invalid"),
+        )
+
+    agreed_candidates: list[dict[str, Any]] = []
+    for pass_index, observations in enumerate(fallback_passes):
+        pass_stage = "wechat_roi_first" if pass_index == 0 else "wechat_roi_second"
+        if not isinstance(observations, list) or any(
+                visual_observation_bounds(item) is None for item in observations):
+            raise VisualRouteError(
+                "visual_search_label_fallback_unverified",
+                failure_detail=visual_failure_detail(pass_stage, "observation_invalid"),
+            )
+        candidates = [item for item in observations if is_exact_visual_label(item, normalized_labels)]
+        if len(candidates) > 1:
+            raise VisualRouteError(
+                "visual_search_label_ambiguous",
+                failure_detail=visual_failure_detail(pass_stage, "candidate_count_multiple"),
+            )
+        if not candidates:
+            raise VisualRouteError(
+                "visual_search_label_fallback_unverified",
+                failure_detail=visual_failure_detail(pass_stage, "candidate_count_zero"),
+            )
+        if float(candidates[0]["confidence"]) < VISUAL_LABEL_MIN_CONFIDENCE:
+            raise VisualRouteError(
+                "visual_search_label_low_confidence",
+                failure_detail=visual_failure_detail(pass_stage, "candidate_low_confidence"),
+            )
+        try:
+            fallback_field = visual_field_region(observations, labels)
+        except VisualRouteError as error:
+            cause = ("full_frame_unexpected" if str(error) == "visual_search_label_outside_expected_header"
+                     else "observation_invalid")
+            raise VisualRouteError(
+                str(error), failure_detail=visual_failure_detail("wechat_roi_agreement", cause),
+            ) from None
+        if not visual_field_is_empty(observations, fallback_field):
+            raise VisualRouteError(
+                "visual_search_field_not_proven_empty",
+                failure_detail=visual_failure_detail(
+                    "visual_field_empty_check", "field_empty_unproven"),
+            )
+        agreed_candidates.append(candidates[0])
+
+    if (not visual_label_geometry_agrees(agreed_candidates[0], agreed_candidates[1])
+            or (primary and not visual_label_geometry_agrees(primary[0], agreed_candidates[0]))):
+        raise VisualRouteError(
+            "visual_search_label_geometry_disagrees",
+            failure_detail=visual_failure_detail("wechat_roi_agreement", "geometry_disagrees"),
+        )
+    supporting_observations = [
+        item for observations in fallback_passes for item in observations
+        if not is_exact_visual_label(item, normalized_labels)
+    ]
+    return agreed_candidates[0], supporting_observations
+
+
+def observations_with_wechat_search_fallback(
+        observations: list[dict[str, Any]], labels: tuple[str, ...], app_name: str,
+        image_data: bytes, ocr_engine: LocalVisionOCR,
+        expected_dimensions: tuple[int, int], *,
+        allow_zero_candidate: bool = False) -> list[dict[str, Any]]:
+    if app_name != "WeChat":
+        return observations
+    normalized_labels = {normalize_visual_text(label) for label in labels if normalize_visual_text(label)}
+    candidates = [item for item in observations if is_exact_visual_label(item, normalized_labels)]
+    if len(candidates) > 1:
+        return observations
+    if not candidates and not allow_zero_candidate:
+        return observations
+    if candidates and float(candidates[0]["confidence"]) >= VISUAL_LABEL_MIN_CONFIDENCE:
+        return observations
+    image_width, image_height, fallback_passes = ocr_engine.recognize_wechat_search_fallback(image_data)
+    if ((image_width, image_height) != expected_dimensions
+            or len(fallback_passes) != 2):
+        raise VisualRouteError(
+            "visual_search_label_fallback_unverified",
+            failure_detail=visual_failure_detail(
+                "wechat_roi_agreement", "observation_invalid"),
+        )
+    accepted, supporting_observations = verified_wechat_search_fallback(
+        observations, fallback_passes, labels)
+    accepted = {**accepted, "_fallback_verified": True}
+    return ([item for item in observations if not candidates or item is not candidates[0]]
+            + [accepted] + supporting_observations)
 
 
 def observations_in_visual_field(observations: list[dict[str, Any]], field: dict[str, Any]) -> list[dict[str, Any]]:
@@ -651,7 +864,7 @@ def visual_placeholder_detected(observations: list[dict[str, Any]], field: dict[
     if not within or not isinstance(anchor, dict):
         return False
     anchor_bounds = visual_observation_bounds(anchor)
-    if anchor_bounds is None or float(anchor["confidence"]) < 0.82:
+    if anchor_bounds is None or float(anchor["confidence"]) < VISUAL_LABEL_MIN_CONFIDENCE:
         return False
     anchor_x, anchor_y, anchor_width, anchor_height = anchor_bounds
     anchor_text = normalize_visual_text(anchor["text"])
@@ -659,7 +872,7 @@ def visual_placeholder_detected(observations: list[dict[str, Any]], field: dict[
         return False
     for item in within:
         bounds = visual_observation_bounds(item)
-        if (float(item["confidence"]) < 0.82
+        if (float(item["confidence"]) < VISUAL_LABEL_MIN_CONFIDENCE
                 or normalize_visual_text(item["text"]) != anchor_text or bounds is None):
             continue
         if all(abs(actual - expected) <= max(0.002, size * 0.04)
@@ -679,7 +892,7 @@ def visual_field_is_empty(observations: list[dict[str, Any]], field: dict[str, A
     if not isinstance(anchor, dict):
         return False
     anchor_bounds = visual_observation_bounds(anchor)
-    if anchor_bounds is None or float(anchor["confidence"]) < 0.82:
+    if anchor_bounds is None or float(anchor["confidence"]) < VISUAL_LABEL_MIN_CONFIDENCE:
         return False
     anchor_x, anchor_y, anchor_width, anchor_height = anchor_bounds
     anchor_text = normalize_visual_text(anchor["text"])
@@ -702,7 +915,8 @@ def visual_field_is_empty(observations: list[dict[str, Any]], field: dict[str, A
     # any other OCR text, or missing OCR evidence, keeps the field unverified.
     for item in within:
         item_text = normalize_visual_text(item["text"])
-        if (float(item["confidence"]) < 0.82 or not item_text or item_text not in anchor_text):
+        if (float(item["confidence"]) < VISUAL_LABEL_MIN_CONFIDENCE
+                or not item_text or item_text not in anchor_text):
             return False
         x, y, width, height = visual_observation_bounds(item) or (0, 0, 0, 0)
         tolerance_x = max(0.002, anchor_width * 0.04)
@@ -731,12 +945,17 @@ def visual_focus_click_point(observation: dict[str, Any], field: dict[str, Any],
     region = field["region"]
     focus_x = x + width * 0.5 if inside_text else x + width + max(0.004, height * 0.25)
     focus_y = y + height / 2
-    if (focus_x >= region["x"] + region["width"] or focus_y < region["y"]
-            or focus_y >= region["y"] + region["height"]):
+    if (focus_x < region["x"] or focus_x >= region["x"] + region["width"]
+            or focus_y < region["y"] or focus_y >= region["y"] + region["height"]):
         raise VisualRouteError("visual_focus_point_outside_search_region")
-    return (min(surface["width"] - 1, max(0, int(focus_x * surface["width"]))),
-            min(surface["height"] - 1, max(0, int(focus_y * surface["height"]))),
-            (focus_x, focus_y))
+    click_x = min(surface["width"] - 1, max(0, int(focus_x * surface["width"])))
+    click_y = min(surface["height"] - 1, max(0, int(focus_y * surface["height"])))
+    if (click_x < region["x"] * surface["width"]
+            or click_x >= (region["x"] + region["width"]) * surface["width"]
+            or click_y < region["y"] * surface["height"]
+            or click_y >= (region["y"] + region["height"]) * surface["height"]):
+        raise VisualRouteError("visual_focus_point_outside_search_region")
+    return click_x, click_y, (focus_x, focus_y)
 
 
 def crop_pixel_dimensions(field: dict[str, Any], surface: dict[str, Any]) -> tuple[int, int, int, int]:
@@ -1030,8 +1249,13 @@ def run_visual_route(mcp: MCPClient, args: argparse.Namespace, app: dict[str, An
             screenshot_status["tool_call_count"] = screenshot_calls
         return result, exit_status, screenshot_calls
 
-    def stop(reason: str, *, manual_cleanup: bool = False) -> tuple[dict[str, Any], int, int]:
+    def stop(reason: str, *, manual_cleanup: bool = False,
+             failure_detail: dict[str, Any] | None = None) -> tuple[dict[str, Any], int, int]:
         result["failure_reason"] = reason
+        if isinstance(failure_detail, dict):
+            detail = visual_failure_detail(failure_detail.get("stage"), failure_detail.get("cause"))
+            if detail is not None:
+                result["failure_detail"] = detail
         result["overall"] = "failed" if input_started else "not_tested"
         result["input_route"]["status"] = "incomplete" if input_started else "not_run"
         if manual_cleanup or (marker_attempted and not cleanup_verified):
@@ -1048,7 +1272,9 @@ def run_visual_route(mcp: MCPClient, args: argparse.Namespace, app: dict[str, An
             raise VisualRouteError("foreground_or_desktop_state_changed")
 
     def decode_frame(metadata: dict[str, Any], blocks: list[dict[str, Any]],
-                     expected: dict[str, Any] | None = None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+                     expected: dict[str, Any] | None = None, *,
+                     allow_zero_candidate: bool = False
+                     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         surface = computer_use_surface(metadata, bundle_id, original_front_app_name, args.baseline_pixels,
                                        expected, selected_window_id)
         image_data = image_bytes_from_blocks(blocks)
@@ -1059,6 +1285,10 @@ def run_visual_route(mcp: MCPClient, args: argparse.Namespace, app: dict[str, An
         for observation in observations:
             if visual_observation_bounds(observation) is None:
                 raise VisualRouteError("visual_ocr_observation_invalid")
+        observations = observations_with_wechat_search_fallback(
+            observations, app["labels"], app["name"], image_data, ocr_engine,
+            (surface["width"], surface["height"]),
+            allow_zero_candidate=allow_zero_candidate)
         verify_host()
         return surface, observations
 
@@ -1160,7 +1390,8 @@ def run_visual_route(mcp: MCPClient, args: argparse.Namespace, app: dict[str, An
                 result["statuses"]["screenshot"] = point(
                     "captured", reason="window_id_not_in_observed_screenshot", count=screenshot_calls)
                 return stop("window_id_not_in_observed_screenshot")
-        surface, observations = decode_frame(capture_metadata, capture_blocks)
+        surface, observations = decode_frame(
+            capture_metadata, capture_blocks, allow_zero_candidate=True)
         if selected_window_id is None:
             if requested_window_id is not None:
                 selected_window_id = requested_window_id
@@ -1169,7 +1400,8 @@ def run_visual_route(mcp: MCPClient, args: argparse.Namespace, app: dict[str, An
                     reason = pinned_error or "computer_use_capture_failed"
                     result["statuses"]["screenshot"] = point("unavailable", reason=reason, count=screenshot_calls)
                     return stop(reason)
-                pinned_surface, observations = decode_frame(pinned_metadata, pinned_blocks, surface)
+                pinned_surface, observations = decode_frame(
+                    pinned_metadata, pinned_blocks, surface, allow_zero_candidate=True)
                 surface = pinned_surface
                 capture_metadata, capture_blocks = pinned_metadata, pinned_blocks
         if selected_window_id is None:
@@ -1186,17 +1418,24 @@ def run_visual_route(mcp: MCPClient, args: argparse.Namespace, app: dict[str, An
             result["statuses"]["click"] = point("not_tested", reason=str(error))
             result["statuses"]["type"] = point("not_tested", reason=str(error))
             result["statuses"]["readback"] = point("not_tested", reason=str(error))
-            return stop(str(error))
+            detail = (error.failure_detail
+                      or primary_wechat_failure_detail(str(error), app["name"]))
+            return stop(str(error), failure_detail=detail)
         if not visual_field_is_empty(observations, field):
             reason = "visual_search_field_not_proven_empty"
             result["search_field"] = {"status": "not_tested", "reason": reason, "ax_field_lookup_used": False}
             result["statuses"]["click"] = point("not_tested", reason=reason)
             result["statuses"]["type"] = point("not_tested", reason=reason)
             result["statuses"]["readback"] = point("not_tested", reason=reason)
-            return stop(reason)
+            detail = (visual_failure_detail("visual_field_empty_check", "field_empty_unproven")
+                      if app["name"] == "WeChat" else None)
+            return stop(reason, failure_detail=detail)
         result["search_field"] = {
             "status": "verified_unique_visual_label", "ax_field_lookup_used": False,
             "label_confidence": round(float(field["anchor"]["confidence"]), 3),
+            "label_recognition_method": (
+                "wechat_english_roi_geometry_agreement"
+                if field["anchor"].get("_fallback_verified") is True else "primary_full_frame"),
             "empty_before_input": True, "empty_state_source": "positive_visual_placeholder_ocr",
         }
         before_focus_pixels = ocr_engine.grayscale_crop(initial_image, field["region"], surface)
@@ -1347,6 +1586,8 @@ def run_visual_route(mcp: MCPClient, args: argparse.Namespace, app: dict[str, An
     except VisualRouteError as error:
         reason = str(error)
         result["failure_reason"] = reason
+        if error.failure_detail is not None:
+            result["failure_detail"] = error.failure_detail
         result["overall"] = "failed" if input_started else "not_tested"
         result["input_route"]["status"] = "incomplete" if input_started else "not_run"
         if marker_attempted and not cleanup_verified:

@@ -47,6 +47,8 @@ class VisualRunStub:
         self.last_error_details: dict | None = None
         self.pinned_window_id: int | None = None
         self.marker: str | None = None
+        self.fallback_ocr_calls = 0
+        self.fallback_ocr_inputs: list[bytes] = []
 
     def request(self, _method: str, _params: dict) -> dict:
         return {}
@@ -166,6 +168,11 @@ class FakeVisualOCR:
         else:
             observations = [placeholder]
         return 1000, 800, observations
+
+    def recognize_wechat_search_fallback(self, image_data: bytes):
+        self.stub.fallback_ocr_calls += 1
+        self.stub.fallback_ocr_inputs.append(image_data)
+        return 1000, 800, [[], []]
 
     def grayscale_crop(self, image_data: bytes, region: dict, surface: dict):
         frame_number = int(image_data.decode().rsplit("-", 1)[1])
@@ -344,6 +351,40 @@ class FakeVisualAXOCR:
 
 
 class AppCompatibilityContractTests(unittest.TestCase):
+    def test_visual_failure_detail_accepts_only_fixed_safe_enums(self) -> None:
+        self.assertEqual(harness.visual_failure_detail(
+            "wechat_roi_first", "candidate_count_zero"), {
+                "stage": "wechat_roi_first", "cause": "candidate_count_zero",
+            })
+        for stage, cause in (
+            ("private chat title", "candidate_count_zero"),
+            ("wechat_roi_first", "Search was found"),
+            (["wechat_roi_first"], "candidate_count_zero"),
+        ):
+            self.assertIsNone(harness.visual_failure_detail(stage, cause))
+        rejected = harness.VisualRouteError(
+            "legacy_safe_reason",
+            failure_detail={"stage": "private chat title", "cause": "private OCR text"},
+        )
+        self.assertEqual(str(rejected), "legacy_safe_reason")
+        self.assertIsNone(rejected.failure_detail)
+
+    def test_real_app_harness_is_opt_in_by_default(self) -> None:
+        argv = ["compatibility.py", "wechat", "--window-state", "visible"]
+        with (patch.object(harness.sys, "argv", argv),
+              patch.dict("os.environ") as environment,
+              patch.object(harness, "run", side_effect=AssertionError("real app route must not run")) as run,
+              patch.object(harness, "MCPClient") as mcp_client,
+              patch.object(harness, "LocalVisionOCR") as ocr,
+              contextlib.redirect_stdout(io.StringIO()) as output):
+            environment.pop("MACCONTROL_RUN_APP_COMPATIBILITY", None)
+            self.assertEqual(harness.main(), 0)
+        self.assertIn("SKIP", output.getvalue())
+        self.assertIn("no real app was inspected", output.getvalue())
+        run.assert_not_called()
+        mcp_client.assert_not_called()
+        ocr.assert_not_called()
+
     class MCPStub:
         def __init__(self, results: dict[str, dict]) -> None:
             self.results = results
@@ -390,6 +431,47 @@ class AppCompatibilityContractTests(unittest.TestCase):
         with patch.object(harness.subprocess, "run", side_effect=timeout_after_asserting_bound):
             with self.assertRaisesRegex(harness.VisualRouteError, "local_vision_ocr_timeout"):
                 engine.recognize(b"synthetic")
+
+    def test_wechat_fallback_ocr_has_a_shorter_single_process_timeout(self) -> None:
+        engine = harness.LocalVisionOCR.__new__(harness.LocalVisionOCR)
+        engine.executable = Path("/private/tmp/unused-visual-ocr")
+        output = json.dumps({
+            "image_width": 1000, "image_height": 800,
+            "passes": [{"observations": []}, {"observations": []}],
+        }).encode()
+        completed = SimpleNamespace(returncode=0, stdout=output, stderr=b"")
+        with patch.object(harness.subprocess, "run", return_value=completed) as run:
+            self.assertEqual(engine.recognize_wechat_search_fallback(b"synthetic"),
+                             (1000, 800, [[], []]))
+        self.assertEqual(run.call_args.args[0][-1], "--wechat-search-fallback")
+        self.assertEqual(run.call_args.kwargs["timeout"], 30)
+        def timeout_after_asserting_bound(*_args, **kwargs):
+            self.assertEqual(kwargs["timeout"], 30)
+            raise harness.subprocess.TimeoutExpired("wechat-ocr", 30)
+
+        with patch.object(harness.subprocess, "run", side_effect=timeout_after_asserting_bound):
+            with self.assertRaisesRegex(harness.VisualRouteError,
+                                        "local_vision_ocr_fallback_timeout"):
+                engine.recognize_wechat_search_fallback(b"synthetic")
+        malformed = SimpleNamespace(returncode=0, stdout=json.dumps({
+            "image_width": 1000, "image_height": 800, "passes": [{"observations": []}],
+        }).encode(), stderr=b"")
+        with patch.object(harness.subprocess, "run", return_value=malformed):
+            with self.assertRaisesRegex(harness.VisualRouteError, "local_vision_ocr_result_invalid"):
+                engine.recognize_wechat_search_fallback(b"synthetic")
+
+    def test_wechat_fallback_vision_request_is_english_only_and_roi_scoped(self) -> None:
+        source = (Path(__file__).resolve().parent / "fixtures" / "VisualOCR.swift").read_text()
+        fallback = source.split("private static func wechatSearchFallback", 1)[1].split(
+            "private static func grayscaleCrop", 1)[0]
+        self.assertIn('recognitionLanguages = ["en-US"]', fallback)
+        self.assertIn("usesLanguageCorrection = false", fallback)
+        self.assertIn("automaticallyDetectsLanguage = false", fallback)
+        self.assertEqual(fallback.count("CGRect(x:"), 2)
+        self.assertIn("CGRect(x: 0, y: 0.45, width: 0.76, height: 0.55)", fallback)
+        self.assertIn("CGRect(x: 0, y: 0.48, width: 0.72, height: 0.52)", fallback)
+        self.assertIn("VNImageRectForNormalizedRectUsingRegionOfInterest", fallback)
+        self.assertNotIn("mac_ax_action", fallback)
 
     def test_real_app_search_labels_are_specific(self) -> None:
         self.assertIn("搜尋聊天和訊息", harness.APPS["line"]["labels"])
@@ -564,7 +646,9 @@ class AppCompatibilityContractTests(unittest.TestCase):
                      wait_after_ms: int | None = None,
                      diagnose_focus: bool = False,
                      focus_position: str = "click",
-                     placeholder_hidden_after_click: bool = False):
+                     placeholder_hidden_after_click: bool = False,
+                     region_override: dict | None = None,
+                     ocr_factory=FakeVisualOCR):
             stub = VisualRunStub(initial_state, focus_visible=focus_visible,
                                  selection_visible=selection_visible, window_mode=window_mode,
                                  screenshot_front_app=screenshot_front_app, app_name=app_name,
@@ -578,10 +662,21 @@ class AppCompatibilityContractTests(unittest.TestCase):
                 window_id=window_id, click_method=click_method, wait_after_ms=wait_after_ms,
                 diagnose_focus=diagnose_focus,
             )
+            field_region_patch = contextlib.nullcontext()
+            if region_override is not None:
+                original_field_region = harness.visual_field_region
+
+                def field_region_with_override(observations, labels):
+                    field = original_field_region(observations, labels)
+                    return {**field, "region": dict(region_override)}
+
+                field_region_patch = patch.object(
+                    harness, "visual_field_region", side_effect=field_region_with_override)
             with (patch.object(harness, "exact_app_version", return_value="4.2.1"),
                   patch.object(harness.subprocess, "run", return_value=SimpleNamespace(stdout="26.0")),
                   patch.object(harness, "MCPClient", return_value=stub),
-                  patch.object(harness, "LocalVisionOCR", side_effect=lambda: FakeVisualOCR(stub))):
+                  patch.object(harness, "LocalVisionOCR", side_effect=lambda: ocr_factory(stub)),
+                  field_region_patch):
                 result, exit_status = harness.run(args)
             return result, exit_status, stub
 
@@ -625,10 +720,327 @@ class AppCompatibilityContractTests(unittest.TestCase):
         self.assertTrue(result["visual_evidence"]["focus_verified_before_cleanup"])
         self.assertTrue(result["visual_evidence"]["marker_selection_verified_before_backspace"])
 
+        class BoundaryMarkerOCR(FakeVisualOCR):
+            def recognize(self, image_data: bytes):
+                width, height, observations = super().recognize(image_data)
+                frame_number = int(image_data.decode().rsplit("-", 1)[1])
+                if 3 <= frame_number <= 5:
+                    for observation in observations:
+                        if observation["text"] == self.stub.marker:
+                            observation.update({"x": 0.10, "y": 0.075,
+                                                "width": 0.05, "height": 0.02})
+                return width, height, observations
+
+        cleanup_region = {"x": 0.14, "y": 0.06, "width": 0.10, "height": 0.04}
+        outside_cleanup_point, outside_cleanup_status, outside_cleanup_stub = run_case(
+            "empty", region_override=cleanup_region, ocr_factory=BoundaryMarkerOCR)
+        self.assertEqual(outside_cleanup_status, 1)
+        self.assertEqual(outside_cleanup_point["failure_reason"],
+                         "visual_focus_point_outside_search_region")
+        self.assertTrue(outside_cleanup_point["manual_cleanup_required"])
+        self.assertEqual(outside_cleanup_point["input_counts"]["click"], 1)
+        outside_cleanup_actions = [args for name, args in outside_cleanup_stub.calls
+                                   if name == "mac_computer_use"]
+        self.assertEqual([item["action"] for item in outside_cleanup_actions],
+                         ["screenshot", "click", "type"])
+        click = next(item for item in outside_cleanup_actions if item["action"] == "click")
+        self.assertGreaterEqual(click["x"], math.floor(cleanup_region["x"] * 1000))
+        self.assertLess(click["x"], math.ceil((cleanup_region["x"] + cleanup_region["width"]) * 1000))
+        self.assertGreaterEqual(click["y"], math.floor(cleanup_region["y"] * 800))
+        self.assertLess(click["y"], math.ceil((cleanup_region["y"] + cleanup_region["height"]) * 800))
+
+        class FractionalBoundaryOCR(FakeVisualOCR):
+            def recognize(self, image_data: bytes):
+                width, height, observations = super().recognize(image_data)
+                frame_number = int(image_data.decode().rsplit("-", 1)[1])
+                if 3 <= frame_number <= 5:
+                    for observation in observations:
+                        if observation["text"] == self.stub.marker:
+                            observation.update({"x": 0.13, "y": 0.075,
+                                                "width": 0.02182, "height": 0.02})
+                return width, height, observations
+
+        fractional_region = {"x": 0.1409, "y": 0.06, "width": 0.10, "height": 0.04}
+        fractional_cleanup, fractional_cleanup_status, fractional_cleanup_stub = run_case(
+            "empty", region_override=fractional_region, ocr_factory=FractionalBoundaryOCR)
+        self.assertEqual(fractional_cleanup_status, 1)
+        self.assertEqual(fractional_cleanup["failure_reason"],
+                         "visual_focus_point_outside_search_region")
+        self.assertEqual(fractional_cleanup["input_counts"]["click"], 1)
+        fractional_cleanup_actions = [args for name, args in fractional_cleanup_stub.calls
+                                      if name == "mac_computer_use"]
+        self.assertEqual([item["action"] for item in fractional_cleanup_actions],
+                         ["screenshot", "click", "type"])
+
+        field = {"region": {"x": 0.14, "y": 0.05, "width": 0.10, "height": 0.10}}
+        surface = {"width": 1000, "height": 800}
+        outside_observations = {
+            "left": {"x": 0.10, "y": 0.075, "width": 0.05, "height": 0.02},
+            "right": {"x": 0.21, "y": 0.075, "width": 0.07, "height": 0.02},
+            "top": {"x": 0.16, "y": 0.03, "width": 0.04, "height": 0.03},
+            "bottom": {"x": 0.16, "y": 0.14, "width": 0.04, "height": 0.04},
+        }
+        for edge, bounds in outside_observations.items():
+            with self.subTest(edge=edge), self.assertRaisesRegex(
+                    harness.VisualRouteError, "visual_focus_point_outside_search_region"):
+                harness.visual_focus_click_point(
+                    {"text": "marker", "confidence": 0.99, **bounds},
+                    field, surface, inside_text=True)
+
+        legal = harness.visual_focus_click_point({
+            "text": "marker", "confidence": 0.99,
+            "x": 0.16, "y": 0.075, "width": 0.04, "height": 0.02,
+        }, field, surface, inside_text=True)
+        self.assertEqual(legal[:2], (180, 68))
+        self.assertAlmostEqual(legal[2][0], 0.18)
+        self.assertAlmostEqual(legal[2][1], 0.085)
+
+        fractional_field = {
+            "region": {"x": 0.1409, "y": 0.1009, "width": 0.10, "height": 0.10},
+        }
+        fractional_surface = {"width": 1000, "height": 1000}
+        fractional_outside_points = {
+            "left_rounds_outside": {
+                "x": 0.13, "y": 0.14, "width": 0.02182, "height": 0.02,
+            },
+            "top_rounds_outside": {
+                "x": 0.16, "y": 0.09, "width": 0.04, "height": 0.02182,
+            },
+        }
+        for edge, bounds in fractional_outside_points.items():
+            with self.subTest(pixel_edge=edge), self.assertRaisesRegex(
+                    harness.VisualRouteError, "visual_focus_point_outside_search_region"):
+                harness.visual_focus_click_point(
+                    {"text": "marker", "confidence": 0.99, **bounds},
+                    fractional_field, fractional_surface, inside_text=True)
+
+        fractional_legal = harness.visual_focus_click_point({
+            "text": "marker", "confidence": 0.99,
+            "x": 0.13, "y": 0.09, "width": 0.0238, "height": 0.0238,
+        }, fractional_field, fractional_surface, inside_text=True)
+        self.assertEqual(fractional_legal[:2], (141, 101))
+
+        class LowConfidenceOCR(FakeVisualOCR):
+            def __init__(self, stub, fallback_passes, *, primary_ambiguous=False,
+                         primary_missing=False, primary_query=False,
+                         post_click_missing=False, primary_x=0.10, weak_app_name="wechat"):
+                super().__init__(stub)
+                self.fallback_passes = fallback_passes
+                self.primary_ambiguous = primary_ambiguous
+                self.primary_missing = primary_missing
+                self.primary_query = primary_query
+                self.post_click_missing = post_click_missing
+                self.primary_x = primary_x
+                self.weak_app_name = weak_app_name
+
+            def recognize(self, image_data: bytes):
+                width, height, observations = super().recognize(image_data)
+                frame_number = int(image_data.decode().rsplit("-", 1)[1])
+                if self.post_click_missing and frame_number == 2:
+                    return width, height, []
+                if self.stub.app_name == self.weak_app_name and frame_number == 1:
+                    if self.primary_missing:
+                        observations = ([{
+                            "text": "Existing query", "confidence": 0.99,
+                            "x": 0.11, "y": 0.075, "width": 0.11, "height": 0.02,
+                        }] if self.primary_query else [])
+                    elif observations:
+                        observations[0]["confidence"] = 0.61
+                        observations[0]["x"] = self.primary_x
+                        if self.primary_ambiguous:
+                            observations.append({**observations[0], "x": 0.31})
+                return width, height, observations
+
+            def recognize_wechat_search_fallback(self, image_data: bytes):
+                self.stub.fallback_ocr_calls += 1
+                self.stub.fallback_ocr_inputs.append(image_data)
+                return 1000, 800, self.fallback_passes
+
+        def weak_observation(confidence=0.94, *, x=0.10, y=0.075):
+            return {"text": "Search", "confidence": confidence,
+                    "x": x, "y": y, "width": 0.07, "height": 0.02}
+
+        accepted_passes = [[weak_observation()], [weak_observation(confidence=0.91)]]
+        accepted_fallback, accepted_fallback_status, accepted_fallback_stub = run_case(
+            "empty", ocr_factory=lambda stub: LowConfidenceOCR(stub, accepted_passes))
+        self.assertEqual(accepted_fallback_status, 0, accepted_fallback)
+        self.assertEqual(accepted_fallback["overall"], "passed")
+        self.assertEqual(accepted_fallback["search_field"]["label_recognition_method"],
+                         "wechat_english_roi_geometry_agreement")
+        self.assertEqual(accepted_fallback_stub.fallback_ocr_calls, 1)
+        self.assertEqual(accepted_fallback_stub.fallback_ocr_inputs, [b"visual-frame-1"])
+        self.assertEqual(accepted_fallback["input_counts"]["click"], 2)
+        self.assertEqual(accepted_fallback["input_counts"]["type"], 1)
+        self.assertEqual(accepted_fallback["input_counts"]["enter"], 0)
+        self.assertEqual(accepted_fallback["input_counts"]["send"], 0)
+        self.assertNotIn("failure_detail", accepted_fallback)
+        self.assertFalse({"mac_find", "mac_ui_tree", "mac_ax_action", "mac_mouse"}
+                         & {name for name, _ in accepted_fallback_stub.calls})
+
+        rejected_fallbacks = [
+            ("ambiguous", [[weak_observation(), weak_observation(x=0.30)], [weak_observation()]],
+             "visual_search_label_ambiguous", "wechat_roi_first", "candidate_count_multiple"),
+            ("low_confidence", [[weak_observation(0.81)], [weak_observation(0.94)]],
+             "visual_search_label_low_confidence", "wechat_roi_first", "candidate_low_confidence"),
+            ("geometry_disagrees", [[weak_observation()], [weak_observation(x=0.35)]],
+             "visual_search_label_geometry_disagrees", "wechat_roi_agreement", "geometry_disagrees"),
+            ("no_exact_label", [[{"text": "Searches", "confidence": 0.99,
+                                   "x": 0.10, "y": 0.075, "width": 0.08, "height": 0.02}],
+                                 [weak_observation()]],
+             "visual_search_label_fallback_unverified", "wechat_roi_first", "candidate_count_zero"),
+            ("nonempty_field_evidence", [[weak_observation(), {
+                "text": "Existing query", "confidence": 0.99,
+                "x": 0.11, "y": 0.075, "width": 0.11, "height": 0.02,
+            }], [weak_observation()]], "visual_search_field_not_proven_empty",
+             "visual_field_empty_check", "field_empty_unproven"),
+        ]
+        for name, fallback_passes, expected_reason, expected_stage, expected_cause in rejected_fallbacks:
+            with self.subTest(wechat_fallback=name):
+                rejected, rejected_status, rejected_stub = run_case(
+                    "empty", ocr_factory=lambda stub, passes=fallback_passes:
+                    LowConfidenceOCR(stub, passes))
+                self.assertEqual(rejected_status, 2, rejected)
+                self.assertEqual(rejected["failure_reason"], expected_reason)
+                self.assertEqual(rejected["failure_detail"], {
+                    "stage": expected_stage, "cause": expected_cause,
+                })
+                self.assertEqual(set(rejected["failure_detail"]), {"stage", "cause"})
+                serialized = json.dumps(rejected, ensure_ascii=False)
+                self.assertNotIn("Search", serialized)
+                self.assertNotIn("Existing query", serialized)
+                self.assertNotIn("0.075", serialized)
+                self.assertEqual(rejected["overall"], "not_tested")
+                self.assertTrue(all(value == 0 for value in rejected["input_counts"].values()))
+                actions = [args["action"] for call_name, args in rejected_stub.calls
+                           if call_name == "mac_computer_use"]
+                self.assertEqual(actions, ["screenshot"])
+                self.assertEqual(rejected_stub.fallback_ocr_calls, 1)
+
+        primary_ambiguous, primary_ambiguous_status, primary_ambiguous_stub = run_case(
+            "empty", ocr_factory=lambda stub: LowConfidenceOCR(
+                stub, accepted_passes, primary_ambiguous=True))
+        self.assertEqual(primary_ambiguous_status, 2)
+        self.assertEqual(primary_ambiguous["failure_reason"], "visual_search_label_ambiguous")
+        self.assertEqual(primary_ambiguous["failure_detail"], {
+            "stage": "wechat_full_frame_consistency", "cause": "candidate_count_multiple",
+        })
+        self.assertEqual(primary_ambiguous_stub.fallback_ocr_calls, 0)
+        self.assertTrue(all(value == 0 for value in primary_ambiguous["input_counts"].values()))
+        self.assertEqual([args["action"] for name, args in primary_ambiguous_stub.calls
+                          if name == "mac_computer_use"], ["screenshot"])
+
+        zero_candidate, zero_candidate_status, zero_candidate_stub = run_case(
+            "empty", ocr_factory=lambda stub: LowConfidenceOCR(
+                stub, accepted_passes, primary_missing=True))
+        self.assertEqual(zero_candidate_status, 0, zero_candidate)
+        self.assertEqual(zero_candidate["overall"], "passed")
+        self.assertEqual(zero_candidate["search_field"]["label_recognition_method"],
+                         "wechat_english_roi_geometry_agreement")
+        self.assertEqual(zero_candidate_stub.fallback_ocr_calls, 1)
+        self.assertEqual(zero_candidate_stub.fallback_ocr_inputs, [b"visual-frame-1"])
+        self.assertEqual(zero_candidate["input_counts"]["click"], 2)
+        self.assertEqual(zero_candidate["input_counts"]["type"], 1)
+        self.assertEqual(zero_candidate["input_counts"]["enter"], 0)
+        self.assertEqual(zero_candidate["input_counts"]["send"], 0)
+        self.assertNotIn("failure_detail", zero_candidate)
+        self.assertFalse({"mac_find", "mac_ui_tree", "mac_ax_action", "mac_mouse"}
+                         & {name for name, _ in zero_candidate_stub.calls})
+
+        post_click_zero_candidate, post_click_zero_candidate_status, post_click_zero_candidate_stub = run_case(
+            "empty", ocr_factory=lambda stub: LowConfidenceOCR(
+                stub, accepted_passes, primary_missing=True, post_click_missing=True))
+        self.assertEqual(post_click_zero_candidate_status, 1)
+        self.assertEqual(post_click_zero_candidate["failure_reason"],
+                         "visual_click_or_empty_state_not_confirmed")
+        self.assertEqual(post_click_zero_candidate_stub.fallback_ocr_calls, 1)
+        self.assertEqual(post_click_zero_candidate_stub.fallback_ocr_inputs, [b"visual-frame-1"])
+        self.assertEqual(post_click_zero_candidate["input_counts"]["click"], 1)
+        self.assertEqual(post_click_zero_candidate["input_counts"]["type"], 0)
+        self.assertEqual(post_click_zero_candidate["input_counts"]["enter"], 0)
+        self.assertEqual(post_click_zero_candidate["input_counts"]["send"], 0)
+        self.assertEqual([args["action"] for name, args in post_click_zero_candidate_stub.calls
+                          if name == "mac_computer_use"], ["screenshot", "click"])
+
+        zero_candidate_rejections = [
+            ("ambiguous", [[weak_observation(), weak_observation(x=0.30)], [weak_observation()]],
+             "visual_search_label_ambiguous", "wechat_roi_first", "candidate_count_multiple"),
+            ("low_confidence", [[weak_observation(0.81)], [weak_observation(0.94)]],
+             "visual_search_label_low_confidence", "wechat_roi_first", "candidate_low_confidence"),
+            ("geometry_disagrees", [[weak_observation()], [weak_observation(x=0.35)]],
+             "visual_search_label_geometry_disagrees", "wechat_roi_agreement", "geometry_disagrees"),
+            ("first_roi_missing_label", [[], [weak_observation()]],
+             "visual_search_label_fallback_unverified", "wechat_roi_first", "candidate_count_zero"),
+            ("second_roi_missing_label", [[weak_observation()], []],
+             "visual_search_label_fallback_unverified", "wechat_roi_second", "candidate_count_zero"),
+            ("second_roi_ambiguous", [[weak_observation()],
+                                       [weak_observation(), weak_observation(x=0.30)]],
+             "visual_search_label_ambiguous", "wechat_roi_second", "candidate_count_multiple"),
+            ("outside_header", [[weak_observation(x=0.75)], [weak_observation(x=0.75)]],
+             "visual_search_label_outside_expected_header", "wechat_roi_agreement", "full_frame_unexpected"),
+            ("nonempty_roi_evidence", [[weak_observation(), {
+                "text": "Existing query", "confidence": 0.99,
+                "x": 0.11, "y": 0.075, "width": 0.11, "height": 0.02,
+            }], [weak_observation()]], "visual_search_field_not_proven_empty",
+             "visual_field_empty_check", "field_empty_unproven"),
+        ]
+        for name, fallback_passes, expected_reason, expected_stage, expected_cause in zero_candidate_rejections:
+            with self.subTest(zero_candidate_fallback=name):
+                rejected, rejected_status, rejected_stub = run_case(
+                    "empty", ocr_factory=lambda stub, passes=fallback_passes:
+                    LowConfidenceOCR(stub, passes, primary_missing=True))
+                self.assertEqual(rejected_status, 2, rejected)
+                self.assertEqual(rejected["failure_reason"], expected_reason)
+                self.assertEqual(rejected["failure_detail"], {
+                    "stage": expected_stage, "cause": expected_cause,
+                })
+                self.assertTrue(all(value == 0 for value in rejected["input_counts"].values()))
+                self.assertEqual([args["action"] for call_name, args in rejected_stub.calls
+                                  if call_name == "mac_computer_use"], ["screenshot"])
+                self.assertEqual(rejected_stub.fallback_ocr_calls, 1)
+
+        unexpected_primary, unexpected_primary_status, unexpected_primary_stub = run_case(
+            "empty", ocr_factory=lambda stub: LowConfidenceOCR(
+                stub, accepted_passes, primary_x=0.75))
+        self.assertEqual(unexpected_primary_status, 2)
+        self.assertEqual(unexpected_primary["failure_reason"],
+                         "visual_search_label_fallback_unverified")
+        self.assertEqual(unexpected_primary["failure_detail"], {
+            "stage": "wechat_full_frame_consistency", "cause": "full_frame_unexpected",
+        })
+        self.assertTrue(all(value == 0 for value in unexpected_primary["input_counts"].values()))
+        self.assertEqual([args["action"] for name, args in unexpected_primary_stub.calls
+                          if name == "mac_computer_use"], ["screenshot"])
+
+        zero_candidate_with_global_query, zero_candidate_with_global_query_status, global_query_stub = run_case(
+            "empty", ocr_factory=lambda stub: LowConfidenceOCR(
+                stub, accepted_passes, primary_missing=True, primary_query=True))
+        self.assertEqual(zero_candidate_with_global_query_status, 2)
+        self.assertEqual(zero_candidate_with_global_query["failure_reason"],
+                         "visual_search_field_not_proven_empty")
+        self.assertEqual(zero_candidate_with_global_query["failure_detail"], {
+            "stage": "visual_field_empty_check", "cause": "field_empty_unproven",
+        })
+        self.assertTrue(all(value == 0
+                            for value in zero_candidate_with_global_query["input_counts"].values()))
+        self.assertEqual([args["action"] for name, args in global_query_stub.calls
+                          if name == "mac_computer_use"], ["screenshot"])
+
+        line_low_confidence, line_low_confidence_status, line_low_confidence_stub = run_case(
+            "empty", app_name="line", ocr_factory=lambda stub: LowConfidenceOCR(
+                stub, accepted_passes, weak_app_name="line"))
+        self.assertEqual(line_low_confidence_status, 2)
+        self.assertEqual(line_low_confidence["failure_reason"], "visual_search_label_low_confidence")
+        self.assertNotIn("failure_detail", line_low_confidence)
+        self.assertEqual(line_low_confidence_stub.fallback_ocr_calls, 0)
+        self.assertTrue(all(value == 0 for value in line_low_confidence["input_counts"].values()))
+        self.assertEqual([args["action"] for name, args in line_low_confidence_stub.calls
+                          if name == "mac_computer_use"], ["screenshot"])
+
         wrong_foreground, wrong_foreground_status, wrong_foreground_stub = run_case(
             "empty", screenshot_front_app="Finder")
         self.assertEqual(wrong_foreground_status, 2)
         self.assertEqual(wrong_foreground["failure_reason"], "visual_screenshot_foreground_unverified")
+        self.assertNotIn("failure_detail", wrong_foreground)
         self.assertEqual(wrong_foreground["input_counts"]["type"], 0)
         self.assertFalse(any(name == "mac_computer_use" and args.get("action") != "screenshot"
                              for name, args in wrong_foreground_stub.calls))
@@ -636,8 +1048,12 @@ class AppCompatibilityContractTests(unittest.TestCase):
         refused, refused_status, refused_stub = run_case("nonempty")
         self.assertEqual(refused_status, 2)
         self.assertEqual(refused["overall"], "not_tested")
-        self.assertEqual(refused["failure_reason"], "visual_search_label_not_visible")
+        self.assertEqual(refused["failure_reason"], "visual_search_label_fallback_unverified")
+        self.assertEqual(refused["failure_detail"], {
+            "stage": "wechat_roi_first", "cause": "candidate_count_zero",
+        })
         self.assertTrue(all(value == 0 for value in refused["input_counts"].values()))
+        self.assertEqual(refused_stub.fallback_ocr_calls, 1)
         self.assertFalse(any(name == "mac_computer_use" and args.get("action") != "screenshot"
                              for name, args in refused_stub.calls))
 
@@ -645,6 +1061,9 @@ class AppCompatibilityContractTests(unittest.TestCase):
             "placeholder_and_query")
         self.assertEqual(placeholder_and_query_status, 2)
         self.assertEqual(placeholder_and_query["failure_reason"], "visual_search_field_not_proven_empty")
+        self.assertEqual(placeholder_and_query["failure_detail"], {
+            "stage": "visual_field_empty_check", "cause": "field_empty_unproven",
+        })
         self.assertEqual(placeholder_and_query["input_counts"]["type"], 0)
         self.assertFalse(any(name == "mac_mouse" for name, _ in placeholder_and_query_stub.calls))
 
@@ -655,6 +1074,7 @@ class AppCompatibilityContractTests(unittest.TestCase):
         line_empty, line_empty_status, line_empty_stub = run_case("empty", app_name="line")
         self.assertEqual(line_empty_status, 0, line_empty)
         self.assertEqual(line_empty["overall"], "passed")
+        self.assertNotIn("failure_detail", line_empty)
         self.assertNotIn("搜尋聊天和訊息", json.dumps(line_empty))
         self.assertNotIn(line_empty_stub.marker, json.dumps(line_empty))
         line_clicks = [args for name, args in line_empty_stub.calls
@@ -679,6 +1099,8 @@ class AppCompatibilityContractTests(unittest.TestCase):
                     self.assertEqual(diagnostic["input_counts"]["send"], 0)
                     self.assertEqual(diagnostic["statuses"]["cleanup"]["status"], "not_tested")
                     self.assertEqual(diagnostic_stub.marker, None)
+                    if app_name == "wechat" and position == "anchor_leading":
+                        self.assertEqual(diagnostic_stub.fallback_ocr_calls, 0)
                     actions = [args["action"] for name, args in diagnostic_stub.calls
                                if name == "mac_computer_use"]
                     self.assertEqual(actions, ["screenshot", "click"])

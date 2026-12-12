@@ -1,0 +1,135 @@
+import Foundation
+
+@main
+struct CapabilityDiagnosticsTests {
+    private static var failures: [String] = []
+
+    static func main() {
+        let matching = report()
+        check("running MCP version is separate from unverified installed Helper version",
+              (matching["runtime"] as? [String: Any])?["version"] as? String == "0.19.0"
+                && (matching["installed_helper"] as? [String: Any])?["status"] as? String == "unknown"
+                && (matching["installed_helper"] as? [String: Any])?["version"] is NSNull
+                && (matching["installed_helper"] as? [String: Any])?["matches_runtime"] is NSNull
+                && (matching["installed_helper"] as? [String: Any])?["error_code"] as? String
+                    == "installed_helper_version_not_checked_without_prompt")
+
+        let permissions = matching["permissions"] as? [String: Any]
+        check("TCC preflight outcomes are represented as statuses",
+              permissions?["accessibility"] as? String == "granted"
+                && permissions?["screen_recording"] as? String == "not_granted")
+
+        let captures = matching["capture_methods"] as? [String: [String: Any]]
+        check("runtime loadability is separated from capture testing",
+              captures?["screen_capture_kit"]?["runtime_loadability"] as? String == "available"
+                && captures?["screen_capture_kit"]?["test_status"] as? String == "not_tested"
+                && captures?["skylight_window"]?["runtime_loadability"] as? String == "unavailable"
+                && captures?["skylight_window"]?["test_status"] as? String == "not_tested")
+
+        let bridges = matching["browser_bridges"] as? [String: [String: Any]]
+        check("server bridge code is distinct from unknown extension connectivity",
+              ["chrome", "firefox", "safari"].allSatisfy {
+                  bridges?[$0]?["server_component_status"] as? String == "included"
+                    && bridges?[$0]?["extension_connection_status"] as? String == "unknown"
+                    && bridges?[$0]?["in_memory_registration_evidence"] as? String == "unknown"
+                    && bridges?[$0]?["error_code"] as? String == "extension_connection_not_probed"
+              })
+
+        let evidenceReport = CapabilityDiagnostics.makeReport(
+            runtimeVersion: "0.19.0",
+            accessibilityGranted: true,
+            screenRecordingGranted: false,
+            screenCaptureKitLoadable: true,
+            skyLightCaptureLoadable: false,
+            browserBridgeEvidence: [
+                "chrome": .peerRegisteredUnverified,
+                "firefox": .noPeerRegistered,
+                "safari": .peerRegisteredUnverified
+            ])
+        let evidenceBridges = evidenceReport["browser_bridges"] as? [String: [String: Any]]
+        check("in-memory registration evidence is additive and never upgrades live connection status",
+              evidenceBridges?["chrome"]?["in_memory_registration_evidence"] as? String == "peer_registered_unverified"
+                && evidenceBridges?["firefox"]?["in_memory_registration_evidence"] as? String == "no_peer_registered"
+                && evidenceBridges?["safari"]?["in_memory_registration_evidence"] as? String == "unknown"
+                && ["chrome", "firefox", "safari"].allSatisfy {
+                    evidenceBridges?[$0]?["extension_connection_status"] as? String == "unknown"
+                })
+
+        check("client approval and app-specific verification stay unknown",
+              (matching["client_approval"] as? [String: Any])?["status"] as? String == "unknown"
+                && (matching["app_verifications"] as? [String: Any])?["status"] as? String == "unknown"
+                && (matching["app_verifications"] as? [String: Any])?["verified_count"] is NSNull)
+
+        let transitioningPhases: [CurtainPhase] = [.preparing, .releasing, .fault]
+        check("read-only status and diagnostics stay available during curtain transitions and faults",
+              transitioningPhases.allSatisfy { phase in
+                  ["mac_status", "mac_curtain_status", "mac_diagnostics"].allSatisfy {
+                      CurtainTransitionToolPolicy.allows($0, during: phase)
+                  } && !CurtainTransitionToolPolicy.allows("mac_screenshot", during: phase)
+              })
+
+        let invalidVersion = CapabilityDiagnostics.makeReport(
+            runtimeVersion: "/Users/private/MacControl.app",
+            accessibilityGranted: false,
+            screenRecordingGranted: false,
+            screenCaptureKitLoadable: false,
+            skyLightCaptureLoadable: false)
+        check("unrecognized runtime version text is omitted instead of echoed",
+              (invalidVersion["runtime"] as? [String: Any])?["version"] as? String == "unknown"
+                && !String(describing: invalidVersion).contains("/Users/private"))
+
+        let allowedKeys: Set<String> = ["schema_version", "runtime", "installed_helper", "permissions",
+                                        "browser_bridges", "capture_methods", "client_approval", "app_verifications"]
+        check("report top level has only the documented allowlisted fields",
+              Set(matching.keys) == allowedKeys)
+        check("report is JSON serializable", JSONSerialization.isValidJSONObject(matching))
+        check("browser evidence uses only fixed anonymous states",
+              JSONSerialization.isValidJSONObject(evidenceReport)
+                && !String(describing: evidenceReport).contains("/Users/")
+                && !String(describing: evidenceReport).contains("http"))
+
+        let ownerEvidence = BrowserBridgeRegistrationEvidence.fromOwnerSnapshot(
+            ownerAvailable: true, setupSucceeded: true, snapshotLockAcquired: true,
+            chromePeerRegistered: true, firefoxPeerRegistered: false)
+        check("owner snapshot reports registration without claiming liveness",
+              ownerEvidence["chrome"]?.rawValue == "peer_registered_unverified"
+                && ownerEvidence["firefox"]?.rawValue == "no_peer_registered"
+                && ownerEvidence["safari"]?.rawValue == "unknown")
+        let unavailableSnapshots = [
+            BrowserBridgeRegistrationEvidence.fromOwnerSnapshot(
+                ownerAvailable: false, setupSucceeded: true, snapshotLockAcquired: true,
+                chromePeerRegistered: true, firefoxPeerRegistered: true),
+            BrowserBridgeRegistrationEvidence.fromOwnerSnapshot(
+                ownerAvailable: true, setupSucceeded: false, snapshotLockAcquired: true,
+                chromePeerRegistered: true, firefoxPeerRegistered: true),
+            BrowserBridgeRegistrationEvidence.fromOwnerSnapshot(
+                ownerAvailable: true, setupSucceeded: true, snapshotLockAcquired: false,
+                chromePeerRegistered: true, firefoxPeerRegistered: true)
+        ]
+        check("proxy, setup failure, and lock contention all remain unknown",
+              unavailableSnapshots.allSatisfy { snapshot in
+                  ["chrome", "firefox", "safari"].allSatisfy { snapshot[$0]?.rawValue == "unknown" }
+              })
+
+        if failures.isEmpty {
+            print("CapabilityDiagnosticsTests: all checks passed")
+        } else {
+            for failure in failures { fputs("FAIL: \(failure)\n", stderr) }
+            exit(1)
+        }
+    }
+
+    private static func report() -> [String: Any] {
+        CapabilityDiagnostics.makeReport(
+            runtimeVersion: "0.19.0",
+            accessibilityGranted: true,
+            screenRecordingGranted: false,
+            screenCaptureKitLoadable: true,
+            skyLightCaptureLoadable: false)
+    }
+
+    private static func check(_ name: String, _ passed: Bool) {
+        if passed { print("ok   \(name)") }
+        else { failures.append(name) }
+    }
+}

@@ -86,6 +86,21 @@ private final class BrowserBridge {
         }
     }
 
+    /// Reports only this process's in-memory handshake registry. It never probes a socket or contacts an extension.
+    func diagnosticRegistrationEvidence() -> [String: BrowserBridgeRegistrationEvidence] {
+        // Handshake completion sends while holding this lock. Diagnostics must not wait behind that I/O.
+        guard lock.try() else {
+            return BrowserBridgeRegistrationEvidence.fromOwnerSnapshot(
+                ownerAvailable: false, setupSucceeded: false, snapshotLockAcquired: false,
+                chromePeerRegistered: false, firefoxPeerRegistered: false)
+        }
+        defer { lock.unlock() }
+        // Safari's poll count is protected by a separate condition lock, so no safe nonblocking snapshot is used.
+        return BrowserBridgeRegistrationEvidence.fromOwnerSnapshot(
+            ownerAvailable: !proxyOwnerActive, setupSucceeded: startupError == nil, snapshotLockAcquired: true,
+            chromePeerRegistered: peers["chrome"] != nil, firefoxPeerRegistered: peers["firefox"] != nil)
+    }
+
     private func hasSafariAppGroupEntitlement() -> Bool {
         guard let task = SecTaskCreateFromSelf(nil),
               let groups = SecTaskCopyValueForEntitlement(
@@ -390,6 +405,10 @@ private final class BrowserBridge {
 final class BrowserControl {
     private let bridge = BrowserBridge()
     private let actions: Set<String> = ["click", "fill_text", "check", "uncheck", "select_option", "scroll_into_view"]
+
+    var diagnosticRegistrationEvidence: [String: BrowserBridgeRegistrationEvidence] {
+        bridge.diagnosticRegistrationEvidence()
+    }
 
     private func invalid(browser: Any?, message: String) -> [String: Any] {
         toolResult(["browser": browser as? String ?? "unknown", "source": "mac-control", "connected": false,

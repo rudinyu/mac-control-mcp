@@ -84,7 +84,10 @@ enum ComputerUseScreen {
     private static let foregroundWaitSeconds: TimeInterval = 1.25
 
     static func capture(app: NSRunningApplication, windowID: CGWindowID?, background: Bool,
-                        fullResolution: Bool, allowActivation: Bool) throws -> Frame {
+                        fullResolution: Bool, allowActivation: Bool,
+                        deadline: ComputerUseWaitDeadline? = nil,
+                        cancellation: Cancellation? = nil) throws -> Frame {
+        try checkCaptureDeadline(deadline, cancellation: cancellation)
         guard CGPreflightScreenCaptureAccess() else {
             throw ToolFailure("Screen Recording permission is required to capture this window. Grant it in System Settings, then retry.", .permissionDenied)
         }
@@ -102,6 +105,7 @@ enum ComputerUseScreen {
         if !background {
             try ensureForeground(app: currentApp, allowActivation: allowActivation)
         }
+        try checkCaptureDeadline(deadline, cancellation: cancellation)
 
         guard let foregroundBefore = frontmostIdentity() else {
             throw ToolFailure("Could not determine the frontmost app, so the screenshot coordinate baseline is unsafe.", .focusLost)
@@ -112,6 +116,7 @@ enum ComputerUseScreen {
 
         let topologyBefore = try displayTopology()
         let windowsBefore = onScreenWindows()
+        try checkCaptureDeadline(deadline, cancellation: cancellation)
         let candidates = windowsBefore.filter { $0.pid == currentApp.processIdentifier && $0.isEligible }
         let selected = try selectWindow(windowID: windowID, candidates: candidates, app: currentApp)
         if !background,
@@ -148,9 +153,14 @@ enum ComputerUseScreen {
             do {
                 rawImage = try captureScreenCaptureKitWindow(selected, processStart: processStart,
                                                              nativeFrame: captureFrame,
-                                                             display: display, expected: expected)
+                                                             display: display, expected: expected,
+                                                             deadline: deadline,
+                                                             cancellation: cancellation)
                 selectedMethod = "screen_capture_kit_window"
             } catch let mismatch as NativeWindowGeometryMismatch {
+                guard deadline == nil else {
+                    throw ToolFailure("\(mismatch.description) This bounded wait requires ScreenCaptureKit; the private capture fallback cannot honor its deadline.", .unsupported)
+                }
                 guard CGPreflightScreenCaptureAccess(),
                       let quartz = SkyLightWindowCapture.publicQuartzWindow(windowID: selected.id,
                                                                             ownerPID: selected.pid),
@@ -166,6 +176,7 @@ enum ComputerUseScreen {
                       fallback.width == expected.width, fallback.height == expected.height else {
                     throw ToolFailure(backgroundCoordinateSuggestion("\(mismatch.description) The guarded SkyLight fallback could not verify a matching native-size image."), .unsupported)
                 }
+                try checkCaptureDeadline(deadline, cancellation: cancellation)
                 rawImage = fallback
                 selectedMethod = "skylight_window_fallback"
             } catch {
@@ -187,9 +198,20 @@ enum ComputerUseScreen {
             }
             method = selectedMethod
         } else {
-            guard let rawImage = try? captureVisibleDesktopCrop(selected.frame, display: display,
-                                                               expected: expected),
-                  rawImage.width == expected.width, rawImage.height == expected.height else {
+            let rawImage: CGImage
+            do {
+                rawImage = try captureVisibleDesktopCrop(selected.frame, display: display,
+                                                         expected: expected,
+                                                         deadline: deadline,
+                                                         cancellation: cancellation)
+            } catch is CancelledError {
+                throw CancelledError()
+            } catch let failure as ToolFailure where failure.kind == .timeout {
+                throw failure
+            } catch {
+                throw ToolFailure("The visible desktop crop did not match the selected window's native display scale. Bring the window fully onscreen and capture it again.", .unsupported)
+            }
+            guard rawImage.width == expected.width, rawImage.height == expected.height else {
                 throw ToolFailure("The visible desktop crop did not match the selected window's native display scale. Bring the window fully onscreen and capture it again.", .unsupported)
             }
             let outputWidth = fullResolution ? expected.width : pointPixelSize(selected.frame.width)
@@ -207,6 +229,7 @@ enum ComputerUseScreen {
             method = "screen_capture_kit_visible_desktop"
         }
 
+        try checkCaptureDeadline(deadline, cancellation: cancellation)
         guard let foregroundAfter = frontmostIdentity(), foregroundAfter == foregroundBefore else {
             throw ToolFailure("The frontmost app changed during screenshot capture; discard the image and capture again.", .staleScreenshot)
         }
@@ -232,7 +255,9 @@ enum ComputerUseScreen {
                               foregroundPID: foregroundBefore.pid,
                               foregroundProcessStart: foregroundBefore.start,
                               captureMethod: method)
+        try checkCaptureDeadline(deadline, cancellation: cancellation)
         try validate(surface, for: currentApp, points: [], keyboard: false)
+        try checkCaptureDeadline(deadline, cancellation: cancellation)
         return Frame(surface: surface, image: image)
     }
 
@@ -456,14 +481,17 @@ enum ComputerUseScreen {
     private static func captureScreenCaptureKitWindow(_ selected: Window, processStart: timeval,
                                                       nativeFrame: CGRect,
                                                       display: Display,
-                                                      expected: (width: Int, height: Int)) throws -> CGImage {
+                                                      expected: (width: Int, height: Int),
+                                                      deadline: ComputerUseWaitDeadline?,
+                                                      cancellation: Cancellation?) throws -> CGImage {
         let windowID = selected.id
         let ownerPID = selected.pid
         let targetStart = processStart
         let targetFrame = nativeFrame
         let nativeScale = display.backingScale
         do {
-            return try awaitScreenCapture { () async throws -> CGImage in
+            return try awaitScreenCapture(deadline: deadline,
+                                          cancellation: cancellation) { () async throws -> CGImage in
                 guard let app = NSRunningApplication(processIdentifier: ownerPID),
                       !app.isTerminated, !app.isHidden,
                       let currentStart = processStartTime(ownerPID), sameStart(currentStart, targetStart) else {
@@ -504,6 +532,8 @@ enum ComputerUseScreen {
             }
         } catch let mismatch as NativeWindowGeometryMismatch {
             throw mismatch
+        } catch is CancelledError {
+            throw CancelledError()
         } catch let failure as ToolFailure {
             throw failure
         } catch {
@@ -514,7 +544,9 @@ enum ComputerUseScreen {
     /// Captures the actual visible display with ScreenCaptureKit, then returns only the selected
     /// window's crop. The background route never calls this helper.
     private static func captureVisibleDesktopCrop(_ frame: CGRect, display: Display,
-                                                  expected: (width: Int, height: Int)) throws -> CGImage {
+                                                  expected: (width: Int, height: Int),
+                                                  deadline: ComputerUseWaitDeadline?,
+                                                  cancellation: Cancellation?) throws -> CGImage {
         let displayID = display.id
         let width = display.pixelWidth
         let height = display.pixelHeight
@@ -522,7 +554,8 @@ enum ComputerUseScreen {
               width <= maxImagePixels / height else {
             throw ToolFailure("The selected display is too large to capture as a safe visible-desktop image.", .unsupported)
         }
-        let displayImage = try awaitScreenCapture { () async throws -> CGImage in
+        let displayImage = try awaitScreenCapture(deadline: deadline,
+                                                  cancellation: cancellation) { () async throws -> CGImage in
             let content = try await SCShareableContent.excludingDesktopWindows(false,
                                                                                onScreenWindowsOnly: true)
             let matches = content.displays.filter { $0.displayID == displayID }
@@ -569,18 +602,51 @@ enum ComputerUseScreen {
         return crop
     }
 
-    private static func awaitScreenCapture<T>(_ work: @escaping @Sendable () async throws -> T) throws -> T {
+    private static func awaitScreenCapture<T>(deadline: ComputerUseWaitDeadline?,
+                                              cancellation: Cancellation?,
+                                              work: @escaping @Sendable () async throws -> T) throws -> T {
         let done = DispatchSemaphore(value: 0)
         let box = ScreenCaptureResultBox<T>()
-        Task.detached {
+        let task = Task.detached {
             do { box.result = .success(try await work()) }
             catch { box.result = .failure(error) }
             done.signal()
         }
-        guard done.wait(timeout: .now() + 10) == .success, let result = box.result else {
-            throw ToolFailure("ScreenCaptureKit did not finish within 10 seconds.", .timeout)
+        let startedAt = DispatchTime.now().uptimeNanoseconds
+        let ordinaryLimit = startedAt &+ 10_000_000_000
+        let captureDeadline = ComputerUseWaitDeadline(
+            uptimeNanoseconds: min(deadline?.uptimeNanoseconds ?? ordinaryLimit, ordinaryLimit))
+        while true {
+            do { try cancellation?.check() }
+            catch {
+                task.cancel()
+                // A bounded region-capture worker owns a cross-process gate until every nested
+                // ScreenCaptureKit task has actually stopped, even if cancellation was requested.
+                if deadline != nil { done.wait() }
+                throw error
+            }
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard let remaining = captureDeadline.remainingNanoseconds(at: now) else {
+                task.cancel()
+                // Keep the caller's read-only capture gate held until this nested task exits, so
+                // repeated timeouts cannot accumulate uncancellable ScreenCaptureKit work.
+                if deadline != nil { done.wait() }
+                throw ToolFailure("ScreenCaptureKit did not finish before the bounded capture deadline.", .timeout)
+            }
+            let interval = min(UInt64(25_000_000), remaining)
+            if done.wait(timeout: .now() + .nanoseconds(Int(interval))) == .success { break }
+        }
+        try cancellation?.check()
+        guard let result = box.result else {
+            throw ToolFailure("ScreenCaptureKit finished without a capture result.", .internalError)
         }
         return try result.get()
+    }
+
+    private static func checkCaptureDeadline(_ deadline: ComputerUseWaitDeadline?,
+                                             cancellation: Cancellation?) throws {
+        try cancellation?.check()
+        try deadline?.check(message: "The bounded screenshot capture deadline expired.")
     }
 
     private static func onScreenWindows() -> [Window] {

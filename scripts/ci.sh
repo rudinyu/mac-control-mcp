@@ -17,6 +17,10 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/Shared/CurtainState.swift" "$project_dir/tests/CurtainStateTests.swift" \
   -o "$project_dir/.build/curtain-state-tests"
 swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/Sources/MacControl/VisualStability.swift" \
+  "$project_dir/tests/VisualStabilityTests.swift" \
+  -o "$project_dir/.build/visual-stability-tests"
+swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/MacControl/Failure.swift" "$project_dir/Sources/Shared/JSON.swift" \
   "$project_dir/tests/FailureTests.swift" \
   -o "$project_dir/.build/failure-tests"
@@ -40,6 +44,10 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/MacControl/SkyLightWindowCapture.swift" "$project_dir/tests/SkyLightWindowCaptureTests.swift" \
   -o "$project_dir/.build/skylight-window-capture-tests"
 swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/Sources/Shared/CurtainState.swift" "$project_dir/Sources/MacControl/CapabilityDiagnostics.swift" \
+  "$project_dir/tests/CapabilityDiagnosticsTests.swift" \
+  -o "$project_dir/.build/capability-diagnostics-tests"
+swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/MacControl/Failure.swift" "$project_dir/Sources/Shared/JSON.swift" \
   "$project_dir/Sources/MacControl/ComputerUseSkyClickPolicy.swift" \
   "$project_dir/tests/ComputerUseSkyClickPolicyTests.swift" \
@@ -50,6 +58,21 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/MacControl/ComputerUsePostActionWait.swift" \
   "$project_dir/tests/ComputerUsePostActionWaitTests.swift" \
   -o "$project_dir/.build/computer-use-post-action-wait-tests"
+swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/Sources/MacControl/Failure.swift" "$project_dir/Sources/Shared/JSON.swift" \
+  "$project_dir/Sources/Shared/Cancellation.swift" \
+  "$project_dir/Sources/MacControl/VisualStability.swift" \
+  "$project_dir/Sources/MacControl/ComputerUseWaitDeadline.swift" \
+  "$project_dir/Sources/MacControl/VisualRegionPixelAdapter.swift" \
+  "$project_dir/tests/VisualRegionPixelAdapterTests.swift" \
+  -o "$project_dir/.build/visual-region-pixel-adapter-tests"
+swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/Sources/MacControl/Failure.swift" "$project_dir/Sources/Shared/JSON.swift" \
+  "$project_dir/Sources/Shared/Cancellation.swift" \
+  "$project_dir/Sources/MacControl/SharedLock.swift" \
+  "$project_dir/Sources/MacControl/ComputerUseWaitDeadline.swift" \
+  "$project_dir/tests/ComputerUseWaitTokenCommitTests.swift" \
+  -o "$project_dir/.build/computer-use-wait-token-commit-tests"
 swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/MacControl/Failure.swift" "$project_dir/Sources/Shared/JSON.swift" \
   "$project_dir/Sources/Shared/Cancellation.swift" "$project_dir/Sources/MacControl/SharedLock.swift" \
@@ -92,8 +115,12 @@ swiftc -module-cache-path "$cache" -parse-as-library \
 "$project_dir/.build/ref-registry-tests"
 "$project_dir/.build/window-discovery-tests"
 "$project_dir/.build/skylight-window-capture-tests"
+"$project_dir/.build/capability-diagnostics-tests"
 "$project_dir/.build/computer-use-sky-click-policy-tests"
 "$project_dir/.build/computer-use-post-action-wait-tests"
+"$project_dir/.build/visual-stability-tests"
+"$project_dir/.build/visual-region-pixel-adapter-tests"
+"$project_dir/.build/computer-use-wait-token-commit-tests"
 "$project_dir/.build/window-occlusion-keep-alive-tests"
 "$project_dir/.build/computer-use-observation-tests"
 "$project_dir/.build/computer-use-observation-acceptance-tests"
@@ -119,3 +146,7 @@ MACCONTROL_RUN_APP_COMPATIBILITY= python3 -B "$project_dir/tests/test_app_compat
 MACCONTROL_RUN_CHROMIUM_OCCLUSION_GUI= python3 -B "$project_dir/tests/test_chromium_window_occlusion_keep_alive.py"
 # Delayed-Enter retry policy is offline; explicitly clear its live GUI opt-in.
 MACCONTROL_RUN_DELAYED_ENTER_GUI= python3 -B "$project_dir/tests/test_delayed_enter_observation.py"
+# The crash-recovery contract tests are offline; the GUI crash scenario remains opt-in.
+MACCONTROL_RUN_OCCLUSION_CRASH_RECOVERY= python3 -B "$project_dir/tests/test_occlusion_crash_recovery.py"
+# Region-wait contract tests are offline; explicitly clear both opt-in GUI flags.
+MACCONTROL_RUN_REGION_WAIT_GUI= MACCONTROL_REGION_WAIT_USER_IDLE= python3 -B "$project_dir/tests/test_region_wait_gui.py"

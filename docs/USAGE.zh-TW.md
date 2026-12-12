@@ -48,6 +48,10 @@ Chrome、Firefox 和 Safari 的網頁操作方式，請參閱[瀏覽器 DOM 控�
 
 回報輔助使用和螢幕錄製權限、螢幕是否鎖定（`screen_locked` 和 `screen_locked_reason`）、螢幕簾幕狀態（`curtain_state`）、前景 App、主螢幕尺寸、使用中的所有顯示器（`displays`）、游標位置，以及上一張截圖的尺寸。沒有參數，也不會改變任何東西。每個工作階段都先呼叫它。
 
+### `mac_diagnostics`
+
+回傳只含固定欄位的本機診斷摘要：目前 MCP 程序版本、輔助使用與螢幕錄製的唯讀 TCC preflight，以及 ScreenCaptureKit 框架與 SkyLight 擷取符號是否可載入。`not_granted` 表示 preflight 未確認已有權限，不代表已確認使用者明確拒絕。報告不讀取標準安裝位置的 Helper 資料，因為 macOS 可能為此顯示 App Data 權限提示；因此已安裝 Helper 的版本與是否相同都標示未知。載入狀態不代表擷取已通過實測；診斷不會擷取畫面或跳出權限提示。`extension_connection_status` 仍為 `unknown`。新增的 `in_memory_registration_evidence` 只回報目前程序可安全取得的 Chrome／Firefox peer 登記快照：`peer_registered_unverified` 表示曾完成握手登記，但斷線可能尚未被發現；`no_peer_registered` 只代表目前程序沒有登記 peer，並非即時連線測試。次要代理程序、快照鎖忙碌或 bridge 設定失敗時會回報 `unknown`；Safari 也維持 `unknown`，因為診斷不會阻塞讀取它的輪詢狀態。客戶端審核狀態和 App 個別操作驗證也因沒有可靠的持久紀錄而標示未知。此工具在螢幕簾幕準備中、解除中或故障時仍可呼叫。報告不包含 App 名稱、視窗名稱、PID、檔案路徑、畫面或私人內容。
+
 ### `mac_list_apps` 和 `mac_launch_app`
 
 以 `{}` 呼叫 `mac_list_apps` 可列出執行中的圖形介面 App，包含目前沒有視窗的 App。每筆提供名稱、bundle ID、PID、啟用類型，以及是否位於前景或隱藏。一般控制工具支援有 Dock 圖示的 App。此清單也包含選單列工具等輔助型 App。
@@ -63,6 +67,12 @@ Chrome、Firefox 和 Safari 的網頁操作方式，請參閱[瀏覽器 DOM 控�
 3. 從新圖確認選取了預期欄位，再用它的 ID 呼叫 `action: "type"` 並傳入 `text`。從下一張圖核對文字是否出現。每個截圖 ID 只能用於一次輸入。遇到結果不明時，重新截圖確認後再決定是否重試。
 
 如果 App 需要時間處理動作，可在輸入動作設定 `wait_after_ms`，範圍為 0 到 5000，預設為 0。事件序列只會送出一次；等待從事件送出後開始，並在同一次呼叫擷取及回傳新畫面前結束，不會重送動作。若送出後取消請求或安全檢查失敗，結果會標為未知且不會回傳新截圖 ID。點擊所設定的 `keyboard_ready` 只會綁定等待後擷取的新畫面。
+
+若要等待截圖中的某個區域不再變動，請以該圖最新的 `screenshot_id` 呼叫 `action: "wait_region"`，並傳入像素矩形。此操作會先消耗 ID，只比較像素，不使用 OCR 或輔助使用文字；區域像素持續不變達 `stable_for_ms` 後才回傳新的完整視窗畫面與 ID（100–5000，預設 500）。`timeout_ms` 從等待跨程序輸入鎖之前開始計時，排隊、ScreenCaptureKit 等待和穩定判斷共用同一期限（1000–10000，預設 5000），且必須大於 `stable_for_ms`。部分公開的 WindowServer 視窗資訊呼叫是同步作業，macOS 無法中斷；若它在期限後才返回，操作會以逾時失敗且不發新截圖 ID，但整個回應可能晚於要求期限。成功時 `region_stability` 只含 `status`、相對於已消耗截圖的布林值 `pixels_changed` 和觀察次數。像素穩定不代表已確認文字，也不代表先前的輸入已生效。逾時、取消或身分／安全條件改變時不會回傳新截圖 ID，舊 ID 不能重用。操作返回前會持有跨程序的輸入鎖。唯讀擷取在另一個使用者共用鎖後執行：系統呼叫逾時時不會繼續佔用輸入鎖，也不能在逾時後發出截圖 ID；唯一一個背景工作可能會留到 macOS 呼叫返回，期間其他 `wait_region` 會收到 busy。若擷取方式無法遵守要求期限，操作會停止，不會改用同步私有擷取備援。
+
+```json
+{"app":"TextEdit","action":"wait_region","screenshot_id":"mac_computer_use回傳的新ID","region":{"x":120,"y":240,"width":320,"height":90},"stable_for_ms":500,"timeout_ms":5000}
+```
 
 如果同一個 App 有多個執行中的副本，可使用 `mac_list_apps`（或先前結果）回報的 PID 選定其中一個，例如 `{"app":"TextEdit","action":"screenshot","pid":1234}`。省略 `pid` 時，仍依原有規則要求 App 名稱或 bundle ID 唯一。後續動作會沿用截圖固定的 PID；可以再次傳入相同 PID，但若傳入不同 PID，該截圖 token 會失效。
 

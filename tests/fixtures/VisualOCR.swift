@@ -24,6 +24,22 @@ private struct OCRResult: Encodable {
     }
 }
 
+private struct OCRPass: Encodable {
+    let observations: [TextRegion]
+}
+
+private struct WeChatFallbackResult: Encodable {
+    let imageWidth: Int
+    let imageHeight: Int
+    let passes: [OCRPass]
+
+    enum CodingKeys: String, CodingKey {
+        case imageWidth = "image_width"
+        case imageHeight = "image_height"
+        case passes
+    }
+}
+
 @main
 private struct VisualOCR {
     static func main() {
@@ -44,6 +60,18 @@ private struct VisualOCR {
                 fail("invalid_crop")
             }
             FileHandle.standardOutput.write(Data(crop))
+            return
+        }
+
+        if CommandLine.arguments.count == 2, CommandLine.arguments[1] == "--wechat-search-fallback" {
+            let payload = wechatSearchFallback(image)
+            do {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.sortedKeys]
+                FileHandle.standardOutput.write(try encoder.encode(payload))
+            } catch {
+                fail("result_encoding_failed")
+            }
             return
         }
 
@@ -95,6 +123,60 @@ private struct VisualOCR {
         let isSafeTypeName = domain.range(
             of: "^[A-Za-z][A-Za-z0-9_.-]{0,63}$", options: .regularExpression) != nil
         return isSafeTypeName ? domain : "other"
+    }
+
+    private static func wechatSearchFallback(_ image: CGImage) -> WeChatFallbackResult {
+        // Vision's normalized ROI uses a bottom-left origin. Both overlapping ROIs
+        // cover the allowed header band, with a small margin for the label bounds.
+        // Convert ROI-relative boxes back to the full screenshot before comparing.
+        let regionsOfInterest = [
+            CGRect(x: 0, y: 0.45, width: 0.76, height: 0.55),
+            CGRect(x: 0, y: 0.48, width: 0.72, height: 0.52),
+        ]
+        var passes: [OCRPass] = []
+        for region in regionsOfInterest {
+            let request = VNRecognizeTextRequest()
+            request.recognitionLevel = .accurate
+            request.recognitionLanguages = ["en-US"]
+            request.usesLanguageCorrection = false
+            request.automaticallyDetectsLanguage = false
+            request.regionOfInterest = region
+            do {
+                try VNImageRequestHandler(cgImage: image).perform([request])
+            } catch {
+                let visionError = error as NSError
+                fail("recognition_failed:\(safeErrorDomain(visionError.domain)):\(visionError.code)")
+            }
+            let observations = (request.results ?? []).prefix(500).compactMap { observation -> TextRegion? in
+                guard let candidate = observation.topCandidates(1).first,
+                      !candidate.string.isEmpty else { return nil }
+                let roiRect = observation.boundingBox
+                guard roiRect.minX.isFinite, roiRect.minY.isFinite,
+                      roiRect.width.isFinite, roiRect.height.isFinite,
+                      roiRect.minX >= 0, roiRect.minY >= 0,
+                      roiRect.width > 0, roiRect.height > 0,
+                      roiRect.maxX <= 1, roiRect.maxY <= 1 else { return nil }
+                let rect = VNImageRectForNormalizedRectUsingRegionOfInterest(
+                    roiRect, image.width, image.height, region)
+                let x = Double(rect.minX) / Double(image.width)
+                let y = 1 - Double(rect.maxY) / Double(image.height)
+                let width = Double(rect.width) / Double(image.width)
+                let height = Double(rect.height) / Double(image.height)
+                guard x.isFinite, y.isFinite, width.isFinite, height.isFinite,
+                      x >= 0, y >= 0, width > 0, height > 0,
+                      x + width <= 1, y + height <= 1 else { return nil }
+                return TextRegion(
+                    text: String(candidate.string.prefix(300)),
+                    confidence: candidate.confidence,
+                    x: x,
+                    y: y,
+                    width: width,
+                    height: height
+                )
+            }
+            passes.append(OCRPass(observations: Array(observations)))
+        }
+        return WeChatFallbackResult(imageWidth: image.width, imageHeight: image.height, passes: passes)
     }
 
     private static func grayscaleCrop(_ image: CGImage, x: Double, y: Double,

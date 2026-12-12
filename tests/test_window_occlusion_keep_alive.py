@@ -16,7 +16,12 @@ and behind all original-foreground windows. Background windows may overlap only 
 they are behind the fixture/cover. Any incomplete or malformed proof skips before arming/covering.
 The cover and marker mutation are driven only by a private command file in the temporary fixture
 directory. The MCP process, cover, and fixture are cleaned up in `finally`; closing that MCP session
-runs keep-alive restoration.
+runs the keep-alive cleanup path, but this test does not independently verify the private state afterward.
+
+The optional fixture-only notification probe uses a separate process with its own `SLSMainConnectionID`.
+Its reversible read/write result cannot establish or compare the MCP helper's connection state, so the
+live acceptance does not invoke it as restoration evidence. The test verifies covered screenshot pixels,
+window geometry, and foreground/pointer preservation; private-state restoration is reported unverified.
 
 The live path is intentionally excluded from default CI. Missing/unavailable/not-armed SkyLight
 support is reported as a runtime capability skip, never as a passing acceptance.
@@ -24,6 +29,7 @@ support is reported as a runtime capability skip, never as a passing acceptance.
 
 from __future__ import annotations
 
+import ast
 import base64
 import binascii
 import json
@@ -205,47 +211,26 @@ def is_unique_fixture_bundle_id(bundle_id: str) -> bool:
     return len(suffix) == 32 and all(character in "0123456789abcdef" for character in suffix)
 
 
-def validate_notification_probe_report(report: dict[str, Any], bundle_id: str,
-                                       fixture_pid: int, window_id: int,
-                                       returncode: int = 0) -> bool:
+def validate_fixture_local_probe_report(report: dict[str, Any], bundle_id: str,
+                                        fixture_pid: int, window_id: int,
+                                        returncode: int = 0) -> bool:
+    """Validate only the standalone fixture probe's reversible operation, not MCP state."""
     if not is_unique_fixture_bundle_id(bundle_id) or type(fixture_pid) is not int or fixture_pid <= 0 \
             or type(window_id) is not int or window_id <= 0:
-        raise unittest.SkipTest("Refusing occlusion readback: synthetic bundle, fixture PID, or window ID is malformed")
+        raise unittest.SkipTest("Refusing fixture-local occlusion probe: bundle, PID, or window ID is malformed")
     if returncode != 0 or report.get("ok") is not True:
         raise unittest.SkipTest(
-            f"Fixture occlusion readback unavailable: {report.get('reason') or f'exit status {returncode}'}"
+            f"Fixture-local occlusion probe unavailable: {report.get('reason') or f'exit status {returncode}'}"
         )
     if report.get("bundle_id") != bundle_id or type(report.get("pid")) is not int \
             or report.get("pid") != fixture_pid or type(report.get("window_id")) is not int \
             or report.get("window_id") != window_id:
-        raise unittest.SkipTest("Fixture occlusion readback identity did not match the exact synthetic target")
+        raise unittest.SkipTest("Fixture-local probe identity did not match the exact synthetic target")
     original = report.get("original_enabled")
     if type(original) is not bool or report.get("restore_previous_enabled") is not True \
             or report.get("restored_enabled") is not original:
-        raise unittest.SkipTest("Fixture occlusion readback could not prove a reversible restore")
+        raise unittest.SkipTest("Fixture-local probe could not prove its own reversible state change")
     return original
-
-
-def run_fixture_notification_probe(executable: Path, app: Path, bundle_id: str,
-                                   fixture_pid: int, window_id: int) -> tuple[dict[str, Any], bool]:
-    if not is_unique_fixture_bundle_id(bundle_id) or type(fixture_pid) is not int or fixture_pid <= 0 \
-            or type(window_id) is not int or window_id <= 0:
-        raise unittest.SkipTest("Refusing occlusion readback: synthetic bundle, fixture PID, or window ID is malformed")
-    result = subprocess.run(
-        [str(executable), "--probe-occlusion-notifications", bundle_id,
-         str(fixture_pid), str(window_id)], cwd=app,
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False, timeout=20,
-    )
-    try:
-        report = json.loads(result.stdout.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        raise unittest.SkipTest("Fixture occlusion readback returned no valid diagnostic JSON") from None
-    if not isinstance(report, dict):
-        raise unittest.SkipTest("Fixture occlusion readback returned a malformed diagnostic")
-    original = validate_notification_probe_report(report, bundle_id, fixture_pid, window_id, result.returncode)
-    return report, original
-
-
 def finite_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
@@ -731,6 +716,25 @@ def contract_display(frame: tuple[float, float, float, float] = (0, 0, 600, 400)
 
 
 class OcclusionSafetyContractTests(unittest.TestCase):
+    def test_live_acceptance_does_not_use_fixture_connection_as_mcp_readback(self) -> None:
+        tree = ast.parse(Path(__file__).read_text(encoding="utf-8"), filename=__file__)
+        acceptance = next(node for node in tree.body
+                          if isinstance(node, ast.ClassDef)
+                          and node.name == "WindowOcclusionKeepAliveLiveAcceptance")
+        test_method = next(node for node in acceptance.body
+                           if isinstance(node, ast.FunctionDef)
+                           and node.name == "test_native_screenshot_updates_while_own_window_is_covered")
+        call_names = {
+            node.func.id if isinstance(node.func, ast.Name)
+            else node.func.attr if isinstance(node.func, ast.Attribute) else None
+            for node in ast.walk(test_method) if isinstance(node, ast.Call)
+        }
+        self.assertNotIn("run_fixture_notification_probe", call_names)
+        string_literals = {node.value for node in ast.walk(test_method)
+                           if isinstance(node, ast.Constant) and isinstance(node.value, str)}
+        self.assertTrue(any("OCCLUSION PRIVATE-STATE RESTORATION: UNVERIFIED" in value
+                            for value in string_literals))
+
     def test_frame_selection_ignores_background_windows_but_avoids_foreground(self) -> None:
         report = {
             "complete": True,
@@ -790,12 +794,12 @@ class OcclusionSafetyContractTests(unittest.TestCase):
         self.assertEqual(quartz, (831.0, 154.0, 220.0, 180.0))
         self.assertTrue(rectangles_close(quartz_candidate_to_appkit(display, quartz), appkit, tolerance=0.0))
 
-    def test_notification_probe_report_requires_exact_fixture_identity(self) -> None:
+    def test_fixture_local_probe_report_requires_identity_and_reversible_change(self) -> None:
         bundle_id = f"{FIXTURE_BUNDLE_PREFIX}{'a' * 32}"
         report = {"ok": True, "bundle_id": bundle_id, "pid": 1234, "window_id": 456,
                   "original_enabled": False, "restore_previous_enabled": True,
                   "restored_enabled": False}
-        self.assertFalse(validate_notification_probe_report(report, bundle_id, 1234, 456))
+        self.assertFalse(validate_fixture_local_probe_report(report, bundle_id, 1234, 456))
         for changed in (
             {**report, "bundle_id": "com.apple.TextEdit"},
             {**report, "pid": 4321},
@@ -804,11 +808,11 @@ class OcclusionSafetyContractTests(unittest.TestCase):
         ):
             with self.subTest(changed=changed):
                 with self.assertRaises(unittest.SkipTest):
-                    validate_notification_probe_report(changed, bundle_id, 1234, 456)
+                    validate_fixture_local_probe_report(changed, bundle_id, 1234, 456)
         with self.assertRaises(unittest.SkipTest):
-            validate_notification_probe_report(report, f"{FIXTURE_BUNDLE_PREFIX}{'A' * 32}", 1234, 456)
+            validate_fixture_local_probe_report(report, f"{FIXTURE_BUNDLE_PREFIX}{'A' * 32}", 1234, 456)
         with self.assertRaises(unittest.SkipTest):
-            validate_notification_probe_report(
+            validate_fixture_local_probe_report(
                 report, f"{FIXTURE_BUNDLE_PREFIX}extra.{ 'a' * 32 }", 1234, 456)
 
     def test_initial_fixture_must_be_uncovered_and_behind_all_foreground_windows(self) -> None:
@@ -1058,9 +1062,8 @@ class WindowOcclusionKeepAliveLiveAcceptance(unittest.TestCase):
             original_name: str | None = None
             original_pid: int | None = None
             cursor_before: tuple[float, float] | None = None
-            spi_exercised = False
-            spi_outcome = "not_reached"
-            initial_occlusion_notifications: bool | None = None
+            keep_alive_reported = False
+            keep_alive_outcome = "not_reached"
             cleanup_errors: list[str] = []
             mcp = MCPStdio(server)
             try:
@@ -1180,17 +1183,6 @@ class WindowOcclusionKeepAliveLiveAcceptance(unittest.TestCase):
                 require_initial_uncovered_order(before_initial, target_id, target_frame, original_pid,
                                                 anchor_window_id, fixture_pid)
 
-                try:
-                    _initial_probe_report, initial_occlusion_notifications = run_fixture_notification_probe(
-                        executable, app, bundle_id, fixture_pid, target_id)
-                except unittest.SkipTest as error:
-                    print(f"OCCLUSION RESTORATION READBACK: unavailable before arm: {error}", flush=True)
-                    self.skipTest(f"Cannot establish the synthetic window's original occlusion state: {error}")
-                progress(
-                    "fixture-only notification probe restored its original value "
-                    f"({initial_occlusion_notifications}); exact target identity verified"
-                )
-
                 initial, initial_image = computer_use_screenshot(mcp, bundle_id, target_id)
                 if initial.get("pid") != fixture_pid or initial.get("window_id") != target_id:
                     self.fail("Initial screenshot selected a different fixture process or native window")
@@ -1205,14 +1197,14 @@ class WindowOcclusionKeepAliveLiveAcceptance(unittest.TestCase):
                     )
                 keep_alive = initial.get("occlusion_keep_alive")
                 keep_status = keep_alive.get("status") if isinstance(keep_alive, dict) else None
-                spi_outcome = str(keep_status or "status_missing")
+                keep_alive_outcome = str(keep_status or "status_missing")
                 if keep_status in {"unavailable", "not_armed"}:
                     reason = keep_alive.get("reason") if isinstance(keep_alive, dict) else None
                     print(f"RUNTIME CAPABILITY: {keep_status}: {reason or 'no runtime detail'}", flush=True)
                     self.skipTest(f"Runtime SPI capability is {keep_status}: {reason or 'no runtime detail'}")
                 if keep_status not in {"enabled", "already_enabled"}:
                     self.fail(f"Initial screenshot did not arm runtime keep-alive: {keep_alive!r}")
-                spi_exercised = True
+                keep_alive_reported = True
                 if not isinstance(initial.get("screenshot_id"), str) or not initial["screenshot_id"]:
                     self.fail("Initial screenshot did not return its fresh screenshot ID")
                 initial_markers = verify_marker(executable, app, suffix, initial, initial_image, "initial")
@@ -1223,7 +1215,7 @@ class WindowOcclusionKeepAliveLiveAcceptance(unittest.TestCase):
                     self.fail("Foreground process changed during the initial screenshot")
                 if sample_cursor(status_after_initial) != cursor_before:
                     self.fail("Cursor changed during initial screenshot capture")
-                progress(f"initial native-size screenshot verified; runtime SPI status={keep_status}")
+                progress(f"initial native-size screenshot verified; MCP keep-alive status={keep_status}")
 
                 # Independent all-window and foreground preflight immediately before any cover.
                 just_before_cover_status, _ = require_success(mcp, "mac_status", {})
@@ -1317,14 +1309,14 @@ class WindowOcclusionKeepAliveLiveAcceptance(unittest.TestCase):
                 if not any(first.get("actual_rgb_bin") != after.get("actual_rgb_bin")
                            for first, after in zip(first_samples, second_samples)):
                     self.fail("Covered screenshot did not contain any independently changed marker pixels")
-                spi_outcome = str(second_status)
+                keep_alive_outcome = str(second_status)
                 final_covered_status, _ = require_success(mcp, "mac_status", {})
                 assert_desktop_ready(self, final_covered_status, original_bundle, original_name)
                 if active_app_pid(mcp, original_bundle) != original_pid:
                     self.fail("Foreground process changed during the covered screenshot or marker verification")
                 if sample_cursor(final_covered_status) != cursor_before:
                     self.fail("Cursor changed during covered screenshot or marker verification")
-                progress(f"covered native-size screenshot showed mutated pixels; runtime SPI status={second_status}")
+                progress(f"covered native-size screenshot showed mutated pixels; MCP keep-alive status={second_status}")
 
                 uncover_id = uuid.uuid4().hex
                 write_fixture_command(command_path, uncover_id, "uncover")
@@ -1338,14 +1330,19 @@ class WindowOcclusionKeepAliveLiveAcceptance(unittest.TestCase):
                     self.fail("Foreground process changed before server lifecycle cleanup")
                 if sample_cursor(status_after_uncover) != cursor_before:
                     self.fail("Cursor changed before server lifecycle cleanup")
-                print(f"PASS: live occlusion keep-alive; initial SPI={keep_status}, covered SPI={second_status}; native sizes and changed marker pixels verified", flush=True)
+                print(
+                    "PASS: live covered-screenshot behavior; MCP-reported keep-alive statuses="
+                    f"{keep_status}/{second_status}; native sizes and changed marker pixels verified; "
+                    "private-state restoration remains unverified",
+                    flush=True,
+                )
             finally:
                 active_exception = __import__("sys").exc_info()[0] is not None
                 observer: MCPStdio | None = None
                 if launch_attempted:
                     try:
                         # Restore the desktop cover before closing the MCP session. Keep the fixture
-                        # window alive until that session's lifecycle handler restores its SPI state.
+                        # window alive while the helper's keep-alive cleanup path runs.
                         cleanup_uncover_id = uuid.uuid4().hex
                         write_fixture_command(command_path, cleanup_uncover_id, "uncover")
                         if fixture_pid is not None:
@@ -1358,8 +1355,8 @@ class WindowOcclusionKeepAliveLiveAcceptance(unittest.TestCase):
 
                 if mcp is not None:
                     try:
-                        # Closing while the named target window still exists lets the owner restore
-                        # the exact previous WindowServer notification setting.
+                        # Close while the exact target window still exists; the result is not read back
+                        # through a separate SkyLight connection below.
                         mcp.close()
                     except Exception as error:
                         cleanup_errors.append(f"MCP close: {error}")
@@ -1379,33 +1376,17 @@ class WindowOcclusionKeepAliveLiveAcceptance(unittest.TestCase):
                                 f"actual id={target_after_close.get('window_id')}, "
                                 f"Quartz={format_frame(rect_from_window(target_after_close))}"
                             )
-                        _post_probe_report, post_close_value = run_fixture_notification_probe(
-                            executable, app, bundle_id, fixture_pid, target_id)
-                        if initial_occlusion_notifications is None:
-                            cleanup_errors.append("post-close SPI readback had no pre-arm baseline for comparison")
-                            print(
-                                f"OCCLUSION RESTORATION READBACK: current={post_close_value}; "
-                                "baseline unavailable",
-                                flush=True,
-                            )
-                        elif post_close_value != initial_occlusion_notifications:
-                            cleanup_errors.append(
-                                "post-close synthetic-window SPI value did not match its pre-arm baseline "
-                                f"({post_close_value} != {initial_occlusion_notifications})"
-                            )
-                            print("OCCLUSION RESTORATION READBACK: MISMATCH", flush=True)
-                        else:
-                            print(
-                                "OCCLUSION RESTORATION READBACK: restored original synthetic-window value "
-                                f"({post_close_value})",
-                                flush=True,
-                            )
+                        print(
+                            "OCCLUSION PRIVATE-STATE RESTORATION: UNVERIFIED; a fixture-side SkyLight "
+                            "probe would use a separate connection and cannot read the MCP helper's state",
+                            flush=True,
+                        )
                     except unittest.SkipTest as error:
-                        cleanup_errors.append(f"post-close SPI readback unavailable: {error}")
-                        print(f"OCCLUSION RESTORATION READBACK: unavailable: {error}", flush=True)
+                        cleanup_errors.append(f"post-close synthetic target observation unavailable: {error}")
+                        print(f"POST-CLOSE TARGET OBSERVATION: unavailable: {error}", flush=True)
                     except Exception as error:
-                        cleanup_errors.append(f"post-close SPI readback failed: {error}")
-                        print(f"OCCLUSION RESTORATION READBACK: failed: {error}", flush=True)
+                        cleanup_errors.append(f"post-close synthetic target observation failed: {error}")
+                        print(f"POST-CLOSE TARGET OBSERVATION: failed: {error}", flush=True)
                     finally:
                         stop_path.write_text("stop\n", encoding="utf-8")
 
@@ -1450,7 +1431,8 @@ class WindowOcclusionKeepAliveLiveAcceptance(unittest.TestCase):
                         f"{original_bundle or 'unknown'}:{original_pid or 'unknown'}/"
                         f"{final_bundle or 'unknown'}:{final_pid or 'unknown'}; cursor="
                         f"{'unchanged' if cursor_before == final_cursor else 'changed'}; "
-                        f"runtime SPI exercised={'yes' if spi_exercised else 'no'} (outcome={spi_outcome})",
+                        f"MCP keep-alive response seen={'yes' if keep_alive_reported else 'no'} "
+                        f"(status={keep_alive_outcome})",
                         flush=True,
                     )
                     if original_bundle and final_bundle != original_bundle:
