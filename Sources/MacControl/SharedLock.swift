@@ -11,7 +11,12 @@ final class SharedLock {
     private let guardLock = NSLock()
 
     init(_ name: String) {
-        path = (Self.folder as NSString).appendingPathComponent("mac-control-\(name).lock")
+        path = Self.sharedFileURL("mac-control-\(name).lock").path
+    }
+
+    /// Stable per-user runtime storage shared by every helper, even when clients supply different TMPDIR values.
+    static func sharedFileURL(_ fileName: String) -> URL {
+        URL(fileURLWithPath: folder, isDirectory: true).appendingPathComponent(fileName, isDirectory: false)
     }
 
     // The user's temporary folder as the system assigns it. A client can start its server with another TMPDIR,

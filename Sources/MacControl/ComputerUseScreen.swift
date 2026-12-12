@@ -236,6 +236,64 @@ enum ComputerUseScreen {
         return Frame(surface: surface, image: image)
     }
 
+    /// Opt-in only. The feature is armed after a complete screenshot has already passed the normal
+    /// process, window, sharing, and native-size checks. This never moves or activates the target.
+    static func armOcclusionKeepAlive(for frame: Frame, owner: UUID) -> WindowOcclusionKeepAliveOutcome {
+        let surface = frame.surface
+        guard surface.background else {
+            return .refused("keep_alive_when_occluded requires a background window screenshot.")
+        }
+        guard CGPreflightScreenCaptureAccess(),
+              let app = NSRunningApplication(processIdentifier: surface.pid),
+              !app.isTerminated, !app.isHidden,
+              let processStart = processStartTime(surface.pid), sameStart(processStart, surface.processStart) else {
+            return .refused("Screen Recording permission or the exact visible app process could not be revalidated.")
+        }
+
+        let windows = onScreenWindows()
+        guard let targetIndex = windows.firstIndex(where: { $0.id == surface.windowID && $0.pid == surface.pid }) else {
+            return .refused("The selected window is no longer present in the current on-screen window list.")
+        }
+        let target = windows[targetIndex]
+        guard target.isEligible, target.frame == surface.presentationFrame,
+              let quartz = SkyLightWindowCapture.publicQuartzWindow(windowID: surface.windowID,
+                                                                     ownerPID: surface.pid),
+              quartz.isEligibleForPrivateCapture, quartz.isOnScreen == true,
+              quartz.frame == surface.presentationFrame,
+              SkyLightWindowCapture.windowServerBounds(windowID: surface.windowID,
+                                                       ownerPID: surface.pid) == surface.frame,
+              let currentStart = processStartTime(surface.pid), sameStart(currentStart, surface.processStart) else {
+            return .refused("The selected process, public sharing metadata, or native window geometry changed before registration.")
+        }
+
+        let identity = OcclusionWindowIdentity(pid: surface.pid, processStart: surface.processStart,
+                                               windowID: surface.windowID)
+        if WindowOcclusionKeepAlive.shared.isRegistered(owner: owner, target: identity) {
+            return .alreadyEnabled
+        }
+        guard surface.presentationFrame.width == surface.frame.width,
+              surface.presentationFrame.height == surface.frame.height else {
+            return WindowOcclusionKeepAlive.shared.register(owner: owner, target: identity,
+                                                            initialVisibilityProven: false)
+        }
+
+        let coveringBounds: [CGRect?] = windows.prefix(targetIndex).compactMap { window in
+            guard (window.alpha ?? 1) > 0.01 else { return nil }
+            return isValid(window.frame) ? window.frame : nil
+        }
+        // An earlier window with unknown geometry must not be silently omitted from the proof.
+        let unknownCover = windows.prefix(targetIndex).contains { window in
+            (window.alpha ?? 1) > 0.01 && !isValid(window.frame)
+        }
+        guard !unknownCover,
+              WindowOcclusionVisibility.hasUncoveredArea(target: target.frame, coveringBounds: coveringBounds) else {
+            return .refused("The target was already occluded, or its visible area could not be proven before registration.")
+        }
+
+        return WindowOcclusionKeepAlive.shared.register(owner: owner, target: identity,
+                                                        initialVisibilityProven: true)
+    }
+
     /// Read-only revalidation immediately before input. No Accessibility element, focus, or hit-test is read.
     static func validate(_ surface: Surface, for app: NSRunningApplication,
                          points: [CGPoint], keyboard: Bool) throws {

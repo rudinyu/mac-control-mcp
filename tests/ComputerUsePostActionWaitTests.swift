@@ -1,0 +1,57 @@
+import Foundation
+
+@main
+struct ComputerUsePostActionWaitTests {
+    static func main() throws {
+        let defaultMilliseconds = try ComputerUsePostActionWait.milliseconds(nil)
+        let zeroMilliseconds = try ComputerUsePostActionWait.milliseconds(0)
+        let maximumMilliseconds = try ComputerUsePostActionWait.milliseconds(5_000)
+        precondition(defaultMilliseconds == 0)
+        precondition(zeroMilliseconds == 0)
+        precondition(maximumMilliseconds == 5_000)
+
+        for invalid: Any in [true, -1, 5_001, 1.5, "10", NSNull()] {
+            try rejected { try ComputerUsePostActionWait.milliseconds(invalid) }
+        }
+
+        let noWaitCancellation = Cancellation()
+        var zeroWaitSleeps = 0
+        try ComputerUsePostActionWait.wait(0, cancellation: noWaitCancellation,
+                                           nowNanoseconds: { 0 },
+                                           sleepNanoseconds: { _ in zeroWaitSleeps += 1 })
+        precondition(zeroWaitSleeps == 0, "the default zero delay must not sleep")
+
+        var clock: UInt64 = 100
+        var intervals: [UInt64] = []
+        try ComputerUsePostActionWait.wait(25, cancellation: Cancellation(),
+                                           nowNanoseconds: { clock },
+                                           sleepNanoseconds: { interval in
+                                               intervals.append(interval)
+                                               clock += interval
+                                           })
+        precondition(intervals == [10_000_000, 10_000_000, 5_000_000],
+                     "the wait should cover the requested delay in cancellable short intervals")
+
+        let cancelled = Cancellation()
+        var cancellationObserved = false
+        do {
+            try ComputerUsePostActionWait.wait(20, cancellation: cancelled,
+                                               nowNanoseconds: { 0 },
+                                               sleepNanoseconds: { _ in cancelled.cancel() })
+        } catch is CancelledError {
+            cancellationObserved = true
+        }
+        precondition(cancellationObserved, "cancellation during the delay must stop before capture")
+
+        print("Computer-use post-action wait tests passed")
+    }
+
+    private static func rejected(_ body: () throws -> Int) throws {
+        do {
+            _ = try body()
+            preconditionFailure("invalid wait_after_ms value was accepted")
+        } catch let failure as ToolFailure {
+            precondition(failure.kind == .invalidArgs)
+        }
+    }
+}

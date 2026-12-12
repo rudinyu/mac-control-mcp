@@ -1,6 +1,6 @@
 import Foundation
 
-struct ToolFailure: Error, CustomStringConvertible {
+struct ToolFailure: Error, CustomStringConvertible, LocalizedError {
     var description: String
     let kind: FailureKind
     // Whether the action reached the app, when that is known; otherwise the kind decides.
@@ -12,6 +12,8 @@ struct ToolFailure: Error, CustomStringConvertible {
         self.kind = kind
         self.delivered = delivered
     }
+
+    var errorDescription: String? { description }
 }
 
 // What an agent can do about a failure without reading the message. Every error result carries the code,

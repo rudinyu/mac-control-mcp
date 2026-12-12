@@ -43,6 +43,7 @@ class MCPStdio:
         )
         self.next_id = 0
         self.tool_calls = []
+        self.tool_requests = []
         self.selector = selectors.DefaultSelector()
         self.selector.register(self.process.stdout, selectors.EVENT_READ)
 
@@ -51,6 +52,8 @@ class MCPStdio:
             name = params.get("name")
             if isinstance(name, str):
                 self.tool_calls.append(name)
+                arguments = params.get("arguments")
+                self.tool_requests.append((name, arguments.copy() if isinstance(arguments, dict) else {}))
         self.next_id += 1
         request_id = self.next_id
         message = {"jsonrpc": "2.0", "id": request_id, "method": method}
@@ -103,10 +106,13 @@ class MCPStdio:
         self.process.stdout.close()
 
 
-def build_fixture(folder, bundle_id, suffix, *, ax_opaque=False):
+def build_fixture(folder, bundle_id, suffix, *, ax_opaque=False, enter_visual_delay_ms=0):
     window_mode = os.environ.get("MACCONTROL_FIXTURE_WINDOW_MODE", "window").strip().lower()
     if window_mode not in {"window", "panel"}:
         raise SystemExit("MACCONTROL_FIXTURE_WINDOW_MODE must be 'window' or 'panel'")
+    if isinstance(enter_visual_delay_ms, bool) or not isinstance(enter_visual_delay_ms, int) \
+            or not 0 <= enter_visual_delay_ms <= 60_000:
+        raise ValueError("enter_visual_delay_ms must be an integer from 0 through 60000")
     app = folder / "BackgroundInputFixture.app"
     executable_dir = app / "Contents" / "MacOS"
     executable_dir.mkdir(parents=True)
@@ -129,6 +135,7 @@ def build_fixture(folder, bundle_id, suffix, *, ax_opaque=False):
         "LSMinimumSystemVersion": "13.0",
         "MACCONTROLFixtureWindowMode": window_mode,
         "MACCONTROLFixtureAXOpaque": ax_opaque,
+        "MACCONTROLFixtureEnterVisualDelayMilliseconds": enter_visual_delay_ms,
         "NSHighResolutionCapable": True,
     }
     with (app / "Contents" / "Info.plist").open("wb") as stream:
@@ -493,19 +500,30 @@ def save_synthetic_fixture_image(image, metadata, *, fixture_pid, bundle_id, suf
 
 def wait_for_computer_use_ready(mcp, *, fixture_executable, app, suffix, bundle_id, fixture_pid,
                                 attempts=12, timeout=8.0):
-    """Wait briefly for the isolated background window's first real rendered frame."""
+    """Wait for the first frame, retrying only the known no-window screenshot refusal."""
     deadline = time.monotonic() + timeout
     last_capture = None
     last_image = None
     last_report = None
+    last_retryable_error = None
+    attempted = 0
     for attempt in range(attempts):
-        if attempt > 0 and time.monotonic() >= deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             break
+        attempted += 1
         metadata, image, error = computer_use_request(
-            mcp, bundle_id, "screenshot",
+            mcp, bundle_id, "screenshot", request_timeout=remaining,
             background=True, full_resolution=True)
         if error is not None:
-            raise AssertionError(f"AX-opaque screenshot failed: {error.get('code')}: {error.get('message')}")
+            if not is_retryable_initial_window_absence("screenshot", error):
+                raise AssertionError(f"AX-opaque screenshot failed: {error.get('code')}: {error.get('message')}")
+            if metadata is not None or image is not None:
+                raise AssertionError("A refused initial screenshot unexpectedly returned pixels or metadata")
+            last_retryable_error = {key: error.get(key) for key in ("code", "delivered", "event_posted", "message")}
+            if attempt + 1 < attempts and time.monotonic() < deadline:
+                time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+            continue
         if metadata.get("pid") != fixture_pid:
             raise AssertionError("The AX-opaque screenshot selected a different fixture process")
         last_capture, last_image = metadata, image
@@ -520,20 +538,36 @@ def wait_for_computer_use_ready(mcp, *, fixture_executable, app, suffix, bundle_
             time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
 
     if last_capture is None or last_image is None:
-        raise AssertionError("The AX-opaque fixture did not return a screenshot during its readiness window")
+        diagnostic = {"attempts": attempted,
+                      "last_retryable_window_error": last_retryable_error}
+        raise AssertionError("The AX-opaque fixture did not return a screenshot during its readiness window: "
+                             + json.dumps(diagnostic, sort_keys=True))
     saved_path = save_synthetic_fixture_image(
         last_image, last_capture, fixture_pid=fixture_pid, bundle_id=bundle_id,
         suffix=suffix, label="startup-failure")
-    diagnostic = {"attempts": min(attempts, attempt + 1), "last_frame": last_report,
+    diagnostic = {"attempts": attempted, "last_frame": last_report,
+                  "last_retryable_window_error": last_retryable_error,
                   "saved_synthetic_fixture_image": saved_path}
     raise AssertionError(f"AX-opaque fixture frame did not become ready: {json.dumps(diagnostic, sort_keys=True)}")
 
 
-def computer_use_request(mcp, bundle_id, action, **arguments):
+def is_retryable_initial_window_absence(action, error):
+    """Only a no-delivery initial screenshot with no eligible target window can be retried."""
+    message = error.get("message") if isinstance(error, dict) else None
+    prefix = "No eligible on-screen window was found for "
+    return action == "screenshot" and isinstance(error, dict) \
+        and error.get("code") == "ACTION_UNSUPPORTED" \
+        and error.get("delivered") is False \
+        and error.get("event_posted") is not True \
+        and isinstance(message, str) and message.startswith(prefix) \
+        and bool(message[len(prefix):].strip())
+
+
+def computer_use_request(mcp, bundle_id, action, *, request_timeout=60, **arguments):
     response = mcp.request("tools/call", {
         "name": "mac_computer_use",
         "arguments": {"app": bundle_id, "action": action, **arguments},
-    }, timeout=60)
+    }, timeout=request_timeout)
     if response.get("isError"):
         text = response.get("content", [{}])[0].get("text", "")
         try:

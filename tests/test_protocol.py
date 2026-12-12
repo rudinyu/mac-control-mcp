@@ -114,10 +114,18 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertEqual(response["result"]["serverInfo"]["version"], APP_VERSION)
         instructions = response["result"]["instructions"]
         self.assertIn("inspect the returned image", instructions)
+        self.assertIn("include_accessibility=true", instructions)
+        self.assertIn("AX succeeds without pixels", instructions)
         self.assertIn("method=mouse", instructions)
+        self.assertIn("mac_computer_use", instructions)
+        self.assertIn("mac_computer_use action=click", instructions)
+        self.assertIn("two tools’ screenshot IDs are not interchangeable", instructions)
         self.assertIn("fresh screenshot_id", instructions)
         self.assertIn("do not blindly repeat Enter", instructions)
         self.assertIn("Secure Event Input", instructions)
+        self.assertIn("does not inspect control password roles", instructions)
+        self.assertIn("may be unidentifiable", instructions)
+        self.assertNotIn("secure fields are refused", instructions.lower())
         self.assertIn("each visual screenshot authorizes only one input attempt", instructions)
         self.assertIn("process-targeted key events", instructions)
         self.assertIn("may be unavailable", instructions)
@@ -296,9 +304,24 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertEqual(properties["action"]["enum"],
                          ["screenshot", "click", "double_click", "right_click", "move", "drag", "scroll", "type", "key"])
         self.assertEqual(properties["app"]["type"], "string")
+        self.assertEqual(properties["pid"]["type"], "integer")
+        self.assertEqual(properties["pid"]["minimum"], 1)
+        self.assertEqual(properties["pid"]["maximum"], 2147483647)
+        self.assertNotIn("pid", schema["required"])
+        self.assertIn("mac_list_apps", properties["pid"]["description"])
         self.assertEqual(properties["screenshot_id"]["type"], "string")
+        self.assertEqual(properties["method"]["enum"], ["sky_click"])
+        self.assertIn("exact fresh mac_computer_use screenshot_id", properties["method"]["description"])
         self.assertEqual(properties["background"]["type"], "boolean")
         self.assertEqual(properties["full_resolution"]["type"], "boolean")
+        self.assertEqual(properties["wait_after_ms"]["type"], "integer")
+        self.assertEqual(properties["wait_after_ms"]["minimum"], 0)
+        self.assertEqual(properties["wait_after_ms"]["maximum"], 5000)
+        self.assertEqual(properties["wait_after_ms"]["default"], 0)
+        self.assertIn("Does not repeat input", properties["wait_after_ms"]["description"])
+        self.assertEqual(properties["include_accessibility"]["type"], "boolean")
+        self.assertIn("Default false", properties["include_accessibility"]["description"])
+        self.assertIn("paired only if it matches", properties["include_accessibility"]["description"])
         self.assertEqual(properties["window_id"]["type"], "integer")
         self.assertEqual(properties["text"]["maxLength"], 2000)
         self.assertIn("screenshot_id", tool["description"])
@@ -307,9 +330,155 @@ class MCPProtocolTests(unittest.TestCase):
         output = tool["outputSchema"]
         for name in ("bundle_id", "pid", "window_id", "background", "full_resolution", "coordinate_space",
                      "mode", "window_frame", "presentation_frame", "width", "height", "screenshot_id",
-                     "keyboard_ready", "event_posted", "delivered", "verified", "foreground_changed"):
+                     "keyboard_ready", "event_posted", "delivered", "verified", "foreground_changed",
+                     "code", "retry", "reason", "evidence", "next_step"):
             self.assertIn(name, output["properties"])
         self.assertEqual(output["properties"]["mode"]["enum"], ["background_window", "visible_desktop"])
+        self.assertEqual(output["properties"]["screenshot_id"]["type"], ["string", "null"])
+        self.assertEqual(output["properties"]["observation"]["properties"]["status"]["enum"],
+                         ["paired", "partial", "unpaired", "image_only", "accessibility_only", "invalidated"])
+        self.assertEqual(output["properties"]["accessibility"]["type"], ["object", "null"])
+        self.assertEqual(output["properties"]["accessibility"]["properties"]["window_id"]["type"], ["integer", "null"])
+        self.assertEqual(output["properties"]["capture_details"]["type"], "object")
+        candidate_schema = output["properties"]["capture_details"]["properties"]["candidates"]["items"]
+        self.assertEqual(candidate_schema["properties"]["window_id"]["type"], "integer")
+
+    def test_24_computer_use_pid_rejects_malformed_values(self):
+        for pid in (True, 0, -1, 2147483648):
+            with self.subTest(pid=pid):
+                error = self.error_details("mac_computer_use", {
+                    "app": "TextEdit", "action": "screenshot", "pid": pid
+                })
+                self.assertEqual(error["code"], "INVALID_ARGS")
+
+    def test_25_computer_use_pid_rejects_app_pid_mismatch(self):
+        self.require_compatible_curtain_owner("computer-use PID targeting")
+        status_response = self.request("tools/call", {"name": "mac_status", "arguments": {}})["result"]
+        status = json.loads(status_response["content"][0]["text"])
+        if status["curtain_state"] != "off" or status["screen_locked"]:
+            self.skipTest("PID target resolution requires an unlocked session with Screen Curtain off")
+
+        inventory_response = self.request("tools/call", {"name": "mac_list_apps", "arguments": {}})["result"]
+        inventory = json.loads(inventory_response["content"][0]["text"])
+        regular_apps = [app for app in inventory["apps"]
+                        if app["activation_policy"] == "regular" and app["pid"] > 0]
+        if not regular_apps:
+            self.skipTest("no regular running app is available for PID target validation")
+
+        target = regular_apps[0]
+        mismatch_response = self.request("tools/call", {"name": "mac_computer_use", "arguments": {
+            "app": f"__pid_target_mismatch_{target['pid']}__",
+            "action": "screenshot",
+            "pid": target["pid"],
+        }})
+        self.assertTrue(mismatch_response["result"]["isError"])
+        mismatch = json.loads(mismatch_response["result"]["content"][0]["text"])["error"]
+        self.assertEqual(mismatch["code"], "APP_NOT_FOUND")
+        self.assertIn("does not match", mismatch["message"])
+
+    def test_26_computer_use_without_pid_preserves_legacy_ambiguity(self):
+        self.require_compatible_curtain_owner("legacy computer-use app selection")
+        status_response = self.request("tools/call", {"name": "mac_status", "arguments": {}})["result"]
+        status = json.loads(status_response["content"][0]["text"])
+        if status["curtain_state"] != "off" or status["screen_locked"]:
+            self.skipTest("legacy target resolution requires an unlocked session with Screen Curtain off")
+        inventory_response = self.request("tools/call", {"name": "mac_list_apps", "arguments": {}})["result"]
+        inventory = json.loads(inventory_response["content"][0]["text"])
+        regular_apps = [app for app in inventory["apps"]
+                        if app["activation_policy"] == "regular" and app["pid"] > 0]
+
+        by_bundle = {}
+        by_name = {}
+        for app in regular_apps:
+            if app.get("bundle_id"):
+                by_bundle.setdefault(app["bundle_id"].casefold(), []).append(app)
+            if app.get("name"):
+                by_name.setdefault(app["name"].casefold(), []).append(app)
+        duplicate_bundle = next((apps[0]["bundle_id"] for apps in by_bundle.values() if len(apps) > 1), None)
+        duplicate_name = next((apps[0]["name"] for apps in by_name.values() if len(apps) > 1), None)
+        ambiguous_query = duplicate_bundle or duplicate_name
+        if ambiguous_query is None:
+            self.skipTest("no duplicate regular app is running to exercise legacy omitted-PID ambiguity")
+        legacy = self.error_details("mac_computer_use", {
+            "app": ambiguous_query,
+            "action": "screenshot",
+        })
+        self.assertEqual(legacy["code"], "APP_AMBIGUOUS")
+
+    def test_27_computer_use_sky_click_api_scope_and_token_guards(self):
+        self.require_compatible_curtain_owner("computer-use SkyLight click API validation")
+        listed = {tool["name"]: tool for tool in self.request("tools/list")["result"]["tools"]}
+        method = listed["mac_computer_use"]["inputSchema"]["properties"]["method"]
+        self.assertEqual(method["enum"], ["sky_click"])
+        self.assertIn("mac_mouse", method["description"])
+        self.assertIn("physical cursor", method["description"])
+        self.assertIn("No per-control AX lookup is done", method["description"])
+        self.assertIn("third-party password fields may be unidentifiable", method["description"])
+
+        for arguments in [
+            {"app": "TextEdit", "action": "screenshot", "method": "sky_click"},
+            {"app": "TextEdit", "action": "click", "method": "mouse"},
+            {"app": "TextEdit", "action": "right_click", "method": "sky_click"},
+            {"app": "TextEdit", "action": "click", "method": "sky_click", "background": False},
+        ]:
+            with self.subTest(arguments=arguments):
+                self.assertEqual(self.error_details("mac_computer_use", arguments)["code"], "INVALID_ARGS")
+
+        missing = self.error_details("mac_computer_use", {
+            "app": "TextEdit", "action": "click", "method": "sky_click", "x": 10, "y": 10,
+        })
+        self.assertEqual(missing["code"], "STALE_SCREENSHOT")
+        stale = self.error_details("mac_computer_use", {
+            "app": "TextEdit", "action": "click", "method": "sky_click",
+            "screenshot_id": "not-a-computer-use-token", "x": 10, "y": 10,
+        })
+        self.assertEqual(stale["code"], "STALE_SCREENSHOT")
+
+    def test_28_computer_use_wait_after_ms_is_bounded_and_input_only(self):
+        self.require_compatible_curtain_owner("computer-use post-action delay validation")
+        for value in (True, None, -1, 5001, 1.5, "10"):
+            with self.subTest(wait_after_ms=value):
+                error = self.error_details("mac_computer_use", {
+                    "app": "TextEdit", "action": "click", "wait_after_ms": value,
+                })
+                self.assertEqual(error["code"], "INVALID_ARGS")
+
+        screenshot_error = self.error_details("mac_computer_use", {
+            "app": "TextEdit", "action": "screenshot", "wait_after_ms": 0,
+        })
+        self.assertEqual(screenshot_error["code"], "INVALID_ARGS")
+
+        # The default and accepted explicit bounds reach one-use token validation without
+        # requiring a live screenshot or posting any input event.
+        for extra in ({}, {"wait_after_ms": 0}, {"wait_after_ms": 5000}):
+            with self.subTest(extra=extra):
+                error = self.error_details("mac_computer_use", {
+                    "app": "TextEdit", "action": "click", **extra,
+                })
+                self.assertEqual(error["code"], "STALE_SCREENSHOT")
+
+        forged = self.error_details("mac_computer_use", {
+            "app": "TextEdit", "action": "click", "wait_after_ms": 125,
+            "screenshot_id": "not-a-computer-use-token", "x": 10, "y": 10,
+        })
+        self.assertEqual(forged["code"], "STALE_SCREENSHOT")
+
+    def test_23_computer_use_observation_argument_and_recovery_fields(self):
+        self.require_compatible_curtain_owner("computer-use observation validation")
+        invalid = self.error_details("mac_computer_use", {
+            "app": "TextEdit", "action": "screenshot", "include_accessibility": "yes"
+        })
+        self.assertEqual(invalid["code"], "INVALID_ARGS")
+        self.assertEqual(invalid["retry"], "fix")
+        self.assertIn("reason", invalid)
+        self.assertIsInstance(invalid["evidence"], list)
+        self.assertIn("next_step", invalid)
+
+        misplaced = self.error_details("mac_computer_use", {
+            "app": "TextEdit", "action": "click", "include_accessibility": True
+        })
+        self.assertEqual(misplaced["code"], "INVALID_ARGS")
+        self.assertEqual(misplaced["retry"], "fix")
 
     def test_22_computer_use_stale_input_guards(self):
         self.require_compatible_curtain_owner("computer-use stale screenshot guards")

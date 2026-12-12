@@ -60,6 +60,9 @@ private enum FailureTests {
         check("an accepted action still asks to check", accepted.error["code"] as? String == "OUTCOME_UNKNOWN" && accepted.error["retry"] as? String == "check")
         check("the message is in the error JSON", accepted.isError && accepted.message == "The app accepted it but shows no change.")
         check("the result is one JSON part, as for a success", accepted.partCount == 1)
+        let captureFailure = ToolFailure("Screen Recording permission is missing.", .permissionDenied)
+        check("localized ToolFailure retains its actionable message",
+              captureFailure.localizedDescription == "Screen Recording permission is missing.")
 
         let refused = parts(ToolFailure("Nothing was sent.", .outcomeUnknown, delivered: false))
         check("a known undelivered failure says delivered false", refused.error["delivered"] as? Bool == false, "got \(describe(refused.error["delivered"]))")

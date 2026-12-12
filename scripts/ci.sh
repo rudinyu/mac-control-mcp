@@ -40,6 +40,30 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/MacControl/SkyLightWindowCapture.swift" "$project_dir/tests/SkyLightWindowCaptureTests.swift" \
   -o "$project_dir/.build/skylight-window-capture-tests"
 swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/Sources/MacControl/Failure.swift" "$project_dir/Sources/Shared/JSON.swift" \
+  "$project_dir/Sources/MacControl/ComputerUseSkyClickPolicy.swift" \
+  "$project_dir/tests/ComputerUseSkyClickPolicyTests.swift" \
+  -o "$project_dir/.build/computer-use-sky-click-policy-tests"
+swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/Sources/MacControl/Failure.swift" "$project_dir/Sources/Shared/JSON.swift" \
+  "$project_dir/Sources/Shared/Cancellation.swift" \
+  "$project_dir/Sources/MacControl/ComputerUsePostActionWait.swift" \
+  "$project_dir/tests/ComputerUsePostActionWaitTests.swift" \
+  -o "$project_dir/.build/computer-use-post-action-wait-tests"
+swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/Sources/MacControl/Failure.swift" "$project_dir/Sources/Shared/JSON.swift" \
+  "$project_dir/Sources/Shared/Cancellation.swift" "$project_dir/Sources/MacControl/SharedLock.swift" \
+  "$project_dir/Sources/MacControl/WindowOcclusionKeepAlive.swift" "$project_dir/tests/WindowOcclusionKeepAliveTests.swift" \
+  -o "$project_dir/.build/window-occlusion-keep-alive-tests"
+swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/Sources/MacControl/Failure.swift" "$project_dir/Sources/Shared/JSON.swift" \
+  "$project_dir/Sources/MacControl/ComputerUseObservation.swift" "$project_dir/tests/ComputerUseObservationTests.swift" \
+  -o "$project_dir/.build/computer-use-observation-tests"
+swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/Sources/MacControl/Failure.swift" "$project_dir/Sources/Shared/JSON.swift" \
+  "$project_dir/Sources/MacControl/ComputerUseObservation.swift" "$project_dir/tests/ComputerUseObservationAcceptanceTests.swift" \
+  -o "$project_dir/.build/computer-use-observation-acceptance-tests"
+swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/Shared/BrowserNativeWire.swift" "$project_dir/Sources/Shared/Cancellation.swift" \
   "$project_dir/tests/BrowserNativeWireTests.swift" \
   -o "$project_dir/.build/browser-native-wire-tests"
@@ -68,6 +92,11 @@ swiftc -module-cache-path "$cache" -parse-as-library \
 "$project_dir/.build/ref-registry-tests"
 "$project_dir/.build/window-discovery-tests"
 "$project_dir/.build/skylight-window-capture-tests"
+"$project_dir/.build/computer-use-sky-click-policy-tests"
+"$project_dir/.build/computer-use-post-action-wait-tests"
+"$project_dir/.build/window-occlusion-keep-alive-tests"
+"$project_dir/.build/computer-use-observation-tests"
+"$project_dir/.build/computer-use-observation-acceptance-tests"
 "$project_dir/.build/browser-native-wire-tests"
 "$project_dir/.build/shared-lock-tests"
 "$project_dir/.build/recording-script-tests"
@@ -81,3 +110,12 @@ python3 "$project_dir/tests/test_init_agents.py"
 # Sandbox tests are skipped when Docker or the sandbox image is not available.
 # The host_exec tests run real, harmless commands such as echo and sleep on this Mac.
 python3 "$project_dir/tests/test_mac_exec.py" "$project_dir/.build/mac-exec-mcp"
+# Harness contract and synthetic receiver tests are offline; the real-app gate stays opt-in.
+python3 -B "$project_dir/tests/test_app_compatibility_contract.py"
+python3 -B "$project_dir/tests/test_synthetic_chat_fixture.py"
+python3 -B "$project_dir/tests/test_app_compatibility.py" --help >/dev/null
+MACCONTROL_RUN_APP_COMPATIBILITY= python3 -B "$project_dir/tests/test_app_compatibility.py" line --window-state visible
+# Same-Space Chrome acceptance contracts are offline; explicitly clear the live GUI opt-in.
+MACCONTROL_RUN_CHROMIUM_OCCLUSION_GUI= python3 -B "$project_dir/tests/test_chromium_window_occlusion_keep_alive.py"
+# Delayed-Enter retry policy is offline; explicitly clear its live GUI opt-in.
+MACCONTROL_RUN_DELAYED_ENTER_GUI= python3 -B "$project_dir/tests/test_delayed_enter_observation.py"

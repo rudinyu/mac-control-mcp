@@ -1,0 +1,1072 @@
+"""Offline safety and parsing checks for the opt-in real-app harness."""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import io
+import json
+import math
+import sys
+import unittest
+from argparse import Namespace
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_app_compatibility as harness  # noqa: E402
+
+
+class VisualRunStub:
+    def __init__(self, initial_state: str, *, focus_visible: bool = True,
+                 selection_visible: bool = True, window_mode: str = "single",
+                 screenshot_front_app: str = "ChatGPT", app_name: str = "wechat",
+                 computer_use_click_posted: bool = True,
+                 click_method: str | None = None,
+                 wait_after_ms: int | None = None,
+                 focus_position: str = "click",
+                 placeholder_hidden_after_click: bool = False) -> None:
+        self.initial_state = initial_state
+        self.app_name = app_name
+        self.bundle_id = harness.APPS[app_name]["bundle_id"]
+        self.focus_visible = focus_visible
+        self.selection_visible = selection_visible
+        self.window_mode = window_mode
+        self.screenshot_front_app = screenshot_front_app
+        self.computer_use_click_posted = computer_use_click_posted
+        self.click_method = click_method
+        self.wait_after_ms = wait_after_ms
+        self.focus_position = focus_position
+        self.placeholder_hidden_after_click = placeholder_hidden_after_click
+        self.calls: list[tuple[str, dict]] = []
+        self.frame_number = 0
+        self.screenshot_attempts = 0
+        self.latest_screenshot_id: str | None = None
+        self.last_error_details: dict | None = None
+        self.pinned_window_id: int | None = None
+        self.marker: str | None = None
+
+    def request(self, _method: str, _params: dict) -> dict:
+        return {}
+
+    def notify(self, _method: str, _params: dict | None = None) -> None:
+        return None
+
+    def close(self) -> None:
+        return None
+
+    def call(self, name: str, arguments: dict, timeout: float = 40):
+        self.last_error_details = None
+        self.calls.append((name, arguments))
+        if name == "mac_status":
+            return ({
+                "frontmost_app": "ChatGPT", "frontmost_bundle_id": "com.openai.codex",
+                "screen_locked": False,
+                "curtain_state": "off", "accessibility": True,
+                "cursor_display": {"x": 5, "y": 7},
+            }, None, [])
+        if name == "mac_list_apps":
+            return ({"apps": [{"bundle_id": self.bundle_id}]}, None, [])
+        if name != "mac_computer_use":
+            raise AssertionError(f"unexpected tool call: {name}")
+
+        action = arguments["action"]
+        if action == "screenshot":
+            self.screenshot_attempts += 1
+            if self.window_mode == "ambiguous" and self.screenshot_attempts == 1:
+                self.last_error_details = {
+                    "code": "APP_AMBIGUOUS", "candidates_truncated": False,
+                    "candidates": [
+                        {"window_id": 55, "bounds": {"x": 20, "y": 30, "width": 500, "height": 400},
+                         "title": "Photos — private chat"},
+                        {"window_id": 66, "bounds": {"x": 40, "y": 50, "width": 600, "height": 420},
+                         "title": "Videos — private chat"},
+                    ],
+                }
+                return None, "APP_AMBIGUOUS", []
+            if "screenshot_id" in arguments:
+                raise AssertionError("initial screenshot must not reuse a prior ID")
+            if "window_id" in arguments:
+                self.pinned_window_id = arguments["window_id"]
+            elif self.pinned_window_id is None:
+                self.pinned_window_id = 55
+        else:
+            if arguments.get("screenshot_id") != self.latest_screenshot_id:
+                raise AssertionError("input must use the immediately preceding screenshot ID")
+            if arguments.get("window_id") != self.pinned_window_id:
+                raise AssertionError("input must keep the observed window ID pinned")
+            if action == "click" and arguments.get("method") != self.click_method:
+                raise AssertionError("both visual clicks must use the selected method in the computer-use session")
+            if action == "click" and arguments.get("wait_after_ms") != self.wait_after_ms:
+                raise AssertionError("both visual clicks must use the selected bounded wait")
+            if action != "click" and "method" in arguments:
+                raise AssertionError("the click method must not alter typing or key actions")
+            if action != "click" and "wait_after_ms" in arguments:
+                raise AssertionError("wait_after_ms is only valid on click actions")
+            if action == "type":
+                self.marker = arguments["text"]
+            if action == "key" and arguments.get("key", "").casefold() == "enter":
+                raise AssertionError("Enter must never be sent")
+
+        self.frame_number += 1
+        self.latest_screenshot_id = f"fresh-shot-{self.frame_number}"
+        metadata = {
+            "bundle_id": self.bundle_id, "pid": 1234, "window_id": self.pinned_window_id,
+            "mode": "background_window", "background": True, "full_resolution": True,
+            "coordinate_space": "image_pixels_top_left", "width": 1000, "height": 800,
+            "screenshot_id": self.latest_screenshot_id, "capture_method": "screen_capture_kit",
+            "window_frame": {"x": 20, "y": 30, "width": 500, "height": 400},
+            "presentation_frame": {"x": 20, "y": 30, "width": 500, "height": 400},
+            "foreground_app_before": self.screenshot_front_app,
+            "foreground_app_after": self.screenshot_front_app, "foreground_changed": False,
+        }
+        if action != "screenshot":
+            metadata.update({
+                "event_posted": self.computer_use_click_posted if action == "click" else True,
+                "verified": False,
+            })
+        frame = f"visual-frame-{self.frame_number}".encode()
+        image = {"type": "image", "data": base64.b64encode(frame).decode(), "mimeType": "image/png"}
+        return metadata, None, [image]
+
+
+class FakeVisualOCR:
+    def __init__(self, stub: VisualRunStub) -> None:
+        self.stub = stub
+
+    def recognize(self, image_data: bytes):
+        frame_number = int(image_data.decode().rsplit("-", 1)[1])
+        placeholder_text = ("搜尋聊天和訊息" if self.stub.app_name == "line" else "Search")
+        placeholder_width = 0.12 if self.stub.app_name == "line" else 0.07
+        placeholder = {
+            "text": placeholder_text, "confidence": 0.99,
+            "x": 0.10, "y": 0.075, "width": placeholder_width, "height": 0.02,
+        }
+        query = {
+            "text": "Existing query", "confidence": 0.99,
+            "x": 0.10, "y": 0.075, "width": 0.11, "height": 0.02,
+        }
+        marker = {
+            "text": self.stub.marker or "", "confidence": 0.99,
+            "x": 0.11, "y": 0.075, "width": 0.09, "height": 0.02,
+        }
+        if self.stub.placeholder_hidden_after_click and frame_number == 2:
+            observations = []
+        elif self.stub.initial_state == "nonempty" and frame_number in (1, 2):
+            observations = [query]
+        elif self.stub.initial_state == "placeholder_and_query" and frame_number in (1, 2):
+            observations = [placeholder, query]
+        elif self.stub.initial_state == "split_placeholder" and frame_number in (1, 2):
+            fragment = {**placeholder, "text": "搜尋聊天", "width": 0.075}
+            observations = [placeholder, fragment]
+        elif 3 <= frame_number <= 5:
+            observations = [marker]
+        else:
+            observations = [placeholder]
+        return 1000, 800, observations
+
+    def grayscale_crop(self, image_data: bytes, region: dict, surface: dict):
+        frame_number = int(image_data.decode().rsplit("-", 1)[1])
+        left = math.floor(region["x"] * surface["width"])
+        top = math.floor(region["y"] * surface["height"])
+        width = math.ceil((region["x"] + region["width"]) * surface["width"]) - left
+        height = math.ceil((region["y"] + region["height"]) * surface["height"]) - top
+        pixels = bytearray([190] * (width * height))
+
+        def add_caret(x: float, y: float) -> None:
+            column = round(x * surface["width"]) - left
+            row = round(y * surface["height"]) - top
+            for sample_row in range(max(0, row - 7), min(height, row + 8)):
+                pixels[sample_row * width + column] = 30
+
+        placeholder_width = 0.12 if self.stub.app_name == "line" else 0.07
+        placeholder_x, placeholder_y = 0.10 + placeholder_width + 0.005, 0.085
+        marker_x, marker_y = 0.155, 0.085
+        if self.stub.focus_visible and frame_number == 2:
+            if self.stub.focus_position == "anchor_leading":
+                add_caret(0.10, placeholder_y)
+            elif self.stub.focus_position == "anchor_trailing":
+                add_caret(0.10 + placeholder_width, placeholder_y)
+            else:
+                add_caret(placeholder_x, placeholder_y)
+        if self.stub.focus_visible and frame_number == 4:
+            add_caret(marker_x, marker_y)
+        if self.stub.selection_visible and frame_number == 5:
+            x0 = math.floor(0.11 * surface["width"]) - left
+            y0 = math.floor(0.075 * surface["height"]) - top
+            x1 = math.ceil(0.20 * surface["width"]) - left
+            y1 = math.ceil(0.095 * surface["height"]) - top
+            for row in range(max(0, y0), min(height, y1)):
+                for column in range(max(0, x0), min(width, x1)):
+                    pixels[row * width + column] = 80
+        return width, height, bytes(pixels)
+
+    def close(self) -> None:
+        return None
+
+
+class VisualAXRunStub:
+    APP_DETAILS = {
+        "line": ("jp.naver.line.mac", "搜尋聊天和訊息", "AXTextField", (2130, 1532)),
+        "wechat": ("com.tencent.xinWeChat", "Search", "AXTextArea", (2582, 1280)),
+    }
+
+    def __init__(self, app: str, *, initial_value: str = "", focus_matches: bool = True,
+                 type_mode: str = "success", focus_changes_after_first: bool = False) -> None:
+        self.app = app
+        self.bundle_id, self.label, self.role, self.size = self.APP_DETAILS[app]
+        self.initial_value = initial_value
+        self.value = initial_value
+        self.focus_matches = focus_matches
+        self.focus_changes_after_first = focus_changes_after_first
+        self.focus_reads = 0
+        self.type_mode = type_mode
+        self.calls: list[tuple[str, dict]] = []
+        self.screenshot_number = 0
+        self.latest_screenshot_id: str | None = None
+        self.marker: str | None = None
+
+    def request(self, _method: str, _params: dict) -> dict:
+        return {}
+
+    def notify(self, _method: str, _params: dict | None = None) -> None:
+        return None
+
+    def close(self) -> None:
+        return None
+
+    def call(self, name: str, arguments: dict, timeout: float = 40):
+        self.calls.append((name, arguments))
+        if name == "mac_status":
+            return ({
+                "frontmost_app": "ChatGPT", "frontmost_bundle_id": "com.openai.codex",
+                "screen_locked": False, "curtain_state": "off", "accessibility": True,
+                "cursor_display": {"x": 5, "y": 7},
+            }, None, [])
+        if name == "mac_list_apps":
+            return ({"apps": [{"bundle_id": self.bundle_id}]}, None, [])
+        if name == "mac_window":
+            return ({"complete": True, "windows": [{
+                "bundle_id": self.bundle_id, "main": True, "minimized": False,
+                "ref": "main-ref", "window_id": 71,
+            }]}, None, [])
+        if name == "mac_screenshot":
+            if arguments.get("window") != "main-ref" or arguments.get("app") != self.bundle_id:
+                raise AssertionError("screenshot must target the selected app main window")
+            self.screenshot_number += 1
+            self.latest_screenshot_id = f"visual-ax-shot-{self.screenshot_number}"
+            width, height = self.size
+            metadata = {
+                "width": width, "height": height, "full_resolution": True,
+                "screenshot_id": self.latest_screenshot_id, "display": None, "display_id": None,
+                "coordinate_space": "window", "background": True, "window": "main-ref",
+                "window_id": 71, "window_frame": {"x": 20, "y": 30, "width": 700, "height": 600},
+                "capture_method": "screen_capture_kit", "front_app": "ChatGPT",
+                "changed_during_capture": False,
+            }
+            image = {"type": "image", "data": base64.b64encode(
+                f"visual-ax-frame-{self.screenshot_number}".encode()).decode(), "mimeType": "image/png"}
+            return metadata, None, [image]
+        if name == "mac_find":
+            if arguments.get("root") != "main-ref" or arguments.get("role") != self.role:
+                raise AssertionError("AX search must be scoped to the verified main window and role")
+            return ({"complete": True, "stopped_by": None, "matches": [{
+                "role": self.role, "title": self.label, "ref": "search-ref",
+            }]}, None, [])
+        if name == "mac_ui_tree":
+            root = arguments.get("root")
+            if root == "main-ref":
+                self.focus_reads += 1
+                focus_matches = (self.focus_matches and not (
+                    self.focus_changes_after_first and self.focus_reads > 1))
+                focused_label = self.label if focus_matches else "Unrelated field"
+                return ({"complete": True, "root": "main-ref", "tree": {
+                             "role": "AXWindow", "ref": "main-ref",
+                             "children": [{"role": self.role, "title": self.label,
+                                           "ref": "search-ref", "value": self.value}],
+                         },
+                         "focused": {"role": self.role, "title": focused_label,
+                                     "ref": "search-ref"}}, None, [])
+            if root != "search-ref":
+                raise AssertionError("targeted AX read must use the exact search field ref")
+            return ({"complete": True, "root": root, "tree": {
+                "role": self.role, "title": self.label, "ref": root, "value": self.value,
+            }}, None, [])
+        if name == "mac_mouse":
+            if (arguments.get("method") != "sky_click" or arguments.get("background") is not True
+                    or arguments.get("screenshot_id") != self.latest_screenshot_id):
+                raise AssertionError("click must be screenshot-bound and use sky_click in background")
+            return ({"method": "sky_click", "event_posted": True, "verified": False,
+                     "foreground_app_before": "ChatGPT", "foreground_app_after": "ChatGPT",
+                     "foreground_changed": False}, None, [])
+        if name == "mac_type_text":
+            if (arguments.get("background") is not True
+                    or arguments.get("screenshot_id") != self.latest_screenshot_id):
+                raise AssertionError("typing must consume the fresh screenshot after the click")
+            self.marker = arguments["text"]
+            if self.type_mode == "success":
+                self.value = self.marker
+            elif self.type_mode == "partial":
+                self.value = self.marker[:3]
+            return ({"key_method": "windowed", "event_posted": True, "verified": False,
+                     "foreground_app_before": "ChatGPT", "foreground_app_after": "ChatGPT",
+                     "foreground_changed": False}, None, [])
+        if name == "mac_ax_action":
+            if (arguments.get("action") != "set_value" or arguments.get("ref") != "search-ref"
+                    or self.value != self.marker):
+                raise AssertionError("AX cleanup may clear only the exact marker on the target ref")
+            self.value = arguments["value"]
+            return ({"foreground_changed": False}, None, [])
+        raise AssertionError(f"unexpected tool call: {name}")
+
+
+class FakeVisualAXOCR:
+    def __init__(self, stub: VisualAXRunStub, *, sort_arrow: bool = False) -> None:
+        self.stub = stub
+        self.sort_arrow = sort_arrow
+
+    def recognize(self, image_data: bytes):
+        observations = [{
+            "text": self.stub.label, "confidence": 0.99,
+            "x": 0.10, "y": 0.075, "width": 0.10, "height": 0.02,
+        }]
+        if self.sort_arrow:
+            observations.append({
+                "text": "v", "confidence": 0.93,
+                "x": 0.28, "y": 0.075, "width": 0.015, "height": 0.02,
+            })
+        return self.stub.size[0], self.stub.size[1], observations
+
+    def close(self) -> None:
+        return None
+
+
+class AppCompatibilityContractTests(unittest.TestCase):
+    class MCPStub:
+        def __init__(self, results: dict[str, dict]) -> None:
+            self.results = results
+            self.calls: list[tuple[str, dict]] = []
+
+        def call(self, name: str, arguments: dict, timeout: float = 40):
+            self.calls.append((name, arguments))
+            result = self.results[name]
+            return result, None, []
+
+    def test_vision_ocr_helper_errors_are_classified_without_stderr_text(self) -> None:
+        diagnostic = (
+            b"sysctlbyname for kern.hv_vmm_present failed status -1 "
+            b"visual_ocr_error:recognition_failed:VNErrorDomain:-18\n"
+        )
+        self.assertEqual(
+            harness.LocalVisionOCR._helper_failure_reason(diagnostic),
+            "local_vision_ocr_recognition_failed:VNErrorDomain:-18",
+        )
+        self.assertEqual(
+            harness.LocalVisionOCR._helper_failure_reason(
+                b"visual_ocr_error:recognition_failed:com.apple.Vision:8\n"),
+            "local_vision_ocr_not_implemented",
+        )
+        self.assertEqual(
+            harness.LocalVisionOCR._helper_failure_reason(
+                b"visual_ocr_error:recognition_failed:VNErrorDomain:-18\n"),
+            "local_vision_ocr_recognition_failed:VNErrorDomain:-18",
+        )
+        self.assertEqual(
+            harness.LocalVisionOCR._helper_failure_reason(
+                b"secret text visual_ocr_error:unknown_private_value\n"),
+            "local_vision_ocr_helper_failed",
+        )
+
+    def test_vision_ocr_timeout_has_a_distinct_bounded_error(self) -> None:
+        engine = harness.LocalVisionOCR.__new__(harness.LocalVisionOCR)
+        engine.executable = Path("/private/tmp/unused-visual-ocr")
+
+        def timeout_after_asserting_bound(*_args, **kwargs):
+            self.assertEqual(kwargs["timeout"], 90)
+            raise harness.subprocess.TimeoutExpired("ocr", 90)
+
+        with patch.object(harness.subprocess, "run", side_effect=timeout_after_asserting_bound):
+            with self.assertRaisesRegex(harness.VisualRouteError, "local_vision_ocr_timeout"):
+                engine.recognize(b"synthetic")
+
+    def test_real_app_search_labels_are_specific(self) -> None:
+        self.assertIn("搜尋聊天和訊息", harness.APPS["line"]["labels"])
+        self.assertEqual(harness.APPS["wechat"]["labels"], ("Search",))
+        self.assertEqual(harness.APPS["line"]["role"], "AXTextField")
+        self.assertEqual(harness.APPS["wechat"]["role"], "AXTextArea")
+
+    def test_main_window_must_be_complete_unique_and_not_minimized(self) -> None:
+        window = {"bundle_id": "jp.naver.line.mac", "main": True, "minimized": False, "ref": "main-ref"}
+        selected, status = harness.select_main_window({"complete": True, "windows": [window]}, window["bundle_id"])
+        self.assertEqual(status, "verified")
+        self.assertEqual(selected["ref"], "main-ref")
+        selected, status = harness.select_main_window({"complete": False, "windows": [window]}, window["bundle_id"])
+        self.assertIsNone(selected)
+        self.assertEqual(status, "partial")
+        selected, status = harness.select_main_window({"complete": True, "windows": [window, window]}, window["bundle_id"])
+        self.assertIsNone(selected)
+        self.assertEqual(status, "ambiguous")
+        selected, status = harness.select_main_window({"complete": True, "windows": [window]}, "com.tencent.xinWeChat")
+        self.assertIsNone(selected)
+        self.assertEqual(status, "absent")
+
+    def test_complete_exact_search_and_targeted_read_verify_wechat_field(self) -> None:
+        label = "Search"
+        stub = self.MCPStub({
+            "mac_find": {"complete": True, "stopped_by": None, "matches": [
+                {"role": "AXTextArea", "title": label, "ref": "search-ref"},
+            ]},
+            "mac_ui_tree": {"complete": True, "tree": {
+                "role": "AXTextArea", "title": label, "ref": "search-ref", "value": "",
+            }},
+        })
+        result = harness.resolve_search_field(stub, "com.tencent.xinWeChat", "main-ref", (label,), "AXTextArea")
+        self.assertEqual(result["status"], "verified")
+        self.assertEqual(result["field"], {"ref": "search-ref", "role": "AXTextArea", "value": ""})
+        self.assertEqual([name for name, _ in stub.calls], ["mac_find", "mac_ui_tree"])
+        self.assertEqual(stub.calls[0][1]["root"], "main-ref")
+        self.assertEqual(stub.calls[0][1]["role"], "AXTextArea")
+
+    def test_incomplete_exact_match_is_partial_and_never_authorizes_input(self) -> None:
+        label = "搜尋聊天和訊息"
+        stub = self.MCPStub({
+            "mac_find": {"complete": False, "stopped_by": "read_error", "matches": [
+                {"role": "AXTextField", "title": label, "ref": "line-search-ref"},
+            ]},
+            "mac_ui_tree": {"complete": True, "tree": {
+                "role": "AXTextField", "title": label, "ref": "line-search-ref", "value": "",
+            }},
+        })
+        result = harness.resolve_search_field(stub, "jp.naver.line.mac", "line-main-ref", (label,), "AXTextField")
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["reason"], "search_incomplete_unique_identity_unproven")
+        self.assertTrue(result["targeted_read_verified"])
+        self.assertEqual([name for name, _ in stub.calls], ["mac_find", "mac_ui_tree"])
+
+    def test_incomplete_search_without_positive_match_is_not_absence(self) -> None:
+        state, candidate, count = harness.classify_search_result(
+            {"complete": False, "stopped_by": "read_error", "matches": []}, "Search")
+        self.assertEqual((state, candidate, count), ("partial_no_match", None, 0))
+        stub = self.MCPStub({"mac_find": {
+            "complete": False, "stopped_by": "read_error", "matches": [],
+        }})
+        result = harness.resolve_search_field(stub, "com.tencent.xinWeChat", "main-ref", ("Search",), "AXTextArea")
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["reason"], "search_incomplete_no_positive_match")
+        self.assertEqual([name for name, _ in stub.calls], ["mac_find"])
+
+    def test_malformed_search_result_is_not_absence(self) -> None:
+        state, candidate, count = harness.classify_search_result({"complete": True}, "Search")
+        self.assertEqual((state, candidate, count), ("invalid", None, 0))
+
+    def test_role_scoped_search_does_not_count_other_text_roles(self) -> None:
+        state, candidate, count = harness.classify_search_result({
+            "complete": True,
+            "matches": [
+                {"role": "AXTextField", "title": "Search", "ref": "search-one"},
+                {"role": "AXTextArea", "title": "Search", "ref": "search-two"},
+            ],
+        }, "Search", "AXTextArea")
+        self.assertEqual((state, candidate, count), (
+            "unique", {"role": "AXTextArea", "title": "Search", "ref": "search-two"}, 1,
+        ))
+
+    def test_multiple_exact_matches_with_expected_role_are_ambiguous(self) -> None:
+        state, candidate, count = harness.classify_search_result({
+            "complete": True,
+            "matches": [
+                {"role": "AXTextArea", "title": "Search", "ref": "search-one"},
+                {"role": "AXTextArea", "title": "Search", "ref": "search-two"},
+            ],
+        }, "Search", "AXTextArea")
+        self.assertEqual((state, candidate, count), ("ambiguous", None, 2))
+
+    def test_visual_empty_requires_positive_placeholder_and_only_ignores_covered_fragments(self) -> None:
+        placeholder = {
+            "text": "搜尋聊天和訊息", "confidence": 0.99,
+            "x": 0.10, "y": 0.075, "width": 0.12, "height": 0.02,
+        }
+        field = harness.visual_field_region([placeholder], harness.APPS["line"]["labels"])
+        self.assertTrue(harness.visual_field_is_empty([placeholder], field))
+        self.assertTrue(harness.visual_placeholder_detected([placeholder], field))
+        self.assertFalse(harness.visual_field_is_empty([], field))
+        self.assertFalse(harness.visual_placeholder_detected([], field))
+
+        fragment = {**placeholder, "text": "搜尋聊天", "width": 0.075}
+        self.assertTrue(harness.visual_field_is_empty([placeholder, fragment], field))
+        self.assertFalse(harness.visual_field_is_empty([fragment], field))
+        other_text = {**placeholder, "text": "Existing query", "x": 0.24, "width": 0.10}
+        self.assertFalse(harness.visual_field_is_empty([placeholder, other_text], field))
+        self.assertTrue(harness.visual_placeholder_detected([placeholder, other_text], field))
+
+    def test_focus_diagnostic_sweep_is_bounded_and_exports_geometry_only(self) -> None:
+        placeholder = {
+            "text": "搜尋聊天和訊息", "confidence": 0.99,
+            "x": 0.10, "y": 0.075, "width": 0.12, "height": 0.02,
+        }
+        field = harness.visual_field_region([placeholder], harness.APPS["line"]["labels"])
+        surface = {"width": 20_000, "height": 800}
+        left, top, width, height = harness.crop_pixel_dimensions(field, surface)
+        before = bytearray([190] * (width * height))
+        after = bytearray(before)
+        caret_column = round(placeholder["x"] * surface["width"]) - left
+        caret_row = round((placeholder["y"] + placeholder["height"] / 2) * surface["height"]) - top
+        for row in range(caret_row - 7, caret_row + 8):
+            after[row * width + caret_column] = 30
+
+        metrics = harness.visual_focus_diagnostic_metrics(
+            (width, height, bytes(before)), (width, height, bytes(after)),
+            field, surface, (0.25, 0.085))
+        sweep = metrics["horizontal_sweep"]
+        self.assertEqual(metrics["status"], "measured")
+        self.assertEqual(metrics["pixel_delta_threshold"], 48)
+        self.assertLessEqual(sweep["sampled_center_count"], 512)
+        self.assertGreater(sweep["sample_stride_px"], 1)
+        self.assertLessEqual(sweep["vertical_rows_scanned"], 511)
+        self.assertGreater(sweep["strongest_vertical_run_px"], 0)
+        self.assertLessEqual(len(sweep["top_vertical_runs"]), 3)
+        self.assertLessEqual(sweep["sampled_centers_with_changes"], 512)
+        self.assertTrue(any(abs(item["offset_from_anchor_leading_edge_px"]) <= 4
+                            for item in sweep["top_vertical_runs"]))
+        for item in sweep["top_vertical_runs"]:
+            for value in item.values():
+                if isinstance(value, int):
+                    self.assertLessEqual(abs(value), 512)
+        exported = json.dumps(metrics, ensure_ascii=False)
+        self.assertNotIn("搜尋聊天和訊息", exported)
+        self.assertNotIn("Search", exported)
+
+    def test_capture_uses_markup_tool_and_exact_window_ref(self) -> None:
+        class CaptureStub:
+            def __init__(self) -> None:
+                self.call_args = None
+
+            def call(self, name: str, arguments: dict, timeout: float = 40):
+                self.call_args = (name, arguments, timeout)
+                return {}, None, []
+
+        stub = CaptureStub()
+        harness.capture(stub, "jp.naver.line.mac", "line-main-ref")
+        self.assertEqual(stub.call_args[0], "mac_screenshot_markup")
+        self.assertEqual(stub.call_args[1], {
+            "app": "jp.naver.line.mac", "background": True, "window": "line-main-ref",
+            "full_resolution": True, "ocr": True,
+        })
+
+    def test_visual_route_uses_fresh_screenshot_ids_and_refuses_existing_query(self) -> None:
+        def run_case(initial_state: str, *, app_name: str = "wechat", focus_visible: bool = True,
+                     selection_visible: bool = True, window_mode: str = "single",
+                     window_id: int | None = None, screenshot_front_app: str = "ChatGPT",
+                     computer_use_click_posted: bool = True,
+                     click_method: str | None = None,
+                     wait_after_ms: int | None = None,
+                     diagnose_focus: bool = False,
+                     focus_position: str = "click",
+                     placeholder_hidden_after_click: bool = False):
+            stub = VisualRunStub(initial_state, focus_visible=focus_visible,
+                                 selection_visible=selection_visible, window_mode=window_mode,
+                                 screenshot_front_app=screenshot_front_app, app_name=app_name,
+                                 computer_use_click_posted=computer_use_click_posted,
+                                 click_method=click_method, wait_after_ms=wait_after_ms,
+                                 focus_position=focus_position,
+                                 placeholder_hidden_after_click=placeholder_hidden_after_click)
+            args = Namespace(
+                app=app_name, route="visual", window_state="visible", baseline_pixels=(1000, 800),
+                app_version=None, mcp_server=str(Path(__file__).resolve()), output=None,
+                window_id=window_id, click_method=click_method, wait_after_ms=wait_after_ms,
+                diagnose_focus=diagnose_focus,
+            )
+            with (patch.object(harness, "exact_app_version", return_value="4.2.1"),
+                  patch.object(harness.subprocess, "run", return_value=SimpleNamespace(stdout="26.0")),
+                  patch.object(harness, "MCPClient", return_value=stub),
+                  patch.object(harness, "LocalVisionOCR", side_effect=lambda: FakeVisualOCR(stub))):
+                result, exit_status = harness.run(args)
+            return result, exit_status, stub
+
+        result, exit_status, stub = run_case("empty")
+        self.assertEqual(exit_status, 0, result)
+        self.assertEqual(result["overall"], "passed")
+        self.assertEqual(result["search_field"]["status"], "verified_unique_visual_label")
+        self.assertEqual(result["input_route"]["method"], "background_computer_use_visual")
+        self.assertFalse(result["search_field"]["ax_field_lookup_used"])
+        self.assertTrue(result["search_field"]["empty_before_input"])
+        self.assertEqual(result["statuses"]["cleanup"]["status"], "verified")
+        self.assertTrue(result["statuses"]["readback"]["original_query_restored"])
+        self.assertEqual(result["input_counts"]["click"], 2)
+        self.assertEqual(result["input_counts"]["type"], 1)
+        self.assertEqual(result["input_counts"]["select_all"], 1)
+        self.assertEqual(result["input_counts"]["backspace"], 1)
+        self.assertEqual(result["input_counts"]["enter"], 0)
+        self.assertEqual(result["input_counts"]["send"], 0)
+        actions = [args for name, args in stub.calls if name == "mac_computer_use"]
+        self.assertEqual([item["action"] for item in actions], [
+            "screenshot", "click", "type", "click", "key", "key",
+        ])
+        self.assertTrue(all("wait_after_ms" not in item for item in actions))
+        input_screenshot_ids = [item["screenshot_id"] for item in actions[1:]]
+        self.assertEqual(len(input_screenshot_ids), 5)
+        self.assertEqual(len(set(input_screenshot_ids)), 5)
+        self.assertEqual([item.get("key") for item in actions if item["action"] == "key"], ["a", "backspace"])
+        self.assertEqual(actions[4]["modifiers"], ["cmd"])
+        self.assertEqual([item["screenshot_id"] for item in actions[1:]], [
+            "fresh-shot-1", "fresh-shot-2", "fresh-shot-3", "fresh-shot-4", "fresh-shot-5",
+        ])
+        self.assertFalse({"mac_find", "mac_ui_tree", "mac_ax_action", "mac_window", "mac_screenshot_markup"}
+                         & {name for name, _ in stub.calls})
+        self.assertEqual(result["visual_evidence"]["click_method"], "computer_use_default")
+        self.assertNotIn("focus_diagnostic", result["visual_evidence"])
+        self.assertFalse(any(name == "mac_mouse" for name, _ in stub.calls))
+        self.assertNotIn(stub.marker, json.dumps(result))
+        self.assertNotIn("Search", json.dumps(result))
+        self.assertNotIn("visual-frame", json.dumps(result))
+        self.assertTrue(result["visual_evidence"]["focus_verified_before_type"])
+        self.assertTrue(result["visual_evidence"]["focus_verified_before_cleanup"])
+        self.assertTrue(result["visual_evidence"]["marker_selection_verified_before_backspace"])
+
+        wrong_foreground, wrong_foreground_status, wrong_foreground_stub = run_case(
+            "empty", screenshot_front_app="Finder")
+        self.assertEqual(wrong_foreground_status, 2)
+        self.assertEqual(wrong_foreground["failure_reason"], "visual_screenshot_foreground_unverified")
+        self.assertEqual(wrong_foreground["input_counts"]["type"], 0)
+        self.assertFalse(any(name == "mac_computer_use" and args.get("action") != "screenshot"
+                             for name, args in wrong_foreground_stub.calls))
+
+        refused, refused_status, refused_stub = run_case("nonempty")
+        self.assertEqual(refused_status, 2)
+        self.assertEqual(refused["overall"], "not_tested")
+        self.assertEqual(refused["failure_reason"], "visual_search_label_not_visible")
+        self.assertTrue(all(value == 0 for value in refused["input_counts"].values()))
+        self.assertFalse(any(name == "mac_computer_use" and args.get("action") != "screenshot"
+                             for name, args in refused_stub.calls))
+
+        placeholder_and_query, placeholder_and_query_status, placeholder_and_query_stub = run_case(
+            "placeholder_and_query")
+        self.assertEqual(placeholder_and_query_status, 2)
+        self.assertEqual(placeholder_and_query["failure_reason"], "visual_search_field_not_proven_empty")
+        self.assertEqual(placeholder_and_query["input_counts"]["type"], 0)
+        self.assertFalse(any(name == "mac_mouse" for name, _ in placeholder_and_query_stub.calls))
+
+        split_placeholder, split_placeholder_status, _ = run_case("split_placeholder", app_name="line")
+        self.assertEqual(split_placeholder_status, 0, split_placeholder)
+        self.assertEqual(split_placeholder["app"], "LINE")
+
+        line_empty, line_empty_status, line_empty_stub = run_case("empty", app_name="line")
+        self.assertEqual(line_empty_status, 0, line_empty)
+        self.assertEqual(line_empty["overall"], "passed")
+        self.assertNotIn("搜尋聊天和訊息", json.dumps(line_empty))
+        self.assertNotIn(line_empty_stub.marker, json.dumps(line_empty))
+        line_clicks = [args for name, args in line_empty_stub.calls
+                       if name == "mac_computer_use" and args.get("action") == "click"]
+        self.assertEqual(len(line_clicks), 2)
+        self.assertTrue(all(args["background"] is True for args in line_clicks))
+        self.assertFalse(any(name == "mac_mouse" for name, _ in line_empty_stub.calls))
+
+        for app_name in ("line", "wechat"):
+            for position in ("click", "anchor_leading", "anchor_trailing"):
+                with self.subTest(app=app_name, diagnostic_candidate=position):
+                    diagnostic, diagnostic_status, diagnostic_stub = run_case(
+                        "empty", app_name=app_name, diagnose_focus=True,
+                        focus_position=position,
+                        placeholder_hidden_after_click=(position == "anchor_leading"))
+                    self.assertEqual(diagnostic_status, 0, diagnostic)
+                    self.assertEqual(diagnostic["overall"], "diagnostic_only")
+                    self.assertEqual(diagnostic["input_route"]["status"], "diagnostic_only")
+                    self.assertEqual(diagnostic["input_counts"]["click"], 1)
+                    self.assertEqual(diagnostic["input_counts"]["type"], 0)
+                    self.assertEqual(diagnostic["input_counts"]["enter"], 0)
+                    self.assertEqual(diagnostic["input_counts"]["send"], 0)
+                    self.assertEqual(diagnostic["statuses"]["cleanup"]["status"], "not_tested")
+                    self.assertEqual(diagnostic_stub.marker, None)
+                    actions = [args["action"] for name, args in diagnostic_stub.calls
+                               if name == "mac_computer_use"]
+                    self.assertEqual(actions, ["screenshot", "click"])
+                    evidence = diagnostic["visual_evidence"]["focus_diagnostic"]
+                    self.assertEqual(evidence["status"], "measured")
+                    self.assertEqual(evidence["pixel_delta_threshold"], 48)
+                    self.assertEqual(evidence["placeholder_detected_after_click"],
+                                     position != "anchor_leading")
+                    sweep = evidence["horizontal_sweep"]
+                    self.assertEqual(sweep["scan_band"], "ocr_derived_search_field_region")
+                    self.assertGreater(sweep["sampled_center_count"], 0)
+                    self.assertLessEqual(sweep["sampled_center_count"], 512)
+                    self.assertGreaterEqual(sweep["sample_stride_px"], 1)
+                    self.assertGreater(sweep["vertical_rows_scanned"], 0)
+                    self.assertLessEqual(sweep["vertical_rows_scanned"], 511)
+                    self.assertGreater(sweep["strongest_vertical_run_px"], 0)
+                    self.assertLessEqual(len(sweep["top_vertical_runs"]), 3)
+                    offset_key = {
+                        "click": "offset_from_click_px",
+                        "anchor_leading": "offset_from_anchor_leading_edge_px",
+                        "anchor_trailing": "offset_from_anchor_trailing_edge_px",
+                    }[position]
+                    measured = next(item for item in sweep["top_vertical_runs"]
+                                    if abs(item[offset_key]) <= 3)
+                    self.assertGreater(measured["longest_changed_vertical_run_px"], 0)
+                    self.assertEqual(measured["vertical_run_center_offset_from_anchor_px"], 0)
+                    for item in sweep["top_vertical_runs"]:
+                        for key in ("offset_from_click_px", "offset_from_anchor_leading_edge_px",
+                                    "offset_from_anchor_trailing_edge_px",
+                                    "longest_changed_vertical_run_px", "changed_row_count_px"):
+                            self.assertLessEqual(abs(item[key]), 512)
+                        if item["vertical_run_center_offset_from_anchor_px"] is not None:
+                            self.assertLessEqual(
+                                abs(item["vertical_run_center_offset_from_anchor_px"]), 512)
+                        self.assertLessEqual(item["changed_column_count"], 7)
+                    output = json.dumps(diagnostic, ensure_ascii=False)
+                    self.assertNotIn("搜尋聊天和訊息", output)
+                    self.assertNotIn("Search", output)
+                    self.assertNotIn("Existing query", output)
+                    self.assertNotIn("visual-frame", output)
+
+        unsafe_diagnostic, unsafe_diagnostic_status, unsafe_diagnostic_stub = run_case(
+            "placeholder_and_query", diagnose_focus=True)
+        self.assertEqual(unsafe_diagnostic_status, 2)
+        self.assertEqual(unsafe_diagnostic["failure_reason"],
+                         "visual_search_field_not_proven_empty")
+        self.assertFalse(any(name == "mac_computer_use" and args.get("action") == "click"
+                             for name, args in unsafe_diagnostic_stub.calls))
+        self.assertNotIn("focus_diagnostic", unsafe_diagnostic.get("visual_evidence", {}))
+
+        no_signal, no_signal_status, no_signal_stub = run_case(
+            "empty", app_name="line", diagnose_focus=True, focus_visible=False)
+        self.assertEqual(no_signal_status, 0, no_signal)
+        no_signal_sweep = no_signal["visual_evidence"]["focus_diagnostic"]["horizontal_sweep"]
+        self.assertEqual(no_signal_sweep["strongest_vertical_run_px"], 0)
+        self.assertEqual(no_signal_sweep["sampled_centers_with_changes"], 0)
+        self.assertEqual(no_signal_sweep["top_vertical_runs"], [])
+        self.assertEqual([args["action"] for name, args in no_signal_stub.calls
+                          if name == "mac_computer_use"], ["screenshot", "click"])
+
+        for app_name in ("line", "wechat"):
+            with self.subTest(app=app_name, click_method="sky_click", wait_after_ms=1730):
+                sky_result, sky_status, sky_stub = run_case(
+                    "empty", app_name=app_name, click_method="sky_click", wait_after_ms=1730)
+                self.assertEqual(sky_status, 0, sky_result)
+                self.assertEqual(sky_result["overall"], "passed")
+                self.assertEqual(sky_result["input_route"]["method"],
+                                 "background_computer_use_visual_sky_click")
+                self.assertEqual(sky_result["visual_evidence"]["click_method"], "sky_click")
+                self.assertEqual(sky_result["statuses"]["cleanup"]["status"], "verified")
+                self.assertTrue(sky_result["statuses"]["readback"]["original_query_restored"])
+                sky_clicks = [args for name, args in sky_stub.calls
+                              if name == "mac_computer_use" and args.get("action") == "click"]
+                self.assertEqual(len(sky_clicks), 2)
+                self.assertEqual([args.get("method") for args in sky_clicks],
+                                 ["sky_click", "sky_click"])
+                self.assertEqual([args.get("wait_after_ms") for args in sky_clicks], [1730, 1730])
+                self.assertEqual(sky_result["visual_evidence"]["click_wait_after_ms"], 1730)
+                self.assertEqual([args["screenshot_id"] for args in sky_clicks],
+                                 ["fresh-shot-1", "fresh-shot-3"])
+                self.assertTrue(all(args["background"] is True for args in sky_clicks))
+                self.assertFalse(any(name == "mac_mouse" for name, _ in sky_stub.calls))
+                self.assertFalse({"mac_find", "mac_ui_tree", "mac_ax_action", "mac_window",
+                                  "mac_screenshot_markup"} & {name for name, _ in sky_stub.calls})
+                self.assertEqual(sky_result["input_counts"]["enter"], 0)
+                self.assertEqual(sky_result["input_counts"]["send"], 0)
+                self.assertNotIn(sky_stub.marker, json.dumps(sky_result))
+
+        refused_sky_click, refused_sky_click_status, refused_sky_click_stub = run_case(
+            "empty", click_method="sky_click", computer_use_click_posted=False)
+        self.assertEqual(refused_sky_click_status, 1)
+        self.assertEqual(refused_sky_click["input_counts"]["type"], 0)
+        refused_sky_actions = [args["action"] for name, args in refused_sky_click_stub.calls
+                               if name == "mac_computer_use"]
+        self.assertEqual(refused_sky_actions, ["screenshot", "click"])
+
+        no_focus, no_focus_status, no_focus_stub = run_case("empty", focus_visible=False)
+        self.assertEqual(no_focus_status, 1)
+        self.assertEqual(no_focus["failure_reason"], "visual_focus_caret_not_observed_in_search_region")
+        self.assertEqual(no_focus["input_counts"]["type"], 0)
+        self.assertEqual(no_focus["input_counts"]["click"], 1)
+        self.assertFalse(any(name == "mac_computer_use" and args.get("action") == "type"
+                             for name, args in no_focus_stub.calls))
+
+        refused_click, refused_click_status, refused_click_stub = run_case(
+            "empty", computer_use_click_posted=False)
+        self.assertEqual(refused_click_status, 1)
+        self.assertEqual(refused_click["failure_reason"], "visual_click_or_empty_state_not_confirmed")
+        self.assertEqual(refused_click["input_counts"]["type"], 0)
+        self.assertFalse(any(name == "mac_computer_use" and args.get("action") == "type"
+                             for name, args in refused_click_stub.calls))
+
+        no_selection, no_selection_status, no_selection_stub = run_case("empty", selection_visible=False)
+        self.assertEqual(no_selection_status, 1)
+        self.assertEqual(no_selection["failure_reason"], "marker_selection_not_visually_confirmed")
+        self.assertTrue(no_selection.get("manual_cleanup_required"))
+        self.assertEqual(no_selection["input_counts"]["backspace"], 0)
+        self.assertFalse(any(name == "mac_computer_use" and args.get("action") == "key"
+                             and args.get("key") == "backspace" for name, args in no_selection_stub.calls))
+
+        candidates, complete = harness.observed_window_candidates({
+            "candidates_truncated": False,
+            "candidates": [
+                {"window_id": 55, "bounds": {"x": 20, "y": 30, "width": 500, "height": 400},
+                 "title": "private title must not be exported"},
+                {"window_id": 66, "bounds": {"x": 40, "y": 50, "width": 600, "height": 420},
+                 "title": "another private title"},
+            ],
+        })
+        self.assertTrue(complete)
+        self.assertEqual([item["window_id"] for item in candidates], [55, 66])
+        self.assertTrue(all("title" not in item for item in candidates))
+
+        ambiguous, ambiguous_status, ambiguous_stub = run_case("empty", window_mode="ambiguous")
+        self.assertEqual(ambiguous_status, 2)
+        self.assertEqual(ambiguous["failure_reason"], "window_id_required")
+        self.assertEqual([item["window_id"] for item in ambiguous["window_state"]["window_candidates"]], [55, 66])
+        self.assertFalse(any("title" in item for item in ambiguous["window_state"]["window_candidates"]))
+        self.assertFalse(any(name == "mac_computer_use" and args.get("action") != "screenshot"
+                             for name, args in ambiguous_stub.calls))
+
+        selected, selected_status, selected_stub = run_case(
+            "empty", window_mode="ambiguous", window_id=66)
+        self.assertEqual(selected_status, 0, selected)
+        self.assertEqual(selected["window_state"]["target_window_id"], 66)
+        selected_actions = [args for name, args in selected_stub.calls if name == "mac_computer_use"]
+        self.assertEqual(selected_actions[0]["action"], "screenshot")
+        self.assertNotIn("window_id", selected_actions[0])
+        self.assertEqual(selected_actions[1]["window_id"], 66)
+        self.assertTrue(all(args.get("window_id") == 66 for args in selected_actions[2:]))
+
+        rejected, rejected_status, rejected_stub = run_case(
+            "empty", window_mode="ambiguous", window_id=99)
+        self.assertEqual(rejected_status, 2)
+        self.assertEqual(rejected["failure_reason"], "window_id_not_in_observed_candidates")
+        self.assertEqual(len([1 for name, _ in rejected_stub.calls if name == "mac_computer_use"]), 1)
+        self.assertFalse(any(name == "mac_computer_use" and args.get("action") != "screenshot"
+                             for name, args in rejected_stub.calls))
+
+        mismatch, mismatch_status, mismatch_stub = run_case("empty", window_id=66)
+        self.assertEqual(mismatch_status, 2)
+        self.assertEqual(mismatch["failure_reason"], "window_id_not_in_observed_screenshot")
+        self.assertFalse(any(name == "mac_computer_use" and args.get("action") != "screenshot"
+                             for name, args in mismatch_stub.calls))
+
+    def test_visual_ax_route_represents_line_and_wechat_screenshot_input(self) -> None:
+        for app_name in ("line", "wechat"):
+            with self.subTest(app=app_name):
+                stub = VisualAXRunStub(app_name)
+                args = Namespace(
+                    app=app_name, route="visual-ax", window_state="visible",
+                    baseline_pixels=stub.size, app_version=None,
+                    mcp_server=str(Path(__file__).resolve()), output=None, window_id=None,
+                )
+                with (patch.object(harness, "exact_app_version", return_value="4.2.1"),
+                      patch.object(harness.subprocess, "run", return_value=SimpleNamespace(stdout="26.0")),
+                      patch.object(harness, "MCPClient", return_value=stub),
+                      patch.object(harness, "LocalVisionOCR",
+                                   side_effect=lambda: FakeVisualAXOCR(stub, sort_arrow=app_name == "line"))):
+                    result, exit_status = harness.run(args)
+                self.assertEqual(exit_status, 0, result)
+                self.assertEqual(result["overall"], "passed")
+                self.assertEqual(result["input_route"]["method"],
+                                 "background_screenshot_sky_click_ax_verified")
+                self.assertTrue(result["search_field"]["empty_before_input"])
+                self.assertEqual(result["search_field"]["empty_state_source"], "targeted_ax_readback")
+                self.assertTrue(result["search_field"]["ax_field_lookup_used"])
+                self.assertEqual(result["visual_evidence"]["focus_verified_by"],
+                                 "focused_ax_role_label_and_readback")
+                self.assertFalse(result["visual_evidence"]["marker_verified_in_target_region"])
+                self.assertTrue(result["visual_evidence"]["marker_verified_by_ax"])
+                self.assertEqual(result["input_route"]["type_key_method"], "windowed")
+                self.assertEqual(result["statuses"]["cleanup"]["status"], "verified")
+                self.assertTrue(result["statuses"]["readback"]["original_query_restored"])
+                self.assertEqual(result["input_counts"]["enter"], 0)
+                self.assertEqual(result["input_counts"]["send"], 0)
+                self.assertEqual(stub.value, "")
+                input_calls = [(name, call) for name, call in stub.calls
+                               if name in {"mac_mouse", "mac_type_text", "mac_ax_action"}]
+                self.assertEqual([name for name, _ in input_calls], [
+                    "mac_mouse", "mac_type_text", "mac_ax_action",
+                ])
+                self.assertEqual(input_calls[0][1]["method"], "sky_click")
+                self.assertEqual(input_calls[1][1]["screenshot_id"], "visual-ax-shot-2")
+                self.assertEqual(input_calls[2][1]["value"], "")
+
+    def test_visual_ax_route_refuses_nonempty_and_unfocused_targets(self) -> None:
+        def run_case(stub: VisualAXRunStub):
+            args = Namespace(
+                app=stub.app, route="visual-ax", window_state="visible",
+                baseline_pixels=stub.size, app_version=None,
+                mcp_server=str(Path(__file__).resolve()), output=None, window_id=None,
+            )
+            with (patch.object(harness, "exact_app_version", return_value="4.2.1"),
+                  patch.object(harness.subprocess, "run", return_value=SimpleNamespace(stdout="26.0")),
+                  patch.object(harness, "MCPClient", return_value=stub),
+                  patch.object(harness, "LocalVisionOCR", side_effect=lambda: FakeVisualAXOCR(stub))):
+                return harness.run(args)
+
+        nonempty = VisualAXRunStub("line", initial_value="existing query")
+        nonempty_result, nonempty_status = run_case(nonempty)
+        self.assertEqual(nonempty_status, 2)
+        self.assertEqual(nonempty_result["failure_reason"], "visual_ax_search_field_not_empty")
+        self.assertEqual(nonempty.value, "existing query")
+        self.assertFalse(any(name in {"mac_mouse", "mac_type_text", "mac_ax_action"}
+                             for name, _ in nonempty.calls))
+
+        unfocused = VisualAXRunStub("wechat", focus_matches=False)
+        unfocused_result, unfocused_status = run_case(unfocused)
+        self.assertEqual(unfocused_status, 1)
+        self.assertEqual(unfocused_result["failure_reason"], "visual_click_target_focus_not_confirmed")
+        self.assertEqual(unfocused_result["input_counts"]["type"], 0)
+        self.assertFalse(any(name == "mac_type_text" for name, _ in unfocused.calls))
+
+        focus_changed = VisualAXRunStub("wechat", focus_changes_after_first=True)
+        changed_result, changed_status = run_case(focus_changed)
+        self.assertEqual(changed_status, 1)
+        self.assertEqual(changed_result["failure_reason"], "visual_click_target_focus_not_confirmed")
+        self.assertEqual(changed_result["input_counts"]["type"], 0)
+        self.assertFalse(any(name == "mac_type_text" for name, _ in focus_changed.calls))
+
+    def test_visual_ax_route_never_clears_partial_or_changed_marker(self) -> None:
+        stub = VisualAXRunStub("wechat", type_mode="partial")
+        args = Namespace(
+            app="wechat", route="visual-ax", window_state="visible",
+            baseline_pixels=stub.size, app_version=None,
+            mcp_server=str(Path(__file__).resolve()), output=None, window_id=None,
+        )
+        with (patch.object(harness, "exact_app_version", return_value="4.2.1"),
+              patch.object(harness.subprocess, "run", return_value=SimpleNamespace(stdout="26.0")),
+              patch.object(harness, "MCPClient", return_value=stub),
+              patch.object(harness, "LocalVisionOCR", side_effect=lambda: FakeVisualAXOCR(stub))):
+            result, exit_status = harness.run(args)
+        self.assertEqual(exit_status, 1)
+        self.assertEqual(result["failure_reason"], "visual_ax_marker_readback_mismatch")
+        self.assertTrue(result["manual_cleanup_required"])
+        self.assertEqual(stub.value, stub.marker[:3])
+        self.assertFalse(any(name == "mac_ax_action" for name, _ in stub.calls))
+
+    def test_thumbnail_is_compared_to_known_full_size_pixels(self) -> None:
+        capture = {
+            "width": 268, "height": 212, "full_resolution": True,
+            "capture_method": "screen_capture_kit", "background": True,
+            "window": "main-ref", "window_frame": {"width": 1291, "height": 640}, "window_id": 42,
+        }
+        result = harness.describe_capture(capture, (2582, 1280), "main-ref")
+        self.assertEqual(result["quality"], "thumbnail_only")
+        self.assertEqual(result["pixel_size"], {"width": 268, "height": 212})
+        self.assertEqual(result["window_frame_points"], {"width_points": 1291, "height_points": 640})
+        self.assertTrue(result["window_ref_match"])
+
+    def test_capture_rejects_wrong_window_ref(self) -> None:
+        original = {"window": "main-ref", "width": 2582, "height": 1280}
+        self.assertTrue(harness.describe_capture(original, None, "main-ref")["window_ref_match"])
+        self.assertFalse(harness.describe_capture(
+            {**original, "window": "other-ref"}, None, "main-ref")["window_ref_match"])
+
+    def test_cleanup_requires_known_unchanged_foreground_identity(self) -> None:
+        original = "com.apple.finder"
+        self.assertTrue(harness.foreground_identity_is_unchanged(
+            {"frontmost_bundle_id": original}, original))
+        self.assertFalse(harness.foreground_identity_is_unchanged(
+            {"frontmost_bundle_id": "com.tencent.xinWeChat"}, original))
+        self.assertFalse(harness.foreground_identity_is_unchanged(
+            {"frontmost_bundle_id": None}, original))
+
+    def test_pixel_size_parser(self) -> None:
+        self.assertEqual(harness.parse_pixel_size("2582x1280"), (2582, 1280))
+        with self.assertRaises(Exception):
+            harness.parse_pixel_size("0x1280")
+
+    def test_visual_window_id_cli_validation(self) -> None:
+        parser = harness.create_argument_parser()
+        visual_ax = parser.parse_args([
+            "line", "--route", "visual-ax", "--window-state", "visible",
+            "--baseline-pixels", "2130x1532",
+        ])
+        self.assertEqual(visual_ax.route, "visual-ax")
+        self.assertEqual(visual_ax.baseline_pixels, (2130, 1532))
+        valid = parser.parse_args([
+            "wechat", "--route", "visual", "--window-state", "visible",
+            "--baseline-pixels", "1000x800", "--window-id", "66",
+        ])
+        self.assertEqual(valid.window_id, 66)
+        sky_click_cli = parser.parse_args([
+            "wechat", "--route", "visual", "--window-state", "visible",
+            "--baseline-pixels", "1000x800", "--click-method", "sky_click",
+        ])
+        self.assertEqual(sky_click_cli.click_method, "sky_click")
+        diagnostic_cli = parser.parse_args([
+            "wechat", "--route", "visual", "--window-state", "visible",
+            "--baseline-pixels", "1000x800", "--diagnose-focus",
+        ])
+        self.assertTrue(diagnostic_cli.diagnose_focus)
+        for value in (0, 5000):
+            wait_cli = parser.parse_args([
+                "wechat", "--route", "visual", "--window-state", "visible",
+                "--baseline-pixels", "1000x800", "--wait-after-ms", str(value),
+            ])
+            self.assertEqual(wait_cli.wait_after_ms, value)
+        for invalid in ("-1", "5001", "nope"):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                parser.parse_args([
+                    "wechat", "--route", "visual", "--window-state", "visible",
+                    "--baseline-pixels", "1000x800", "--wait-after-ms", invalid,
+                ])
+        for invalid in ("0", "-1", "4294967296", "not-an-id"):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                parser.parse_args([
+                    "wechat", "--route", "visual", "--window-state", "visible",
+                    "--baseline-pixels", "1000x800", "--window-id", invalid,
+                ])
+
+        valid_cli = [
+            "compatibility.py", "wechat", "--route", "visual", "--window-state", "visible",
+            "--baseline-pixels", "1000x800", "--window-id", "66",
+        ]
+        with (patch.object(harness.sys, "argv", valid_cli),
+              patch.dict("os.environ", {"MACCONTROL_RUN_APP_COMPATIBILITY": ""}),
+              contextlib.redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(harness.main(), 0)
+        self.assertIn("SKIP", output.getvalue())
+        with (patch.object(harness.sys, "argv", [
+                  "compatibility.py", "wechat", "--window-state", "visible", "--window-id", "66",
+              ]),
+              patch.dict("os.environ", {"MACCONTROL_RUN_APP_COMPATIBILITY": ""}),
+              contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit)):
+            harness.main()
+        with (patch.object(harness.sys, "argv", [
+                  "compatibility.py", "wechat", "--route", "ax", "--window-state", "visible",
+                  "--click-method", "sky_click",
+              ]),
+              patch.dict("os.environ", {"MACCONTROL_RUN_APP_COMPATIBILITY": ""}),
+              contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit)):
+            harness.main()
+        with (patch.object(harness.sys, "argv", [
+                  "compatibility.py", "wechat", "--route", "visual-ax", "--window-state", "visible",
+                  "--baseline-pixels", "2582x1280", "--wait-after-ms", "100",
+              ]),
+              patch.dict("os.environ", {"MACCONTROL_RUN_APP_COMPATIBILITY": ""}),
+              contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit)):
+            harness.main()
+        with (patch.object(harness.sys, "argv", [
+                  "compatibility.py", "wechat", "--route", "ax", "--window-state", "visible",
+                  "--diagnose-focus",
+              ]),
+              patch.dict("os.environ", {"MACCONTROL_RUN_APP_COMPATIBILITY": ""}),
+              contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit)):
+            harness.main()
+
+        client = harness.MCPClient.__new__(harness.MCPClient)
+        client.last_error_details = None
+        error_payload = {
+            "error": {
+                "code": "APP_AMBIGUOUS", "candidates_truncated": False,
+                "candidates": [{"window_id": 66, "bounds": {
+                    "x": 40, "y": 50, "width": 600, "height": 420,
+                }, "title": "private title"}],
+            },
+        }
+        response = {"isError": True, "content": [{"text": json.dumps(error_payload)}]}
+        with patch.object(client, "request", return_value=response):
+            data, error, blocks = client.call("mac_computer_use", {"action": "screenshot"})
+        self.assertIsNone(data)
+        self.assertEqual(error, "APP_AMBIGUOUS")
+        self.assertEqual(client.last_error_details, error_payload["error"])
+        self.assertEqual(blocks, [])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -1,0 +1,148 @@
+# LINE／WeChat 相容性驗收工具
+
+這組工具把真實 App 檢查和合成聊天室分開。真實 App 只會在搜尋欄暫時寫入並還原測試標記；合成聊天室才會測送出事件。輸出 JSON 只包含 App/macOS 版本、視窗情境、像素尺寸、路徑、計數和狀態。搜尋字串、OCR 文字、聊天內容和截圖不會寫進結果檔。
+
+## 合成聊天室
+
+先跑接收端測試。它只使用 Python 標準函式庫，不需要瀏覽器、網路服務或額外套件：
+
+```sh
+python3 tests/test_synthetic_chat_fixture.py
+```
+
+需要用瀏覽器手動檢查時，啟動只綁定 loopback 的本機頁面：
+
+```sh
+python3 tests/fixtures/synthetic_chat_fixture.py --port 8765
+```
+
+開啟程式列出的 `http://127.0.0.1:8765/`。頁面提供兩筆同名的 `Alex Fixture`、可調整的搜尋延遲、搜尋欄、選取結果、草稿欄及合成訊息。按「Reset fixture」會清空查詢、選取、草稿、訊息和所有計數，再套用頁面上的延遲值。伺服器只保留記憶體狀態，結束後即消失。
+
+可用 `/api/state` 讀取接收端實際狀態；`/api/reset`、`/api/config`、`/api/search`、`/api/select`、`/api/draft` 和 `/api/send` 是頁面及自動化測試共用的本機 API。計數分開回報 search、click、type、send 與 total。測試會從接收端核對選到的 thread ID、草稿、實際訊息與送出次數。
+
+## 真實 LINE／WeChat 搜尋欄
+
+只在已登入、已解鎖且已授權背景截圖與輸入的桌面工作階段執行。先讓 LINE 或 WeChat 留在背景，前景切到另一個 App；工具不會啟動或切到目標 App，也不會改變 Space、視窗位置或 Stage Manager 設定。
+
+AX 路徑先從完整的 `mac_window list` 結果確認唯一、未最小化的主視窗。截圖使用 `mac_screenshot_markup` 並傳入同一個視窗 ref；AX 搜尋也限定在該視窗。搜尋須回傳完整且唯一的精確文字欄位結果，並以欄位 ref 再讀一次角色、標籤和值。若只找到部分結果，即使精確欄位可讀，也只回報 `partial`，不輸入，因為尚未能證明沒有另一個相同欄位。未完成搜尋且沒有結果時也不會宣稱欄位不存在。
+
+AX 路徑範例：
+
+```sh
+MACCONTROL_RUN_APP_COMPATIBILITY=1 \
+MAC_CONTROL_SERVER=/path/to/mac-control-mcp \
+python3 tests/test_app_compatibility.py line \
+  --route ax --window-state visible \
+  --output /private/tmp/line-compat-result.json
+```
+
+WeChat 將 `line` 改為 `wechat`。若 Spotlight 找不到唯一安裝版本，從 App 的「關於」視窗讀出版本並加上 `--app-version 4.2.1`。結果必須同時記錄 macOS 版本和 App 版本；缺少任一版本時測試不會輸入。
+
+可重跑的 `--window-state` 值為 `visible`、`covered-same-space`、`stage-manager-thumbnail` 和 `other-space`。這是操作者宣告的測試情境；工具不會自行切換 Space 或遮住視窗。若測 Stage Manager 縮圖，先在視窗完整可見時記下全尺寸像素，再執行：
+
+```sh
+MACCONTROL_RUN_APP_COMPATIBILITY=1 \
+MAC_CONTROL_SERVER=/path/to/mac-control-mcp \
+python3 tests/test_app_compatibility.py wechat \
+  --route visual --window-state stage-manager-thumbnail \
+  --baseline-pixels 2582x1280
+```
+
+`--route visual` 用 `mac_computer_use` 取得完整背景視窗圖像；每個滑鼠或鍵盤動作都使用前一張圖像的一次性 `screenshot_id`，並固定相同的 `window_id`，再讀取動作後的新圖像。若 App 有多個可用視窗，第一次執行會回報候選 `window_id` 與邊界，不會輸入。只選擇你要驗收的視窗 ID，並用 `--window-id` 重跑；工具會再取得候選清單、確認 ID 仍在清單內，接著以該 ID 擷取新圖像並綁定後續動作。候選視窗標題不會輸出。ID 不在目前候選清單或截圖尺寸不符時會停止，不會輸入。此路徑不呼叫 `mac_find`、`mac_ui_tree`、`mac_ax_action`、`mac_window`、`mac_screenshot_markup` 或 `mac_mouse`，不依賴 AX 欄位值、焦點讀取或清理。
+
+預設點擊沿用 `mac_computer_use` 原有路徑。需要驗證純視覺 SkyLight 點擊時，可加 `--click-method sky_click`；欄位定位與清理兩次點擊都會把 `method=sky_click` 和當下 `mac_computer_use` 截圖的同一個一次性 ID 傳給 `mac_computer_use`。這是該工具自己的 SkyLight 路徑，不呼叫 `mac_mouse`、不混用兩種工具的截圖 ID，也不會在 SkyLight 失敗時改走預設點擊。此方法不使用 AX 點位查找，也不移動實體游標；它與下方 `--route visual-ax` 使用的 `mac_mouse method=sky_click` 是不同路徑。2026-12-12 的實機紀錄使用預設點擊，並不代表這個選用方法已通過 LINE／WeChat 實機驗收。
+
+若使用的伺服器版本支援 `wait_after_ms`，可在純視覺路徑加 `--wait-after-ms 0` 至 `--wait-after-ms 5000`，讓 `mac_computer_use` 在每次點擊後、回傳該次點擊的新截圖前等待指定毫秒數。此參數只會附在搜尋欄定位及清理用的 `action=click`，不會改動截圖、打字或按鍵呼叫，也不會額外或重試點擊。等待不會降低空白提示、游標、標記和選取的視覺確認條件；證據不足仍會停止。
+
+```sh
+MACCONTROL_RUN_APP_COMPATIBILITY=1 \
+MAC_CONTROL_SERVER=/path/to/mac-control-mcp \
+python3 tests/test_app_compatibility.py wechat \
+  --route visual --click-method sky_click --wait-after-ms 650 \
+  --window-state visible --baseline-pixels 2582x1280
+```
+
+若需要只收集點擊後的局部像素差異，可加 `--diagnose-focus`。此模式仍要求點擊前正向辨識到空白欄位提示，只執行一次欄位定位點擊，輸出 `overall=diagnostic_only` 後即停止，不打字、不清理、不重試。`focus_diagnostic` 會在 OCR 推導出的搜尋欄水平區域做最多 512 個中心點的有界掃描；每個中心只檢查固定 7 像素寬的垂直變化帶，垂直方向最多掃描 511 列，沿用差異門檻 48。輸出含原提示是否再次被辨識、掃描數量，以及最多三筆去重後最強垂直變化的長度與相對於點擊點／提示框左右邊緣的偏移量。座標偏移和長度都有上限，不含絕對座標、截圖、OCR 文字或聊天內容。它不判定焦點是否成立，診斷結果也不算相容性通過。
+
+```sh
+MACCONTROL_RUN_APP_COMPATIBILITY=1 \
+MAC_CONTROL_SERVER=/path/to/mac-control-mcp \
+python3 tests/test_app_compatibility.py line \
+  --route visual --click-method sky_click --wait-after-ms 500 --diagnose-focus \
+  --window-state visible --baseline-pixels 2130x1532
+```
+
+LINE 與 WeChat 的選用命令如下。只有在已確認搜尋欄為空、目標 App 留在背景且桌面已解鎖時才執行：
+
+```sh
+MACCONTROL_RUN_APP_COMPATIBILITY=1 \
+MAC_CONTROL_SERVER=/path/to/mac-control-mcp \
+python3 tests/test_app_compatibility.py line \
+  --route visual --click-method sky_click --window-state visible \
+  --baseline-pixels 2130x1532
+```
+
+```sh
+MACCONTROL_RUN_APP_COMPATIBILITY=1 \
+MAC_CONTROL_SERVER=/path/to/mac-control-mcp \
+python3 tests/test_app_compatibility.py wechat \
+  --route visual --click-method sky_click --window-state visible \
+  --baseline-pixels 2582x1280
+```
+
+若要驗收已知 AX 可讀的搜尋欄，可用 `--route visual-ax`。它從完整背景截圖以 OCR 找到唯一搜尋標籤，再用完整、限定主視窗的 AX 搜尋和欄位讀回確認目標唯一且原值為空；截圖只負責定位，不用 OCR 區域推斷欄位值。它以該截圖的座標和 ID 呼叫 `mac_mouse method=sky_click`，擷取新圖後確認同一視窗，再用新 ID 呼叫 `mac_type_text`。輸入前需由 AX 確認同一主視窗內焦點是該角色與標籤的欄位；輸入後以目標欄位 AX 讀回唯一標記，清理也只在欄位目前仍完全等於本次標記時進行，並獨立讀回確認。這是「截圖定位、AX 驗證」的混合路徑，不代表純畫面路徑通過。
+
+```sh
+MACCONTROL_RUN_APP_COMPATIBILITY=1 \
+MAC_CONTROL_SERVER=/path/to/mac-control-mcp \
+python3 tests/test_app_compatibility.py wechat \
+  --route visual-ax --window-state visible --baseline-pixels 2582x1280
+```
+
+背景身分檢查使用 `mac_status` 的 `frontmost_bundle_id`；截圖工具的 `foreground_app_before`／`foreground_app_after` 則是 App 顯示名稱，必須與基準 `frontmost_app` 相同。兩種身分各自核對，不互相比較；若缺少基準顯示名稱或前後名稱不符，視覺路徑會在輸入前停止。
+
+WeChat 多視窗範例：第一次不加 `--window-id` 執行；若結果列出 `window_candidates`，選擇要測的視窗 ID 後重跑：
+
+```sh
+MACCONTROL_RUN_APP_COMPATIBILITY=1 \
+MAC_CONTROL_SERVER=/path/to/mac-control-mcp \
+python3 tests/test_app_compatibility.py wechat \
+  --route visual --window-state visible --baseline-pixels 2582x1280 \
+  --window-id 12345
+```
+
+視覺路徑會在暫存目錄編譯本機 Apple Vision OCR helper。每張圖像的 OCR 最長等待 90 秒；逾時、Vision 未實作或其他 helper 錯誤只回報安全錯誤類別，不輸出系統錯誤文字。OCR 文字、信心值與灰階裁切都只留在本機記憶體。只有搜尋標籤唯一、信心足夠且位於預期標題區時才繼續。輸入前必須在搜尋區域看見明確的空欄位提示；沒有辨識結果不能當成空白。若 Vision 同時輸出提示字和重疊在該提示字框內的文字片段，只有片段都屬於同一提示字且信心足夠時才視為同一個提示；任何框外文字、其他文字或不確定情況都會停止。這是由畫面標籤推導的啟發式區域，並非系統提供的原生控制項邊界。
+
+輸入前會先確認搜尋區域只顯示空欄位提示，再以 `mac_computer_use` 點擊提示文字後方，檢查動作回傳的新圖，並要求預期位置出現垂直插入游標的灰階變化；沒有足夠變化就不打字。輸入後必須在同一區域辨識到唯一的本次標記。清理前會再次以 `mac_computer_use` 點擊標記，檢查新圖、確認插入游標，按 Cmd+A 後確認標記仍是唯一文字，且標記範圍出現足夠的像素變化來證明選取，再按 Backspace 並確認空提示恢復。只有當初確認搜尋欄為空、目前欄位仍只顯示本次唯一標記，而且選取畫面證據成立時才會清除；任何 OCR、焦點或選取證據不足時都停止。工具永遠不按 Enter、不點聊天送出按鈕。
+
+焦點與選取判定是畫面啟發式：焦點要求預期插入點附近出現垂直像素變化；選取要求標記文字框內大範圍像素變化。不同 macOS 外觀或 App 樣式可能沒有可辨識的游標或選取效果，此時視覺路徑會拒絕繼續。離線合約測試驗證這些拒絕條件與動作順序；它們不代表 LINE 或 WeChat 已通過實機視覺驗收。
+
+低階純畫面滑鼠與鍵盤操作另由 `tests/test_background_input_fixture.py` 在隔離的 AppKit 測試程式驗收。該 fixture 可使用 AX opaque 模式，並從接收端記錄確認輸入結果；它驗證 MacControl 的背景輸入機制，不代表 LINE 或 WeChat 搜尋欄已通過純畫面相容性。
+
+AX 路徑會在記憶體保存原搜尋欄值，暫時附加本次唯一的測試標記，透過新的 Accessibility tree 獨立讀回，再只在目前值仍是「原值加上本次標記或其遭截斷的前綴」時還原原值並讀回確認。若值已改變成其他內容，工具不清除它，並回報清理狀態。`send`、`Enter` 計數固定為 0。
+
+每次清理前都會再次確認原本的前景 App。若使用者切換 App 或前景身分無法確認，工具不再改動搜尋欄，將清理標為跳過，操作者可在本機手動移除本次測試標記。
+
+輸出內各有 screenshot、click、type、send、readback、cleanup 狀態。背景前景 App 是否改變和實體游標是否移動只輸出布林值。工具不保存截圖或聊天內容；MCP 回傳的圖像與 OCR 只在本機程序記憶體短暫檢查。`--output` 使用新檔案建立模式及僅使用者可讀權限，拒絕覆寫既有檔案。
+
+未設定 `MACCONTROL_RUN_APP_COMPATIBILITY=1` 時，程式只印出 SKIP 並結束。一般本機驗證請用語法檢查和合成聊天室測試；不要為了測真實 App 而啟動或切換 LINE／WeChat。
+
+## 2026-12-11 手動補充實機紀錄
+
+當日 Stage Manager 關閉時取得 LINE `2130x1532` 與 WeChat `2582x1280` 的完整背景視窗影像。LINE 的 `mac_computer_use` 截圖定位、點擊與輸入後以 AX 讀回標記，接著清理確認成功。WeChat 的 `mac_mouse method=sky_click` 以新截圖 ID 點擊，`mac_type_text` 使用點擊後新截圖 ID（回報 `key_method=windowed`）；AX 確認 Search 欄取得焦點、讀回標記並確認清理成功。
+
+這些是手動補充證據，與自動化合約測試分開。2026-12-11 的舊版純 `--route visual` 自動路徑曾在 LINE 因 `visual_search_field_not_proven_empty` 停止，WeChat 的 `mac_computer_use` 點擊也曾回報 `visual_click_or_empty_state_not_confirmed`。`--route visual-ax` 使用的 `mac_mouse method=sky_click` 是另一條截圖加 AX 驗證路徑，不代表純視覺 SkyLight 點擊已支援。紀錄不包含聊天文字或截圖。
+
+## 2026-12-12 純畫面實機紀錄
+
+在 macOS 27.2.1 暫時關閉 Stage Manager 後，使用 `--route visual` 測試 LINE 26.6.0 與 WeChat 4.2.1。兩者分別取得 `2130x1532`、`2582x1280` 完整背景截圖，並正向辨識到空白搜尋欄提示。每個 App 的 `mac_computer_use` 點擊後，測試都因無法從畫面確認插入游標而停止；這可能是焦點未取得，也可能是游標閃爍等視覺判讀限制，不能單憑這項結果判定原因。兩次均未輸入文字、按 Enter 或送出訊息；前景 App 與實體游標未變。Stage Manager 隨後恢復為原先的開啟狀態。完整的純畫面輸入與清理驗收尚未通過。
+
+同日另以 `--click-method sky_click` 驗證選用的 `mac_computer_use` SkyLight 點擊路徑。LINE 的 `2130x1532` 完整背景截圖正向辨識到空白提示，單次點擊已回報發送，但點擊後仍未觀察到插入游標（`visual_focus_caret_not_observed_in_search_region`）。WeChat 使用視窗 ID `225` 取得 `2582x1280` 完整背景截圖並辨識到空白提示；單次點擊後無法確認點擊已發送或空白提示仍存在（`visual_click_or_empty_state_not_confirmed`）。兩次都沒有輸入標記、按 Enter 或送出訊息，前景 App 與實體游標未變；沒有重試點擊。
+
+目前不會在點擊後以 `mac_computer_use action=screenshot` 輪詢游標：這會取代點擊回傳的 token，改發 `keyboard_ready=false` 的新 token，因此之後不能再用它安全打字。必須先由另行的 production 變更提供可保留鍵盤就緒狀態的唯讀觀察方式，才能安全驗收延遲出現的游標；在此之前游標未被確認時一律停止。
+
+另一次使用 `--wait-after-ms 500` 的驗收中，LINE 點擊一次且回報已發送，但仍未觀察到插入游標；WeChat 的搜尋標籤 OCR 信心不足，因此未點擊。兩者都沒有輸入文字或按 Enter，前景 App 與實體游標未變。
+
+最新一次 `--diagnose-focus --wait-after-ms 500` 驗收中，LINE 使用 `sky_click` 點擊一次，點擊後仍辨識到原空白提示；點擊點、提示框左緣與右緣三個候選位置，在像素差異門檻 48 下的最長垂直變化列數及變化列數皆為 0。這只表示該張點擊後截圖在三個窄取樣位置沒有達到門檻的差異，不能證明點擊未生效或欄位未取得焦點。WeChat 的搜尋標籤 OCR 信心不足，點擊前即停止，沒有點擊。沒有輸入文字、按 Enter 或清理；Stage Manager 已恢復。
+
+後續有界掃描版診斷在 LINE 點擊後掃描 337 個水平中心、51 列，沒有任何中心出現達到門檻的變化列，原空白提示仍被辨識。之後的唯讀 AX 檢查顯示搜尋 `AXTextField` 為焦點；由於此前已多次點擊，這不能證明最後一次點擊造成焦點。這項觀察支持「背景搜尋欄取得焦點時，仍可能沒有可觀察的游標像素變化」，所以純畫面驗收仍不能把點擊已發送或 AX 後續焦點狀態當成該次點擊成功的證明。WeChat 因點擊前 OCR 信心不足而未點擊。沒有輸入文字或按 Enter；Stage Manager 已恢復開啟。

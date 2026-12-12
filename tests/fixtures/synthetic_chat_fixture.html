@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Synthetic Chat Fixture</title>
+  <style>
+    body { font: 16px system-ui, sans-serif; margin: 2rem auto; max-width: 52rem; padding: 0 1rem; }
+    input, button { font: inherit; padding: .5rem; }
+    .results button { display: block; margin: .5rem 0; width: 100%; text-align: left; }
+    .selected { outline: 3px solid #3976d2; }
+    pre { background: #f4f4f4; overflow-wrap: anywhere; padding: 1rem; }
+  </style>
+</head>
+<body>
+  <h1>Synthetic Chat Fixture</h1>
+  <p>This page uses only synthetic contacts and messages on this Mac.</p>
+
+  <label for="search">Search</label>
+  <input id="search" type="search" autocomplete="off">
+  <div id="results" class="results" aria-live="polite"></div>
+
+  <p>Search delay: <input id="delay" type="number" min="0" max="5000" value="250"> ms
+     <button id="apply-delay" type="button">Apply delay</button>
+     <button id="reset" type="button">Reset fixture</button></p>
+
+  <label for="composer">Message</label>
+  <textarea id="composer" rows="3" style="display:block;width:100%"></textarea>
+  <button id="send" type="button">Send synthetic message</button>
+  <p>Selected receiver: <strong id="selected">none</strong></p>
+  <h2>Receiver state</h2>
+  <pre id="state" aria-live="polite">Loading receiver state…</pre>
+
+  <script>
+    const search = document.querySelector('#search');
+    const results = document.querySelector('#results');
+    const delay = document.querySelector('#delay');
+    const composer = document.querySelector('#composer');
+    let searchSequence = 0;
+
+    async function request(path, payload) {
+      const options = payload === undefined ? {} : {
+        method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)
+      };
+      const response = await fetch(`/api/${path}`, options);
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'fixture_request_failed');
+      return data;
+    }
+
+    function renderState(state) {
+      document.querySelector('#selected').textContent = state.selected_thread_id || 'none';
+      document.querySelector('#state').textContent = JSON.stringify(state, null, 2);
+    }
+
+    search.addEventListener('input', async () => {
+      const sequence = ++searchSequence;
+      try {
+        const response = await request('search', {query: search.value});
+        if (sequence !== searchSequence) return;
+        results.replaceChildren();
+        for (const item of response.results) {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.dataset.threadId = item.id;
+          button.textContent = `${item.name} — ${item.detail}`;
+          button.addEventListener('click', async () => {
+            const state = await request('select', {thread_id: item.id});
+            for (const row of results.querySelectorAll('button')) row.classList.remove('selected');
+            button.classList.add('selected');
+            renderState(state);
+          });
+          results.append(button);
+        }
+        renderState(response.state);
+      } catch (error) {
+        results.textContent = 'Fixture request failed.';
+      }
+    });
+
+    composer.addEventListener('input', async () => {
+      try { renderState(await request('draft', {text: composer.value})); }
+      catch (_error) { /* The receiver state remains available from /api/state. */ }
+    });
+
+    document.querySelector('#send').addEventListener('click', async () => {
+      try {
+        const state = await request('send', {text: composer.value});
+        composer.value = '';
+        renderState(state);
+      } catch (_error) {
+        renderState(await request('state'));
+      }
+    });
+
+    document.querySelector('#apply-delay').addEventListener('click', async () => {
+      try { renderState(await request('config', {search_delay_ms: Number(delay.value)})); }
+      catch (_error) { renderState(await request('state')); }
+    });
+
+    document.querySelector('#reset').addEventListener('click', async () => {
+      try {
+        const state = await request('reset', {search_delay_ms: Number(delay.value)});
+        search.value = '';
+        composer.value = '';
+        results.replaceChildren();
+        renderState(state);
+      } catch (_error) { renderState(await request('state')); }
+    });
+
+    request('state').then(renderState).catch(() => {
+      document.querySelector('#state').textContent = 'Fixture receiver unavailable.';
+    });
+  </script>
+</body>
+</html>
