@@ -2,6 +2,8 @@ import json
 import pathlib
 import plistlib
 import re
+import subprocess
+import tempfile
 import unittest
 
 
@@ -101,7 +103,7 @@ class BrowserExtensionTests(unittest.TestCase):
     def test_dom_agent_keeps_refs_isolated_and_omits_password_values(self):
         source = (EXTENSION / "shared/dom-agent.js").read_text(encoding="utf-8")
         self.assertIn("new Map()", source)
-        self.assertIn("refs.set(ref, { element, generation: snapshotGeneration, fingerprint: fingerprint(element) })", source)
+        self.assertIn("refs.set(ref, { element, generation: snapshotGeneration, fingerprint: targetFingerprint })", source)
         self.assertIn("snapshotGeneration += 1", source)
         self.assertIn("refs.clear()", source)
         self.assertIn("entry?.generation === snapshotGeneration", source)
@@ -112,6 +114,76 @@ class BrowserExtensionTests(unittest.TestCase):
         self.assertNotIn("data-maccontrol-ref", source)
         self.assertNotIn("eval(", source)
         self.assertNotIn("new Function", source)
+
+    def test_browser_content_is_opt_in_bounded_and_document_scoped(self):
+        swift = (ROOT / "Sources/MacControl/BrowserControl.swift").read_text(encoding="utf-8")
+        core = (EXTENSION / "shared/background-core.js").read_text(encoding="utf-8")
+        agent = (EXTENSION / "shared/dom-agent.js").read_text(encoding="utf-8")
+        docs = (ROOT / "docs/BROWSER_CONTROL.zh-TW.md").read_text(encoding="utf-8")
+        self.assertIn('"include_content": ["type": "boolean"', swift)
+        self.assertIn('if includeContent { payload["include_content"] = true }', swift)
+        self.assertIn('request.include_content === true', core)
+        self.assertIn('currentIdentity.token !== documentIdentity.token', core)
+        self.assertIn('currentOrigin !== authorizedOrigin || !stillAuthorized', core)
+        self.assertIn('const maxContentItems = 40', agent)
+        self.assertIn('const maxContentText = 400', agent)
+        self.assertIn('const maxContentPageText = 6000', agent)
+        self.assertIn('const maxTextNodeScanUnits = 8192', agent)
+        self.assertIn('const maxTextScanUnitsPerRequest = 50000', agent)
+        self.assertIn('"spinbutton", "slider", "scrollbar", "progressbar", "meter"', agent)
+        self.assertIn('const maxAncestorChecksPerRequest = 50000', agent)
+        self.assertIn('ancestorCheckLimitReached', agent)
+        self.assertIn("hasExplicitClip", agent)
+        self.assertIn("fullyInsideOverflowClip", agent)
+        self.assertIn("transparentTextColor", agent)
+        self.assertIn('`contenteditable`', docs)
+        self.assertIn('`role=textbox/searchbox/combobox`', docs)
+        self.assertIn('role=spinbutton/slider/scrollbar/progressbar/meter', docs)
+        self.assertIn('視窗外的 link 仍可能以空標籤附 ref', docs)
+        self.assertIn('像素級可見度', docs)
+        self.assertIn('UTF-16 code units', docs)
+        self.assertNotIn("element.innerText", agent)
+
+    def test_browser_content_fixture_covers_authorization_navigation_and_content_boundaries(self):
+        completed = subprocess.run(
+            ["node", str(ROOT / "tests/browser_content_fixture.js")],
+            check=True, capture_output=True, text=True
+        )
+        self.assertIn("browser content fixture passed", completed.stdout)
+
+    def test_browser_content_unicode_snapshot_parses_with_foundation_jsonserialization(self):
+        generated = subprocess.run(
+            ["node", str(ROOT / "tests/browser_content_fixture.js"), "--emit-json"],
+            check=True, capture_output=True, text=True
+        )
+        parsed = subprocess.run(
+            ["swift", str(ROOT / "tests/browser_content_json_fixture.swift")],
+            check=True, capture_output=True, text=True, input=generated.stdout
+        )
+        self.assertIn("Foundation JSONSerialization parsed browser content", parsed.stdout)
+
+    def test_browser_include_content_accepts_only_json_boolean_types(self):
+        sources = [
+            ROOT / "Sources/MacControl/BrowserControl.swift",
+            ROOT / "Sources/MacControl/CapabilityDiagnostics.swift",
+            ROOT / "Sources/MacControl/Failure.swift",
+            ROOT / "Sources/Shared/BrowserNativeWire.swift",
+            ROOT / "Sources/Shared/Cancellation.swift",
+            ROOT / "Sources/Shared/CurtainState.swift",
+            ROOT / "Sources/Shared/JSON.swift",
+            ROOT / "tests/browser_content_boolean_fixture.swift",
+        ]
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            executable = pathlib.Path(temporary_directory) / "browser-content-boolean-tests"
+            subprocess.run(
+                ["swiftc", "-parse-as-library", "-module-cache-path", str(ROOT / ".build/module-cache"),
+                 *(str(source) for source in sources), "-o", str(executable)],
+                check=True, capture_output=True, text=True,
+            )
+            completed = subprocess.run(
+                [str(executable)], check=True, capture_output=True, text=True
+            )
+        self.assertIn("Browser include_content accepts only JSON booleans", completed.stdout)
 
     def test_extension_status_requires_a_native_handshake_and_reports_safari_poll_state(self):
         core = (EXTENSION / "shared/background-core.js").read_text(encoding="utf-8")

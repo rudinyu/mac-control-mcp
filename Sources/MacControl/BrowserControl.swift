@@ -1,8 +1,14 @@
+import CoreFoundation
 import Darwin
 import Foundation
 import Security
 
 private let browserNames = ["chrome", "firefox", "safari"]
+
+func browserContentBooleanValue(_ raw: Any) -> Bool? {
+    guard let value = raw as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID() else { return nil }
+    return value.boolValue
+}
 
 private final class BrowserPeer {
     let browser: String
@@ -454,6 +460,15 @@ final class BrowserControl {
         let output = { (properties: [String: Any], required: [String]) in
             ["type": "object", "properties": properties, "required": required] as [String: Any]
         }
+        let contentItem: [String: Any] = [
+            "type": "object",
+            "properties": [
+                "type": ["type": "string", "enum": ["heading", "paragraph", "list_item", "table_cell"]],
+                "text": ["type": "string", "maxLength": 400]
+            ],
+            "required": ["type", "text"],
+            "additionalProperties": false
+        ]
         return [
             ["name": "mac_browser_tabs",
              "description": "List tabs from one browser extension source. Only explicitly authorized HTTP(S) sites expose their URL and title; URL query and fragment are redacted. An ungranted page is reported without its URL; grant access from that browser's extension controls. Chrome and Firefox use Native Messaging; Safari uses its app extension and the shared App Group. Multiple MCP servers share the active private bridge owner.",
@@ -464,15 +479,19 @@ final class BrowserControl {
                                      ["browser", "source", "connected", "user_action_required", "message"]),
              "annotations": ["readOnlyHint": true, "openWorldHint": false]],
             ["name": "mac_browser_snapshot",
-             "description": "Read a bounded semantic DOM snapshot from an authorized tab. URL query and fragment, password fields, and field values are never returned. Each new snapshot invalidates prior refs; changed or unsuitable targets are rejected. Snapshot refs can be used with mac_browser_action.",
+             "description": "Read a bounded semantic DOM snapshot from an authorized tab. URL query and fragment, password fields, and field values are never returned. Set include_content to true to also read a bounded set of visible headings, paragraphs, list items, and table cells. Content is omitted by default. Each new snapshot invalidates prior refs; changed or unsuitable targets are rejected. Snapshot refs can be used with mac_browser_action.",
              "inputSchema": ["type": "object", "properties": ["browser": browser, "tab_id": tab,
                                                                      "max_items": ["type": "integer", "minimum": 1, "maximum": 100,
-                                                                                   "description": "Maximum semantic elements to return; capped at 100."]],
+                                                                                   "description": "Maximum semantic elements to return; capped at 100."],
+                                                                     "include_content": ["type": "boolean",
+                                                                                         "description": "Opt in to reading bounded visible body text. Defaults to false."]],
                              "required": ["browser", "tab_id"], "additionalProperties": false],
              "outputSchema": output(["browser": string, "source": string, "connected": ["type": "boolean"],
                                       "busy": ["type": "boolean"], "owner_active": ["type": "boolean"],
                                       "tab_id": integer, "url": string, "title": string, "items": ["type": "array"],
-                                      "truncated": ["type": "boolean"], "user_action_required": ["type": "boolean"], "message": string],
+                                      "truncated": ["type": "boolean"], "content": ["type": "array", "maxItems": 40, "items": contentItem],
+                                      "content_truncated": ["type": "boolean"],
+                                      "user_action_required": ["type": "boolean"], "message": string],
                                      ["browser", "source", "connected", "user_action_required", "message"]),
              "annotations": ["readOnlyHint": true, "openWorldHint": false]],
             ["name": "mac_browser_action",
@@ -512,6 +531,12 @@ final class BrowserControl {
             }
             let maxItems = min(max(arguments["max_items"] as? Int ?? 60, 1), 100)
             payload = ["command": "snapshot", "tab_id": tabID, "max_items": maxItems]
+            if let rawIncludeContent = arguments["include_content"] {
+                guard let includeContent = browserContentBooleanValue(rawIncludeContent) else {
+                    return invalid(browser: browser, message: "include_content must be a boolean.")
+                }
+                if includeContent { payload["include_content"] = true }
+            }
         case "mac_browser_action":
             guard let tabID = arguments["tab_id"] as? Int, tabID >= 0,
                   let ref = arguments["ref"] as? String, ref.range(of: "^mc-[A-Za-z0-9_-]{8,80}$", options: .regularExpression) != nil,
@@ -550,14 +575,17 @@ final class BrowserControl {
                                "tabs": result["tabs"] ?? [], "message": result["message"] ?? "Browser connection is unavailable."])
         }
         if name == "mac_browser_snapshot" {
-            return toolResult(["browser": result["browser"] ?? browser, "source": result["source"] ?? "mac-control",
-                               "connected": result["connected"] ?? false,
-                               "user_action_required": result["user_action_required"] ?? false,
-                               "busy": result["busy"] ?? false, "owner_active": result["owner_active"] ?? false,
-                               "tab_id": result["tab_id"] ?? arguments["tab_id"] ?? 0, "url": result["url"] ?? "",
-                               "title": result["title"] ?? "", "items": result["items"] ?? [],
-                               "truncated": result["truncated"] ?? false,
-                               "message": result["message"] ?? "Browser connection is unavailable."])
+            var snapshot: [String: Any] = ["browser": result["browser"] ?? browser, "source": result["source"] ?? "mac-control",
+                                           "connected": result["connected"] ?? false,
+                                           "user_action_required": result["user_action_required"] ?? false,
+                                           "busy": result["busy"] ?? false, "owner_active": result["owner_active"] ?? false,
+                                           "tab_id": result["tab_id"] ?? arguments["tab_id"] ?? 0, "url": result["url"] ?? "",
+                                           "title": result["title"] ?? "", "items": result["items"] ?? [],
+                                           "truncated": result["truncated"] ?? false,
+                                           "message": result["message"] ?? "Browser connection is unavailable."]
+            if let content = result["content"] { snapshot["content"] = content }
+            if let contentTruncated = result["content_truncated"] { snapshot["content_truncated"] = contentTruncated }
+            return toolResult(snapshot)
         }
         if name == "mac_browser_action" {
             let action = arguments["action"] as? String ?? ""

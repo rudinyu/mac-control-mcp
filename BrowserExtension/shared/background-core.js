@@ -43,6 +43,14 @@
     } catch { return null; }
   }
 
+  function pageOrigin(rawURL) {
+    try {
+      const url = new URL(rawURL);
+      if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+      return url.origin;
+    } catch { return null; }
+  }
+
   function redactURL(rawURL) {
     try {
       const url = new URL(rawURL);
@@ -207,7 +215,39 @@
           message: "This site has not been granted to the extension. Open its toolbar popup, grant this site's access, and connect MacControl." };
       }
       if (request.command === "snapshot") {
-        const result = await pageMessage(request.tab_id, { command: "snapshot", max_items: request.max_items });
+        const includeContent = request.include_content === true;
+        const authorizedOrigin = includeContent ? pageOrigin(tab.url || "") : null;
+        const result = await pageMessage(request.tab_id, { command: "snapshot", max_items: request.max_items,
+          ...(includeContent ? { include_content: true } : {}) });
+        if (includeContent) {
+          const documentIdentity = result?.document_identity;
+          if (!authorizedOrigin || typeof documentIdentity?.token !== "string" || documentIdentity.token.length < 16 ||
+              documentIdentity.origin !== authorizedOrigin) {
+            return { ...base, tab_id: request.tab_id, user_action_required: true,
+              message: "The tab changed while reading visible page content. Take a new snapshot and retry." };
+          }
+          let currentIdentity;
+          let currentTab;
+          try {
+            currentIdentity = await call(api.tabs, "sendMessage", request.tab_id, { command: "identity" });
+            currentTab = await call(api.tabs, "get", request.tab_id);
+          } catch {
+            return { ...base, tab_id: request.tab_id, user_action_required: true,
+              message: "The document identity changed or became unavailable while reading visible page content. Take a new snapshot and retry." };
+          }
+          const currentOrigin = pageOrigin(currentTab?.url || "");
+          let stillAuthorized = false;
+          try { stillAuthorized = await hasSitePermission(currentTab?.url || ""); } catch { stillAuthorized = false; }
+          if (!currentIdentity || typeof currentIdentity.token !== "string" || currentIdentity.token.length < 16 ||
+              currentIdentity.token !== documentIdentity.token || currentIdentity.origin !== authorizedOrigin ||
+              currentOrigin !== authorizedOrigin || !stillAuthorized) {
+            return { ...base, tab_id: request.tab_id, user_action_required: true,
+              message: "The tab navigated or its authorization changed while reading visible page content. Take a new snapshot and retry." };
+          }
+          const { document_identity: _documentIdentity, ...visibleResult } = result;
+          return { ...base, ...visibleResult, ok: true, tab_id: request.tab_id,
+            url: redactURL(currentTab.url || ""), title: currentTab.title || "" };
+        }
         return { ...base, ...result, ok: true, tab_id: request.tab_id, url: redactURL(tab.url || ""), title: tab.title || "" };
       }
       if (request.command === "action") {
