@@ -921,11 +921,18 @@ class MCPProtocolTests(unittest.TestCase):
         properties = markup["inputSchema"]["properties"]
         self.assertEqual(set(properties),
                          {"app", "background", "window", "display", "full_resolution", "annotations", "redactions", "ocr",
-                          "capture_method"})
+                          "capture_method", "include_ocr_candidates"})
+        self.assertEqual(properties["include_ocr_candidates"]["type"], "boolean")
+        self.assertIn("Requires ocr:true", properties["include_ocr_candidates"]["description"])
         self.assertEqual(properties["capture_method"]["enum"], ["auto", "skylight"])
         self.assertEqual(properties["redactions"]["items"]["required"], ["x", "y", "width", "height"])
         self.assertEqual(properties["annotations"]["items"]["required"], ["type", "x1", "y1", "x2", "y2"])
         self.assertEqual(markup["outputSchema"]["properties"]["recognized_text"]["type"], "array")
+        candidates = markup["outputSchema"]["properties"]["recognized_text_candidates"]
+        self.assertEqual(candidates["type"], "array")
+        self.assertEqual(candidates["maxItems"], 100)
+        self.assertEqual(candidates["items"]["properties"]["verified"]["type"], "boolean")
+        self.assertIn("recognized_text_candidates", markup["outputSchema"]["required"])
         self.assertEqual(markup["outputSchema"]["properties"]["coordinate_space"]["enum"], ["display", "window"])
         self.assertEqual(markup["outputSchema"]["properties"]["screenshot_id"]["type"], "string")
         self.assertEqual(markup["outputSchema"]["properties"]["capture_method"]["enum"],
@@ -942,6 +949,11 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertEqual(listed["mac_mouse"]["outputSchema"]["required"],
                          ["action", "app", "method", "event_posted", "delivered", "verified", "window", "foreground_app_before",
                           "foreground_app_after", "foreground_changed", "message"])
+
+        rejected = self.error_details("mac_screenshot_markup", {
+            "ocr": False, "include_ocr_candidates": True
+        })
+        self.assertEqual(rejected, {"code": "INVALID_ARGS", "delivered": False, "retry": "fix"})
 
         response = self.request("tools/call", {"name": "mac_screenshot_markup", "arguments": {"secret": "x"}})
         self.assertTrue(response["result"]["isError"])

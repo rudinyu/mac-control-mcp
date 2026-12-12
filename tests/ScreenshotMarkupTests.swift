@@ -55,6 +55,8 @@ private func imageWithText() -> CGImage {
 private enum ScreenshotMarkupTests {
     static func main() {
         testRasterOrderAndOpaqueRedaction()
+        testOCRCandidateCoordinatesAndPrivacyBoundary()
+        testOCRCandidateLimitsAndValidation()
         testBadRegionsAreRejected()
         testRedactionsBlockMouseCoordinates()
         testScreenshotWindowPairSelection()
@@ -96,6 +98,89 @@ private enum ScreenshotMarkupTests {
             check("OCR runs after redaction", OCRSawOpaqueRedaction && result.recognizedText == ["only final pixels are visible to OCR"])
         } catch {
             check("valid rendering succeeds: \(error.localizedDescription)", false)
+        }
+    }
+
+    private static func testOCRCandidateCoordinatesAndPrivacyBoundary() {
+        let source = solidImage(width: 256, height: 128)
+        var recognizerSawExpectedDimensions = false
+        var recognizerSawOpaqueRedaction = false
+        do {
+            let result = try ScreenshotMarkup.process(
+                source: source, annotations: [],
+                redactions: [.init(x: 0.25, y: 0.25, width: 0.5, height: 0.5)],
+                recognizeText: true, includeTextCandidates: true,
+                textRecognizer: { _ in ["legacy OCR stays available"] },
+                candidateRecognizer: { finalImage in
+                    recognizerSawExpectedDimensions = finalImage.width == 256 && finalImage.height == 128
+                    recognizerSawOpaqueRedaction = isOpaqueBlack(finalImage, x: 128, y: 64)
+                    return [ScreenshotMarkup.TextObservation(
+                        text: "Retina target", boundingBox: CGRect(x: 0.25, y: 0.25, width: 0.25, height: 0.5),
+                        confidence: 0.91)]
+                })
+            check("candidate OCR receives the full-resolution image", recognizerSawExpectedDimensions)
+            check("candidate OCR receives the image after opaque redaction", recognizerSawOpaqueRedaction)
+            check("legacy recognized_text remains unchanged when candidates are enabled",
+                  result.recognizedText == ["legacy OCR stays available"])
+            check("Vision bottom-left box maps to top-left Retina pixels",
+                  result.recognizedTextCandidates.first?.bounds == ScreenshotMarkup.PixelRect(x: 64, y: 32, width: 64, height: 64))
+            check("candidate carries OCR text and confidence",
+                  result.recognizedTextCandidates.first?.text == "Retina target"
+                    && result.recognizedTextCandidates.first?.confidence == 0.91)
+        } catch {
+            check("OCR candidate processing succeeds: \(error.localizedDescription)", false)
+        }
+    }
+
+    private static func testOCRCandidateLimitsAndValidation() {
+        let source = solidImage(width: 128, height: 64)
+        let validBox = CGRect(x: 0.1, y: 0.2, width: 0.2, height: 0.3)
+        let invalid: [ScreenshotMarkup.TextObservation] = [
+            .init(text: "outside", boundingBox: CGRect(x: -0.01, y: 0.1, width: 0.2, height: 0.2), confidence: 0.9),
+            .init(text: "nan box", boundingBox: CGRect(x: .nan, y: 0.1, width: 0.2, height: 0.2), confidence: 0.9),
+            .init(text: "zero box", boundingBox: CGRect(x: 0.1, y: 0.1, width: 0, height: 0.2), confidence: 0.9),
+            .init(text: "nan confidence", boundingBox: validBox, confidence: .nan),
+            .init(text: "low confidence", boundingBox: validBox, confidence: -0.01),
+            .init(text: "high confidence", boundingBox: validBox, confidence: 1.01)
+        ]
+        do {
+            let filtered = try ScreenshotMarkup.process(
+                source: source, annotations: [], redactions: [], recognizeText: true,
+                includeTextCandidates: true,
+                candidateRecognizer: { _ in invalid })
+            check("reject non-finite, out-of-bounds, empty, and invalid-confidence candidates",
+                  filtered.recognizedTextCandidates.isEmpty)
+
+            let tooMany = (0..<(ScreenshotMarkup.maximumTextCandidates + 8)).map { index in
+                ScreenshotMarkup.TextObservation(text: "\(index)", boundingBox: validBox, confidence: 0.5)
+            }
+            let bounded = try ScreenshotMarkup.process(
+                source: source, annotations: [], redactions: [], recognizeText: true,
+                includeTextCandidates: true, candidateRecognizer: { _ in tooMany })
+            check("candidate count is capped", bounded.recognizedTextCandidates.count == ScreenshotMarkup.maximumTextCandidates)
+
+            let oversizedText = String(repeating: "x", count: ScreenshotMarkup.maximumCandidateTextLength + 80)
+            let truncated = try ScreenshotMarkup.process(
+                source: source, annotations: [], redactions: [], recognizeText: true,
+                includeTextCandidates: true,
+                candidateRecognizer: { _ in [.init(text: oversizedText, boundingBox: validBox, confidence: 0.5)] })
+            check("candidate text length is capped and disclosed",
+                  truncated.recognizedTextCandidates.first?.text.count == ScreenshotMarkup.maximumCandidateTextLength
+                    && truncated.recognizedTextCandidates.first?.textTruncated == true)
+
+            let repeatedLongText = (0..<ScreenshotMarkup.maximumTextCandidates).map { _ in
+                ScreenshotMarkup.TextObservation(text: oversizedText, boundingBox: validBox, confidence: 0.5)
+            }
+            let totalBounded = try ScreenshotMarkup.process(
+                source: source, annotations: [], redactions: [], recognizeText: true,
+                includeTextCandidates: true,
+                candidateRecognizer: { _ in repeatedLongText })
+            let totalScalarCount = totalBounded.recognizedTextCandidates.reduce(0) {
+                $0 + $1.text.unicodeScalars.count
+            }
+            check("total candidate text is capped", totalScalarCount <= ScreenshotMarkup.maximumCandidateTextCharacters)
+        } catch {
+            check("OCR candidate limits process successfully: \(error.localizedDescription)", false)
         }
     }
 
@@ -220,11 +305,16 @@ private enum ScreenshotMarkupTests {
         do {
             let result = try ScreenshotMarkup.process(
                 source: imageWithText(), annotations: [],
-                redactions: [.init(x: 0, y: 0, width: 0.45, height: 1)], recognizeText: true)
+                redactions: [.init(x: 0, y: 0, width: 0.45, height: 1)],
+                recognizeText: true, includeTextCandidates: true)
             let recognized = result.recognizedText.joined(separator: " ").uppercased()
+            let candidates = result.recognizedTextCandidates.map(\.text).joined(separator: " ").uppercased()
             check("Vision runs locally on the final image", !result.recognizedText.isEmpty)
             check("Vision cannot read text under the black redaction", !recognized.contains("PRIVATE"))
             check("Vision still reads unredacted text", recognized.contains("PUBLIC"))
+            check("candidate OCR cannot read text under the black redaction", !candidates.contains("PRIVATE"))
+            check("candidate OCR still finds unredacted text",
+                  result.recognizedTextCandidates.contains { $0.text.uppercased().contains("PUBLIC") })
         } catch {
             check("Vision OCR succeeds on synthetic text: \(error.localizedDescription)", false)
         }

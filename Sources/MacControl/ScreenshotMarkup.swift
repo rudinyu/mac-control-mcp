@@ -88,15 +88,43 @@ enum ScreenshotMarkup {
         let lineWidth: Double
     }
 
+    // Vision boxes use normalized coordinates with a bottom-left origin. PixelRect is the corresponding
+    // half-open rectangle in the final returned image, with a top-left origin.
+    struct PixelRect: Equatable {
+        let x: Int
+        let y: Int
+        let width: Int
+        let height: Int
+    }
+
+    struct TextObservation {
+        let text: String
+        let boundingBox: CGRect
+        let confidence: Double
+    }
+
+    struct TextCandidate {
+        let text: String
+        let bounds: PixelRect
+        let confidence: Double
+        let textTruncated: Bool
+    }
+
     struct Rendered {
         let image: CGImage
         let png: Data
         let recognizedText: [String]
+        let recognizedTextCandidates: [TextCandidate]
         let width: Int
         let height: Int
     }
 
     static let maximumShapes = 50
+    static let maximumTextCandidates = 100
+    static let maximumCandidateTextLength = 512
+    static let maximumCandidateTextCharacters = 10_000
+    private static let maximumRecognitionObservations = 300
+    private static let maximumRecognizedTextCharacters = 20_000
 
     // A selected AX window may be chosen from a larger app window set only when the match is one-to-one in
     // both directions. Without a ref, the image must identify exactly one pair for the app.
@@ -169,9 +197,11 @@ enum ScreenshotMarkup {
         return lower <= upper
     }
 
-    // The optional recognizer is only a test seam. The normal app and MCP path use Vision on the final raster.
+    // The optional recognizers are test seams. The normal app and MCP path use Vision on the final raster.
     static func process(source: CGImage, annotations: [Annotation], redactions: [UnitRect], recognizeText: Bool,
-                        textRecognizer: ((CGImage) throws -> [String])? = nil) throws -> Rendered {
+                        includeTextCandidates: Bool = false,
+                        textRecognizer: ((CGImage) throws -> [String])? = nil,
+                        candidateRecognizer: ((CGImage) throws -> [TextObservation])? = nil) throws -> Rendered {
         guard annotations.count <= maximumShapes, redactions.count <= maximumShapes else {
             throw ScreenshotMarkupError.tooManyShapes
         }
@@ -252,12 +282,28 @@ enum ScreenshotMarkup {
         guard png.count <= 32 * 1024 * 1024 else { throw ScreenshotMarkupError.imageTooLarge }
 
         let recognizedText: [String]
+        let recognizedTextCandidates: [TextCandidate]
         if recognizeText {
             do {
-                if let textRecognizer {
+                if includeTextCandidates {
+                    let observations: [TextObservation]
+                    if let candidateRecognizer {
+                        observations = try candidateRecognizer(finalImage)
+                    } else {
+                        observations = try recognizeObservations(finalImage)
+                    }
+                    if let textRecognizer {
+                        recognizedText = try textRecognizer(finalImage)
+                    } else {
+                        recognizedText = legacyTextLines(from: observations)
+                    }
+                    recognizedTextCandidates = makeTextCandidates(from: observations, width: width, height: height)
+                } else if let textRecognizer {
                     recognizedText = try textRecognizer(finalImage)
+                    recognizedTextCandidates = []
                 } else {
-                    recognizedText = try recognize(finalImage)
+                    recognizedText = legacyTextLines(from: try recognizeObservations(finalImage))
+                    recognizedTextCandidates = []
                 }
             } catch let error as ScreenshotMarkupError {
                 throw error
@@ -266,8 +312,10 @@ enum ScreenshotMarkup {
             }
         } else {
             recognizedText = []
+            recognizedTextCandidates = []
         }
         return Rendered(image: finalImage, png: png, recognizedText: recognizedText,
+                        recognizedTextCandidates: recognizedTextCandidates,
                         width: width, height: height)
     }
 
@@ -312,7 +360,7 @@ enum ScreenshotMarkup {
         context.strokePath()
     }
 
-    private static func recognize(_ image: CGImage) throws -> [String] {
+    private static func recognizeObservations(_ image: CGImage) throws -> [TextObservation] {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.recognitionLanguages = ["zh-Hant", "en-US"]
@@ -323,16 +371,81 @@ enum ScreenshotMarkup {
         } catch {
             throw ScreenshotMarkupError.recognitionFailed(error.localizedDescription)
         }
+        return (request.results ?? []).prefix(maximumRecognitionObservations).compactMap { observation in
+            guard let candidate = observation.topCandidates(1).first, !candidate.string.isEmpty else { return nil }
+            return TextObservation(text: candidate.string,
+                                   boundingBox: observation.boundingBox,
+                                   confidence: Double(candidate.confidence))
+        }
+    }
+
+    private static func legacyTextLines(from observations: [TextObservation]) -> [String] {
         var lines: [String] = []
-        var characterBudget = 20_000
-        for observation in (request.results ?? []).prefix(300) {
-            guard characterBudget > 0,
-                  let candidate = observation.topCandidates(1).first,
-                  !candidate.string.isEmpty else { continue }
-            let line = String(candidate.string.prefix(min(candidate.string.count, characterBudget)))
+        var characterBudget = maximumRecognizedTextCharacters
+        for observation in observations.prefix(maximumRecognitionObservations) {
+            guard characterBudget > 0, !observation.text.isEmpty else { continue }
+            let line = String(observation.text.prefix(min(observation.text.count, characterBudget)))
             lines.append(line)
             characterBudget -= line.count
         }
         return lines
+    }
+
+    private static func makeTextCandidates(from observations: [TextObservation], width: Int,
+                                           height: Int) -> [TextCandidate] {
+        guard width > 0, height > 0 else { return [] }
+        var candidates: [TextCandidate] = []
+        var characterBudget = maximumCandidateTextCharacters
+        for observation in observations.prefix(maximumRecognitionObservations) {
+            guard candidates.count < maximumTextCandidates,
+                  characterBudget > 0,
+                  !observation.text.isEmpty,
+                  observation.confidence.isFinite,
+                  (0...1).contains(observation.confidence),
+                  let bounds = pixelBounds(for: observation.boundingBox, width: width, height: height) else {
+                continue
+            }
+            let scalarLimit = min(observation.text.unicodeScalars.count,
+                                  min(maximumCandidateTextLength, characterBudget))
+            guard scalarLimit > 0 else { continue }
+            var text = ""
+            var scalarCount = 0
+            for character in observation.text {
+                let characterScalars = character.unicodeScalars.count
+                guard scalarCount + characterScalars <= scalarLimit else { break }
+                text.append(character)
+                scalarCount += characterScalars
+            }
+            guard scalarCount > 0 else { continue }
+            candidates.append(TextCandidate(text: text, bounds: bounds,
+                                            confidence: observation.confidence,
+                                            textTruncated: text != observation.text))
+            characterBudget -= scalarCount
+        }
+        return candidates
+    }
+
+    // Reject invalid or partially out-of-image Vision boxes instead of rounding them into misleading coordinates.
+    // No crop is applied in this feature: the returned pixel bounds always refer to the complete final raster.
+    private static func pixelBounds(for box: CGRect, width: Int, height: Int) -> PixelRect? {
+        let minX = Double(box.minX)
+        let minY = Double(box.minY)
+        let maxX = Double(box.maxX)
+        let maxY = Double(box.maxY)
+        guard minX.isFinite, minY.isFinite, maxX.isFinite, maxY.isFinite,
+              box.width > 0, box.height > 0,
+              minX >= 0, minY >= 0, maxX <= 1, maxY <= 1 else {
+            return nil
+        }
+
+        let left = Int(floor(minX * Double(width)))
+        let top = Int(floor((1 - maxY) * Double(height)))
+        let right = Int(ceil(maxX * Double(width)))
+        let bottom = Int(ceil((1 - minY) * Double(height)))
+        guard left >= 0, top >= 0, right <= width, bottom <= height,
+              right > left, bottom > top else {
+            return nil
+        }
+        return PixelRect(x: left, y: top, width: right - left, height: bottom - top)
     }
 }
