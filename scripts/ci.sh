@@ -138,6 +138,7 @@ python3 "$project_dir/tests/test_mcp_server.py" "$project_dir/.build/fake-mcp-se
 python3 "$project_dir/tests/test_protocol.py" "$project_dir/.build/mac-control-mcp"
 python3 "$project_dir/tests/test_browser_extension.py"
 python3 "$project_dir/tests/test_init_agents.py"
+python3 -B "$project_dir/tests/test_export_diagnostics.py"
 # Sandbox tests are skipped when Docker or the sandbox image is not available.
 # The host_exec tests run real, harmless commands such as echo and sleep on this Mac.
 python3 "$project_dir/tests/test_mac_exec.py" "$project_dir/.build/mac-exec-mcp"
