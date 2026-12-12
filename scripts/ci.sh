@@ -8,6 +8,9 @@ cache="$project_dir/.build/module-cache"
 
 # Tests are built here, not in build.sh, so a broken test never blocks the server from starting.
 swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/Sources/MacControl/TextSelection.swift" "$project_dir/tests/TextSelectionTests.swift" \
+  -o "$project_dir/.build/text-selection-tests"
+swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/MacControl/TerminalText.swift" "$project_dir/tests/TerminalTextTests.swift" \
   -o "$project_dir/.build/terminal-text-tests"
 swiftc -module-cache-path "$cache" -parse-as-library \
@@ -107,6 +110,7 @@ swiftc -module-cache-path "$cache" -parse-as-library \
     -o "$project_dir/.build/app-logic-tests"
 )
 
+"$project_dir/.build/text-selection-tests"
 "$project_dir/.build/terminal-text-tests"
 "$project_dir/.build/session-lock-tests"
 "$project_dir/.build/curtain-state-tests"

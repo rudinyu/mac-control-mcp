@@ -391,7 +391,7 @@ private let computerUseActions = ["screenshot", "wait_region", "click", "double_
 private let windowActions = ["list", "focus", "move", "resize", "minimize", "restore"]
 private let keyModifiers = ["cmd", "shift", "alt", "ctrl"]
 // Tools that send input or perform a bounded per-app mutation, and how long another server's operation is serialized.
-private let inputTools: Set<String> = ["mac_mouse", "mac_scroll", "mac_type_text", "mac_key", "mac_ax_action", "mac_browser_action", "mac_screenshot", "mac_computer_use", "mac_record_start", "mac_request_screen_recording", "mac_launch_app", "mac_prepare_web_accessibility"]
+private let inputTools: Set<String> = ["mac_mouse", "mac_scroll", "mac_type_text", "mac_key", "mac_ax_action", "mac_ax_select_text", "mac_browser_action", "mac_screenshot", "mac_computer_use", "mac_record_start", "mac_request_screen_recording", "mac_launch_app", "mac_prepare_web_accessibility"]
 private let appLaunchWaitSeconds: TimeInterval = 10
 private let inputLockSeconds: TimeInterval = 10
 // MacControl.app, whose screen-saver-level windows are the Screen Curtain's panels.
@@ -490,7 +490,7 @@ private final class MacControlServer: MCPServer {
     let name = "mac-control"
     private let occlusionKeepAliveOwnerID = UUID()
     private var occlusionKeepAliveWasUsed = false
-    let instructions = "Use mac_status first. If Accessibility has no usable tree for a named app while OS Accessibility permission is granted, use mac_computer_use with action=screenshot; optionally set include_accessibility=true for a bounded AX tree paired only when process, window ID, and position match. If AX succeeds without pixels, the result has no screenshot_id. Inspect the image, then perform one action with its screenshot_id; every action returns a fresh image and one-use ID. Default background:true preserves the real foreground app and pointer. Use background:false only when deliberately choosing visible desktop input on the screenshot call, and repeat that mode with every action. Typing and keys require a visual click in that same window and are refused during Secure Event Input or for protected authentication apps. AX-less visual input does not inspect control password roles; a third-party secure field may be unidentifiable if it does not enable Secure Event Input. For other named-app work, use mac_find or mac_ui_tree without activating it, then mac_ax_action with the same app and background:true. If a Chromium/Electron app has a sparse Accessibility tree, call mac_prepare_web_accessibility for that named app, then inspect its returned tree. If Accessibility cannot find or operate a visible control through the legacy path, call mac_screenshot or mac_screenshot_markup with app and background:true, inspect the returned image, and use its screenshot_id with mac_mouse background:true, method=mouse, at the visible control's image coordinates. mac_mouse method=sky_click is an explicit experimental SkyLight route for a left click or double-click in that exact visible background window; it requires its exact fresh screenshot_id, app, and background:true. mac_computer_use action=click or action=double_click may separately set method=sky_click to use that tool’s exact one-use screenshot_id and process/window identity without AX point lookup; it requires background:true and leaves the physical cursor in place. The two tools’ screenshot IDs are not interchangeable. This route refuses protected authentication processes, active Secure Event Input, changed foreground, and unavailable SkyLight SPI. It does no per-control AX lookup, so third-party password fields may be unidentifiable if they do not enable Secure Event Input. Capture and inspect a fresh background screenshot after the click before typing. Then use mac_key or mac_type_text with background:true, the same app, and that fresh screenshot_id. key_method=auto keeps existing AX/process routing. Explicit key_method=sky_key uses a temporary target-only key-window state and ordinary process-targeted key events for a non-secure text field or focused AXGroup in the captured window. For an AXGroup or AX-less custom editor with only a proven sole window, it uses the existing window-numbered process route and reports key_method=windowed unless the AX window positively confirms key focus. It is limited to editing keys and does not support menu shortcuts. Secure Event Input must be off. The real foreground app must be known and unchanged from the screenshot. SkyLight input requires runtime SPI support and macOS event-post authorization and may be unavailable. Posting is not receipt confirmation; each visual screenshot authorizes only one input attempt. Default visual keyboard input and key_method=windowed consume the screenshot on the first key post; sky_key consumes it when the target-only focus attempt begins. Never use a display screenshot ID or reuse an older ID. SkyLight keyboard results have verified=false; inspect the app before another effect and do not blindly repeat Enter, Return, or a call whose retry is \"check\", since it may have happened. Protected authentication UI, hidden/minimized windows, and stale scope are refused. The AX-less visual route cannot confirm a per-control password role; inspect the target type before sending sensitive keys. Default display screenshots use display coordinates. Never use a window screenshot's coordinates as desktop coordinates. A failed call also returns JSON with code, delivered, and retry; follow retry, and check the app before repeating an action whose retry is \"check\", since it may have happened. A mac_ax_action result says whether it was verified; when verified is false, read the app before relying on the result. Ask the user before irreversible actions."
+    let instructions = "Use mac_status first. If Accessibility has no usable tree for a named app while OS Accessibility permission is granted, use mac_computer_use with action=screenshot; optionally set include_accessibility=true for a bounded AX tree paired only when process, window ID, and position match. If AX succeeds without pixels, the result has no screenshot_id. Inspect the image, then perform one action with its screenshot_id; every action returns a fresh image and one-use ID. Default background:true preserves the real foreground app and pointer. Use background:false only when deliberately choosing visible desktop input on the screenshot call, and repeat that mode with every action. Typing and keys require a visual click in that same window and are refused during Secure Event Input or for protected authentication apps. AX-less visual input does not inspect control password roles; a third-party secure field may be unidentifiable if it does not enable Secure Event Input. For other named-app work, use mac_find or mac_ui_tree without activating it, then mac_ax_action with the same app and background:true. To select exact text or place a caret in an already focused native text field, use mac_ax_select_text with its current ref and the exact expected full field text; it never changes field contents or focus. If a Chromium/Electron app has a sparse Accessibility tree, call mac_prepare_web_accessibility for that named app, then inspect its returned tree. If Accessibility cannot find or operate a visible control through the legacy path, call mac_screenshot or mac_screenshot_markup with app and background:true, inspect the returned image, and use its screenshot_id with mac_mouse background:true, method=mouse, at the visible control's image coordinates. mac_mouse method=sky_click is an explicit experimental SkyLight route for a left click or double-click in that exact visible background window; it requires its exact fresh screenshot_id, app, and background:true. mac_computer_use action=click or action=double_click may separately set method=sky_click to use that tool’s exact one-use screenshot_id and process/window identity without AX point lookup; it requires background:true and leaves the physical cursor in place. The two tools’ screenshot IDs are not interchangeable. This route refuses protected authentication processes, active Secure Event Input, changed foreground, and unavailable SkyLight SPI. It does no per-control AX lookup, so third-party password fields may be unidentifiable if they do not enable Secure Event Input. Capture and inspect a fresh background screenshot after the click before typing. Then use mac_key or mac_type_text with background:true, the same app, and that fresh screenshot_id. key_method=auto keeps existing AX/process routing. Explicit key_method=sky_key uses a temporary target-only key-window state and ordinary process-targeted key events for a non-secure text field or focused AXGroup in the captured window. For an AXGroup or AX-less custom editor with only a proven sole window, it uses the existing window-numbered process route and reports key_method=windowed unless the AX window positively confirms key focus. It is limited to editing keys and does not support menu shortcuts. Secure Event Input must be off. The real foreground app must be known and unchanged from the screenshot. SkyLight input requires runtime SPI support and macOS event-post authorization and may be unavailable. Posting is not receipt confirmation; each visual screenshot authorizes only one input attempt. Default visual keyboard input and key_method=windowed consume the screenshot on the first key post; sky_key consumes it when the target-only focus attempt begins. Never use a display screenshot ID or reuse an older ID. SkyLight keyboard results have verified=false; inspect the app before another effect and do not blindly repeat Enter, Return, or a call whose retry is \"check\", since it may have happened. Protected authentication UI, hidden/minimized windows, and stale scope are refused. The AX-less visual route cannot confirm a per-control password role; inspect the target type before sending sensitive keys. Default display screenshots use display coordinates. Never use a window screenshot's coordinates as desktop coordinates. A failed call also returns JSON with code, delivered, and retry; follow retry, and check the app before repeating an action whose retry is \"check\", since it may have happened. A mac_ax_action result says whether it was verified; when verified is false, read the app before relying on the result. Ask the user before irreversible actions."
 
     private var lastCapture: CaptureSize?
     private var computerUseSession: ComputerUseSession?
@@ -1013,6 +1013,38 @@ private final class MacControlServer: MCPServer {
                 "annotations": sendsInput
             ],
             [
+                "name": "mac_ax_select_text",
+                "description": "Select one exact literal occurrence or place a caret in an already focused editable AX text field. Requires the current field ref, named app, and exact expected full field text. Prefix and suffix match immediately around target. Uses UTF-16 ranges with a 10,000,000 comparison-work limit; checks field value, identity, process, focus, and password status immediately before and after, and reads AXSelectedTextRange back. It changes selection only; AX has no atomic compare-and-set, so a change can race between the last check and the setter. Text contents are never returned.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "app": appProperty("Required; the running app that owns ref."),
+                        "ref": ["type": "string", "description": "Current text-field ref from mac_ui_tree, mac_find, or mac_wait."],
+                        "expected_full_text": ["type": "string", "maxLength": TextSelectionResolver.maxSourceUTF16Units,
+                                               "description": "Exact full AXValue observed for this field. Runtime limit is measured in UTF-16 units."],
+                        "target": ["type": "string", "maxLength": TextSelectionResolver.maxPatternUTF16Units,
+                                   "description": "Non-empty literal text to select or place the caret around. Compared exactly, without normalization."],
+                        "prefix": ["type": "string", "maxLength": TextSelectionResolver.maxPatternUTF16Units,
+                                   "description": "Optional exact text immediately before target, to disambiguate repeated occurrences."],
+                        "suffix": ["type": "string", "maxLength": TextSelectionResolver.maxPatternUTF16Units,
+                                   "description": "Optional exact text immediately after target, to disambiguate repeated occurrences."],
+                        "placement": ["type": "string", "enum": ["select", "before", "after"],
+                                      "description": "Select target, or place a zero-length caret immediately before or after it. Default select."]
+                    ],
+                    "required": ["app", "ref", "expected_full_text", "target"], "additionalProperties": false
+                ],
+                "outputSchema": output([
+                    "app": inputApp,
+                    "placement": ["type": "string", "enum": ["select", "before", "after"]],
+                    "range_utf16": ["type": "object", "properties": ["location": integer, "length": integer], "required": ["location", "length"]],
+                    "delivered": ["type": "boolean", "description": "Whether AXSelectedTextRange was set successfully."],
+                    "verified": ["type": "boolean", "description": "True only when independent read-back matches and field value, ref, process, focus, and password status still match."],
+                    "checked": ["type": "string", "description": "AXSelectedTextRange plus the unchanged field state; no text values are returned."],
+                    "message": message
+                ], required: ["app", "placement", "range_utf16", "delivered", "verified", "checked", "message"]),
+                "annotations": ["readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false]
+            ],
+            [
                 "name": "mac_record_start",
                 "description": "Start recording the main display to a local MOV file. Returns an ID; use mac_record_status to get the file's path when it is done. Requires Screen Recording permission.",
                 "inputSchema": [
@@ -1355,6 +1387,7 @@ private final class MacControlServer: MCPServer {
         case "mac_ui_tree": return toolResult(try uiTree(args))
         case "mac_prepare_web_accessibility": return toolResult(try prepareWebAccessibility(args))
         case "mac_ax_action": return toolResult(try axAction(args).report)
+        case "mac_ax_select_text": return toolResult(try axSelectText(args))
         case "mac_find": return toolResult(try find(args))
         case "mac_window": return toolResult(try window(args))
         case "mac_wait": return toolResult(try wait(args))
@@ -8482,6 +8515,227 @@ private final class MacControlServer: MCPServer {
             return (" The target app \(currentName) is now in front after the background Accessibility action; the original foreground app \(originalName) was not restored.", evidence)
         }
         return (" Foreground changed from \(originalName) to \(currentName) during the background Accessibility action; focus was not restored.", evidence)
+    }
+
+    private func axSelectText(_ args: [String: Any]) throws -> [String: Any] {
+        guard args["app"] != nil else {
+            throw ToolFailure("app is required and must name the running app that owns ref.")
+        }
+        guard let expectedFullText = args["expected_full_text"] as? String else {
+            throw ToolFailure("expected_full_text must be the exact full AXValue observed for the field.")
+        }
+        guard let targetText = args["target"] as? String else {
+            throw ToolFailure("target must be a non-empty literal text occurrence.")
+        }
+        guard !targetText.isEmpty else {
+            throw ToolFailure("target must contain non-empty text.")
+        }
+        guard expectedFullText.utf16.count <= TextSelectionResolver.maxSourceUTF16Units else {
+            throw ToolFailure("expected_full_text exceeds the UTF-16 limit for bounded AX text selection.")
+        }
+        guard targetText.utf16.count <= TextSelectionResolver.maxPatternUTF16Units else {
+            throw ToolFailure("target exceeds the UTF-16 limit for bounded AX text selection.")
+        }
+
+        func optionalContext(_ key: String) throws -> String? {
+            guard let raw = args[key] else { return nil }
+            guard let context = raw as? String else {
+                throw ToolFailure("\(key) must be a string when provided.")
+            }
+            guard context.utf16.count <= TextSelectionResolver.maxPatternUTF16Units else {
+                throw ToolFailure("\(key) exceeds the UTF-16 limit for bounded AX text selection.")
+            }
+            return context
+        }
+        let prefix = try optionalContext("prefix")
+        let suffix = try optionalContext("suffix")
+        let placementValue: String
+        if let raw = args["placement"] {
+            guard let value = raw as? String, ["select", "before", "after"].contains(value) else {
+                throw ToolFailure("placement must be select, before, or after.")
+            }
+            placementValue = value
+        } else {
+            placementValue = "select"
+        }
+
+        let resolverPlacement: TextSelectionResolver.Placement
+        switch placementValue {
+        case "before": resolverPlacement = .before
+        case "after": resolverPlacement = .after
+        default: resolverPlacement = .select
+        }
+        let requestedRange: NSRange
+        do {
+            requestedRange = try TextSelectionResolver.resolve(
+                in: expectedFullText,
+                matching: targetText,
+                prefix: prefix,
+                suffix: suffix,
+                placement: resolverPlacement,
+                expectedFullText: expectedFullText
+            )
+        } catch let error as TextSelectionResolver.ResolutionError {
+            throw textSelectionResolutionFailure(error)
+        }
+        var cfRange = CFRange(location: requestedRange.location, length: requestedRange.length)
+        guard let axRange = AXValueCreate(.cfRange, &cfRange) else {
+            throw ToolFailure("Could not create the Accessibility text range; selection was not changed.", .internalError)
+        }
+
+        guard let target = try targetApp(args) else {
+            throw ToolFailure("app is required and must name the running app that owns ref.")
+        }
+        let ref = try resolveRef(args, key: "ref", outcome: "text selection was not changed")
+        guard target.processIdentifier == ref.pid else {
+            throw ToolFailure("The selected ref no longer belongs to the named app process; text selection was not changed. Refresh the Accessibility tree.", .staleRef)
+        }
+        try requireUnlocked()
+
+        guard let foregroundBefore = focusedApp(), !foregroundBefore.isTerminated else {
+            throw ToolFailure("Could not confirm the frontmost process, so the field's focus could not be guarded; text selection was not changed.", .focusLost)
+        }
+        let appElement = AXUIElementCreateApplication(target.processIdentifier)
+        AXUIElementSetMessagingTimeout(appElement, axMessagingTimeout)
+
+        // The AX setter has no compare-and-set operation. Check every observable guard immediately
+        // before the setter, then verify independently after it; a user/app change can still race in
+        // the small interval between this final read and the remote setter call.
+        try requireCurrentTextSelectionField(ref, target: target, appElement: appElement,
+                                             expectedFullText: expectedFullText,
+                                             foregroundPID: foregroundBefore.processIdentifier,
+                                             delivered: false)
+        let setError = AXUIElementSetAttributeValue(ref.element, kAXSelectedTextRangeAttribute as CFString, axRange)
+        guard setError == .success else {
+            switch setError {
+            case .apiDisabled:
+                throw ToolFailure("Accessibility permission became unavailable; text selection was not confirmed.", .permissionDenied)
+            case .invalidUIElement:
+                throw ToolFailure("The field ref expired before Accessibility accepted the selection; refresh the tree.", .staleRef)
+            case .attributeUnsupported, .actionUnsupported, .notImplemented, .illegalArgument:
+                throw ToolFailure("The field did not accept this text range; no selection change was confirmed.", .unsupported)
+            default:
+                throw ToolFailure("The app did not confirm the text range request; inspect the field before retrying.", .outcomeUnknown)
+            }
+        }
+
+        var selectedRangeValue: CFTypeRef?
+        let readbackError = AXUIElementCopyAttributeValue(ref.element, kAXSelectedTextRangeAttribute as CFString, &selectedRangeValue)
+        guard readbackError == .success,
+              let selectedRangeValue,
+              CFGetTypeID(selectedRangeValue) == AXValueGetTypeID() else {
+            throw textSelectionPostDeliveryFailure("AX accepted the selection request, but its selected range could not be read back.", .appUnresponsive)
+        }
+        var actualRange = CFRange()
+        guard AXValueGetValue(selectedRangeValue as! AXValue, .cfRange, &actualRange) else {
+            throw textSelectionPostDeliveryFailure("AX accepted the selection request, but its selected range had an unreadable format.", .appUnresponsive)
+        }
+        guard actualRange.location == cfRange.location, actualRange.length == cfRange.length else {
+            throw textSelectionPostDeliveryFailure("AX accepted the selection request, but the selected range did not match the requested range.", .outcomeUnknown)
+        }
+
+        try requireCurrentTextSelectionField(ref, target: target, appElement: appElement,
+                                             expectedFullText: expectedFullText,
+                                             foregroundPID: foregroundBefore.processIdentifier,
+                                             delivered: true)
+
+        let name = target.localizedName ?? "The app"
+        return ["app": name, "placement": placementValue,
+                "range_utf16": ["location": requestedRange.location, "length": requestedRange.length],
+                "delivered": true, "verified": true,
+                "checked": "AXSelectedTextRange, unchanged AXValue, ref, process, focus, and password status",
+                "message": "Set AXSelectedTextRange on ref \(args["ref"] as? String ?? "") in \(name); independently read back the requested UTF-16 range."]
+    }
+
+    private func requireCurrentTextSelectionField(_ ref: AXRef, target: NSRunningApplication,
+                                                  appElement: AXUIElement, expectedFullText: String,
+                                                  foregroundPID: pid_t, delivered: Bool) throws {
+        func reject(_ message: String, _ kind: FailureKind) throws -> Never {
+            if delivered {
+                throw textSelectionPostDeliveryFailure("AX accepted the selection request, but \(message)", kind)
+            }
+            throw ToolFailure(message, kind)
+        }
+
+        guard !target.isTerminated, refs.confirmCurrentRun(ref) else {
+            try reject("the field's process has quit or relaunched; refresh the Accessibility tree before retrying.", .staleRef)
+        }
+        var ownerPID: pid_t = 0
+        guard AXUIElementGetPid(ref.element, &ownerPID) == .success,
+              ownerPID == target.processIdentifier, ownerPID == ref.pid else {
+            try reject("the ref no longer belongs to the same app process.", .staleRef)
+        }
+
+        var roleValue: CFTypeRef?
+        let roleError = AXUIElementCopyAttributeValue(ref.element, kAXRoleAttribute as CFString, &roleValue)
+        guard roleError == .success, let role = roleValue as? String, role == ref.role,
+              backgroundTextRoles.contains(role) else {
+            try reject("the ref is no longer the same supported text-field element.", roleError == .cannotComplete ? .appUnresponsive : .staleRef)
+        }
+        guard (attribute(ref.element, kAXEnabledAttribute as CFString) as? NSNumber)?.boolValue != false else {
+            try reject("the field is disabled.", .unsupported)
+        }
+        guard let secure = secureState(ref.element, role: role) else {
+            try reject("the field's password status cannot be read.", .appUnresponsive)
+        }
+        guard !secure else {
+            try reject("the ref now identifies a password field.", .unsupported)
+        }
+        guard isSettable(ref.element, kAXValueAttribute as CFString),
+              isSettable(ref.element, kAXSelectedTextRangeAttribute as CFString) else {
+            try reject("the field no longer exposes editable text and a settable selected range.", .unsupported)
+        }
+
+        var fieldValue: CFTypeRef?
+        let valueError = AXUIElementCopyAttributeValue(ref.element, kAXValueAttribute as CFString, &fieldValue)
+        guard valueError == .success, let value = fieldValue as? String else {
+            try reject("the field's current text cannot be read as a string.", valueError == .cannotComplete ? .appUnresponsive : .unsupported)
+        }
+        guard value.utf16.count <= TextSelectionResolver.maxSourceUTF16Units else {
+            try reject("the field text exceeds the bounded UTF-16 selection limit.", .unsupported)
+        }
+        guard value.utf16.elementsEqual(expectedFullText.utf16) else {
+            try reject("the field text no longer matches expected_full_text; read it again before retrying.", .staleRef)
+        }
+
+        var focusedValue: CFTypeRef?
+        let focusError = AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &focusedValue)
+        guard focusError == .success,
+              let focused = focusedValue, CFGetTypeID(focused) == AXUIElementGetTypeID(),
+              CFEqual(focused as! AXUIElement, ref.element) else {
+            try reject("focus no longer names this exact field.", focusError == .cannotComplete ? .appUnresponsive : .focusLost)
+        }
+        guard let foreground = focusedApp(), !foreground.isTerminated,
+              foreground.processIdentifier == foregroundPID else {
+            try reject("the frontmost process changed or could not be confirmed.", .focusLost)
+        }
+    }
+
+    private func textSelectionPostDeliveryFailure(_ message: String, _ cause: FailureKind) -> ToolFailure {
+        var failure = ToolFailure("\(message) The selection may have changed; inspect the field before retrying.", .outcomeUnknown, delivered: true)
+        failure.details["cause_code"] = cause.rawValue
+        return failure
+    }
+
+    private func textSelectionResolutionFailure(_ error: TextSelectionResolver.ResolutionError) -> ToolFailure {
+        switch error {
+        case .emptyTarget:
+            return ToolFailure("target must contain non-empty text.")
+        case .notFound:
+            return ToolFailure("The target text was not found in expected_full_text.")
+        case .contextMismatch:
+            return ToolFailure("The target was found, but its exact prefix or suffix did not match.")
+        case .ambiguous:
+            return ToolFailure("The target has multiple matching occurrences; provide exact prefix or suffix context.")
+        case .staleText:
+            return ToolFailure("expected_full_text no longer matches the source text; no selection was changed.", .staleRef)
+        case .invalidBoundary:
+            return ToolFailure("The requested range would split a composed character sequence.")
+        case .textTooLong:
+            return ToolFailure("Text exceeds the UTF-16 limit for bounded AX text selection.")
+        case .workLimitExceeded:
+            return ToolFailure("This match would exceed the bounded comparison work; use a shorter field or context.")
+        }
     }
 
     private func axAction(_ args: [String: Any]) throws -> AXActionOutcome {
