@@ -40,30 +40,6 @@ private struct WeChatFallbackResult: Encodable {
     }
 }
 
-private struct SearchCandidateSummary: Encodable {
-    let status: String
-    let candidateCount: Int
-    let confidenceBucket: String
-
-    enum CodingKeys: String, CodingKey {
-        case status
-        case candidateCount = "candidate_count"
-        case confidenceBucket = "confidence_bucket"
-    }
-}
-
-private struct WeChatROIDiagnostic: Encodable {
-    let english: SearchCandidateSummary
-    let traditionalChinese: SearchCandidateSummary
-    let simplifiedChinese: SearchCandidateSummary
-
-    enum CodingKeys: String, CodingKey {
-        case english
-        case traditionalChinese = "traditional_chinese"
-        case simplifiedChinese = "simplified_chinese"
-    }
-}
-
 private struct ImageQualityDiagnostic: Encodable {
     let status: String
     let brightnessBucket: String
@@ -81,13 +57,15 @@ private struct ImageQualityDiagnostic: Encodable {
 private struct WeChatSearchDiagnostic: Encodable {
     let imageWidth: Int
     let imageHeight: Int
-    let roi1: WeChatROIDiagnostic
-    let roi2: WeChatROIDiagnostic
+    let fullFrame: OCRPass
+    let roi1: OCRPass
+    let roi2: OCRPass
     let imageQuality: ImageQualityDiagnostic
 
     enum CodingKeys: String, CodingKey {
         case imageWidth = "image_width"
         case imageHeight = "image_height"
+        case fullFrame = "full_frame"
         case roi1 = "roi_1"
         case roi2 = "roi_2"
         case imageQuality = "image_quality"
@@ -199,48 +177,10 @@ private struct VisualOCR {
             CGRect(x: 0, y: 0.45, width: 0.76, height: 0.55),
             CGRect(x: 0, y: 0.48, width: 0.72, height: 0.52),
         ]
-        var passes: [OCRPass] = []
-        for region in regionsOfInterest {
-            let request = VNRecognizeTextRequest()
-            request.recognitionLevel = .accurate
-            request.recognitionLanguages = ["en-US"]
-            request.usesLanguageCorrection = false
-            request.automaticallyDetectsLanguage = false
-            request.regionOfInterest = region
-            do {
-                try VNImageRequestHandler(cgImage: image).perform([request])
-            } catch {
-                let visionError = error as NSError
-                fail("recognition_failed:\(safeErrorDomain(visionError.domain)):\(visionError.code)")
-            }
-            let observations = (request.results ?? []).prefix(500).compactMap { observation -> TextRegion? in
-                guard let candidate = observation.topCandidates(1).first,
-                      !candidate.string.isEmpty else { return nil }
-                let roiRect = observation.boundingBox
-                guard roiRect.minX.isFinite, roiRect.minY.isFinite,
-                      roiRect.width.isFinite, roiRect.height.isFinite,
-                      roiRect.minX >= 0, roiRect.minY >= 0,
-                      roiRect.width > 0, roiRect.height > 0,
-                      roiRect.maxX <= 1, roiRect.maxY <= 1 else { return nil }
-                let rect = VNImageRectForNormalizedRectUsingRegionOfInterest(
-                    roiRect, image.width, image.height, region)
-                let x = Double(rect.minX) / Double(image.width)
-                let y = 1 - Double(rect.maxY) / Double(image.height)
-                let width = Double(rect.width) / Double(image.width)
-                let height = Double(rect.height) / Double(image.height)
-                guard x.isFinite, y.isFinite, width.isFinite, height.isFinite,
-                      x >= 0, y >= 0, width > 0, height > 0,
-                      x + width <= 1, y + height <= 1 else { return nil }
-                return TextRegion(
-                    text: String(candidate.string.prefix(300)),
-                    confidence: candidate.confidence,
-                    x: x,
-                    y: y,
-                    width: width,
-                    height: height
-                )
-            }
-            passes.append(OCRPass(observations: Array(observations)))
+        let passes = regionsOfInterest.map {
+            OCRPass(observations: recognizedTextRegions(
+                image, region: $0, languages: ["en-US"],
+                usesLanguageCorrection: false, automaticallyDetectsLanguage: false))
         }
         return WeChatFallbackResult(imageWidth: image.width, imageHeight: image.height, passes: passes)
     }
@@ -253,66 +193,74 @@ private struct VisualOCR {
         return WeChatSearchDiagnostic(
             imageWidth: image.width,
             imageHeight: image.height,
-            roi1: wechatROIDiagnostic(image, region: regionsOfInterest[0]),
-            roi2: wechatROIDiagnostic(image, region: regionsOfInterest[1]),
+            fullFrame: OCRPass(observations: recognizedTextRegions(
+                image, region: nil, languages: ["zh-Hant", "en-US"],
+                usesLanguageCorrection: true, automaticallyDetectsLanguage: true)),
+            roi1: OCRPass(observations: recognizedTextRegions(
+                image, region: regionsOfInterest[0], languages: ["en-US"],
+                usesLanguageCorrection: false, automaticallyDetectsLanguage: false)),
+            roi2: OCRPass(observations: recognizedTextRegions(
+                image, region: regionsOfInterest[1], languages: ["en-US"],
+                usesLanguageCorrection: false, automaticallyDetectsLanguage: false)),
             imageQuality: imageQualityDiagnostic(image)
         )
     }
 
-    private static func wechatROIDiagnostic(_ image: CGImage, region: CGRect) -> WeChatROIDiagnostic {
-        WeChatROIDiagnostic(
-            english: searchCandidateSummary(image, region: region,
-                                             languages: ["en-US"], terms: ["search"]),
-            traditionalChinese: searchCandidateSummary(image, region: region,
-                                                        languages: ["zh-Hant"], terms: ["搜尋"]),
-            simplifiedChinese: searchCandidateSummary(image, region: region,
-                                                       languages: ["zh-Hans"], terms: ["搜索", "搜寻"])
-        )
-    }
-
-    private static func searchCandidateSummary(_ image: CGImage, region: CGRect,
-                                               languages: [String], terms: [String]) -> SearchCandidateSummary {
+    private static func recognizedTextRegions(_ image: CGImage, region: CGRect?,
+                                              languages: [String], usesLanguageCorrection: Bool,
+                                              automaticallyDetectsLanguage: Bool) -> [TextRegion] {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.recognitionLanguages = languages
-        request.usesLanguageCorrection = false
-        request.automaticallyDetectsLanguage = false
-        request.regionOfInterest = region
+        request.usesLanguageCorrection = usesLanguageCorrection
+        request.automaticallyDetectsLanguage = automaticallyDetectsLanguage
+        if let region {
+            request.regionOfInterest = region
+        }
         do {
             try VNImageRequestHandler(cgImage: image).perform([request])
         } catch {
-            return SearchCandidateSummary(status: "unavailable", candidateCount: -1,
-                                          confidenceBucket: "unavailable")
+            let visionError = error as NSError
+            fail("recognition_failed:\(safeErrorDomain(visionError.domain)):\(visionError.code)")
         }
 
-        var matchedCount = 0
-        var highestConfidence: Float = 0
-        for observation in (request.results ?? []).prefix(500) {
+        return (request.results ?? []).prefix(500).compactMap { observation -> TextRegion? in
             guard let candidate = observation.topCandidates(1).first,
-                  candidate.confidence.isFinite,
-                  candidate.confidence >= 0, candidate.confidence <= 1 else {
-                continue
+                  !candidate.string.isEmpty else { return nil }
+            guard candidate.confidence.isFinite else {
+                fail("invalid_observation")
             }
-            let normalized = candidate.string
-                .folding(options: [.widthInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard terms.contains(where: { normalized.contains($0) }) else { continue }
-            matchedCount += 1
-            highestConfidence = max(highestConfidence, candidate.confidence)
+            let observationRect = observation.boundingBox
+            guard observationRect.minX.isFinite, observationRect.minY.isFinite,
+                  observationRect.width.isFinite, observationRect.height.isFinite,
+                  observationRect.minX >= 0, observationRect.minY >= 0,
+                  observationRect.width > 0, observationRect.height > 0,
+                  observationRect.maxX <= 1, observationRect.maxY <= 1 else { return nil }
+            let x: Double
+            let y: Double
+            let width: Double
+            let height: Double
+            if let region {
+                let rect = VNImageRectForNormalizedRectUsingRegionOfInterest(
+                    observationRect, image.width, image.height, region)
+                x = Double(rect.minX) / Double(image.width)
+                y = 1 - Double(rect.maxY) / Double(image.height)
+                width = Double(rect.width) / Double(image.width)
+                height = Double(rect.height) / Double(image.height)
+            } else {
+                // Match the primary full-frame OCR path directly to avoid pixel-rounding drift.
+                x = Double(observationRect.minX)
+                y = Double(1 - observationRect.maxY)
+                width = Double(observationRect.width)
+                height = Double(observationRect.height)
+            }
+            guard x.isFinite, y.isFinite, width.isFinite, height.isFinite,
+                  x >= 0, y >= 0, width > 0, height > 0,
+                  x + width <= 1, y + height <= 1 else { return nil }
+            return TextRegion(
+                text: String(candidate.string.prefix(300)), confidence: candidate.confidence,
+                x: x, y: y, width: width, height: height)
         }
-
-        let confidenceBucket: String
-        if matchedCount == 0 {
-            confidenceBucket = "none"
-        } else if highestConfidence >= 0.8 {
-            confidenceBucket = "high"
-        } else if highestConfidence >= 0.5 {
-            confidenceBucket = "medium"
-        } else {
-            confidenceBucket = "low"
-        }
-        return SearchCandidateSummary(status: "ok", candidateCount: matchedCount,
-                                      confidenceBucket: confidenceBucket)
     }
 
     private static func imageQualityDiagnostic(_ image: CGImage) -> ImageQualityDiagnostic {

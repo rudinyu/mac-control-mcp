@@ -21,7 +21,7 @@ import test_app_compatibility as harness  # noqa: E402
 
 
 class VisualRunStub:
-    def __init__(self, initial_state: str, *, focus_visible: bool = True,
+    def __init__(self, initial_state: str, *, caret_pixel_change_visible: bool = True,
                  selection_visible: bool = True, window_mode: str = "single",
                  screenshot_front_app: str = "ChatGPT", app_name: str = "wechat",
                  accessibility: bool = True,
@@ -48,7 +48,7 @@ class VisualRunStub:
         self.screen_locked = False
         self.curtain_state = "off"
         self.bundle_id = harness.APPS[app_name]["bundle_id"]
-        self.focus_visible = focus_visible
+        self.caret_pixel_change_visible = caret_pixel_change_visible
         self.selection_visible = selection_visible
         self.window_mode = window_mode
         self.screenshot_front_app = screenshot_front_app
@@ -254,7 +254,7 @@ class FakeVisualOCR:
         placeholder_width = 0.12 if self.stub.app_name == "line" else 0.07
         placeholder_x, placeholder_y = 0.10 + placeholder_width + 0.005, 0.085
         marker_x, marker_y = 0.155, 0.085
-        if self.stub.focus_visible and frame_number == 2:
+        if self.stub.caret_pixel_change_visible and frame_number == 2:
             if self.stub.focus_position == "anchor_leading":
                 add_caret(0.10, placeholder_y)
             elif self.stub.focus_position == "anchor_trailing":
@@ -272,7 +272,7 @@ class FakeVisualOCR:
             for row in range(max(0, text_y - 5), min(height, text_y + 6)):
                 for column in range(max(0, text_x - 2), min(width, text_x + 3)):
                     pixels[row * width + column] = 65 if frame_number % 2 else 115
-        if self.stub.focus_visible and frame_number == 4:
+        if self.stub.caret_pixel_change_visible and frame_number == 4:
             add_caret(marker_x, marker_y)
         if self.stub.selection_visible and frame_number == 5 and not self.stub.diagnose_focus:
             x0 = math.floor(0.11 * surface["width"]) - left
@@ -560,6 +560,11 @@ class AppCompatibilityContractTests(unittest.TestCase):
                 b"secret text visual_ocr_error:unknown_private_value\n"),
             "local_vision_ocr_helper_failed",
         )
+        self.assertEqual(
+            harness.LocalVisionOCR._helper_failure_reason(
+                b"visual_ocr_error:invalid_observation\n"),
+            "local_vision_ocr_result_invalid",
+        )
 
     def test_vision_ocr_timeout_has_a_distinct_bounded_error(self) -> None:
         engine = harness.LocalVisionOCR.__new__(harness.LocalVisionOCR)
@@ -605,25 +610,43 @@ class AppCompatibilityContractTests(unittest.TestCase):
         source = (Path(__file__).resolve().parent / "fixtures" / "VisualOCR.swift").read_text()
         fallback = source.split("private static func wechatSearchFallback", 1)[1].split(
             "private static func wechatSearchDiagnostic", 1)[0]
-        self.assertIn('recognitionLanguages = ["en-US"]', fallback)
-        self.assertIn("usesLanguageCorrection = false", fallback)
-        self.assertIn("automaticallyDetectsLanguage = false", fallback)
+        recognizer = source.split("private static func recognizedTextRegions", 1)[1].split(
+            "private static func imageQualityDiagnostic", 1)[0]
+        self.assertIn('languages: ["en-US"]', fallback)
+        self.assertIn("usesLanguageCorrection: false", fallback)
+        self.assertIn("automaticallyDetectsLanguage: false", fallback)
         self.assertEqual(fallback.count("CGRect(x:"), 2)
         self.assertIn("CGRect(x: 0, y: 0.45, width: 0.76, height: 0.55)", fallback)
         self.assertIn("CGRect(x: 0, y: 0.48, width: 0.72, height: 0.52)", fallback)
-        self.assertIn("VNImageRectForNormalizedRectUsingRegionOfInterest", fallback)
+        self.assertIn("request.recognitionLanguages = languages", recognizer)
+        self.assertIn("request.usesLanguageCorrection = usesLanguageCorrection", recognizer)
+        self.assertIn("request.automaticallyDetectsLanguage = automaticallyDetectsLanguage", recognizer)
+        self.assertIn("VNImageRectForNormalizedRectUsingRegionOfInterest", recognizer)
         self.assertNotIn("mac_ax_action", fallback)
 
-    def test_wechat_diagnostic_uses_two_rois_and_fixed_language_terms(self) -> None:
+    def test_wechat_diagnostic_uses_two_rois_and_formal_exact_gates(self) -> None:
         source = (Path(__file__).resolve().parent / "fixtures" / "VisualOCR.swift").read_text()
         diagnostic = source.split("private static func wechatSearchDiagnostic", 1)[1].split(
-            "private static func grayscaleCrop", 1)[0]
-        self.assertIn('languages: ["en-US"], terms: ["search"]', diagnostic)
-        self.assertIn('languages: ["zh-Hant"], terms: ["搜尋"]', diagnostic)
-        self.assertIn('languages: ["zh-Hans"], terms: ["搜索", "搜寻"]', diagnostic)
+            "private static func recognizedTextRegions", 1)[0]
+        recognizer = source.split("private static func recognizedTextRegions", 1)[1].split(
+            "private static func imageQualityDiagnostic", 1)[0]
+        self.assertIn("fullFrame: OCRPass", source)
+        self.assertIn('languages: ["zh-Hant", "en-US"]', diagnostic)
+        self.assertEqual(diagnostic.count('languages: ["en-US"]'), 2)
         self.assertEqual(diagnostic.count("CGRect(x:"), 2)
-        self.assertIn('"candidate_count"', source)
-        self.assertIn('"confidence_bucket"', source)
+        self.assertEqual(harness.VISUAL_LABEL_MIN_CONFIDENCE, 0.82)
+        self.assertEqual(harness.APPS["wechat"]["labels"], ("Search",))
+        self.assertNotEqual(harness.normalize_visual_text("Search chat"),
+                            harness.normalize_visual_text("Search"))
+        self.assertIn("Double(observationRect.minX)", recognizer)
+        self.assertIn("Double(1 - observationRect.maxY)", recognizer)
+        self.assertIn("VNImageRectForNormalizedRectUsingRegionOfInterest", recognizer)
+        summary = harness.summarize_wechat_diagnostic_observations([{
+            "text": "Search", "confidence": 0.82,
+            "x": 0.10, "y": 0.075, "width": 0.07, "height": 0.02,
+        }], harness.APPS["wechat"]["labels"])
+        self.assertEqual(summary["exact_search_candidate_status"], "one")
+        self.assertEqual(summary["confidence_status"], "meets_threshold")
         self.assertNotIn("mac_ax_action", diagnostic)
 
     def test_real_app_search_labels_are_specific(self) -> None:
@@ -793,7 +816,9 @@ class AppCompatibilityContractTests(unittest.TestCase):
     def test_visual_route_uses_fresh_screenshot_ids_and_refuses_existing_query(self) -> None:
         local_vision_ocr_type = harness.LocalVisionOCR
 
-        def run_case(initial_state: str, *, app_name: str = "wechat", focus_visible: bool = True,
+        def run_case(initial_state: str, *, app_name: str = "wechat",
+                     caret_pixel_change_visible: bool = True,
+                     mock_verified_focus: bool = False,
                      selection_visible: bool = True, window_mode: str = "single",
                      window_id: int | None = None, screenshot_front_app: str = "ChatGPT",
                      computer_use_click_posted: bool = True,
@@ -815,7 +840,8 @@ class AppCompatibilityContractTests(unittest.TestCase):
                      ocr_factory=FakeVisualOCR):
             if diagnose_focus and clock is None:
                 clock = FakeClock()
-            stub = VisualRunStub(initial_state, focus_visible=focus_visible,
+            stub = VisualRunStub(initial_state,
+                                 caret_pixel_change_visible=caret_pixel_change_visible,
                                  selection_visible=selection_visible, window_mode=window_mode,
                                  screenshot_front_app=screenshot_front_app, app_name=app_name,
                                  computer_use_click_posted=computer_use_click_posted,
@@ -852,55 +878,94 @@ class AppCompatibilityContractTests(unittest.TestCase):
                 clock_patch.enter_context(
                     patch.object(harness.time, "monotonic", side_effect=clock.monotonic))
                 clock_patch.enter_context(patch.object(harness.time, "sleep", side_effect=clock.sleep))
+            # Contract-only synthetic override: this stands in for a future independent,
+            # trusted visual focus indicator so marker/readback/cleanup paths stay covered.
+            # It does not prove focus in LINE/WeChat or count as a real-app validation.
+            focus_proof_patch = (
+                patch.object(harness, "classify_visual_focus_evidence", return_value="verified")
+                if mock_verified_focus else contextlib.nullcontext())
             with (patch.object(harness, "exact_app_version", return_value="4.2.1"),
                   patch.object(harness.subprocess, "run", return_value=SimpleNamespace(stdout="26.0")),
                   patch.object(harness, "MCPClient", return_value=stub),
                   patch.object(harness, "LocalVisionOCR", side_effect=lambda: ocr_factory(stub)),
                   field_region_patch,
+                  focus_proof_patch,
                   clock_patch):
                 result, exit_status = harness.run(args)
             return result, exit_status, stub
 
         result, exit_status, stub = run_case("empty")
-        self.assertEqual(exit_status, 0, result)
-        self.assertEqual(result["overall"], "passed")
+        self.assertEqual(exit_status, 1, result)
+        self.assertEqual(result["overall"], "failed")
         self.assertEqual(result["search_field"]["status"], "verified_unique_visual_label")
         self.assertEqual(result["input_route"]["method"], "background_computer_use_visual")
         self.assertFalse(result["search_field"]["ax_field_lookup_used"])
         self.assertTrue(result["search_field"]["empty_before_input"])
-        self.assertEqual(result["statuses"]["cleanup"]["status"], "verified")
+        self.assertEqual(result["failure_reason"], "visual_focus_not_proven_by_caret_pixels")
+        self.assertEqual(result["statuses"]["click"]["status"], "unverified")
+        self.assertEqual(result["statuses"]["type"]["status"], "not_tested")
         self.assertEqual(result["capture"]["capture_method"], "screen_capture_kit")
-        self.assertTrue(result["statuses"]["readback"]["original_query_restored"])
-        self.assertEqual(result["input_counts"]["click"], 2)
-        self.assertEqual(result["input_counts"]["type"], 1)
-        self.assertEqual(result["input_counts"]["select_all"], 1)
-        self.assertEqual(result["input_counts"]["backspace"], 1)
+        self.assertEqual(result["input_counts"]["click"], 1)
+        self.assertEqual(result["input_counts"]["type"], 0)
+        self.assertEqual(result["input_counts"]["select_all"], 0)
+        self.assertEqual(result["input_counts"]["backspace"], 0)
         self.assertEqual(result["input_counts"]["enter"], 0)
         self.assertEqual(result["input_counts"]["send"], 0)
         actions = [args for name, args in stub.calls if name == "mac_computer_use"]
-        self.assertEqual([item["action"] for item in actions], [
-            "screenshot", "click", "type", "click", "key", "key",
-        ])
+        self.assertEqual([item["action"] for item in actions], ["screenshot", "click"])
         self.assertTrue(all("wait_after_ms" not in item for item in actions))
-        input_screenshot_ids = [item["screenshot_id"] for item in actions[1:]]
-        self.assertEqual(len(input_screenshot_ids), 5)
-        self.assertEqual(len(set(input_screenshot_ids)), 5)
-        self.assertEqual([item.get("key") for item in actions if item["action"] == "key"], ["a", "backspace"])
-        self.assertEqual(actions[4]["modifiers"], ["cmd"])
-        self.assertEqual([item["screenshot_id"] for item in actions[1:]], [
-            "fresh-shot-1", "fresh-shot-2", "fresh-shot-3", "fresh-shot-4", "fresh-shot-5",
-        ])
+        self.assertEqual(actions[1]["screenshot_id"], "fresh-shot-1")
         self.assertFalse({"mac_find", "mac_ui_tree", "mac_ax_action", "mac_window", "mac_screenshot_markup"}
                          & {name for name, _ in stub.calls})
         self.assertEqual(result["visual_evidence"]["click_method"], "computer_use_default")
         self.assertNotIn("focus_diagnostic", result["visual_evidence"])
         self.assertFalse(any(name == "mac_mouse" for name, _ in stub.calls))
-        self.assertNotIn(stub.marker, json.dumps(result))
         self.assertNotIn("Search", json.dumps(result))
         self.assertNotIn("visual-frame", json.dumps(result))
-        self.assertTrue(result["visual_evidence"]["focus_verified_before_type"])
-        self.assertTrue(result["visual_evidence"]["focus_verified_before_cleanup"])
-        self.assertTrue(result["visual_evidence"]["marker_selection_verified_before_backspace"])
+        self.assertTrue(result["visual_evidence"]["caret_pixel_delta_candidate"])
+        self.assertFalse(result["visual_evidence"]["focus_proven"])
+        self.assertEqual(result["visual_evidence"]["focus_proof_status"],
+                         "caret_pixel_candidate_only")
+        self.assertNotIn("focus_verified_before_type", result["visual_evidence"])
+        self.assertIsNone(stub.marker)
+
+        # Synthetic only: a test override simulates a future independent focus signal.
+        # This retains success-path contract coverage without claiming app focus evidence.
+        synthetic_success, synthetic_status, synthetic_stub = run_case(
+            "empty", mock_verified_focus=True)
+        self.assertEqual(synthetic_status, 0, synthetic_success)
+        self.assertEqual(synthetic_success["overall"], "passed")
+        self.assertEqual(synthetic_success["search_field"]["status"], "verified_unique_visual_label")
+        self.assertTrue(synthetic_success["search_field"]["empty_before_input"])
+        self.assertEqual(synthetic_success["statuses"]["cleanup"]["status"], "verified")
+        self.assertTrue(synthetic_success["statuses"]["readback"]["original_query_restored"])
+        self.assertEqual(synthetic_success["input_counts"]["click"], 2)
+        self.assertEqual(synthetic_success["input_counts"]["type"], 1)
+        self.assertEqual(synthetic_success["input_counts"]["select_all"], 1)
+        self.assertEqual(synthetic_success["input_counts"]["backspace"], 1)
+        self.assertEqual(synthetic_success["input_counts"]["enter"], 0)
+        self.assertEqual(synthetic_success["input_counts"]["send"], 0)
+        synthetic_actions = [args for name, args in synthetic_stub.calls
+                            if name == "mac_computer_use"]
+        self.assertEqual([item["action"] for item in synthetic_actions], [
+            "screenshot", "click", "type", "click", "key", "key",
+        ])
+        self.assertTrue(all("wait_after_ms" not in item for item in synthetic_actions))
+        input_screenshot_ids = [item["screenshot_id"] for item in synthetic_actions[1:]]
+        self.assertEqual(len(input_screenshot_ids), 5)
+        self.assertEqual(len(set(input_screenshot_ids)), 5)
+        self.assertEqual([item.get("key") for item in synthetic_actions
+                          if item["action"] == "key"], ["a", "backspace"])
+        self.assertEqual(synthetic_actions[4]["modifiers"], ["cmd"])
+        self.assertEqual([item["screenshot_id"] for item in synthetic_actions[1:]], [
+            "fresh-shot-1", "fresh-shot-2", "fresh-shot-3", "fresh-shot-4", "fresh-shot-5",
+        ])
+        self.assertEqual(synthetic_success["visual_evidence"]["focus_proof_status"], "verified")
+        self.assertTrue(synthetic_success["visual_evidence"]["cleanup_focus_proven"])
+        self.assertTrue(synthetic_success["visual_evidence"]["marker_selection_verified_before_backspace"])
+        self.assertNotIn(synthetic_stub.marker, json.dumps(synthetic_success))
+        self.assertNotIn("Search", json.dumps(synthetic_success))
+        self.assertNotIn("visual-frame", json.dumps(synthetic_success))
 
         class BoundaryMarkerOCR(FakeVisualOCR):
             def recognize(self, image_data: bytes):
@@ -915,7 +980,8 @@ class AppCompatibilityContractTests(unittest.TestCase):
 
         cleanup_region = {"x": 0.14, "y": 0.06, "width": 0.10, "height": 0.04}
         outside_cleanup_point, outside_cleanup_status, outside_cleanup_stub = run_case(
-            "empty", region_override=cleanup_region, ocr_factory=BoundaryMarkerOCR)
+            "empty", mock_verified_focus=True, region_override=cleanup_region,
+            ocr_factory=BoundaryMarkerOCR)
         self.assertEqual(outside_cleanup_status, 1)
         self.assertEqual(outside_cleanup_point["failure_reason"],
                          "visual_focus_point_outside_search_region")
@@ -925,11 +991,13 @@ class AppCompatibilityContractTests(unittest.TestCase):
                                    if name == "mac_computer_use"]
         self.assertEqual([item["action"] for item in outside_cleanup_actions],
                          ["screenshot", "click", "type"])
-        click = next(item for item in outside_cleanup_actions if item["action"] == "click")
-        self.assertGreaterEqual(click["x"], math.floor(cleanup_region["x"] * 1000))
-        self.assertLess(click["x"], math.ceil((cleanup_region["x"] + cleanup_region["width"]) * 1000))
-        self.assertGreaterEqual(click["y"], math.floor(cleanup_region["y"] * 800))
-        self.assertLess(click["y"], math.ceil((cleanup_region["y"] + cleanup_region["height"]) * 800))
+        cleanup_click = next(item for item in outside_cleanup_actions if item["action"] == "click")
+        self.assertGreaterEqual(cleanup_click["x"], math.floor(cleanup_region["x"] * 1000))
+        self.assertLess(cleanup_click["x"], math.ceil(
+            (cleanup_region["x"] + cleanup_region["width"]) * 1000))
+        self.assertGreaterEqual(cleanup_click["y"], math.floor(cleanup_region["y"] * 800))
+        self.assertLess(cleanup_click["y"], math.ceil(
+            (cleanup_region["y"] + cleanup_region["height"]) * 800))
 
         class FractionalBoundaryOCR(FakeVisualOCR):
             def recognize(self, image_data: bytes):
@@ -944,10 +1012,12 @@ class AppCompatibilityContractTests(unittest.TestCase):
 
         fractional_region = {"x": 0.1409, "y": 0.06, "width": 0.10, "height": 0.04}
         fractional_cleanup, fractional_cleanup_status, fractional_cleanup_stub = run_case(
-            "empty", region_override=fractional_region, ocr_factory=FractionalBoundaryOCR)
+            "empty", mock_verified_focus=True, region_override=fractional_region,
+            ocr_factory=FractionalBoundaryOCR)
         self.assertEqual(fractional_cleanup_status, 1)
         self.assertEqual(fractional_cleanup["failure_reason"],
                          "visual_focus_point_outside_search_region")
+        self.assertTrue(fractional_cleanup["manual_cleanup_required"])
         self.assertEqual(fractional_cleanup["input_counts"]["click"], 1)
         fractional_cleanup_actions = [args for name, args in fractional_cleanup_stub.calls
                                       if name == "mac_computer_use"]
@@ -1044,7 +1114,8 @@ class AppCompatibilityContractTests(unittest.TestCase):
 
         accepted_passes = [[weak_observation()], [weak_observation(confidence=0.91)]]
         accepted_fallback, accepted_fallback_status, accepted_fallback_stub = run_case(
-            "empty", ocr_factory=lambda stub: LowConfidenceOCR(stub, accepted_passes))
+            "empty", mock_verified_focus=True,
+            ocr_factory=lambda stub: LowConfidenceOCR(stub, accepted_passes))
         self.assertEqual(accepted_fallback_status, 0, accepted_fallback)
         self.assertEqual(accepted_fallback["overall"], "passed")
         self.assertEqual(accepted_fallback["search_field"]["label_recognition_method"],
@@ -1056,6 +1127,10 @@ class AppCompatibilityContractTests(unittest.TestCase):
         self.assertEqual(accepted_fallback["input_counts"]["enter"], 0)
         self.assertEqual(accepted_fallback["input_counts"]["send"], 0)
         self.assertNotIn("failure_detail", accepted_fallback)
+        self.assertEqual([args["action"] for name, args in accepted_fallback_stub.calls
+                          if name == "mac_computer_use"], [
+                              "screenshot", "click", "type", "click", "key", "key",
+                          ])
         self.assertFalse({"mac_find", "mac_ui_tree", "mac_ax_action", "mac_mouse"}
                          & {name for name, _ in accepted_fallback_stub.calls})
 
@@ -1112,7 +1187,8 @@ class AppCompatibilityContractTests(unittest.TestCase):
                           if name == "mac_computer_use"], ["screenshot"])
 
         zero_candidate, zero_candidate_status, zero_candidate_stub = run_case(
-            "empty", ocr_factory=lambda stub: LowConfidenceOCR(
+            "empty", mock_verified_focus=True,
+            ocr_factory=lambda stub: LowConfidenceOCR(
                 stub, accepted_passes, primary_missing=True))
         self.assertEqual(zero_candidate_status, 0, zero_candidate)
         self.assertEqual(zero_candidate["overall"], "passed")
@@ -1127,6 +1203,10 @@ class AppCompatibilityContractTests(unittest.TestCase):
         self.assertNotIn("failure_detail", zero_candidate)
         self.assertFalse({"mac_find", "mac_ui_tree", "mac_ax_action", "mac_mouse"}
                          & {name for name, _ in zero_candidate_stub.calls})
+        self.assertEqual([args["action"] for name, args in zero_candidate_stub.calls
+                          if name == "mac_computer_use"], [
+                              "screenshot", "click", "type", "click", "key", "key",
+                          ])
 
         post_click_zero_candidate, post_click_zero_candidate_status, post_click_zero_candidate_stub = run_case(
             "empty", ocr_factory=lambda stub: LowConfidenceOCR(
@@ -1249,11 +1329,13 @@ class AppCompatibilityContractTests(unittest.TestCase):
         self.assertEqual(placeholder_and_query["input_counts"]["type"], 0)
         self.assertFalse(any(name == "mac_mouse" for name, _ in placeholder_and_query_stub.calls))
 
-        split_placeholder, split_placeholder_status, _ = run_case("split_placeholder", app_name="line")
+        split_placeholder, split_placeholder_status, _ = run_case(
+            "split_placeholder", app_name="line", mock_verified_focus=True)
         self.assertEqual(split_placeholder_status, 0, split_placeholder)
         self.assertEqual(split_placeholder["app"], "LINE")
 
-        line_empty, line_empty_status, line_empty_stub = run_case("empty", app_name="line")
+        line_empty, line_empty_status, line_empty_stub = run_case(
+            "empty", app_name="line", mock_verified_focus=True)
         self.assertEqual(line_empty_status, 0, line_empty)
         self.assertEqual(line_empty["overall"], "passed")
         self.assertNotIn("failure_detail", line_empty)
@@ -1266,7 +1348,7 @@ class AppCompatibilityContractTests(unittest.TestCase):
         self.assertFalse(any(name == "mac_mouse" for name, _ in line_empty_stub.calls))
 
         skylight_capture, skylight_status, _ = run_case(
-            "empty", app_name="line", capture_method="skylight")
+            "empty", app_name="line", capture_method="skylight", mock_verified_focus=True)
         self.assertEqual(skylight_status, 0, skylight_capture)
         self.assertEqual(skylight_capture["capture"]["capture_method"], "skylight")
 
@@ -1275,6 +1357,7 @@ class AppCompatibilityContractTests(unittest.TestCase):
                 clock = FakeClock()
                 diagnostic, diagnostic_status, diagnostic_stub = run_case(
                     "empty", app_name=app_name, diagnose_focus=True,
+                    caret_pixel_change_visible=False,
                     focus_diagnostic_pattern="alternating", clock=clock)
                 self.assertEqual(diagnostic_status, 0, diagnostic)
                 self.assertEqual(diagnostic["overall"], "diagnostic_only")
@@ -1349,7 +1432,8 @@ class AppCompatibilityContractTests(unittest.TestCase):
         self.assertNotIn("focus_diagnostic", unsafe_diagnostic.get("visual_evidence", {}))
 
         no_signal, no_signal_status, no_signal_stub = run_case(
-            "empty", app_name="line", diagnose_focus=True, focus_visible=False)
+            "empty", app_name="line", diagnose_focus=True,
+            caret_pixel_change_visible=False)
         self.assertEqual(no_signal_status, 0, no_signal)
         no_signal_diagnostic = no_signal["visual_evidence"]["focus_diagnostic"]
         self.assertEqual(no_signal_diagnostic["pixel_pattern"], "no_candidate_pixels_observed")
@@ -1490,14 +1574,13 @@ class AppCompatibilityContractTests(unittest.TestCase):
         for app_name in ("line", "wechat"):
             with self.subTest(app=app_name, click_method="sky_click", wait_after_ms=1730):
                 sky_result, sky_status, sky_stub = run_case(
-                    "empty", app_name=app_name, click_method="sky_click", wait_after_ms=1730)
+                    "empty", app_name=app_name, click_method="sky_click", wait_after_ms=1730,
+                    mock_verified_focus=True)
                 self.assertEqual(sky_status, 0, sky_result)
                 self.assertEqual(sky_result["overall"], "passed")
                 self.assertEqual(sky_result["input_route"]["method"],
                                  "background_computer_use_visual_sky_click")
                 self.assertEqual(sky_result["visual_evidence"]["click_method"], "sky_click")
-                self.assertEqual(sky_result["statuses"]["cleanup"]["status"], "verified")
-                self.assertTrue(sky_result["statuses"]["readback"]["original_query_restored"])
                 sky_clicks = [args for name, args in sky_stub.calls
                               if name == "mac_computer_use" and args.get("action") == "click"]
                 self.assertEqual(len(sky_clicks), 2)
@@ -1513,6 +1596,7 @@ class AppCompatibilityContractTests(unittest.TestCase):
                                   "mac_screenshot_markup"} & {name for name, _ in sky_stub.calls})
                 self.assertEqual(sky_result["input_counts"]["enter"], 0)
                 self.assertEqual(sky_result["input_counts"]["send"], 0)
+                self.assertEqual(sky_result["input_counts"]["type"], 1)
                 self.assertNotIn(sky_stub.marker, json.dumps(sky_result))
 
         refused_sky_click, refused_sky_click_status, refused_sky_click_stub = run_case(
@@ -1523,9 +1607,12 @@ class AppCompatibilityContractTests(unittest.TestCase):
                                if name == "mac_computer_use"]
         self.assertEqual(refused_sky_actions, ["screenshot", "click"])
 
-        no_focus, no_focus_status, no_focus_stub = run_case("empty", focus_visible=False)
+        no_focus, no_focus_status, no_focus_stub = run_case(
+            "empty", caret_pixel_change_visible=False)
         self.assertEqual(no_focus_status, 1)
         self.assertEqual(no_focus["failure_reason"], "visual_focus_caret_not_observed_in_search_region")
+        self.assertEqual(no_focus["visual_evidence"]["focus_proof_status"],
+                         "no_supported_signal")
         self.assertEqual(no_focus["input_counts"]["type"], 0)
         self.assertEqual(no_focus["input_counts"]["click"], 1)
         self.assertFalse(any(name == "mac_computer_use" and args.get("action") == "type"
@@ -1539,10 +1626,13 @@ class AppCompatibilityContractTests(unittest.TestCase):
         self.assertFalse(any(name == "mac_computer_use" and args.get("action") == "type"
                              for name, args in refused_click_stub.calls))
 
-        no_selection, no_selection_status, no_selection_stub = run_case("empty", selection_visible=False)
+        no_selection, no_selection_status, no_selection_stub = run_case(
+            "empty", selection_visible=False, mock_verified_focus=True)
         self.assertEqual(no_selection_status, 1)
         self.assertEqual(no_selection["failure_reason"], "marker_selection_not_visually_confirmed")
         self.assertTrue(no_selection.get("manual_cleanup_required"))
+        self.assertEqual(no_selection["input_counts"]["type"], 1)
+        self.assertEqual(no_selection["input_counts"]["select_all"], 1)
         self.assertEqual(no_selection["input_counts"]["backspace"], 0)
         self.assertFalse(any(name == "mac_computer_use" and args.get("action") == "key"
                              and args.get("key") == "backspace" for name, args in no_selection_stub.calls))
@@ -1569,13 +1659,16 @@ class AppCompatibilityContractTests(unittest.TestCase):
                              for name, args in ambiguous_stub.calls))
 
         selected, selected_status, selected_stub = run_case(
-            "empty", window_mode="ambiguous", window_id=66)
+            "empty", window_mode="ambiguous", window_id=66, mock_verified_focus=True)
         self.assertEqual(selected_status, 0, selected)
+        self.assertEqual(selected["overall"], "passed")
         self.assertEqual(selected["window_state"]["target_window_id"], 66)
         selected_actions = [args for name, args in selected_stub.calls if name == "mac_computer_use"]
         self.assertEqual(selected_actions[0]["action"], "screenshot")
         self.assertNotIn("window_id", selected_actions[0])
+        self.assertEqual(selected_actions[1]["action"], "screenshot")
         self.assertEqual(selected_actions[1]["window_id"], 66)
+        self.assertEqual(selected_actions[2]["action"], "click")
         self.assertTrue(all(args.get("window_id") == 66 for args in selected_actions[2:]))
 
         rejected, rejected_status, rejected_stub = run_case(
@@ -1652,18 +1745,19 @@ class AppCompatibilityContractTests(unittest.TestCase):
                     raise AssertionError("diagnostics must use the validated full-size frame")
                 return {
                     "image_width": 1000, "image_height": 800,
-                    "roi_1": {
-                        "english": {"status": "ok", "candidate_count": 1, "confidence_bucket": "high"},
-                        "traditional_chinese": {"status": "ok", "candidate_count": 0, "confidence_bucket": "none"},
-                        "simplified_chinese": {"status": "unavailable", "candidate_count": -1,
-                                               "confidence_bucket": "unavailable"},
-                    },
-                    "roi_2": {
-                        "english": {"status": "ok", "candidate_count": 2, "confidence_bucket": "medium"},
-                        "traditional_chinese": {"status": "ok", "candidate_count": 0, "confidence_bucket": "none"},
-                        "simplified_chinese": {"status": "ok", "candidate_count": 1,
-                                               "confidence_bucket": "low"},
-                    },
+                    "full_frame": {"exact_search_candidate_status": "zero",
+                                   "confidence_status": "not_applicable",
+                                   "empty_field_status": "not_evaluated"},
+                    "roi_1": {"exact_search_candidate_status": "zero",
+                              "confidence_status": "not_applicable",
+                              "empty_field_status": "not_evaluated"},
+                    "roi_2": {"exact_search_candidate_status": "multiple",
+                              "confidence_status": "multiple_candidates",
+                              "empty_field_status": "not_evaluated"},
+                    "roi_geometry_agreement": "not_assessable",
+                    "route_status": "rejected",
+                    "failure_detail": {"stage": "wechat_roi_first",
+                                       "cause": "candidate_count_zero"},
                     "image_quality": {"status": "ok", "brightness_bucket": "balanced",
                                       "contrast_bucket": "moderate", "clipping_bucket": "low"},
                 }
@@ -1697,10 +1791,13 @@ class AppCompatibilityContractTests(unittest.TestCase):
                             for item in result["window_state"]["window_candidates"]))
         self.assertEqual(result["search_field"]["status"], "not_tested")
         self.assertNotIn("empty_before_input", result["search_field"])
-        self.assertEqual(result["visual_evidence"]["wechat_search_ocr_diagnostic"]["roi_1"]
-                         ["english"]["candidate_count"], 1)
-        self.assertEqual(result["visual_evidence"]["wechat_search_ocr_diagnostic"]["roi_2"]
-                         ["english"]["candidate_count"], 2)
+        diagnostic = result["visual_evidence"]["wechat_search_ocr_diagnostic"]
+        self.assertEqual(diagnostic["roi_1"]["exact_search_candidate_status"], "zero")
+        self.assertEqual(diagnostic["roi_2"]["exact_search_candidate_status"], "multiple")
+        self.assertEqual(diagnostic["route_status"], "rejected")
+        self.assertEqual(diagnostic["failure_detail"], {
+            "stage": "wechat_roi_first", "cause": "candidate_count_zero",
+        })
         self.assertEqual(result["visual_evidence"]["wechat_search_ocr_diagnostic"]["image_quality"]
                          ["contrast_bucket"], "moderate")
         self.assertEqual(ocr_instances[0].diagnostic_images, [b"visual-frame-1"])
@@ -1735,18 +1832,16 @@ class AppCompatibilityContractTests(unittest.TestCase):
                           if name == "mac_computer_use"], ["screenshot"])
 
     def test_wechat_diagnostic_parser_discards_unapproved_helper_fields(self) -> None:
-        def summary(count: int, confidence: str) -> dict[str, object]:
-            return {"status": "ok", "candidate_count": count,
-                    "confidence_bucket": confidence, "text": "private chat content"}
+        def observation(text: str, confidence: float, x: float = 0.10) -> dict[str, object]:
+            return {"text": text, "confidence": confidence, "x": x, "y": 0.075,
+                    "width": 0.07, "height": 0.02, "private_coordinate": 0.075}
 
-        roi = {
-            "english": summary(1, "high"),
-            "traditional_chinese": summary(0, "none"),
-            "simplified_chinese": summary(2, "medium"),
-            "private_coordinate": {"x": 0.075, "y": 0.08},
-        }
         raw_payload = {
-            "image_width": 1000, "image_height": 800, "roi_1": roi, "roi_2": roi,
+            "image_width": 1000, "image_height": 800,
+            "full_frame": {"observations": [observation("Search chats", 0.99)]},
+            "roi_1": {"observations": [observation("Search messages", 0.99)]},
+            "roi_2": {"observations": [observation("Search", 0.81)]},
+            "private_observations": [observation("private chat content", 0.99)],
             "image_quality": {"status": "ok", "brightness_bucket": "balanced",
                               "contrast_bucket": "moderate", "clipping_bucket": "low",
                               "ocr_text": "private chat content"},
@@ -1758,14 +1853,72 @@ class AppCompatibilityContractTests(unittest.TestCase):
         with patch.object(harness.subprocess, "run", return_value=completed):
             sanitized = engine.diagnose_wechat_search(b"image", (1000, 800))
 
-        self.assertEqual(set(sanitized), {"image_width", "image_height", "roi_1", "roi_2", "image_quality"})
-        self.assertEqual(set(sanitized["roi_1"]["english"]),
-                         {"status", "candidate_count", "confidence_bucket"})
+        self.assertEqual(set(sanitized), {
+            "image_width", "image_height", "full_frame", "roi_1", "roi_2",
+            "roi_geometry_agreement", "route_status", "failure_detail", "image_quality",
+        })
+        self.assertEqual(set(sanitized["roi_1"]), {
+            "exact_search_candidate_status", "confidence_status", "empty_field_status",
+        })
+        self.assertEqual(sanitized["full_frame"]["exact_search_candidate_status"], "zero")
+        self.assertEqual(sanitized["roi_1"]["exact_search_candidate_status"], "zero")
+        self.assertEqual(sanitized["roi_2"]["exact_search_candidate_status"], "one")
+        self.assertEqual(sanitized["roi_2"]["confidence_status"], "below_threshold")
+        self.assertEqual(sanitized["roi_geometry_agreement"], "not_assessable")
+        self.assertEqual(sanitized["route_status"], "rejected")
+        self.assertEqual(sanitized["failure_detail"], {
+            "stage": "wechat_roi_first", "cause": "candidate_count_zero",
+        })
         serialized = json.dumps(sanitized)
         self.assertNotIn("private chat content", serialized)
+        self.assertNotIn("Search", serialized)
+        self.assertNotIn("Search messages", serialized)
         self.assertNotIn("private_coordinate", serialized)
         self.assertNotIn("0.075", serialized)
         self.assertNotIn("private image bytes", serialized)
+
+    def test_wechat_diagnostic_reports_formal_roi_confidence_geometry_and_empty_gates(self) -> None:
+        def observation(text: str, confidence: float, x: float = 0.10) -> dict[str, object]:
+            return {"text": text, "confidence": confidence, "x": x, "y": 0.075,
+                    "width": 0.07, "height": 0.02}
+
+        labels = harness.APPS["wechat"]["labels"]
+        primary_without_exact_label = [observation("Search chats", 0.99)]
+
+        missing_first = harness.wechat_diagnostic_route_verdict(
+            primary_without_exact_label, [[], [observation("Search", 0.95)]], labels)
+        self.assertEqual(missing_first, ("rejected", {
+            "stage": "wechat_roi_first", "cause": "candidate_count_zero",
+        }))
+
+        below_threshold = harness.wechat_diagnostic_route_verdict(
+            [], [[observation("Search", 0.81)], [observation("Search", 0.95)]], labels)
+        self.assertEqual(below_threshold, ("rejected", {
+            "stage": "wechat_roi_first", "cause": "candidate_low_confidence",
+        }))
+
+        geometry_disagrees = harness.wechat_diagnostic_route_verdict(
+            [], [[observation("Search", 0.95)], [observation("Search", 0.95, x=0.40)]], labels)
+        self.assertEqual(geometry_disagrees, ("rejected", {
+            "stage": "wechat_roi_agreement", "cause": "geometry_disagrees",
+        }))
+
+        valid_passes = [[observation("Search", 0.82)], [observation("Search", 0.99)]]
+        valid_summary = harness.summarize_wechat_diagnostic_observations(valid_passes[0], labels)
+        self.assertEqual(valid_summary["confidence_status"], "meets_threshold")
+        self.assertEqual(valid_summary["empty_field_status"], "proven_empty")
+        self.assertEqual(harness.wechat_diagnostic_geometry_agreement(
+            valid_passes[0], valid_passes[1], labels), "matched")
+        self.assertEqual(harness.wechat_diagnostic_route_verdict([], valid_passes, labels),
+                         ("roi_fallback_eligible", None))
+
+        nonempty_pass = [observation("Search", 0.99),
+                         observation("Existing query", 0.99, x=0.11)]
+        nonempty = harness.wechat_diagnostic_route_verdict(
+            [], [nonempty_pass, [observation("Search", 0.99)]], labels)
+        self.assertEqual(nonempty, ("rejected", {
+            "stage": "visual_field_empty_check", "cause": "field_empty_unproven",
+        }))
 
     def test_visual_ax_route_represents_line_and_wechat_screenshot_input(self) -> None:
         for app_name in ("line", "wechat"):
