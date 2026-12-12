@@ -171,6 +171,7 @@ private struct ComputerUseRegionWaitRequest {
     let height: Int
     let stableForMilliseconds: Int
     let timeoutMilliseconds: Int
+    let requiresChange: Bool
 }
 
 private struct ComputerUseRegionWaitContext {
@@ -1177,6 +1178,8 @@ private final class MacControlServer: MCPServer {
                                    "description": "For wait_region only: top-left pixel rectangle within the immediately preceding screenshot. Stability compares pixels only; it does not recognize text."],
                         "stable_for_ms": ["type": "integer", "minimum": 100, "maximum": 5000, "default": 500,
                                           "description": "For wait_region only: required duration of unchanged region pixels. Default 500."],
+                        "require_change": ["type": "boolean", "default": false,
+                                            "description": "For wait_region only: require pixels to differ from the consumed screenshot before waiting for stability. If unchanged, wait until timeout_ms. Default false."],
                         "timeout_ms": ["type": "integer", "minimum": 1000, "maximum": 10000, "default": 5000,
                                        "description": "For wait_region only: deadline starts before shared input-lock waiting and includes queue, capture, and stability checks. Synchronous WindowServer calls can return late; a late result has no screenshot ID. Must exceed stable_for_ms. Default 5000."],
                         "include_accessibility": ["type": "boolean", "description": "For action=screenshot only, also read a bounded Accessibility tree without activating the app. It is marked paired only if it matches the captured process, window ID, and position. If screenshot capture fails but AX succeeds, returns the tree and capture reason without a screenshot_id. Default false."],
@@ -1679,7 +1682,7 @@ private final class MacControlServer: MCPServer {
         switch action {
         case "wait_region":
             return ["app", "action", "screenshot_id", "background", "window_id", "full_resolution", "pid",
-                    "region", "stable_for_ms", "timeout_ms"]
+                    "region", "stable_for_ms", "timeout_ms", "require_change"]
         case "click", "double_click": return common.union(["x", "y", "method"])
         case "right_click", "move": return common.union(["x", "y"])
         case "drag": return common.union(["x", "y", "to_x", "to_y"])
@@ -2562,14 +2565,18 @@ private final class MacControlServer: MCPServer {
         let stableForNanoseconds = UInt64(request.stableForMilliseconds) * 1_000_000
         let policy = VisualRegionStabilityPolicy(
             stableForNanoseconds: stableForNanoseconds,
-            noProgressAfterNanoseconds: min(3_000_000_000, timeoutNanoseconds),
+            noProgressAfterNanoseconds: request.requiresChange
+                ? timeoutNanoseconds : min(3_000_000_000, timeoutNanoseconds),
             timeoutAfterNanoseconds: timeoutNanoseconds,
             maximumObservationAgeNanoseconds: min(2_000_000_000, timeoutNanoseconds),
             minimumStableObservations: 2,
             minimumNoProgressObservations: 3,
             maximumObservations: 120)
         var engine = VisualRegionStabilityEngine(expectedScope: scope, policy: policy,
-                                                 startedAtNanoseconds: startedAt)
+                                                 startedAtNanoseconds: startedAt,
+                                                 requiresPixelChange: request.requiresChange,
+                                                 baselinePixelFingerprint: baselineFingerprint,
+                                                 baselineMetadataFingerprint: metadataFingerprint)
         var firstSample: ComputerUseRegionSample?
         var finalSample: ComputerUseRegionSample?
         var finalDecision: VisualRegionStabilityDecision?
@@ -3169,6 +3176,8 @@ private final class MacControlServer: MCPServer {
                                                            name: "stable_for_ms", defaultValue: 500)
         let timeoutMilliseconds = try computerUseInteger(args["timeout_ms"],
                                                         name: "timeout_ms", defaultValue: 5_000)
+        let requiresChange = try markupBoolean(args["require_change"],
+                                               name: "require_change", defaultValue: false)
         guard (100...5_000).contains(stableForMilliseconds) else {
             throw ToolFailure("stable_for_ms must be from 100 to 5000.")
         }
@@ -3178,7 +3187,8 @@ private final class MacControlServer: MCPServer {
         }
         return ComputerUseRegionWaitRequest(x: x, y: y, width: width, height: height,
                                             stableForMilliseconds: stableForMilliseconds,
-                                            timeoutMilliseconds: timeoutMilliseconds)
+                                            timeoutMilliseconds: timeoutMilliseconds,
+                                            requiresChange: requiresChange)
     }
 
     private func computerUseRequiredInteger(_ raw: Any?, name: String) throws -> Int {

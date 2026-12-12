@@ -10,6 +10,7 @@ struct VisualStabilityTests {
         testIncompleteAndChangedScopeFailClosed()
         testExpiredSnapshotAndInvalidFingerprintFailClosed()
         testNoProgressCycleTimeoutAndObservationLimit()
+        testRequireChangeWaitsForANewStableState()
 
         if failures.isEmpty {
             print("VisualStabilityTests: all checks passed")
@@ -253,6 +254,87 @@ struct VisualStabilityTests {
         check("inconsistent bounds reject the policy", policyEngine.observe(
             observation(pixel: "a", metadata: ["x"], at: 0),
             conditionSatisfied: false, nowNanoseconds: 0).stopReason == .invalidPolicy)
+    }
+
+    private static func testRequireChangeWaitsForANewStableState() {
+        let unchangedTimeoutNanoseconds: UInt64 = 5_000_000_000
+        var unchangedEngine = requireChangeEngine(timeoutNanoseconds: unchangedTimeoutNanoseconds)
+        let oldAtStart = unchangedEngine.observe(observation(pixel: "row A", metadata: ["same"], at: 0),
+                                                 conditionSatisfied: true, nowNanoseconds: 0)
+        let oldPastStableFor = unchangedEngine.observe(observation(pixel: "row A", metadata: ["same"], at: 100),
+                                                       conditionSatisfied: true, nowNanoseconds: 100)
+        let oldPastThreeSeconds = unchangedEngine.observe(
+            observation(pixel: "row A", metadata: ["same"], at: 3_100_000_000),
+            conditionSatisfied: true, nowNanoseconds: 3_100_000_000)
+        check("require_change does not accept the original pixels after stable_for",
+              oldAtStart.status == .waiting && oldPastStableFor.status == .waiting
+                && oldPastThreeSeconds.status == .waiting)
+        let unchangedTimeout = unchangedEngine.observe(
+            observation(pixel: "row A", metadata: ["same"], at: unchangedTimeoutNanoseconds),
+            conditionSatisfied: true, nowNanoseconds: unchangedTimeoutNanoseconds)
+        check("unchanged require_change waits until the configured timeout",
+              unchangedTimeout.stopReason == .timedOut)
+
+        var changedEngine = requireChangeEngine()
+        _ = changedEngine.observe(observation(pixel: "row A", metadata: ["same"], at: 0),
+                                  conditionSatisfied: true, nowNanoseconds: 0)
+        let firstNewValue = changedEngine.observe(observation(pixel: "row B", metadata: ["same"], at: 10),
+                                                  conditionSatisfied: true, nowNanoseconds: 10)
+        let notYetStable = changedEngine.observe(observation(pixel: "row B", metadata: ["same"], at: 29),
+                                                 conditionSatisfied: true, nowNanoseconds: 29)
+        let stableNewValue = changedEngine.observe(observation(pixel: "row B", metadata: ["same"], at: 30),
+                                                   conditionSatisfied: true, nowNanoseconds: 30)
+        check("first changed value starts a new stability interval",
+              firstNewValue.status == .waiting && notYetStable.status == .waiting)
+        check("new pixels complete only after stable_for", stableNewValue.status == .stable)
+        check("stable result exposes no region fingerprints",
+              !String(describing: stableNewValue).contains(observation(pixel: "row A", metadata: ["same"], at: 0).pixelFingerprint)
+                && !String(describing: stableNewValue).contains(observation(pixel: "row B", metadata: ["same"], at: 10).pixelFingerprint))
+
+        var alreadyChangedEngine = requireChangeEngine()
+        let alreadyChangedFirst = alreadyChangedEngine.observe(
+            observation(pixel: "row B", metadata: ["same"], at: 10),
+            conditionSatisfied: true, nowNanoseconds: 10)
+        let alreadyChangedStable = alreadyChangedEngine.observe(
+            observation(pixel: "row B", metadata: ["same"], at: 30),
+            conditionSatisfied: true, nowNanoseconds: 30)
+        check("first post-baseline observation may already contain the new value",
+              alreadyChangedFirst.status == .waiting && alreadyChangedStable.status == .stable)
+
+        var cycleEngine = requireChangeEngine()
+        _ = cycleEngine.observe(observation(pixel: "row A", metadata: ["same"], at: 0),
+                                conditionSatisfied: true, nowNanoseconds: 0)
+        _ = cycleEngine.observe(observation(pixel: "row B", metadata: ["same"], at: 10),
+                                conditionSatisfied: true, nowNanoseconds: 10)
+        let returnedToBaseline = cycleEngine.observe(observation(pixel: "row A", metadata: ["same"], at: 20),
+                                                     conditionSatisfied: true, nowNanoseconds: 20)
+        check("A-B-A never succeeds and reuses the existing cycle stop",
+              returnedToBaseline.stopReason == .cycleDetected)
+
+        var firstSampleCycleEngine = requireChangeEngine()
+        _ = firstSampleCycleEngine.observe(observation(pixel: "row B", metadata: ["same"], at: 10),
+                                           conditionSatisfied: true, nowNanoseconds: 10)
+        let firstObservedReturn = firstSampleCycleEngine.observe(
+            observation(pixel: "row A", metadata: ["same"], at: 20),
+            conditionSatisfied: true, nowNanoseconds: 20)
+        check("A-B-A is detected when the first new sample already contains B",
+              firstObservedReturn.stopReason == .cycleDetected)
+    }
+
+    private static func requireChangeEngine(timeoutNanoseconds: UInt64 = 1_000) -> VisualRegionStabilityEngine {
+        let baseline = observation(pixel: "row A", metadata: ["same"], at: 0)
+        let selectedPolicy = VisualRegionStabilityPolicy(stableForNanoseconds: 20,
+                                                         noProgressAfterNanoseconds: timeoutNanoseconds,
+                                                         timeoutAfterNanoseconds: timeoutNanoseconds,
+                                                         maximumObservationAgeNanoseconds: timeoutNanoseconds,
+                                                         minimumStableObservations: 2,
+                                                         minimumNoProgressObservations: 3,
+                                                         maximumObservations: 10)
+        return VisualRegionStabilityEngine(expectedScope: scope(), policy: selectedPolicy,
+                                           startedAtNanoseconds: 0,
+                                           requiresPixelChange: true,
+                                           baselinePixelFingerprint: baseline.pixelFingerprint,
+                                           baselineMetadataFingerprint: baseline.metadataFingerprint)
     }
 
     private static func scope() -> VisualRegionScope {

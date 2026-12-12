@@ -932,18 +932,63 @@ class RegionWaitGUIAcceptance(unittest.TestCase):
             if initial_receipt["target_state"] != "initial":
                 self.fail("The initial screenshot did not correspond to the fixture's initial target state")
 
-            # The only mutation is this fixture-owned file; no app input is synthesized.
+            # A still-visible old row must reach the requested deadline and return no new token.
+            started = time.monotonic()
+            _unchanged, unchanged_error, unchanged_content = computer_use_call(
+                mcp, bundle_id, "wait_region", pid=fixture_pid, window_id=window_id,
+                background=True, full_resolution=False,
+                screenshot_id=initial["screenshot_id"], region=TARGET_REGION,
+                stable_for_ms=450, timeout_ms=1_600, require_change=True, timeout=6)
+            unchanged_elapsed = time.monotonic() - started
+            unchanged_receipt = read_fixture_receipt(receipt_path)
+            if unchanged_error is None or unchanged_error.get("code") != "TIMEOUT":
+                self.fail(f"An unchanged require_change wait did not honor timeout_ms: {unchanged_error!r}")
+            if unchanged_elapsed < 1.2 or unchanged_elapsed > 3.0:
+                self.fail(f"Unchanged require_change wait did not use its 1.6-second bound ({unchanged_elapsed:.2f}s)")
+            if "screenshot_id" in unchanged_error:
+                self.fail("Unchanged require_change timeout unexpectedly issued a screenshot_id")
+            if any(isinstance(item, dict) and item.get("type") == "image" for item in unchanged_content):
+                self.fail("Unchanged require_change timeout unexpectedly returned a screenshot image")
+            if unchanged_receipt["target_state"] != "initial" \
+                    or unchanged_receipt["frame_count"] <= initial_receipt["frame_count"]:
+                self.fail("The old row changed or the fixture stopped advancing during the unchanged timeout")
+
+            replacement_baseline, baseline_error, baseline_content = computer_use_call(
+                mcp, bundle_id, "screenshot", pid=fixture_pid, window_id=window_id,
+                background=True, full_resolution=False, timeout=20)
+            if baseline_error is not None or replacement_baseline is None:
+                self.fail(f"Could not recapture the old row after its unchanged timeout: {baseline_error!r}")
+            replacement_image = parse_image(baseline_content, "Delayed-replacement baseline screenshot")
+            assert_screenshot(replacement_baseline, replacement_image, fixture_pid=fixture_pid,
+                              window_id=window_id, expected_frame=fixture_frame)
+            replacement_pixels = inspect_fixture_image(executable, replacement_image,
+                                                       "Delayed-replacement baseline screenshot")
+            if replacement_pixels["target_rgb"][0] < 0.60 \
+                    or replacement_pixels["target_rgb"][1] > 0.35 \
+                    or replacement_pixels["target_rgb"][2] > 0.35:
+                self.fail("The delayed-replacement baseline no longer showed the original red row")
+            assert_foreground_unchanged(replacement_baseline, original_name,
+                                        "Delayed-replacement baseline screenshot")
+            assert_live_safety(self, mcp, executable, app, original_bundle=original_bundle,
+                               original_name=original_name, original_pid=original_pid,
+                               original_cursor=original_cursor, fixture_pid=fixture_pid,
+                               anchor_id=anchor_id, anchor_frame=anchor_frame,
+                               fixture_frame=fixture_frame)
+
+            # The only mutation is this fixture-owned file; keep the old red row visible
+            # for longer than stable_for_ms before the fixture replaces it with green.
+            delayed_replacement_seconds = 0.9
             def stabilize_target() -> None:
                 write_fixture_command(control_path, "stabilize")
 
-            trigger = threading.Timer(0.18, stabilize_target)
+            trigger = threading.Timer(delayed_replacement_seconds, stabilize_target)
             trigger.start()
             started = time.monotonic()
             stable, stable_error, stable_content = computer_use_call(
                 mcp, bundle_id, "wait_region", pid=fixture_pid, window_id=window_id,
                 background=True, full_resolution=False,
-                screenshot_id=initial["screenshot_id"], region=TARGET_REGION,
-                stable_for_ms=450, timeout_ms=3_000, timeout=8)
+                screenshot_id=replacement_baseline["screenshot_id"], region=TARGET_REGION,
+                stable_for_ms=450, timeout_ms=3_000, require_change=True, timeout=8)
             trigger.join(timeout=2)
             elapsed = time.monotonic() - started
             if stable_error is not None or stable is None:
@@ -969,6 +1014,10 @@ class RegionWaitGUIAcceptance(unittest.TestCase):
                 self.fail(f"Stable region result did not report changed pixels and observations: {stability!r}")
             if elapsed > 4.5:
                 self.fail(f"Stable region wait exceeded its 3-second bound plus response allowance ({elapsed:.2f}s)")
+            minimum_elapsed = delayed_replacement_seconds + 0.45 - 0.2
+            if elapsed < minimum_elapsed:
+                self.fail("require_change returned before the old red row had been replaced and the new row had stabilized: "
+                          f"elapsed={elapsed:.2f}s, minimum={minimum_elapsed:.2f}s")
             if stable["screenshot_id"] == initial["screenshot_id"]:
                 self.fail("wait_region did not return a fresh screenshot_id")
             if stable_window_id != window_id:
@@ -983,7 +1032,7 @@ class RegionWaitGUIAcceptance(unittest.TestCase):
             _stale, stale_error, stale_content = computer_use_call(
                 mcp, bundle_id, "wait_region", pid=fixture_pid, window_id=window_id,
                 background=True, full_resolution=False,
-                screenshot_id=initial["screenshot_id"], region=TARGET_REGION,
+                screenshot_id=replacement_baseline["screenshot_id"], region=TARGET_REGION,
                 stable_for_ms=450, timeout_ms=3_000, timeout=5)
             if stale_error is None or stale_error.get("code") != "STALE_SCREENSHOT":
                 self.fail(f"Consumed screenshot_id was not rejected as stale: {stale_error!r}")
@@ -995,7 +1044,8 @@ class RegionWaitGUIAcceptance(unittest.TestCase):
             # a near-collision in the 97-color palette cannot hide visible animation.
             animation_observations = [(stable_receipt["frame_count"],
                                        stable_pixels["outside_animation_rgb"])]
-            animation_screenshot_ids = {initial["screenshot_id"], stable["screenshot_id"]}
+            animation_screenshot_ids = {initial["screenshot_id"], replacement_baseline["screenshot_id"],
+                                        stable["screenshot_id"]}
             animation_deadline = time.monotonic() + 2.5
             animation_sample_count = 0
             for _attempt in range(8):

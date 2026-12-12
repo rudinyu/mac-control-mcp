@@ -68,10 +68,10 @@ Chrome、Firefox 和 Safari 的網頁操作方式，請參閱[瀏覽器 DOM 控�
 
 如果 App 需要時間處理動作，可在輸入動作設定 `wait_after_ms`，範圍為 0 到 5000，預設為 0。事件序列只會送出一次；等待從事件送出後開始，並在同一次呼叫擷取及回傳新畫面前結束，不會重送動作。若送出後取消請求或安全檢查失敗，結果會標為未知且不會回傳新截圖 ID。點擊所設定的 `keyboard_ready` 只會綁定等待後擷取的新畫面。
 
-若要等待截圖中的某個區域不再變動，請以該圖最新的 `screenshot_id` 呼叫 `action: "wait_region"`，並傳入像素矩形。此操作會先消耗 ID，只比較像素，不使用 OCR 或輔助使用文字；區域像素持續不變達 `stable_for_ms` 後才回傳新的完整視窗畫面與 ID（100–5000，預設 500）。`timeout_ms` 從等待跨程序輸入鎖之前開始計時，排隊、ScreenCaptureKit 等待和穩定判斷共用同一期限（1000–10000，預設 5000），且必須大於 `stable_for_ms`。部分公開的 WindowServer 視窗資訊呼叫是同步作業，macOS 無法中斷；若它在期限後才返回，操作會以逾時失敗且不發新截圖 ID，但整個回應可能晚於要求期限。成功時 `region_stability` 只含 `status`、相對於已消耗截圖的布林值 `pixels_changed` 和觀察次數。像素穩定不代表已確認文字，也不代表先前的輸入已生效。逾時、取消或身分／安全條件改變時不會回傳新截圖 ID，舊 ID 不能重用。操作返回前會持有跨程序的輸入鎖。唯讀擷取在另一個使用者共用鎖後執行：系統呼叫逾時時不會繼續佔用輸入鎖，也不能在逾時後發出截圖 ID；唯一一個背景工作可能會留到 macOS 呼叫返回，期間其他 `wait_region` 會收到 busy。若擷取方式無法遵守要求期限，操作會停止，不會改用同步私有擷取備援。
+若要等待截圖中的某個區域不再變動，請以該圖最新的 `screenshot_id` 呼叫 `action: "wait_region"`，並傳入像素矩形。此操作會先消耗 ID，只比較像素，不使用 OCR 或輔助使用文字；區域像素持續不變達 `stable_for_ms` 後才回傳新的完整視窗畫面與 ID（100–5000，預設 500）。`require_change` 預設為 `false`，保留上述行為。若要等舊列被新列取代，請設為 `true`：目前取樣的像素必須與已消耗的截圖不同，接著穩定滿 `stable_for_ms` 才會成功。像素一直未變時，會等到完整的 `timeout_ms`，不會在 3 秒無進展後提早停止。若像素回到原畫面，包括 A→B→A 循環，都不會成功；既有循環停止條件仍可能提早終止等待。`timeout_ms` 從等待跨程序輸入鎖之前開始計時，排隊、ScreenCaptureKit 等待和穩定判斷共用同一期限（1000–10000，預設 5000），且必須大於 `stable_for_ms`。部分公開的 WindowServer 視窗資訊呼叫是同步作業，macOS 無法中斷；若它在期限後才返回，操作會以逾時失敗且不發新截圖 ID，但整個回應可能晚於要求期限。成功時 `region_stability` 只含 `status`、相對於已消耗截圖的布林值 `pixels_changed` 和觀察次數，不會公開 fingerprint。像素穩定不代表已確認文字，也不代表先前的輸入已生效。逾時、取消或身分／安全條件改變時不會回傳新截圖 ID，舊 ID 不能重用。操作返回前會持有跨程序的輸入鎖。唯讀擷取在另一個使用者共用鎖後執行：系統呼叫逾時時不會繼續佔用輸入鎖，也不能在逾時後發出截圖 ID；唯一一個背景工作可能會留到 macOS 呼叫返回，期間其他 `wait_region` 會收到 busy。若擷取方式無法遵守要求期限，操作會停止，不會改用同步私有擷取備援。
 
 ```json
-{"app":"TextEdit","action":"wait_region","screenshot_id":"mac_computer_use回傳的新ID","region":{"x":120,"y":240,"width":320,"height":90},"stable_for_ms":500,"timeout_ms":5000}
+{"app":"TextEdit","action":"wait_region","screenshot_id":"mac_computer_use回傳的新ID","region":{"x":120,"y":240,"width":320,"height":90},"stable_for_ms":500,"timeout_ms":5000,"require_change":true}
 ```
 
 如果同一個 App 有多個執行中的副本，可使用 `mac_list_apps`（或先前結果）回報的 PID 選定其中一個，例如 `{"app":"TextEdit","action":"screenshot","pid":1234}`。省略 `pid` 時，仍依原有規則要求 App 名稱或 bundle ID 唯一。後續動作會沿用截圖固定的 PID；可以再次傳入相同 PID，但若傳入不同 PID，該截圖 token 會失效。

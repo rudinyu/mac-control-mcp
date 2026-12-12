@@ -235,6 +235,9 @@ struct VisualRegionStabilityEngine {
     private let expectedScope: VisualRegionScope
     private let policy: VisualRegionStabilityPolicy
     private let startedAtNanoseconds: UInt64
+    private let requiresPixelChange: Bool
+    private let baselinePixelFingerprint: String?
+    private let baselineMetadataFingerprint: String?
 
     private var previousObservation: VisualRegionObservation?
     private var stateHistory: [String] = []
@@ -246,10 +249,16 @@ struct VisualRegionStabilityEngine {
 
     init(expectedScope: VisualRegionScope,
          policy: VisualRegionStabilityPolicy = .default,
-         startedAtNanoseconds: UInt64) {
+         startedAtNanoseconds: UInt64,
+         requiresPixelChange: Bool = false,
+         baselinePixelFingerprint: String? = nil,
+         baselineMetadataFingerprint: String? = nil) {
         self.expectedScope = expectedScope
         self.policy = policy
         self.startedAtNanoseconds = startedAtNanoseconds
+        self.requiresPixelChange = requiresPixelChange
+        self.baselinePixelFingerprint = baselinePixelFingerprint
+        self.baselineMetadataFingerprint = baselineMetadataFingerprint
     }
 
     mutating func observe(_ observation: VisualRegionObservation,
@@ -257,6 +266,11 @@ struct VisualRegionStabilityEngine {
                           nowNanoseconds: UInt64) -> VisualRegionStabilityDecision {
         if let terminalDecision { return terminalDecision }
         guard policy.isValid else { return stop(.invalidPolicy) }
+        guard !requiresPixelChange
+                || (baselinePixelFingerprint.map(VisualRegionFingerprint.isValidSHA256Hex) == true
+                    && baselineMetadataFingerprint.map(VisualRegionFingerprint.isValidSHA256Hex) == true) else {
+            return stop(.invalidFingerprint)
+        }
         guard expectedScope.isValid, observation.scope.isValid else { return stop(.invalidScope) }
         guard observation.scope == expectedScope else { return stop(.scopeChanged) }
         guard observation.isComplete else { return stop(.incompleteObservation) }
@@ -278,6 +292,8 @@ struct VisualRegionStabilityEngine {
 
         observationCount += 1
         let state = stateKey(for: observation)
+        let satisfiedCondition = conditionSatisfied
+            && (!requiresPixelChange || observation.pixelFingerprint != baselinePixelFingerprint)
         var diff: VisualRegionDiffEvidence?
 
         if let previousObservation {
@@ -296,13 +312,21 @@ struct VisualRegionStabilityEngine {
                 stableObservationCount += 1
             }
         } else {
-            stateHistory = [state]
+            if requiresPixelChange,
+               let baselinePixelFingerprint, let baselineMetadataFingerprint,
+               observation.pixelFingerprint != baselinePixelFingerprint
+                    || observation.metadataFingerprint != baselineMetadataFingerprint {
+                stateHistory = [stateKey(pixelFingerprint: baselinePixelFingerprint,
+                                         metadataFingerprint: baselineMetadataFingerprint), state]
+            } else {
+                stateHistory = [state]
+            }
             lastChangeAtNanoseconds = observation.capturedAtNanoseconds
             stableObservationCount = 1
         }
 
         previousObservation = observation
-        if conditionSatisfied {
+        if satisfiedCondition {
             if conditionTrueSinceNanoseconds == nil {
                 conditionTrueSinceNanoseconds = observation.capturedAtNanoseconds
             }
@@ -319,14 +343,14 @@ struct VisualRegionStabilityEngine {
         let conditionDuration = conditionTrueSinceNanoseconds.map {
             observation.capturedAtNanoseconds - $0
         } ?? 0
-        if conditionSatisfied,
+        if satisfiedCondition,
            stableObservationCount >= policy.minimumStableObservations,
            stableDuration >= policy.stableForNanoseconds,
            conditionDuration >= policy.stableForNanoseconds {
             return finish(.stable, diff: diff)
         }
 
-        if !conditionSatisfied,
+        if !satisfiedCondition,
            stableObservationCount >= policy.minimumNoProgressObservations,
            stableDuration >= policy.noProgressAfterNanoseconds {
             return stop(.noProgress, diff: diff)
@@ -339,7 +363,12 @@ struct VisualRegionStabilityEngine {
     }
 
     private func stateKey(for observation: VisualRegionObservation) -> String {
-        "\(observation.pixelFingerprint):\(observation.metadataFingerprint)"
+        stateKey(pixelFingerprint: observation.pixelFingerprint,
+                 metadataFingerprint: observation.metadataFingerprint)
+    }
+
+    private func stateKey(pixelFingerprint: String, metadataFingerprint: String) -> String {
+        "\(pixelFingerprint):\(metadataFingerprint)"
     }
 
     private mutating func finish(_ status: VisualRegionStabilityStatus,

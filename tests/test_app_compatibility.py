@@ -19,6 +19,7 @@ import selectors
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,17 @@ APPS = {
 TEXT_ROLES = {"AXTextField", "AXSearchField", "AXTextArea"}
 THUMBNAIL_MIN_DIMENSION = 320
 VISUAL_FOCUS_PIXEL_DELTA_THRESHOLD = 48
+FOCUS_BLINK_MAX_CAPTURE_COUNT = 6
+FOCUS_BLINK_SAMPLE_INTERVAL_MS = 250
+FOCUS_BLINK_OBSERVATION_WINDOW_MS = 2500
+FOCUS_BLINK_CAPTURE_TIMEOUT_SECONDS = 2.0
+FOCUS_BLINK_HOST_CHECK_RESERVE_SECONDS = 0.25
+FOCUS_BLINK_CROP_TIMEOUT_SECONDS = 1.0
+FOCUS_BLINK_MIN_CROP_TIMEOUT_SECONDS = 0.05
+SAFE_CAPTURE_METHODS = frozenset({
+    "screen_capture_kit", "skylight", "screen_capture_kit_window",
+    "skylight_window_fallback", "screen_capture_kit_visible_desktop",
+})
 FOCUS_DIAGNOSTIC_MAX_METRIC_PX = 512
 FOCUS_DIAGNOSTIC_MAX_SWEEP_COLUMNS = 512
 FOCUS_DIAGNOSTIC_MAX_SWEEP_ROWS = 511
@@ -40,6 +52,7 @@ FOCUS_DIAGNOSTIC_MAX_TOP_RUNS = 3
 FOCUS_DIAGNOSTIC_LANE_HALF_WIDTH_PX = 3
 VISUAL_LABEL_MIN_CONFIDENCE = 0.82
 WECHAT_SEARCH_FALLBACK_TIMEOUT_SECONDS = 30
+WECHAT_SEARCH_DIAGNOSTIC_TIMEOUT_SECONDS = 75
 FAILURE_DETAIL_STAGES = frozenset({
     "wechat_roi_first", "wechat_roi_second", "wechat_roi_agreement",
     "wechat_full_frame_consistency", "visual_field_empty_check",
@@ -463,8 +476,8 @@ def resolve_search_field(mcp: MCPClient, bundle_id: str, window_ref: str,
             "search_complete": True, "stopped_by": None, "candidate_count": 0}
 
 
-def status_snapshot(mcp: MCPClient) -> dict[str, Any]:
-    result, error, _ = mcp.call("mac_status", {})
+def status_snapshot(mcp: MCPClient, timeout: float = 40) -> dict[str, Any]:
+    result, error, _ = mcp.call("mac_status", {}, timeout=timeout)
     if error or not result:
         raise RuntimeError(error or "mac_status_unavailable")
     return result
@@ -607,8 +620,92 @@ class LocalVisionOCR:
             raise VisualRouteError("local_vision_ocr_result_invalid")
         return width, height, [item["observations"] for item in passes]
 
+    def diagnose_wechat_search(self, image_data: bytes,
+                               expected_size: tuple[int, int]) -> dict[str, Any]:
+        try:
+            completed = subprocess.run(
+                [str(self.executable), "--wechat-search-diagnostic"], input=image_data,
+                check=False, capture_output=True, timeout=WECHAT_SEARCH_DIAGNOSTIC_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            raise VisualRouteError("local_vision_ocr_diagnostic_timeout") from None
+        except OSError:
+            raise VisualRouteError("local_vision_ocr_diagnostic_execution_failed") from None
+        if completed.returncode != 0:
+            raise VisualRouteError(self._helper_failure_reason(completed.stderr))
+        try:
+            payload = json.loads(completed.stdout)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            raise VisualRouteError("local_vision_ocr_result_invalid") from None
+
+        width = payload.get("image_width") if isinstance(payload, dict) else None
+        height = payload.get("image_height") if isinstance(payload, dict) else None
+        if ((width, height) != expected_size or isinstance(width, bool) or not isinstance(width, int)
+                or isinstance(height, bool) or not isinstance(height, int)):
+            raise VisualRouteError("visual_ocr_image_dimensions_mismatch")
+
+        confidence_buckets = {"high", "medium", "low", "none", "unavailable"}
+        diagnostic_statuses = {"ok", "unavailable"}
+        sanitized: dict[str, Any] = {"image_width": width, "image_height": height}
+        for roi_name in ("roi_1", "roi_2"):
+            raw_roi = payload.get(roi_name)
+            if not isinstance(raw_roi, dict):
+                raise VisualRouteError("local_vision_ocr_result_invalid")
+            safe_roi: dict[str, Any] = {}
+            for language in ("english", "traditional_chinese", "simplified_chinese"):
+                raw_summary = raw_roi.get(language)
+                if not isinstance(raw_summary, dict):
+                    raise VisualRouteError("local_vision_ocr_result_invalid")
+                status = raw_summary.get("status")
+                count = raw_summary.get("candidate_count")
+                confidence = raw_summary.get("confidence_bucket")
+                if (not isinstance(status, str) or status not in diagnostic_statuses
+                        or isinstance(count, bool)
+                        or not isinstance(count, int) or count > 500
+                        or not isinstance(confidence, str)
+                        or confidence not in confidence_buckets):
+                    raise VisualRouteError("local_vision_ocr_result_invalid")
+                if status == "ok":
+                    valid_pair = (0 <= count <= 500 and
+                                  ((count == 0 and confidence == "none") or
+                                   (count > 0 and confidence in {"high", "medium", "low"})))
+                else:
+                    valid_pair = count == -1 and confidence == "unavailable"
+                if not valid_pair:
+                    raise VisualRouteError("local_vision_ocr_result_invalid")
+                safe_roi[language] = {
+                    "status": status, "candidate_count": count,
+                    "confidence_bucket": confidence,
+                }
+            sanitized[roi_name] = safe_roi
+
+        raw_quality = payload.get("image_quality")
+        if not isinstance(raw_quality, dict):
+            raise VisualRouteError("local_vision_ocr_result_invalid")
+        quality_status = raw_quality.get("status")
+        brightness = raw_quality.get("brightness_bucket")
+        contrast = raw_quality.get("contrast_bucket")
+        clipping = raw_quality.get("clipping_bucket")
+        if quality_status == "ok":
+            if (not isinstance(brightness, str)
+                    or brightness not in {"dark", "balanced", "bright"}
+                    or not isinstance(contrast, str)
+                    or contrast not in {"low", "moderate", "high"}
+                    or not isinstance(clipping, str)
+                    or clipping not in {"low", "moderate", "high"}):
+                raise VisualRouteError("local_vision_ocr_result_invalid")
+        elif (quality_status != "unavailable" or brightness != "unavailable"
+              or contrast != "unavailable" or clipping != "unavailable"):
+            raise VisualRouteError("local_vision_ocr_result_invalid")
+        sanitized["image_quality"] = {
+            "status": quality_status, "brightness_bucket": brightness,
+            "contrast_bucket": contrast, "clipping_bucket": clipping,
+        }
+        return sanitized
+
     def grayscale_crop(self, image_data: bytes, region: dict[str, Any],
-                       surface: dict[str, Any]) -> tuple[int, int, bytes]:
+                       surface: dict[str, Any], *, timeout: float = 25
+                       ) -> tuple[int, int, bytes]:
         values = [region.get(key) for key in ("x", "y", "width", "height")]
         if any(isinstance(value, bool) or not isinstance(value, (int, float))
                or not math.isfinite(value) for value in values):
@@ -622,11 +719,16 @@ class LocalVisionOCR:
         crop_width, crop_height = right - left, bottom - top
         if crop_width <= 0 or crop_height <= 0:
             raise VisualRouteError("local_visual_crop_invalid")
+        if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+                or not math.isfinite(timeout) or timeout < FOCUS_BLINK_MIN_CROP_TIMEOUT_SECONDS):
+            raise VisualRouteError("local_visual_crop_invalid")
         try:
             completed = subprocess.run(
                 [str(self.executable), "--gray-crop", *(f"{value:.9f}" for value in (x, y, width, height))],
-                input=image_data, check=False, capture_output=True, timeout=25,
+                input=image_data, check=False, capture_output=True, timeout=float(timeout),
             )
+        except subprocess.TimeoutExpired:
+            raise VisualRouteError("local_visual_crop_timeout") from None
         except (OSError, subprocess.SubprocessError):
             raise VisualRouteError("local_visual_crop_failed") from None
         if completed.returncode != 0 or len(completed.stdout) != crop_width * crop_height:
@@ -995,6 +1097,59 @@ def visual_focus_caret_visible(before: tuple[int, int, bytes], after: tuple[int,
     return longest >= max(4, math.ceil(height * 0.28))
 
 
+def visual_focus_caret_candidate_visible(pixels: tuple[int, int, bytes], field: dict[str, Any],
+                                         surface: dict[str, Any],
+                                         focus_point: tuple[float, float]) -> bool | None:
+    """Classify one frame for a narrow caret-like pixel stroke; this never proves focus."""
+    left, top, width, height = crop_pixel_dimensions(field, surface)
+    if (pixels[:2] != (width, height) or width <= 0 or height < 6
+            or len(pixels[2]) != width * height):
+        return None
+    focus_x, focus_y = focus_point
+    expected_x = round(focus_x * surface["width"]) - left
+    expected_y = round(focus_y * surface["height"]) - top
+    minimum_run = max(4, math.ceil(height * 0.28))
+    vertical_radius = min(height // 3, max(minimum_run, math.ceil(height * 0.32)))
+    row_start = max(0, expected_y - vertical_radius)
+    row_stop = min(height, expected_y + vertical_radius + 1)
+    for column in range(max(0, expected_x - 3), min(width, expected_x + 4)):
+        current_run = 0
+        for row in range(row_start, row_stop):
+            neighbor_columns = (column - 5, column + 5)
+            if any(neighbor < 0 or neighbor >= width for neighbor in neighbor_columns):
+                current_run = 0
+                continue
+            center = pixels[2][row * width + column]
+            neighbor_values = [pixels[2][row * width + neighbor] for neighbor in neighbor_columns]
+            background = (neighbor_values[0] + neighbor_values[1]) // 2
+            if abs(center - background) >= VISUAL_FOCUS_PIXEL_DELTA_THRESHOLD:
+                current_run += 1
+                if current_run >= minimum_run:
+                    return True
+            else:
+                current_run = 0
+    return False
+
+
+def visual_focus_blink_summary(observations: list[bool | None], *, complete: bool) -> str:
+    if not complete or len(observations) != FOCUS_BLINK_MAX_CAPTURE_COUNT or any(
+            item is None for item in observations):
+        return "incomplete_observation"
+    values = [bool(item) for item in observations]
+    transitions = sum(left != right for left, right in zip(values, values[1:]))
+    if sum(values) >= 2 and len(values) - sum(values) >= 2 and transitions >= 2:
+        return "alternating_caret_like_pixels"
+    if all(values):
+        return "steady_caret_like_pixels"
+    if any(values):
+        return "candidate_pixels_without_alternation"
+    return "no_candidate_pixels_observed"
+
+
+def safe_capture_method(value: Any) -> str:
+    return value if isinstance(value, str) and value in SAFE_CAPTURE_METHODS else "unknown"
+
+
 def visual_focus_diagnostic_metrics(before: tuple[int, int, bytes], after: tuple[int, int, bytes],
                                     field: dict[str, Any], surface: dict[str, Any],
                                     click_point: tuple[float, float]) -> dict[str, Any]:
@@ -1211,6 +1366,7 @@ def run_visual_route(mcp: MCPClient, args: argparse.Namespace, app: dict[str, An
     click_method = getattr(args, "click_method", None)
     wait_after_ms = getattr(args, "wait_after_ms", None)
     diagnose_focus = getattr(args, "diagnose_focus", False)
+    diagnose_wechat_ocr = getattr(args, "diagnose_wechat_ocr", False)
     input_started = False
     marker_attempted = False
     ocr_engine: LocalVisionOCR | None = None
@@ -1218,28 +1374,51 @@ def run_visual_route(mcp: MCPClient, args: argparse.Namespace, app: dict[str, An
     marker = ""
     cleanup_verified = False
     selected_window_id: int | None = None
+    requested_window_id = getattr(args, "window_id", None)
+    window_selection_status = (
+        "pinned_id_full_frame" if requested_window_id is not None
+        else "verified_unique_computer_use_window"
+    )
 
     def finish(exit_status: int, *, diagnostic_only: bool = False) -> tuple[dict[str, Any], int, int]:
-        try:
-            final_status = status_snapshot(mcp)
-            result["foreground_changed"] = not foreground_identity_is_unchanged(
-                final_status, original_front_bundle_id)
-            final_cursor = cursor_signature(final_status)
-            result["pointer_moved"] = (original_cursor != final_cursor
-                                       if original_cursor is not None and final_cursor is not None else None)
-        except RuntimeError:
+        final_status: dict[str, Any] | None = None
+        focus_diagnostic = result.get("visual_evidence", {}).get("focus_diagnostic")
+        capture_host_unverified = (diagnose_focus and isinstance(focus_diagnostic, dict)
+                                   and focus_diagnostic.get("host_state_status") == "unverified")
+        if capture_host_unverified:
             result["foreground_changed"] = None
             result["pointer_moved"] = None
+        else:
+            try:
+                final_status = status_snapshot(mcp)
+                result["foreground_changed"] = not foreground_identity_is_unchanged(
+                    final_status, original_front_bundle_id)
+                final_cursor = cursor_signature(final_status)
+                result["pointer_moved"] = (original_cursor != final_cursor
+                                           if original_cursor is not None and final_cursor is not None else None)
+            except RuntimeError:
+                result["foreground_changed"] = None
+                result["pointer_moved"] = None
         result["input_counts"]["enter"] = 0
         result["input_counts"]["send"] = 0
         if exit_status == 0:
-            if result.get("foreground_changed") is False:
-                if diagnostic_only:
+            if diagnostic_only:
+                stable_host = (isinstance(final_status, dict)
+                               and final_status.get("screen_locked") is False
+                               and final_status.get("curtain_state") == "off")
+                stable_pointer = (not (diagnose_focus or diagnose_wechat_ocr)
+                                  or result.get("pointer_moved") is False)
+                if (result.get("foreground_changed") is False and stable_host and stable_pointer):
                     result["overall"] = "diagnostic_only"
                     result["input_route"]["status"] = "diagnostic_only"
                 else:
-                    result["overall"] = "passed"
-                    result["input_route"]["status"] = "completed"
+                    result["overall"] = "failed"
+                    result["failure_reason"] = "diagnostic_host_state_unverified"
+                    result["input_route"]["status"] = "not_run"
+                    exit_status = 1
+            elif result.get("foreground_changed") is False:
+                result["overall"] = "passed"
+                result["input_route"]["status"] = "completed"
             else:
                 result["overall"] = "failed"
                 result["failure_reason"] = "foreground_state_not_confirmed"
@@ -1265,20 +1444,38 @@ def run_visual_route(mcp: MCPClient, args: argparse.Namespace, app: dict[str, An
                 result["statuses"]["cleanup"] = point("unverified", reason="visual_marker_or_target_state_uncertain")
         return finish(1 if input_started else 2)
 
-    def verify_host() -> None:
-        state = status_snapshot(mcp)
+    def verify_host(timeout: float = 40) -> None:
+        state = status_snapshot(mcp, timeout=timeout)
         if (not foreground_identity_is_unchanged(state, original_front_bundle_id)
                 or state.get("screen_locked") is not False or state.get("curtain_state") != "off"):
             raise VisualRouteError("foreground_or_desktop_state_changed")
+        if diagnose_focus or diagnose_wechat_ocr:
+            current_cursor = cursor_signature(state)
+            if original_cursor is None or current_cursor is None:
+                raise VisualRouteError("visual_cursor_unverified")
+            if current_cursor != original_cursor:
+                raise VisualRouteError("visual_cursor_changed_during_diagnostic")
 
     def decode_frame(metadata: dict[str, Any], blocks: list[dict[str, Any]],
                      expected: dict[str, Any] | None = None, *,
-                     allow_zero_candidate: bool = False
+                     allow_zero_candidate: bool = False,
+                     record_capture: bool = False,
+                     defer_diagnostic: bool = False
                      ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         surface = computer_use_surface(metadata, bundle_id, original_front_app_name, args.baseline_pixels,
                                        expected, selected_window_id)
         image_data = image_bytes_from_blocks(blocks)
+        if record_capture:
+            record_frame(surface)
         assert ocr_engine is not None
+        if diagnose_wechat_ocr:
+            if defer_diagnostic:
+                return surface, []
+            diagnostic = ocr_engine.diagnose_wechat_search(
+                image_data, (surface["width"], surface["height"]))
+            verify_host()
+            result["visual_evidence"]["wechat_search_ocr_diagnostic"] = diagnostic
+            return surface, []
         image_width, image_height, observations = ocr_engine.recognize(image_data)
         if (image_width, image_height) != (surface["width"], surface["height"]):
             raise VisualRouteError("visual_ocr_image_dimensions_mismatch")
@@ -1292,9 +1489,31 @@ def run_visual_route(mcp: MCPClient, args: argparse.Namespace, app: dict[str, An
         verify_host()
         return surface, observations
 
-    def call_computer_use(action: str, screenshot_id: str | None = None, **parameters: Any):
+    def call_computer_use(action: str, screenshot_id: str | None = None, *,
+                          call_timeout: float = 60, request_deadline: float | None = None,
+                          **parameters: Any):
         nonlocal screenshot_calls
-        verify_host()
+        status_timeout = call_timeout
+        if request_deadline is not None:
+            remaining = request_deadline - time.monotonic()
+            remaining -= FOCUS_BLINK_HOST_CHECK_RESERVE_SECONDS
+            if remaining <= 0:
+                raise VisualRouteError("focus_diagnostic_observation_window_expired")
+            status_timeout = min(status_timeout, remaining)
+        try:
+            verify_host(timeout=status_timeout)
+        except VisualRouteError:
+            raise
+        except RuntimeError:
+            if request_deadline is not None and time.monotonic() >= request_deadline:
+                raise VisualRouteError("focus_diagnostic_observation_window_expired") from None
+            raise VisualRouteError("focus_diagnostic_host_state_unverified") from None
+        if request_deadline is not None:
+            remaining = (request_deadline - time.monotonic()
+                         - FOCUS_BLINK_HOST_CHECK_RESERVE_SECONDS)
+            if remaining <= 0:
+                raise VisualRouteError("focus_diagnostic_observation_window_expired")
+            call_timeout = min(call_timeout, remaining)
         arguments: dict[str, Any] = {
             "app": bundle_id, "action": action, "background": True, "full_resolution": True,
         }
@@ -1303,30 +1522,173 @@ def run_visual_route(mcp: MCPClient, args: argparse.Namespace, app: dict[str, An
         if selected_window_id is not None:
             arguments["window_id"] = selected_window_id
         arguments.update(parameters)
-        value, error, blocks = mcp.call("mac_computer_use", arguments, timeout=60)
+        value, error, blocks = mcp.call("mac_computer_use", arguments, timeout=call_timeout)
         screenshot_calls += 1
         return value, error, blocks
 
-    def record_frame(metadata: dict[str, Any], observations: list[dict[str, Any]], surface: dict[str, Any]) -> None:
+    def record_frame(surface: dict[str, Any]) -> None:
         result["capture"] = {
-            "capture_method": surface["capture_method"], "background": True,
+            "capture_method": safe_capture_method(surface["capture_method"]),
+            "background": True,
             "full_resolution_requested": True,
             "pixel_size": {"width": surface["width"], "height": surface["height"]},
             "quality": "full_sized", "window_id_present": True,
             "coordinate_space": "image_pixels_top_left",
         }
-        result["window_state"]["target_window_status"] = "verified_unique_computer_use_window"
-        result["window_state"]["target_window_verified"] = True
+        result["window_state"]["target_window_status"] = window_selection_status
+        result["window_state"]["target_window_verified"] = (
+            window_selection_status == "verified_unique_computer_use_window")
         result["window_state"]["target_window_id"] = surface["window_id"]
         result["window_state"]["capture_quality"] = "full_sized"
         result["visual_evidence"] = {
-            "ocr": "local_apple_vision", "region_confidence_available": True,
-            "field_region_method": "unique_search_placeholder_anchor_band",
-            "click_method": click_method or "computer_use_default",
+            "ocr": "local_apple_vision",
+            "click_method": "not_used" if diagnose_wechat_ocr else click_method or "computer_use_default",
         }
-        if wait_after_ms is not None:
+        if wait_after_ms is not None and not diagnose_wechat_ocr:
             result["visual_evidence"]["click_wait_after_ms"] = wait_after_ms
         result["statuses"]["screenshot"] = point("captured", count=screenshot_calls)
+
+    def observe_focus_blink(clicked_surface: dict[str, Any],
+                            focus_field: dict[str, Any],
+                            focus_point: tuple[float, float]) -> str | None:
+        started_at = time.monotonic()
+        deadline = started_at + FOCUS_BLINK_OBSERVATION_WINDOW_MS / 1000
+        current_surface = clicked_surface
+        observations: list[bool | None] = []
+        frame_classes: list[str] = []
+        stop_reason: str | None = None
+        keyboard_ready_state = "not_observed"
+        host_state_status = "not_checked"
+
+        def bounded_host_recheck_after_incomplete_capture() -> None:
+            try:
+                verify_host(timeout=FOCUS_BLINK_HOST_CHECK_RESERVE_SECONDS)
+            except Exception:
+                pass
+
+        for sample_index in range(FOCUS_BLINK_MAX_CAPTURE_COUNT):
+            sample_due = started_at + (sample_index + 1) * FOCUS_BLINK_SAMPLE_INTERVAL_MS / 1000
+            now = time.monotonic()
+            if now >= deadline:
+                stop_reason = "focus_diagnostic_observation_window_expired"
+                break
+            if sample_due > now:
+                time.sleep(min(sample_due - now, deadline - now))
+            now = time.monotonic()
+            if now >= deadline:
+                stop_reason = "focus_diagnostic_observation_window_expired"
+                break
+            remaining = deadline - now
+            try:
+                capture_metadata, capture_error, capture_blocks = call_computer_use(
+                    "screenshot", call_timeout=min(FOCUS_BLINK_CAPTURE_TIMEOUT_SECONDS, remaining),
+                    request_deadline=deadline,
+                    pid=clicked_surface["pid"], window_id=clicked_surface["window_id"])
+            except VisualRouteError as error:
+                if str(error) != "focus_diagnostic_observation_window_expired":
+                    host_state_status = "unverified"
+                stop_reason = str(error)
+                break
+            except Exception:
+                host_state_status = "unverified"
+                bounded_host_recheck_after_incomplete_capture()
+                stop_reason = "focus_diagnostic_capture_failed"
+                break
+            if capture_error or not capture_metadata:
+                host_state_status = "unverified"
+                bounded_host_recheck_after_incomplete_capture()
+                stop_reason = ("focus_diagnostic_capture_timeout"
+                               if capture_error == "mcp_timeout"
+                               else "focus_diagnostic_capture_failed")
+                break
+            try:
+                post_capture_budget = deadline - time.monotonic()
+                post_capture_timeout = min(
+                    FOCUS_BLINK_HOST_CHECK_RESERVE_SECONDS,
+                    max(0.01, post_capture_budget))
+                verify_host(timeout=post_capture_timeout)
+            except VisualRouteError as error:
+                host_state_status = "unverified"
+                stop_reason = str(error)
+                break
+            except RuntimeError:
+                host_state_status = "unverified"
+                stop_reason = ("focus_diagnostic_observation_window_expired"
+                               if time.monotonic() >= deadline
+                               else "focus_diagnostic_host_state_unverified")
+                break
+            except Exception:
+                host_state_status = "unverified"
+                stop_reason = "focus_diagnostic_host_state_unverified"
+                break
+            host_state_status = "verified"
+            try:
+                keyboard_ready_state = (
+                    "false" if isinstance(capture_metadata, dict)
+                    and capture_metadata.get("keyboard_ready") is False
+                    else "true" if isinstance(capture_metadata, dict)
+                    and capture_metadata.get("keyboard_ready") is True
+                    else "unavailable")
+                next_surface = computer_use_surface(
+                    capture_metadata, bundle_id, original_front_app_name,
+                    args.baseline_pixels, current_surface, clicked_surface["window_id"])
+                if capture_metadata.get("keyboard_ready") is not False:
+                    raise VisualRouteError("focus_diagnostic_keyboard_authorization_not_invalidated")
+                if time.monotonic() > deadline:
+                    stop_reason = "focus_diagnostic_observation_window_expired"
+                    break
+                image_data = image_bytes_from_blocks(capture_blocks)
+                crop_timeout = min(FOCUS_BLINK_CROP_TIMEOUT_SECONDS,
+                                   deadline - time.monotonic())
+                if crop_timeout < FOCUS_BLINK_MIN_CROP_TIMEOUT_SECONDS:
+                    stop_reason = "focus_diagnostic_observation_window_expired"
+                    break
+                pixels = ocr_engine.grayscale_crop(
+                    image_data, focus_field["region"], next_surface, timeout=crop_timeout)
+                if time.monotonic() > deadline:
+                    stop_reason = "focus_diagnostic_observation_window_expired"
+                    break
+                candidate_visible = visual_focus_caret_candidate_visible(
+                    pixels, focus_field, next_surface, focus_point)
+                observations.append(candidate_visible)
+                frame_classes.append(
+                    "caret_like_pixels_observed" if candidate_visible is True
+                    else "not_observed" if candidate_visible is False
+                    else "unavailable")
+                current_surface = next_surface
+            except VisualRouteError as error:
+                if str(error) == "local_visual_crop_timeout":
+                    host_state_status = "unverified"
+                    bounded_host_recheck_after_incomplete_capture()
+                    stop_reason = "focus_diagnostic_pixel_crop_timeout"
+                elif str(error) == "local_visual_crop_failed":
+                    stop_reason = "focus_diagnostic_pixel_crop_failed"
+                else:
+                    stop_reason = str(error)
+                break
+            except Exception:
+                stop_reason = "focus_diagnostic_capture_failed"
+                break
+
+        complete = (stop_reason is None
+                    and len(observations) == FOCUS_BLINK_MAX_CAPTURE_COUNT)
+        diagnostic: dict[str, Any] = {
+            "status": "completed" if complete else "stopped",
+            "sample_limit": FOCUS_BLINK_MAX_CAPTURE_COUNT,
+            "sample_interval_ms": FOCUS_BLINK_SAMPLE_INTERVAL_MS,
+            "observation_window_limit_ms": FOCUS_BLINK_OBSERVATION_WINDOW_MS,
+            "sample_count": len(observations),
+            "frames": frame_classes,
+            "pixel_pattern": visual_focus_blink_summary(observations, complete=complete),
+            "focus_proven": False,
+            "host_state_status": host_state_status,
+            "click_screenshot_token_reused_for_input": False,
+            "keyboard_ready_after_capture": keyboard_ready_state,
+        }
+        if stop_reason is not None:
+            diagnostic["stop_reason"] = stop_reason
+        result["visual_evidence"]["focus_diagnostic"] = diagnostic
+        return stop_reason
 
     def read_followup(action: str, current_surface: dict[str, Any], **parameters: Any):
         value, error, blocks = call_computer_use(
@@ -1350,10 +1712,11 @@ def run_visual_route(mcp: MCPClient, args: argparse.Namespace, app: dict[str, An
             candidates, candidates_complete = observed_window_candidates(
                 getattr(mcp, "last_error_details", None))
             if capture_error == "APP_AMBIGUOUS" and candidates:
-                result["window_state"]["window_candidates"] = candidates
+                result["window_state"]["window_candidates"] = (
+                    [{"window_id": item["window_id"]} for item in candidates]
+                    if diagnose_wechat_ocr else candidates)
                 result["window_state"]["window_candidates_complete"] = candidates_complete
                 result["window_state"]["target_window_status"] = "ambiguous"
-                requested_window_id = getattr(args, "window_id", None)
                 if requested_window_id is None:
                     reason = "window_id_required"
                     result["failure_reason"] = reason
@@ -1380,7 +1743,6 @@ def run_visual_route(mcp: MCPClient, args: argparse.Namespace, app: dict[str, An
             reason = capture_error or "computer_use_capture_failed"
             result["statuses"]["screenshot"] = point("unavailable", reason=reason, count=screenshot_calls)
             return stop(reason)
-        requested_window_id = getattr(args, "window_id", None)
         if selected_window_id is None and requested_window_id is not None:
             observed_surface = computer_use_surface(
                 capture_metadata, bundle_id, original_front_app_name, args.baseline_pixels)
@@ -1391,7 +1753,9 @@ def run_visual_route(mcp: MCPClient, args: argparse.Namespace, app: dict[str, An
                     "captured", reason="window_id_not_in_observed_screenshot", count=screenshot_calls)
                 return stop("window_id_not_in_observed_screenshot")
         surface, observations = decode_frame(
-            capture_metadata, capture_blocks, allow_zero_candidate=True)
+            capture_metadata, capture_blocks, allow_zero_candidate=True, record_capture=True,
+            defer_diagnostic=(diagnose_wechat_ocr and requested_window_id is not None
+                              and selected_window_id is None))
         if selected_window_id is None:
             if requested_window_id is not None:
                 selected_window_id = requested_window_id
@@ -1401,7 +1765,8 @@ def run_visual_route(mcp: MCPClient, args: argparse.Namespace, app: dict[str, An
                     result["statuses"]["screenshot"] = point("unavailable", reason=reason, count=screenshot_calls)
                     return stop(reason)
                 pinned_surface, observations = decode_frame(
-                    pinned_metadata, pinned_blocks, surface, allow_zero_candidate=True)
+                    pinned_metadata, pinned_blocks, surface, allow_zero_candidate=True,
+                    record_capture=True)
                 surface = pinned_surface
                 capture_metadata, capture_blocks = pinned_metadata, pinned_blocks
         if selected_window_id is None:
@@ -1409,7 +1774,16 @@ def run_visual_route(mcp: MCPClient, args: argparse.Namespace, app: dict[str, An
         if surface["window_id"] != selected_window_id:
             raise VisualRouteError("visual_screenshot_window_id_mismatch")
         initial_image = image_bytes_from_blocks(capture_blocks)
-        record_frame(capture_metadata, observations, surface)
+        if diagnose_wechat_ocr:
+            result["search_field"] = {
+                "status": "not_tested", "reason": "read_only_ocr_diagnostic_only",
+                "ax_field_lookup_used": False,
+            }
+            for name in ("click", "type", "readback", "cleanup"):
+                result["statuses"][name] = point("not_tested", reason="read_only_ocr_diagnostic_only")
+            if "wechat_search_ocr_diagnostic" not in result.get("visual_evidence", {}):
+                raise VisualRouteError("wechat_search_diagnostic_not_completed")
+            return finish(0, diagnostic_only=True)
 
         try:
             field = visual_field_region(observations, app["labels"])
@@ -1421,6 +1795,8 @@ def run_visual_route(mcp: MCPClient, args: argparse.Namespace, app: dict[str, An
             detail = (error.failure_detail
                       or primary_wechat_failure_detail(str(error), app["name"]))
             return stop(str(error), failure_detail=detail)
+        result["visual_evidence"]["region_confidence_available"] = True
+        result["visual_evidence"]["field_region_method"] = "unique_search_placeholder_anchor_band"
         if not visual_field_is_empty(observations, field):
             reason = "visual_search_field_not_proven_empty"
             result["search_field"] = {"status": "not_tested", "reason": reason, "ax_field_lookup_used": False}
@@ -1432,13 +1808,15 @@ def run_visual_route(mcp: MCPClient, args: argparse.Namespace, app: dict[str, An
             return stop(reason, failure_detail=detail)
         result["search_field"] = {
             "status": "verified_unique_visual_label", "ax_field_lookup_used": False,
-            "label_confidence": round(float(field["anchor"]["confidence"]), 3),
-            "label_recognition_method": (
-                "wechat_english_roi_geometry_agreement"
-                if field["anchor"].get("_fallback_verified") is True else "primary_full_frame"),
             "empty_before_input": True, "empty_state_source": "positive_visual_placeholder_ocr",
         }
-        before_focus_pixels = ocr_engine.grayscale_crop(initial_image, field["region"], surface)
+        if not diagnose_focus:
+            result["search_field"]["label_confidence"] = round(float(field["anchor"]["confidence"]), 3)
+            result["search_field"]["label_recognition_method"] = (
+                "wechat_english_roi_geometry_agreement"
+                if field["anchor"].get("_fallback_verified") is True else "primary_full_frame")
+        before_focus_pixels = (None if diagnose_focus else
+                               ocr_engine.grayscale_crop(initial_image, field["region"], surface))
 
         click_x, click_y, initial_focus_point = visual_focus_click_point(field["anchor"], field, surface)
         verify_host()
@@ -1458,18 +1836,18 @@ def run_visual_route(mcp: MCPClient, args: argparse.Namespace, app: dict[str, An
             result["statuses"]["type"] = point("not_tested", reason="visual_click_not_confirmed")
             result["statuses"]["readback"] = point("not_tested", reason="visual_click_not_confirmed")
             return stop("visual_click_outcome_unknown")
-        clicked_surface, clicked_observations = decode_frame(click_result, click_blocks, surface)
-        clicked_image = image_bytes_from_blocks(click_blocks)
-        clicked_focus_pixels = ocr_engine.grayscale_crop(clicked_image, field["region"], clicked_surface)
         if diagnose_focus:
-            placeholder_detected = visual_placeholder_detected(clicked_observations, field)
-            metrics = visual_focus_diagnostic_metrics(
-                before_focus_pixels, clicked_focus_pixels, field, clicked_surface,
-                initial_focus_point)
-            result["visual_evidence"]["focus_diagnostic"] = {
-                "placeholder_detected_after_click": placeholder_detected,
-                **metrics,
-            }
+            clicked_surface = computer_use_surface(
+                click_result, bundle_id, original_front_app_name, args.baseline_pixels,
+                surface, selected_window_id)
+            clicked_image = image_bytes_from_blocks(click_blocks)
+            verify_host()
+        else:
+            clicked_surface, clicked_observations = decode_frame(click_result, click_blocks, surface)
+            clicked_image = image_bytes_from_blocks(click_blocks)
+            clicked_focus_pixels = ocr_engine.grayscale_crop(
+                clicked_image, field["region"], clicked_surface)
+        if diagnose_focus:
             click_posted = visual_input_event_was_posted(click_result)
             result["statuses"]["click"] = point(
                 "diagnostic_only" if click_posted else "unverified",
@@ -1479,6 +1857,23 @@ def run_visual_route(mcp: MCPClient, args: argparse.Namespace, app: dict[str, An
             result["statuses"]["type"] = point("not_tested", reason="focus_diagnostic_only")
             result["statuses"]["readback"] = point("not_tested", reason="focus_diagnostic_only")
             result["statuses"]["cleanup"] = point("not_tested", reason="focus_diagnostic_only")
+            if not click_posted:
+                result["visual_evidence"]["focus_diagnostic"] = {
+                    "status": "stopped", "sample_limit": FOCUS_BLINK_MAX_CAPTURE_COUNT,
+                    "sample_interval_ms": FOCUS_BLINK_SAMPLE_INTERVAL_MS,
+                    "observation_window_limit_ms": FOCUS_BLINK_OBSERVATION_WINDOW_MS,
+                    "sample_count": 0, "frames": [],
+                    "pixel_pattern": "incomplete_observation", "focus_proven": False,
+                    "host_state_status": "not_checked",
+                    "click_screenshot_token_reused_for_input": False,
+                    "keyboard_ready_after_capture": "not_observed",
+                    "stop_reason": "focus_diagnostic_click_not_confirmed",
+                }
+                return stop("focus_diagnostic_click_not_confirmed")
+            diagnostic_stop_reason = observe_focus_blink(
+                clicked_surface, field, initial_focus_point)
+            if diagnostic_stop_reason is not None:
+                return stop(diagnostic_stop_reason)
             return finish(0, diagnostic_only=True)
         if not visual_input_event_was_posted(click_result) or not visual_field_is_empty(clicked_observations, field):
             result["statuses"]["click"] = point("unverified", reason="visual_click_or_empty_state_not_confirmed", count=1)
@@ -1554,6 +1949,7 @@ def run_visual_route(mcp: MCPClient, args: argparse.Namespace, app: dict[str, An
         select_all_result, select_all_error, select_all_surface, select_all_observations, select_all_image = read_followup(
             "key", select_surface, key="a", modifiers=["cmd"])
         result["input_counts"]["test_input_calls"] += 1
+        result["input_counts"]["key"] += 1
         result["input_counts"]["select_all"] += 1
         if (select_all_error or not select_all_result
                 or not visual_field_matches_text(select_all_observations, field, marker)):
@@ -1572,6 +1968,7 @@ def run_visual_route(mcp: MCPClient, args: argparse.Namespace, app: dict[str, An
         cleared_result, cleared_error, cleared_surface, cleared_observations, _cleared_image = read_followup(
             "key", select_all_surface, key="backspace")
         result["input_counts"]["test_input_calls"] += 1
+        result["input_counts"]["key"] += 1
         result["input_counts"]["backspace"] += 1
         if cleared_error or not cleared_result or not visual_field_is_empty(cleared_observations, field):
             result["statuses"]["cleanup"] = point("unverified", reason="original_empty_state_not_visually_restored", count=1)
@@ -1908,7 +2305,7 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             "type": point("not_tested"), "send": point("not_attempted_by_safety_policy", reason="real_chat_send_and_Enter_are_forbidden"),
             "readback": point("not_tested"), "cleanup": point("not_needed"),
         },
-        "input_counts": {"test_input_calls": 0, "click": 0, "type": 0, "ax_set_value": 0,
+        "input_counts": {"test_input_calls": 0, "click": 0, "type": 0, "key": 0, "ax_set_value": 0,
                          "select_all": 0, "backspace": 0, "enter": 0, "send": 0},
         "foreground_changed": None,
         "pointer_moved": None,
@@ -1944,7 +2341,8 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             raise RuntimeError("target_app_not_running_no_launch_attempted")
         if baseline_status.get("screen_locked") is not False or baseline_status.get("curtain_state") != "off":
             raise RuntimeError("desktop_locked_or_curtain_active")
-        if baseline_status.get("accessibility") is not True:
+        if (not getattr(args, "diagnose_wechat_ocr", False)
+                and baseline_status.get("accessibility") is not True):
             raise RuntimeError("accessibility_permission_not_granted")
         original_front = baseline_status.get("frontmost_bundle_id")
         original_front_app_name = baseline_status.get("frontmost_app")
@@ -2180,7 +2578,9 @@ def create_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--wait-after-ms", type=parse_wait_after_ms,
                         help="wait 0-5000 ms after each visual click before its returned screenshot")
     parser.add_argument("--diagnose-focus", action="store_true",
-                        help="after one visual click, report bounded pixel metrics and stop before typing")
+                        help="after one visual click, sample bounded caret-like pixels and stop before typing")
+    parser.add_argument("--diagnose-wechat-ocr", action="store_true",
+                        help="read one verified WeChat screenshot and report sanitized OCR/quality buckets without input")
     parser.add_argument("--window-state", required=True,
                         choices=("visible", "covered-same-space", "stage-manager-thumbnail", "other-space"),
                         help="operator-reported state; this harness never changes Spaces or window placement")
@@ -2205,6 +2605,10 @@ def main() -> int:
         parser.error("--wait-after-ms is only valid with --route visual")
     if args.diagnose_focus and args.route != "visual":
         parser.error("--diagnose-focus is only valid with --route visual")
+    if args.diagnose_wechat_ocr and (args.app != "wechat" or args.route != "visual"):
+        parser.error("--diagnose-wechat-ocr requires wechat with --route visual")
+    if args.diagnose_wechat_ocr and (args.diagnose_focus or args.click_method or args.wait_after_ms is not None):
+        parser.error("--diagnose-wechat-ocr cannot be combined with click options or --diagnose-focus")
     if os.environ.get("MACCONTROL_RUN_APP_COMPATIBILITY") != "1":
         print("SKIP: set MACCONTROL_RUN_APP_COMPATIBILITY=1 to run; no real app was inspected")
         return 0

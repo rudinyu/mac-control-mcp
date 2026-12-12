@@ -1,11 +1,19 @@
-"""Opt-in local GUI regression for background window discovery and input.
+"""Offline focus-visual contract plus opt-in GUI regression for background input.
 
-Run only after a desktop/TCC preflight with:
-  MACCONTROL_RUN_BACKGROUND_GUI=1 MAC_CONTROL_SERVER=/path/to/fresh-server \
-    python3 tests/test_background_input_fixture.py
+The no-GUI focus contract runs with:
+  python3 -B tests/test_background_input_fixture.py --focus-visual-contract
+
+Run the GUI regression only after confirming the desktop is unlocked, the foreground app is known, the cursor is
+stable, and nobody is using the desktop. The harness rechecks foreground and cursor state around captures. Confirm
+that preflight with:
+  MACCONTROL_BACKGROUND_GUI_USER_IDLE=1 MACCONTROL_RUN_BACKGROUND_GUI=1 \
+  MAC_CONTROL_SERVER=/path/to/fresh-server \
+    python3 -B tests/test_background_input_fixture.py
 
 For only the short SkyLight event-receipt case, also set MACCONTROL_FIXTURE_SKYLIGHT_ONLY=1.
 For the AX-opaque `mac_computer_use` acceptance, set MACCONTROL_FIXTURE_COMPUTER_USE_ONLY=1.
+To visually present one controlled focus-line scenario, also set
+MACCONTROL_FIXTURE_FOCUS_VISUAL_SCENARIO to focused_blinking, unfocused_static, or unfocused_blinking.
 
 The fixture is an isolated, uniquely named app in a private temporary .build directory. All input calls name that
 bundle and use background mode; screenshot bytes stay in MCP memory and go only to the in-memory pixel verifier.
@@ -16,6 +24,7 @@ legacy non-activating NSPanel mode for comparison; the end-to-end acceptance sti
 
 import base64
 import binascii
+import ast
 import json
 import math
 import os
@@ -23,6 +32,7 @@ import plistlib
 import selectors
 import subprocess
 import sys
+import threading
 import tempfile
 import time
 import uuid
@@ -106,13 +116,17 @@ class MCPStdio:
         self.process.stdout.close()
 
 
-def build_fixture(folder, bundle_id, suffix, *, ax_opaque=False, enter_visual_delay_ms=0):
+def build_fixture(folder, bundle_id, suffix, *, ax_opaque=False, enter_visual_delay_ms=0,
+                  focus_visual_scenario=None):
     window_mode = os.environ.get("MACCONTROL_FIXTURE_WINDOW_MODE", "window").strip().lower()
     if window_mode not in {"window", "panel"}:
         raise SystemExit("MACCONTROL_FIXTURE_WINDOW_MODE must be 'window' or 'panel'")
     if isinstance(enter_visual_delay_ms, bool) or not isinstance(enter_visual_delay_ms, int) \
             or not 0 <= enter_visual_delay_ms <= 60_000:
         raise ValueError("enter_visual_delay_ms must be an integer from 0 through 60000")
+    if focus_visual_scenario is not None \
+            and focus_visual_scenario not in {"focused_blinking", "unfocused_static", "unfocused_blinking"}:
+        raise ValueError("focus_visual_scenario must name a supported focus-line scenario")
     app = folder / "BackgroundInputFixture.app"
     executable_dir = app / "Contents" / "MacOS"
     executable_dir.mkdir(parents=True)
@@ -138,6 +152,8 @@ def build_fixture(folder, bundle_id, suffix, *, ax_opaque=False, enter_visual_de
         "MACCONTROLFixtureEnterVisualDelayMilliseconds": enter_visual_delay_ms,
         "NSHighResolutionCapable": True,
     }
+    if focus_visual_scenario is not None:
+        info["MACCONTROLFixtureFocusVisualScenario"] = focus_visual_scenario
     with (app / "Contents" / "Info.plist").open("wb") as stream:
         plistlib.dump(info, stream)
     return app, executable
@@ -396,7 +412,7 @@ def inspect_fixture_target(executable, app, png, *, allow_missing=False):
     for key in ("x", "y", "width", "height"):
         if not is_positive_finite_number(target.get(key)):
             raise AssertionError("Pixel-based custom target inspector returned invalid geometry")
-    for key in ("clicked", "text_visible", "enter_visible"):
+    for key in ("clicked", "text_visible", "enter_visible", "focus_line_visible"):
         if not isinstance(target.get(key), bool):
             raise AssertionError(f"Pixel-based custom target inspector returned no {key} state")
     return target
@@ -636,8 +652,31 @@ def run_computer_use_acceptance(mcp, *, fixture_executable, app, suffix, bundle_
     initial, initial_image, initial_target = wait_for_computer_use_ready(
         mcp, fixture_executable=fixture_executable, app=app, suffix=suffix,
         bundle_id=bundle_id, fixture_pid=fixture_pid)
+    if initial.get("keyboard_ready") is not False:
+        raise AssertionError("An ordinary screenshot incorrectly authorized keyboard input before a visual click")
     if initial_target["clicked"] or initial_target["text_visible"] or initial_target["enter_visible"]:
         raise AssertionError("Fresh AX-opaque screenshot did not show the untouched pixel target")
+    ordinary_receipt = wait_fixture_receipt(
+        receipt_path, mouse_down=0, mouse_up=0, clicks=0, scroll_count=0,
+        text="", enters=0, focused=False, mcp=mcp, bundle_id=bundle_id,
+        expected_pid=fixture_pid)
+    if ordinary_receipt.get("first_responder_is_target") is not False \
+            or not isinstance(ordinary_receipt.get("window_is_key"), bool) \
+            or ordinary_receipt.get("app_is_active") is not False:
+        raise AssertionError("The ordinary screenshot did not have independent responder and key-window receipt fields")
+    ordinary_ground_truth = fixture_input_ground_truth(ordinary_receipt)
+    _, _, ordinary_type_error = computer_use_request(
+        mcp, bundle_id, "type", screenshot_id=initial["screenshot_id"],
+        text="must-not-be-entered", background=True, full_resolution=True)
+    if ordinary_type_error is None or ordinary_type_error.get("code") != "FOCUS_LOST":
+        raise AssertionError(f"Typing from an ordinary screenshot was not refused: {ordinary_type_error!r}")
+    assert_input_refused(ordinary_type_error, "Typing from an ordinary screenshot", input_kind="keyboard")
+    after_ordinary_type = wait_fixture_receipt(
+        receipt_path, mouse_down=0, mouse_up=0, clicks=0, scroll_count=0,
+        text="", enters=0, focused=False, mcp=mcp, bundle_id=bundle_id,
+        expected_pid=fixture_pid)
+    if fixture_input_ground_truth(after_ordinary_type) != ordinary_ground_truth:
+        raise AssertionError("A refused keyboard action changed the independent fixture input receipt")
     assert_front_unchanged(mcp, original_bundle, original_name, bundle_id)
     progress("AX-opaque NSApplication window list confirmed; first returned frame marker and target verified")
 
@@ -774,6 +813,9 @@ def run_computer_use_acceptance(mcp, *, fixture_executable, app, suffix, bundle_
                                          scroll_count=accepted_scroll_count, text="", enters=0,
                                          focused=True, mcp=mcp,
                                          bundle_id=bundle_id, expected_pid=fixture_pid)
+    if click_receipt.get("first_responder_is_target") is not True \
+            or not isinstance(click_receipt.get("window_is_key"), bool):
+        raise AssertionError("The click receipt did not report responder focus and key-window state separately")
     click_target = assert_computer_use_frame(
         fixture_executable, app, suffix, clicked, click_image, fixture_pid=fixture_pid)
     if clicked["screenshot_id"] == capture["screenshot_id"] or not click_target["clicked"] \
@@ -799,12 +841,31 @@ def run_computer_use_acceptance(mcp, *, fixture_executable, app, suffix, bundle_
                                         scroll_count=accepted_scroll_count, text=unicode_text,
                                         enters=0, focused=True, mcp=mcp,
                                         bundle_id=bundle_id, expected_pid=fixture_pid)
+    if type_receipt.get("first_responder_is_target") is not True \
+            or type_receipt.get("receiver_key_down_count") != 1 \
+            or type_receipt.get("text_input_event_count") != 1 \
+            or type_receipt.get("text") != unicode_text \
+            or type_receipt.get("click_count") != 1:
+        raise AssertionError("The fresh click-then-type receipt did not contain exactly one click/key/text event and the exact text")
     type_target = assert_computer_use_frame(
         fixture_executable, app, suffix, typed, type_image, fixture_pid=fixture_pid)
     if typed["screenshot_id"] == clicked["screenshot_id"] or not type_target["clicked"] \
             or not type_target["text_visible"] or type_target["enter_visible"] \
             or type_receipt.get("text") != unicode_text or type_receipt.get("click_count") != 1:
         raise AssertionError("Unicode input did not return a new frame with exactly one AppKit text receipt")
+    typed_ground_truth = fixture_input_ground_truth(type_receipt)
+    _, _, consumed_token_error = computer_use_request(
+        mcp, bundle_id, "type", screenshot_id=clicked["screenshot_id"],
+        text="duplicate-must-not-be-entered", background=True, full_resolution=True)
+    if consumed_token_error is None or consumed_token_error.get("code") != "STALE_SCREENSHOT":
+        raise AssertionError(f"Reusing the click screenshot token after typing was not refused: {consumed_token_error!r}")
+    assert_input_refused(consumed_token_error, "Reusing a consumed click screenshot token", input_kind="keyboard")
+    after_token_replay = wait_fixture_receipt(
+        receipt_path, mouse_down=1, mouse_up=1, clicks=1, scroll_count=accepted_scroll_count,
+        text=unicode_text, enters=0, focused=True, mcp=mcp, bundle_id=bundle_id,
+        expected_pid=fixture_pid)
+    if fixture_input_ground_truth(after_token_replay) != typed_ground_truth:
+        raise AssertionError("Reusing a consumed screenshot token changed the fixture input receipt")
     progress("one Unicode input matched the AppKit receipt and appeared in the returned frame")
 
     pointer_before = cursor_sample(mcp)
@@ -963,6 +1024,15 @@ def wait_fixture_receipt(path, *, mouse_down, mouse_up, clicks, scroll_count=0, 
                          f"fixture_process={process_report!r}")
 
 
+def fixture_input_ground_truth(receipt):
+    fields = (
+        "first_responder_is_target", "window_is_key",
+        "mouse_down_count", "mouse_up_count", "click_count",
+        "receiver_key_down_count", "text_input_event_count", "text",
+    )
+    return {key: receipt.get(key) for key in fields}
+
+
 def assert_input_refused(error, label, input_kind="mouse"):
     if error is None or error.get("delivered") is not False or error.get("event_posted") is True:
         raise AssertionError(f"{label} did not fail closed before {input_kind} input")
@@ -1091,10 +1161,248 @@ def run_skylight_only_acceptance(mcp, *, fixture_executable, app, suffix, bundle
     progress(f"PASS: SkyLight capture and one targeted click, Unicode input via {typed_backend}, and Enter via {enter_backend} reached the isolated fixture; pointer samples: {pointer_report}")
 
 
+def run_focus_visual_contract():
+    if not BUILD_ROOT.is_dir():
+        raise SystemExit("The project .build directory is missing")
+    suffix = uuid.uuid4().hex
+    bundle_id = f"tw.com.eaman.MacControl.test.focuscontract.{suffix}"
+    with tempfile.TemporaryDirectory(prefix="background-focus-contract-", dir=BUILD_ROOT) as temp_name:
+        folder = Path(temp_name)
+        app, executable = build_fixture(
+            folder, bundle_id, suffix, ax_opaque=True,
+            focus_visual_scenario="unfocused_blinking")
+        with (app / "Contents" / "Info.plist").open("rb") as stream:
+            info = plistlib.load(stream)
+        if info.get("MACCONTROLFixtureFocusVisualScenario") != "unfocused_blinking":
+            raise AssertionError("The app bundle did not retain its opt-in focus-line scenario")
+        result = subprocess.run(
+            [str(executable), "--focus-visual-contract"], cwd=ROOT,
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
+        )
+        try:
+            report = json.loads(result.stdout)
+        except json.JSONDecodeError as error:
+            raise AssertionError(f"Fixture returned invalid focus contract JSON: {error}") from None
+
+    scenarios = report.get("scenarios")
+    if not isinstance(scenarios, dict) or set(scenarios) != {
+            "focused_blinking", "unfocused_static", "unfocused_blinking"}:
+        raise AssertionError("The fixture did not return all three controlled focus-line scenarios")
+    focused = scenarios["focused_blinking"]
+    static = scenarios["unfocused_static"]
+    unfocused = scenarios["unfocused_blinking"]
+    if focused.get("line_pixel_series") != [True, False, True, False] \
+            or unfocused.get("line_pixel_series") != focused.get("line_pixel_series"):
+        raise AssertionError("Focused and unfocused blinking scenarios did not have identical line pixels over time")
+    if focused.get("first_responder_is_target") is not True \
+            or unfocused.get("first_responder_is_target") is not False:
+        raise AssertionError("Identical blinking pixels did not correspond to different responder ground truth")
+    if static.get("line_pixel_series") != [True, True, True, True] \
+            or static.get("first_responder_is_target") is not False:
+        raise AssertionError("The unfocused static-line control scenario is invalid")
+    if report.get("same_pixel_changes_with_different_focus_truth") is not True:
+        raise AssertionError("The contract did not demonstrate that pixel changes alone cannot establish focus")
+    required_receipt_fields = {
+        "first_responder_is_target", "window_is_key", "mouse_down_count", "mouse_up_count",
+        "click_count", "receiver_key_down_count", "text_input_event_count", "text",
+        "initial_responder_set_request_succeeded",
+    }
+    if not required_receipt_fields.issubset(set(report.get("receipt_ground_truth_fields", []))):
+        raise AssertionError("The fixture contract omitted independent responder, key-window, or input receipt fields")
+    run_focus_receipt_wait_contract()
+    source = Path(__file__).read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(__file__))
+    acceptance = next((node for node in tree.body
+                       if isinstance(node, ast.FunctionDef) and node.name == "run_computer_use_acceptance"), None)
+    if acceptance is None:
+        raise AssertionError("The opt-in computer-use acceptance function is missing")
+    acceptance_source = ast.get_source_segment(source, acceptance) or ""
+    required_input_assertions = (
+        'initial.get("keyboard_ready") is not False',
+        '"type", screenshot_id=initial["screenshot_id"]',
+        'ordinary_type_error.get("code") != "FOCUS_LOST"',
+        '"type", screenshot_id=clicked["screenshot_id"]',
+        'consumed_token_error.get("code") != "STALE_SCREENSHOT"',
+        'type_receipt.get("receiver_key_down_count") != 1',
+        'type_receipt.get("text_input_event_count") != 1',
+        'type_receipt.get("text") != unicode_text',
+    )
+    if any(assertion not in acceptance_source for assertion in required_input_assertions):
+        raise AssertionError("The opt-in input acceptance lost a screenshot readiness, token, or receiver assertion")
+    waiter = next((node for node in tree.body
+                   if isinstance(node, ast.FunctionDef) and node.name == "wait_focus_visual_receipt"), None)
+    waiter_source = ast.get_source_segment(source, waiter) if waiter is not None else ""
+    if any(assertion not in (waiter_source or "") for assertion in (
+            "deadline = time.monotonic() + timeout",
+            'latest.get("window_exists") is True',
+            'latest.get("initial_responder_set_request_succeeded") is True',
+            'latest.get("first_responder_is_target") is expected_responder',
+            "Initial focus receipt did not settle within the bounded wait:",
+    )):
+        raise AssertionError("The focus receipt waiter lost its bounded initialization convergence check")
+    print("PASS: identical blinking line pixels correspond to focused and unfocused ground truth; static control and receiver fields are present")
+    return 0
+
+
+def wait_focus_visual_receipt(path, scenario, expected_responder, *, line_visible=None, timeout=8):
+    deadline = time.monotonic() + timeout
+    latest = None
+    observed = None
+    while time.monotonic() < deadline:
+        try:
+            latest = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            latest = None
+        if isinstance(latest, dict):
+            observed = {key: latest.get(key) for key in (
+                "focus_line_scenario", "window_exists", "fixture_window_number", "window_is_visible",
+                "initial_responder_set_request_succeeded", "first_responder_is_target", "window_is_key",
+                "app_is_active", "focus_line_visible", "mouse_down_count", "mouse_up_count",
+                "click_count", "receiver_key_down_count", "text_input_event_count", "text",
+            )}
+            if latest.get("app_is_active") is True:
+                raise AssertionError("Focus visual preflight stopped: the fixture became the active app")
+            if any(latest.get(key) not in (None, 0) for key in (
+                    "mouse_down_count", "mouse_up_count", "click_count", "receiver_key_down_count",
+                    "text_input_event_count")) or latest.get("text") not in (None, ""):
+                raise AssertionError("Focus visual preflight stopped: unexpected fixture input was received")
+
+            initialized = latest.get("focus_line_scenario") == scenario \
+                and latest.get("window_exists") is True \
+                and isinstance(latest.get("fixture_window_number"), int) \
+                and latest.get("fixture_window_number", 0) > 0 \
+                and latest.get("window_is_visible") is True \
+                and latest.get("initial_responder_set_request_succeeded") is True \
+                and isinstance(latest.get("window_is_key"), bool) \
+                and isinstance(latest.get("focus_line_visible"), bool)
+            if initialized and latest.get("first_responder_is_target") is expected_responder \
+                    and (line_visible is None or latest.get("focus_line_visible") is line_visible):
+                return latest
+        time.sleep(0.05)
+    raise AssertionError("Initial focus receipt did not settle within the bounded wait: " + json.dumps({
+        "expected_scenario": scenario,
+        "expected_first_responder_is_target": expected_responder,
+        "expected_focus_line_visible": line_visible,
+        "last_receipt": observed,
+    }, sort_keys=True))
+
+
+def run_focus_receipt_wait_contract():
+    if not BUILD_ROOT.is_dir():
+        raise SystemExit("The project .build directory is missing")
+    with tempfile.TemporaryDirectory(prefix="focus-receipt-wait-contract-", dir=BUILD_ROOT) as temp_name:
+        path = Path(temp_name) / "fixture-receipt.json"
+        initial = {
+            "focus_line_scenario": "focused_blinking", "window_exists": False,
+            "fixture_window_number": 0, "window_is_visible": False,
+            "initial_responder_set_request_succeeded": None,
+            "first_responder_is_target": False, "window_is_key": False,
+            "app_is_active": False, "focus_line_visible": True,
+            "mouse_down_count": 0, "mouse_up_count": 0, "click_count": 0,
+            "receiver_key_down_count": 0, "text_input_event_count": 0, "text": "",
+        }
+        settled = {
+            **initial, "window_exists": True, "fixture_window_number": 91,
+            "window_is_visible": True, "initial_responder_set_request_succeeded": True,
+            "first_responder_is_target": True,
+        }
+        path.write_text(json.dumps(initial), encoding="utf-8")
+
+        def publish_settled_receipt():
+            time.sleep(0.1)
+            path.write_text(json.dumps(settled), encoding="utf-8")
+
+        writer = threading.Thread(target=publish_settled_receipt, daemon=True)
+        writer.start()
+        received = wait_focus_visual_receipt(path, "focused_blinking", True, timeout=2)
+        writer.join(timeout=1)
+        if received.get("first_responder_is_target") is not True:
+            raise AssertionError("The focus receipt waiter did not accept the settled responder state")
+
+        stale = {**settled, "first_responder_is_target": False}
+        path.write_text(json.dumps(stale), encoding="utf-8")
+        try:
+            wait_focus_visual_receipt(path, "focused_blinking", True, timeout=0.1)
+        except AssertionError as error:
+            if "Initial focus receipt did not settle within the bounded wait" not in str(error) \
+                    or '"first_responder_is_target": false' not in str(error):
+                raise AssertionError("A fixed timeout did not include the last receipt ground truth") from None
+        else:
+            raise AssertionError("The focus receipt waiter accepted a settled but incorrect responder state")
+
+
+def run_focus_visual_gui_acceptance(mcp, *, fixture_executable, app, suffix, bundle_id,
+                                    fixture_pid, receipt_path, original_bundle, original_name,
+                                    scenario):
+    expected_responder = scenario == "focused_blinking"
+    receipt = wait_focus_visual_receipt(receipt_path, scenario, expected_responder)
+    assert_front_unchanged(mcp, original_bundle, original_name, bundle_id)
+
+    def capture(label):
+        receipt_before = wait_focus_visual_receipt(receipt_path, scenario, expected_responder)
+        cursor_before = cursor_sample(mcp)
+        metadata, image, error = computer_use_request(
+            mcp, bundle_id, "screenshot", background=True, full_resolution=True)
+        cursor_after = cursor_sample(mcp)
+        if error is not None:
+            raise AssertionError(f"Focus visual {label} screenshot failed: {error.get('code')}: {error.get('message')}")
+        if metadata.get("pid") != fixture_pid or metadata.get("keyboard_ready") is not False:
+            raise AssertionError("A focus visual screenshot changed process identity or authorized keyboard input")
+        if cursor_before is None or cursor_after != cursor_before:
+            raise AssertionError("A screenshot-only focus visual step moved the pointer or lost cursor state")
+        if metadata.get("foreground_app_before") != original_name \
+                or metadata.get("foreground_app_after") != original_name \
+                or metadata.get("foreground_changed") is not False:
+            raise AssertionError("A focus visual screenshot changed or failed to confirm the foreground app")
+        target = assert_computer_use_frame(
+            fixture_executable, app, suffix, metadata, image, fixture_pid=fixture_pid)
+        receipt_after = wait_focus_visual_receipt(receipt_path, scenario, expected_responder)
+        if target["focus_line_visible"] not in {
+                receipt_before.get("focus_line_visible"), receipt_after.get("focus_line_visible")}:
+            raise AssertionError("The focus-line pixel sample did not match the receiver receipt")
+        if target["clicked"] or target["text_visible"] or target["enter_visible"]:
+            raise AssertionError("A focus visual screenshot shows unexpected input state")
+        assert_front_unchanged(mcp, original_bundle, original_name, bundle_id)
+        return metadata, target, receipt_after
+
+    first_capture, first_target, _ = capture("initial")
+    if scenario == "unfocused_static" and not first_target["focus_line_visible"]:
+        raise AssertionError("The controlled static line was not visible in the initial image")
+
+    if scenario == "unfocused_static":
+        time.sleep(0.6)
+        wait_focus_visual_receipt(receipt_path, scenario, False, line_visible=True)
+        second_capture, second_target, _ = capture("static control")
+        if second_capture.get("screenshot_id") == first_capture.get("screenshot_id") \
+                or not second_target["focus_line_visible"]:
+            raise AssertionError("The unfocused static control did not retain its line in a fresh screenshot")
+    else:
+        second_capture = None
+        second_target = None
+        for _ in range(8):
+            time.sleep(0.3)
+            capture_metadata, capture_target, _ = capture("blinking")
+            if capture_target["focus_line_visible"] != first_target["focus_line_visible"]:
+                second_capture, second_target = capture_metadata, capture_target
+                break
+        if second_capture is None or second_target is None \
+                or second_capture.get("screenshot_id") == first_capture.get("screenshot_id"):
+            raise AssertionError("The blinking line did not produce a distinct pixel state in a fresh screenshot")
+
+    progress(f"PASS: {scenario} rendered verified focus-line pixels; receipt separately reports responder, key-window, and zero input")
+    return 0
+
+
 def main():
+    if sys.argv[1:] == ["--focus-visual-contract"]:
+        return run_focus_visual_contract()
+    if sys.argv[1:]:
+        raise SystemExit("Supported argument: --focus-visual-contract")
     if os.environ.get("MACCONTROL_RUN_BACKGROUND_GUI") != "1":
-        print("SKIP: set MACCONTROL_RUN_BACKGROUND_GUI=1 after a desktop/TCC preflight")
+        print("SKIP: GUI acceptance is opt-in; use --focus-visual-contract for the no-GUI test")
         return 0
+    if os.environ.get("MACCONTROL_BACKGROUND_GUI_USER_IDLE") != "1":
+        raise SystemExit("Before a GUI run, confirm the desktop is idle and set MACCONTROL_BACKGROUND_GUI_USER_IDLE=1")
     skylight_only_value = os.environ.get("MACCONTROL_FIXTURE_SKYLIGHT_ONLY", "0")
     if skylight_only_value not in {"0", "1"}:
         raise SystemExit("MACCONTROL_FIXTURE_SKYLIGHT_ONLY must be '0' or '1'")
@@ -1103,6 +1411,12 @@ def main():
     if computer_use_only_value not in {"0", "1"}:
         raise SystemExit("MACCONTROL_FIXTURE_COMPUTER_USE_ONLY must be '0' or '1'")
     computer_use_only = computer_use_only_value == "1"
+    focus_visual_scenario = os.environ.get("MACCONTROL_FIXTURE_FOCUS_VISUAL_SCENARIO")
+    supported_focus_scenarios = {"focused_blinking", "unfocused_static", "unfocused_blinking"}
+    if focus_visual_scenario is not None and focus_visual_scenario not in supported_focus_scenarios:
+        raise SystemExit("MACCONTROL_FIXTURE_FOCUS_VISUAL_SCENARIO must name a supported scenario")
+    if focus_visual_scenario is not None and not computer_use_only:
+        raise SystemExit("Focus-line GUI mode requires MACCONTROL_FIXTURE_COMPUTER_USE_ONLY=1")
     if skylight_only and computer_use_only:
         raise SystemExit("Choose either the SkyLight-only or AX-opaque computer-use acceptance")
     server = os.environ.get("MAC_CONTROL_SERVER")
@@ -1120,7 +1434,9 @@ def main():
     bundle_id = f"tw.com.eaman.MacControl.test.backgroundfixture.{suffix}"
     with tempfile.TemporaryDirectory(prefix="background-input-fixture-", dir=BUILD_ROOT) as temp_name:
         folder = Path(temp_name)
-        app, fixture_executable = build_fixture(folder, bundle_id, suffix, ax_opaque=computer_use_only)
+        app, fixture_executable = build_fixture(
+            folder, bundle_id, suffix, ax_opaque=computer_use_only,
+            focus_visual_scenario=focus_visual_scenario)
         stop_path = folder / "stop-fixture"
         mcp = None
         fixture_pid = None
@@ -1139,11 +1455,18 @@ def main():
                 raise AssertionError("Unlock the Mac and turn off Screen Curtain before this GUI regression")
             if not baseline.get("screen_recording") or not baseline.get("accessibility"):
                 raise AssertionError("Screen Recording and system Accessibility trust must already be granted; this test never requests permissions")
+            if baseline.get("display_available") is False:
+                raise AssertionError("A desktop display is not available for the opt-in GUI regression")
+            cursor_before = cursor_sample(mcp)
+            time.sleep(0.25)
+            cursor_after = cursor_sample(mcp)
+            if cursor_before is None or cursor_after != cursor_before:
+                raise AssertionError("The cursor was not stable during GUI preflight; stopping before fixture launch")
             original_bundle = baseline.get("frontmost_bundle_id")
             original_name = baseline.get("frontmost_app")
             if not original_bundle or not original_name or original_bundle == bundle_id:
                 raise AssertionError("A known non-fixture foreground app is required before launch")
-            progress("desktop permissions and original foreground confirmed")
+            progress("idle desktop attested; display, permissions, stable cursor, and original foreground confirmed")
             progress(f"using {window_mode} fixture window mode")
             existing = require_success(mcp, "mac_list_apps", {})
             if any(item.get("bundle_id") == bundle_id for item in existing.get("apps", [])):
@@ -1173,6 +1496,14 @@ def main():
             assert_front_unchanged(mcp, original_bundle, original_name, bundle_id)
 
             receipt_path = folder / "fixture-receipt.json"
+            if focus_visual_scenario is not None:
+                run_focus_visual_gui_acceptance(
+                    mcp, fixture_executable=fixture_executable, app=app, suffix=suffix,
+                    bundle_id=bundle_id, fixture_pid=fixture_pid, receipt_path=receipt_path,
+                    original_bundle=original_bundle, original_name=original_name,
+                    scenario=focus_visual_scenario,
+                )
+                return 0
             if computer_use_only:
                 run_computer_use_acceptance(
                     mcp, fixture_executable=fixture_executable, app=app, suffix=suffix,

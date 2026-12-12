@@ -40,6 +40,60 @@ private struct WeChatFallbackResult: Encodable {
     }
 }
 
+private struct SearchCandidateSummary: Encodable {
+    let status: String
+    let candidateCount: Int
+    let confidenceBucket: String
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case candidateCount = "candidate_count"
+        case confidenceBucket = "confidence_bucket"
+    }
+}
+
+private struct WeChatROIDiagnostic: Encodable {
+    let english: SearchCandidateSummary
+    let traditionalChinese: SearchCandidateSummary
+    let simplifiedChinese: SearchCandidateSummary
+
+    enum CodingKeys: String, CodingKey {
+        case english
+        case traditionalChinese = "traditional_chinese"
+        case simplifiedChinese = "simplified_chinese"
+    }
+}
+
+private struct ImageQualityDiagnostic: Encodable {
+    let status: String
+    let brightnessBucket: String
+    let contrastBucket: String
+    let clippingBucket: String
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case brightnessBucket = "brightness_bucket"
+        case contrastBucket = "contrast_bucket"
+        case clippingBucket = "clipping_bucket"
+    }
+}
+
+private struct WeChatSearchDiagnostic: Encodable {
+    let imageWidth: Int
+    let imageHeight: Int
+    let roi1: WeChatROIDiagnostic
+    let roi2: WeChatROIDiagnostic
+    let imageQuality: ImageQualityDiagnostic
+
+    enum CodingKeys: String, CodingKey {
+        case imageWidth = "image_width"
+        case imageHeight = "image_height"
+        case roi1 = "roi_1"
+        case roi2 = "roi_2"
+        case imageQuality = "image_quality"
+    }
+}
+
 @main
 private struct VisualOCR {
     static func main() {
@@ -65,6 +119,18 @@ private struct VisualOCR {
 
         if CommandLine.arguments.count == 2, CommandLine.arguments[1] == "--wechat-search-fallback" {
             let payload = wechatSearchFallback(image)
+            do {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.sortedKeys]
+                FileHandle.standardOutput.write(try encoder.encode(payload))
+            } catch {
+                fail("result_encoding_failed")
+            }
+            return
+        }
+
+        if CommandLine.arguments.count == 2, CommandLine.arguments[1] == "--wechat-search-diagnostic" {
+            let payload = wechatSearchDiagnostic(image)
             do {
                 let encoder = JSONEncoder()
                 encoder.outputFormatting = [.sortedKeys]
@@ -177,6 +243,109 @@ private struct VisualOCR {
             passes.append(OCRPass(observations: Array(observations)))
         }
         return WeChatFallbackResult(imageWidth: image.width, imageHeight: image.height, passes: passes)
+    }
+
+    private static func wechatSearchDiagnostic(_ image: CGImage) -> WeChatSearchDiagnostic {
+        let regionsOfInterest = [
+            CGRect(x: 0, y: 0.45, width: 0.76, height: 0.55),
+            CGRect(x: 0, y: 0.48, width: 0.72, height: 0.52),
+        ]
+        return WeChatSearchDiagnostic(
+            imageWidth: image.width,
+            imageHeight: image.height,
+            roi1: wechatROIDiagnostic(image, region: regionsOfInterest[0]),
+            roi2: wechatROIDiagnostic(image, region: regionsOfInterest[1]),
+            imageQuality: imageQualityDiagnostic(image)
+        )
+    }
+
+    private static func wechatROIDiagnostic(_ image: CGImage, region: CGRect) -> WeChatROIDiagnostic {
+        WeChatROIDiagnostic(
+            english: searchCandidateSummary(image, region: region,
+                                             languages: ["en-US"], terms: ["search"]),
+            traditionalChinese: searchCandidateSummary(image, region: region,
+                                                        languages: ["zh-Hant"], terms: ["搜尋"]),
+            simplifiedChinese: searchCandidateSummary(image, region: region,
+                                                       languages: ["zh-Hans"], terms: ["搜索", "搜寻"])
+        )
+    }
+
+    private static func searchCandidateSummary(_ image: CGImage, region: CGRect,
+                                               languages: [String], terms: [String]) -> SearchCandidateSummary {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.recognitionLanguages = languages
+        request.usesLanguageCorrection = false
+        request.automaticallyDetectsLanguage = false
+        request.regionOfInterest = region
+        do {
+            try VNImageRequestHandler(cgImage: image).perform([request])
+        } catch {
+            return SearchCandidateSummary(status: "unavailable", candidateCount: -1,
+                                          confidenceBucket: "unavailable")
+        }
+
+        var matchedCount = 0
+        var highestConfidence: Float = 0
+        for observation in (request.results ?? []).prefix(500) {
+            guard let candidate = observation.topCandidates(1).first,
+                  candidate.confidence.isFinite,
+                  candidate.confidence >= 0, candidate.confidence <= 1 else {
+                continue
+            }
+            let normalized = candidate.string
+                .folding(options: [.widthInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard terms.contains(where: { normalized.contains($0) }) else { continue }
+            matchedCount += 1
+            highestConfidence = max(highestConfidence, candidate.confidence)
+        }
+
+        let confidenceBucket: String
+        if matchedCount == 0 {
+            confidenceBucket = "none"
+        } else if highestConfidence >= 0.8 {
+            confidenceBucket = "high"
+        } else if highestConfidence >= 0.5 {
+            confidenceBucket = "medium"
+        } else {
+            confidenceBucket = "low"
+        }
+        return SearchCandidateSummary(status: "ok", candidateCount: matchedCount,
+                                      confidenceBucket: confidenceBucket)
+    }
+
+    private static func imageQualityDiagnostic(_ image: CGImage) -> ImageQualityDiagnostic {
+        guard let pixels = grayscaleCrop(image, x: 0, y: 0, width: 1, height: 1), !pixels.isEmpty else {
+            return ImageQualityDiagnostic(status: "unavailable", brightnessBucket: "unavailable",
+                                          contrastBucket: "unavailable", clippingBucket: "unavailable")
+        }
+
+        let stride = max(1, (pixels.count + 4095) / 4096)
+        var count = 0
+        var sum = 0.0
+        var squaredSum = 0.0
+        var clipped = 0
+        for index in Swift.stride(from: 0, to: pixels.count, by: stride) {
+            let value = Double(pixels[index])
+            count += 1
+            sum += value
+            squaredSum += value * value
+            if value <= 8 || value >= 247 { clipped += 1 }
+        }
+        guard count > 0 else {
+            return ImageQualityDiagnostic(status: "unavailable", brightnessBucket: "unavailable",
+                                          contrastBucket: "unavailable", clippingBucket: "unavailable")
+        }
+
+        let mean = sum / Double(count)
+        let deviation = sqrt(max(0, squaredSum / Double(count) - mean * mean))
+        let clippingPercent = Double(clipped) * 100 / Double(count)
+        let brightness = mean < 45 ? "dark" : (mean > 210 ? "bright" : "balanced")
+        let contrast = deviation < 22 ? "low" : (deviation < 55 ? "moderate" : "high")
+        let clipping = clippingPercent < 2 ? "low" : (clippingPercent < 10 ? "moderate" : "high")
+        return ImageQualityDiagnostic(status: "ok", brightnessBucket: brightness,
+                                      contrastBucket: contrast, clippingBucket: clipping)
     }
 
     private static func grayscaleCrop(_ image: CGImage, x: Double, y: Double,

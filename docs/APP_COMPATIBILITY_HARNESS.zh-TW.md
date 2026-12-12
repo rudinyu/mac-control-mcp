@@ -62,7 +62,7 @@ python3 tests/test_app_compatibility.py wechat \
   --window-state visible --baseline-pixels 2582x1280
 ```
 
-若需要只收集點擊後的局部像素差異，可加 `--diagnose-focus`。此模式仍要求點擊前正向辨識到空白欄位提示，只執行一次欄位定位點擊，輸出 `overall=diagnostic_only` 後即停止，不打字、不清理、不重試。`focus_diagnostic` 會在 OCR 推導出的搜尋欄水平區域做最多 512 個中心點的有界掃描；每個中心只檢查固定 7 像素寬的垂直變化帶，垂直方向最多掃描 511 列，沿用差異門檻 48。輸出含原提示是否再次被辨識、掃描數量，以及最多三筆去重後最強垂直變化的長度與相對於點擊點／提示框左右邊緣的偏移量。座標偏移和長度都有上限，不含絕對座標、截圖、OCR 文字或聊天內容。它不判定焦點是否成立，診斷結果也不算相容性通過。
+若需要觀察點擊後可能閃爍的插入游標，可加 `--diagnose-focus`。此模式仍要求點擊前正向辨識到空白欄位提示，只執行一次欄位定位點擊，接著最多取得 6 張普通背景截圖，固定間隔 250 ms，整個觀察窗上限 2500 ms。每次擷取都重新驗證前景、解鎖及 curtain-off 狀態、實體游標、原 PID、視窗 ID、影像尺寸與視窗幾何；任一條件失效或超出觀察窗便立即停止後續擷取。結果只含固定分類的逐影格像素候選狀態與交替／持續／未觀察到的摘要，不輸出圖片、OCR 文字或絕對／像素座標。普通 `action=screenshot` 會取代點擊的一次性 ID，回傳 `keyboard_ready=false`；診斷不會重用該 ID 或任何新 ID 執行輸入，且以 `overall=diagnostic_only` 結束，不打字、不送 key、不重試點擊或清理。截圖或像素裁切逾時／回覆不完整時會停止，`host_state_status=unverified`；後續狀態查詢不會追認該影格。像素候選與交替圖樣都不能證明欄位已取得焦點，也不算相容性通過。
 
 ```sh
 MACCONTROL_RUN_APP_COMPATIBILITY=1 \
@@ -88,6 +88,17 @@ MAC_CONTROL_SERVER=/path/to/mac-control-mcp \
 python3 tests/test_app_compatibility.py wechat \
   --route visual --click-method sky_click --window-state visible \
   --baseline-pixels 2582x1280
+```
+
+若只需檢查 WeChat 的截圖與 OCR，可加 `--diagnose-wechat-ocr`。它取得並檢查一張新的背景截圖，只輸出兩個 ROI 中英文 `Search`、繁體中文 `搜尋`、簡體中文 `搜索`／`搜寻` 固定詞的候選數與粗略信心桶，以及亮度／對比／裁切品質桶。結果不含 OCR 原文、聊天內容、圖片或像素座標。它不點擊、不輸入、不送按鍵，也不讀取或改寫草稿；候選數為零或 OCR 不可用都不代表搜尋欄為空。此模式只用 `mac_status` 的前景、鎖定狀態與游標穩定性，以及 `mac_computer_use` 的截圖，不呼叫 AX 搜尋或讀值。多視窗時仍須用回報的視窗 ID 重跑；結果會標示 `pinned_id_full_frame`，表示已取得該 ID 的全尺寸截圖，但沒有證明它是唯一正確的主視窗。
+
+```sh
+MACCONTROL_RUN_APP_COMPATIBILITY=1 \
+MAC_CONTROL_SERVER=/path/to/mac-control-mcp \
+python3 tests/test_app_compatibility.py wechat \
+  --route visual --diagnose-wechat-ocr --window-state visible \
+  --baseline-pixels 2582x1280 \
+  --output /private/tmp/wechat-ocr-diagnostic.json
 ```
 
 若要驗收已知 AX 可讀的搜尋欄，可用 `--route visual-ax`。它從完整背景截圖以 OCR 找到唯一搜尋標籤，再用完整、限定主視窗的 AX 搜尋和欄位讀回確認目標唯一且原值為空；截圖只負責定位，不用 OCR 區域推斷欄位值。它以該截圖的座標和 ID 呼叫 `mac_mouse method=sky_click`，擷取新圖後確認同一視窗，再用新 ID 呼叫 `mac_type_text`。輸入前需由 AX 確認同一主視窗內焦點是該角色與標籤的欄位；輸入後以目標欄位 AX 讀回唯一標記，清理也只在欄位目前仍完全等於本次標記時進行，並獨立讀回確認。這是「截圖定位、AX 驗證」的混合路徑，不代表純畫面路徑通過。
@@ -141,7 +152,7 @@ AX 路徑會在記憶體保存原搜尋欄值，暫時附加本次唯一的測�
 
 同日另以 `--click-method sky_click` 驗證選用的 `mac_computer_use` SkyLight 點擊路徑。LINE 的 `2130x1532` 完整背景截圖正向辨識到空白提示，單次點擊已回報發送，但點擊後仍未觀察到插入游標（`visual_focus_caret_not_observed_in_search_region`）。WeChat 使用視窗 ID `225` 取得 `2582x1280` 完整背景截圖並辨識到空白提示；單次點擊後無法確認點擊已發送或空白提示仍存在（`visual_click_or_empty_state_not_confirmed`）。兩次都沒有輸入標記、按 Enter 或送出訊息，前景 App 與實體游標未變；沒有重試點擊。
 
-目前不會在點擊後以 `mac_computer_use action=screenshot` 輪詢游標：這會取代點擊回傳的 token，改發 `keyboard_ready=false` 的新 token，因此之後不能再用它安全打字。必須先由另行的 production 變更提供可保留鍵盤就緒狀態的唯讀觀察方式，才能安全驗收延遲出現的游標；在此之前游標未被確認時一律停止。
+一般純視覺輸入驗收不會在點擊後輪詢游標，因普通 `action=screenshot` 會取代點擊回傳的 token 並回傳 `keyboard_ready=false`，不能再安全打字。另行的 `--diagnose-focus` 現在只以這種普通截圖做唯讀、多影格觀察；它永不繼續輸入，並明確以診斷結果結尾。就算畫面出現交替的游標樣像素，也不能判定焦點成立；未通過視覺或 AX 焦點驗證的正式輸入路徑仍會停止。
 
 另一次使用 `--wait-after-ms 500` 的驗收中，LINE 點擊一次且回報已發送，但仍未觀察到插入游標；WeChat 的搜尋標籤 OCR 信心不足，因此未點擊。兩者都沒有輸入文字或按 Enter，前景 App 與實體游標未變。
 
@@ -166,3 +177,13 @@ Stage Manager 關閉後，以當時僅支援「單一低信心候選」的 ROI �
 修正合成測試 App 的啟用類型及視窗座標後，GUI 測試已取得初始截圖，且 `wait_region` 回傳的穩定畫面顯示目標區由紅色變為綠色；但區域外動畫的前後取樣差異未達測試門檻，整體測試失敗，舊 ID 和持續變動逾時等後續斷言尚未執行。不能由此推論是動畫停止還是取樣時恰好顏色接近。測試未送鍵鼠輸入，幕前調度及原前景已恢復。
 
 後續改用有界多次取樣，並同時檢查合成 App 的動畫計數與實際像素變化，完整 GUI 驗收已通過：指定區由紅轉綠並穩定、區域外像素持續變化、成功回傳新截圖 ID 且舊 ID 遭拒；指定區持續變動時在設定的 1600 ms 限期後回報 `TIMEOUT`，實測呼叫約 1608 ms，沒有回傳新圖。驗收過程沒有送出鍵鼠，前景及實體游標保持不變，幕前調度已恢復。這證明合成視窗的像素等待路徑，不代表 LINE 或 WeChat 的純畫面輸入已通過。
+
+2026-12-12 另執行 `require_change` 測試，共 9 項通過：1 項合成視窗 GUI 測試確認舊畫面逾時、新畫面延遲出現後穩定、區域外動畫與持續變動時的有界逾時，其餘 8 項是離線幾何合約測試。A→B→A 循環另由 Swift 單元測試覆蓋。GUI 測試期間未切換前景或移動實體游標；這不代表 LINE 或 WeChat 的純畫面輸入已通過實機驗收。
+
+同日唯讀檢查 WeChat 4.2.1：指定視窗 `225` 回傳完整 `2582x1280` 影像，另觀察到視窗 `10193`；指定 ID 只表示該視窗已被固定，沒有證明它是唯一或正確的主視窗。兩個英文 ROI 各有 1 個 high-confidence `contains` 搜尋候選（門檻 `>=0.80`），繁體中文與簡體中文 ROI 候選均為 0。這不符合正式搜尋欄驗收條件：正式條件要求精確 `Search`、信心至少 `0.82`、兩個 ROI 幾何一致，並有空欄證據。本次未點擊、未輸入或送出；前景 App 與實體游標未變。結果只供唯讀診斷，不能當作欄位唯一、空白或取得焦點的證明。
+
+同日以合成視窗截圖驗證焦點像素分類 fixture：`focused_blinking`、`unfocused_static`、`unfocused_blinking` 三種接收端情境皆 PASS；receipt 確認 responder、key-window 與零輸入計數，兩種閃爍情境都能從背景畫面觀察到。前景與實體游標未變，Stage Manager 已還原。這只驗證 fixture 畫面和接收端結果，不代表多影格 `--diagnose-focus` 本身已完成 GUI 驗收，也不是 LINE 或 WeChat 的操作驗收。
+
+另以合成 AX-opaque fixture 驗收截圖 token 與輸入授權：普通截圖後使用 `keyboard_ready=false` 的狀態送出 type，回報 `FOCUS_LOST`；點擊後 Unicode 文字由接收端精確讀回一次；重放同一點擊 token 回報 `STALE_SCREENSHOT`。前景與實體游標保持不變，Stage Manager 已還原。這些結果限於合成 App，不能視為 LINE 或 WeChat 真實搜尋欄輸入驗收。
+
+另有 LINE 26.6.0 單次背景點擊後的觀察紀錄：全尺寸 `2130x1532` 背景截圖正向辨識到空白提示；以 `sky_click` 點擊一次後取得 6 張普通截圖，6 張逐影格皆為 `not_observed`，摘要為 `no_candidate_pixels_observed`，`host_state_status=verified`，且每張截圖回報 `keyboard_ready=false`。click 計數為 1，type、key、Enter、send 均為 0；前景 App 與實體游標未變，Stage Manager 已還原。這不是唯讀診斷，也不構成輸入驗收；沒有候選像素不能證明欄位未取得焦點。

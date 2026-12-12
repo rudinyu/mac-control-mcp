@@ -525,10 +525,17 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertEqual(properties["stable_for_ms"]["default"], 500)
         self.assertEqual(properties["timeout_ms"]["maximum"], 10_000)
         self.assertIn("shared input-lock waiting", properties["timeout_ms"]["description"])
+        self.assertEqual(properties["require_change"]["type"], "boolean")
+        self.assertEqual(properties["require_change"]["default"], False)
+        self.assertIn("differ from the consumed screenshot", properties["require_change"]["description"])
+        self.assertIn("wait until timeout_ms", properties["require_change"]["description"])
         region_result = tool["outputSchema"]["properties"]["region_stability"]
         self.assertEqual(region_result["properties"]["status"]["enum"], ["stable"])
         self.assertEqual(region_result["properties"]["pixels_changed"]["type"], "boolean")
         self.assertEqual(region_result["properties"]["observation_count"]["type"], "integer")
+        self.assertEqual(set(region_result["properties"]), {
+            "status", "pixels_changed", "stable_observation_count", "observation_count"
+        })
 
         valid_region = {"x": 4, "y": 5, "width": 20, "height": 30}
         for arguments in [
@@ -538,6 +545,7 @@ class MCPProtocolTests(unittest.TestCase):
             {"app": "TextEdit", "action": "wait_region", "region": valid_region, "stable_for_ms": 99},
             {"app": "TextEdit", "action": "wait_region", "region": valid_region, "timeout_ms": 1000,
              "stable_for_ms": 1000},
+            {"app": "TextEdit", "action": "wait_region", "region": valid_region, "require_change": "yes"},
             {"app": "TextEdit", "action": "wait_region", "region": {**valid_region, "ocr": True}},
         ]:
             with self.subTest(arguments=arguments):

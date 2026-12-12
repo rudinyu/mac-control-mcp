@@ -214,6 +214,7 @@ private enum FixtureMouseTarget {
     static let clickedColor = FixtureMarkerColor(red: 0.02, green: 0.78, blue: 0.64)
     static let textColor = FixtureMarkerColor(red: 0.92, green: 0.94, blue: 0.20)
     static let enterColor = FixtureMarkerColor(red: 0.98, green: 0.16, blue: 0.92)
+    static let focusLineColor = FixtureMarkerColor(red: 1, green: 1, blue: 1)
     static let sampleTolerance: CGFloat = 0.16
 
     static func frame(for suffix: String) -> NSRect {
@@ -226,6 +227,7 @@ private enum FixtureMouseTarget {
     static func inspect(png: Data) -> (x: Double, y: Double, width: Double, height: Double,
                                        clicked: Bool, textVisible: Bool, enterVisible: Bool,
                                        textSample: FixtureBadgeSample?, enterSample: FixtureBadgeSample?,
+                                       focusLineSample: FixtureBadgeSample?,
                                        scaleX: Double, scaleY: Double,
                                        bounds: (minX: Int, minY: Int, maxX: Int, maxY: Int))? {
         guard let source = CGImageSourceCreateWithData(png as CFData, nil),
@@ -280,11 +282,14 @@ private enum FixtureMouseTarget {
                                           targetBounds: bounds, bitmap: bitmap, tolerance: badgeTolerance)
         let enterSample = badgeColorSample(enterColor, at: NSPoint(x: size.width - 9.5, y: 29.5),
                                            targetBounds: bounds, bitmap: bitmap, tolerance: badgeTolerance)
+        let focusLineSample = badgeColorSample(
+            focusLineColor, at: NSPoint(x: size.width - 47, y: 31),
+            targetBounds: bounds, bitmap: bitmap, tolerance: badgeTolerance)
         return (Double(bounds.minX + bounds.maxX + 1) / 2,
                 Double(bounds.minY + bounds.maxY + 1) / 2,
                 Double(bounds.maxX - bounds.minX + 1), Double(bounds.maxY - bounds.minY + 1),
                 clicked, textSample?.visible ?? false, enterSample?.visible ?? false,
-                textSample, enterSample, Double(scaleX), Double(scaleY), bounds)
+                textSample, enterSample, focusLineSample, Double(scaleX), Double(scaleY), bounds)
     }
 
     private static func badgeColorSample(_ expected: FixtureMarkerColor, at point: NSPoint,
@@ -354,11 +359,62 @@ private final class FixtureMarkerView: NSView {
     }
 }
 
+private enum FixtureFocusVisualScenario: String, CaseIterable {
+    case focusedBlinking = "focused_blinking"
+    case unfocusedStatic = "unfocused_static"
+    case unfocusedBlinking = "unfocused_blinking"
+
+    var blinks: Bool {
+        self != .unfocusedStatic
+    }
+
+    var targetIsFirstResponder: Bool {
+        self == .focusedBlinking
+    }
+
+    static let phaseTimesSeconds: [Double] = [0, 0.25, 0.5, 0.75]
+
+    var expectedPixelSeries: [Bool] {
+        Self.phaseTimesSeconds.indices.map { index in
+            blinks ? index.isMultiple(of: 2) : true
+        }
+    }
+
+    static func contractReport() -> [String: Any] {
+        let scenarios = Dictionary(uniqueKeysWithValues: allCases.map { scenario in
+            (scenario.rawValue, [
+                "line_pixel_series": scenario.expectedPixelSeries,
+                "first_responder_is_target": scenario.targetIsFirstResponder,
+                // The test window stays behind the preflighted foreground app in all three modes.
+                "window_is_key": false,
+                "blinks": scenario.blinks
+            ] as [String: Any])
+        })
+        let focused = focusedBlinking.expectedPixelSeries
+        let unfocused = unfocusedBlinking.expectedPixelSeries
+        return [
+            "phase_times_seconds": phaseTimesSeconds,
+            "scenarios": scenarios,
+            "same_pixel_changes_with_different_focus_truth": focused == unfocused
+                && focusedBlinking.targetIsFirstResponder != unfocusedBlinking.targetIsFirstResponder,
+            "receipt_ground_truth_fields": [
+                "first_responder_is_target", "window_is_key", "mouse_down_count",
+                "mouse_up_count", "click_count", "receiver_key_down_count",
+                "text_input_event_count", "text", "initial_responder_set_request_succeeded"
+            ]
+        ]
+    }
+}
+
 private final class FixtureMouseTargetView: NSView {
     private let receiptURL: URL
     private let expectedTargetFrame: NSRect
     private let enterVisualDelayMilliseconds: Int
     private let accessibilityWindowsExposedCount: Int
+    private let focusVisualScenario: FixtureFocusVisualScenario?
+    private var focusLineTimer: Timer?
+    private var focusLineVisible = true
+    private var initialResponderSetRequestSucceeded: Bool?
     private var mouseDownCount = 0
     private var mouseUpCount = 0
     private var clickCount = 0
@@ -367,6 +423,8 @@ private final class FixtureMouseTargetView: NSView {
     private var enterCount = 0
     private var visibleEnterCount = 0
     private var enteredText = ""
+    private var receiverKeyDownCount = 0
+    private var textInputEventCount = 0
     private var awaitingMouseUp = false
     private var observedMouseEvents: [[String: Any]] = []
     private var observedKeyboardEvents: [[String: Any]] = []
@@ -377,16 +435,26 @@ private final class FixtureMouseTargetView: NSView {
     private var nativeToggleCenterWindow: [String: Double]?
 
     init(frame: NSRect, receiptURL: URL, suffix: String, axOpaque: Bool,
-         enterVisualDelayMilliseconds: Int = 0) {
+         enterVisualDelayMilliseconds: Int = 0,
+         focusVisualScenario: FixtureFocusVisualScenario? = nil) {
         self.receiptURL = receiptURL
         self.expectedTargetFrame = frame
         self.enterVisualDelayMilliseconds = enterVisualDelayMilliseconds
         self.accessibilityWindowsExposedCount = axOpaque ? 0 : 1
+        self.focusVisualScenario = focusVisualScenario
         super.init(frame: frame)
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
         setAccessibilityLabel("Codex fixture visual input \(suffix)")
         writeReceipt()
+        if focusVisualScenario?.blinks == true {
+            focusLineTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+                guard let self else { return }
+                self.focusLineVisible.toggle()
+                self.needsDisplay = true
+                self.writeReceipt()
+            }
+        }
     }
 
     required init?(coder: NSCoder) { nil }
@@ -419,6 +487,10 @@ private final class FixtureMouseTargetView: NSView {
         if visibleEnterCount > 0 {
             FixtureMouseTarget.enterColor.appKitColor.setFill()
             NSBezierPath(rect: NSRect(x: bounds.width - 14, y: 25, width: 9, height: 9)).fill()
+        }
+        if focusVisualScenario != nil, focusLineVisible {
+            NSColor.white.setFill()
+            NSBezierPath(rect: NSRect(x: bounds.width - 48, y: 21, width: 2, height: 20)).fill()
         }
     }
 
@@ -457,6 +529,7 @@ private final class FixtureMouseTargetView: NSView {
     }
 
     override func keyDown(with event: NSEvent) {
+        receiverKeyDownCount += 1
         if event.keyCode == 36 || event.keyCode == 76 || event.characters?.contains("\r") == true {
             enterCount += 1
             let receivedEnterCount = enterCount
@@ -471,6 +544,7 @@ private final class FixtureMouseTargetView: NSView {
             }
         } else if let characters = event.characters, !characters.unicodeScalars.allSatisfy({ CharacterSet.controlCharacters.contains($0) }) {
             enteredText.append(characters)
+            textInputEventCount += 1
         }
         needsDisplay = true
         writeReceipt()
@@ -510,6 +584,11 @@ private final class FixtureMouseTargetView: NSView {
 
     func refreshReceipt() { writeReceipt() }
 
+    func recordInitialResponderSetRequest(_ succeeded: Bool) {
+        initialResponderSetRequestSucceeded = succeeded
+        writeReceipt()
+    }
+
     func recordHitTestIdentity(_ view: NSView?) {
         hitTestIsTarget = view === self
         hitTestResultClass = view.map { NSStringFromClass(type(of: $0)) }
@@ -547,6 +626,8 @@ private final class FixtureMouseTargetView: NSView {
             "scroll_wheel_count": scrollWheelCount,
             "scroll_wheel_events": scrollWheelEvents,
             "text": enteredText,
+            "receiver_key_down_count": receiverKeyDownCount,
+            "text_input_event_count": textInputEventCount,
             "enter_count": enterCount,
             "focused": window?.firstResponder === self,
             "expected_target_rect_content": ["x": expectedTargetFrame.minX, "y": expectedTargetFrame.minY,
@@ -566,6 +647,9 @@ private final class FixtureMouseTargetView: NSView {
             "window_is_key": window?.isKeyWindow ?? false,
             "first_responder_exists": window?.firstResponder != nil,
             "first_responder_is_target": window?.firstResponder === self,
+            "initial_responder_set_request_succeeded": initialResponderSetRequestSucceeded as Any? ?? NSNull(),
+            "focus_line_scenario": focusVisualScenario?.rawValue as Any? ?? NSNull(),
+            "focus_line_visible": focusVisualScenario.map { _ in focusLineVisible as Any } ?? NSNull(),
             "hit_test_is_target": hitTestIsTarget as Any? ?? NSNull(),
             "hit_test_result_class": hitTestResultClass as Any? ?? NSNull(),
             "ax_opaque": accessibilityWindowsExposedCount == 0,
@@ -772,6 +856,13 @@ private final class BackgroundFixtureDelegate: NSObject, NSApplicationDelegate {
         let title = "Codex Background Input Fixture \(suffix)"
         let compactMode = Bundle.main.object(forInfoDictionaryKey: "MACCONTROLFixtureCompact") as? Bool ?? false
         let windowMode = Bundle.main.object(forInfoDictionaryKey: "MACCONTROLFixtureWindowMode") as? String ?? "panel"
+        let focusScenarioName = Bundle.main.object(forInfoDictionaryKey: "MACCONTROLFixtureFocusVisualScenario") as? String
+        let focusVisualScenario = focusScenarioName.flatMap(FixtureFocusVisualScenario.init(rawValue:))
+        if (focusScenarioName != nil && focusVisualScenario == nil) || (compactMode && focusVisualScenario != nil) {
+            NSLog("Unsupported MACCONTROLFixtureFocusVisualScenario: %@", focusScenarioName ?? "<missing>")
+            NSApplication.shared.terminate(nil)
+            return
+        }
         let enterVisualDelayMilliseconds = Bundle.main.object(
             forInfoDictionaryKey: "MACCONTROLFixtureEnterVisualDelayMilliseconds") as? Int ?? 0
         guard (0...60_000).contains(enterVisualDelayMilliseconds) else {
@@ -897,7 +988,8 @@ private final class BackgroundFixtureDelegate: NSObject, NSApplicationDelegate {
                 .appendingPathComponent("fixture-receipt.json", isDirectory: false)
             let target = FixtureMouseTargetView(frame: FixtureMouseTarget.frame(for: suffix),
                                                  receiptURL: receiptURL, suffix: suffix, axOpaque: axOpaque,
-                                                 enterVisualDelayMilliseconds: enterVisualDelayMilliseconds)
+                                                 enterVisualDelayMilliseconds: enterVisualDelayMilliseconds,
+                                                 focusVisualScenario: focusVisualScenario)
             content.addSubview(target)
             content.addSubview(fieldAView)
             content.addSubview(fieldB)
@@ -909,8 +1001,15 @@ private final class BackgroundFixtureDelegate: NSObject, NSApplicationDelegate {
         // In visual-only acceptance mode the app deliberately exposes no AX windows. The
         // screenshot and input test must still work using rendered pixels and the responder.
         NSApplication.shared.setAccessibilityWindows(axOpaque ? [] : [window])
+        var initialResponderSetRequestSucceeded: Bool?
         if let visualTarget, let fieldA {
-            window.initialFirstResponder = fieldA
+            let initialResponder: NSView
+            if focusVisualScenario?.targetIsFirstResponder == true {
+                initialResponder = visualTarget
+            } else {
+                initialResponder = fieldA
+            }
+            window.initialFirstResponder = initialResponder
             let targetCenter = visualTarget.convert(NSPoint(x: visualTarget.bounds.midX, y: visualTarget.bounds.midY),
                                                     to: content)
             visualTarget.recordHitTestIdentity(content.hitTest(targetCenter))
@@ -948,7 +1047,15 @@ private final class BackgroundFixtureDelegate: NSObject, NSApplicationDelegate {
 
         // Compact mode is ordered directly below a preflighted foreground window without activation.
         // Legacy fixture modes keep their established back-of-stack behavior.
-        if let fieldA { _ = window.makeFirstResponder(fieldA) }
+        if let visualTarget, let fieldA {
+            let initialResponder: NSView
+            if focusVisualScenario?.targetIsFirstResponder == true {
+                initialResponder = visualTarget
+            } else {
+                initialResponder = fieldA
+            }
+            initialResponderSetRequestSucceeded = window.makeFirstResponder(initialResponder)
+        }
         window.contentView?.layoutSubtreeIfNeeded()
         window.displayIfNeeded()
         if compactMode {
@@ -962,6 +1069,11 @@ private final class BackgroundFixtureDelegate: NSObject, NSApplicationDelegate {
             window.orderBack(nil)
         }
         self.fixtureWindow = window
+        if let visualTarget, let initialResponderSetRequestSucceeded {
+            // Record the API result and the live first-responder identity after the window
+            // reaches its final background order. The view-construction receipt is not final.
+            visualTarget.recordInitialResponderSetRequest(initialResponderSetRequestSucceeded)
+        }
         let stopPath = ProcessInfo.processInfo.environment["MACCONTROL_FIXTURE_STOP_PATH"]
             ?? Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("stop-fixture").path
         let fixtureDirectory = URL(fileURLWithPath: stopPath).deletingLastPathComponent().path
@@ -1611,6 +1723,16 @@ private enum FixtureOcclusionNotificationProbe {
 private enum BackgroundInputFixtureMain {
     static func main() {
         let arguments = CommandLine.arguments
+        if arguments == [arguments.first ?? "", "--focus-visual-contract"] {
+            let report = FixtureFocusVisualScenario.contractReport()
+            guard JSONSerialization.isValidJSONObject(report),
+                  let encoded = try? JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]) else {
+                exit(2)
+            }
+            FileHandle.standardOutput.write(encoded)
+            FileHandle.standardOutput.write(Data([0x0A]))
+            exit(report["same_pixel_changes_with_different_focus_truth"] as? Bool == true ? 0 : 1)
+        }
         if arguments == [arguments.first ?? "", "--occlusion-cover-proof-contract"] {
             let report = FixtureOcclusionCoverProof.contractReport()
             guard JSONSerialization.isValidJSONObject(report),
@@ -1683,7 +1805,8 @@ private enum BackgroundInputFixtureMain {
             var report: [String: Any] = [
                 "x": result.x, "y": result.y, "width": result.width, "height": result.height,
                 "clicked": result.clicked, "text_visible": result.textVisible,
-                "enter_visible": result.enterVisible
+                "enter_visible": result.enterVisible,
+                "focus_line_visible": result.focusLineSample?.visible ?? false
             ]
             if diagnosticMode {
                 report["target_bounds_pixels"] = ["min_x": result.bounds.minX, "min_y": result.bounds.minY,
@@ -1692,6 +1815,7 @@ private enum BackgroundInputFixtureMain {
                 report["scale_y"] = result.scaleY
                 report["text_badge_sample"] = result.textSample?.diagnostic as Any? ?? NSNull()
                 report["enter_badge_sample"] = result.enterSample?.diagnostic as Any? ?? NSNull()
+                report["focus_line_sample"] = result.focusLineSample?.diagnostic as Any? ?? NSNull()
             }
             guard let data = try? JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]),
                   let output = String(data: data, encoding: .utf8) else { exit(1) }
