@@ -109,6 +109,8 @@ When ScreenCaptureKit reports a reduced frame, the server can try SkyLight for t
 
 Accepts the same display or window target as `mac_screenshot`. It returns a PNG with annotations and opaque black redactions applied. Redaction and annotation positions are fractions of the image, from `(0, 0)` at the top-left to `(1, 1)` at the bottom-right. Apple Vision reads the final pixels locally. `recognized_text` holds the OCR lines, including Traditional Chinese and English when supported.
 
+Set `include_ocr_candidates: true` to also return `recognized_text_candidates`. Each candidate includes the recognized text, Vision confidence, source, and a `bounds` rectangle in integer pixels from the top-left of the complete returned image. The rectangle uses that image's pixel dimensions, including Retina pixels. Each candidate repeats the response's `screenshot_id`; `verified` is always false. Candidates come from the final redacted image and are suggestions only: they do not confirm that text or a control is correct and do not authorize an input action. Inspect the image, then use the same fresh `screenshot_id` and visible coordinates if you choose to act. The existing screenshot lifetime and redaction click and drag blocks still apply. This option returns bounds for the full image; it does not crop or enlarge regions.
+
 Use the returned image directly for the next `mac_mouse` call. Choose a visible point outside all redactions. A drag must also stay clear of redactions along its path.
 
 | Parameter | Type | Notes |
@@ -119,6 +121,7 @@ Use the returned image directly for the next `mac_mouse` call. Choose a visible 
 | `annotations` | array, up to 50 | Optional rectangle and arrow marks. Each item needs `type`, `x1`, `y1`, `x2`, and `y2`; `color` can be `red`, `orange`, `yellow`, `green`, `blue`, or `white`, and `line_width` is 1–32 output pixels (default 4). A rectangle uses the bounding box between its two points; an arrow points from the first to the second. |
 | `redactions` | array, up to 50 | Optional opaque black rectangles, each with normalized `x`, `y`, `width`, and `height`. Positive-area rectangles must stay inside the image. |
 | `ocr` | boolean | Run local Apple Vision text recognition after drawing and redacting. Default true. Set false to return an empty `recognized_text` array. |
+| `include_ocr_candidates` | boolean | Include up to 100 unverified text candidates with pixel bounds and confidence. Default false; requires `ocr: true`. Candidate strings are limited to 512 characters each and 10,000 characters total. |
 
 ```json
 {
@@ -127,9 +130,12 @@ Use the returned image directly for the next `mac_mouse` call. Choose a visible 
     {"type": "arrow", "x1": 0.55, "y1": 0.75, "x2": 0.82, "y2": 0.53, "color": "yellow"}
   ],
   "redactions": [{"x": 0.74, "y": 0.10, "width": 0.18, "height": 0.08}],
-  "ocr": true
+  "ocr": true,
+  "include_ocr_candidates": true
 }
 ```
+
+The response always includes `recognized_text_candidates`; it is empty unless requested. Every candidate has `text`, `bounds` (`x`, `y`, `width`, and `height` in pixels), `confidence` from 0 to 1, `source: "apple_vision"`, the matching `screenshot_id`, `verified: false`, and `text_truncated`. Invalid, non-finite, or out-of-image bounds and invalid confidence values are omitted.
 
 Malformed, non-finite, or out-of-bounds regions are rejected before capture. The app's visual editor also opens with **Control-Option-Command-5**; use **Save PNG** or **Copy Image** for the rendered result, or **Copy Text** for local OCR output. The app asks for its own Screen Recording permission on first capture; this is separate from the permission used by MCP capture.
 

@@ -111,6 +111,8 @@ Chrome、Firefox 和 Safari 的網頁操作方式，請參閱[瀏覽器 DOM 控�
 
 擷取方式與 `mac_screenshot` 相同，接著回傳加上標註與不透明黑色遮蔽的 PNG。座標是相對於輸出影像的 0 到 1 比例，`(0, 0)` 在左上角、`(1, 1)` 在右下角。遮蔽會蓋住截圖和它底下的所有標註；Apple Vision 會在本機辨識這些最終像素。macOS 支援時，`recognized_text` 會包含繁體中文和英文 OCR 結果。結果不會附上未處理的原始截圖。
 
+設為 `include_ocr_candidates: true` 可另外取得 `recognized_text_candidates`。每個候選項目包含辨識文字、Vision 信心值、來源，以及相對於完整回傳影像、由左上角起算的整數像素 `bounds`。Retina 影像會使用 PNG 的實際像素尺寸。每個候選項目的 `screenshot_id` 都和回應相同，`verified` 一律為 false。候選項目只由已遮蔽的最終影像辨識，是未驗證的提示，不能證明文字或控制項正確，也不會授權輸入動作。請先查看影像；若決定操作，仍須使用同一個最新 `screenshot_id` 和影像中可見的位置。既有截圖有效期和遮蔽區點擊、拖曳限制照常生效。這個選項回傳完整影像的座標，不會裁切或放大區域。
+
 可直接使用回傳的影像呼叫 `mac_mouse`。請選擇遮蔽區以外的可見位置。拖曳路徑也必須避開遮蔽區。
 
 | 參數 | 型別 | 說明 |
@@ -121,6 +123,7 @@ Chrome、Firefox 和 Safari 的網頁操作方式，請參閱[瀏覽器 DOM 控�
 | `annotations` | 陣列，最多 50 個 | 可選的矩形和箭頭。每個項目必須有 `type`、`x1`、`y1`、`x2`、`y2`；`color` 可用 `red`、`orange`、`yellow`、`green`、`blue` 或 `white`，`line_width` 是輸出像素的 1 到 32（預設 4）。矩形取兩點的外框；箭頭由第一點指向第二點。 |
 | `redactions` | 陣列，最多 50 個 | 可選的不透明黑色矩形；每個項目包含標準化的 `x`、`y`、`width`、`height`。必須有正面積且完整位於影像內。 |
 | `ocr` | 布林 | 在繪製和遮蔽後執行本機 Apple Vision OCR。預設 true；設為 false 時 `recognized_text` 會是空陣列。 |
+| `include_ocr_candidates` | 布林 | 回傳最多 100 個未驗證的文字候選項目及像素範圍、信心值。預設 false；必須同時設 `ocr: true`。每項文字最多 512 字元，總計最多 10,000 字元。 |
 
 ```json
 {
@@ -129,9 +132,12 @@ Chrome、Firefox 和 Safari 的網頁操作方式，請參閱[瀏覽器 DOM 控�
     {"type": "arrow", "x1": 0.55, "y1": 0.75, "x2": 0.82, "y2": 0.53, "color": "yellow"}
   ],
   "redactions": [{"x": 0.74, "y": 0.10, "width": 0.18, "height": 0.08}],
-  "ocr": true
+  "ocr": true,
+  "include_ocr_candidates": true
 }
 ```
+
+回應一律包含 `recognized_text_candidates`；未要求時是空陣列。每個項目含 `text`、以像素表示的 `bounds`（`x`、`y`、`width`、`height`）、0 到 1 的 `confidence`、`source: "apple_vision"`、相符的 `screenshot_id`、`verified: false` 和 `text_truncated`。範圍無效、非有限值、超出影像或信心值無效的候選項目會略過。
 
 格式錯誤、非有限數值或超出影像範圍的區域會在擷取前被拒絕。MacControl 的視覺編輯器也可用 **Control-Option-Command-5** 開啟；用 **Save PNG** 或 **Copy Image** 匯出最終影像，用 **Copy Text** 複製本機 OCR 文字。第一次擷取時，MacControl.app 會要求自己的螢幕錄製權限；這和 MCP 擷取所用的權限不同。
 

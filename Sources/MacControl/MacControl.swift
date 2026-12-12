@@ -586,6 +586,23 @@ private final class MacControlServer: MCPServer {
         let integer: [String: Any] = ["type": "integer"]
         let optionalString: [String: Any] = ["type": ["string", "null"]]
         let message: [String: Any] = ["type": "string", "description": "What happened, in a sentence."]
+        let recognizedTextCandidate: [String: Any] = [
+            "type": "object",
+            "properties": [
+                "text": ["type": "string", "maxLength": ScreenshotMarkup.maximumCandidateTextLength,
+                         "description": "OCR text, limited to 512 characters per candidate and a bounded total."],
+                "bounds": ["type": "object", "properties": [
+                    "x": ["type": "integer", "minimum": 0], "y": ["type": "integer", "minimum": 0],
+                    "width": ["type": "integer", "minimum": 1], "height": ["type": "integer", "minimum": 1]
+                ], "required": ["x", "y", "width", "height"]],
+                "confidence": ["type": "number", "minimum": 0, "maximum": 1],
+                "source": ["type": "string", "enum": ["apple_vision"]],
+                "screenshot_id": ["type": "string"],
+                "verified": ["type": "boolean", "description": "Always false; this is only an OCR suggestion."],
+                "text_truncated": ["type": "boolean"]
+            ],
+            "required": ["text", "bounds", "confidence", "source", "screenshot_id", "verified", "text_truncated"]
+        ]
         let inputApp: [String: Any] = ["type": "string", "description": "The selected target app or frontmost app when input was sent."]
         let keyReceiverApp: [String: Any] = ["type": "string", "description": "The app process the tool targeted with the key event; this does not confirm receipt."]
         let inputWindow: [String: Any] = ["type": ["string", "null"], "description": "The title of the current AX key window, or the captured sole-window route when AX does not expose one; null when unavailable."]
@@ -777,7 +794,7 @@ private final class MacControlServer: MCPServer {
             ],
             [
                 "name": "mac_screenshot_markup",
-                "description": "Capture a display or one app window as a PNG, add rectangles or arrows, cover private regions with opaque black pixels, and run local Apple Vision OCR on the final redacted image. Set background:true with app to capture its window without bringing it forward; pass window from mac_window list when needed. The returned screenshot_id binds background mouse and visual keyboard actions to these pixels. Annotation points and redaction rectangles use normalized 0-to-1 coordinates from the image's top-left. Redactions cover every mark beneath them and cannot be clicked through. Requires Screen Recording and Accessibility permission.",
+                "description": "Capture a display or one app window as a PNG, add rectangles or arrows, cover private regions with opaque black pixels, and run local Apple Vision OCR on the final redacted image. Optionally return unverified text candidate boxes in the image's pixel coordinates. Set background:true with app to capture its window without bringing it forward; pass window from mac_window list when needed. The returned screenshot_id binds background mouse and visual keyboard actions to these pixels. Annotation points and redaction rectangles use normalized 0-to-1 coordinates from the image's top-left. Redactions cover every mark beneath them and cannot be clicked through. Requires Screen Recording and Accessibility permission.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
@@ -806,7 +823,8 @@ private final class MacControlServer: MCPServer {
                                            "width": ["type": "number", "description": "Positive width as a fraction of the image."],
                                            "height": ["type": "number", "description": "Positive height as a fraction of the image."]
                                        ], "required": ["x", "y", "width", "height"], "additionalProperties": false]],
-                        "ocr": ["type": "boolean", "description": "Run local Apple Vision OCR on the final rendered image after redactions. Default true."]
+                        "ocr": ["type": "boolean", "description": "Run local Apple Vision OCR on the final rendered image after redactions. Default true."],
+                        "include_ocr_candidates": ["type": "boolean", "description": "Include up to \(ScreenshotMarkup.maximumTextCandidates) unverified OCR text candidates with pixel bounds, confidence, source, and this capture's screenshot_id. Requires ocr:true. Candidate bounds refer to the complete returned image and never authorize an input action. Default false."]
                     ],
                     "additionalProperties": false
                 ],
@@ -820,9 +838,12 @@ private final class MacControlServer: MCPServer {
                     "window_frame": ["type": ["object", "null"], "properties": ["x": number, "y": number, "width": number, "height": number]],
                     "capture_method": ["type": "string", "enum": ["screen_capture_kit", "skylight"], "description": "The actual background-window capture path. Display screenshots omit this field."],
                     "front_app": optionalString, "changed_during_capture": boolean,
-                    "ocr": boolean, "recognized_text": ["type": "array", "items": string], "message": message
+                    "ocr": boolean, "recognized_text": ["type": "array", "items": string],
+                    "recognized_text_candidates": ["type": "array", "maxItems": ScreenshotMarkup.maximumTextCandidates,
+                                                    "items": recognizedTextCandidate], "message": message
                 ], required: ["width", "height", "full_resolution", "display", "display_id", "coordinate_space", "background",
-                             "screenshot_id", "window", "window_id", "window_frame", "front_app", "ocr", "recognized_text", "message"]),
+                             "screenshot_id", "window", "window_id", "window_frame", "front_app", "ocr", "recognized_text",
+                             "recognized_text_candidates", "message"]),
                 "annotations": ["readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false]
             ],
             [
@@ -3244,6 +3265,11 @@ private final class MacControlServer: MCPServer {
         let annotations = try parseMarkupAnnotations(args["annotations"])
         let redactions = try parseMarkupRedactions(args["redactions"])
         let recognizeText = try markupBoolean(args["ocr"], name: "ocr", defaultValue: true)
+        let includeTextCandidates = try markupBoolean(args["include_ocr_candidates"],
+                                                      name: "include_ocr_candidates", defaultValue: false)
+        guard !includeTextCandidates || recognizeText else {
+            throw ToolFailure("include_ocr_candidates requires ocr:true.")
+        }
         guard try inputLock.lock(timeout: inputLockSeconds, cancellation: cancellation) else {
             throw ToolFailure("Another mac-control server, started by another client, has been sending input for \(Int(inputLockSeconds)) seconds; nothing was captured. Try again.", .busy)
         }
@@ -3255,7 +3281,8 @@ private final class MacControlServer: MCPServer {
         let rendered: ScreenshotMarkup.Rendered
         do {
             rendered = try ScreenshotMarkup.process(source: source, annotations: annotations, redactions: redactions,
-                                                    recognizeText: recognizeText)
+                                                    recognizeText: recognizeText,
+                                                    includeTextCandidates: includeTextCandidates)
         } catch let error as ScreenshotMarkupError {
             let kind: FailureKind
             switch error {
@@ -3272,9 +3299,26 @@ private final class MacControlServer: MCPServer {
         info["height"] = rendered.height
         info["ocr"] = recognizeText
         info["recognized_text"] = rendered.recognizedText
+        let screenshotID = capture.info["screenshot_id"] as? String
+        guard !includeTextCandidates || screenshotID?.isEmpty == false else {
+            throw ToolFailure("The screenshot has no valid ID to bind OCR candidates to.", .internalError)
+        }
+        info["recognized_text_candidates"] = rendered.recognizedTextCandidates.map { candidate in
+            ["text": candidate.text,
+             "bounds": ["x": candidate.bounds.x, "y": candidate.bounds.y,
+                        "width": candidate.bounds.width, "height": candidate.bounds.height],
+             "confidence": candidate.confidence,
+             "source": "apple_vision",
+             "screenshot_id": screenshotID ?? "",
+             "verified": false,
+             "text_truncated": candidate.textTruncated] as [String: Any]
+        }
         var description = recognizeText
             ? "Returned a PNG with annotations and opaque black redactions. Apple Vision recognized text locally from the final redacted pixels."
             : "Returned a PNG with annotations and opaque black redactions. Local OCR was not requested."
+        if includeTextCandidates {
+            description += " recognized_text_candidates are unverified Apple Vision suggestions bound to this screenshot_id and the full returned image's pixel coordinates; they do not authorize input. Any visual input still requires this fresh screenshot_id and remains blocked from redacted pixels."
+        }
         if capture.info["coordinate_space"] as? String == "window" {
             description += " This is a background window image; its screenshot_id can guard a window-targeted mouse action or visual keyboard input. Inspect a fresh screenshot after clicking and before typing."
         } else {
