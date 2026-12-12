@@ -1,0 +1,572 @@
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const root = path.resolve(__dirname, "..");
+const domAgentSource = fs.readFileSync(path.join(root, "BrowserExtension/shared/dom-agent.js"), "utf8");
+const backgroundSource = fs.readFileSync(path.join(root, "BrowserExtension/shared/background-core.js"), "utf8");
+
+class FakeText {
+  constructor(value, parentElement) {
+    this.nodeType = 3;
+    this.nodeValue = value;
+    this.parentElement = parentElement;
+  }
+}
+
+class Element {
+  constructor(tagName, options = {}) {
+    this.tagName = tagName.toUpperCase();
+    this.attributes = new Map(Object.entries(options.attributes || {}));
+    this.children = [];
+    this.parentElement = null;
+    this.isConnected = true;
+    this.hidden = Boolean(options.hidden);
+    this.style = { display: "block", visibility: "visible", opacity: "1", clip: "auto", clipPath: "none",
+      overflow: "visible", ...(options.style || {}) };
+    const rect = options.rect || { left: 0, top: 0, width: 100, height: 20 };
+    const left = Number(rect.left || 0);
+    const top = Number(rect.top || 0);
+    const width = Number(rect.width || 0);
+    const height = Number(rect.height || 0);
+    this.rect = { ...rect, left, top, width, height,
+      right: Number(rect.right ?? left + width), bottom: Number(rect.bottom ?? top + height) };
+    this.clientLeft = options.clientLeft ?? 0;
+    this.clientTop = options.clientTop ?? 0;
+    this.clientWidth = options.clientWidth ?? width;
+    this.clientHeight = options.clientHeight ?? height;
+    this.value = options.value || "";
+    this.disabled = Boolean(options.disabled);
+  }
+
+  append(child) {
+    if (typeof child === "string") child = new FakeText(child, this);
+    else child.parentElement = this;
+    this.children.push(child);
+    return child;
+  }
+
+  getAttribute(name) { return this.attributes.has(name) ? this.attributes.get(name) : null; }
+  hasAttribute(name) { return this.attributes.has(name); }
+  getBoundingClientRect() { return this.rect; }
+  dispatchEvent() { return true; }
+  click() { this.clicked = true; }
+  scrollIntoView() { this.scrolledIntoView = true; }
+
+  get isContentEditable() {
+    const value = this.getAttribute("contenteditable");
+    if (value !== null) return value.toLowerCase() !== "false";
+    return Boolean(this.parentElement?.isContentEditable);
+  }
+
+  matches(selector) {
+    return selector.split(",").some(raw => {
+      const item = raw.trim();
+      if (item === "[role]") return this.hasAttribute("role");
+      if (item === "[contenteditable]") return this.hasAttribute("contenteditable");
+      if (item.startsWith("[role=")) return this.getAttribute("role") === item.match(/\[role=["']?(.*?)["']?\]/)?.[1];
+      if (item === ":disabled") return this.disabled || this.hasAttribute("disabled");
+      if (item === "input[type=button]") return this.tagName === "INPUT" && this.type === "button";
+      if (item === "input[type=submit]") return this.tagName === "INPUT" && this.type === "submit";
+      if (item === "input[type=reset]") return this.tagName === "INPUT" && this.type === "reset";
+      return this.tagName.toLowerCase() === item.toLowerCase();
+    });
+  }
+
+  get innerText() {
+    return this.children.map(child => child instanceof FakeText ? child.nodeValue : child.innerText).join("");
+  }
+}
+
+class HTMLInputElement extends Element {
+  constructor(options = {}) { super("input", options); this.type = options.type || "text"; }
+  get value() { return this._value || ""; }
+  set value(value) { this._value = value; }
+}
+class HTMLTextAreaElement extends Element {
+  constructor(options = {}) { super("textarea", options); }
+  get value() { return this._value || ""; }
+  set value(value) { this._value = value; }
+}
+class HTMLSelectElement extends Element {
+  constructor(options = {}) { super("select", options); this.options = options.options || []; }
+}
+class HTMLButtonElement extends Element {
+  constructor(options = {}) { super("button", options); this.type = options.type || "submit"; }
+}
+class HTMLAnchorElement extends Element {
+  constructor(options = {}) { super("a", options); this.href = options.href || "https://example.test/"; }
+}
+
+function descendants(rootElement) {
+  const result = [];
+  const visit = element => {
+    for (const child of element.children) {
+      if (!(child instanceof FakeText)) {
+        result.push(child);
+        visit(child);
+      }
+    }
+  };
+  visit(rootElement);
+  return result;
+}
+
+function makeDOMAgent(elements, viewport = { width: 1000, height: 1000 }) {
+  const body = new Element("body");
+  for (const element of elements) body.append(element);
+  let listener;
+  const document = {
+    body,
+    querySelectorAll(selector) {
+      const selectors = selector.split(",").map(value => value.trim());
+      return descendants(body).filter(element => selectors.some(item => element.matches(item)));
+    },
+    createTreeWalker(rootElement) {
+      const nodes = [];
+      const visit = element => {
+        for (const child of element.children) {
+          if (child instanceof FakeText) nodes.push(child); else visit(child);
+        }
+      };
+      visit(rootElement);
+      let index = 0;
+      return { nextNode: () => nodes[index++] || null };
+    }
+  };
+  const runtime = { onMessage: { addListener: value => { listener = value; } } };
+  let tokenCounter = 0;
+  const computedStyle = element => {
+    const style = { ...element.style };
+    if (!Object.hasOwn(style, "color")) {
+      let ancestor = element.parentElement;
+      while (ancestor && !Object.hasOwn(ancestor.style, "color")) ancestor = ancestor.parentElement;
+      style.color = ancestor ? ancestor.style.color : "rgb(0, 0, 0)";
+    }
+    return style;
+  };
+  const context = {
+    Element, HTMLInputElement, HTMLTextAreaElement, HTMLSelectElement, HTMLButtonElement, HTMLAnchorElement,
+    NodeFilter: { SHOW_TEXT: 4 }, document, getComputedStyle: computedStyle,
+    innerWidth: viewport.width, innerHeight: viewport.height,
+    location: { origin: "https://example.test" }, crypto: { randomUUID: () => `doc-fixture-token-${++tokenCounter}` },
+    browser: { runtime }, Map, Math, String, Number, Boolean, Promise, JSON, Set, RegExp, Event
+  };
+  vm.runInNewContext(domAgentSource, context, { filename: "dom-agent.js" });
+  return { listener, getListener: () => listener };
+}
+
+function paragraph(text, options = {}) {
+  const element = new Element(options.tag || "p", options);
+  element.append(text);
+  return element;
+}
+
+async function testDOMContentBoundaries() {
+  const editable = new Element("div", { attributes: { contenteditable: "true", role: "textbox" } });
+  editable.append("private draft text");
+  const ariaTextbox = new Element("div", { attributes: { role: "textbox", tabindex: "0" } });
+  ariaTextbox.append(paragraph("ARIA textbox draft"));
+  const ariaSearchbox = new Element("div", { attributes: { role: "searchbox", tabindex: "0" } });
+  ariaSearchbox.append(paragraph("ARIA searchbox draft"));
+  const ariaCombobox = new Element("div", { attributes: { role: "combobox", tabindex: "0" } });
+  ariaCombobox.append(paragraph("ARIA combobox draft"));
+  const hiddenParent = new Element("section", { style: { display: "none" } });
+  hiddenParent.append(paragraph("hidden ancestor text"));
+  const ariaHiddenParent = new Element("section", { attributes: { "aria-hidden": "true" } });
+  ariaHiddenParent.append(paragraph("aria hidden text"));
+  const button = new HTMLButtonElement();
+  button.append("Save");
+  const buttonDraft = new Element("span", { attributes: { contenteditable: "plaintext-only" } });
+  buttonDraft.append("button draft secret");
+  button.append(buttonDraft);
+  const ariaButton = new Element("div", { attributes: { role: "button" } });
+  ariaButton.append("Open");
+  const nestedSearchbox = new Element("div", { attributes: { role: "searchbox", tabindex: "0" } });
+  nestedSearchbox.append(paragraph("nested search draft"));
+  ariaButton.append(nestedSearchbox);
+  const input = new HTMLInputElement({ value: "form value secret", attributes: { role: "textbox", placeholder: "Email" } });
+  const textarea = new HTMLTextAreaElement({ value: "live textarea secret", attributes: { role: "textbox", placeholder: "Message" } });
+  textarea.append("textarea default secret");
+  const nativeSpinbutton = new HTMLInputElement({ type: "number", value: "native spinbutton value secret",
+    attributes: { role: "spinbutton", placeholder: "Amount" } });
+  const customSpinbutton = new Element("div", { attributes: { role: "spinbutton", "aria-valuenow": "314" } });
+  customSpinbutton.append("sensitive spinbutton value 314 secret");
+  customSpinbutton.append(paragraph("custom spinbutton value secret"));
+  const customSlider = new Element("div", { attributes: { role: "slider", "aria-valuenow": "77" } });
+  customSlider.append("sensitive slider value secret");
+  const customProgressbar = new Element("div", { attributes: { role: "progressbar", "aria-valuenow": "62" } });
+  customProgressbar.append("sensitive progressbar value secret");
+  customSpinbutton.append(nativeSpinbutton);
+  const overflowButton = new HTMLButtonElement({ style: { overflow: "hidden" } });
+  overflowButton.append("Overflow action");
+  const select = new HTMLSelectElement();
+  select.append("select option secret");
+  const nestedCombobox = new Element("div", { attributes: { role: "combobox" } });
+  const nestedInput = new HTMLInputElement({ value: "nested input value secret",
+    attributes: { role: "searchbox", placeholder: "Search" } });
+  const nestedTextarea = new HTMLTextAreaElement({ value: "nested textarea value secret",
+    attributes: { role: "textbox", placeholder: "Nested notes" } });
+  const nestedSelect = new HTMLSelectElement({ value: "nested select value secret",
+    options: [{ value: "basic", text: "Basic" }, { value: "advanced", text: "Advanced" }],
+    attributes: { "aria-label": "Nested mode" } });
+  nestedCombobox.append(nestedInput);
+  nestedCombobox.append(nestedTextarea);
+  nestedCombobox.append(nestedSelect);
+  nestedCombobox.append(paragraph("nested combobox body draft"));
+  const script = new Element("script"); script.append("script secret");
+  const style = new Element("style"); style.append("style secret");
+  const template = new Element("template"); template.append("template secret");
+  const hiddenSpan = new Element("span", { style: { visibility: "hidden" } }); hiddenSpan.append("invisible descendant");
+  const mixedParagraph = paragraph("visible paragraph"); mixedParagraph.append(hiddenSpan);
+  const transparentParagraph = paragraph("transparent color secret", { style: { color: "rgba(0, 0, 0, 0)" } });
+  const transparentParent = new Element("div", { style: { color: "transparent" } });
+  const inheritedTransparent = paragraph("inherited transparent secret");
+  const opaqueOverride = new Element("span", { style: { color: "rgb(0, 0, 0)" } });
+  opaqueOverride.append("visible opaque child text");
+  const mixedColorParagraph = paragraph("");
+  mixedColorParagraph.append(inheritedTransparent);
+  mixedColorParagraph.append(opaqueOverride);
+  transparentParent.append(mixedColorParagraph);
+  const heading = paragraph("Visible title", { tag: "h1" });
+  const list = new Element("ul"); list.append(paragraph("Visible list entry", { tag: "li" }));
+  const table = new Element("table");
+  const row = new Element("tr"); row.append(paragraph("Visible table cell", { tag: "td" })); table.append(row);
+  const longParagraph = paragraph("L".repeat(500));
+  const overflowParent = new Element("div", { style: { overflow: "hidden" },
+    rect: { left: 0, top: 0, width: 100, height: 100 } });
+  overflowParent.append(paragraph("visible inside overflow container", { rect: { left: 10, top: 10, width: 60, height: 20 } }));
+  overflowParent.append(paragraph("fully overflow clipped secret", { rect: { left: 120, top: 10, width: 50, height: 20 } }));
+  overflowParent.append(paragraph("partly overflow clipped secret", { rect: { left: 80, top: 10, width: 40, height: 20 } }));
+  const clipRect = paragraph("clip rect secret", { style: { clip: "rect(0px, 0px, 0px, 0px)" } });
+  const clipPath = paragraph("clip path secret", { style: { clipPath: "inset(100%)" } });
+  const viewportOutside = paragraph("viewport outside secret", { rect: { left: 1010, top: 30, width: 40, height: 20 } });
+  const viewportPartlyOutside = paragraph("viewport partly outside secret", { rect: { left: 990, top: 30, width: 30, height: 20 } });
+  const viewportEdge = paragraph("visible at viewport edge", { rect: { left: 980, top: 30, width: 20, height: 20 } });
+  const offscreenLink = new HTMLAnchorElement({ attributes: { "aria-label": "offscreen aria label secret" },
+    rect: { left: 1050, top: 40, width: 100, height: 20 } });
+  offscreenLink.append("offscreen link text secret");
+  const offscreenButton = new HTMLButtonElement({ attributes: { title: "offscreen title secret" },
+    rect: { left: 1050, top: 70, width: 100, height: 20 } });
+  offscreenButton.append("offscreen button text secret");
+  const offscreenInput = new HTMLInputElement({ value: "offscreen form value secret",
+    attributes: { role: "textbox", placeholder: "offscreen placeholder secret" },
+    rect: { left: 1050, top: 100, width: 100, height: 20 } });
+  const offscreenAltControl = new Element("div", { attributes: { role: "button", alt: "offscreen alt secret" },
+    rect: { left: 1050, top: 130, width: 100, height: 20 } });
+  const manyParagraphs = Array.from({ length: 45 }, (_, index) => paragraph(`entry-${index}`));
+
+  const dom = makeDOMAgent([heading, mixedParagraph, transparentParagraph, transparentParent, list, table, editable,
+    hiddenParent, ariaHiddenParent, ariaTextbox, ariaSearchbox, ariaCombobox, button, ariaButton, input, textarea,
+    customSpinbutton, customSlider, customProgressbar,
+    overflowButton, select, nestedCombobox, offscreenLink, offscreenButton, offscreenInput, offscreenAltControl,
+    script, style, template, longParagraph, overflowParent, clipRect, clipPath,
+    viewportOutside, viewportPartlyOutside, viewportEdge, ...manyParagraphs]);
+  const result = await dom.getListener()({ command: "snapshot", max_items: 100, include_content: true });
+  const text = result.content.map(item => item.text).join("\n");
+  const serialized = JSON.stringify(result);
+  assert.match(text, /Visible title/);
+  assert.match(text, /visible paragraph/);
+  assert.match(text, /Visible list entry/);
+  assert.match(text, /Visible table cell/);
+  assert.match(text, /visible inside overflow container/);
+  assert.match(text, /visible opaque child text/);
+  assert.match(text, /visible at viewport edge/);
+  for (const secret of ["private draft", "ARIA textbox draft", "ARIA searchbox draft", "ARIA combobox draft", "nested search draft",
+    "hidden ancestor", "aria hidden", "button draft", "form value", "textarea default", "live textarea", "select option",
+    "nested input value", "nested textarea value", "nested select value", "nested combobox body draft",
+    "native spinbutton value", "sensitive spinbutton value", "custom spinbutton value",
+    "sensitive slider value", "sensitive progressbar value",
+    "offscreen aria label", "offscreen link text", "offscreen title", "offscreen button text",
+    "offscreen placeholder", "offscreen form value", "offscreen alt",
+    "script secret", "style secret", "template secret", "invisible descendant", "fully overflow clipped", "partly overflow clipped",
+    "clip rect secret", "clip path secret", "viewport outside secret", "viewport partly outside secret",
+    "transparent color secret", "inherited transparent secret"]) {
+    assert.equal(text.includes(secret), false, `leaked ${secret}`);
+    assert.equal(serialized.includes(secret), false, `snapshot label leaked ${secret}`);
+  }
+  assert.equal(result.content.length, 40);
+  assert.equal(result.content_truncated, true);
+  assert.ok(result.content.every(item => item.text.length <= 400));
+  assert.ok(result.content.every(item => ["heading", "paragraph", "list_item", "table_cell"].includes(item.type)));
+  const buttonItem = result.items.find(item => item.tag === "button");
+  assert.equal(buttonItem?.text, "Save");
+  assert.equal(result.items.find(item => item.role === "button" && item.tag === "div")?.text, "Open");
+  const inputItem = result.items.find(item => item.tag === "input");
+  assert.equal(inputItem?.role, "textbox");
+  assert.equal(inputItem?.text, "Email");
+  const textareaItem = result.items.find(item => item.tag === "textarea");
+  assert.equal(textareaItem?.role, "textbox");
+  assert.equal(textareaItem?.text, "Message");
+  assert.equal(result.items.some(item => item.tag === "div" && item.role === "combobox"), false);
+  const nestedInputItem = result.items.find(item => item.tag === "input" && item.text === "Search");
+  assert.equal(nestedInputItem?.role, "searchbox");
+  assert.ok(nestedInputItem?.ref);
+  const nestedTextareaItem = result.items.find(item => item.tag === "textarea" && item.text === "Nested notes");
+  assert.ok(nestedTextareaItem?.ref);
+  const nestedSelectItem = result.items.find(item => item.tag === "select" && item.text === "Nested mode");
+  assert.ok(nestedSelectItem?.ref);
+  const nativeSpinbuttonItem = result.items.find(item => item.tag === "input" && item.text === "Amount");
+  assert.equal(nativeSpinbuttonItem?.role, "spinbutton");
+  assert.ok(nativeSpinbuttonItem?.ref);
+  const fillResult = await dom.getListener()({ command: "action", ref: inputItem.ref, action: "fill_text", text: "new input value" });
+  assert.equal(fillResult.delivered, true, JSON.stringify(fillResult));
+  assert.equal(fillResult.verified, true);
+  const nestedInputFill = await dom.getListener()({ command: "action", ref: nestedInputItem.ref, action: "fill_text", text: "new nested input" });
+  assert.equal(nestedInputFill.delivered, true, JSON.stringify(nestedInputFill));
+  assert.equal(nestedInputFill.verified, true);
+  const nestedTextareaFill = await dom.getListener()({ command: "action", ref: nestedTextareaItem.ref, action: "fill_text", text: "new nested notes" });
+  assert.equal(nestedTextareaFill.delivered, true, JSON.stringify(nestedTextareaFill));
+  assert.equal(nestedTextareaFill.verified, true);
+  const nestedSelectChange = await dom.getListener()({ command: "action", ref: nestedSelectItem.ref,
+    action: "select_option", text: "Advanced" });
+  assert.equal(nestedSelectChange.delivered, true, JSON.stringify(nestedSelectChange));
+  assert.equal(nestedSelectChange.verified, true);
+  const nativeSpinbuttonFill = await dom.getListener()({ command: "action", ref: nativeSpinbuttonItem.ref,
+    action: "fill_text", text: "42" });
+  assert.equal(nativeSpinbuttonFill.delivered, true, JSON.stringify(nativeSpinbuttonFill));
+  assert.equal(nativeSpinbuttonFill.verified, true);
+  const offscreenLinkItem = result.items.find(item => item.tag === "a" && item.text === "");
+  assert.ok(offscreenLinkItem?.ref);
+  const offscreenInputItem = result.items.find(item => item.tag === "input" && item.text === "");
+  assert.ok(offscreenInputItem?.ref);
+  const offscreenAltItem = result.items.find(item => item.tag === "div" && item.role === "button" && item.text === "");
+  assert.ok(offscreenAltItem?.ref);
+  const scrollLinkResult = await dom.getListener()({ command: "action", ref: offscreenLinkItem.ref, action: "scroll_into_view" });
+  assert.equal(scrollLinkResult.delivered, true);
+  assert.equal(scrollLinkResult.verified, true);
+  assert.equal(offscreenLink.scrolledIntoView, true);
+  const overflowButtonItem = result.items.find(item => item.tag === "button" && item.text === "");
+  assert.ok(overflowButtonItem?.ref);
+  const overflowClickResult = await dom.getListener()({ command: "action", ref: overflowButtonItem.ref, action: "click" });
+  assert.equal(overflowClickResult.delivered, true);
+  assert.equal(result.document_identity.origin, "https://example.test");
+
+  const textCapDOM = makeDOMAgent(Array.from({ length: 25 }, (_, index) => paragraph(`${index}:` + "x".repeat(500))));
+  const capped = await textCapDOM.getListener()({ command: "snapshot", max_items: 1, include_content: true });
+  assert.equal(capped.content_truncated, true);
+  assert.ok(capped.content.reduce((total, item) => total + item.text.length, 0) <= 6000);
+  assert.ok(capped.content.every(item => item.text.length <= 400));
+
+  const oversizedText = paragraph(" ".repeat(100000));
+  const pressured = makeDOMAgent([oversizedText, paragraph("after oversized whitespace"),
+    ...Array.from({ length: 10 }, () => paragraph(" ".repeat(6000)))]);
+  const pressuredResult = await pressured.getListener()({ command: "snapshot", max_items: 1, include_content: true });
+  assert.equal(pressuredResult.content_truncated, true);
+  assert.match(pressuredResult.content[0]?.text || "", /after oversized whitespace/);
+  const requestBudgetDOM = makeDOMAgent(Array.from({ length: 10 }, () => paragraph(" ".repeat(6000))));
+  const requestBudgetResult = await requestBudgetDOM.getListener()({ command: "snapshot", max_items: 1, include_content: true });
+  assert.equal(requestBudgetResult.content.length, 0);
+  assert.equal(requestBudgetResult.content_truncated, true);
+
+  const deepRoot = new Element("div");
+  let deepParent = deepRoot;
+  for (let depth = 0; depth < 1500; depth += 1) {
+    const child = new Element("div");
+    deepParent.append(child);
+    deepParent = child;
+  }
+  deepParent.append(paragraph("deep DOM content withheld"));
+  const deepResult = await makeDOMAgent([deepRoot]).getListener()({ command: "snapshot", max_items: 1, include_content: true });
+  assert.equal(deepResult.content.length, 0);
+  assert.equal(deepResult.content_truncated, true);
+  assert.equal(deepResult.truncated, true);
+  assert.equal(JSON.stringify(deepResult).includes("deep DOM content withheld"), false);
+
+  const legacy = await dom.getListener()({ command: "snapshot", max_items: 10 });
+  assert.equal(Object.hasOwn(legacy, "content"), false);
+  assert.equal(Object.hasOwn(legacy, "document_identity"), false);
+}
+
+async function testUnicodeTruncation() {
+  const itemBoundaries = makeDOMAgent([
+    paragraph("a".repeat(398) + "😀"),
+    paragraph("b".repeat(399) + "😀tail")
+  ]);
+  const itemResult = await itemBoundaries.getListener()({ command: "snapshot", max_items: 1, include_content: true });
+  assert.equal(itemResult.content[0].text.length, 400);
+  assert.ok(itemResult.content[0].text.endsWith("😀"));
+  assert.equal(itemResult.content[1].text.length, 399);
+  assert.equal(itemResult.content[1].text.endsWith("b"), true);
+  assert.equal(itemResult.content_truncated, true);
+
+  const totalBoundaryNodes = [
+    ...Array.from({ length: 14 }, () => paragraph("x".repeat(400))),
+    paragraph("z".repeat(399) + "😀"),
+    paragraph("😀")
+  ];
+  const totalBoundaries = makeDOMAgent(totalBoundaryNodes);
+  const totalResult = await totalBoundaries.getListener()({ command: "snapshot", max_items: 1, include_content: true });
+  assert.equal(totalResult.content.reduce((sum, item) => sum + item.text.length, 0), 5999);
+  assert.equal(totalResult.content.at(-1).text.length, 399);
+  assert.equal(totalResult.content.at(-1).text.endsWith("😀"), false);
+  assert.equal(totalResult.content_truncated, true);
+  const json = JSON.stringify({ item_boundary: itemResult.content, total_boundary: totalResult.content });
+  for (const value of [itemResult.content, totalResult.content].flatMap(items => items.map(item => item.text))) {
+    for (let index = 0; index < value.length; index += 1) {
+      const unit = value.charCodeAt(index);
+      if (unit >= 0xD800 && unit <= 0xDBFF) {
+        assert.ok(index + 1 < value.length);
+        const low = value.charCodeAt(index + 1);
+        assert.ok(low >= 0xDC00 && low <= 0xDFFF);
+        index += 1;
+      } else assert.ok(unit < 0xDC00 || unit > 0xDFFF);
+    }
+  }
+  return json;
+}
+
+async function testSnapshotRefsRemainStableAcrossScanBudget() {
+  const paddedButtons = Array.from({ length: 4 }, () => {
+    const button = new HTMLButtonElement();
+    button.append("A".repeat(240) + " ".repeat(7952));
+    return button;
+  });
+  const target = new HTMLButtonElement();
+  const targetText = target.append("Target" + " ".repeat(8186));
+  const dom = makeDOMAgent([...paddedButtons, target]);
+  const snapshot = await dom.getListener()({ command: "snapshot", max_items: 100 });
+  const targetItem = snapshot.items.find(item => item.text === "Target");
+  assert.ok(targetItem?.ref, "the bounded target should retain an actionable ref");
+
+  const unchanged = await dom.getListener()({ command: "action", ref: targetItem.ref, action: "click" });
+  assert.equal(unchanged.delivered, true, JSON.stringify(unchanged));
+
+  targetText.nodeValue = "Changed" + " ".repeat(8185);
+  const changed = await dom.getListener()({ command: "action", ref: targetItem.ref, action: "click" });
+  assert.equal(changed.delivered, false);
+  assert.match(changed.message, /target changed/);
+}
+
+async function testSnapshotStopsBeforeUnrefableControl() {
+  const buttons = Array.from({ length: 7 }, () => {
+    const button = new HTMLButtonElement();
+    button.append(" ".repeat(10000));
+    return button;
+  });
+  const dom = makeDOMAgent(buttons);
+  const result = await dom.getListener()({ command: "snapshot", max_items: 100 });
+  assert.equal(result.items.length, 6);
+  assert.ok(result.items.every(item => typeof item.ref === "string"));
+  assert.equal(result.truncated, true);
+}
+
+function createBackgroundFixture({ authorized = true, navigateAt = null } = {}) {
+  let runtimeListener;
+  let nativeMessageListener;
+  let scriptRuns = 0;
+  const sitePattern = "https://example.test/*";
+  const tab = { id: 7, url: "https://example.test/page", title: "Example" };
+  let pageIdentity = { token: "document-a-fixture-token", origin: "https://example.test" };
+  let port;
+  const permissions = {
+    contains: async query => {
+      if (query.permissions) return query.permissions.includes("nativeMessaging");
+      if (query.origins) return authorized && query.origins.includes(sitePattern);
+      return false;
+    }
+  };
+  const runtime = {
+    onMessage: { addListener: listener => { runtimeListener = listener; } },
+    onStartup: { addListener() {} }, onInstalled: { addListener() {} },
+    connectNative() {
+      const onMessageListeners = [];
+      port = {
+        onMessage: { addListener: listener => onMessageListeners.push(listener) },
+        onDisconnect: { addListener() {} },
+        responses: [],
+        postMessage(message) {
+          if (message.type === "hello") {
+            queueMicrotask(() => onMessageListeners.forEach(listener => listener({ type: "ready", browser: "chrome" })));
+          } else {
+            this.responses.push(message);
+            this.resolveResponse?.(message);
+          }
+        }
+      };
+      nativeMessageListener = onMessageListeners;
+      return port;
+    }
+  };
+  const tabs = {
+    async get() { return { ...tab }; },
+    async sendMessage(_tabID, message) {
+      if (message.command === "snapshot") {
+        if (navigateAt === "snapshot") tab.url = "https://outside.test/login";
+        return { items: [], truncated: false, ...(message.include_content ? {
+          content: [{ type: "paragraph", text: "safe visible body" }], content_truncated: false,
+          document_identity: { ...pageIdentity }
+        } : {}) };
+      }
+      if (message.command === "identity") return { ...pageIdentity };
+      throw new Error("unexpected message");
+    }
+  };
+  const scripting = {
+    async executeScript() {
+      scriptRuns += 1;
+      if (navigateAt === "injection") {
+        tab.url = "https://outside.test/login";
+        pageIdentity = { token: "document-b-fixture-token", origin: "https://outside.test" };
+      }
+      return [];
+    }
+  };
+  const context = { browser: { runtime, permissions, tabs, scripting }, MACCONTROL_BROWSER: "chrome", URL, Promise, Map, Set, String, Number,
+    Boolean, Object, Array, Math, RegExp, setTimeout, clearTimeout };
+  vm.runInNewContext(backgroundSource, context, { filename: "background-core.js" });
+
+  return {
+    async connect() { await runtimeListener({ kind: "maccontrol-connect" }); },
+    async request(message) {
+      return await new Promise((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new Error("native fixture request timed out")), 1000);
+        port.resolveResponse = response => { clearTimeout(timeout); port.resolveResponse = null; resolve(response); };
+        nativeMessageListener[0]({ request_id: "fixture-request", ...message });
+      });
+    },
+    get scriptRuns() { return scriptRuns; }
+  };
+}
+
+async function testAuthorizationAndNavigation() {
+  const denied = createBackgroundFixture({ authorized: false });
+  await denied.connect();
+  const deniedResult = await denied.request({ command: "snapshot", tab_id: 7, include_content: true });
+  assert.equal(Object.hasOwn(deniedResult, "content"), false);
+  assert.equal(deniedResult.user_action_required, true);
+  assert.equal(denied.scriptRuns, 0);
+
+  const allowed = createBackgroundFixture();
+  await allowed.connect();
+  const allowedResult = await allowed.request({ command: "snapshot", tab_id: 7, include_content: true });
+  assert.deepEqual(JSON.parse(JSON.stringify(allowedResult.content)), [{ type: "paragraph", text: "safe visible body" }]);
+  assert.equal(Object.hasOwn(allowedResult, "document_identity"), false);
+  assert.equal(allowed.scriptRuns, 1);
+
+  const legacy = createBackgroundFixture();
+  await legacy.connect();
+  const legacyResult = await legacy.request({ command: "snapshot", tab_id: 7 });
+  assert.equal(Object.hasOwn(legacyResult, "content"), false);
+
+  for (const navigateAt of ["injection", "snapshot"]) {
+    const racing = createBackgroundFixture({ navigateAt });
+    await racing.connect();
+    const racingResult = await racing.request({ command: "snapshot", tab_id: 7, include_content: true });
+    assert.equal(Object.hasOwn(racingResult, "content"), false, `${navigateAt} navigation leaked content`);
+    assert.equal(racingResult.user_action_required, true);
+  }
+}
+
+(async () => {
+  await testDOMContentBoundaries();
+  const unicodeJSON = await testUnicodeTruncation();
+  await testSnapshotRefsRemainStableAcrossScanBudget();
+  await testSnapshotStopsBeforeUnrefableControl();
+  await testAuthorizationAndNavigation();
+  process.stdout.write(process.argv.includes("--emit-json") ? `${unicodeJSON}\n` : "browser content fixture passed\n");
+})().catch(error => {
+  process.stderr.write(`${error.stack || error}\n`);
+  process.exitCode = 1;
+});
