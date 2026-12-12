@@ -520,6 +520,7 @@ class LocalVisionOCR:
     _ERROR_CODES = {
         "invalid_image": "local_vision_ocr_invalid_image",
         "invalid_crop": "local_vision_ocr_invalid_crop",
+        "invalid_observation": "local_vision_ocr_result_invalid",
         "recognition_failed": "local_vision_ocr_recognition_failed",
         "result_encoding_failed": "local_vision_ocr_result_encoding_failed",
     }
@@ -644,40 +645,36 @@ class LocalVisionOCR:
                 or isinstance(height, bool) or not isinstance(height, int)):
             raise VisualRouteError("visual_ocr_image_dimensions_mismatch")
 
-        confidence_buckets = {"high", "medium", "low", "none", "unavailable"}
-        diagnostic_statuses = {"ok", "unavailable"}
-        sanitized: dict[str, Any] = {"image_width": width, "image_height": height}
-        for roi_name in ("roi_1", "roi_2"):
-            raw_roi = payload.get(roi_name)
-            if not isinstance(raw_roi, dict):
+        def read_observations(name: str) -> list[dict[str, Any]]:
+            raw_pass = payload.get(name)
+            raw_observations = raw_pass.get("observations") if isinstance(raw_pass, dict) else None
+            if not isinstance(raw_observations, list) or len(raw_observations) > 500:
                 raise VisualRouteError("local_vision_ocr_result_invalid")
-            safe_roi: dict[str, Any] = {}
-            for language in ("english", "traditional_chinese", "simplified_chinese"):
-                raw_summary = raw_roi.get(language)
-                if not isinstance(raw_summary, dict):
+            observations: list[dict[str, Any]] = []
+            for raw in raw_observations:
+                if (not isinstance(raw, dict) or not isinstance(raw.get("text"), str)
+                        or not raw["text"] or len(raw["text"]) > 300):
                     raise VisualRouteError("local_vision_ocr_result_invalid")
-                status = raw_summary.get("status")
-                count = raw_summary.get("candidate_count")
-                confidence = raw_summary.get("confidence_bucket")
-                if (not isinstance(status, str) or status not in diagnostic_statuses
-                        or isinstance(count, bool)
-                        or not isinstance(count, int) or count > 500
-                        or not isinstance(confidence, str)
-                        or confidence not in confidence_buckets):
+                observation = {key: raw.get(key) for key in
+                               ("text", "confidence", "x", "y", "width", "height")}
+                if visual_observation_bounds(observation) is None:
                     raise VisualRouteError("local_vision_ocr_result_invalid")
-                if status == "ok":
-                    valid_pair = (0 <= count <= 500 and
-                                  ((count == 0 and confidence == "none") or
-                                   (count > 0 and confidence in {"high", "medium", "low"})))
-                else:
-                    valid_pair = count == -1 and confidence == "unavailable"
-                if not valid_pair:
-                    raise VisualRouteError("local_vision_ocr_result_invalid")
-                safe_roi[language] = {
-                    "status": status, "candidate_count": count,
-                    "confidence_bucket": confidence,
-                }
-            sanitized[roi_name] = safe_roi
+                observations.append(observation)
+            return observations
+
+        full_frame = read_observations("full_frame")
+        roi_passes = [read_observations("roi_1"), read_observations("roi_2")]
+        labels = APPS["wechat"]["labels"]
+        roi_names = ("roi_1", "roi_2")
+        roi_summaries = {
+            name: summarize_wechat_diagnostic_observations(observations, labels)
+            for name, observations in zip(roi_names, roi_passes)
+        }
+        primary_summary = summarize_wechat_diagnostic_observations(full_frame, labels)
+        roi_geometry_agreement = wechat_diagnostic_geometry_agreement(
+            roi_passes[0], roi_passes[1], labels)
+        route_status, failure_detail = wechat_diagnostic_route_verdict(
+            full_frame, roi_passes, labels)
 
         raw_quality = payload.get("image_quality")
         if not isinstance(raw_quality, dict):
@@ -697,10 +694,24 @@ class LocalVisionOCR:
         elif (quality_status != "unavailable" or brightness != "unavailable"
               or contrast != "unavailable" or clipping != "unavailable"):
             raise VisualRouteError("local_vision_ocr_result_invalid")
+        sanitized: dict[str, Any] = {
+            "image_width": width,
+            "image_height": height,
+            "full_frame": primary_summary,
+            "roi_1": roi_summaries["roi_1"],
+            "roi_2": roi_summaries["roi_2"],
+            "roi_geometry_agreement": roi_geometry_agreement,
+            "route_status": route_status,
+        }
         sanitized["image_quality"] = {
             "status": quality_status, "brightness_bucket": brightness,
             "contrast_bucket": contrast, "clipping_bucket": clipping,
         }
+        if failure_detail is not None:
+            detail = visual_failure_detail(failure_detail.get("stage"), failure_detail.get("cause"))
+            if detail is None:
+                raise VisualRouteError("local_vision_ocr_result_invalid")
+            sanitized["failure_detail"] = detail
         return sanitized
 
     def grayscale_crop(self, image_data: bytes, region: dict[str, Any],
@@ -1030,6 +1041,78 @@ def visual_field_is_empty(observations: list[dict[str, Any]], field: dict[str, A
     return True
 
 
+def summarize_wechat_diagnostic_observations(
+        observations: list[dict[str, Any]], labels: tuple[str, ...]) -> dict[str, str]:
+    normalized_labels = {normalize_visual_text(label) for label in labels if normalize_visual_text(label)}
+    candidates = [item for item in observations if is_exact_visual_label(item, normalized_labels)]
+    if len(candidates) == 0:
+        candidate_status = "zero"
+        confidence_status = "not_applicable"
+        empty_status = "not_evaluated"
+    elif len(candidates) > 1:
+        candidate_status = "multiple"
+        confidence_status = "multiple_candidates"
+        empty_status = "not_evaluated"
+    else:
+        candidate_status = "one"
+        confidence_status = ("meets_threshold" if float(candidates[0]["confidence"])
+                             >= VISUAL_LABEL_MIN_CONFIDENCE else "below_threshold")
+        try:
+            field = visual_field_region(observations, labels)
+        except VisualRouteError:
+            empty_status = "unproven"
+        else:
+            empty_status = "proven_empty" if visual_field_is_empty(observations, field) else "unproven"
+    return {
+        "exact_search_candidate_status": candidate_status,
+        "confidence_status": confidence_status,
+        "empty_field_status": empty_status,
+    }
+
+
+def wechat_diagnostic_geometry_agreement(
+        first_observations: list[dict[str, Any]], second_observations: list[dict[str, Any]],
+        labels: tuple[str, ...]) -> str:
+    normalized_labels = {normalize_visual_text(label) for label in labels if normalize_visual_text(label)}
+    first = [item for item in first_observations if is_exact_visual_label(item, normalized_labels)]
+    second = [item for item in second_observations if is_exact_visual_label(item, normalized_labels)]
+    if len(first) != 1 or len(second) != 1:
+        return "not_assessable"
+    return "matched" if visual_label_geometry_agrees(first[0], second[0]) else "disagrees"
+
+
+def wechat_diagnostic_route_verdict(
+        primary_observations: list[dict[str, Any]],
+        fallback_passes: list[list[dict[str, Any]]],
+        labels: tuple[str, ...]) -> tuple[str, dict[str, str] | None]:
+    """Apply the same exact-label, confidence, geometry, and positive-empty gates as input routing."""
+    normalized_labels = {normalize_visual_text(label) for label in labels if normalize_visual_text(label)}
+    primary = [item for item in primary_observations if is_exact_visual_label(item, normalized_labels)]
+    if len(primary) > 1:
+        return "rejected", visual_failure_detail(
+            "wechat_full_frame_consistency", "candidate_count_multiple")
+
+    if primary and float(primary[0]["confidence"]) >= VISUAL_LABEL_MIN_CONFIDENCE:
+        try:
+            field = visual_field_region(primary_observations, labels)
+        except VisualRouteError as error:
+            cause = ("full_frame_unexpected" if str(error) == "visual_search_label_outside_expected_header"
+                     else "candidate_low_confidence" if str(error) == "visual_search_label_low_confidence"
+                     else "observation_invalid")
+            return "rejected", visual_failure_detail("wechat_full_frame_consistency", cause)
+        if not visual_field_is_empty(primary_observations, field):
+            return "rejected", visual_failure_detail("visual_field_empty_check", "field_empty_unproven")
+        return "primary_candidate_eligible", None
+
+    try:
+        verified_wechat_search_fallback(primary_observations, fallback_passes, labels)
+    except VisualRouteError as error:
+        if error.failure_detail is not None:
+            return "rejected", error.failure_detail
+        return "rejected", visual_failure_detail("wechat_roi_agreement", "observation_invalid")
+    return "roi_fallback_eligible", None
+
+
 def visual_field_matches_text(observations: list[dict[str, Any]], field: dict[str, Any], expected: str) -> bool:
     normalized = normalize_visual_text(expected)
     if not normalized:
@@ -1069,9 +1152,10 @@ def crop_pixel_dimensions(field: dict[str, Any], surface: dict[str, Any]) -> tup
     return left, top, max(0, right - left), max(0, bottom - top)
 
 
-def visual_focus_caret_visible(before: tuple[int, int, bytes], after: tuple[int, int, bytes],
-                               field: dict[str, Any], surface: dict[str, Any],
-                               focus_point: tuple[float, float]) -> bool:
+def visual_focus_caret_pixel_delta_candidate(before: tuple[int, int, bytes], after: tuple[int, int, bytes],
+                                             field: dict[str, Any], surface: dict[str, Any],
+                                             focus_point: tuple[float, float]) -> bool:
+    """Detect a caret-like pixel change; this is only a candidate signal, never focus proof."""
     left, top, width, height = crop_pixel_dimensions(field, surface)
     if (before[:2] != (width, height) or after[:2] != (width, height)
             or len(before[2]) != width * height or len(after[2]) != width * height
@@ -1095,6 +1179,14 @@ def visual_focus_caret_visible(before: tuple[int, int, bytes], after: tuple[int,
         longest = max(longest, current)
         previous = row
     return longest >= max(4, math.ceil(height * 0.28))
+
+
+def classify_visual_focus_evidence(caret_pixel_candidate: bool, *,
+                                  independent_indicator_verified: bool = False) -> str:
+    """Only an independently verified visual indicator can prove focus; caret pixels cannot."""
+    if independent_indicator_verified:
+        return "verified"
+    return "caret_pixel_candidate_only" if caret_pixel_candidate else "no_supported_signal"
 
 
 def visual_focus_caret_candidate_visible(pixels: tuple[int, int, bytes], field: dict[str, Any],
@@ -1879,14 +1971,20 @@ def run_visual_route(mcp: MCPClient, args: argparse.Namespace, app: dict[str, An
             result["statuses"]["click"] = point("unverified", reason="visual_click_or_empty_state_not_confirmed", count=1)
             result["statuses"]["type"] = point("not_tested", reason="visual_click_or_empty_state_not_confirmed")
             return stop("visual_click_or_empty_state_not_confirmed")
-        if not visual_focus_caret_visible(before_focus_pixels, clicked_focus_pixels,
-                                          field, clicked_surface, initial_focus_point):
-            reason = "visual_focus_caret_not_observed_in_search_region"
+        caret_candidate = visual_focus_caret_pixel_delta_candidate(
+            before_focus_pixels, clicked_focus_pixels, field, clicked_surface, initial_focus_point)
+        focus_proof_status = classify_visual_focus_evidence(caret_candidate)
+        result["visual_evidence"]["caret_pixel_delta_candidate"] = caret_candidate
+        result["visual_evidence"]["focus_proven"] = focus_proof_status == "verified"
+        result["visual_evidence"]["focus_proof_status"] = focus_proof_status
+        reason = ("visual_focus_not_proven_by_caret_pixels" if caret_candidate
+                  else "visual_focus_caret_not_observed_in_search_region")
+        if focus_proof_status != "verified":
             result["statuses"]["click"] = point("unverified", reason=reason, count=1)
             result["statuses"]["type"] = point("not_tested", reason=reason)
+            # A single caret-shaped pixel difference can also come from blinking in an
+            # unfocused control. No independent pure-visual focus proof is implemented.
             return stop(reason)
-        result["statuses"]["click"] = point("verified", reason="focus_caret_visible_in_search_region", count=1)
-        result["visual_evidence"]["focus_verified_before_type"] = True
 
         marker_alphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
         marker = "M" + "".join(secrets.choice(marker_alphabet) for _ in range(6))
@@ -1940,11 +2038,16 @@ def run_visual_route(mcp: MCPClient, args: argparse.Namespace, app: dict[str, An
             result["statuses"]["cleanup"] = point("unverified", reason="visual_marker_not_confirmed_after_cleanup_click", count=1)
             return stop("visual_marker_not_confirmed_after_cleanup_click", manual_cleanup=True)
         select_focus_pixels = ocr_engine.grayscale_crop(select_image, field["region"], select_surface)
-        if not visual_focus_caret_visible(typed_focus_pixels, select_focus_pixels,
-                                          field, select_surface, cleanup_focus_point):
-            result["statuses"]["cleanup"] = point("unverified", reason="visual_cleanup_focus_not_observed", count=1)
-            return stop("visual_cleanup_focus_not_observed", manual_cleanup=True)
-        result["visual_evidence"]["focus_verified_before_cleanup"] = True
+        cleanup_caret_candidate = visual_focus_caret_pixel_delta_candidate(
+            typed_focus_pixels, select_focus_pixels, field, select_surface, cleanup_focus_point)
+        cleanup_focus_proof_status = classify_visual_focus_evidence(cleanup_caret_candidate)
+        result["visual_evidence"]["cleanup_focus_proven"] = cleanup_focus_proof_status == "verified"
+        result["visual_evidence"]["cleanup_focus_proof_status"] = cleanup_focus_proof_status
+        if cleanup_focus_proof_status != "verified":
+            reason = ("visual_cleanup_focus_not_proven_by_caret_pixels" if cleanup_caret_candidate
+                      else "visual_cleanup_focus_not_observed")
+            result["statuses"]["cleanup"] = point("unverified", reason=reason, count=1)
+            return stop(reason, manual_cleanup=True)
 
         select_all_result, select_all_error, select_all_surface, select_all_observations, select_all_image = read_followup(
             "key", select_surface, key="a", modifiers=["cmd"])
@@ -2580,7 +2683,7 @@ def create_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--diagnose-focus", action="store_true",
                         help="after one visual click, sample bounded caret-like pixels and stop before typing")
     parser.add_argument("--diagnose-wechat-ocr", action="store_true",
-                        help="read one verified WeChat screenshot and report sanitized OCR/quality buckets without input")
+                        help="read one WeChat screenshot and report exact-label, ROI, empty-field, and quality gates without input")
     parser.add_argument("--window-state", required=True,
                         choices=("visible", "covered-same-space", "stage-manager-thumbnail", "other-space"),
                         help="operator-reported state; this harness never changes Spaces or window placement")
