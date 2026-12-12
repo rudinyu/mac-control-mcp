@@ -396,6 +396,32 @@ A menu bar item from `mac_find` with `scope` `menubar` can be pressed without op
 {"ref": "h5r1zb.4", "action": "set_value", "value": "Meeting notes", "app": "TextEdit"}
 ```
 
+### `mac_ax_select_text`
+
+Select one exact occurrence in an editable native text field, or place a caret immediately before or after it. This changes only the field's selection; it does not type, set the field value, or move focus.
+
+| Parameter | Type | Notes |
+| --- | --- | --- |
+| `app` | string, required | Running app that owns the ref. |
+| `ref` | string, required | Current text-field ref from `mac_ui_tree`, `mac_find`, or `mac_wait`. |
+| `expected_full_text` | string, required | Exact full `AXValue` observed for the field; maximum 100,000 UTF-16 units. |
+| `target` | string, required | Non-empty literal occurrence; maximum 2,000 UTF-16 units. |
+| `prefix`, `suffix` | string | Optional exact context immediately before or after `target`; each up to 2,000 UTF-16 units. |
+| `placement` | `select`, `before`, or `after` | Select the target, or set a zero-length range at either edge. Default `select`. |
+
+Matching is literal and does not normalize composed and decomposed Unicode. When the target repeats, provide enough immediate prefix or suffix context to leave exactly one match. The resolver rejects missing, ambiguous, stale, and composed-character-splitting ranges. It caps matching at 10,000,000 UTF-16 comparison units; a large field with long match/context strings can be refused with `INVALID_ARGS`.
+
+The ref must still identify the same enabled editable text field in the named process. The field must already be the app's focused AX element, be non-password, expose settable `AXValue` and `AXSelectedTextRange`, and still have exactly `expected_full_text`. The tool checks those conditions just before setting the UTF-16 range, then independently reads back the range and checks the field state again. It never returns or logs the field value, target, or context.
+
+```json
+{"app":"TextEdit","ref":"k3f9q2.12","expected_full_text":"Draft: keep this. Replace this. Done.","target":"this","prefix":"Replace ","placement":"select"}
+{"app":"TextEdit","ref":"k3f9q2.12","expected_full_text":"Draft: keep this. Replace this. Done.","target":"this","prefix":"Replace ","placement":"after"}
+```
+
+On success, `delivered` means AX accepted the range, and `verified` means the independent read-back matched while the original field text, ref, process, focus, and password status still matched. `range_utf16` contains only the range location and length. If the set succeeded but read-back or a post-check fails, the error reports `OUTCOME_UNKNOWN` with `delivered: true`; inspect the field before retrying.
+
+Accessibility has no atomic compare-and-set for `AXValue` and `AXSelectedTextRange`. A user or app can still change the field in the small interval between the final pre-set read and AX's setter. The post-check catches observable changes, but this operation cannot guarantee an atomic selection against that race.
+
 ### `mac_curtain_status`
 
 Reports the local Screen Curtain: `state`, `native_screen_locked`, `display_count`, and a `message` that says why agents are paused, if they are. It takes no parameters and changes nothing.
@@ -407,7 +433,7 @@ The Screen Curtain is a black cover that MacControl.app puts over every display,
 | `state` | What agents can do |
 | --- | --- |
 | `off` | Everything, as without a curtain |
-| `active` | Read and act through Accessibility: `mac_ui_tree`, `mac_find`, `mac_wait`, `mac_ax_action`, and `mac_window` `list`. `mac_screenshot` without `app` shows the desktop beneath the curtain, and `mac_type_text` and `mac_key` work with `background`. Recording, mouse, scroll, other keyboard input, and window changes fail with `ACTION_UNSUPPORTED` |
+| `active` | Read and act through Accessibility: `mac_ui_tree`, `mac_find`, `mac_wait`, `mac_ax_action`, `mac_ax_select_text`, and `mac_window` `list`. `mac_screenshot` without `app` shows the desktop beneath the curtain, and `mac_type_text` and `mac_key` work with `background`. Recording, mouse, scroll, other keyboard input, and window changes fail with `ACTION_UNSUPPORTED` |
 | `preparing`, `releasing` | Nothing but `mac_status` and `mac_curtain_status`, while the curtain is being put up or taken down. Other tools fail with `SETUP_PROBLEM` |
 | `fault` | The same, until the person at the Mac presses the shortcut again. This also covers a curtain the server cannot confirm: MacControl.app has stopped updating it, its panels do not cover every display, or panels still show while the curtain is recorded as off |
 

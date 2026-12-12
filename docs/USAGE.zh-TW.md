@@ -396,6 +396,32 @@ App 停止回應時（例如忙碌或當掉），讀取會在那裡停止，不�
 {"ref": "h5r1zb.4", "action": "set_value", "value": "Meeting notes", "app": "TextEdit"}
 ```
 
+### `mac_ax_select_text`
+
+在可編輯的原生文字欄位選取一處精確文字，或把插入點放在它前面或後面。這只會改變欄位的選取範圍；不會輸入文字、設定欄位值或移動焦點。
+
+| 參數 | 型別 | 說明 |
+| --- | --- | --- |
+| `app` | 字串，必填 | 擁有 ref 的執行中 App。 |
+| `ref` | 字串，必填 | 來自 `mac_ui_tree`、`mac_find` 或 `mac_wait` 的目前文字欄位 ref。 |
+| `expected_full_text` | 字串，必填 | 欄位當時完整的 `AXValue`；最多 100,000 個 UTF-16 單位。 |
+| `target` | 字串，必填 | 非空的精確文字；最多 2,000 個 UTF-16 單位。 |
+| `prefix`、`suffix` | 字串 | `target` 前或後緊鄰的可選精確上下文；各最多 2,000 個 UTF-16 單位。 |
+| `placement` | `select`、`before` 或 `after` | 選取 target，或在其中一端設定長度為零的範圍。預設 `select`。 |
+
+比對會逐 UTF-16 單位進行，不會把組合字和分解字正規化。target 重複時，提供足夠的緊鄰前後文，讓比對只剩一處。找不到、仍有歧義、原文已過期或會切開組合字的範圍都會被拒絕。比對最多使用 10,000,000 個 UTF-16 比較單位；欄位很長且 target 或上下文也很長時，可能會以 `INVALID_ARGS` 拒絕。
+
+ref 必須仍指向指定程序中同一個啟用中的可編輯文字欄位。該欄位必須已是 App 的焦點 AX 元素、不是密碼欄位、提供可設定的 `AXValue` 和 `AXSelectedTextRange`，而且目前內容必須完全等於 `expected_full_text`。工具會在設定 UTF-16 範圍前檢查這些條件，接著獨立讀回範圍並再次檢查欄位狀態。欄位原文、target 和上下文都不會回傳或寫入 log。
+
+```json
+{"app":"TextEdit","ref":"k3f9q2.12","expected_full_text":"草稿：保留這句。替換這句。完成。","target":"這句","prefix":"替換","placement":"select"}
+{"app":"TextEdit","ref":"k3f9q2.12","expected_full_text":"草稿：保留這句。替換這句。完成。","target":"這句","prefix":"替換","placement":"after"}
+```
+
+成功時，`delivered` 表示 AX 接受了範圍，`verified` 表示獨立讀回符合，而且原文、ref、程序、焦點和密碼狀態仍符合預期。`range_utf16` 只包含範圍位置與長度。若設定成功但讀回或後續檢查失敗，錯誤會回報 `OUTCOME_UNKNOWN` 和 `delivered: true`；重試前先檢查欄位。
+
+Accessibility 沒有能同時比對 `AXValue` 並設定 `AXSelectedTextRange` 的原子操作。使用者或 App 仍可能在最後一次寫入前檢查和 AX setter 之間改變欄位。後續檢查會發現可觀察到的變化，但此操作無法保證選取範圍不受這段競態影響。
+
 ### `mac_curtain_status`
 
 回報本機螢幕簾幕：`state`、`native_screen_locked`、`display_count`，以及說明代理為何暫停的 `message`（若有暫停）。沒有參數，也不會改變任何東西。
@@ -407,7 +433,7 @@ App 停止回應時（例如忙碌或當掉），讀取會在那裡停止，不�
 | `state` | 代理能做什麼 |
 | --- | --- |
 | `off` | 全部，和沒有簾幕時相同 |
-| `active` | 透過輔助使用讀取及操作：`mac_ui_tree`、`mac_find`、`mac_wait`、`mac_ax_action`，以及 `mac_window` 的 `list`。不帶 `app` 的 `mac_screenshot` 會顯示簾幕底下的桌面，`mac_type_text` 和 `mac_key` 可加 `background` 使用。錄影、滑鼠、捲動、其他鍵盤輸入和變更視窗會以 `ACTION_UNSUPPORTED` 失敗 |
+| `active` | 透過輔助使用讀取及操作：`mac_ui_tree`、`mac_find`、`mac_wait`、`mac_ax_action`、`mac_ax_select_text`，以及 `mac_window` 的 `list`。不帶 `app` 的 `mac_screenshot` 會顯示簾幕底下的桌面，`mac_type_text` 和 `mac_key` 可加 `background` 使用。錄影、滑鼠、捲動、其他鍵盤輸入和變更視窗會以 `ACTION_UNSUPPORTED` 失敗 |
 | `preparing`、`releasing` | 簾幕正在蓋上或移除，只能用 `mac_status` 和 `mac_curtain_status`，其他工具以 `SETUP_PROBLEM` 失敗 |
 | `fault` | 同上，直到在 Mac 前的人再按一次快捷鍵。伺服器無法確認簾幕時也是這個狀態：MacControl.app 停止更新狀態、遮罩沒有蓋住每部顯示器，或記錄為關閉時仍有遮罩 |
 

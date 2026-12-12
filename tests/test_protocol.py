@@ -135,7 +135,7 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertEqual(
             {tool["name"] for tool in listed},
             {
-                "mac_status", "mac_diagnostics", "mac_curtain_status", "mac_curtain_enable", "mac_list_apps", "mac_launch_app", "mac_screenshot", "mac_screenshot_markup", "mac_request_screen_recording", "mac_ui_tree", "mac_prepare_web_accessibility", "mac_ax_action", "mac_find", "mac_wait", "mac_window", "mac_record_start",
+                "mac_status", "mac_diagnostics", "mac_curtain_status", "mac_curtain_enable", "mac_list_apps", "mac_launch_app", "mac_screenshot", "mac_screenshot_markup", "mac_request_screen_recording", "mac_ui_tree", "mac_prepare_web_accessibility", "mac_ax_action", "mac_ax_select_text", "mac_find", "mac_wait", "mac_window", "mac_record_start",
                 "mac_record_status", "mac_record_stop", "mac_mouse", "mac_scroll", "mac_type_text", "mac_key",
                 "mac_computer_use",
                 "mac_browser_tabs", "mac_browser_snapshot", "mac_browser_action",
@@ -792,6 +792,46 @@ class MCPProtocolTests(unittest.TestCase):
         self.require_compatible_curtain_owner("unknown AX-ref validation")
         response = self.request("tools/call", {"name": "mac_ax_action", "arguments": {"ref": "zzzzzz.1", "action": "check"}})
         self.assertIn("Unknown or expired ref", response["result"]["content"][0]["text"])
+
+    def test_14_ax_select_text_schema_and_private_errors(self):
+        listed = {tool["name"]: tool for tool in self.request("tools/list")["result"]["tools"]}
+        tool = listed["mac_ax_select_text"]
+        schema = tool["inputSchema"]
+        self.assertEqual(schema["required"], ["app", "ref", "expected_full_text", "target"])
+        self.assertEqual(
+            set(schema["properties"]),
+            {"app", "ref", "expected_full_text", "target", "prefix", "suffix", "placement"},
+        )
+        self.assertEqual(schema["properties"]["expected_full_text"]["maxLength"], 100_000)
+        self.assertEqual(schema["properties"]["target"]["maxLength"], 2_000)
+        self.assertEqual(schema["properties"]["placement"]["enum"], ["select", "before", "after"])
+        self.assertTrue(schema["additionalProperties"] is False)
+        self.assertIn("no atomic compare-and-set", tool["description"])
+        self.assertIn("Text contents are never returned", tool["description"])
+        self.assertEqual(
+            set(tool["outputSchema"]["properties"]),
+            {"app", "placement", "range_utf16", "delivered", "verified", "checked", "message"},
+        )
+        self.assertIn("verified", tool["outputSchema"]["required"])
+        self.assertFalse(tool["annotations"]["readOnlyHint"])
+        self.assertFalse(tool["annotations"]["destructiveHint"])
+
+        self.require_compatible_curtain_owner("unknown AX-ref validation")
+        source_sentinel = "PRIVATE_SOURCE_SENTINEL"
+        target_sentinel = "PRIVATE_TARGET_SENTINEL"
+        response = self.request("tools/call", {
+            "name": "mac_ax_select_text",
+            "arguments": {
+                "app": "TextEdit",
+                "ref": "not-a-ref",
+                "expected_full_text": source_sentinel,
+                "target": target_sentinel,
+            },
+        })
+        error_text = response["result"]["content"][0]["text"]
+        self.assertTrue(response["result"].get("isError", False))
+        self.assertNotIn(source_sentinel, error_text)
+        self.assertNotIn(target_sentinel, error_text)
 
     def test_09_ax_action_schema(self):
         listed = {tool["name"]: tool for tool in self.request("tools/list")["result"]["tools"]}
