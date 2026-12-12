@@ -137,6 +137,8 @@
 
 現版可搜尋選單列，也會回報 AX 動作開啟的 sheet。新增依「檔案 → 輸出 → PDF」逐層列出、比對及執行項目的操作，以及綁定發起視窗的開啟／儲存面板操作。可先查看面板類型、選取項目與目標檔名，再執行指定按鈕。若面板由獨立系統程序承載，須先證明其與原視窗的關係。需要可見桌面的面板操作回報所需模式，交由使用者接手或明確選用前景。[現有選單搜尋](USAGE.zh-TW.md#mac_find) · [Peekaboo 選單路徑](https://github.com/openclaw/Peekaboo/blob/v4.9.11/docs/commands/menu.md) · [Peekaboo 檔案面板](https://github.com/openclaw/Peekaboo/blob/v4.9.11/docs/commands/dialog.md)
 
+**本 PR 狀態：**只提供唯讀的精確選單路徑解析，尚未實作選單啟用或檔案對話框流程。AX 整合 fixture 已編譯，但此執行環境的 `AXIsProcessTrusted` 為 false，因此未執行，列為 known issue；需在已授權的 macOS 測試身分或裝置上驗收，不修改 TCC 或繞過權限。
+
 **驗收**用兩層同名選單、兩個同時開啟的面板及已存在的同名檔案測試。核對選到的完整路徑、正確面板和實際產生的測試檔。取消、出現覆寫提示或新檔沒有寫入時，分別回報其結果。
 
 選單列右側的狀態項目和 Dock 另有用途，例如 LINE 仍在執行、主視窗已關閉時找回入口。可先依可辨識的 App 身分唯讀列舉可見項目。開啟這些選單會改動共用桌面，要標成前景操作。以兩個外觀相同、擁有者不同的測試圖示驗收，移位後須重新辨認。[Peekaboo 狀態項目](https://github.com/openclaw/Peekaboo/blob/v4.9.11/docs/commands/menubar.md) · [Peekaboo Dock](https://github.com/openclaw/Peekaboo/blob/v4.9.11/docs/commands/dock.md)

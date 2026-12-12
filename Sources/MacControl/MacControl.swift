@@ -40,6 +40,237 @@ private final class CaptureBox<T>: @unchecked Sendable {
 // Internal signal used only when AX conclusively did not send a press and window-targeted mouse input may proceed.
 private struct AXMouseUnavailable: Error {}
 
+private struct MenuPathAXIdentity: Hashable {
+    let element: AXUIElement
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        CFEqual(lhs.element, rhs.element)
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(CFHash(element))
+    }
+}
+
+/// Reads only complete, direct AX children from the process that began this resolution.
+private struct MenuPathAXReader: MenuPathNodeReader {
+    let expectedPID: pid_t
+    let expectedStart: timeval
+    let cancellation: Cancellation
+    let operationDeadline: UInt64
+
+    func menuBarElement(from appElement: AXUIElement) throws -> AXUIElement {
+        var rawValue: CFTypeRef?
+        let error = try checkedAXCall(appElement, context: nil) {
+            AXUIElementCopyAttributeValue(appElement, kAXMenuBarAttribute as CFString, &rawValue)
+        }
+        guard error == .success, let rawValue,
+              CFGetTypeID(rawValue) == AXUIElementGetTypeID() else {
+            if error == .noValue || error == .attributeUnsupported {
+                throw MenuPathReadFailure(kind: .readError)
+            }
+            if error != .success { throw readFailure(error) }
+            throw MenuPathReadFailure(kind: .readError)
+        }
+        let menuBar = rawValue as! AXUIElement
+        try verifyOwner(menuBar, context: nil)
+        return menuBar
+    }
+
+    func identity(of node: AXUIElement, context: MenuPathReadContext) throws -> MenuPathAXIdentity {
+        try verifyOwner(node, context: context)
+        return MenuPathAXIdentity(element: node)
+    }
+
+    func role(of node: AXUIElement, context: MenuPathReadContext) throws -> MenuPathRoleRead {
+        var value: CFTypeRef?
+        let error = try checkedAXCall(node, context: context) {
+            AXUIElementCopyAttributeValue(node, kAXRoleAttribute as CFString, &value)
+        }
+        switch error {
+        case .success:
+            guard let role = value as? String else { throw MenuPathReadFailure(kind: .readError) }
+            return .value(role)
+        case .noValue, .attributeUnsupported:
+            return .unavailable
+        default:
+            throw readFailure(error)
+        }
+    }
+
+    func label(of node: AXUIElement, context: MenuPathReadContext) throws -> MenuPathLabelRead {
+        var value: CFTypeRef?
+        let error = try checkedAXCall(node, context: context) {
+            AXUIElementCopyAttributeValue(node, kAXTitleAttribute as CFString, &value)
+        }
+        switch error {
+        case .success:
+            guard let title = value as? String else { throw MenuPathReadFailure(kind: .readError) }
+            return .value(title)
+        case .noValue, .attributeUnsupported:
+            return .unavailable
+        default:
+            throw readFailure(error)
+        }
+    }
+
+    func children(of node: AXUIElement,
+                  maximumCount: Int,
+                  context: MenuPathReadContext) throws -> MenuPathChildrenRead<AXUIElement> {
+        var initialCount: CFIndex = 0
+        let initialError = try checkedAXCall(node, context: context) {
+            AXUIElementGetAttributeValueCount(node, kAXChildrenAttribute as CFString, &initialCount)
+        }
+        switch initialError {
+        case .success: break
+        case .noValue, .attributeUnsupported: return .incomplete
+        default: throw readFailure(initialError)
+        }
+        guard initialCount >= 0 else { throw MenuPathReadFailure(kind: .readError) }
+        guard initialCount <= CFIndex(maximumCount) else {
+            return .exceededLimit(observedAtLeast: Int(initialCount))
+        }
+
+        if initialCount == 0 {
+            var confirmedCount: CFIndex = -1
+            let confirmationError = try checkedAXCall(node, context: context) {
+                AXUIElementGetAttributeValueCount(node, kAXChildrenAttribute as CFString, &confirmedCount)
+            }
+            guard confirmationError == .success, confirmedCount == 0 else {
+                if confirmationError != .success && confirmationError != .noValue
+                    && confirmationError != .attributeUnsupported {
+                    throw readFailure(confirmationError)
+                }
+                return .incomplete
+            }
+            return .complete([])
+        }
+
+        let first = try copyChildren(of: node, count: initialCount, context: context)
+        guard let firstChildren = first else { return .incomplete }
+
+        var middleCount: CFIndex = -1
+        let middleError = try checkedAXCall(node, context: context) {
+            AXUIElementGetAttributeValueCount(node, kAXChildrenAttribute as CFString, &middleCount)
+        }
+        guard middleError == .success, middleCount == initialCount else {
+            if middleError != .success && middleError != .noValue
+                && middleError != .attributeUnsupported {
+                throw readFailure(middleError)
+            }
+            return .incomplete
+        }
+
+        let second = try copyChildren(of: node, count: initialCount, context: context)
+        guard let secondChildren = second else { return .incomplete }
+
+        var finalCount: CFIndex = -1
+        let finalError = try checkedAXCall(node, context: context) {
+            AXUIElementGetAttributeValueCount(node, kAXChildrenAttribute as CFString, &finalCount)
+        }
+        guard finalError == .success, finalCount == initialCount,
+              sameChildren(firstChildren, secondChildren) else {
+            if finalError != .success && finalError != .noValue
+                && finalError != .attributeUnsupported {
+                throw readFailure(finalError)
+            }
+            return .incomplete
+        }
+        return .complete(firstChildren)
+    }
+
+    private func copyChildren(of node: AXUIElement, count: CFIndex,
+                              context: MenuPathReadContext) throws -> [AXUIElement]? {
+        var rawChildren: CFArray?
+        let error = try checkedAXCall(node, context: context) {
+            AXUIElementCopyAttributeValues(node, kAXChildrenAttribute as CFString, 0, count, &rawChildren)
+        }
+        switch error {
+        case .success:
+            guard let rawChildren, CFGetTypeID(rawChildren) == CFArrayGetTypeID(),
+                  let children = rawChildren as? [AXUIElement], children.count == Int(count) else {
+                return nil
+            }
+            return children
+        case .noValue, .attributeUnsupported:
+            return nil
+        default:
+            throw readFailure(error)
+        }
+    }
+
+    private func sameChildren(_ first: [AXUIElement], _ second: [AXUIElement]) -> Bool {
+        first.count == second.count && zip(first, second).allSatisfy(CFEqual)
+    }
+
+    private func checkedAXCall(_ element: AXUIElement,
+                               context: MenuPathReadContext?,
+                               _ call: () -> AXError) throws -> AXError {
+        try verifyOwner(element, context: context)
+        try setMessagingTimeout(element, context: context)
+        let error = call()
+        try check(context: context)
+        guard error != .cannotComplete else {
+            throw MenuPathReadFailure(kind: .appNotAnswering)
+        }
+        try verifyProcessStart()
+        try verifyOwner(element, context: context)
+        return error
+    }
+
+    private func verifyOwner(_ element: AXUIElement, context: MenuPathReadContext?) throws {
+        try setMessagingTimeout(element, context: context)
+        var ownerPID: pid_t = 0
+        let error = AXUIElementGetPid(element, &ownerPID)
+        try check(context: context)
+        guard error == .success else { throw readFailure(error) }
+        guard ownerPID == expectedPID else { throw MenuPathReadFailure(kind: .staleElement) }
+        try verifyProcessStart()
+    }
+
+    private func setMessagingTimeout(_ element: AXUIElement,
+                                    context: MenuPathReadContext?) throws {
+        let remaining = try remainingNanoseconds(context: context)
+        let seconds = min(0.25, Double(remaining) / 1_000_000_000)
+        guard seconds > 0 else { throw MenuPathReadInterruption.timedOut }
+        AXUIElementSetMessagingTimeout(element, Float(seconds))
+    }
+
+    private func remainingNanoseconds(context: MenuPathReadContext?) throws -> UInt64 {
+        try check(context: context)
+        let now = DispatchTime.now().uptimeNanoseconds
+        guard now < operationDeadline else { throw MenuPathReadInterruption.timedOut }
+        let operationRemaining = operationDeadline - now
+        let contextRemaining = try context?.remainingNanoseconds() ?? UInt64.max
+        return min(operationRemaining, contextRemaining)
+    }
+
+    private func check(context: MenuPathReadContext?) throws {
+        try context?.checkActive()
+        if cancellation.isCancelled { throw MenuPathReadInterruption.cancelled }
+        let now = DispatchTime.now().uptimeNanoseconds
+        guard now < operationDeadline else { throw MenuPathReadInterruption.timedOut }
+        try verifyProcessStart()
+    }
+
+    private func verifyProcessStart() throws {
+        guard let current = processStartTime(expectedPID),
+              current.tv_sec == expectedStart.tv_sec,
+              current.tv_usec == expectedStart.tv_usec else {
+            throw MenuPathReadFailure(kind: .staleElement)
+        }
+    }
+
+    private func readFailure(_ error: AXError) -> MenuPathReadFailure {
+        switch error {
+        case .apiDisabled: return MenuPathReadFailure(kind: .permissionDenied)
+        case .cannotComplete: return MenuPathReadFailure(kind: .appNotAnswering)
+        case .invalidUIElement: return MenuPathReadFailure(kind: .staleElement)
+        default: return MenuPathReadFailure(kind: .readError)
+        }
+    }
+}
+
 // CoreGraphics exports this window-local coordinate setter on current macOS releases, but omits it from the
 // public SDK headers. Resolve it only for the explicit visual mouse path; if absent, fail before posting.
 private enum QuartzWindowLocation {
@@ -887,6 +1118,30 @@ private final class MacControlServer: MCPServer {
                 "annotations": ["readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false]
             ],
             [
+                "name": "mac_menu_resolve",
+                "description": "Resolve an exact menu path from a running app's AXMenuBar by reading complete direct children at every level. AXMenu is treated as a transparent submenu container, but mixed or ambiguous structures fail closed. This is read-only: it does not activate the app, open a menu, or click. A closed submenu may not be exposed by the app; a returned ref is bound to this snapshot and does not guarantee the menu structure stays unchanged.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "app": appProperty("Required. Reads only this running app and does not bring it forward."),
+                        "path": ["type": "array", "minItems": 1, "maxItems": 16,
+                                 "description": "Exact, case-sensitive menu labels from AXMenuBarItem to the target menu item. Each component is matched only among its direct menu children.",
+                                 "items": ["type": "string", "minLength": 1, "maxLength": 200,
+                                           "description": "One exact menu label; do not include AXMenu container labels."]]
+                    ],
+                    "required": ["app", "path"], "additionalProperties": false
+                ],
+                "outputSchema": output([
+                    "app": string, "bundle_id": string, "pid": integer, "snapshot": string,
+                    "complete": ["type": "boolean", "description": "Always true for a returned path; incomplete AX reads fail instead."],
+                    "path": ["type": "array", "items": strictObject([
+                        "component": string, "role": string, "ref": string
+                    ], required: ["component", "role", "ref"])],
+                    "target_ref": string, "target_role": string, "message": message
+                ], required: ["app", "bundle_id", "pid", "snapshot", "complete", "path", "target_ref", "target_role", "message"]),
+                "annotations": readsOnly
+            ],
+            [
                 "name": "mac_ui_tree",
                 "description": "Read an app's focused-window Accessibility tree, up to 200 elements/5 seconds. If focus is absent, try main then AXWindows; if no window is found, read the app root and report discovery errors. Actionable or truncated elements get stable refs until the app/tree changes or its 5000-ref snapshot is replaced. Page wide parents with more_children: pass its ref as root and children_offset; continue with next_offset or follow a child ref to expand. Returns complete, truncated, stopped_by, elements_read, unanswered; stopped_by: element_limit, time_limit, app_not_answering, read_error. max_depth omissions do not make complete false. Password values are omitted. Incomplete reads include visual_recovery; don't treat unreadable controls as absent. Does not activate the app; requires Accessibility.",
                 "inputSchema": [
@@ -1399,6 +1654,7 @@ private final class MacControlServer: MCPServer {
             return try browserControl.call(name, arguments: args, cancellation: cancellation)
         case "mac_screenshot": return try screenshot(args)
         case "mac_screenshot_markup": return try screenshotMarkup(args)
+        case "mac_menu_resolve": return toolResult(try menuResolve(args))
         case "mac_request_screen_recording":
             // Request access for this server's TCC identity, then run the ScreenCaptureKit probe in the background.
             _ = CGRequestScreenCaptureAccess()
@@ -7503,6 +7759,253 @@ private final class MacControlServer: MCPServer {
         try requireCurtainOff("web Accessibility setup")
         let report = requestWebAccessibility(app)
         return try uiTree(args, appOverride: app, webAccessibility: report)
+    }
+
+    private func menuResolve(_ args: [String: Any]) throws -> [String: Any] {
+        guard let appQuery = (args["app"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !appQuery.isEmpty, appQuery.count <= 200 else {
+            throw ToolFailure("app must be a running app name or bundle ID of 1 to 200 characters.")
+        }
+        guard let path = args["path"] as? [String], !path.isEmpty,
+              path.count <= 16,
+              path.allSatisfy({ !$0.isEmpty && $0.count <= 200 }) else {
+            throw ToolFailure("path must contain 1 to 16 non-empty exact menu labels, each at most 200 characters.")
+        }
+
+        let app = try appToRead(args)
+        let pid = app.processIdentifier
+        guard let owner = refs.owner(pid) else {
+            throw ToolFailure("Could not confirm the selected app's process identity; no menu path was resolved.", .staleRef)
+        }
+        guard menuPathProcessMatches(pid, owner.start) else {
+            throw menuPathSnapshotFailure(snapshot: owner.snapshot, issue: "process_changed")
+        }
+
+        let started = DispatchTime.now().uptimeNanoseconds
+        let (deadline, overflow) = started.addingReportingOverflow(5_000_000_000)
+        let operationDeadline = overflow ? UInt64.max : deadline
+        let reader = MenuPathAXReader(expectedPID: pid, expectedStart: owner.start,
+                                      cancellation: cancellation, operationDeadline: operationDeadline)
+        let appElement = AXUIElementCreateApplication(pid)
+        let root: AXUIElement
+        do {
+            root = try reader.menuBarElement(from: appElement)
+        } catch {
+            throw menuPathAXReadFailure(error, stage: "menu_bar", snapshot: owner.snapshot)
+        }
+
+        let limits = MenuPathLimits(maximumDepth: 16, maximumChildrenPerNode: 128,
+                                    maximumTotalNodes: 512, timeoutNanoseconds: 2_000_000_000)
+        let resolver = MenuPathResolver(limits: limits)
+        let first = resolver.resolve(path, from: root, using: reader,
+                                     isCancelled: { self.cancellation.isCancelled })
+        let firstResolved: MenuPathResolvedPath<AXUIElement, MenuPathAXIdentity>
+        switch first {
+        case .success(let resolved): firstResolved = resolved
+        case .failure(let failure): throw menuPathToolFailure(failure, snapshot: owner.snapshot)
+        }
+
+        let middleRoot: AXUIElement
+        do {
+            middleRoot = try reader.menuBarElement(from: appElement)
+        } catch {
+            throw menuPathAXReadFailure(error, stage: "snapshot_check", snapshot: owner.snapshot)
+        }
+        guard CFEqual(root, middleRoot), refs.snapshot(of: pid) == owner.snapshot,
+              menuPathProcessMatches(pid, owner.start) else {
+            throw menuPathSnapshotFailure(snapshot: owner.snapshot, issue: "snapshot_changed")
+        }
+
+        let verified = resolver.resolve(path, from: middleRoot, using: reader,
+                                        isCancelled: { self.cancellation.isCancelled })
+        let verifiedPath: MenuPathResolvedPath<AXUIElement, MenuPathAXIdentity>
+        switch verified {
+        case .success(let resolved): verifiedPath = resolved
+        case .failure(let failure):
+            switch failure.issue {
+            case .cancelled, .timedOut, .readerFailed:
+                throw menuPathToolFailure(failure, snapshot: owner.snapshot)
+            default:
+                throw menuPathSnapshotFailure(snapshot: owner.snapshot, issue: "snapshot_changed")
+            }
+        }
+
+        let finalRoot: AXUIElement
+        do {
+            finalRoot = try reader.menuBarElement(from: appElement)
+        } catch {
+            throw menuPathAXReadFailure(error, stage: "snapshot_check", snapshot: owner.snapshot)
+        }
+        guard CFEqual(middleRoot, finalRoot),
+              firstResolved.identities == verifiedPath.identities,
+              firstResolved.steps.map(\.role) == verifiedPath.steps.map(\.role),
+              firstResolved.steps.map(\.component) == verifiedPath.steps.map(\.component),
+              firstResolved.inspectedNodeCount == verifiedPath.inspectedNodeCount,
+              refs.snapshot(of: pid) == owner.snapshot,
+              menuPathProcessMatches(pid, owner.start) else {
+            throw menuPathSnapshotFailure(snapshot: owner.snapshot, issue: "snapshot_changed")
+        }
+        guard !cancellation.isCancelled else {
+            throw ToolFailure("The menu path read was cancelled before refs were issued; nothing was opened or clicked.", .timeout,
+                              delivered: false)
+        }
+
+        let pathWithRefs = verifiedPath.steps.map { step in
+            ["component": step.component,
+             "role": step.role,
+             "ref": refs.ref(for: step.node, role: step.role, owner: owner)]
+        }
+        guard let target = verifiedPath.steps.last,
+              refs.snapshot(of: pid) == owner.snapshot,
+              menuPathProcessMatches(pid, owner.start) else {
+            throw menuPathSnapshotFailure(snapshot: owner.snapshot, issue: "snapshot_changed")
+        }
+        guard DispatchTime.now().uptimeNanoseconds < operationDeadline else {
+            throw menuPathAXReadFailure(MenuPathReadInterruption.timedOut,
+                                        stage: "ref_issue", snapshot: owner.snapshot)
+        }
+        let targetRef = pathWithRefs.last?["ref"] ?? refs.ref(for: target.node, role: target.role, owner: owner)
+        guard !cancellation.isCancelled else {
+            throw ToolFailure("The menu path read was cancelled before completion; no menu was opened or clicked.", .timeout,
+                              delivered: false)
+        }
+        guard DispatchTime.now().uptimeNanoseconds < operationDeadline else {
+            throw menuPathAXReadFailure(MenuPathReadInterruption.timedOut,
+                                        stage: "ref_issue", snapshot: owner.snapshot)
+        }
+        return [
+            "app": app.localizedName ?? appQuery,
+            "bundle_id": app.bundleIdentifier ?? "",
+            "pid": pid,
+            "snapshot": owner.snapshot,
+            "complete": true,
+            "path": pathWithRefs,
+            "target_ref": targetRef,
+            "target_role": target.role,
+            "message": "Resolved the exact AX menu path in snapshot \(owner.snapshot). The target ref identifies this observed element; the app's menu structure may change later. No menu was opened or clicked."
+        ]
+    }
+
+    private func menuPathProcessMatches(_ pid: pid_t, _ expected: timeval) -> Bool {
+        guard let current = processStartTime(pid) else { return false }
+        return current.tv_sec == expected.tv_sec && current.tv_usec == expected.tv_usec
+    }
+
+    private func menuPathSnapshotFailure(snapshot: String, issue: String) -> ToolFailure {
+        var failure = ToolFailure("The app process or AX menu snapshot changed during resolution; no menu was opened or clicked. Retry with a fresh mac_menu_resolve call.", .staleRef)
+        failure.details = ["issue": issue, "snapshot": snapshot]
+        return failure
+    }
+
+    private func menuPathAXReadFailure(_ error: Error, stage: String, snapshot: String) -> ToolFailure {
+        let kind: FailureKind
+        let issue: String
+        if let interruption = error as? MenuPathReadInterruption {
+            switch interruption {
+            case .cancelled: kind = .timeout; issue = "cancelled"
+            case .timedOut: kind = .timeout; issue = "timeout"
+            }
+        } else if let readFailure = error as? MenuPathReadFailure {
+            switch readFailure.kind {
+            case .permissionDenied: kind = .permissionDenied; issue = "permission_denied"
+            case .appNotAnswering: kind = .appUnresponsive; issue = "app_not_answering"
+            case .staleElement: kind = .staleRef; issue = "process_or_element_changed"
+            case .readError: kind = .internalError; issue = "read_error"
+            }
+        } else {
+            kind = .internalError
+            issue = "read_error"
+        }
+        var failure = ToolFailure("Could not safely read the app's AX menu bar (\(issue)); no menu was opened or clicked.", kind)
+        failure.details = ["issue": issue, "stage": stage, "snapshot": snapshot]
+        return failure
+    }
+
+    private func menuPathToolFailure(_ failure: MenuPathResolutionFailure<MenuPathAXIdentity>,
+                                     snapshot: String) -> ToolFailure {
+        let issue: String
+        let kind: FailureKind
+        let message: String
+        switch failure.issue {
+        case .emptyPath, .emptyComponent, .invalidLimits, .depthLimitExceeded:
+            issue = "invalid_path"; kind = .invalidArgs
+            message = "The requested menu path is invalid or exceeds the supported depth."
+        case .invalidRootRole:
+            issue = "invalid_menu_bar"; kind = .unsupported
+            message = "The selected app did not expose an AXMenuBar root."
+        case .childrenIncomplete:
+            issue = "children_incomplete"; kind = .unsupported
+            message = "The app did not expose a complete direct-child snapshot. A closed submenu may not be readable."
+        case .childrenLimitExceeded, .totalNodeLimitExceeded:
+            issue = "limit_exceeded"; kind = .unsupported
+            message = "The menu structure exceeded the bounded read limits; no path was resolved."
+        case .labelUnavailable:
+            issue = "label_unavailable"; kind = .unsupported
+            message = "A menu item label could not be read, so uniqueness could not be established."
+        case .roleUnavailable:
+            issue = "role_unavailable"; kind = .unsupported
+            message = "A direct child role could not be read, so menu structure could not be established."
+        case .noMatch:
+            issue = "no_match"; kind = .unsupported
+            message = "No exact direct-child menu item matched this path component."
+        case .ambiguousMatch:
+            issue = "ambiguous_match"; kind = .unsupported
+            message = "More than one direct menu item has this exact label; no target was selected."
+        case .ambiguousMenuContainer:
+            issue = "ambiguous_menu_container"; kind = .unsupported
+            message = "More than one AXMenu container was exposed at this level; no target was selected."
+        case .mixedMenuStructure:
+            issue = "mixed_menu_structure"; kind = .unsupported
+            message = "The app exposed both an AXMenu container and direct AXMenuItem children; no target was selected."
+        case .duplicateIdentity, .cycleDetected:
+            issue = "tree_cycle_or_duplicate"; kind = .staleRef
+            message = "The AX menu tree contained a repeated or cyclic element; no target was selected."
+        case .readerFailed(let stage, let readKind):
+            switch readKind {
+            case .permissionDenied:
+                issue = "permission_denied"; kind = .permissionDenied
+                message = "Accessibility permission is unavailable; no menu path was resolved."
+            case .appNotAnswering:
+                issue = "app_not_answering"; kind = .appUnresponsive
+                message = "The app did not answer an Accessibility read in time; no menu path was resolved."
+            case .staleElement:
+                issue = "process_or_element_changed"; kind = .staleRef
+                message = "The app process or AX element changed during the read; retry with a fresh resolution."
+            case .readError:
+                issue = "read_error"; kind = .internalError
+                message = "An Accessibility read failed; the path was not resolved."
+            }
+            var result = ToolFailure("\(message) No menu was opened or clicked.", kind)
+            result.details = ["issue": issue, "stage": String(describing: stage),
+                              "step_index": failure.stepIndex,
+                              "component": failure.component ?? NSNull(),
+                              "resolved_prefix": failure.resolvedPrefix.map(\.component),
+                              "inspected_nodes": failure.inspectedNodeCount,
+                              "snapshot": snapshot]
+            return result
+        case .cancelled:
+            issue = "cancelled"; kind = .timeout
+            message = "The menu path read was cancelled."
+        case .timedOut:
+            issue = "timeout"; kind = .timeout
+            message = "The bounded menu path read timed out."
+        }
+        var result = ToolFailure("\(message) No menu was opened or clicked.", kind)
+        result.details = ["issue": issue,
+                          "step_index": failure.stepIndex,
+                          "component": failure.component ?? NSNull(),
+                          "resolved_prefix": failure.resolvedPrefix.map(\.component),
+                          "inspected_nodes": failure.inspectedNodeCount,
+                          "snapshot": snapshot]
+        switch failure.issue {
+        case .ambiguousMatch(let count): result.details["match_count"] = count
+        case .ambiguousMenuContainer(let count): result.details["container_count"] = count
+        case .mixedMenuStructure(let containers, let items):
+            result.details["container_count"] = containers
+            result.details["direct_item_count"] = items
+        default: break
+        }
+        return result
     }
 
     private func uiTree(_ args: [String: Any], appOverride: NSRunningApplication? = nil,

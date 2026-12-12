@@ -135,7 +135,7 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertEqual(
             {tool["name"] for tool in listed},
             {
-                "mac_status", "mac_diagnostics", "mac_curtain_status", "mac_curtain_enable", "mac_list_apps", "mac_launch_app", "mac_screenshot", "mac_screenshot_markup", "mac_request_screen_recording", "mac_ui_tree", "mac_prepare_web_accessibility", "mac_ax_action", "mac_ax_select_text", "mac_find", "mac_wait", "mac_window", "mac_record_start",
+                "mac_status", "mac_diagnostics", "mac_curtain_status", "mac_curtain_enable", "mac_list_apps", "mac_launch_app", "mac_screenshot", "mac_screenshot_markup", "mac_request_screen_recording", "mac_ui_tree", "mac_menu_resolve", "mac_prepare_web_accessibility", "mac_ax_action", "mac_ax_select_text", "mac_find", "mac_wait", "mac_window", "mac_record_start",
                 "mac_record_status", "mac_record_stop", "mac_mouse", "mac_scroll", "mac_type_text", "mac_key",
                 "mac_computer_use",
                 "mac_browser_tabs", "mac_browser_snapshot", "mac_browser_action",
@@ -292,6 +292,9 @@ class MCPProtocolTests(unittest.TestCase):
             ("mac_record_start", {"duration_seconds": 121}),
             ("mac_record_status", {"recording_id": "missing"}),
             ("mac_ui_tree", {"max_depth": 9}),
+            ("mac_menu_resolve", {"app": "No Such App 7f3c", "path": []}),
+            ("mac_menu_resolve", {"app": 42, "path": ["File"]}),
+            ("mac_menu_resolve", {"app": "No Such App 7f3c", "path": ["File", ""]}),
             ("mac_ui_tree", {"root": "zzzzzz.1", "children_offset": True}),
             ("mac_ui_tree", {"root": "zzzzzz.1", "children_offset": 1.5}),
             ("mac_ui_tree", {"root": "zzzzzz.1", "children_offset": 1, "max_depth": 2}),
@@ -792,6 +795,35 @@ class MCPProtocolTests(unittest.TestCase):
         self.require_compatible_curtain_owner("unknown AX-ref validation")
         response = self.request("tools/call", {"name": "mac_ax_action", "arguments": {"ref": "zzzzzz.1", "action": "check"}})
         self.assertIn("Unknown or expired ref", response["result"]["content"][0]["text"])
+
+    def test_13_menu_resolve_is_read_only_and_requires_an_exact_path(self):
+        listed = {tool["name"]: tool for tool in self.request("tools/list")["result"]["tools"]}
+        tool = listed["mac_menu_resolve"]
+        self.assertEqual(tool["inputSchema"]["required"], ["app", "path"])
+        self.assertEqual(set(tool["inputSchema"]["properties"]), {"app", "path"})
+        self.assertEqual(tool["inputSchema"]["properties"]["path"]["maxItems"], 16)
+        self.assertEqual(tool["inputSchema"]["properties"]["path"]["items"]["maxLength"], 200)
+        self.assertTrue(tool["annotations"]["readOnlyHint"])
+        self.assertIn("does not activate", tool["description"])
+        self.assertIn("does not guarantee the menu structure stays unchanged", tool["description"])
+        self.assertIn("closed submenu may not be exposed", tool["description"])
+        self.assertEqual(
+            set(tool["outputSchema"]["properties"]["path"]["items"]["properties"]),
+            {"component", "role", "ref"},
+        )
+        self.assertEqual(tool["outputSchema"]["required"], [
+            "app", "bundle_id", "pid", "snapshot", "complete", "path", "target_ref", "target_role", "message",
+        ])
+
+        response = self.request("tools/call", {
+            "name": "mac_menu_resolve",
+            "arguments": {"app": "No Such App 7f3c", "path": ["File", "Export"]},
+        })["result"]
+        self.assertTrue(response["isError"])
+        failure = json.loads(response["content"][0]["text"])["error"]
+        self.assertEqual(failure["code"], "APP_NOT_FOUND")
+        self.assertFalse(failure["delivered"])
+        self.assertEqual(failure["retry"], "fix")
 
     def test_14_ax_select_text_schema_and_private_errors(self):
         listed = {tool["name"]: tool for tool in self.request("tools/list")["result"]["tools"]}

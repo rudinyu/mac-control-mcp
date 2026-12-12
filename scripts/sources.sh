@@ -18,6 +18,12 @@ App/Sources/JSONEdit.swift
 App/Sources/RuntimePlan.swift
 App/Sources/SetupLogic.swift"
 
+# The exact menu path resolver stays AX-independent; only the standalone integration fixture links AppKit/AX.
+menu_path_test_sources="Sources/MacControl/MenuPath.swift
+tests/MenuPathTests.swift"
+menu_path_ax_integration_sources="Sources/MacControl/MenuPath.swift
+tests/MenuPathAXIntegration.swift"
+
 # Prints each file of a list with the project folder in front, one per line. Use the output in a subshell that
 # splits only at line breaks and expands no patterns, so a project folder with spaces or * stays one argument:
 #   ( set -f; IFS=$line_break; cmd $(project_files "$list") )
