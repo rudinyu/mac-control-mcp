@@ -283,6 +283,8 @@
 
 **本次 Anthropic wait 增量（0.76.0／build 101）：**`AnthropicComputerAdapter` 啟用 `computer_toolset_20260801` 的 `wait` member，嚴格接受只有 finite `duration` 數值且在 0–300 秒範圍的輸入。同步 adapter 使用有限本機 sleep；async adapter await cancellable sleep。兩者都在等待前作廢舊 screenshot token，等待後只派送一次 `mac_computer_use action=screenshot`，並回傳新圖；不會送 `mac_computer_use action=wait` 或任何輸入。無效 duration 在 sleep／transport 前拒絕，async cancellation 原樣傳出且不截圖；timeline 只記實際 screenshot transport，不新增 wait 事件。離線 fake 測試覆蓋邊界、錯型、單次 screenshot、token 更新、timeline、timeout 不重試與 cancellation；未呼叫 provider API 或操作 GUI，此切片不代表第 19 項完整驗收。
 
+**本次 OpenAI right-click modifier 增量（0.77.0／build 102）：**sync／async `OpenAIComputerAdapter` 的 Responses `click` 在 `button: "right"` 時現接受可選 `keys` modifier，沿用 `ctrl`／`control`、`shift`、`alt`／`option`、`meta`／`cmd`／`command` alias 與既有重複別名拒絕，映射成一次 MacControl `right_click` 的 `modifiers`。省略、null 或空陣列維持原本不帶 modifiers 的參數 shape；未知鍵、重複／同義別名、一般按鍵、錯型、額外欄位與越界座標仍在 dispatch 前拒絕。沿用單 action、一次性 screenshot token、既有未驗證 evidence、timeline 隱私與不重試行為；沒有新增其他 click button。Fake transport 測試覆蓋 sync／async alias mapping、空值相容、錯誤輸入零派送、evidence 與 timeline 隱私，未呼叫 OpenAI API 或操作 GUI；完整 provider loop 和實機驗收仍未完成。
+
 ## 如何判定可以交付
 
 - MCP 欄位、舊客戶端相容性、視窗幾何、錯誤語意及鎖定競態進入 [既有 CI](../scripts/ci.sh)。無 AX 的背景操作沿用 [AppKit fixture](../tests/BackgroundInputFixture.swift) 和 [桌面驗收入口](../tests/test_background_input_fixture.py)。原生桌面驗收由明確啟用的測試執行，並記錄所用的 macOS、App 版本與顯示器配置。
