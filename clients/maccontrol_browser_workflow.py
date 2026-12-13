@@ -8,6 +8,7 @@ browser connection, credential, or persistent workflow state.
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -33,6 +34,9 @@ _MAX_STEP_TIMEOUT_MS = 30_000
 _MAX_EXPECTED_TEXT = 400
 _MAX_ACTION_TEXT = 2_000
 _MAX_CALL_TIMEOUT_SECONDS = 10.0
+_WORKFLOW_JSON_SCHEMA = "maccontrol.browser-workflow"
+_WORKFLOW_JSON_VERSION = 1
+_MAX_WORKFLOW_JSON_BYTES = 65_536
 
 
 class ToolsCallTransport(Protocol):
@@ -131,6 +135,17 @@ class BrowserWorkflow:
     browser: str
     tab_id: int
     steps: tuple[WorkflowStep, ...]
+
+    def to_json(self, *, include_sensitive_text: bool = False) -> str:
+        """Return deterministic JSON; text fields require explicit opt-in."""
+
+        return _workflow_to_json(self, include_sensitive_text=include_sensitive_text)
+
+    @classmethod
+    def from_json(cls, raw: str, *, tab_id: int) -> "BrowserWorkflow":
+        """Load a validated definition bound to the caller's current browser tab."""
+
+        return _workflow_from_json(raw, tab_id=tab_id, workflow_type=cls)
 
 
 @dataclass
@@ -695,6 +710,217 @@ class BrowserWorkflowRunner:
                     raise WorkflowDefinitionError("poll_interval_ms must be between 25 and 1000")
             elif step.poll_interval_ms != 100:
                 raise WorkflowDefinitionError("poll_interval_ms is only configurable for wait steps")
+
+
+def _workflow_to_json(workflow: BrowserWorkflow, *, include_sensitive_text: bool) -> str:
+    if type(include_sensitive_text) is not bool:
+        raise WorkflowDefinitionError("include_sensitive_text must be a boolean")
+    try:
+        BrowserWorkflowRunner._validate_workflow(workflow)
+    except WorkflowDefinitionError:
+        raise WorkflowDefinitionError("workflow definition is invalid") from None
+    _validate_workflow_unicode(workflow)
+
+    has_sensitive_text = any(
+        (step.locator is not None and bool(step.locator.label))
+        or step.text is not None
+        or step.expected_text is not None
+        for step in workflow.steps
+    )
+    if has_sensitive_text and not include_sensitive_text:
+        raise WorkflowDefinitionError(
+            "workflow contains text; pass include_sensitive_text=True to serialize it"
+        )
+
+    steps: list[dict[str, Any]] = []
+    for step in workflow.steps:
+        item: dict[str, Any] = {
+            "step_id": step.step_id,
+            "kind": step.kind,
+            "timeout_ms": step.timeout_ms,
+        }
+        if step.locator is not None:
+            item["locator"] = {"role": step.locator.role, "label": step.locator.label}
+        if step.action is not None:
+            item["action"] = step.action
+        if step.text is not None:
+            item["text"] = step.text
+        if step.expected_text is not None:
+            item["expected_text"] = step.expected_text
+        if step.kind == "wait_visible_text":
+            item["poll_interval_ms"] = step.poll_interval_ms
+        steps.append(item)
+
+    payload = {
+        "schema": _WORKFLOW_JSON_SCHEMA,
+        "version": _WORKFLOW_JSON_VERSION,
+        "name": workflow.name,
+        "browser": workflow.browser,
+        "steps": steps,
+    }
+    try:
+        encoded = json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        )
+    except (TypeError, ValueError, OverflowError):
+        raise WorkflowDefinitionError("workflow JSON could not be encoded") from None
+    if len(encoded.encode("utf-8")) > _MAX_WORKFLOW_JSON_BYTES:
+        raise WorkflowDefinitionError("workflow JSON exceeds the byte limit")
+    return encoded
+
+
+def _workflow_from_json(
+    raw: str,
+    *,
+    tab_id: int,
+    workflow_type: type[BrowserWorkflow],
+) -> BrowserWorkflow:
+    if type(raw) is not str:
+        raise WorkflowDefinitionError("workflow JSON must be a string")
+    if len(raw) > _MAX_WORKFLOW_JSON_BYTES:
+        raise WorkflowDefinitionError("workflow JSON exceeds the byte limit")
+    try:
+        raw_bytes = raw.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        raise WorkflowDefinitionError("workflow JSON must be valid Unicode") from None
+    if len(raw_bytes) > _MAX_WORKFLOW_JSON_BYTES:
+        raise WorkflowDefinitionError("workflow JSON exceeds the byte limit")
+    try:
+        payload = json.loads(
+            raw,
+            object_pairs_hook=_reject_duplicate_workflow_keys,
+            parse_constant=_reject_workflow_json_constant,
+        )
+    except (json.JSONDecodeError, RecursionError, ValueError):
+        raise WorkflowDefinitionError("workflow JSON is malformed") from None
+
+    envelope = _require_workflow_json_fields(
+        payload, {"schema", "version", "name", "browser", "steps"}
+    )
+    if (type(envelope["schema"]) is not str or envelope["schema"] != _WORKFLOW_JSON_SCHEMA
+            or type(envelope["version"]) is not int or envelope["version"] != _WORKFLOW_JSON_VERSION):
+        raise WorkflowDefinitionError("workflow JSON schema or version is unsupported")
+    name = _require_workflow_json_string(envelope["name"])
+    browser = _require_workflow_json_string(envelope["browser"])
+    steps_data = envelope["steps"]
+    if type(steps_data) is not list or not 1 <= len(steps_data) <= _MAX_STEPS:
+        raise WorkflowDefinitionError("workflow JSON steps are invalid")
+    steps = tuple(_workflow_step_from_json(item) for item in steps_data)
+    try:
+        workflow = workflow_type(name, browser, tab_id, steps)
+        BrowserWorkflowRunner._validate_workflow(workflow)
+        _validate_workflow_unicode(workflow)
+    except Exception:
+        raise WorkflowDefinitionError("workflow JSON definition is invalid") from None
+    return workflow
+
+
+def _workflow_step_from_json(value: Any) -> WorkflowStep:
+    if type(value) is not dict or type(value.get("kind")) is not str:
+        raise WorkflowDefinitionError("workflow JSON step has an unsupported shape")
+    kind = value["kind"]
+    if kind in {"locate", "action"}:
+        base_fields = {"step_id", "kind", "timeout_ms", "locator"}
+        if kind == "action":
+            action = value.get("action")
+            if type(action) is not str:
+                raise WorkflowDefinitionError("workflow JSON action is invalid")
+            fields = base_fields | {"action"}
+            if action in {"fill_text", "select_option"}:
+                fields.add("text")
+        else:
+            fields = base_fields
+        item = _require_workflow_json_fields(value, fields)
+        locator_data = _require_workflow_json_fields(item["locator"], {"role", "label"})
+        locator = Locator(
+            _require_workflow_json_string(locator_data["role"]),
+            _require_workflow_json_string(locator_data["label"]),
+        )
+        step_id = _require_workflow_json_string(item["step_id"])
+        if kind == "locate":
+            return WorkflowStep(step_id=step_id, kind=kind, locator=locator, timeout_ms=item["timeout_ms"])
+        action = _require_workflow_json_string(item["action"])
+        text = _require_workflow_json_string(item["text"]) if "text" in item else None
+        return WorkflowStep(
+            step_id=step_id,
+            kind=kind,
+            locator=locator,
+            action=action,
+            text=text,
+            timeout_ms=item["timeout_ms"],
+        )
+    if kind == "wait_visible_text":
+        item = _require_workflow_json_fields(
+            value, {"step_id", "kind", "expected_text", "timeout_ms", "poll_interval_ms"}
+        )
+        return WorkflowStep(
+            step_id=_require_workflow_json_string(item["step_id"]),
+            kind=kind,
+            expected_text=_require_workflow_json_string(item["expected_text"]),
+            timeout_ms=item["timeout_ms"],
+            poll_interval_ms=item["poll_interval_ms"],
+        )
+    if kind == "readback":
+        item = _require_workflow_json_fields(value, {"step_id", "kind", "expected_text", "timeout_ms"})
+        return WorkflowStep(
+            step_id=_require_workflow_json_string(item["step_id"]),
+            kind=kind,
+            expected_text=_require_workflow_json_string(item["expected_text"]),
+            timeout_ms=item["timeout_ms"],
+        )
+    raise WorkflowDefinitionError("workflow JSON step kind is unsupported")
+
+
+def _require_workflow_json_fields(value: Any, fields: set[str]) -> dict[str, Any]:
+    if type(value) is not dict or set(value) != fields:
+        raise WorkflowDefinitionError("workflow JSON has an unsupported shape")
+    return value
+
+
+def _require_workflow_json_string(value: Any) -> str:
+    if type(value) is not str:
+        raise WorkflowDefinitionError("workflow JSON string field has an invalid type")
+    try:
+        value.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        raise WorkflowDefinitionError("workflow JSON contains invalid Unicode") from None
+    return value
+
+
+def _validate_workflow_unicode(workflow: BrowserWorkflow) -> None:
+    values = [workflow.name, workflow.browser]
+    for step in workflow.steps:
+        values.extend((step.step_id, step.kind))
+        if step.locator is not None:
+            values.extend((step.locator.role, step.locator.label))
+        if step.action is not None:
+            values.append(step.action)
+        if step.text is not None:
+            values.append(step.text)
+        if step.expected_text is not None:
+            values.append(step.expected_text)
+    try:
+        for value in values:
+            value.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        raise WorkflowDefinitionError("workflow contains invalid Unicode") from None
+
+
+def _reject_duplicate_workflow_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON object key")
+        result[key] = value
+    return result
+
+
+def _reject_workflow_json_constant(_value: str) -> None:
+    raise ValueError("non-finite JSON constants are unsupported")
 
 
 class _RunnerStop(Exception):
