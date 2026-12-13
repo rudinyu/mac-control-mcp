@@ -132,9 +132,12 @@ class WorkflowStep:
         expected_text: str,
         timeout_ms: int = 5_000,
         poll_interval_ms: int = 100,
+        present: bool = True,
     ) -> "WorkflowStep":
+        """Wait for expected text to appear or for a complete scan to confirm absence."""
+
         return cls(step_id=step_id, kind="wait_visible_text", expected_text=expected_text,
-                   timeout_ms=timeout_ms, poll_interval_ms=poll_interval_ms)
+                   timeout_ms=timeout_ms, poll_interval_ms=poll_interval_ms, present=present)
 
     @classmethod
     def wait_for_locator(
@@ -631,14 +634,14 @@ class BrowserWorkflowRunner:
                 continue
 
             if step.kind == "wait_visible_text":
-                observed = False
+                condition_met = False
                 while self._remaining(step_deadline) > 0:
                     if self._is_cancelled(cancelled):
                         record.state = "cancelled"
                         stop_reason = "cancelled"
                         break
                     try:
-                        observed = self._scan_visible_text(
+                        presence_observed = self._scan_visible_text(
                             workflow,
                             step_deadline,
                             step.expected_text or "",
@@ -649,19 +652,19 @@ class BrowserWorkflowRunner:
                         record.state = stop.step_state
                         stop_reason = stop.reason
                         break
-                    if observed:
+                    record.observed = presence_observed
+                    if presence_observed is step.present:
                         record.state = "observed"
-                        record.observed = True
                         last_confirmed = step.step_id
+                        condition_met = True
                         break
                     remaining = self._remaining(step_deadline)
                     if remaining > 0:
                         self._sleep(min(step.poll_interval_ms / 1000, remaining))
                 if stop_reason is not None:
                     break
-                if not observed:
+                if not condition_met:
                     record.state = "condition_timeout"
-                    record.observed = False
                     stop_reason = "condition_timeout"
                     break
                 continue
@@ -1031,11 +1034,13 @@ class BrowserWorkflowRunner:
                     raise WorkflowDefinitionError("poll_interval_ms must be between 25 and 1000")
             elif step.poll_interval_ms != 100:
                 raise WorkflowDefinitionError("poll_interval_ms is only configurable for wait steps")
-            if step.kind == "wait_for_locator":
+            if step.kind in {"wait_visible_text", "wait_for_locator"}:
                 if type(step.present) is not bool:
                     raise WorkflowDefinitionError("present must be a boolean")
             elif step.present is not True:
-                raise WorkflowDefinitionError("present is only configurable for wait_for_locator steps")
+                raise WorkflowDefinitionError(
+                    "present is only configurable for wait_for_text and wait_for_locator steps"
+                )
             if step.kind == "action":
                 if type(step.skip_if_missing) is not bool:
                     raise WorkflowDefinitionError("skip_if_missing must be a boolean")
@@ -1085,7 +1090,7 @@ def _workflow_to_json(workflow: BrowserWorkflow, *, include_sensitive_text: bool
             item["expected_text"] = step.expected_text
         if step.kind in {"wait_visible_text", "wait_for_locator"}:
             item["poll_interval_ms"] = step.poll_interval_ms
-        if step.kind == "wait_for_locator" and step.present is False:
+        if step.kind in {"wait_visible_text", "wait_for_locator"} and step.present is False:
             item["present"] = False
         if step.kind == "action" and step.skip_if_missing is True:
             item["skip_if_missing"] = True
@@ -1166,7 +1171,7 @@ def _workflow_step_from_json(value: Any) -> WorkflowStep:
         raise WorkflowDefinitionError("workflow JSON step has an unsupported shape")
     kind = value["kind"]
     if "present" in value and (
-        kind != "wait_for_locator" or type(value["present"]) is not bool
+        kind not in {"wait_visible_text", "wait_for_locator"} or type(value["present"]) is not bool
     ):
         raise WorkflowDefinitionError("workflow JSON present field is invalid")
     if "skip_if_missing" in value and (
@@ -1207,8 +1212,11 @@ def _workflow_step_from_json(value: Any) -> WorkflowStep:
             skip_if_missing=item.get("skip_if_missing", False),
         )
     if kind == "wait_visible_text":
+        fields = {"step_id", "kind", "expected_text", "timeout_ms", "poll_interval_ms"}
+        if "present" in value:
+            fields.add("present")
         item = _require_workflow_json_fields(
-            value, {"step_id", "kind", "expected_text", "timeout_ms", "poll_interval_ms"}
+            value, fields
         )
         return WorkflowStep(
             step_id=_require_workflow_json_string(item["step_id"]),
@@ -1216,6 +1224,7 @@ def _workflow_step_from_json(value: Any) -> WorkflowStep:
             expected_text=_require_workflow_json_string(item["expected_text"]),
             timeout_ms=item["timeout_ms"],
             poll_interval_ms=item["poll_interval_ms"],
+            present=item.get("present", True),
         )
     if kind == "readback":
         item = _require_workflow_json_fields(value, {"step_id", "kind", "expected_text", "timeout_ms"})
@@ -1584,14 +1593,14 @@ class AsyncBrowserWorkflowRunner(BrowserWorkflowRunner):
                 continue
 
             if step.kind == "wait_visible_text":
-                observed = False
+                condition_met = False
                 while self._remaining(step_deadline) > 0:
                     if self._is_cancelled(cancelled):
                         record.state = "cancelled"
                         stop_reason = "cancelled"
                         break
                     try:
-                        observed = await self._scan_visible_text(
+                        presence_observed = await self._scan_visible_text(
                             workflow,
                             step_deadline,
                             step.expected_text or "",
@@ -1602,19 +1611,19 @@ class AsyncBrowserWorkflowRunner(BrowserWorkflowRunner):
                         record.state = stop.step_state
                         stop_reason = stop.reason
                         break
-                    if observed:
+                    record.observed = presence_observed
+                    if presence_observed is step.present:
                         record.state = "observed"
-                        record.observed = True
                         last_confirmed = step.step_id
+                        condition_met = True
                         break
                     remaining = self._remaining(step_deadline)
                     if remaining > 0:
                         await self._sleep(min(step.poll_interval_ms / 1000, remaining))
                 if stop_reason is not None:
                     break
-                if not observed:
+                if not condition_met:
                     record.state = "condition_timeout"
-                    record.observed = False
                     stop_reason = "condition_timeout"
                     break
                 continue
