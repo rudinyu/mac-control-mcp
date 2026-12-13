@@ -1,0 +1,588 @@
+"""Caller-owned, SDK-free workflows for the existing MacControl browser tools.
+
+The runner keeps one injected MCP transport for one already initialized MCP
+session. It sends one ``tools/call`` at a time and never owns a provider loop,
+browser connection, credential, or persistent workflow state.
+"""
+
+from __future__ import annotations
+
+import re
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+
+_SNAPSHOT_TOOL = "mac_browser_snapshot"
+_ACTION_TOOL = "mac_browser_action"
+_BROWSERS = {"chrome", "firefox", "safari"}
+_ACTIONS = {"click", "fill_text", "check", "uncheck", "select_option", "scroll_into_view"}
+_STEP_KINDS = {"locate", "action", "wait_visible_text", "readback"}
+_IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_MAX_STEPS = 32
+_MAX_TOTAL_TIMEOUT_MS = 120_000
+_MAX_STEP_TIMEOUT_MS = 30_000
+_MAX_EXPECTED_TEXT = 400
+_MAX_ACTION_TEXT = 2_000
+_MAX_CALL_TIMEOUT_SECONDS = 10.0
+
+
+class ToolsCallTransport(Protocol):
+    """Synchronous caller-owned transport for one tool call in an existing MCP session."""
+
+    def __call__(
+        self,
+        name: str,
+        arguments: Mapping[str, Any],
+        *,
+        timeout: float,
+    ) -> Mapping[str, Any]: ...
+
+
+class WorkflowDefinitionError(ValueError):
+    """A workflow is invalid; validation happens before any tool call."""
+
+
+@dataclass(frozen=True)
+class Locator:
+    """Exact snapshot match; ``label`` is compared with the item's ``text``."""
+
+    role: str
+    label: str
+
+
+@dataclass(frozen=True)
+class WorkflowStep:
+    """One read, one bounded wait, or one single-action mutation."""
+
+    step_id: str
+    kind: str
+    locator: Locator | None = None
+    action: str | None = None
+    text: str | None = None
+    expected_text: str | None = None
+    timeout_ms: int = 5_000
+    poll_interval_ms: int = 100
+
+    @classmethod
+    def locate(
+        cls, step_id: str, *, role: str, label: str, timeout_ms: int = 5_000
+    ) -> "WorkflowStep":
+        return cls(step_id=step_id, kind="locate", locator=Locator(role, label), timeout_ms=timeout_ms)
+
+    @classmethod
+    def act(
+        cls,
+        step_id: str,
+        *,
+        role: str,
+        label: str,
+        action: str,
+        text: str | None = None,
+        timeout_ms: int = 5_000,
+    ) -> "WorkflowStep":
+        return cls(step_id=step_id, kind="action", locator=Locator(role, label), action=action,
+                   text=text, timeout_ms=timeout_ms)
+
+    @classmethod
+    def wait_for_text(
+        cls,
+        step_id: str,
+        *,
+        expected_text: str,
+        timeout_ms: int = 5_000,
+        poll_interval_ms: int = 100,
+    ) -> "WorkflowStep":
+        return cls(step_id=step_id, kind="wait_visible_text", expected_text=expected_text,
+                   timeout_ms=timeout_ms, poll_interval_ms=poll_interval_ms)
+
+    @classmethod
+    def readback_text(
+        cls, step_id: str, *, expected_text: str, timeout_ms: int = 5_000
+    ) -> "WorkflowStep":
+        return cls(step_id=step_id, kind="readback", expected_text=expected_text, timeout_ms=timeout_ms)
+
+
+@dataclass(frozen=True)
+class BrowserWorkflow:
+    """A named workflow definition owned by the calling process."""
+
+    name: str
+    browser: str
+    tab_id: int
+    steps: tuple[WorkflowStep, ...]
+
+
+@dataclass
+class StepEvidence:
+    """Redacted last-known state for one workflow step."""
+
+    step_id: str
+    state: str = "not_run"
+    match_count: int | None = None
+    delivered: bool | None = None
+    verified: bool | None = None
+    observed: bool | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        result: dict[str, Any] = {"step_id": self.step_id, "state": self.state}
+        if self.match_count is not None:
+            result["match_count"] = self.match_count
+        if self.delivered is not None:
+            result["delivered"] = self.delivered
+        elif self.state == "outcome_unknown":
+            result["delivered"] = None
+        if self.verified is not None:
+            result["verified"] = self.verified
+        if self.observed is not None:
+            result["observed"] = self.observed
+        return result
+
+
+@dataclass(frozen=True)
+class WorkflowResult:
+    workflow: str
+    state: str
+    stop_reason: str | None
+    last_confirmed_step_id: str | None
+    steps: tuple[StepEvidence, ...]
+
+    def as_dict(self) -> dict[str, Any]:
+        """Return only compact evidence; never include page text, URLs, or values."""
+
+        return {
+            "workflow": self.workflow,
+            "state": self.state,
+            "stop_reason": self.stop_reason,
+            "last_confirmed_step_id": self.last_confirmed_step_id,
+            "steps": [step.as_dict() for step in self.steps],
+        }
+
+
+class BrowserWorkflowRunner:
+    """Execute registered workflows through one injected, same-session MCP transport."""
+
+    def __init__(
+        self,
+        transport: ToolsCallTransport,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        if not callable(transport):
+            raise TypeError("transport must be a callable bound to one initialized MCP session")
+        self._transport = transport
+        self._clock = clock
+        self._sleep = sleep
+        self._workflows: dict[str, BrowserWorkflow] = {}
+
+    def register(self, workflow: BrowserWorkflow) -> None:
+        """Validate and retain an in-memory caller-owned workflow by name."""
+
+        self._validate_workflow(workflow)
+        if workflow.name in self._workflows:
+            raise WorkflowDefinitionError("workflow name is already registered")
+        self._workflows[workflow.name] = workflow
+
+    def run(
+        self,
+        name: str,
+        *,
+        timeout_ms: int = 30_000,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> WorkflowResult:
+        if type(timeout_ms) is not int or not 1 <= timeout_ms <= _MAX_TOTAL_TIMEOUT_MS:
+            raise ValueError(f"timeout_ms must be between 1 and {_MAX_TOTAL_TIMEOUT_MS}")
+        if not isinstance(name, str):
+            raise KeyError("workflow is not registered")
+        try:
+            workflow = self._workflows[name]
+        except KeyError:
+            raise KeyError("workflow is not registered") from None
+
+        records = [StepEvidence(step_id=step.step_id) for step in workflow.steps]
+        deadline = self._clock() + timeout_ms / 1000
+        last_confirmed: str | None = None
+        stop_reason: str | None = None
+
+        for index, step in enumerate(workflow.steps):
+            record = records[index]
+            if self._is_cancelled(cancelled):
+                record.state = "cancelled"
+                stop_reason = "cancelled"
+                break
+            step_deadline = min(deadline, self._clock() + step.timeout_ms / 1000)
+            if self._remaining(step_deadline) <= 0:
+                record.state = "timed_out"
+                stop_reason = "timeout"
+                break
+
+            if step.kind == "locate":
+                try:
+                    snapshot = self._snapshot(workflow, step_deadline, include_content=False, cancelled=cancelled)
+                except _RunnerStop as stop:
+                    record.state = stop.step_state
+                    stop_reason = stop.reason
+                    break
+                count = self._match_count(snapshot["items"], step.locator)
+                record.match_count = count
+                if count == 1:
+                    record.state = "observed"
+                    last_confirmed = step.step_id
+                else:
+                    record.state = "ambiguous" if count > 1 else "not_found"
+                    stop_reason = record.state
+                    break
+                continue
+
+            if step.kind == "action":
+                # Every mutation is preceded by a new snapshot and exact unique match.
+                try:
+                    snapshot = self._snapshot(workflow, step_deadline, include_content=False, cancelled=cancelled)
+                except _RunnerStop as stop:
+                    record.state = stop.step_state
+                    stop_reason = stop.reason
+                    break
+                matches = self._matching_items(snapshot["items"], step.locator)
+                record.match_count = len(matches)
+                if len(matches) != 1:
+                    record.state = "ambiguous" if len(matches) > 1 else "not_found"
+                    stop_reason = record.state
+                    break
+                target_ref = matches[0].get("ref")
+                if not self._valid_ref(target_ref):
+                    record.state = "invalid_snapshot"
+                    stop_reason = "invalid_snapshot"
+                    break
+                if self._is_cancelled(cancelled):
+                    record.state = "cancelled"
+                    stop_reason = "cancelled"
+                    break
+                remaining = self._remaining(step_deadline)
+                if remaining <= 0:
+                    record.state = "timed_out"
+                    stop_reason = "timeout"
+                    break
+                arguments: dict[str, Any] = {
+                    "browser": workflow.browser,
+                    "tab_id": workflow.tab_id,
+                    "ref": target_ref,
+                    "action": step.action,
+                }
+                if step.text is not None:
+                    arguments["text"] = step.text
+                try:
+                    response = self._call_tool(
+                        _ACTION_TOOL, arguments, timeout=min(_MAX_CALL_TIMEOUT_SECONDS, remaining)
+                    )
+                except Exception:
+                    # Once an action call begins, a lost/timeout response cannot prove non-delivery.
+                    record.state = "outcome_unknown"
+                    record.delivered = None
+                    record.verified = None
+                    stop_reason = "outcome_unknown"
+                    break
+                parsed = self._parse_action(response, workflow, step)
+                if parsed is None:
+                    record.state = "outcome_unknown"
+                    record.delivered = None
+                    record.verified = None
+                    stop_reason = "outcome_unknown"
+                    break
+                delivered, verified, outcome_unknown, stale = parsed
+                record.delivered = delivered
+                record.verified = verified
+                if outcome_unknown or delivered is None:
+                    record.state = "outcome_unknown"
+                    stop_reason = "outcome_unknown"
+                    break
+                if not delivered:
+                    record.state = "stale_ref" if stale else "not_delivered"
+                    stop_reason = record.state
+                    break
+                if verified:
+                    record.state = "verified"
+                    last_confirmed = step.step_id
+                else:
+                    record.state = "dispatched_unverified"
+                if self._remaining(step_deadline) <= 0:
+                    stop_reason = "timeout"
+                    break
+                if self._is_cancelled(cancelled):
+                    stop_reason = "cancelled"
+                    break
+                continue
+
+            if step.kind == "wait_visible_text":
+                observed = False
+                while self._remaining(step_deadline) > 0:
+                    if self._is_cancelled(cancelled):
+                        record.state = "cancelled"
+                        stop_reason = "cancelled"
+                        break
+                    try:
+                        snapshot = self._snapshot(
+                            workflow, step_deadline, include_content=True, cancelled=cancelled
+                        )
+                    except _RunnerStop as stop:
+                        record.state = stop.step_state
+                        stop_reason = stop.reason
+                        break
+                    observed = self._contains_text(snapshot.get("content"), step.expected_text or "")
+                    if observed:
+                        record.state = "observed"
+                        record.observed = True
+                        last_confirmed = step.step_id
+                        break
+                    remaining = self._remaining(step_deadline)
+                    if remaining > 0:
+                        self._sleep(min(step.poll_interval_ms / 1000, remaining))
+                if stop_reason is not None:
+                    break
+                if not observed:
+                    record.state = "condition_timeout"
+                    record.observed = False
+                    stop_reason = "condition_timeout"
+                    break
+                continue
+
+            if step.kind == "readback":
+                try:
+                    snapshot = self._snapshot(workflow, step_deadline, include_content=True, cancelled=cancelled)
+                except _RunnerStop as stop:
+                    record.state = stop.step_state
+                    stop_reason = stop.reason
+                    break
+                observed = self._contains_text(snapshot.get("content"), step.expected_text or "")
+                record.observed = observed
+                if observed:
+                    record.state = "verified"
+                    last_confirmed = step.step_id
+                else:
+                    record.state = "readback_mismatch"
+                    stop_reason = "readback_mismatch"
+                    break
+
+        state = "completed" if stop_reason is None else "stopped"
+        return WorkflowResult(
+            workflow=workflow.name,
+            state=state,
+            stop_reason=stop_reason,
+            last_confirmed_step_id=last_confirmed,
+            steps=tuple(records),
+        )
+
+    def _snapshot(
+        self,
+        workflow: BrowserWorkflow,
+        deadline: float,
+        *,
+        include_content: bool,
+        cancelled: Callable[[], bool] | None,
+    ) -> Mapping[str, Any]:
+        if self._is_cancelled(cancelled):
+            raise _RunnerStop("cancelled", "cancelled")
+        remaining = self._remaining(deadline)
+        if remaining <= 0:
+            raise _RunnerStop("timeout", "timed_out")
+        arguments: dict[str, Any] = {
+            "browser": workflow.browser,
+            "tab_id": workflow.tab_id,
+            "max_items": 100,
+        }
+        if include_content:
+            arguments["include_content"] = True
+        try:
+            response = self._call_tool(
+                _SNAPSHOT_TOOL, arguments, timeout=min(_MAX_CALL_TIMEOUT_SECONDS, remaining)
+            )
+        except TimeoutError:
+            raise _RunnerStop("timeout", "timed_out") from None
+        except Exception:
+            raise _RunnerStop("transport_error", "failed") from None
+        if self._remaining(deadline) <= 0:
+            raise _RunnerStop("timeout", "timed_out")
+        if self._is_cancelled(cancelled):
+            raise _RunnerStop("cancelled", "cancelled")
+        parsed = self._parse_snapshot(response, workflow, include_content=include_content)
+        if parsed is None:
+            raise _RunnerStop("snapshot_unavailable", "failed")
+        return parsed
+
+    def _call_tool(self, name: str, arguments: Mapping[str, Any], *, timeout: float) -> Mapping[str, Any]:
+        response = self._transport(name, dict(arguments), timeout=timeout)
+        if not isinstance(response, Mapping):
+            raise TypeError("MCP transport returned a non-object result")
+        # Accept either a CallToolResult or the JSON-RPC response envelope.
+        result = response.get("result")
+        if isinstance(result, Mapping):
+            response = result
+        return response
+
+    @staticmethod
+    def _parse_snapshot(
+        response: Mapping[str, Any], workflow: BrowserWorkflow, *, include_content: bool
+    ) -> Mapping[str, Any] | None:
+        if response.get("isError") is True:
+            return None
+        evidence = response.get("structuredContent")
+        if not isinstance(evidence, Mapping):
+            return None
+        if (evidence.get("connected") is not True or evidence.get("user_action_required") is not False or
+                evidence.get("busy") is True):
+            return None
+        if evidence.get("browser") != workflow.browser:
+            return None
+        if type(evidence.get("tab_id")) is not int or evidence.get("tab_id") != workflow.tab_id:
+            return None
+        if type(evidence.get("truncated")) is not bool:
+            return None
+        if not include_content and evidence.get("truncated") is not False:
+            # An incomplete control list cannot prove that the exact locator is unique.
+            return None
+        items = evidence.get("items")
+        if not isinstance(items, list) or len(items) > 100:
+            return None
+        for item in items:
+            if (not isinstance(item, Mapping) or not isinstance(item.get("role"), str) or
+                    not isinstance(item.get("text"), str) or not BrowserWorkflowRunner._valid_ref(item.get("ref"))):
+                return None
+        if include_content and not isinstance(evidence.get("content"), list):
+            return None
+        return evidence
+
+    @staticmethod
+    def _parse_action(
+        response: Mapping[str, Any], workflow: BrowserWorkflow, step: WorkflowStep
+    ) -> tuple[bool | None, bool, bool, bool] | None:
+        if response.get("isError") is True:
+            return None
+        evidence = response.get("structuredContent")
+        if not isinstance(evidence, Mapping):
+            return None
+        if type(evidence.get("tab_id")) is not int or evidence.get("tab_id") != workflow.tab_id:
+            return None
+        if (evidence.get("connected") is not True or evidence.get("user_action_required") is not False or
+                evidence.get("busy") is True):
+            return None
+        if evidence.get("browser") != workflow.browser:
+            return None
+        if evidence.get("action") != step.action:
+            return None
+        delivered_raw = evidence.get("delivered")
+        delivered = delivered_raw if type(delivered_raw) is bool else None
+        verified_raw = evidence.get("verified")
+        if type(verified_raw) is not bool:
+            return None
+        outcome_unknown_raw = evidence.get("outcome_unknown")
+        if type(outcome_unknown_raw) is not bool:
+            return None
+        message = evidence.get("message")
+        stale = isinstance(message, str) and any(
+            marker in message.lower() for marker in ("stale", "snapshot ref", "snapshot reference", "changed")
+        )
+        return delivered, verified_raw, outcome_unknown_raw, stale
+
+    @staticmethod
+    def _matching_items(items: Sequence[Any], locator: Locator | None) -> list[Mapping[str, Any]]:
+        if locator is None:
+            return []
+        matches: list[Mapping[str, Any]] = []
+        for item in items:
+            if not isinstance(item, Mapping):
+                continue
+            if item.get("role") == locator.role and item.get("text") == locator.label:
+                matches.append(item)
+        return matches
+
+    @classmethod
+    def _match_count(cls, items: Sequence[Any], locator: Locator | None) -> int:
+        return len(cls._matching_items(items, locator))
+
+    @staticmethod
+    def _valid_ref(value: Any) -> bool:
+        return isinstance(value, str) and re.fullmatch(r"mc-[A-Za-z0-9_-]{8,80}", value) is not None
+
+    @staticmethod
+    def _contains_text(content: Any, expected_text: str) -> bool:
+        if not isinstance(content, list):
+            return False
+        for item in content:
+            if isinstance(item, Mapping) and isinstance(item.get("text"), str):
+                if expected_text in item["text"]:
+                    return True
+        return False
+
+    @staticmethod
+    def _is_cancelled(cancelled: Callable[[], bool] | None) -> bool:
+        if cancelled is None:
+            return False
+        try:
+            return bool(cancelled())
+        except Exception:
+            # A broken cancellation probe must stop work rather than permit more input.
+            return True
+
+    def _remaining(self, deadline: float) -> float:
+        return max(0.0, deadline - self._clock())
+
+    @staticmethod
+    def _validate_workflow(workflow: BrowserWorkflow) -> None:
+        if not isinstance(workflow, BrowserWorkflow):
+            raise WorkflowDefinitionError("workflow must be a BrowserWorkflow")
+        if not isinstance(workflow.name, str) or _IDENTIFIER.fullmatch(workflow.name) is None:
+            raise WorkflowDefinitionError("workflow name must be a short identifier")
+        if not isinstance(workflow.browser, str) or workflow.browser not in _BROWSERS:
+            raise WorkflowDefinitionError("browser must be chrome, firefox, or safari")
+        if type(workflow.tab_id) is not int or workflow.tab_id < 0:
+            raise WorkflowDefinitionError("tab_id must be a nonnegative integer")
+        if not isinstance(workflow.steps, tuple) or not 1 <= len(workflow.steps) <= _MAX_STEPS:
+            raise WorkflowDefinitionError(f"workflow must contain 1 to {_MAX_STEPS} steps")
+        seen: set[str] = set()
+        for step in workflow.steps:
+            if not isinstance(step, WorkflowStep):
+                raise WorkflowDefinitionError("each workflow step must be a WorkflowStep")
+            if (not isinstance(step.step_id, str) or _IDENTIFIER.fullmatch(step.step_id) is None or
+                    step.step_id in seen):
+                raise WorkflowDefinitionError("step IDs must be unique short identifiers")
+            seen.add(step.step_id)
+            if not isinstance(step.kind, str) or step.kind not in _STEP_KINDS:
+                raise WorkflowDefinitionError("unsupported workflow step kind")
+            if type(step.timeout_ms) is not int or not 1 <= step.timeout_ms <= _MAX_STEP_TIMEOUT_MS:
+                raise WorkflowDefinitionError(f"step timeout_ms must be between 1 and {_MAX_STEP_TIMEOUT_MS}")
+            if step.kind in {"locate", "action"}:
+                locator = step.locator
+                if not isinstance(locator, Locator) or not isinstance(locator.role, str) or not isinstance(locator.label, str):
+                    raise WorkflowDefinitionError("locate and action steps require a role and label")
+                if not locator.role or len(locator.role) > 64 or not locator.label or len(locator.label) > 512:
+                    raise WorkflowDefinitionError("role and label must be nonempty and bounded")
+            elif step.locator is not None:
+                raise WorkflowDefinitionError("only locate and action steps accept a locator")
+            if step.kind == "action":
+                if not isinstance(step.action, str) or step.action not in _ACTIONS:
+                    raise WorkflowDefinitionError("action step must name one supported browser action")
+                if step.action in {"fill_text", "select_option"}:
+                    if not isinstance(step.text, str) or len(step.text) > _MAX_ACTION_TEXT:
+                        raise WorkflowDefinitionError("fill_text and select_option require bounded text")
+                elif step.text is not None:
+                    raise WorkflowDefinitionError("text is only accepted for fill_text and select_option")
+            elif step.action is not None or step.text is not None:
+                raise WorkflowDefinitionError("only action steps accept action text")
+            if step.kind in {"wait_visible_text", "readback"}:
+                if not isinstance(step.expected_text, str) or not step.expected_text.strip() or len(step.expected_text) > _MAX_EXPECTED_TEXT:
+                    raise WorkflowDefinitionError("expected_text must be nonempty and at most 400 characters")
+            elif step.expected_text is not None:
+                raise WorkflowDefinitionError("only wait/readback steps accept expected_text")
+            if step.kind == "wait_visible_text":
+                if type(step.poll_interval_ms) is not int or not 25 <= step.poll_interval_ms <= 1_000:
+                    raise WorkflowDefinitionError("poll_interval_ms must be between 25 and 1000")
+            elif step.poll_interval_ms != 100:
+                raise WorkflowDefinitionError("poll_interval_ms is only configurable for wait steps")
+
+
+class _RunnerStop(Exception):
+    def __init__(self, reason: str, step_state: str) -> None:
+        self.reason = reason
+        self.step_state = step_state
+        super().__init__(reason)

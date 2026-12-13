@@ -1,0 +1,48 @@
+# 本機瀏覽器工作流程 runner
+
+`clients/maccontrol_browser_workflow.py` 提供標準函式庫 Python runner，讓呼叫端在同一個已初始化的 MCP session 中重用具名瀏覽器流程。runner 不建立 MCP session、不呼叫模型 API，也不包含 provider SDK 或模型迴圈。呼叫端注入現有的 tools/call transport；每次 `mac_browser_snapshot` 或 `mac_browser_action` 都是獨立、依序的工具呼叫。
+
+## 定義與執行
+
+```python
+from clients.maccontrol_browser_workflow import (
+    BrowserWorkflow,
+    BrowserWorkflowRunner,
+    WorkflowStep,
+)
+
+# transport 必須綁定呼叫端已初始化的同一個 MCP session，
+# 並遵守 transport(tool_name, arguments, timeout=...) 慣例。
+runner = BrowserWorkflowRunner(existing_mcp_tools_call)
+runner.register(BrowserWorkflow(
+    name="synthetic_form",
+    browser="chrome",
+    tab_id=17,
+    steps=(
+        WorkflowStep.locate("locate", role="textbox", label="Search"),
+        WorkflowStep.act("fill", role="textbox", label="Search",
+                          action="fill_text", text="example query"),
+        WorkflowStep.wait_for_text("wait", expected_text="Saved",
+                                   timeout_ms=5000, poll_interval_ms=100),
+        WorkflowStep.readback_text("readback", expected_text="Saved"),
+    ),
+))
+result = runner.run("synthetic_form", timeout_ms=30000)
+report = result.as_dict()
+```
+
+每個 step ID 只能是簡短識別字，且在同一流程中不可重複。runner 先驗證整份定義，再開始呼叫工具；每個流程最多 32 步，總逾時最多 120 秒，每個 step 最多 30 秒。等待輪詢間隔為 25–1000 毫秒。
+
+`locate` 與 `action` 的 `label` 會和最新 `mac_browser_snapshot` 項目的 `text` 完全相等比對，並同時比對 `role`。零個或多個命中都停止流程；只有唯一命中才會繼續。若控制項清單有 `truncated:true`、項目格式不完整，或 browser/tab 身分不符，runner 無法證明唯一性時會拒絕操作。每次 mutation 前 runner 都重新取得 snapshot，再以該次 snapshot 的 ref 呼叫一個 `mac_browser_action`。舊 ref 不會沿用。
+
+目前支援 `click`、`fill_text`、`check`、`uncheck`、`select_option`、`scroll_into_view`。`fill_text` 與 `select_option` 的文字必須由 caller 明確提供，最多 2,000 字。`wait_for_text` 在有界時間內只輪詢 `include_content:true` 的唯讀 snapshot；每次只檢查該 snapshot 回傳的 bounded visible content，不自動捲動或續讀 cursor。若正文超過既有內容上限，未出現在當頁回傳內容的字串會逾時而停止。`readback_text` 再做一次唯讀 snapshot。文字只在 runner 記憶體內比對，不會寫入結果。欄位值不會由 `mac_browser_snapshot` 提供，因此讀回只能確認可見正文中的預期文字，不能讀取或聲稱驗證輸入欄位的值。
+
+## 停止與輸出
+
+runner 回傳每個 step 的最後狀態，以及 `last_confirmed_step_id`。頂層 `state: "completed"` 只表示定義中的步驟都已執行完；若最後一步是 mutation，step 仍可能是 `dispatched_unverified`，且不會更新 `last_confirmed_step_id`。這不代表頁面效果已確認。結果只保留流程／step 識別字、狀態、命中數、可用時的 `delivered`／`verified` 布林值和 `observed`；不包含 locator label、填入值、頁面文字、網址或原始錯誤訊息。`dispatched_unverified` 表示工具確認已送出，但沒有確認頁面效果。
+
+取消、逾時、bridge／owner 不可用、snapshot 無效、ref 過期、零命中或多重命中都會停止流程。`run(..., cancelled=...)` 接受呼叫端的取消檢查函式，runner 在工具呼叫前後與 polling 間隔檢查；同步 transport 本身必須遵守收到的 `timeout`，取消不會中斷正在執行的 transport。動作呼叫開始後若 transport timeout、回覆格式錯誤、`delivered:null` 或 `outcome_unknown:true`，該 step 標為 `outcome_unknown`；runner 絕不重送。先用新的 snapshot 檢查頁面，再由 caller 決定後續步驟。取消若發生於 mutation dispatch 後，MCP server 也可能抑制結果；此時 caller 應先重新觀察，不能盲目重試。
+
+## 範圍
+
+這是 caller-owned 的本機 Python helper；已註冊的定義只存於 runner 記憶體，沒有 MCP batch tool、背景工作、provider SDK、模型迴圈或跨 session 保存。fake transport 測試使用合成表單，未啟動真實瀏覽器、第三方頁面或 GUI。真實瀏覽器接收端與 provider/model loop acceptance 尚未完成。

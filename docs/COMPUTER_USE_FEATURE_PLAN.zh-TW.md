@@ -173,6 +173,8 @@
 
 **驗收**在合成表單執行「定位 → 填入 → 等待 → 讀回」，並在中途取消、換窗或讓最後一次動作失去回覆。逐步結果須指出最後確定完成的一步。重新連線後要先觀察，表單的送出計數最多一次。
 
+**本次 bounded first slice（0.48.0／build 73）：**新增本機標準函式庫 `clients/maccontrol_browser_workflow.py`，供 caller 在同一個已初始化 MCP session 注入既有工具 transport，註冊並重跑具名流程（[使用方式與限制](COMPUTER_WORKFLOWS.zh-TW.md)）。流程分別呼叫 `mac_browser_snapshot` 與單一 `mac_browser_action`，不增加 MCP batch tool、不接 provider SDK／模型 loop，也不呼叫外部 API。定位只比對最新 snapshot 的 `role` 和 `text`（定義中的 label）完整相等；控制項清單截斷、項目格式不完整、browser/tab 身分不符、零筆或多筆都不派送。每次 mutation 前重新 snapshot，且只使用唯一命中的新 ref。等待以有界唯讀 snapshot polling 搜尋 caller 指定的可見正文；讀回只回傳布林觀察，不取欄位值。取消、timeout、bridge／owner 失效、stale ref、無命中／歧義或 mutation dispatch unknown 都停止流程，絕不重送；結果保留逐步最後狀態與精簡派送／觀察證據，不回傳欄位值、頁面全文或網址。fake MCP 合成表單已離線測試「定位→填入→等待→讀回」、新 ref、歧義不派送、timeout／cancel／unknown 不重試。尚未完成真實瀏覽器 GUI receiver acceptance、provider/model loop、持久化工作流程或其他 App recipes；本 runner 的具名定義僅由 caller 在本機記憶體持有。
+
 ### 16．本機操作紀錄、時間軸與離線回放
 
 現有錄影會輸出 MOV。可新增選用的工作階段紀錄，把每次採用的路徑、耗時、動作前後狀態、錯誤和驗證結果排在同一條時間軸。啟用後預設只記必要的結構化資訊，另行選擇才能保留指定視窗的已遮蔽畫面。回放是離線檢視，重跑流程則是第 15 項的一次新執行。紀錄可由使用者在本機匯出與清除。[現有錄影](../Sources/MacControl/RecordingScript.swift) · [OpenAI CUA sample 的 Replay JSON 與時間軸](https://github.com/openai/openai-cua-sample-app/blob/6dd34b40acc1d002696ccd41aaf0a1f2f2be290c/README.md#L90-L99) · [Cua 每步操作紀錄](https://cua.ai/docs/cua-driver/reference/mcp-tools/batch-recording-and-settings)
