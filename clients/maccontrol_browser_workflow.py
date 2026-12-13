@@ -11,9 +11,11 @@ import asyncio
 import json
 import re
 import time
+import unicodedata
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
+from urllib.parse import unquote_to_bytes, urlsplit
 
 from clients.maccontrol_operation_timeline import (
     MAX_DURATION_MS,
@@ -24,9 +26,10 @@ from clients.maccontrol_operation_timeline import (
 
 _SNAPSHOT_TOOL = "mac_browser_snapshot"
 _ACTION_TOOL = "mac_browser_action"
+_NAVIGATE_TOOL = "mac_browser_navigate"
 _BROWSERS = {"chrome", "firefox", "safari"}
 _ACTIONS = {"click", "fill_text", "check", "uncheck", "select_option", "scroll_into_view"}
-_STEP_KINDS = {"locate", "action", "wait_visible_text", "readback"}
+_STEP_KINDS = {"locate", "action", "wait_visible_text", "readback", "navigate"}
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _CONTENT_CURSOR = re.compile(r"bcp-[0-9a-f]{48}")
 _MAX_STEPS = 32
@@ -34,6 +37,7 @@ _MAX_TOTAL_TIMEOUT_MS = 120_000
 _MAX_STEP_TIMEOUT_MS = 30_000
 _MAX_EXPECTED_TEXT = 400
 _MAX_ACTION_TEXT = 2_000
+_MAX_NAVIGATION_URL_CHARS = 4_096
 _MAX_CALL_TIMEOUT_SECONDS = 10.0
 MAX_VISIBLE_CONTENT_PAGES = 16
 MAX_VISIBLE_CONTENT_TEXT_CHARS = 96_000
@@ -85,7 +89,7 @@ class Locator:
 
 @dataclass(frozen=True)
 class WorkflowStep:
-    """One read, one bounded wait, or one single-action mutation."""
+    """One read, one bounded wait, or one single browser operation."""
 
     step_id: str
     kind: str
@@ -95,6 +99,7 @@ class WorkflowStep:
     expected_text: str | None = None
     timeout_ms: int = 5_000
     poll_interval_ms: int = 100
+    url: str | None = None
 
     @classmethod
     def locate(
@@ -133,6 +138,14 @@ class WorkflowStep:
         cls, step_id: str, *, expected_text: str, timeout_ms: int = 5_000
     ) -> "WorkflowStep":
         return cls(step_id=step_id, kind="readback", expected_text=expected_text, timeout_ms=timeout_ms)
+
+    @classmethod
+    def navigate_to(
+        cls, step_id: str, url: str, *, timeout_ms: int = 5_000
+    ) -> "WorkflowStep":
+        """Navigate the existing authorized tab once; the URL is sensitive workflow text."""
+
+        return cls(step_id=step_id, kind="navigate", url=url, timeout_ms=timeout_ms)
 
 
 @dataclass(frozen=True)
@@ -202,6 +215,113 @@ class WorkflowResult:
         }
 
 
+def _validate_navigation_url(value: Any) -> str:
+    """Validate a destination locally without including it in any error text."""
+
+    if type(value) is not str or not value or len(value) > _MAX_NAVIGATION_URL_CHARS:
+        raise WorkflowDefinitionError("navigation URL is invalid")
+    try:
+        value.encode("utf-8", errors="strict")
+        if any(character.isspace() or unicodedata.category(character) == "Cc" for character in value):
+            raise ValueError("navigation URL contains whitespace or control characters")
+        parsed = urlsplit(value)
+        if (parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc or
+                parsed.hostname is None or not parsed.hostname or "@" in parsed.netloc or
+                parsed.username is not None or parsed.password is not None):
+            raise ValueError("navigation URL is not an absolute HTTP(S) URL")
+        authority = parsed.netloc
+        if authority.startswith("["):
+            closing_bracket = authority.find("]")
+            if closing_bracket < 0:
+                raise ValueError("navigation URL host is invalid")
+            suffix = authority[closing_bracket + 1:]
+            if suffix and (not suffix.startswith(":") or not suffix[1:].isascii() or not suffix[1:].isdigit()):
+                raise ValueError("navigation URL port is invalid")
+        elif authority.count(":") > 1:
+            raise ValueError("navigation URL host is invalid")
+        elif ":" in authority:
+            explicit_port = authority.rsplit(":", 1)[1]
+            if not explicit_port.isascii() or not explicit_port.isdigit():
+                raise ValueError("navigation URL port is invalid")
+        # Accessing port validates both its syntax and range; an explicit empty port was
+        # rejected above because it is not an ASCII decimal string.
+        _ = parsed.port
+    except (UnicodeEncodeError, ValueError, UnicodeError):
+        raise WorkflowDefinitionError("navigation URL is invalid") from None
+    return value
+
+
+def _navigation_target(value: Any, *, require_redacted: bool = False) -> tuple[str, str, int, bytes] | None:
+    try:
+        url = _validate_navigation_url(value)
+        parsed = urlsplit(url)
+        if require_redacted and (parsed.query or parsed.fragment or "?" in url or "#" in url):
+            return None
+        host = parsed.hostname or ""
+        try:
+            host_key = host.encode("idna").decode("ascii").lower()
+        except UnicodeError:
+            if ":" not in host:
+                return None
+            host_key = host.lower()
+        port = parsed.port
+        effective_port = port if port is not None else (443 if parsed.scheme.lower() == "https" else 80)
+        path = unquote_to_bytes(parsed.path or "/")
+    except (WorkflowDefinitionError, ValueError, UnicodeError):
+        return None
+    return parsed.scheme.lower(), host_key, effective_port, path
+
+
+def _parse_navigation_response(
+    response: Mapping[str, Any], workflow: BrowserWorkflow, requested_url: str
+) -> tuple[bool | None, bool] | None:
+    if "isError" in response and type(response["isError"]) is not bool:
+        return None
+    if response.get("isError") is True:
+        return None
+    evidence = response.get("structuredContent")
+    if not isinstance(evidence, Mapping):
+        return None
+    if (type(evidence.get("browser")) is not str or evidence.get("browser") != workflow.browser or
+            type(evidence.get("tab_id")) is not int or evidence.get("tab_id") != workflow.tab_id):
+        return None
+    if type(evidence.get("source")) is not str or not evidence.get("source"):
+        return None
+    if type(evidence.get("connected")) is not bool or type(evidence.get("user_action_required")) is not bool:
+        return None
+    if type(evidence.get("outcome_unknown")) is not bool or type(evidence.get("verified")) is not bool:
+        return None
+    if "busy" in evidence and type(evidence["busy"]) is not bool:
+        return None
+    if "owner_active" in evidence and type(evidence["owner_active"]) is not bool:
+        return None
+    if type(evidence.get("message")) is not str:
+        return None
+    delivered_raw = evidence.get("delivered")
+    if delivered_raw is not None and type(delivered_raw) is not bool:
+        return None
+    if "delivered" not in evidence:
+        return None
+    response_url = evidence.get("url")
+    requested_target = _navigation_target(requested_url)
+    response_target = _navigation_target(response_url, require_redacted=True)
+    if requested_target is None or response_target is None or requested_target != response_target:
+        return None
+    if evidence["verified"] is not False:
+        return None
+
+    user_action_required = evidence["user_action_required"]
+    outcome_unknown = evidence["outcome_unknown"]
+    busy = evidence.get("busy", False)
+    if outcome_unknown or delivered_raw is None:
+        return None, user_action_required
+    if delivered_raw is False:
+        return False, user_action_required
+    if user_action_required or not evidence["connected"] or busy:
+        return None
+    return True, False
+
+
 class BrowserWorkflowRunner:
     """Execute registered workflows through one injected, same-session MCP transport."""
 
@@ -263,6 +383,62 @@ class BrowserWorkflowRunner:
                 record.state = "timed_out"
                 stop_reason = "timeout"
                 break
+
+            if step.kind == "navigate":
+                if self._is_cancelled(cancelled):
+                    record.state = "cancelled"
+                    stop_reason = "cancelled"
+                    break
+                remaining = self._remaining(step_deadline)
+                if remaining <= 0:
+                    record.state = "timed_out"
+                    stop_reason = "timeout"
+                    break
+                arguments = {
+                    "browser": workflow.browser,
+                    "tab_id": workflow.tab_id,
+                    "url": step.url,
+                }
+                try:
+                    response = self._call_tool(
+                        _NAVIGATE_TOOL,
+                        arguments,
+                        timeout=min(_MAX_CALL_TIMEOUT_SECONDS, remaining),
+                        step_kind=step.kind,
+                        action="navigate",
+                    )
+                except Exception:
+                    record.state = "outcome_unknown"
+                    record.delivered = None
+                    record.verified = None
+                    stop_reason = "outcome_unknown"
+                    break
+                parsed = _parse_navigation_response(response, workflow, step.url or "")
+                if parsed is None:
+                    record.state = "outcome_unknown"
+                    record.delivered = None
+                    record.verified = None
+                    stop_reason = "outcome_unknown"
+                    break
+                delivered, user_action_required = parsed
+                record.delivered = delivered
+                if delivered is None:
+                    record.state = "outcome_unknown"
+                    stop_reason = "outcome_unknown"
+                    break
+                record.verified = False
+                if not delivered:
+                    record.state = "user_action_required" if user_action_required else "not_delivered"
+                    stop_reason = record.state
+                    break
+                record.state = "dispatched_unverified"
+                if self._remaining(step_deadline) <= 0:
+                    stop_reason = "timeout"
+                    break
+                if self._is_cancelled(cancelled):
+                    stop_reason = "cancelled"
+                    break
+                continue
 
             if step.kind == "locate":
                 try:
@@ -533,7 +709,11 @@ class BrowserWorkflowRunner:
         step_kind: str,
         action: str | None = None,
     ) -> Mapping[str, Any]:
-        call_kind = "snapshot" if name == _SNAPSHOT_TOOL else "action" if name == _ACTION_TOOL else None
+        call_kind = (
+            "snapshot" if name == _SNAPSHOT_TOOL
+            else "action" if name in {_ACTION_TOOL, _NAVIGATE_TOOL}
+            else None
+        )
         started_ns = None
         if self._timeline is not None and call_kind is not None:
             try:
@@ -774,6 +954,10 @@ class BrowserWorkflowRunner:
                     raise WorkflowDefinitionError("poll_interval_ms must be between 25 and 1000")
             elif step.poll_interval_ms != 100:
                 raise WorkflowDefinitionError("poll_interval_ms is only configurable for wait steps")
+            if step.kind == "navigate":
+                _validate_navigation_url(step.url)
+            elif step.url is not None:
+                raise WorkflowDefinitionError("only navigate steps accept a URL")
 
 
 def _workflow_to_json(workflow: BrowserWorkflow, *, include_sensitive_text: bool) -> str:
@@ -789,11 +973,12 @@ def _workflow_to_json(workflow: BrowserWorkflow, *, include_sensitive_text: bool
         (step.locator is not None and bool(step.locator.label))
         or step.text is not None
         or step.expected_text is not None
+        or step.url is not None
         for step in workflow.steps
     )
     if has_sensitive_text and not include_sensitive_text:
         raise WorkflowDefinitionError(
-            "workflow contains text; pass include_sensitive_text=True to serialize it"
+            "workflow contains sensitive text or a URL; pass include_sensitive_text=True to serialize it"
         )
 
     steps: list[dict[str, Any]] = []
@@ -813,6 +998,8 @@ def _workflow_to_json(workflow: BrowserWorkflow, *, include_sensitive_text: bool
             item["expected_text"] = step.expected_text
         if step.kind == "wait_visible_text":
             item["poll_interval_ms"] = step.poll_interval_ms
+        if step.url is not None:
+            item["url"] = step.url
         steps.append(item)
 
     payload = {
@@ -936,6 +1123,13 @@ def _workflow_step_from_json(value: Any) -> WorkflowStep:
             expected_text=_require_workflow_json_string(item["expected_text"]),
             timeout_ms=item["timeout_ms"],
         )
+    if kind == "navigate":
+        item = _require_workflow_json_fields(value, {"step_id", "kind", "url", "timeout_ms"})
+        return WorkflowStep.navigate_to(
+            _require_workflow_json_string(item["step_id"]),
+            _require_workflow_json_string(item["url"]),
+            timeout_ms=item["timeout_ms"],
+        )
     raise WorkflowDefinitionError("workflow JSON step kind is unsupported")
 
 
@@ -967,6 +1161,8 @@ def _validate_workflow_unicode(workflow: BrowserWorkflow) -> None:
             values.append(step.text)
         if step.expected_text is not None:
             values.append(step.expected_text)
+        if step.url is not None:
+            values.append(step.url)
     try:
         for value in values:
             value.encode("utf-8", errors="strict")
@@ -1047,6 +1243,62 @@ class AsyncBrowserWorkflowRunner(BrowserWorkflowRunner):
                 record.state = "timed_out"
                 stop_reason = "timeout"
                 break
+
+            if step.kind == "navigate":
+                if self._is_cancelled(cancelled):
+                    record.state = "cancelled"
+                    stop_reason = "cancelled"
+                    break
+                remaining = self._remaining(step_deadline)
+                if remaining <= 0:
+                    record.state = "timed_out"
+                    stop_reason = "timeout"
+                    break
+                arguments = {
+                    "browser": workflow.browser,
+                    "tab_id": workflow.tab_id,
+                    "url": step.url,
+                }
+                try:
+                    response = await self._call_tool(
+                        _NAVIGATE_TOOL,
+                        arguments,
+                        timeout=min(_MAX_CALL_TIMEOUT_SECONDS, remaining),
+                        step_kind=step.kind,
+                        action="navigate",
+                    )
+                except Exception:
+                    record.state = "outcome_unknown"
+                    record.delivered = None
+                    record.verified = None
+                    stop_reason = "outcome_unknown"
+                    break
+                parsed = _parse_navigation_response(response, workflow, step.url or "")
+                if parsed is None:
+                    record.state = "outcome_unknown"
+                    record.delivered = None
+                    record.verified = None
+                    stop_reason = "outcome_unknown"
+                    break
+                delivered, user_action_required = parsed
+                record.delivered = delivered
+                if delivered is None:
+                    record.state = "outcome_unknown"
+                    stop_reason = "outcome_unknown"
+                    break
+                record.verified = False
+                if not delivered:
+                    record.state = "user_action_required" if user_action_required else "not_delivered"
+                    stop_reason = record.state
+                    break
+                record.state = "dispatched_unverified"
+                if self._remaining(step_deadline) <= 0:
+                    stop_reason = "timeout"
+                    break
+                if self._is_cancelled(cancelled):
+                    stop_reason = "cancelled"
+                    break
+                continue
 
             if step.kind == "locate":
                 try:
@@ -1319,7 +1571,11 @@ class AsyncBrowserWorkflowRunner(BrowserWorkflowRunner):
         step_kind: str,
         action: str | None = None,
     ) -> Mapping[str, Any]:
-        call_kind = "snapshot" if name == _SNAPSHOT_TOOL else "action" if name == _ACTION_TOOL else None
+        call_kind = (
+            "snapshot" if name == _SNAPSHOT_TOOL
+            else "action" if name in {_ACTION_TOOL, _NAVIGATE_TOOL}
+            else None
+        )
         started_ns = None
         if self._timeline is not None and call_kind is not None:
             try:

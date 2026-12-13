@@ -32,8 +32,8 @@ _OPERATION_PATHS = frozenset({
     _NATIVE_MCP_OPERATION_PATH,
 })
 _CALL_KINDS = frozenset({"snapshot", "action"})
-_STEP_KINDS = frozenset({"locate", "action", "wait_visible_text", "readback"})
-_BROWSER_ACTIONS = frozenset({"click", "fill_text", "check", "uncheck", "select_option", "scroll_into_view"})
+_STEP_KINDS = frozenset({"locate", "action", "wait_visible_text", "readback", "navigate"})
+_BROWSER_ACTIONS = frozenset({"click", "fill_text", "check", "uncheck", "select_option", "scroll_into_view", "navigate"})
 _COMPUTER_ACTIONS = frozenset({
     "screenshot", "click", "double_click", "right_click", "drag", "scroll", "type", "key",
 })
@@ -320,10 +320,13 @@ def _make_event(
     elif require_failure_kind and state == "transport_raised":
         raise ValueError("raised transports require a fixed failure_kind")
     if operation_path == _BROWSER_OPERATION_PATH:
-        if call_kind == "action" and step_kind != "action":
+        if call_kind == "action" and step_kind not in {"action", "navigate"}:
             raise ValueError("action calls must belong to action steps")
-        if step_kind == "action":
-            if action not in _BROWSER_ACTIONS:
+        if step_kind == "navigate":
+            if call_kind != "action" or action != "navigate":
+                raise ValueError("navigation events require the fixed navigate action enum")
+        elif step_kind == "action":
+            if action not in (_BROWSER_ACTIONS - {"navigate"}):
                 raise ValueError("action step requires a supported action enum")
         elif action is not None:
             raise ValueError("only action steps may include an action enum")
