@@ -15,7 +15,11 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Callable, Protocol
 
-from clients.maccontrol_operation_timeline import MAX_DURATION_MS, OperationTimeline
+from clients.maccontrol_operation_timeline import (
+    MAX_DURATION_MS,
+    OperationTimeline,
+    transport_failure_kind,
+)
 
 
 TOOL_NAME = "mac_computer_use"
@@ -391,7 +395,13 @@ class _MacControlComputerAdapter:
         except Exception:
             return None
 
-    def _record_transport_outcome(self, action: str, started_ns: int | None, state: str) -> None:
+    def _record_transport_outcome(
+        self,
+        action: str,
+        started_ns: int | None,
+        state: str,
+        failure_kind: str | None = None,
+    ) -> None:
         timeline = self._timeline
         if timeline is None:
             return
@@ -408,8 +418,9 @@ class _MacControlComputerAdapter:
                 action=action,
                 duration_ms=int(duration_ms),
                 state=state,
+                failure_kind=failure_kind,
             )
-        except Exception:
+        except BaseException:
             # Optional diagnostics must never change dispatch or result handling.
             pass
 
@@ -437,7 +448,12 @@ class _MacControlComputerAdapter:
         try:
             result = self._transport(TOOL_NAME, arguments, timeout=self.timeout)
         except BaseException as error:
-            self._record_transport_outcome(action, started_ns, "transport_raised")
+            self._record_transport_outcome(
+                action,
+                started_ns,
+                "transport_raised",
+                transport_failure_kind(error),
+            )
             if isinstance(error, TimeoutError):
                 raise MCPDispatchError(
                     action,

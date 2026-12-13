@@ -57,6 +57,33 @@ class OperationTimelineTests(unittest.TestCase):
         self.assertEqual(restored.to_json(), legacy_export)
         self.assertEqual(next(restored.replay()).operation_path, "browser_dom")
 
+    def test_appending_to_v1_upgrades_to_v2_without_inventing_legacy_failure_kind(self) -> None:
+        legacy_export = (
+            '{"events":[{"action":"click","call_kind":"action",'
+            '"duration_ms":2,"operation_path":"browser_dom","sequence":1,'
+            '"state":"transport_raised","step_kind":"action"}],'
+            '"schema":"maccontrol.operation-timeline","version":1}'
+        )
+        restored = OperationTimeline.from_json(legacy_export)
+        restored.record_computer_use_call(
+            action="screenshot",
+            duration_ms=3,
+            state="transport_raised",
+            failure_kind="timeout",
+        )
+
+        payload = json.loads(restored.to_json())
+        self.assertEqual(payload["version"], 2)
+        self.assertEqual(payload["legacy_v1_event_count"], 1)
+        self.assertNotIn("failure_kind", payload["events"][0])
+        self.assertEqual(payload["events"][1]["failure_kind"], "timeout")
+        self.assertEqual(OperationTimeline.from_json(restored.to_json()).to_json(), restored.to_json())
+
+        invalid_legacy_marker = json.loads(restored.to_json())
+        invalid_legacy_marker["legacy_v1_event_count"] = 2
+        with self.assertRaises(ValueError):
+            OperationTimeline.from_json(json.dumps(invalid_legacy_marker))
+
     def test_visual_computer_use_events_have_fixed_path_and_action_enums(self) -> None:
         timeline = OperationTimeline()
         actions = (
@@ -68,6 +95,7 @@ class OperationTimelineTests(unittest.TestCase):
                 action=action,
                 duration_ms=index,
                 state="transport_returned" if index % 2 == 0 else "transport_raised",
+                failure_kind=None if index % 2 == 0 else "transport_error",
             )
 
         serialized = timeline.to_json()
@@ -119,6 +147,7 @@ class OperationTimelineTests(unittest.TestCase):
                 tool_name=tool_name,
                 duration_ms=index,
                 state="transport_returned" if index % 2 == 0 else "transport_raised",
+                failure_kind=None if index % 2 == 0 else "transport_error",
             )
 
         serialized = timeline.to_json()
@@ -156,6 +185,7 @@ class OperationTimelineTests(unittest.TestCase):
     def test_native_transport_forwards_exact_allowlisted_calls_and_redacts_payloads(self) -> None:
         timeline = OperationTimeline()
         response = {
+            "isError": True,
             "result_body": "RESPONSE_BODY_SENTINEL",
             "image": "BASE64_IMAGE_SENTINEL",
         }
@@ -204,6 +234,7 @@ class OperationTimelineTests(unittest.TestCase):
         self.assertEqual([event.action for event in events], list(NATIVE_MCP_TOOL_ALLOWLIST))
         self.assertTrue(all(event.operation_path == "native_mcp" for event in events))
         self.assertTrue(all(event.state == "transport_returned" for event in events))
+        self.assertTrue(all(event.failure_kind is None for event in events))
         exported = timeline.to_json()
         replayed = json.dumps([event.as_dict() for event in events], sort_keys=True)
         for secret in (
@@ -257,11 +288,80 @@ class OperationTimelineTests(unittest.TestCase):
         self.assertEqual(event.operation_path, "native_mcp")
         self.assertEqual(event.action, "mac_ax_action")
         self.assertEqual(event.state, "transport_raised")
+        self.assertEqual(event.failure_kind, "timeout")
         exported = timeline.to_json()
         replayed = json.dumps(event.as_dict(), sort_keys=True)
         for secret in ("RAW_TRANSPORT_EXCEPTION_SENTINEL", "RAW_ACTION_SECRET"):
             self.assertNotIn(secret, exported)
             self.assertNotIn(secret, replayed)
+
+    def test_native_transport_maps_timeout_error_and_interruption_without_raw_details(self) -> None:
+        error_cases = (
+            (TimeoutError("TIMEOUT_MESSAGE_SENTINEL"), "timeout"),
+            (RuntimeError("ORDINARY_MESSAGE_SENTINEL"), "transport_error"),
+            (KeyboardInterrupt("INTERRUPTION_MESSAGE_SENTINEL"), "interrupted"),
+        )
+        for raised, expected_kind in error_cases:
+            with self.subTest(expected_kind=expected_kind):
+                timeline = OperationTimeline()
+
+                def transport(name: str, arguments: object, *, timeout: float) -> object:
+                    raise raised
+
+                wrapped = NativeMCPTimelineTransport(transport, timeline)
+                with self.assertRaises(type(raised)) as caught:
+                    wrapped("mac_key", {"key": "PRIVATE_KEY_SENTINEL"}, timeout=2.0)
+                self.assertIs(caught.exception, raised)
+                event = next(timeline.replay())
+                self.assertEqual(event.state, "transport_raised")
+                self.assertEqual(event.failure_kind, expected_kind)
+                serialized = timeline.to_json()
+                for secret in (
+                    type(raised).__name__,
+                    str(raised),
+                    "TIMEOUT_MESSAGE_SENTINEL",
+                    "ORDINARY_MESSAGE_SENTINEL",
+                    "INTERRUPTION_MESSAGE_SENTINEL",
+                    "PRIVATE_KEY_SENTINEL",
+                ):
+                    self.assertNotIn(secret, serialized)
+
+    def test_failure_kind_is_strictly_bound_to_raised_transports(self) -> None:
+        timeline = OperationTimeline()
+        for failure_kind in ("timeout", "transport_error", "interrupted"):
+            timeline.record_browser_call(
+                call_kind="snapshot",
+                step_kind="readback",
+                duration_ms=0,
+                state="transport_raised",
+                failure_kind=failure_kind,
+            )
+        with self.assertRaises(ValueError):
+            timeline.record_browser_call(
+                call_kind="snapshot",
+                step_kind="readback",
+                duration_ms=0,
+                state="transport_returned",
+                failure_kind="timeout",
+            )
+        with self.assertRaises(ValueError):
+            timeline.record_browser_call(
+                call_kind="snapshot",
+                step_kind="readback",
+                duration_ms=0,
+                state="transport_raised",
+                failure_kind="RAW_EXCEPTION_CLASS_SENTINEL",
+            )
+
+        payload = _valid_payload()
+        payload["events"][0]["failure_kind"] = "timeout"
+        with self.assertRaises(ValueError):
+            OperationTimeline.from_json(json.dumps(payload))
+
+        payload = _valid_payload()
+        payload["events"][0]["state"] = "transport_raised"
+        with self.assertRaises(ValueError):
+            OperationTimeline.from_json(json.dumps(payload))
 
     def test_native_transport_recorder_failures_and_full_timeline_are_best_effort(self) -> None:
         full_timeline = OperationTimeline()
@@ -340,6 +440,7 @@ class OperationTimelineTests(unittest.TestCase):
             action="click",
             duration_ms=9,
             state="transport_raised",
+            failure_kind="timeout",
         )
 
         exported = timeline.to_json()
