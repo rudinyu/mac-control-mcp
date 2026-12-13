@@ -484,17 +484,17 @@ class _MacControlComputerAdapter:
     @staticmethod
     def _dispatch_error_for_transport(
         action: str,
-        screenshot_action: bool,
+        observation_action: bool,
         error: BaseException,
     ) -> MCPDispatchError | None:
         if isinstance(error, TimeoutError):
             return MCPDispatchError(
                 action,
-                outcome_unknown=not screenshot_action,
+                outcome_unknown=not observation_action,
                 timed_out=True,
             )
         if isinstance(error, Exception):
-            return MCPDispatchError(action, outcome_unknown=not screenshot_action)
+            return MCPDispatchError(action, outcome_unknown=not observation_action)
         return None
 
     def _perform(self, action: str, parameters: Mapping[str, Any]) -> _Capture:
@@ -503,7 +503,9 @@ class _MacControlComputerAdapter:
             result = self._transport(TOOL_NAME, arguments, timeout=self.timeout)
         except BaseException as error:
             self._record_transport_exception(action, screenshot_action, started_ns, error)
-            dispatch_error = self._dispatch_error_for_transport(action, screenshot_action, error)
+            dispatch_error = self._dispatch_error_for_transport(
+                action, action in {"screenshot", "zoom"}, error
+            )
             if dispatch_error is not None:
                 raise dispatch_error from None
             raise
@@ -516,7 +518,9 @@ class _MacControlComputerAdapter:
             result = await self._transport(TOOL_NAME, arguments, timeout=self.timeout)
         except BaseException as error:
             self._record_transport_exception(action, screenshot_action, started_ns, error)
-            dispatch_error = self._dispatch_error_for_transport(action, screenshot_action, error)
+            dispatch_error = self._dispatch_error_for_transport(
+                action, action in {"screenshot", "zoom"}, error
+            )
             if dispatch_error is not None:
                 raise dispatch_error from None
             raise
@@ -534,10 +538,11 @@ class _MacControlComputerAdapter:
         if not isinstance(result, Mapping):
             raise MCPProtocolError("The MCP transport returned a non-object result.")
         metadata = result.get("structuredContent")
+        observation_action = action in {"screenshot", "zoom"}
         if result.get("isError") is True:
             raise MCPDispatchError(
                 action,
-                outcome_unknown=not screenshot_action,
+                outcome_unknown=not observation_action,
             )
         if not isinstance(metadata, Mapping):
             raise MCPProtocolError("MacControl returned no structuredContent evidence.")
@@ -561,6 +566,19 @@ class _MacControlComputerAdapter:
         if screenshot_action:
             if event_posted is not False or delivered is not False or metadata["keyboard_ready"] is not False:
                 raise MCPProtocolError("A screenshot response violated the observation-only contract.")
+        elif action == "zoom":
+            if event_posted is not False or delivered is not False:
+                raise MCPProtocolError("A zoom response violated the read-only capture contract.")
+            if previous is None:
+                raise MCPProtocolError("The zoom token disappeared before response validation.")
+            if metadata.get("code") is not None:
+                raise MCPProtocolError("MacControl returned a zoom outcome code instead of a valid crop image.")
+            if metadata.get("pid") != previous.target.pid or metadata.get("window_id") != previous.target.window_id:
+                raise MCPProtocolError("MacControl returned a different process or window after zoom.")
+            if metadata.get("bundle_id") != previous.target.bundle_id:
+                raise MCPProtocolError("MacControl returned a different app bundle after zoom.")
+            if metadata["keyboard_ready"] is not previous.keyboard_ready:
+                raise MCPProtocolError("MacControl changed keyboard_ready during read-only zoom.")
         else:
             if event_posted is not True or delivered != "unknown":
                 raise MCPProtocolError("An input response did not report the expected unverified event evidence.")
@@ -589,6 +607,10 @@ class _MacControlComputerAdapter:
         window_id = metadata.get("window_id")
         width = metadata.get("width")
         height = metadata.get("height")
+        image_width = metadata.get("image_width", width)
+        image_height = metadata.get("image_height", height)
+        if action == "zoom" and ("image_width" not in metadata or "image_height" not in metadata):
+            raise MCPProtocolError("MacControl returned no separate zoom crop image dimensions.")
         screenshot_id = metadata.get("screenshot_id")
         bundle_id = metadata.get("bundle_id")
         if not _is_int(pid) or pid <= 0 or not _is_int(window_id) or window_id <= 0:
@@ -597,6 +619,10 @@ class _MacControlComputerAdapter:
             raise MCPProtocolError("MacControl selected a different window than requested.")
         if not _is_int(width) or width <= 0 or not _is_int(height) or height <= 0:
             raise MCPProtocolError("MacControl returned invalid image-pixel dimensions.")
+        if not _is_int(image_width) or image_width <= 0 or not _is_int(image_height) or image_height <= 0:
+            raise MCPProtocolError("MacControl returned invalid JPEG image dimensions.")
+        if action != "zoom" and (image_width, image_height) != (width, height):
+            raise MCPProtocolError("Non-zoom image dimensions must match the screenshot token coordinate frame.")
         if not isinstance(screenshot_id, str) or not screenshot_id:
             raise MCPProtocolError("MacControl returned no fresh screenshot_id.")
         if screenshot_id in self._seen_screenshot_ids:
@@ -614,10 +640,10 @@ class _MacControlComputerAdapter:
 
         image_base64 = self._extract_image(result)
         decoded = base64.b64decode(image_base64, validate=True)
-        image_width, image_height = _jpeg_dimensions(decoded)
-        if (image_width, image_height) != (width, height):
+        jpeg_width, jpeg_height = _jpeg_dimensions(decoded)
+        if (jpeg_width, jpeg_height) != (image_width, image_height):
             raise MCPProtocolError(
-                "Screenshot metadata dimensions do not match the returned JPEG pixel dimensions."
+                "JPEG image dimensions do not match the returned image block."
             )
 
         self._seen_screenshot_ids.add(screenshot_id)
@@ -632,15 +658,15 @@ class _MacControlComputerAdapter:
         return _Capture(
             metadata=safe_evidence,
             image_base64=image_base64,
-            width=width,
-            height=height,
+            width=image_width,
+            height=image_height,
         )
 
     def _perform_for_provider(self, action: str, parameters: Mapping[str, Any]) -> _Capture:
         try:
             return self._perform(action, parameters)
         except MCPProtocolError as error:
-            if action == "screenshot":
+            if action in {"screenshot", "zoom"}:
                 raise
             raise MCPProtocolError(
                 f"{error} The input may have been posted, but its outcome is unknown. "
@@ -656,7 +682,7 @@ class _MacControlComputerAdapter:
         try:
             return await self._perform_async(action, parameters)
         except MCPProtocolError as error:
-            if action == "screenshot":
+            if action in {"screenshot", "zoom"}:
                 raise
             raise MCPProtocolError(
                 f"{error} The input may have been posted, but its outcome is unknown. "
@@ -922,11 +948,10 @@ class AnthropicComputerAdapter(_MacControlComputerAdapter):
     """Translate one Anthropic ``computer_toolset_20260801`` member call."""
 
     supported_actions = (
-        "screenshot", "left_click", "right_click", "middle_click", "double_click", "triple_click", "mouse_move",
+        "screenshot", "zoom", "left_click", "right_click", "middle_click", "double_click", "triple_click", "mouse_move",
         "left_click_drag", "scroll", "type", "key", "wait",
     )
     disabled_actions = (
-        "zoom",
         "left_mouse_down", "left_mouse_up", "cursor_position", "hold_key",
     )
 
@@ -963,7 +988,7 @@ class AnthropicComputerAdapter(_MacControlComputerAdapter):
         block = computer_calls[0]
         tool_id = _require_string(block.get("id"), "tool_use id")
         action: str | None = None
-        action_dispatched = False
+        input_dispatched = False
         try:
             self._claim_provider_id(tool_id)
             action, parameters = self._map_action(block.get("name"), block.get("input"))
@@ -972,11 +997,11 @@ class AnthropicComputerAdapter(_MacControlComputerAdapter):
                 time.sleep(parameters["duration"])
                 action, parameters = "screenshot", {}
             capture = self._perform_for_provider(action, parameters)
-            action_dispatched = action != "screenshot"
+            input_dispatched = action not in {"screenshot", "zoom"}
             self._validate_image_limits(capture)
         except ComputerClientError as error:
             message = str(error)
-            if action_dispatched or getattr(error, "outcome_unknown", False):
+            if input_dispatched or getattr(error, "outcome_unknown", False):
                 if "Do not resend it" not in message:
                     message += (
                         " The input may have been posted and its effect is unverified. "
@@ -994,6 +1019,14 @@ class AnthropicComputerAdapter(_MacControlComputerAdapter):
                 {
                     "type": "text",
                     "text": "This image is the selected app window only. Coordinates use its top-left image-pixel origin; the full desktop is not captured.",
+                },
+                self._anthropic_image(capture.image_base64),
+            ]
+        elif action == "zoom":
+            content = [
+                {
+                    "type": "text",
+                    "text": "This read-only image is a crop of the selected app window. Coordinates for future actions remain in the original full-window screenshot pixel space; the full desktop is not captured.",
                 },
                 self._anthropic_image(capture.image_base64),
             ]
@@ -1071,6 +1104,22 @@ class AnthropicComputerAdapter(_MacControlComputerAdapter):
         if name == "screenshot":
             _reject_extra_keys(raw, set(), name)
             return "screenshot", {}
+        if name == "zoom":
+            _reject_extra_keys(raw, {"region"}, name)
+            region = raw.get("region")
+            screenshot = self._screenshot
+            if screenshot is None:
+                raise StaleScreenshotError("Request a fresh MacControl screenshot before zoom.")
+            if not isinstance(region, (list, tuple)) or len(region) != 4:
+                raise UnsupportedActionError("Anthropic zoom region must contain four exact screenshot-pixel integers.")
+            x0, y0, x1, y1 = region
+            if not all(_is_int(value) for value in region):
+                raise UnsupportedActionError("Anthropic zoom region must contain four exact screenshot-pixel integers.")
+            if x0 < 0 or y0 < 0 or x1 <= x0 or y1 <= y0 or x1 > screenshot.width or y1 > screenshot.height:
+                raise UnsupportedActionError("Anthropic zoom region must be a positive rectangle inside the latest screenshot.")
+            return "zoom", {
+                "region": {"x": x0, "y": y0, "width": x1 - x0, "height": y1 - y0}
+            }
         if name == "wait":
             _reject_extra_keys(raw, {"duration"}, name)
             duration = raw.get("duration")
@@ -1221,7 +1270,7 @@ class AsyncAnthropicComputerAdapter(AnthropicComputerAdapter):
         block = computer_calls[0]
         tool_id = _require_string(block.get("id"), "tool_use id")
         action: str | None = None
-        action_dispatched = False
+        input_dispatched = False
         try:
             self._claim_provider_id(tool_id)
             action, parameters = self._map_action(block.get("name"), block.get("input"))
@@ -1230,11 +1279,11 @@ class AsyncAnthropicComputerAdapter(AnthropicComputerAdapter):
                 await asyncio.sleep(parameters["duration"])
                 action, parameters = "screenshot", {}
             capture = await self._perform_for_provider_async(action, parameters)
-            action_dispatched = action != "screenshot"
+            input_dispatched = action not in {"screenshot", "zoom"}
             self._validate_image_limits(capture)
         except ComputerClientError as error:
             message = str(error)
-            if action_dispatched or getattr(error, "outcome_unknown", False):
+            if input_dispatched or getattr(error, "outcome_unknown", False):
                 if "Do not resend it" not in message:
                     message += (
                         " The input may have been posted and its effect is unverified. "
@@ -1251,6 +1300,14 @@ class AsyncAnthropicComputerAdapter(AnthropicComputerAdapter):
                 {
                     "type": "text",
                     "text": "This image is the selected app window only. Coordinates use its top-left image-pixel origin; the full desktop is not captured.",
+                },
+                self._anthropic_image(capture.image_base64),
+            ]
+        elif action == "zoom":
+            content = [
+                {
+                    "type": "text",
+                    "text": "This read-only image is a crop of the selected app window. Coordinates for future actions remain in the original full-window screenshot pixel space; the full desktop is not captured.",
                 },
                 self._anthropic_image(capture.image_base64),
             ]

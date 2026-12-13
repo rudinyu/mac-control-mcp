@@ -504,7 +504,12 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertEqual(schema["required"], ["app", "action"])
         self.assertFalse(schema["additionalProperties"])
         self.assertEqual(properties["action"]["enum"],
-                         ["screenshot", "wait_region", "click", "double_click", "triple_click", "right_click", "middle_click", "move", "drag", "scroll", "type", "key"])
+                         ["screenshot", "zoom", "wait_region", "click", "double_click", "triple_click", "right_click", "middle_click", "move", "drag", "scroll", "type", "key"])
+        self.assertIn("read-only zoom crop", properties["action"]["description"])
+        self.assertEqual(properties["region"]["required"], ["x", "y", "width", "height"])
+        self.assertFalse(properties["region"]["additionalProperties"])
+        self.assertIn("exact half-open crop rectangle", properties["region"]["description"])
+        self.assertIn("same screenshot coordinate space", properties["region"]["description"])
         self.assertEqual(properties["app"]["type"], "string")
         self.assertEqual(properties["pid"]["type"], "integer")
         self.assertEqual(properties["pid"]["minimum"], 1)
@@ -558,10 +563,12 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertFalse(tool["annotations"].get("idempotentHint", False))
         output = tool["outputSchema"]
         for name in ("bundle_id", "pid", "window_id", "background", "full_resolution", "coordinate_space",
-                     "mode", "window_frame", "presentation_frame", "width", "height", "screenshot_id",
+                     "mode", "window_frame", "presentation_frame", "width", "height", "image_width", "image_height", "screenshot_id",
                      "keyboard_ready", "event_posted", "delivered", "verified", "foreground_changed",
                      "code", "retry", "reason", "evidence", "next_step"):
             self.assertIn(name, output["properties"])
+        for name in ("image_width", "image_height"):
+            self.assertEqual(output["properties"][name]["type"], ["integer", "null"])
         self.assertEqual(output["properties"]["mode"]["enum"], ["background_window", "visible_desktop"])
         self.assertEqual(output["properties"]["screenshot_id"]["type"], ["string", "null"])
         self.assertEqual(output["properties"]["observation"]["properties"]["status"]["enum"],

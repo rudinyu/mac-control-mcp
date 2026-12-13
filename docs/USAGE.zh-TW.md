@@ -73,6 +73,8 @@ Chrome、Firefox 和 Safari 的網頁操作方式，請參閱[瀏覽器 DOM 控�
 2. 從回傳圖片的左上角量出目標座標，以同一個 `app` 呼叫 `action: "click"`，並傳入該圖的 `screenshot_id`、`x` 和 `y`。工具會將圖片像素換算為視窗座標，再回傳點擊後的截圖及新 ID。如果截圖用了 `full_resolution: true`，後續動作也要沿用這個設定。
 3. 從新圖確認選取了預期欄位，再用它的 ID 呼叫 `action: "type"` 並傳入 `text`。從下一張圖核對文字是否出現。每個截圖 ID 只能用於一次輸入。遇到結果不明時，重新截圖確認後再決定是否重試。
 
+Anthropic `computer_toolset_20260801` 的 `zoom` 可在目前截圖中讀取局部細節：傳入 `region: [x0, y0, x1, y1]`，四個值都是完整視窗截圖座標中的整數；矩形採半開區間，右／下邊界可等於截圖寬高。此動作只讀，不送滑鼠、鍵盤或 AX 操作。MacControl 會在背景重新擷取同一個 PID／window／process-start 的 native-resolution 視窗，再由同一張 capture 產生 crop 和新完整視窗 token；前景需維持不變且視窗仍可安全擷取。回傳 JPEG 是 crop，只會等比例縮小、不會放大，且同時符合原完整截圖寬高及 Anthropic 圖像上限；結構化結果 `width`／`height` 和新 ID 仍對應完整視窗座標，`image_width`／`image_height` 才是 crop 圖片尺寸，因此 zoom 前後的座標基準不變。zoom 會消耗舊 ID；任何 capture、crop、身份或前景驗證失敗時都不發新 ID，舊 ID 不可重用。
+
 如果 App 需要時間處理動作，可在輸入動作設定 `wait_after_ms`，範圍為 0 到 5000，預設為 0。事件序列只會送出一次；等待從事件送出後開始，並在同一次呼叫擷取及回傳新畫面前結束，不會重送動作。若送出後取消請求或安全檢查失敗，結果會標為未知且不會回傳新截圖 ID。點擊所設定的 `keyboard_ready` 只會綁定等待後擷取的新畫面。
 
 若要等待截圖中的某個區域不再變動，請以該圖最新的 `screenshot_id` 呼叫 `action: "wait_region"`，並傳入像素矩形。未提供 `expected_text` 時，仍只比較像素，維持原本的 pixel-only 行為。若提供 `expected_text`（1–256 個 Unicode scalar），本機 Apple Vision OCR 只辨識指定截圖像素矩形的 crop；匹配採 Unicode 相容正規化、合併空白、忽略大小寫與變音符號的子字串比對。OCR 只在本機處理，不回傳辨識全文，也不傳到遠端；成功時只多回傳 `expected_text_observed: true`。操作會先消耗 ID，只有在區域像素持續不變達 `stable_for_ms`（100–5000，預設 500），且（若有要求）文字已出現後，才回傳新的完整視窗畫面與 ID。`require_change` 預設為 `false`。若要等舊列被新列取代，請設為 `true`：目前取樣的像素必須與已消耗的截圖不同，接著穩定滿 `stable_for_ms` 才會成功；同時提供 `expected_text` 時也仍須滿足此像素變更條件。必要條件一直不成立時，會等到完整的 `timeout_ms`，不會在 3 秒無進展後提早停止。若像素回到原畫面，包括 A→B→A 循環，都不會成功；既有循環停止條件仍可能提早終止等待。`timeout_ms` 從等待跨程序輸入鎖之前開始計時，排隊、ScreenCaptureKit 等待、OCR 和穩定判斷共用同一期限（1000–10000，預設 5000），且必須大於 `stable_for_ms`。部分公開的 WindowServer 視窗資訊呼叫是同步作業，macOS 無法中斷；若它在期限後才返回，操作會以逾時失敗且不發新截圖 ID，但整個回應可能晚於要求期限。成功時 `region_stability` 只含 `status`、相對於已消耗截圖的布林值 `pixels_changed` 和觀察次數，不會公開 fingerprint。OCR 發生錯誤時會安全地失敗；只有像素穩定不代表已確認文字，也不代表先前的輸入已生效。逾時、取消、OCR 錯誤或身分／安全條件改變時不會回傳新截圖 ID，舊 ID 不能重用。操作返回前會持有跨程序的輸入鎖。唯讀擷取在另一個使用者共用鎖後執行：系統呼叫逾時時不會繼續佔用輸入鎖，也不能在逾時後發出截圖 ID；唯一一個背景工作可能會留到 macOS 呼叫返回，期間其他 `wait_region` 會收到 busy。若擷取方式無法遵守要求期限，操作會停止，不會改用同步私有擷取備援。
@@ -135,7 +137,7 @@ Chrome、Firefox 和 Safari 的網頁操作方式，請參閱[瀏覽器 DOM 控�
 {"app":"TextEdit","action":"click","screenshot_id":"mac_computer_use回傳的新ID","x":120,"y":80,"method":"sky_click","background":true}
 ```
 
-支援的動作有 `screenshot`、`click`、`double_click`、`triple_click`、`right_click`、`middle_click`、`move`、`drag`、`scroll`、`type` 和 `key`。預設在背景操作。若 macOS 只保留縮圖，或 App 忽略背景輸入，任務允許接管可見桌面時，可用 `background: false` 重新截圖，讓目標 App 切到前景。後續輸入沿用同一模式。
+支援的動作有 `screenshot`、Anthropic 唯讀 `zoom`、`wait_region`、`click`、`double_click`、`triple_click`、`right_click`、`middle_click`、`move`、`drag`、`scroll`、`type` 和 `key`。預設在背景操作。若 macOS 只保留縮圖，或 App 忽略背景輸入，任務允許接管可見桌面時，可用 `background: false` 重新截圖，讓目標 App 切到前景。後續輸入沿用同一模式。
 
 若要嘗試讓被遮住的背景視窗繼續呈現，可在 `action: "screenshot"` 並設 `background: true` 時傳入 `keep_alive_when_occluded: true`；預設為 `false`。只有初始截圖通過一般驗證、符合原生尺寸，且能證明視窗有一部分可見時才會啟用。結果會回報 `occlusion_keep_alive.status`（`enabled`、`already_enabled`、`not_armed`、`unavailable` 或 `failed`），也可能附上原因。這是實驗性的盡力功能，使用執行時載入的 SkyLight SPI，不保證不同 App 或其他 Space 都能持續呈現。輔助程式結束時的清理、重新啟動時的復原，以及視窗關閉時都會嘗試還原原本設定；若共用鎖仍由另一個輔助程式持有，或無法確認程序或視窗身分，復原會保留記錄並等待重試，且不會阻塞目前持鎖的輔助程式。若 App 程序仍在執行，但 WindowServer 查詢未回傳已關閉視窗的可用資料，清理會繼續等待；只關閉視窗不一定能清除記錄，需等查詢恢復或程序結束。原本設定會在 SkyLight 設定變更後立即寫入復原記錄，因此輔助程式若剛好在兩者之間突然結束，通知可能維持停用且沒有復原記錄。此 SPI 無法將設定變更和記錄寫入合併為單一交易。
 

@@ -96,6 +96,10 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/tests/ComputerUseInputHoldTests.swift" \
   -o "$project_dir/.build/computer-use-input-hold-tests"
 swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/Sources/MacControl/ComputerUseZoom.swift" \
+  "$project_dir/tests/ComputerUseZoomTests.swift" \
+  -o "$project_dir/.build/computer-use-zoom-tests"
+swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/MacControl/Failure.swift" "$project_dir/Sources/Shared/JSON.swift" \
   "$project_dir/Sources/Shared/Cancellation.swift" \
   "$project_dir/Sources/MacControl/VisualStability.swift" \
@@ -170,6 +174,7 @@ swiftc -module-cache-path "$cache" -parse-as-library \
 "$project_dir/.build/computer-use-drag-path-tests"
 "$project_dir/.build/computer-use-post-action-wait-tests"
 "$project_dir/.build/computer-use-input-hold-tests"
+"$project_dir/.build/computer-use-zoom-tests"
 "$project_dir/.build/visual-stability-tests"
 "$project_dir/.build/visual-region-pixel-adapter-tests"
 "$project_dir/.build/expected-text-region-tests"
