@@ -41,6 +41,98 @@ struct ClipboardFileTransferTests {
         let rtfItem = try rtf.makePasteboardItem()
         precondition(rtfItem.data(forType: NSPasteboard.PasteboardType("public.rtf")) == rtfData)
 
+        var simulatedChangeCount = 7
+        var selectedFormats: [ClipboardFilePayload.Format] = []
+        let clipboardPNG = try ClipboardFilePayload.readClipboard(
+            formatName: "png", itemCount: 1, initialChangeCount: simulatedChangeCount,
+            currentChangeCount: { simulatedChangeCount },
+            selectedData: { format in
+                selectedFormats.append(format)
+                return format == .png ? pngData : rtfData
+            })
+        precondition(clipboardPNG.format == .png && clipboardPNG.data == pngData)
+        precondition(clipboardPNG.sourceChangeCount == 7)
+        precondition(selectedFormats == [.png], "only the selected type may be read for the source payload")
+        selectedFormats.removeAll()
+        let clipboardRTF = try ClipboardFilePayload.readClipboard(
+            formatName: "rtf", itemCount: 1, initialChangeCount: simulatedChangeCount,
+            currentChangeCount: { simulatedChangeCount },
+            selectedData: { format in
+                selectedFormats.append(format)
+                return format == .rtf ? rtfData : pngData
+            })
+        precondition(clipboardRTF.format == .rtf && clipboardRTF.data == rtfData)
+        precondition(selectedFormats == [.rtf], "RTF selection must not read another source type")
+        try rejected(.invalidClipboardFormat) {
+            try ClipboardFilePayload.readClipboard(formatName: "PNG", itemCount: 1,
+                                                    initialChangeCount: simulatedChangeCount,
+                                                    currentChangeCount: { simulatedChangeCount },
+                                                    selectedData: { _ in
+                                                        preconditionFailure("invalid formats must not read the source")
+                                                    })
+        }
+
+        try rejected(.missingClipboardFormat) {
+            try ClipboardFilePayload.readClipboard(formatName: "rtf", itemCount: 0,
+                                                    initialChangeCount: simulatedChangeCount,
+                                                    currentChangeCount: { simulatedChangeCount },
+                                                    selectedData: { _ in
+                                                        preconditionFailure("empty source must not request a type")
+                                                    })
+        }
+
+        try rejected(.ambiguousClipboardItems) {
+            try ClipboardFilePayload.readClipboard(formatName: "png", itemCount: 2,
+                                                    initialChangeCount: simulatedChangeCount,
+                                                    currentChangeCount: { simulatedChangeCount },
+                                                    selectedData: { _ in
+                                                        preconditionFailure("ambiguous sources must not request a type")
+                                                    })
+        }
+
+        try rejected(.invalidContent) {
+            try ClipboardFilePayload.readClipboard(formatName: "png", itemCount: 1,
+                                                    initialChangeCount: simulatedChangeCount,
+                                                    currentChangeCount: { simulatedChangeCount },
+                                                    selectedData: { _ in Data("not a png".utf8) })
+        }
+
+        try rejected(.tooLarge) {
+            try ClipboardFilePayload.readClipboard(formatName: "rtf", itemCount: 1,
+                                                    initialChangeCount: simulatedChangeCount,
+                                                    currentChangeCount: { simulatedChangeCount },
+                                                    selectedData: { _ in Data(repeating: 0, count: ClipboardFilePayload.maximumRTFBytes + 1) })
+        }
+
+        var clipboardReadStarted = false
+        try rejected(.changedDuringRead) {
+            try ClipboardFilePayload.readClipboard(
+                formatName: "png", itemCount: 1, initialChangeCount: simulatedChangeCount,
+                currentChangeCount: { simulatedChangeCount + 1 },
+                selectedData: { _ in
+                    clipboardReadStarted = true
+                    return pngData
+                })
+        }
+        precondition(!clipboardReadStarted, "a source changed before payload read must be rejected first")
+        simulatedChangeCount = 7
+        var postValidationCountChecks = 0
+        try rejected(.changedDuringRead) {
+            try ClipboardFilePayload.readClipboard(
+                formatName: "png", itemCount: 1, initialChangeCount: simulatedChangeCount,
+                currentChangeCount: {
+                    postValidationCountChecks += 1
+                    return postValidationCountChecks < 3 ? simulatedChangeCount : simulatedChangeCount + 1
+                },
+                selectedData: { _ in pngData })
+        }
+        precondition(ClipboardSourceReadPolicy.sourceStillCurrent(sourceChangeCount: 7, currentChangeCount: 7),
+                     "the source clipboard must still match before preservation begins")
+        precondition(!ClipboardSourceReadPolicy.sourceStillCurrent(sourceChangeCount: 7, currentChangeCount: 8),
+                     "a newer source clipboard must not be overwritten or pasted")
+        precondition(ClipboardSourceReadPolicy.sourceStillCurrent(sourceChangeCount: nil, currentChangeCount: 8),
+                     "file payloads do not pin an earlier clipboard change count")
+
         try rejected(.invalidPath) { try ClipboardFilePayload.load(path: "relative.png") }
         let mismatchURL = root.appendingPathComponent("mismatch.rtf")
         try pngData.write(to: mismatchURL)

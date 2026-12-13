@@ -780,7 +780,7 @@ private let computerUseActions = ["screenshot", "wait_region", "click", "double_
 private let windowActions = ["list", "focus", "move", "resize", "minimize", "restore"]
 private let keyModifiers = ["cmd", "shift", "alt", "ctrl"]
 // Tools that send input or perform a bounded per-app mutation, and how long another server's operation is serialized.
-private let inputTools: Set<String> = ["mac_mouse", "mac_scroll", "mac_type_text", "mac_paste_file", "mac_key", "mac_ax_action", "mac_ax_select_text", "mac_browser_action", "mac_screenshot", "mac_computer_use", "mac_record_start", "mac_request_screen_recording", "mac_launch_app", "mac_prepare_web_accessibility"]
+private let inputTools: Set<String> = ["mac_mouse", "mac_scroll", "mac_type_text", "mac_paste_file", "mac_paste_clipboard", "mac_key", "mac_ax_action", "mac_ax_select_text", "mac_browser_action", "mac_screenshot", "mac_computer_use", "mac_record_start", "mac_request_screen_recording", "mac_launch_app", "mac_prepare_web_accessibility"]
 private let appLaunchWaitSeconds: TimeInterval = 10
 private let inputLockSeconds: TimeInterval = 10
 // MacControl.app, whose screen-saver-level windows are the Screen Curtain's panels.
@@ -1600,6 +1600,35 @@ private final class MacControlServer: MCPServer {
                 "annotations": sendsInput
             ],
             [
+                "name": "mac_paste_clipboard",
+                "description": "Paste the current clipboard's explicitly selected PNG or RTF format from exactly one item into the focused field of the exact window in the latest background screenshot. Reads only the selected type for the source payload, with bounded content validation and change-count checks; source contents are never returned. The existing clipboard is saved for restoration, and newer clipboard changes are preserved. Requires background:true and a fresh mac_screenshot or mac_screenshot_markup screenshot_id. The target is never activated; posting is unverified, so inspect before another effect.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "format": ["type": "string", "enum": ["png", "rtf"], "description": "Required exact source type. The current pasteboard must contain exactly one item with this type. PNG is limited to 16 MiB and 16,777,216 decoded pixels; RTF is limited to 4 MiB and 1,000,000 parsed characters."],
+                        "app": appProperty("Must match the process owning the exact latest background screenshot. The target is never activated."),
+                        "background": ["type": "boolean", "enum": [true],
+                                       "description": "Must be true. This tool never activates the target or posts to the global keyboard."],
+                        "screenshot_id": ["type": "string", "description": "Required fresh MacControl screenshot token from the latest successful background mac_screenshot or mac_screenshot_markup of this exact window. It must be the latest unconsumed token."],
+                        "field": expectedField.merging(["description": "Optional currently focused AX text-field ref for a non-password field within the exact screenshot window. It may be paired with the required screenshot_id. If AX is unavailable, omit this after visually selecting the field and taking a fresh background screenshot."]) { $1 }
+                    ],
+                    "required": ["format", "app", "background", "screenshot_id"],
+                    "additionalProperties": false
+                ],
+                "outputSchema": output(["format": ["type": "string", "enum": ["png", "rtf"]],
+                                         "bytes": integer, "app": inputApp, "window": inputWindow,
+                                         "background": boolean, "event_posted": eventPosted,
+                                         "delivered": ["type": "string", "enum": ["unknown"]],
+                                         "verified": verified, "clipboard_restored": boolean,
+                                         "clipboard_change_preserved": boolean,
+                                         "foreground_app_before": foregroundApp, "foreground_app_after": foregroundApp,
+                                         "foreground_changed": foregroundChanged, "message": message],
+                                       required: ["format", "bytes", "app", "window", "background", "event_posted",
+                                                  "delivered", "verified", "clipboard_restored", "clipboard_change_preserved",
+                                                  "foreground_app_before", "foreground_app_after", "foreground_changed", "message"]),
+                "annotations": sendsInput
+            ],
+            [
                 "name": "mac_type_text",
                 "description": "Insert Unicode via clipboard paste, restoring prior contents when possible. Without screenshot_id, background input uses the focused AX field without clipboard or activation. With screenshot_id, auto keeps visual process routing and consumes on the first key post. sky_key targets only the captured window and consumes on focus setup; runtime support may be unavailable. A non-secure text field uses sky_key. For an AXGroup or AX-less editor with only sole-window proof, the existing window-numbered route is used and reported as key_method=windowed. Requires background:true, named app, and exact screenshot_id. Menu shortcuts are unsupported. Posting is unverified; inspect before another effect.",
                 "inputSchema": [
@@ -1895,6 +1924,7 @@ private final class MacControlServer: MCPServer {
         case "mac_scroll": return toolResult(try scroll(args))
         case "mac_type_text": return toolResult(try typeText(args))
         case "mac_paste_file": return toolResult(try pasteFile(args))
+        case "mac_paste_clipboard": return toolResult(try pasteClipboard(args))
         case "mac_key": return toolResult(try key(args))
         case "mac_computer_use":
             do { return try computerUse(args, regionWaitContext: regionWaitContext) }
@@ -6993,9 +7023,32 @@ private final class MacControlServer: MCPServer {
         guard let path = args["file_path"] as? String, !path.isEmpty, path.count <= 4096 else {
             throw ToolFailure("file_path must be an absolute local .png or .rtf file path no longer than 4096 characters.")
         }
+        return try pastePayload(args, toolName: "mac_paste_file", loadPayload: {
+            try ClipboardFilePayload.load(path: path)
+        })
+    }
+
+    private func pasteClipboard(_ args: [String: Any]) throws -> [String: Any] {
+        let allowed = Set(["format", "app", "background", "screenshot_id", "field"])
+        let unexpected = Set(args.keys).subtracting(allowed)
+        guard unexpected.isEmpty else {
+            throw ToolFailure("\(unexpected.sorted().joined(separator: ", ")) is not used with mac_paste_clipboard.")
+        }
+        guard let formatName = args["format"] as? String,
+              ClipboardFilePayload.Format(rawValue: formatName) != nil else {
+            throw ToolFailure("format must be exactly png or rtf.", .invalidArgs, delivered: false)
+        }
+        return try pastePayload(args, toolName: "mac_paste_clipboard", loadPayload: {
+            try ClipboardFilePayload.readClipboard(formatName: formatName, from: .general)
+        })
+    }
+
+    private func pastePayload(_ args: [String: Any],
+                              toolName: String,
+                              loadPayload: () throws -> ClipboardFilePayload) throws -> [String: Any] {
         guard let rawBackground = args["background"] as? NSNumber,
               CFGetTypeID(rawBackground) == CFBooleanGetTypeID(), rawBackground.boolValue else {
-            throw ToolFailure("mac_paste_file requires background:true and never activates the target.")
+            throw ToolFailure("\(toolName) requires background:true and never activates the target.")
         }
         guard let screenshotID = args["screenshot_id"] as? String, !screenshotID.isEmpty else {
             throw ToolFailure("Pass the fresh screenshot_id from the latest background mac_screenshot or mac_screenshot_markup call.", .staleScreenshot)
@@ -7005,7 +7058,7 @@ private final class MacControlServer: MCPServer {
         let (target, window) = try backgroundInputWindow(args, requireScreenshotID: true)
         guard let capture = lastCapture, capture.screenshotID == screenshotID,
               case .window(_, let topology) = capture.coordinates else {
-            throw ToolFailure("mac_paste_file requires the exact latest background window screenshot; no clipboard or input was changed.", .staleScreenshot)
+            throw ToolFailure("\(toolName) requires the exact latest background window screenshot; no clipboard or input was changed.", .staleScreenshot)
         }
         guard !SkyLightInputPolicy.isProtectedAuthenticationTarget(bundleIdentifier: target.bundleIdentifier) else {
             throw ToolFailure("Clipboard paste is disabled for a system authentication app.", .unsupported)
@@ -7049,9 +7102,12 @@ private final class MacControlServer: MCPServer {
 
         let payload: ClipboardFilePayload
         do {
-            payload = try ClipboardFilePayload.load(path: path)
+            payload = try loadPayload()
+        } catch let transferError as ClipboardFileTransferError {
+            let failureKind: FailureKind = toolName == "mac_paste_clipboard" ? .clipboardUnsafe : .invalidArgs
+            throw ToolFailure(transferError.localizedDescription, failureKind, delivered: false)
         } catch {
-            throw ToolFailure(error.localizedDescription)
+            throw ToolFailure(error.localizedDescription, .clipboardUnsafe, delivered: false)
         }
         let pasteboardItem: NSPasteboardItem
         do {
@@ -7074,7 +7130,7 @@ private final class MacControlServer: MCPServer {
             try cancellation.check()
             try requireAccessibility()
             try requireUnlocked()
-            try requireCurtainOff("clipboard file paste")
+            try requireCurtainOff("clipboard paste")
             guard !IsSecureEventInputEnabled() else {
                 throw ToolFailure("Secure Event Input is active; clipboard paste was stopped.", .unsupported)
             }
@@ -7118,6 +7174,11 @@ private final class MacControlServer: MCPServer {
 
         try validateTarget(requireScreenshotToken: true)
         let pasteboard = NSPasteboard.general
+        guard ClipboardSourceReadPolicy.sourceStillCurrent(sourceChangeCount: payload.sourceChangeCount,
+                                                            currentChangeCount: pasteboard.changeCount) else {
+            throw ToolFailure("The clipboard changed after the selected source was read; no payload was pasted and the newer contents were preserved.",
+                              .clipboardUnsafe, delivered: false)
+        }
         let clipboardSnapshot: ClipboardSnapshot
         do {
             clipboardSnapshot = try ClipboardSnapshot.capture(from: pasteboard)
@@ -7125,22 +7186,24 @@ private final class MacControlServer: MCPServer {
             throw ToolFailure(error.localizedDescription, .clipboardUnsafe)
         }
 
-        guard pasteboard.changeCount == clipboardSnapshot.changeCount else {
+        guard pasteboard.changeCount == clipboardSnapshot.changeCount,
+              ClipboardSourceReadPolicy.sourceStillCurrent(sourceChangeCount: payload.sourceChangeCount,
+                                                           currentChangeCount: clipboardSnapshot.changeCount) else {
             throw ToolFailure("The clipboard changed while its contents were being saved; no clipboard write or paste was attempted.", .clipboardUnsafe)
         }
         guard pasteboard.writeObjects([pasteboardItem]) else {
-            throw ToolFailure("The selected file could not be placed on the clipboard; no paste was attempted.", .clipboardUnsafe)
+            throw ToolFailure("The selected payload could not be placed on the clipboard; no paste was attempted.", .clipboardUnsafe)
         }
         let temporaryChangeCount = pasteboard.changeCount
-        let selectedFileStillOnClipboard = pasteboard.data(forType: payload.format.pasteboardType) == payload.data
+        let selectedPayloadStillOnClipboard = pasteboard.data(forType: payload.format.pasteboardType) == payload.data
         let countAfterClipboardRead = pasteboard.changeCount
-        if !selectedFileStillOnClipboard || countAfterClipboardRead != temporaryChangeCount {
+        if !selectedPayloadStillOnClipboard || countAfterClipboardRead != temporaryChangeCount {
             let newerClipboardChangeObserved = ClipboardRestorePolicy.newerClipboardChangeObserved(
                 temporaryChangeCount: temporaryChangeCount,
                 currentChangeCount: countAfterClipboardRead
             )
             let clipboardRestored = !newerClipboardChangeObserved && clipboardSnapshot.restore(to: pasteboard)
-            var failure = ToolFailure("The clipboard no longer contains the selected file payload; no paste event was sent. Inspect the clipboard before retrying.", .clipboardUnsafe)
+            var failure = ToolFailure("The clipboard no longer contains the selected payload; no paste event was sent. Inspect the clipboard before retrying.", .clipboardUnsafe)
             failure.details["event_posted"] = false
             failure.details["delivered"] = false
             failure.details["verified"] = false

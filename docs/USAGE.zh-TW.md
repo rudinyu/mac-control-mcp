@@ -254,6 +254,22 @@ PNG 限制為 16 MiB、解碼後最多 16,777,216 像素；RTF 限制為 4 MiB�
 
 本功能目前只有離線合成檔案與 protocol 測試；尚未執行真實接收視窗的 GUI 驗收。
 
+### `mac_paste_clipboard`
+
+| 參數 | 型別 | 說明 |
+| --- | --- | --- |
+| `format` | 必填，`png` 或 `rtf` | 指定只讀取目前剪貼簿的哪一種格式；剪貼簿必須恰有一個 item。 |
+| `app` | 字串，必填 | 擁有最新背景視窗截圖的執行中 App。 |
+| `background` | 必須為 `true` | 不會啟用目標 App，也不使用全域鍵盤輸入。 |
+| `screenshot_id` | 字串，必填 | 最新一次以 `app` 和 `background: true` 成功呼叫 `mac_screenshot` 或 `mac_screenshot_markup` 所得的 ID。 |
+| `field` | 字串 | 可選的目前 AX ref；必須是同一視窗中已取得焦點且非密碼的文字欄位。可和 `screenshot_id` 一起使用。 |
+
+來源讀取只向單一 item 要求指定的 pasteboard type。PNG 限制為 16 MiB／16,777,216 解碼像素；RTF 限制為 4 MiB／1,000,000 解析字元。讀取前後會核對剪貼簿變更計數，並在安裝貼上 payload 前再核對一次。格式不存在、多個 item、內容無效、超過限制或讀取期間剪貼簿改變，都會在貼上前停止。
+
+來源驗證後，工具會像 `mac_paste_file` 一樣先保存現有剪貼簿，以便貼上後還原所有格式。此保存快照會在本機讀取原剪貼簿資料；送往目標貼上的來源 payload 只取指定格式，回應不包含任何剪貼簿內容。若來源讀取後、快照前或 Command-V 前剪貼簿改變，會保留較新內容且不送事件。臨時 payload 安裝後，沿用檔案貼上流程：只有變更計數未變才還原，較新的剪貼簿更新會保留。結果只含格式、位元組數與傳遞證據；`event_posted` 不代表 App 已收到或處理貼上。
+
+來源選取、位元組驗證與 changeCount 判斷以合成 payload 和 fake reader 離線測試；測試不存取具名或 general pasteboard。尚未執行真實 App GUI 驗收。
+
 ### `mac_key`
 
 | 參數 | 型別 | 說明 |

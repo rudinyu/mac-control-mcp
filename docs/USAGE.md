@@ -252,6 +252,22 @@ The tool saves the current clipboard (up to 40 MB), places only the selected fil
 
 This feature has only offline synthetic-file and protocol coverage; a real receiver-window GUI acceptance has not been run.
 
+### `mac_paste_clipboard`
+
+| Parameter | Type | Notes |
+| --- | --- | --- |
+| `format` | `png` or `rtf`, required | Select exactly which type to read from the current clipboard. Exactly one clipboard item is required. |
+| `app` | string, required | Running app that owns the exact latest background window screenshot. |
+| `background` | `true`, required | The target is never activated and the tool does not use global keyboard input. |
+| `screenshot_id` | string, required | Fresh ID from the latest successful `mac_screenshot` or `mac_screenshot_markup` call with `app` and `background: true`. |
+| `field` | string | Optional current AX ref for a focused, non-password text field in the same window. It can be used together with `screenshot_id`. |
+
+The source read requests only the selected pasteboard type from its single item. PNG is limited to 16 MiB and 16,777,216 decoded pixels; RTF is limited to 4 MiB and 1,000,000 parsed characters. The pasteboard change count is checked before and after reading and again before the payload is installed for paste. Missing data, multiple items, invalid content, an oversized payload, or a change during reading stops the operation before paste.
+
+After source validation, the tool saves the existing clipboard so it can restore every format after the paste. This preservation snapshot reads the existing clipboard representations locally; the selected source payload is the only format returned to the paste flow, and no clipboard content is returned to the caller. If the source clipboard changes before the snapshot or before Command-V, the newer contents are left untouched and no event is posted. Once the temporary payload is installed, the existing file-paste checks apply: only an unchanged change count is restored, and a newer clipboard update is preserved. The result includes only the selected format and byte count plus delivery evidence. `event_posted` is not confirmation that the app received or handled the paste.
+
+The source selection, byte validation, and change-count decisions are tested offline with synthetic payloads and fake readers; tests do not access a named or general pasteboard. No real-app GUI acceptance has been run.
+
 ### `mac_key`
 
 | Parameter | Type | Notes |

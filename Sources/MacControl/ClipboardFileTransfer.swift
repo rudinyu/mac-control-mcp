@@ -6,6 +6,9 @@ import ImageIO
 enum ClipboardFileTransferError: Error, LocalizedError {
     case invalidPath
     case unsupportedType
+    case invalidClipboardFormat
+    case missingClipboardFormat
+    case ambiguousClipboardItems
     case tooLarge
     case changedDuringRead
     case invalidContent
@@ -18,16 +21,22 @@ enum ClipboardFileTransferError: Error, LocalizedError {
             return "file_path must name an absolute path to a regular local, non-symlink file."
         case .unsupportedType:
             return "Only .png and .rtf files are supported."
+        case .invalidClipboardFormat:
+            return "format must be exactly png or rtf."
+        case .missingClipboardFormat:
+            return "The current clipboard does not contain the selected format."
+        case .ambiguousClipboardItems:
+            return "The current clipboard must contain exactly one item for a safe paste."
         case .tooLarge:
-            return "The selected file exceeds the size limit for its format."
+            return "The selected payload exceeds the size limit for its format."
         case .changedDuringRead:
-            return "The selected file changed while it was being read; the clipboard was not changed."
+            return "The selected source changed while it was being read; no paste was attempted."
         case .invalidContent:
-            return "The selected file content is not a valid supported PNG or RTF payload."
+            return "The selected content is not a valid supported PNG or RTF payload."
         case .clipboardUnsafe:
             return "The existing clipboard could not be preserved safely; no paste was attempted."
         case .pasteboardWriteFailed:
-            return "The selected file could not be placed on the clipboard; no paste was attempted."
+            return "The selected payload could not be placed on the clipboard; no paste was attempted."
         }
     }
 }
@@ -60,6 +69,13 @@ struct ClipboardFilePayload {
 
     let format: Format
     let data: Data
+    let sourceChangeCount: Int?
+
+    init(format: Format, data: Data, sourceChangeCount: Int? = nil) {
+        self.format = format
+        self.data = data
+        self.sourceChangeCount = sourceChangeCount
+    }
 
     var byteCount: Int { data.count }
 
@@ -138,11 +154,57 @@ struct ClipboardFilePayload {
             throw ClipboardFileTransferError.changedDuringRead
         }
 
-        switch format {
-        case .png: try validatePNG(data)
-        case .rtf: try validateRTF(data)
-        }
+        try validateContent(data, format: format)
         return ClipboardFilePayload(format: format, data: data)
+    }
+
+    static func readClipboard(formatName: String, from pasteboard: NSPasteboard) throws -> ClipboardFilePayload {
+        let initialChangeCount = pasteboard.changeCount
+        let items = pasteboard.pasteboardItems ?? []
+        return try readClipboard(formatName: formatName,
+                                 itemCount: items.count,
+                                 initialChangeCount: initialChangeCount,
+                                 currentChangeCount: { pasteboard.changeCount },
+                                 selectedData: { format in
+                                     items.first?.data(forType: format.pasteboardType)
+                                 })
+    }
+
+    static func readClipboard(formatName: String,
+                              itemCount: Int,
+                              initialChangeCount: Int,
+                              currentChangeCount: () -> Int,
+                              selectedData: (Format) -> Data?) throws -> ClipboardFilePayload {
+        guard let format = Format(rawValue: formatName) else {
+            throw ClipboardFileTransferError.invalidClipboardFormat
+        }
+
+        guard itemCount == 1 else {
+            if itemCount == 0 { throw ClipboardFileTransferError.missingClipboardFormat }
+            throw ClipboardFileTransferError.ambiguousClipboardItems
+        }
+        guard currentChangeCount() == initialChangeCount else {
+            throw ClipboardFileTransferError.changedDuringRead
+        }
+
+        // Read exactly one item and only the explicitly selected pasteboard type.
+        let data = selectedData(format)
+        guard currentChangeCount() == initialChangeCount else {
+            throw ClipboardFileTransferError.changedDuringRead
+        }
+        guard let data else {
+            throw ClipboardFileTransferError.missingClipboardFormat
+        }
+        guard data.count <= format.maximumBytes else {
+            throw ClipboardFileTransferError.tooLarge
+        }
+        guard !data.isEmpty else { throw ClipboardFileTransferError.invalidContent }
+
+        try validateContent(data, format: format)
+        guard currentChangeCount() == initialChangeCount else {
+            throw ClipboardFileTransferError.changedDuringRead
+        }
+        return ClipboardFilePayload(format: format, data: data, sourceChangeCount: initialChangeCount)
     }
 
     // Resolve every component from a pinned directory descriptor. Checking URL symlinks before `open(path)`
@@ -242,6 +304,19 @@ struct ClipboardFilePayload {
         } catch {
             throw ClipboardFileTransferError.invalidContent
         }
+    }
+
+    private static func validateContent(_ data: Data, format: Format) throws {
+        switch format {
+        case .png: try validatePNG(data)
+        case .rtf: try validateRTF(data)
+        }
+    }
+}
+
+enum ClipboardSourceReadPolicy {
+    static func sourceStillCurrent(sourceChangeCount: Int?, currentChangeCount: Int) -> Bool {
+        sourceChangeCount == nil || sourceChangeCount == currentChangeCount
     }
 }
 
