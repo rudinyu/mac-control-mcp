@@ -301,6 +301,8 @@
 
 **本次 wait_region timeline 增量（0.84.0／build 109）：**`OperationTimeline.record_computer_use_call()` 的 `computer_use_visual` 固定 action enum 新增 `wait_region`，供直接操作 `mac_computer_use` 的呼叫端記錄並 round-trip `call_kind=action`、`step_kind=action`、耗時、transport 狀態及必要的固定 failure kind；OpenAI／Anthropic adapter 尚不會派送這個 action。事件不接受也不保存 ROI、OCR／expected text、`include_text_diff`／`text_changed`、screenshot ID、fingerprint 或其他 caller payload；replay 只檢視消毒事件，不派送。離線測試涵蓋 enum round-trip、額外 payload 欄位拒絕與隱私；未操作 GUI 或呼叫 provider API。此項只補齊 `wait_region` 的本機時間軸分類，不代表第 16 項完整驗收。
 
+**本次 direct `mac_computer_use` timeline 增量（0.85.0／build 110）：**同步與 async `NativeMCPTimelineTransport`／`AsyncNativeMCPTimelineTransport` 對工具名稱完全相同的 `mac_computer_use`，只讀 arguments 的頂層 `action`；若其為既有 computer-use 固定 enum，依 transport 的實際回傳／拋出記錄到 `computer_use_visual` 路徑，包含 `wait_region`。包裝器不記錄或檢查其他 arguments、結果本文、OCR／ROI、ID 或例外細節；未知、缺少或格式錯誤的 action 仍原樣透傳一次且不產生事件。同步／async fake tests 涵蓋 action enum、隱私、錯誤分類、async cancellation 原樣傳播，以及 recorder failure best-effort；沒有真實 MCP session、provider API 或 GUI 驗收。本增量只接通 direct transport 的本機 enum telemetry，不代表第 16 項完整驗收。
+
 ## 如何判定可以交付
 
 - MCP 欄位、舊客戶端相容性、視窗幾何、錯誤語意及鎖定競態進入 [既有 CI](../scripts/ci.sh)。無 AX 的背景操作沿用 [AppKit fixture](../tests/BackgroundInputFixture.swift) 和 [桌面驗收入口](../tests/test_background_input_fixture.py)。原生桌面驗收由明確啟用的測試執行，並記錄所用的 macOS、App 版本與顯示器配置。
