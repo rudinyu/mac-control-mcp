@@ -55,7 +55,22 @@ class MenuPathAXIntegrationRunnerTests(unittest.TestCase):
         self.assertIn("SKIP:", stdout.getvalue())
         self.assertIn(runner.RUN_ENVIRONMENT_VARIABLE, stdout.getvalue())
 
-    def test_exact_accessibility_preflight_failure_is_the_only_failure_skipped(self) -> None:
+    def test_main_passes_companion_mac_control_server_to_fixture(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="menu-path-server-argument-") as temporary:
+            directory = Path(temporary)
+            binary = self.write_executable(directory, "menu-path-ax-integration", "pass\n")
+            server = self.write_executable(directory, "mac-control-mcp", "pass\n")
+            stdout = io.StringIO()
+            with patch.dict(os.environ, {runner.RUN_ENVIRONMENT_VARIABLE: "1"}), patch.object(
+                runner, "_run_fixture", return_value=(0, "MenuPathAXIntegration passed")
+            ) as run_fixture, contextlib.redirect_stdout(stdout):
+                result = runner.main([str(binary)])
+
+        self.assertEqual(result, 0)
+        run_fixture.assert_called_once_with(binary.resolve(), server.resolve())
+        self.assertIn("PASS:", stdout.getvalue())
+
+    def test_accessibility_preflight_failure_is_intentionally_skipped(self) -> None:
         with tempfile.TemporaryDirectory(prefix="menu-path-preflight-") as temporary:
             binary = self.write_executable(
                 Path(temporary),
@@ -72,6 +87,23 @@ class MenuPathAXIntegrationRunnerTests(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertIn("SKIP:", stdout.getvalue())
         self.assertIn("no permission prompt or setting change was requested", stdout.getvalue())
+
+    def test_exact_unsafe_desktop_preflight_is_skipped_without_launching_fixture_child(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="menu-path-desktop-preflight-") as temporary:
+            binary = self.write_executable(
+                Path(temporary),
+                "unsafe-desktop-preflight",
+                "import sys\n"
+                f"print('MenuPathAXIntegration failed: {runner.DESKTOP_PREFLIGHT_FAILURE}', file=sys.stderr)\n"
+                "raise SystemExit(1)\n",
+            )
+            stdout = io.StringIO()
+            with patch.dict(os.environ, {runner.RUN_ENVIRONMENT_VARIABLE: "1"}), contextlib.redirect_stdout(stdout):
+                result = runner.main([str(binary)])
+
+        self.assertEqual(result, 0)
+        self.assertIn("SKIP:", stdout.getvalue())
+        self.assertIn("no child was started or settings changed", stdout.getvalue())
 
     def test_other_fixture_failure_is_propagated(self) -> None:
         with tempfile.TemporaryDirectory(prefix="menu-path-failure-") as temporary:

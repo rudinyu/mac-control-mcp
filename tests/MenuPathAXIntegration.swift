@@ -245,17 +245,233 @@ private final class FixtureProcess {
     }
 }
 
+private final class FixtureMCPClient {
+    private static let maximumResponseBytes = 256 * 1024
+
+    private let process = Process()
+    private let input = Pipe()
+    private let output = Pipe()
+    private var bufferedOutput = Data()
+    private var requestID = 0
+    private var stopped = false
+
+    init(serverExecutableURL: URL) throws {
+        process.executableURL = serverExecutableURL.standardizedFileURL
+        process.standardInput = input
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        guard process.isRunning, process.processIdentifier > 1 else {
+            throw FixtureFailure("The MacControl MCP server did not start as a verifiable process.")
+        }
+
+        do {
+            let initialized = try request("initialize", params: ["protocolVersion": "2025-11-25"])
+            guard initialized["result"] is [String: Any] else {
+                throw FixtureFailure("The MacControl MCP server did not complete its read-only initialize handshake.")
+            }
+            try notifyInitialized()
+        } catch {
+            stopAfterInitializationFailure()
+            throw error
+        }
+    }
+
+    deinit {
+        stopAfterInitializationFailure()
+    }
+
+    func preflight() throws -> FixtureMCPPreflight {
+        let result = try callTool("mac_status", arguments: [:])
+        guard result["isError"] as? Bool != true,
+              let status = result["structuredContent"] as? [String: Any],
+              let accessibility = status["accessibility"] as? Bool,
+              let screenLocked = status["screen_locked"] as? Bool,
+              let curtainState = status["curtain_state"] as? String else {
+            throw FixtureFailure("The MacControl status did not prove Accessibility, unlock, and curtain state.")
+        }
+        guard !screenLocked, curtainState == "off" else {
+            return .desktopUnavailable
+        }
+        guard accessibility else {
+            return .serverAccessibilityUnavailable
+        }
+        return .ready
+    }
+
+    func assertReadOnlyMenuResolution(for fixture: FixtureProcess) throws {
+        guard let appName = NSRunningApplication(processIdentifier: fixture.pid)?.localizedName,
+              !appName.isEmpty else {
+            throw FixtureFailure("The synthetic menu fixture has no unique running-app name for mac_menu_resolve.")
+        }
+        let result = try callTool("mac_menu_resolve", arguments: [
+            "app": appName,
+            "path": ["File", "Export"]
+        ])
+        guard result["isError"] as? Bool != true,
+              let resolved = result["structuredContent"] as? [String: Any],
+              let resolvedPID = (resolved["pid"] as? NSNumber)?.int32Value,
+              let entries = resolved["path"] as? [[String: Any]] else {
+            throw FixtureFailure("mac_menu_resolve did not return a successful structured result for the synthetic fixture.")
+        }
+
+        let components = entries.compactMap { $0["component"] as? String }
+        let roles = entries.compactMap { $0["role"] as? String }
+        let refs = entries.compactMap { $0["ref"] as? String }
+        let targetRef = resolved["target_ref"] as? String
+        let snapshot = resolved["snapshot"] as? String
+        guard resolvedPID == fixture.pid,
+              resolved["complete"] as? Bool == true,
+              components == ["File", "Export"],
+              roles == ["AXMenuBarItem", "AXMenuItem"],
+              refs.count == entries.count,
+              refs.allSatisfy({ !$0.isEmpty }),
+              refs.last == targetRef,
+              targetRef?.isEmpty == false,
+              snapshot?.isEmpty == false,
+              resolved["target_role"] as? String == "AXMenuItem",
+              resolved["open_submenus"] as? Bool == false,
+              resolved["press_target"] as? Bool == false,
+              (resolved["submenu_press_attempts"] as? [String])?.isEmpty == true,
+              (resolved["submenu_press_acknowledged"] as? [String])?.isEmpty == true,
+              resolved["target_press_attempted"] as? Bool == false,
+              resolved["target_press_acknowledged"] as? Bool == false,
+              resolved["final_leaf_activated"] as? Bool == false else {
+            throw FixtureFailure("mac_menu_resolve did not preserve the exact synthetic PID/path or read-only result contract.")
+        }
+        print("mac_menu_resolve MCP path matched the synthetic PID and File → Export without an AXPress.")
+    }
+
+    func stopAndVerify() throws {
+        guard !stopped else { return }
+        stopped = true
+        try input.fileHandleForWriting.close()
+        process.waitUntilExit()
+        output.fileHandleForReading.closeFile()
+        guard !process.isRunning, process.terminationStatus == 0 else {
+            throw FixtureFailure("The MacControl MCP server was not reaped cleanly after stdin closed.")
+        }
+    }
+
+    private func callTool(_ name: String, arguments: [String: Any]) throws -> [String: Any] {
+        let response = try request("tools/call", params: ["name": name, "arguments": arguments])
+        guard let result = response["result"] as? [String: Any] else {
+            throw FixtureFailure("The MacControl MCP server did not return a tool result.")
+        }
+        return result
+    }
+
+    private func notifyInitialized() throws {
+        let notification: [String: Any] = [
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        ]
+        try writeLine(notification)
+    }
+
+    private func request(_ method: String, params: [String: Any]) throws -> [String: Any] {
+        requestID += 1
+        let requestID = self.requestID
+        try writeLine([
+            "jsonrpc": "2.0",
+            "id": requestID,
+            "method": method,
+            "params": params
+        ])
+        let responseData = try readLine()
+        guard let response = try JSONSerialization.jsonObject(with: responseData) as? [String: Any],
+              (response["id"] as? NSNumber)?.intValue == requestID else {
+            throw FixtureFailure("The MacControl MCP server returned a malformed or mismatched JSON-RPC response.")
+        }
+        guard response["error"] == nil else {
+            throw FixtureFailure("The MacControl MCP server returned a JSON-RPC error during the read-only fixture test.")
+        }
+        return response
+    }
+
+    private func writeLine(_ object: [String: Any]) throws {
+        let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes])
+        var line = data
+        line.append(0x0A)
+        try input.fileHandleForWriting.write(contentsOf: line)
+    }
+
+    private func readLine() throws -> Data {
+        let descriptor = output.fileHandleForReading.fileDescriptor
+        let deadline = Date().addingTimeInterval(15)
+        while Date() < deadline {
+            if let newline = bufferedOutput.firstIndex(of: 0x0A) {
+                let line = Data(bufferedOutput[..<newline])
+                bufferedOutput.removeSubrange(bufferedOutput.startIndex...newline)
+                return line
+            }
+            var descriptorState = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+            let remainingMilliseconds = max(1, Int32(min(250, deadline.timeIntervalSinceNow * 1_000)))
+            let pollResult = poll(&descriptorState, 1, remainingMilliseconds)
+            if pollResult < 0 {
+                if errno == EINTR { continue }
+                throw FixtureFailure("Could not wait for the MacControl MCP response pipe (errno \(errno)).")
+            }
+            if pollResult == 0 { continue }
+
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            let count = Darwin.read(descriptor, &buffer, buffer.count)
+            if count < 0 {
+                if errno == EINTR { continue }
+                throw FixtureFailure("Could not read the MacControl MCP response pipe (errno \(errno)).")
+            }
+            guard count > 0 else {
+                throw FixtureFailure("The MacControl MCP server exited before returning a response.")
+            }
+            bufferedOutput.append(contentsOf: buffer.prefix(count))
+            guard bufferedOutput.count <= Self.maximumResponseBytes else {
+                throw FixtureFailure("The MacControl MCP response exceeded the fixture's bounded read size.")
+            }
+        }
+        throw FixtureFailure("The MacControl MCP server did not respond within the fixture deadline.")
+    }
+
+    private func stopAfterInitializationFailure() {
+        guard !stopped else { return }
+        stopped = true
+        try? input.fileHandleForWriting.close()
+        if process.isRunning {
+            process.terminate()
+            process.waitUntilExit()
+        }
+        try? output.fileHandleForReading.close()
+    }
+}
+
+private enum FixtureMCPPreflight {
+    case ready
+    case serverAccessibilityUnavailable
+    case desktopUnavailable
+}
+
 @main
 private struct MenuPathAXIntegration {
     static func main() {
-        if CommandLine.arguments.count >= 4,
-           CommandLine.arguments[1] == "--menu-path-fixture-child" {
-            runFixtureChild(modeName: CommandLine.arguments[2], readinessToken: CommandLine.arguments[3])
+        let arguments = Array(CommandLine.arguments.dropFirst())
+        if arguments.count >= 3, arguments[0] == "--menu-path-fixture-child" {
+            runFixtureChild(modeName: arguments[1], readinessToken: arguments[2])
             return
         }
 
         do {
-            try runReadOnlyIntegrationChecks()
+            let serverExecutableURL: URL?
+            if arguments.isEmpty {
+                serverExecutableURL = nil
+            } else if arguments.count == 2, arguments[0] == "--mac-control-server" {
+                let serverURL = URL(fileURLWithPath: arguments[1]).standardizedFileURL
+                guard FileManager.default.isExecutableFile(atPath: serverURL.path) else {
+                    throw FixtureFailure("The supplied MacControl MCP server binary is not executable.")
+                }
+                serverExecutableURL = serverURL
+            } else {
+                throw FixtureFailure("Expected no arguments or --mac-control-server followed by its executable path.")
+            }
+            try runReadOnlyIntegrationChecks(serverExecutableURL: serverExecutableURL)
             print("MenuPathAXIntegration passed")
         } catch {
             fputs("MenuPathAXIntegration failed: \(error)\n", stderr)
@@ -263,12 +479,58 @@ private struct MenuPathAXIntegration {
         }
     }
 
-    private static func runReadOnlyIntegrationChecks() throws {
-        guard AXIsProcessTrusted() else {
-            throw FixtureFailure("Accessibility permission is not available; no permission prompt or setting change was requested.")
-        }
+    private static func runReadOnlyIntegrationChecks(serverExecutableURL: URL?) throws {
         let originalFrontmostPID = fixtureFrontmostPID()
 
+        if let serverExecutableURL {
+            try withMCPServer(serverExecutableURL) { mcpClient in
+                switch try mcpClient.preflight() {
+                case .ready:
+                    if AXIsProcessTrusted() {
+                        try runSyntheticResolverChecks(originalFrontmostPID: originalFrontmostPID,
+                                                       mcpClient: mcpClient)
+                    } else {
+                        print("Direct AX resolver checks skipped: the fixture runner process lacks Accessibility trust; no permission prompt or setting change was requested.")
+                        try runMCPOnlyCheck(originalFrontmostPID: originalFrontmostPID,
+                                            mcpClient: mcpClient)
+                    }
+                case .serverAccessibilityUnavailable:
+                    throw FixtureFailure("Accessibility permission is not available; no permission prompt or setting change was requested.")
+                case .desktopUnavailable:
+                    throw FixtureFailure("The local desktop is locked or the Screen Curtain is not off; no fixture child or menu action was started.")
+                }
+            }
+        } else {
+            guard AXIsProcessTrusted() else {
+                throw FixtureFailure("Accessibility permission is not available; no permission prompt or setting change was requested.")
+            }
+            print("MCP E2E skipped: no sibling mac-control-mcp binary was supplied; direct synthetic AX resolver checks will still run.")
+            try runSyntheticResolverChecks(originalFrontmostPID: originalFrontmostPID, mcpClient: nil)
+        }
+    }
+
+    private static func withMCPServer(_ executableURL: URL,
+                                      body: (FixtureMCPClient) throws -> Void) throws {
+        let client = try FixtureMCPClient(serverExecutableURL: executableURL)
+        var bodyFailure: Error?
+        do {
+            try body(client)
+        } catch {
+            bodyFailure = error
+        }
+        do {
+            try client.stopAndVerify()
+        } catch {
+            if let bodyFailure {
+                throw FixtureFailure("\(bodyFailure); MacControl MCP server cleanup also failed: \(error)")
+            }
+            throw error
+        }
+        if let bodyFailure { throw bodyFailure }
+    }
+
+    private static func runSyntheticResolverChecks(originalFrontmostPID: pid_t?,
+                                                    mcpClient: FixtureMCPClient?) throws {
         try withFixture(.standard, originalFrontmostPID: originalFrontmostPID) { fixture in
             let menuBar = try menuBarElement(for: fixture.pid)
             let resolver = MenuPathResolver(limits: MenuPathLimits(
@@ -282,17 +544,24 @@ private struct MenuPathAXIntegration {
             let exportResult = resolver.resolve(["File", "Export"], from: menuBar,
                                                 using: reader, isCancelled: { false })
             guard case .success(let exportPath) = exportResult,
-                  exportPath.steps.last?.component == "Export",
-                  exportPath.steps.last?.role == "AXMenuItem" else {
+                  exportPath.steps.map(\.component) == ["File", "Export"],
+                  exportPath.steps.map(\.role) == ["AXMenuBarItem", "AXMenuItem"],
+                  exportPath.identities.count == 2,
+                  Set(exportPath.identities).count == exportPath.identities.count else {
                 throw FixtureFailure("The real AXMenuBar → AXMenuBarItem → AXMenu → AXMenuItem path File → Export did not resolve uniquely: \(describe(exportResult)).")
+            }
+            if let mcpClient {
+                try mcpClient.assertReadOnlyMenuResolution(for: fixture)
             }
 
             let nestedResult = resolver.resolve(["File", "More", "Recent"], from: menuBar,
                                                  using: reader, isCancelled: { false })
             switch nestedResult {
             case .success(let nestedPath):
-                guard nestedPath.steps.last?.component == "Recent",
-                      nestedPath.steps.last?.role == "AXMenuItem" else {
+                guard nestedPath.steps.map(\.component) == ["File", "More", "Recent"],
+                      nestedPath.steps.map(\.role) == ["AXMenuBarItem", "AXMenuItem", "AXMenuItem"],
+                      nestedPath.identities.count == 3,
+                      Set(nestedPath.identities).count == nestedPath.identities.count else {
                     throw FixtureFailure("The exposed nested submenu resolved to the wrong AX item.")
                 }
                 print("Nested submenu was exposed in AX and resolved through direct children.")
@@ -325,6 +594,14 @@ private struct MenuPathAXIntegration {
                   failure.issue == .noMatch || failure.issue == .childrenIncomplete else {
                 throw FixtureFailure("A submenu absent from AX must fail closed, got \(describe(result)).")
             }
+            try assertForegroundUnchanged(originalFrontmostPID, fixturePID: fixture.pid)
+        }
+    }
+
+    private static func runMCPOnlyCheck(originalFrontmostPID: pid_t?,
+                                        mcpClient: FixtureMCPClient) throws {
+        try withFixture(.standard, originalFrontmostPID: originalFrontmostPID) { fixture in
+            try mcpClient.assertReadOnlyMenuResolution(for: fixture)
             try assertForegroundUnchanged(originalFrontmostPID, fixturePID: fixture.pid)
         }
     }
