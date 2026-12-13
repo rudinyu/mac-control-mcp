@@ -63,6 +63,8 @@ result = await runner.run("synthetic_form", timeout_ms=30000)
 
 兩種 runner 都由呼叫端持有 MCP session 與 transport。async runner 每次只 await 一次已派送的工具呼叫；`wait_for_text` 會依輪詢間隔發出多次獨立的唯讀 snapshot。
 
+同步與 async runner 都提供 `unregister(name) -> bool`，可移除該 runner 記憶體 registry 中指定的 workflow：成功移除回傳 `True`，名稱不存在回傳 `False`，非字串名稱會丟出 `TypeError`。此操作不呼叫 transport、不寫檔，也不更動 timeline。它只丟棄 runner 對定義的參照；呼叫端若另有 workflow 物件或副本，仍須自行管理，不代表安全記憶體抹除。
+
 ## 明確呼叫的可見正文 reader
 
 若程式要把目前分頁中可見的正文交給自己的後續邏輯，可明確呼叫獨立 reader。它接收同一個 caller-owned MCP transport，並在每次呼叫時指定 browser 和 tab：

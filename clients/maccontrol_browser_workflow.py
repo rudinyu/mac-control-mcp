@@ -379,6 +379,16 @@ class BrowserWorkflowRunner:
             raise WorkflowDefinitionError("workflow name is already registered")
         self._workflows[workflow.name] = workflow
 
+    def unregister(self, name: str) -> bool:
+        """Drop one workflow reference from this runner's in-memory registry."""
+
+        if not isinstance(name, str):
+            raise TypeError("workflow name must be a string")
+        if name not in self._workflows:
+            return False
+        del self._workflows[name]
+        return True
+
     def run(
         self,
         name: str,

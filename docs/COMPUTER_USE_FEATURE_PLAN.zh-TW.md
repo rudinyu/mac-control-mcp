@@ -215,6 +215,8 @@
 
 **本次 bounded first slice（0.64.0／build 89）：**擴充同步與 async `WorkflowStep.wait_for_text`，支援 `present=False` 等待預期可見文字消失；預設 `present=True` 維持原有找到文字即成功。文字出現時繼續 bounded polling；只有完整有效、browser/tab 身分相符且 cursor 頁面全數掃完的結果確認文字不存在，才以 `state=observed` 成功。`StepEvidence.observed` 保留最近一次有效 presence observation：找到文字為 true，只有完整 cursor 掃描後確認無文字才為 false；失敗／不完整掃描不會被當成 false。截斷／超頁、錯誤／重複／過期 cursor、MCP／transport error、cancel、timeout 都 fail closed，不代表文字不存在。schema v1 缺少 `present` 的舊 wait 定義仍按 true 載入；只有 false 才輸出，欄位僅適用 `wait_for_text`／`wait_for_locator` 且必須是 exact bool。fake-only sync／async 測試涵蓋分頁延遲消失、預設出現等待、timeout、失敗和隱私；沒有 GUI 或真實瀏覽器操作。本增量只擴充第 15 項文字等待條件，不代表完整驗收。
 
+**本次 bounded lifecycle 增量（0.65.0／build 90）：**同步與 async `BrowserWorkflowRunner` 共用 `unregister(name)`，只從該 runner 的記憶體 registry 移除一個定義參照；移除成功回傳 true，已不存在或未知名稱回傳 false，非字串名稱丟出 `TypeError`。移除、查無名稱及重新註冊都不呼叫 transport、不寫檔、不更動 caller-owned timeline。呼叫端其他 workflow 副本不受影響；這不是安全記憶體抹除。sync／async fake transport tests 驗證成功／重複／未知移除、移除後的通用 KeyError、重新註冊及零 dispatch。本切片僅提供 runner registry 的記憶體生命週期管理，不代表完整驗收。
+
 ### 17．帶修飾鍵的點擊、拖曳路徑與限時按住
 
 目前支援快捷鍵、起終點拖曳、帶修飾鍵的截圖綁定左鍵／右鍵點擊與拖曳及捲動、經過多個中間路點的拖曳，以及左鍵 click 和鍵盤「修飾鍵＋單鍵或 2–4 普通鍵」的限時按住。`type` 是逐字 Unicode 輸入，使用成對文字事件，不代表可持續按住的實體單鍵；文字按住列為 known issue，需先定義接收端行為，目前維持逐字輸入。按住操作須在取消、失焦或工作階段結束時釋放代理已按下的鍵或按鈕。[現有視窗與路徑核對](../Sources/MacControl/ComputerUseScreen.swift) · [Claude API 的按住與修飾鍵](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool) · [Cua 拖曳事件](https://cua.ai/docs/cua-driver/reference/mcp-tools/pointer-cursor-and-browser)

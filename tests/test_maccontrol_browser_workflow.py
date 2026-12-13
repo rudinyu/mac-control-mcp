@@ -300,6 +300,26 @@ class BrowserWorkflowTests(unittest.TestCase):
         clock = clock or FakeClock()
         return BrowserWorkflowRunner(fake, clock=clock, sleep=clock.sleep, timeline=timeline)
 
+    def test_unregister_drops_registered_definition_without_transport_calls(self) -> None:
+        fake = FakeBrowserMCP()
+        runner = self.make_runner(fake)
+        workflow = _form_workflow()
+        runner.register(workflow)
+
+        self.assertTrue(runner.unregister("synthetic_form"))
+        self.assertFalse(runner.unregister("synthetic_form"))
+        self.assertFalse(runner.unregister("missing_workflow"))
+        with self.assertRaises(KeyError) as missing:
+            runner.run("synthetic_form")
+        self.assertEqual(missing.exception.args, ("workflow is not registered",))
+
+        # Re-registering succeeds after the prior registry reference was dropped.
+        runner.register(workflow)
+        self.assertTrue(runner.unregister("synthetic_form"))
+        with self.assertRaises(TypeError):
+            runner.unregister(None)  # type: ignore[arg-type]
+        self.assertEqual(fake.calls, [])
+
     def test_synthetic_form_locate_fill_wait_readback_uses_fresh_refs_and_redacts(self) -> None:
         fake = FakeBrowserMCP()
         runner = self.make_runner(fake)
@@ -2283,6 +2303,25 @@ class AsyncBrowserWorkflowTests(unittest.IsolatedAsyncioTestCase):
             transport, clock=clock, sleep=sleep, timeline=timeline
         )
         return runner, transport, clock
+
+    async def test_async_runner_unregister_drops_definition_without_transport_calls(self) -> None:
+        fake = FakeBrowserMCP()
+        runner, transport, _ = self.make_runner(fake)
+        workflow = _form_workflow()
+        runner.register(workflow)
+
+        self.assertTrue(runner.unregister("synthetic_form"))
+        self.assertFalse(runner.unregister("synthetic_form"))
+        self.assertFalse(runner.unregister("missing_workflow"))
+        with self.assertRaises(KeyError) as missing:
+            await runner.run("synthetic_form")
+        self.assertEqual(missing.exception.args, ("workflow is not registered",))
+
+        runner.register(workflow)
+        self.assertTrue(runner.unregister("synthetic_form"))
+        with self.assertRaises(TypeError):
+            runner.unregister(None)  # type: ignore[arg-type]
+        self.assertEqual(transport.calls, [])
 
     async def test_definition_validation_runs_before_async_transport(self) -> None:
         fake = FakeBrowserMCP()
