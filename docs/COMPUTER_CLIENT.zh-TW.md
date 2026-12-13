@@ -29,7 +29,7 @@ inspect_locally(result.mcp_evidence)
 print(timeline.to_json())  # 選擇性匯出消毒後的結構化事件
 ```
 
-Anthropic 使用 `AnthropicComputerAdapter`。把 `toolset_definition()` 放進 provider 的 `tools`，並在呼叫端設定單一 computer member per turn（例如 `tool_choice` 的 `disable_parallel_tool_use: true`）；adapter 仍會拒絕同一回應中的多個 computer `tool_use`，並為每個 block 回傳 `is_error: true`，不呼叫 MCP。
+Anthropic 使用 `AnthropicComputerAdapter`。把 `toolset_definition()` 放進 provider 的 `tools`；呼叫端自行設定 provider 的 tool choice 與平行呼叫政策。若回應包含多個 `computer` `tool_use`，adapter 會依 content 順序處理最多 16 個並回傳一個對應的 `tool_result`。
 
 ```python
 from clients.maccontrol_computer import AnthropicComputerAdapter
@@ -69,6 +69,10 @@ Anthropic 使用 `await adapter.handle_response(message)`。兩個 async adapter
 
 OpenAI Responses 的 `actions` 可包含 1–16 個有序項目。批次在任何 MCP 呼叫前會完整驗證 action 欄位、修飾鍵、座標與當前截圖範圍；空清單、超過 16 項、無效的後續項目，以及批次中出現的 `screenshot` 都會整批拒絕並保留目前 token。有效批次逐項呼叫 MacControl，每次使用上一項成功回傳的新 token；`wait` 仍是固定 2 秒本機等待後取得新截圖。provider 只收到最後一張截圖，不會收到中間畫面。若執行中失敗，會停止後續 action、不重試，並回報失敗的 1-based index 與先前完成 transport 的項目數；已完成項目的 UI 效果仍未驗證，partial batch 會作廢 token。若回傳截圖尺寸改變而批次尚有座標項目，會在下一項派送前停止並要求 caller 重新觀察。
 
+Anthropic `computer` `tool_use` 同樣支援最多 16 個有序項目，且維持單一 `tool_use` 的既有輸出格式。批次 ID、動作名稱與每項輸入會在任何 MCP dispatch 前完整驗證；無效／重複／已使用的 ID、無效的後續動作、超限數量，以及非最後一項的 `screenshot`／`zoom` observation 都會整批拒絕，回傳可匹配的 error `tool_result`，並保留目前 token。有效批次逐項使用前一項成功回傳的新 token，並在每次派送前依最新 `keyboard_ready` 與截圖尺寸重新驗證；若剩餘座標項目面臨不同截圖尺寸，會在下一次座標派送前停止、作廢 token 並要求新 observation。只有最後一項成功結果附圖片；若中途失敗，最後一個成功結果會補上最近的截圖供檢查。失敗項目標記 `is_error: true`；所有後續項目使用固定文字 `Not executed: an earlier computer action in this turn failed.`。不重試；已完成項目的 UI 效果仍未驗證。
+
+Anthropic 單次呼叫的 `mcp_evidence` shape 維持既有結構；批次改用 `{batch, transport_evidence}` 聚合 shape。`batch` 只含 action 數、已完成 action 數、失敗項目 index、unknown flag 與 prevalidation flag；`transport_evidence` 只含成功回傳且通過 adapter 驗證的固定 action、圖像尺寸、`keyboard_ready`、`event_posted`、`delivered`、`verified` 與 `foreground_changed`。這些摘要不含 provider ID、App／視窗 ID、座標、輸入、回應本文或原始例外；timeline 則照常記錄每次實際 transport，包括 transport 例外。
+
 | Provider | 支援的 action | MacControl 對應與限制 |
 | --- | --- | --- |
 | OpenAI Responses | `screenshot` | 回傳 `computer_call_output`，含 `computer_screenshot` type 與 JPEG data URL；不附加未定義欄位。 |
@@ -96,7 +100,7 @@ OpenAI action 中其他 click buttons，以及上表未明列支援 modifier 的
 
 - 單 action Python 呼叫遇到 timeout 或 MCP 錯誤時會拋 `MCPDispatchError`，其中 `outcome_unknown` 區分截圖觀察和可能已送出的輸入。OpenAI 批次會用 `OpenAIComputerBatchError` 提供失敗 index、已完成項數和 unknown／timeout 狀態，不帶原始 action／transport 錯誤文字。協定或回應證據不符時會拋 `MCPProtocolError`；若視覺輸入可能已張貼，錯誤文字會要求不要重送並先取新截圖。
 - Anthropic tool call 以 `tool_result` 和 `is_error: true` 回報拒絕／失敗。若輸入已送出、回覆未知或圖片無法提供，錯誤文字會明示可能已張貼、效果未確認、禁止直接重送，且應先擷取新圖。
-- 單一動作或批次 action 錯誤都不會自動重試。OpenAI 批次失敗時會停止後續項目；若已有項目完成，token 會作廢，錯誤只回報索引、完成數與 unknown 狀態，不包含原始 action 或例外文字。若 provider 回應內同時包含多個 Anthropic computer calls，整批在送 MCP 前拒絕；每一個 `tool_use` 都收到 error result，舊 token 作廢。
+- 單一動作或批次 action 錯誤都不會自動重試。OpenAI 批次失敗時會停止後續項目；若已有項目完成，token 會作廢，錯誤只回報索引、完成數與 unknown 狀態，不包含原始 action 或例外文字。Anthropic 批次 prevalidation 失敗時不 dispatch 並保留 token；執行期錯誤停止後續項目、將後續 call 標成未執行，且不包含原始 action 或例外文字。若錯誤發生於 transport 呼叫中，該次 one-use token 已消耗；如果是在派送前的 readiness gate 停止，剛取得的截圖仍可由 caller 使用。
 
 ## 選用的本機操作時間軸
 
@@ -134,7 +138,7 @@ Async wrapper 只 `await` 一次並原樣轉交工具名稱、arguments 物件�
 
 ## 驗證狀態與限制
 
-`python3 -B tests/test_computer_client.py` 使用合成 JPEG marker 與 fake MCP transport，離線檢查 provider 參數和 mouse modifier 映射、Anthropic zoom sync／async 區域驗證、crop 與完整 token 尺寸分離、hold_key key/chord 映射和整數毫秒界線、錯誤 duration 預派送拒絕、唯讀 evidence、失敗／取消時 token 作廢、輸入座標仍限於完整視窗尺寸、錯誤 chord／zoom 欄位在 dispatch 前拒絕、target pinning、OpenAI sync／async 1–16 action 批次的 click→type token 更新、空／17 項超限／中途 screenshot／後續格式錯誤的整批預驗證拒絕、partial failure 停止與 token 作廢、尺寸變更時停止座標派送、provider result shape，以及兩 provider adapter 的 timeline 隱私／記錄器行為。`ComputerUseZoomTests.swift` 覆蓋 half-open pixel mapping、邊界與無效區域、實際 crop 尺寸、Anthropic JPEG 上限與比例。`test_protocol.py` 檢查 MCP schema 的 zoom action、region 和分離的 JPEG 尺寸欄位。這些是離線合成測試；未呼叫 provider API，也未操作真實 GUI 或視窗。`python3 -B tests/test_maccontrol_browser_workflow.py` 覆蓋 browser workflow transport 行為。`python3 -B tests/test_maccontrol_operation_timeline.py` 驗證 browser-only v1 byte-stable round-trip、schema v2 升級、computer-use／native MCP enum、隱私及 replay 不派送。真實 macOS MCP session 的 transport 仍由呼叫端供應；此切片沒有完成第 19 項或實機 hold_key／zoom／batch 驗收。
+`python3 -B tests/test_computer_client.py` 使用合成 JPEG marker 與 fake MCP transport，離線檢查 provider 參數和 mouse modifier 映射、Anthropic zoom sync／async 區域驗證、crop 與完整 token 尺寸分離、hold_key key/chord 映射和整數毫秒界線、錯誤 duration 預派送拒絕、唯讀 evidence、失敗／取消時 token 作廢、輸入座標仍限於完整視窗尺寸、錯誤 chord／zoom 欄位在 dispatch 前拒絕、target pinning、OpenAI 與 Anthropic sync／async 1–16 action 批次的 click→type token 更新、空／17 項超限／中途 observation／後續格式錯誤的整批預驗證拒絕、ID 檢查、timeout stop/halt/no retry、keyboard readiness、partial result 的最後成功截圖、尺寸變更時停止座標派送、async cancellation 傳播、provider result shape，以及兩 provider adapter 的 timeline 隱私／記錄器行為。`ComputerUseZoomTests.swift` 覆蓋 half-open pixel mapping、邊界與無效區域、實際 crop 尺寸、Anthropic JPEG 上限與比例。`test_protocol.py` 檢查 MCP schema 的 zoom action、region 和分離的 JPEG 尺寸欄位。這些是離線合成測試；未呼叫 provider API，也未操作真實 GUI 或視窗。`python3 -B tests/test_maccontrol_browser_workflow.py` 覆蓋 browser workflow transport 行為。`python3 -B tests/test_maccontrol_operation_timeline.py` 驗證 browser-only v1 byte-stable round-trip、schema v2 升級、computer-use／native MCP enum、隱私及 replay 不派送。真實 macOS MCP session 的 transport 仍由呼叫端供應；此切片沒有完成第 19 項或實機 hold_key／zoom／batch 驗收。
 
 ## 官方 schema 來源
 

@@ -1,8 +1,10 @@
 """Small, SDK-free adapters for provider computer-use calls and MacControl MCP.
 
 The caller owns the provider loop, credentials, and an already initialized MCP
-session. This module only translates one provider action into one
-``tools/call(mac_computer_use)`` request and packages the returned screenshot.
+session. This module translates provider actions into
+``tools/call(mac_computer_use)`` requests. Adapters may accept one action or a
+bounded ordered batch, while dispatching each action separately and packaging
+the returned screenshot evidence.
 """
 
 from __future__ import annotations
@@ -34,6 +36,8 @@ _ANTHROPIC_WAIT_MAX_SECONDS = 300.0
 _TEXT_LIMIT = 2000
 _MAX_IMAGE_BYTES = 20 * 1024 * 1024
 _MAX_CALL_IDS = 4096
+_ANTHROPIC_MAX_BATCH_ACTIONS = 16
+_ANTHROPIC_BATCH_HALT_TEXT = "Not executed: an earlier computer action in this turn failed."
 
 _MAC_MODIFIERS = {"cmd", "shift", "alt", "ctrl"}
 _KEY_ALIASES = {
@@ -1145,7 +1149,7 @@ class AsyncOpenAIComputerAdapter(OpenAIComputerAdapter):
 
 
 class AnthropicComputerAdapter(_MacControlComputerAdapter):
-    """Translate one Anthropic ``computer_toolset_20260801`` member call."""
+    """Translate Anthropic ``computer_toolset_20260801`` calls."""
 
     supported_actions = (
         "screenshot", "zoom", "left_click", "right_click", "middle_click", "double_click", "triple_click", "mouse_move",
@@ -1164,6 +1168,354 @@ class AnthropicComputerAdapter(_MacControlComputerAdapter):
             "configs": {name: {"enabled": False} for name in cls.disabled_actions},
         }
 
+    def _validated_batch_ids(
+        self,
+        blocks: Sequence[Mapping[str, Any]],
+    ) -> tuple[list[str], int | None]:
+        new_ids: list[str] = []
+        seen_in_batch: set[str] = set()
+        failure_index: int | None = None
+        for index, block in enumerate(blocks, start=1):
+            tool_id = block.get("id")
+            if not isinstance(tool_id, str) or not tool_id.strip():
+                failure_index = failure_index or index
+                continue
+            if tool_id in seen_in_batch or tool_id in self._seen_provider_ids:
+                failure_index = failure_index or index
+                continue
+            seen_in_batch.add(tool_id)
+            new_ids.append(tool_id)
+        if failure_index is None and len(self._seen_provider_ids) + len(new_ids) > _MAX_CALL_IDS:
+            failure_index = 1
+        return new_ids, failure_index
+
+    def _claim_batch_ids(self, tool_ids: Sequence[str]) -> None:
+        new_ids = {tool_id for tool_id in tool_ids if tool_id not in self._seen_provider_ids}
+        if len(self._seen_provider_ids) + len(new_ids) <= _MAX_CALL_IDS:
+            self._seen_provider_ids.update(new_ids)
+
+    @staticmethod
+    def _batch_evidence(
+        *,
+        action_count: int,
+        completed_actions: int,
+        failed_action_index: int | None,
+        outcome_unknown: bool,
+        prevalidation_failed: bool,
+        transport_evidence: Sequence[Mapping[str, Any]],
+    ) -> dict[str, Any]:
+        return {
+            "batch": {
+                "action_count": action_count,
+                "completed_actions": completed_actions,
+                "failed_action_index": failed_action_index,
+                "outcome_unknown": outcome_unknown,
+                "prevalidation_failed": prevalidation_failed,
+            },
+            "transport_evidence": [dict(item) for item in transport_evidence],
+        }
+
+    @staticmethod
+    def _batch_transport_summary(metadata: Mapping[str, Any]) -> dict[str, Any]:
+        """Keep aggregate evidence to fixed structural fields only."""
+
+        summary: dict[str, Any] = {}
+        action = metadata.get("action")
+        if isinstance(action, str) and action in {
+            "screenshot", "zoom", "click", "double_click", "right_click", "middle_click",
+            "drag", "move", "scroll", "type", "key",
+        }:
+            summary["action"] = action
+        for key in ("width", "height", "image_width", "image_height"):
+            value = metadata.get(key)
+            if _is_int(value) and value > 0:
+                summary[key] = value
+        for key in ("keyboard_ready", "event_posted", "verified", "foreground_changed"):
+            value = metadata.get(key)
+            if type(value) is bool:
+                summary[key] = value
+        delivered = metadata.get("delivered")
+        if delivered is False or (type(delivered) is str and delivered == "unknown"):
+            summary["delivered"] = delivered
+        return summary
+
+    @staticmethod
+    def _tool_result(
+        tool_id: str,
+        content: list[dict[str, Any]],
+        *,
+        is_error: bool = False,
+    ) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "type": "tool_result",
+            "tool_use_id": tool_id,
+            "toolset_name": "computer",
+            "content": content,
+        }
+        if is_error:
+            result["is_error"] = True
+        return result
+
+    def _batch_prevalidation_failure(
+        self,
+        blocks: Sequence[Mapping[str, Any]],
+        *,
+        tool_ids: Sequence[str],
+        message: str,
+        failed_action_index: int | None,
+    ) -> DispatchResult:
+        self._claim_batch_ids(tool_ids)
+        results = [
+            self._tool_result(
+                tool_id,
+                [{"type": "text", "text": message}],
+                is_error=True,
+            )
+            for block in blocks
+            if isinstance((tool_id := block.get("id")), str) and tool_id.strip()
+        ]
+        return DispatchResult(
+            provider_output=results,
+            mcp_evidence=self._batch_evidence(
+                action_count=len(blocks),
+                completed_actions=0,
+                failed_action_index=failed_action_index,
+                outcome_unknown=False,
+                prevalidation_failed=True,
+                transport_evidence=(),
+            ),
+        )
+
+    def _anthropic_batch_coordinate_pending(self, blocks: Sequence[Mapping[str, Any]]) -> bool:
+        coordinate_members = {
+            "zoom", "mouse_move", "left_click", "right_click", "middle_click",
+            "double_click", "triple_click", "left_click_drag", "scroll",
+        }
+        return any(block.get("name") in coordinate_members for block in blocks)
+
+    def _anthropic_batch_success_result(
+        self,
+        tool_id: str,
+        name: str,
+        capture: _Capture,
+        *,
+        include_image: bool,
+    ) -> dict[str, Any]:
+        if not include_image:
+            text = (
+                "Wait completed; a fresh screenshot was captured."
+                if name == "wait"
+                else "Action returned; its UI effect remains unverified."
+            )
+            return self._tool_result(tool_id, [{"type": "text", "text": text}])
+
+        if name in {"screenshot", "wait"}:
+            text = "This image is the selected app window only. Coordinates use its top-left image-pixel origin; the full desktop is not captured."
+        elif name == "zoom":
+            text = "This read-only image is a crop of the selected app window. Coordinates for future actions remain in the original full-window screenshot pixel space; the full desktop is not captured."
+        else:
+            text = (
+                "MacControl reports event_posted=true, delivered=unknown, verified=false. "
+                "The event receipt and UI effect are unverified; inspect this screenshot before deciding what to do next."
+            )
+        return self._tool_result(
+            tool_id,
+            [{"type": "text", "text": text}, self._anthropic_image(capture.image_base64)],
+        )
+
+    @staticmethod
+    def _batch_halted_result(tool_id: str) -> dict[str, Any]:
+        return AnthropicComputerAdapter._tool_result(
+            tool_id,
+            [{"type": "text", "text": _ANTHROPIC_BATCH_HALT_TEXT}],
+            is_error=True,
+        )
+
+    def _anthropic_batch_failure_text(
+        self,
+        *,
+        action_index: int,
+        completed_actions: int,
+        outcome_unknown: bool,
+        fresh_observation_required: bool,
+    ) -> str:
+        if fresh_observation_required:
+            detail = "The action was not dispatched because screenshot dimensions changed; a fresh observation is required."
+        elif outcome_unknown:
+            detail = "The failing action outcome is unknown. Do not retry it; inspect a fresh screenshot first."
+        else:
+            detail = "The failing action was not confirmed. Do not retry automatically; inspect a fresh screenshot first."
+        completed = (
+            f"{completed_actions} earlier action(s) returned from transport, but their UI effects remain unverified."
+            if completed_actions
+            else "No earlier action completed."
+        )
+        return f"Anthropic computer batch stopped at action {action_index}. {completed} {detail}"
+
+    def _handle_batch_response(
+        self,
+        blocks: Sequence[Mapping[str, Any]],
+        *,
+        stop_reason_valid: bool,
+    ) -> DispatchResult:
+        tool_ids, id_failure_index = self._validated_batch_ids(blocks)
+        if id_failure_index is not None:
+            return self._batch_prevalidation_failure(
+                blocks,
+                tool_ids=tool_ids,
+                message="Anthropic computer batch has an invalid, duplicate, or already used tool_use id; no actions were executed.",
+                failed_action_index=id_failure_index,
+            )
+        if not stop_reason_valid:
+            return self._batch_prevalidation_failure(
+                blocks,
+                tool_ids=tool_ids,
+                message="Anthropic response was not stopped for tool use; no actions were executed.",
+                failed_action_index=None,
+            )
+        if len(blocks) > _ANTHROPIC_MAX_BATCH_ACTIONS:
+            return self._batch_prevalidation_failure(
+                blocks,
+                tool_ids=tool_ids,
+                message=f"Anthropic computer batch exceeds {_ANTHROPIC_MAX_BATCH_ACTIONS} actions; no actions were executed.",
+                failed_action_index=None,
+            )
+
+        mapped: list[tuple[str, dict[str, Any]]] = []
+        for index, block in enumerate(blocks, start=1):
+            try:
+                action, parameters = self._map_action(block.get("name"), block.get("input"))
+            except ComputerClientError:
+                return self._batch_prevalidation_failure(
+                    blocks,
+                    tool_ids=tool_ids,
+                    message=f"Anthropic computer batch pre-validation failed at action {index}; no actions were executed.",
+                    failed_action_index=index,
+                )
+            if action in {"screenshot", "zoom"} and index != len(blocks):
+                return self._batch_prevalidation_failure(
+                    blocks,
+                    tool_ids=tool_ids,
+                    message=f"Anthropic observation at action {index} must be the final batch action; no actions were executed.",
+                    failed_action_index=index,
+                )
+            mapped.append((action, parameters))
+
+        self._claim_batch_ids(tool_ids)
+        return self._execute_batch_response(blocks, mapped)
+
+    def _execute_batch_response(
+        self,
+        blocks: Sequence[Mapping[str, Any]],
+        mapped: Sequence[tuple[str, dict[str, Any]]],
+    ) -> DispatchResult:
+        initial = self._screenshot
+        initial_dimensions = (initial.width, initial.height) if initial is not None else None
+        results: list[dict[str, Any]] = []
+        transport_evidence: list[Mapping[str, Any]] = []
+        last_capture: _Capture | None = None
+        last_success_result: dict[str, Any] | None = None
+        completed_actions = 0
+
+        for index, (block, (prevalidated_action, _)) in enumerate(zip(blocks, mapped)):
+            tool_id = block["id"]
+            name = block.get("name")
+            pending = blocks[index:]
+            current = self._screenshot
+            if (
+                initial_dimensions is not None
+                and current is not None
+                and (current.width, current.height) != initial_dimensions
+                and self._anthropic_batch_coordinate_pending(pending)
+            ):
+                self.invalidate()
+                failed_index = index + 1
+                message = self._anthropic_batch_failure_text(
+                    action_index=failed_index,
+                    completed_actions=completed_actions,
+                    outcome_unknown=False,
+                    fresh_observation_required=True,
+                )
+                if last_capture is not None and last_success_result is not None:
+                    last_success_result["content"].append(self._anthropic_image(last_capture.image_base64))
+                results.append(self._tool_result(tool_id, [{"type": "text", "text": message}], is_error=True))
+                results.extend(self._batch_halted_result(block["id"]) for block in blocks[index + 1:])
+                return DispatchResult(
+                    provider_output=results,
+                    mcp_evidence=self._batch_evidence(
+                        action_count=len(blocks),
+                        completed_actions=completed_actions,
+                        failed_action_index=failed_index,
+                        outcome_unknown=False,
+                        prevalidation_failed=False,
+                        transport_evidence=transport_evidence,
+                    ),
+                )
+
+            capture: _Capture | None = None
+            action = prevalidated_action
+            try:
+                # Remap against the newest token so coordinate bounds and keyboard gates
+                # follow every successful prior action in this batch.
+                action, parameters = self._map_action(name, block.get("input"))
+                if action == "wait":
+                    self.invalidate()
+                    time.sleep(parameters["duration"])
+                    action, parameters = "screenshot", {}
+                capture = self._perform_for_provider(action, parameters)
+                self._validate_image_limits(capture)
+            except Exception as error:
+                outcome_unknown = bool(getattr(error, "outcome_unknown", False)) or (
+                    action not in {"screenshot", "zoom", "wait"} and self._screenshot is None
+                )
+                message = self._anthropic_batch_failure_text(
+                    action_index=index + 1,
+                    completed_actions=completed_actions,
+                    outcome_unknown=outcome_unknown,
+                    fresh_observation_required=False,
+                )
+                if last_capture is not None and last_success_result is not None:
+                    last_success_result["content"].append(self._anthropic_image(last_capture.image_base64))
+                results.append(self._tool_result(tool_id, [{"type": "text", "text": message}], is_error=True))
+                results.extend(self._batch_halted_result(item["id"]) for item in blocks[index + 1:])
+                return DispatchResult(
+                    provider_output=results,
+                    mcp_evidence=self._batch_evidence(
+                        action_count=len(blocks),
+                        completed_actions=completed_actions,
+                        failed_action_index=index + 1,
+                        outcome_unknown=outcome_unknown,
+                        prevalidation_failed=False,
+                        transport_evidence=transport_evidence,
+                    ),
+                )
+
+            assert capture is not None
+            completed_actions += 1
+            transport_evidence.append(self._batch_transport_summary(capture.metadata))
+            include_image = index == len(blocks) - 1
+            tool_result = self._anthropic_batch_success_result(
+                tool_id,
+                name if isinstance(name, str) else "",
+                capture,
+                include_image=include_image,
+            )
+            results.append(tool_result)
+            last_capture = capture
+            last_success_result = tool_result
+
+        return DispatchResult(
+            provider_output=results,
+            mcp_evidence=self._batch_evidence(
+                action_count=len(blocks),
+                completed_actions=completed_actions,
+                failed_action_index=None,
+                outcome_unknown=False,
+                prevalidation_failed=False,
+                transport_evidence=transport_evidence,
+            ),
+        )
+
     def handle_response(self, response: Mapping[str, Any]) -> DispatchResult:
         if not isinstance(response, Mapping) or not isinstance(response.get("content"), list):
             raise UnsupportedActionError("Expected an Anthropic Message response with content blocks.")
@@ -1176,14 +1528,13 @@ class AnthropicComputerAdapter(_MacControlComputerAdapter):
         ]
         if not computer_calls:
             return DispatchResult(provider_output=[], mcp_evidence={})
+        if len(computer_calls) > 1:
+            return self._handle_batch_response(
+                computer_calls,
+                stop_reason_valid=response.get("stop_reason") == "tool_use",
+            )
         if response.get("stop_reason") != "tool_use":
             return self._error_results(computer_calls, "Anthropic response was not stopped for tool use.")
-        if len(computer_calls) != 1:
-            self.invalidate()
-            return self._error_results(
-                computer_calls,
-                "This adapter accepts one computer action per response; the batch was rejected before any MCP call. Capture a fresh screenshot before a new single action.",
-            )
 
         block = computer_calls[0]
         tool_id = _require_string(block.get("id"), "tool_use id")
@@ -1472,6 +1823,167 @@ class AsyncAnthropicComputerAdapter(AnthropicComputerAdapter):
             timeline=timeline,
         )
 
+    async def _handle_batch_response_async(
+        self,
+        blocks: Sequence[Mapping[str, Any]],
+        *,
+        stop_reason_valid: bool,
+    ) -> DispatchResult:
+        tool_ids, id_failure_index = self._validated_batch_ids(blocks)
+        if id_failure_index is not None:
+            return self._batch_prevalidation_failure(
+                blocks,
+                tool_ids=tool_ids,
+                message="Anthropic computer batch has an invalid, duplicate, or already used tool_use id; no actions were executed.",
+                failed_action_index=id_failure_index,
+            )
+        if not stop_reason_valid:
+            return self._batch_prevalidation_failure(
+                blocks,
+                tool_ids=tool_ids,
+                message="Anthropic response was not stopped for tool use; no actions were executed.",
+                failed_action_index=None,
+            )
+        if len(blocks) > _ANTHROPIC_MAX_BATCH_ACTIONS:
+            return self._batch_prevalidation_failure(
+                blocks,
+                tool_ids=tool_ids,
+                message=f"Anthropic computer batch exceeds {_ANTHROPIC_MAX_BATCH_ACTIONS} actions; no actions were executed.",
+                failed_action_index=None,
+            )
+
+        mapped: list[tuple[str, dict[str, Any]]] = []
+        for index, block in enumerate(blocks, start=1):
+            try:
+                action, parameters = self._map_action(block.get("name"), block.get("input"))
+            except ComputerClientError:
+                return self._batch_prevalidation_failure(
+                    blocks,
+                    tool_ids=tool_ids,
+                    message=f"Anthropic computer batch pre-validation failed at action {index}; no actions were executed.",
+                    failed_action_index=index,
+                )
+            if action in {"screenshot", "zoom"} and index != len(blocks):
+                return self._batch_prevalidation_failure(
+                    blocks,
+                    tool_ids=tool_ids,
+                    message=f"Anthropic observation at action {index} must be the final batch action; no actions were executed.",
+                    failed_action_index=index,
+                )
+            mapped.append((action, parameters))
+
+        self._claim_batch_ids(tool_ids)
+        return await self._execute_batch_response_async(blocks, mapped)
+
+    async def _execute_batch_response_async(
+        self,
+        blocks: Sequence[Mapping[str, Any]],
+        mapped: Sequence[tuple[str, dict[str, Any]]],
+    ) -> DispatchResult:
+        initial = self._screenshot
+        initial_dimensions = (initial.width, initial.height) if initial is not None else None
+        results: list[dict[str, Any]] = []
+        transport_evidence: list[Mapping[str, Any]] = []
+        last_capture: _Capture | None = None
+        last_success_result: dict[str, Any] | None = None
+        completed_actions = 0
+
+        for index, (block, (prevalidated_action, _)) in enumerate(zip(blocks, mapped)):
+            tool_id = block["id"]
+            name = block.get("name")
+            pending = blocks[index:]
+            current = self._screenshot
+            if (
+                initial_dimensions is not None
+                and current is not None
+                and (current.width, current.height) != initial_dimensions
+                and self._anthropic_batch_coordinate_pending(pending)
+            ):
+                self.invalidate()
+                failed_index = index + 1
+                message = self._anthropic_batch_failure_text(
+                    action_index=failed_index,
+                    completed_actions=completed_actions,
+                    outcome_unknown=False,
+                    fresh_observation_required=True,
+                )
+                if last_capture is not None and last_success_result is not None:
+                    last_success_result["content"].append(self._anthropic_image(last_capture.image_base64))
+                results.append(self._tool_result(tool_id, [{"type": "text", "text": message}], is_error=True))
+                results.extend(self._batch_halted_result(item["id"]) for item in blocks[index + 1:])
+                return DispatchResult(
+                    provider_output=results,
+                    mcp_evidence=self._batch_evidence(
+                        action_count=len(blocks),
+                        completed_actions=completed_actions,
+                        failed_action_index=failed_index,
+                        outcome_unknown=False,
+                        prevalidation_failed=False,
+                        transport_evidence=transport_evidence,
+                    ),
+                )
+
+            capture: _Capture | None = None
+            action = prevalidated_action
+            try:
+                action, parameters = self._map_action(name, block.get("input"))
+                if action == "wait":
+                    self.invalidate()
+                    await asyncio.sleep(parameters["duration"])
+                    action, parameters = "screenshot", {}
+                capture = await self._perform_for_provider_async(action, parameters)
+                self._validate_image_limits(capture)
+            except Exception as error:
+                outcome_unknown = bool(getattr(error, "outcome_unknown", False)) or (
+                    action not in {"screenshot", "zoom", "wait"} and self._screenshot is None
+                )
+                message = self._anthropic_batch_failure_text(
+                    action_index=index + 1,
+                    completed_actions=completed_actions,
+                    outcome_unknown=outcome_unknown,
+                    fresh_observation_required=False,
+                )
+                if last_capture is not None and last_success_result is not None:
+                    last_success_result["content"].append(self._anthropic_image(last_capture.image_base64))
+                results.append(self._tool_result(tool_id, [{"type": "text", "text": message}], is_error=True))
+                results.extend(self._batch_halted_result(item["id"]) for item in blocks[index + 1:])
+                return DispatchResult(
+                    provider_output=results,
+                    mcp_evidence=self._batch_evidence(
+                        action_count=len(blocks),
+                        completed_actions=completed_actions,
+                        failed_action_index=index + 1,
+                        outcome_unknown=outcome_unknown,
+                        prevalidation_failed=False,
+                        transport_evidence=transport_evidence,
+                    ),
+                )
+
+            assert capture is not None
+            completed_actions += 1
+            transport_evidence.append(self._batch_transport_summary(capture.metadata))
+            tool_result = self._anthropic_batch_success_result(
+                tool_id,
+                name if isinstance(name, str) else "",
+                capture,
+                include_image=index == len(blocks) - 1,
+            )
+            results.append(tool_result)
+            last_capture = capture
+            last_success_result = tool_result
+
+        return DispatchResult(
+            provider_output=results,
+            mcp_evidence=self._batch_evidence(
+                action_count=len(blocks),
+                completed_actions=completed_actions,
+                failed_action_index=None,
+                outcome_unknown=False,
+                prevalidation_failed=False,
+                transport_evidence=transport_evidence,
+            ),
+        )
+
     async def handle_response(self, response: Mapping[str, Any]) -> DispatchResult:
         if not isinstance(response, Mapping) or not isinstance(response.get("content"), list):
             raise UnsupportedActionError("Expected an Anthropic Message response with content blocks.")
@@ -1484,14 +1996,13 @@ class AsyncAnthropicComputerAdapter(AnthropicComputerAdapter):
         ]
         if not computer_calls:
             return DispatchResult(provider_output=[], mcp_evidence={})
+        if len(computer_calls) > 1:
+            return await self._handle_batch_response_async(
+                computer_calls,
+                stop_reason_valid=response.get("stop_reason") == "tool_use",
+            )
         if response.get("stop_reason") != "tool_use":
             return self._error_results(computer_calls, "Anthropic response was not stopped for tool use.")
-        if len(computer_calls) != 1:
-            self.invalidate()
-            return self._error_results(
-                computer_calls,
-                "This adapter accepts one computer action per response; the batch was rejected before any MCP call. Capture a fresh screenshot before a new single action.",
-            )
 
         block = computer_calls[0]
         tool_id = _require_string(block.get("id"), "tool_use id")
