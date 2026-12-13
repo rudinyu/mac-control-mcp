@@ -1606,9 +1606,12 @@ private final class MacControlServer: MCPServer {
                         "horizontal": ["type": "integer", "minimum": -scrollLimit, "maximum": scrollLimit, "description": "For scroll, positive values scroll left. Requires x and y."],
                         "text": ["type": "string", "maxLength": textLimit, "description": "For type: Unicode text entered with direct key events; the system clipboard is not changed."],
                         "key": ["type": "string", "description": "For key: a character on the active keyboard layout or a named key such as enter, return, tab, escape, backspace, delete, arrows, or F1-F20."],
-                        "modifiers": ["type": "array", "items": ["type": "string", "enum": keyModifiers], "uniqueItems": true, "description": "For click, double_click, or right_click, applies the same cmd, shift, alt, or ctrl flags to mouse down and mouse up. For drag, applies the same flags to mouse-down, every interpolated drag event, mouse-up, and best-effort abort release. Nonempty modifiers are unsupported with method=sky_click, which only supports click or double_click. For key, applies key modifiers; with hold_ms, presses the unique modifiers around one key and releases every key on success or abort. Other actions do not accept this field."],
+                        "keys": ["type": "array", "minItems": 2, "maxItems": 4,
+                                 "items": ["type": "string"], "uniqueItems": true,
+                                 "description": "For action=key only: 2–4 unique ordinary key names, in key-down order. Requires hold_ms and is mutually exclusive with key. Modifiers belong in the modifiers field. Names that alias the same physical key are rejected."],
+                        "modifiers": ["type": "array", "items": ["type": "string", "enum": keyModifiers], "uniqueItems": true, "description": "For click, double_click, or right_click, applies the same cmd, shift, alt, or ctrl flags to mouse down and mouse up. For drag, applies the same flags to mouse-down, every interpolated drag event, mouse-up, and best-effort abort release. Nonempty modifiers are unsupported with method=sky_click, which only supports click or double_click. For key, applies key modifiers; with hold_ms, presses the unique modifiers before one key or a 2–4 ordinary-key chord, then releases all held keys on success or abort. Other actions do not accept this field."],
                         "hold_ms": ["type": "integer", "minimum": 1, "maximum": ComputerUseInputHold.maximumMilliseconds,
-                                    "description": "Optional for action=click or action=key. Holds the left mouse button or one named key down for 1–1000 ms before release, revalidating cancellation, window identity, foreground and input safety at intervals no longer than 25 ms. For action=key, a modifier chord may hold unique modifiers cmd/shift/alt/ctrl with one key; the key and every modifier are released on success and best-effort on abort. No text or multiple ordinary keys are held. Omitted preserves immediate click/key behavior. Unsupported with method=sky_click."],
+                                    "description": "Optional for action=click or action=key. Holds the left mouse button or key chord down for 1–1000 ms before release, revalidating cancellation, window identity, foreground and input safety at intervals no longer than 25 ms. For action=key, use either key for one ordinary key or keys for a unique 2–4 ordinary-key chord; keys requires hold_ms. Optional modifiers form a modifier chord: they are pressed first and released last. Every posted key and modifier is released on success and best-effort on abort. Omitted preserves immediate click/key behavior. Unsupported with method=sky_click."],
                         "background": ["type": "boolean", "description": "Must match the screenshot's mode. Default true; background actions do not activate the app or move the hardware pointer. Set false explicitly on the screenshot call to opt into visible desktop input."],
                         "window_id": ["type": "integer", "minimum": 1, "maximum": 4294967295, "description": "Optional exact window ID from mac_window list or a prior candidate list; the same ID is pinned for every action."],
                         "full_resolution": ["type": "boolean", "description": "Capture native pixels instead of one image pixel per point. Must match the screenshot mode. Default false."],
@@ -1998,6 +2001,21 @@ private final class MacControlServer: MCPServer {
                 throw ToolFailure("hold_ms requires one non-modifier key; modifier-only holds are unsupported.")
             }
         }
+        let resolvedMultiKeys: [ComputerUseResolvedKey]?
+        if let rawKeys = args["keys"] {
+            guard action == "key" else {
+                throw ToolFailure("keys is only used with action=key; no input was sent.")
+            }
+            guard args["key"] == nil else {
+                throw ToolFailure("key and keys are mutually exclusive; no input was sent.")
+            }
+            guard holdMilliseconds > 0 else {
+                throw ToolFailure("keys requires hold_ms from 1 to \(ComputerUseInputHold.maximumMilliseconds); no input was sent.")
+            }
+            resolvedMultiKeys = try computerUseResolveMultiKeys(rawKeys)
+        } else {
+            resolvedMultiKeys = nil
+        }
 
         if action == "screenshot" {
             let includeAccessibility = try markupBoolean(args["include_accessibility"],
@@ -2084,6 +2102,7 @@ private final class MacControlServer: MCPServer {
         return try computerUseAction(action, args: args, target: target, session: session,
                                      skyLightClick: skyLightClick,
                                      holdMilliseconds: holdMilliseconds,
+                                     resolvedMultiKeys: resolvedMultiKeys,
                                      waitAfterMilliseconds: waitAfterMilliseconds)
     }
 
@@ -2171,7 +2190,7 @@ private final class MacControlServer: MCPServer {
         case "drag": return common.union(["x", "y", "to_x", "to_y", "path", "modifiers"])
         case "scroll": return common.union(["x", "y", "vertical", "horizontal"])
         case "type": return common.union(["text"])
-        case "key": return common.union(["key", "modifiers", "hold_ms"])
+        case "key": return common.union(["key", "keys", "modifiers", "hold_ms"])
         default: return common
         }
     }
@@ -2627,6 +2646,11 @@ private final class MacControlServer: MCPServer {
         let clickCount: Int
     }
 
+    private struct ComputerUseResolvedKey {
+        let name: String
+        let code: CGKeyCode
+    }
+
     private struct ComputerUseEventGroup {
         let events: [CGEvent]
         let points: [CGPoint]
@@ -2841,6 +2865,98 @@ private final class MacControlServer: MCPServer {
                                                 releaseHeldInputIfAborted: nil))
         }
         return groups
+    }
+
+    private func computerUseResolveMultiKeys(_ raw: Any) throws -> [ComputerUseResolvedKey] {
+        guard let names = raw as? [String], (2...4).contains(names.count) else {
+            throw ToolFailure("keys must contain 2–4 ordinary key names.")
+        }
+        let modifierCodes: Set<CGKeyCode> = [55, 56, 58, 59]
+        var normalizedNames = Set<String>()
+        var keyCodes = Set<CGKeyCode>()
+        var resolved: [ComputerUseResolvedKey] = []
+        for rawName in names {
+            let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !name.isEmpty else { throw ToolFailure("keys cannot contain an empty key name.") }
+            guard !keyModifiers.contains(name) else {
+                throw ToolFailure("keys accepts ordinary keys only; put modifiers in modifiers.")
+            }
+            guard normalizedNames.insert(name).inserted else {
+                throw ToolFailure("keys cannot contain duplicate normalized key names.")
+            }
+            let code: CGKeyCode
+            if let named = namedKeyCodes[name] {
+                code = named
+            } else if name.count == 1, let typed = (layoutKeyCodes() ?? usKeyCodes)[name] {
+                code = typed
+            } else if name.count == 1 {
+                throw ToolFailure("No key on the current keyboard layout types \(name) without modifiers.")
+            } else {
+                throw ToolFailure("Unsupported key in keys: \(name). Use one character or a named key.")
+            }
+            guard !modifierCodes.contains(code) else {
+                throw ToolFailure("keys accepts ordinary keys only; modifier keys are unsupported.")
+            }
+            guard keyCodes.insert(code).inserted else {
+                throw ToolFailure("keys cannot contain aliases for the same physical key.")
+            }
+            resolved.append(ComputerUseResolvedKey(name: name, code: code))
+        }
+        return resolved
+    }
+
+    private func computerUseMultiKeyChordEvents(_ keys: [ComputerUseResolvedKey], modifiers: [String],
+                                                holdMilliseconds: Int,
+                                                surface: ComputerUseScreen.Surface) throws
+        -> ([ComputerUseEventGroup], String) {
+        let modifierFlagValues: [String: UInt64] = [
+            "cmd": CGEventFlags.maskCommand.rawValue,
+            "shift": CGEventFlags.maskShift.rawValue,
+            "alt": CGEventFlags.maskAlternate.rawValue,
+            "ctrl": CGEventFlags.maskControl.rawValue
+        ]
+        let plan = try ComputerUseInputHold.multiKeyChordEventPlan(
+            keyCodes: keys.map { UInt16($0.code) }, modifiers: modifiers,
+            modifierFlagValues: modifierFlagValues, milliseconds: holdMilliseconds)
+        var charactersByCode: [CGKeyCode: (String, String)] = [:]
+        let chordFlags = modifiers.reduce(CGEventFlags()) { flags, name in
+            var next = flags
+            switch name {
+            case "cmd": next.insert(.maskCommand)
+            case "shift": next.insert(.maskShift)
+            case "alt": next.insert(.maskAlternate)
+            case "ctrl": next.insert(.maskControl)
+            default: break
+            }
+            return next
+        }
+        for key in keys {
+            guard let characters = visualKeyCharacters(key.name, code: key.code, flags: chordFlags) else {
+                throw ToolFailure("Could not translate \(key.name) for the current keyboard layout; no key was sent.", .unsupported)
+            }
+            charactersByCode[key.code] = (characters.characters, characters.charactersIgnoringModifiers)
+        }
+        let makeEvent: (ComputerUsePlannedKeyEvent) throws -> CGEvent = { item in
+            let characters = item.isModifier ? ("", "") : (charactersByCode[CGKeyCode(item.keyCode)] ?? ("", ""))
+            guard item.isModifier || charactersByCode[CGKeyCode(item.keyCode)] != nil else {
+                throw ToolFailure("Could not map a planned key event; no key was sent.", .internalError)
+            }
+            return try self.computerUseKeyEvent(surface: surface, keyDown: item.isKeyDown,
+                                                characters: characters.0,
+                                                charactersIgnoringModifiers: characters.1,
+                                                keyCode: item.keyCode,
+                                                flags: CGEventFlags(rawValue: item.modifierFlags))
+        }
+        let groups = try plan.map { group in
+            ComputerUseEventGroup(events: try group.events.map(makeEvent), points: [], keyboard: true,
+                                  beginsHeldInput: group.beginsHeldInput,
+                                  endsHeldInput: group.endsHeldInput,
+                                  releaseHeldInputIfAborted: try group.releaseHeldInputIfAborted?.map(makeEvent),
+                                  holdMilliseconds: group.holdMilliseconds)
+        }
+        let orderedModifiers = ["cmd", "shift", "alt", "ctrl"].filter(modifiers.contains)
+        let chord = orderedModifiers + keys.map { $0.name }
+        return (groups, "\(chord.joined(separator: "+")) held for \(holdMilliseconds) ms")
     }
 
     private func computerUseKeyEvents(_ keyName: String, modifiers: [String], holdMilliseconds: Int,
@@ -3370,6 +3486,7 @@ private final class MacControlServer: MCPServer {
     private func computerUseAction(_ action: String, args: [String: Any], target: NSRunningApplication,
                                    session: ComputerUseSession, skyLightClick: Bool,
                                    holdMilliseconds: Int,
+                                   resolvedMultiKeys: [ComputerUseResolvedKey]?,
                                    waitAfterMilliseconds: Int) throws -> [String: Any] {
         let surface = session.frame.surface
         var mouseModifiers: [String] = []
@@ -3567,9 +3684,6 @@ private final class MacControlServer: MCPServer {
             actionDetail = "Unicode text (\(text.count) characters)"
 
         case "key":
-            guard let rawKey = args["key"] as? String else { throw ToolFailure("key must be a character or named key.") }
-            let keyName = rawKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard !keyName.isEmpty else { throw ToolFailure("key must be a character or named key.") }
             var modifiers: [String] = []
             if let rawModifiers = args["modifiers"] {
                 guard let values = rawModifiers as? [String] else { throw ToolFailure("modifiers must be an array of names.") }
@@ -3579,9 +3693,25 @@ private final class MacControlServer: MCPServer {
                   modifiers.allSatisfy(keyModifiers.contains) else {
                 throw ToolFailure("modifiers may contain unique names from \(keyModifiers.joined(separator: ", ")).")
             }
-            let (keyGroups, description) = try computerUseKeyEvents(keyName, modifiers: modifiers,
-                                                                     holdMilliseconds: holdMilliseconds,
-                                                                     surface: surface)
+            let keyGroups: [ComputerUseEventGroup]
+            let description: String
+            if let resolvedMultiKeys {
+                guard args["key"] == nil, holdMilliseconds > 0 else {
+                    throw ToolFailure("keys requires hold_ms and cannot be combined with key; no input was sent.")
+                }
+                (keyGroups, description) = try computerUseMultiKeyChordEvents(
+                    resolvedMultiKeys, modifiers: modifiers,
+                    holdMilliseconds: holdMilliseconds, surface: surface)
+            } else {
+                guard let rawKey = args["key"] as? String else {
+                    throw ToolFailure("action=key requires key or keys.")
+                }
+                let keyName = rawKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard !keyName.isEmpty else { throw ToolFailure("key must be a character or named key.") }
+                (keyGroups, description) = try computerUseKeyEvents(keyName, modifiers: modifiers,
+                                                                      holdMilliseconds: holdMilliseconds,
+                                                                      surface: surface)
+            }
             groups = keyGroups
             actionDetail = description
 
@@ -3712,13 +3842,10 @@ private final class MacControlServer: MCPServer {
                                             eventCount: posted)
         }
 
-        var nextKeyboardReady = session.keyboardReady
-        if action == "click" || action == "double_click" { nextKeyboardReady = true }
-        if action == "right_click" || action == "drag" { nextKeyboardReady = false }
-        if action == "key", let key = args["key"] as? String,
-           ["enter", "return", "tab", "escape", "esc"].contains(key.lowercased()) {
-            nextKeyboardReady = false
-        }
+        let postedKeyNames = resolvedMultiKeys?.map { $0.name }
+            ?? ((args["key"] as? String).map { [$0] } ?? [])
+        let nextKeyboardReady = ComputerUseKeyboardReadiness.next(
+            after: action, current: session.keyboardReady, keyNames: postedKeyNames)
         let message: String
         if skyClickPlan != nil {
             message = "Posted \(actionDetail) to \(target.localizedName ?? "the app") PID \(surface.pid), window \(surface.windowID), through the explicit per-window SkyLight route. The physical cursor was not moved. Posting does not confirm receipt or effect. Returned pixels are the same exact window, captured without activation. Inspect before the next action."

@@ -138,6 +138,64 @@ enum ComputerUseInputHold {
         ]
     }
 
+    /// Builds a held chord from two to four ordinary keys, optionally surrounded by
+    /// physical modifiers. Ordinary key order is preserved on key-down and reversed
+    /// on key-up; modifier ordering remains canonical and cleanup mirrors that order.
+    static func multiKeyChordEventPlan(keyCodes: [UInt16], modifiers: [String],
+                                       modifierFlagValues: [String: UInt64], milliseconds: Int) throws
+        -> [ComputerUseInputHoldEventGroupPlan<ComputerUsePlannedKeyEvent>] {
+        guard (1...maximumMilliseconds).contains(milliseconds) else {
+            throw ToolFailure("hold_ms must be an integer from 1 to \(maximumMilliseconds).")
+        }
+        let modifierCodes = Set(modifierKeyCodes.values)
+        guard (2...4).contains(keyCodes.count),
+              keyCodes.count == Set(keyCodes).count,
+              keyCodes.allSatisfy({ !modifierCodes.contains($0) }),
+              modifiers.count <= modifierOrder.count,
+              modifiers.count == Set(modifiers).count,
+              modifiers.allSatisfy({ modifierKeyCodes[$0] != nil
+                  && modifierFlagValues[$0] != nil && modifierFlagValues[$0] != 0 }) else {
+            throw ToolFailure("A held multi-key chord requires 2–4 unique ordinary keys and unique modifiers from cmd, shift, alt, and ctrl.")
+        }
+
+        let modifierNames = modifierOrder.filter(Set(modifiers).contains)
+        let chordFlags = modifierNames.reduce(UInt64(0)) { $0 | modifierFlagValues[$1]! }
+        var activeFlags: UInt64 = 0
+        let modifierDownEvents = modifierNames.map { name -> ComputerUsePlannedKeyEvent in
+            activeFlags |= modifierFlagValues[name]!
+            return ComputerUsePlannedKeyEvent(keyCode: modifierKeyCodes[name]!, isKeyDown: true,
+                                              modifierFlags: activeFlags, isModifier: true)
+        }
+        let modifierUpEvents = modifierNames.reversed().map { name -> ComputerUsePlannedKeyEvent in
+            activeFlags &= ~modifierFlagValues[name]!
+            return ComputerUsePlannedKeyEvent(keyCode: modifierKeyCodes[name]!, isKeyDown: false,
+                                              modifierFlags: activeFlags, isModifier: true)
+        }
+        let ordinaryDownEvents = keyCodes.map {
+            ComputerUsePlannedKeyEvent(keyCode: $0, isKeyDown: true,
+                                       modifierFlags: chordFlags, isModifier: false)
+        }
+        let ordinaryUpEvents = keyCodes.reversed().map {
+            ComputerUsePlannedKeyEvent(keyCode: $0, isKeyDown: false,
+                                       modifierFlags: chordFlags, isModifier: false)
+        }
+
+        var groups: [ComputerUseInputHoldEventGroupPlan<ComputerUsePlannedKeyEvent>] = []
+        if !modifierDownEvents.isEmpty {
+            groups.append(ComputerUseInputHoldEventGroupPlan(
+                events: modifierDownEvents, beginsHeldInput: true, endsHeldInput: false,
+                releaseHeldInputIfAborted: modifierUpEvents, holdMilliseconds: nil))
+        }
+        groups.append(ComputerUseInputHoldEventGroupPlan(
+            events: ordinaryDownEvents, beginsHeldInput: true, endsHeldInput: false,
+            releaseHeldInputIfAborted: ordinaryUpEvents + modifierUpEvents,
+            holdMilliseconds: milliseconds))
+        groups.append(ComputerUseInputHoldEventGroupPlan(
+            events: ordinaryUpEvents + modifierUpEvents, beginsHeldInput: false, endsHeldInput: true,
+            releaseHeldInputIfAborted: nil, holdMilliseconds: nil))
+        return groups
+    }
+
     /// Waits against a monotonic deadline, revalidating before every bounded sleep.
     /// A slow synchronous safety check consumes the same deadline rather than extending it.
     static func wait(_ milliseconds: Int,
@@ -172,5 +230,24 @@ enum ComputerUseInputHold {
     private static func defaultSleep(_ nanoseconds: UInt64) {
         let microseconds = useconds_t(max(1, min((nanoseconds + 999) / 1_000, 25_000)))
         usleep(microseconds)
+    }
+}
+
+enum ComputerUseKeyboardReadiness {
+    private static let keysRequiringFreshFieldSelection: Set<String> = ["enter", "return", "tab", "escape", "esc"]
+
+    static func next(after action: String, current: Bool, keyNames: [String] = []) -> Bool {
+        switch action {
+        case "click", "double_click":
+            return true
+        case "right_click", "drag":
+            return false
+        case "key":
+            return current && !keyNames.contains {
+                keysRequiringFreshFieldSelection.contains($0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+            }
+        default:
+            return current
+        }
     }
 }

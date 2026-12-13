@@ -173,7 +173,7 @@
 
 ### 17．帶修飾鍵的點擊、拖曳路徑與限時按住
 
-目前支援快捷鍵、起終點拖曳、帶修飾鍵的截圖綁定左鍵／右鍵點擊與拖曳、經過多個中間路點的拖曳，以及左鍵 click 和鍵盤「修飾鍵＋單一按鍵」的限時按住。接續增量可完成其他 modifier 手勢、文字或多個普通按鍵的按住；按住操作仍須在取消、失焦或工作階段結束時釋放代理已按下的鍵或按鈕。[現有視窗與路徑核對](../Sources/MacControl/ComputerUseScreen.swift) · [Claude API 的按住與修飾鍵](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool) · [Cua 拖曳事件](https://cua.ai/docs/cua-driver/reference/mcp-tools/pointer-cursor-and-browser)
+目前支援快捷鍵、起終點拖曳、帶修飾鍵的截圖綁定左鍵／右鍵點擊與拖曳、經過多個中間路點的拖曳，以及左鍵 click 和鍵盤「修飾鍵＋單鍵或 2–4 普通鍵」的限時按住。接續增量仍可完成其他 modifier 手勢及文字按住；按住操作須在取消、失焦或工作階段結束時釋放代理已按下的鍵或按鈕。[現有視窗與路徑核對](../Sources/MacControl/ComputerUseScreen.swift) · [Claude API 的按住與修飾鍵](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool) · [Cua 拖曳事件](https://cua.ai/docs/cua-driver/reference/mcp-tools/pointer-cursor-and-browser)
 
 **驗收**在合成清單核對 Shift 多選的範圍，在畫布核對經過三個標記點的一條連續筆畫。途中取消後，下一次正常點擊不得延續拖曳或 Shift。背景測試另核對實體游標及前景 App。
 
@@ -189,7 +189,9 @@
 
 **先前的 right-click modifier 增量記錄**：為截圖綁定的 `mac_computer_use action=right_click` 加入選填唯一 `modifiers` 清單，允許 `cmd`、`shift`、`alt`、`ctrl`；同一 `CGEventFlags` 套用於 `rightMouseDown` 與 `rightMouseUp`，省略時維持空旗標。未改其他 action 的 allowlist；`method=sky_click` 仍只支援左鍵 `click`／`double_click`，不支援右鍵。離線 event-plan、protocol schema 和雙語文件檢查已涵蓋；未做 GUI receiver acceptance，沿用已知 Launch Services 原因：fixture 的 `LSRegisterURL` 成功返回，但 `mac_launch_app` 因 `NSWorkspace.urlsForApplications(withBundleIdentifier:)` 找不到暫存 bundle 回 `APP_NOT_FOUND`。當時第 17 項仍未完成其他 modifier 手勢、按住相關擴充及 GUI receiver acceptance。
 
-**本次增量**擴充截圖綁定的 `mac_computer_use action=key` 限時按住：`hold_ms` 1–1000 毫秒可搭配唯一 `modifiers` 清單（`cmd`／`shift`／`alt`／`ctrl`）和一個普通按鍵。事件順序為 modifier-down、普通 key-down、期限內每隔不超過 25 毫秒重驗安全條件、普通 key-up、反向 modifier-up；省略 `hold_ms` 時原有按鍵事件與修飾旗標不變。取消或安全檢查失敗時，會針對已按下的每個 key／modifier best-effort key-up，回報 unknown outcome 並耗用 screenshot ID；拒絕重複／未知 modifier、modifier-only、文字與多個普通按鍵的 hold，其他 action 仍拒絕 `hold_ms`。只跑離線 helper／protocol tests，未做 GUI receiver acceptance；沿用已知 Launch Services `APP_NOT_FOUND` fixture 阻礙。
+**先前的 modifier＋單一 key 按住增量記錄**：`hold_ms` 可搭配唯一 `modifiers` 清單與一個普通按鍵；modifier 依序按下、普通鍵按下，之後反向放開，取消或安全檢查失敗時 best-effort 釋放已按下輸入。這是多普通鍵增量前的範圍記錄；當時仍不支援多鍵 chord。
+
+**本次增量**擴充截圖綁定的 `mac_computer_use action=key` 限時按住：`hold_ms` 1–1000 毫秒可搭配 `keys` 中 2–4 個唯一普通按鍵，且可選用既有唯一 `modifiers` 清單（`cmd`／`shift`／`alt`／`ctrl`）。舊 `key` 單鍵欄位與省略 `hold_ms` 的立即 down/up 行為不變；`key` 與 `keys` 互斥，`keys` 必須附 `hold_ms`。事件依序按下 canonical modifier、依陣列順序按下普通鍵、按住期間每隔不超過 25 毫秒重驗安全條件，再反向放開普通鍵及修飾鍵。空／未知名稱、重複名稱或 keycode alias、修飾鍵名稱、錯誤數量及不支援輸入在送出前拒絕。取消或安全檢查失敗時，會為每個已按下 key／modifier best-effort key-up，回報 unknown outcome 並耗用 screenshot ID；不重試。其他 action 仍拒絕 `keys`；`hold_ms` 仍只適用 `click`／`key`。只跑離線 helper／protocol tests，未做 GUI receiver acceptance；沿用已知 Launch Services `APP_NOT_FOUND` fixture 阻礙。
 
 ### 18．跨 App 傳遞圖片和格式化文字
 
