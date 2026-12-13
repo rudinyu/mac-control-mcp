@@ -169,11 +169,13 @@
 
 ### 17．帶修飾鍵的點擊、拖曳路徑與限時按住
 
-現版支援快捷鍵和起終點拖曳。可加入 Shift 點選、附修飾鍵的滑鼠操作，以及一次按下後經過多個路點才放開的手勢。先做同一視窗內的多選和繪圖，依 App、投遞方式和接收結果列出支援範圍。按住操作須有時限，並在取消、失焦或工作階段結束時釋放代理已按下的鍵或按鈕。[現有視窗與路徑核對](../Sources/MacControl/ComputerUseScreen.swift) · [Claude API 的按住與修飾鍵](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool) · [Cua 拖曳事件](https://cua.ai/docs/cua-driver/reference/mcp-tools/pointer-cursor-and-browser)
+目前支援快捷鍵、起終點拖曳、帶修飾鍵的截圖綁定點擊，以及經過多個中間路點的拖曳。接續增量可完成其他 modifier 手勢與限時按住；按住操作仍須在取消、失焦或工作階段結束時釋放代理已按下的鍵或按鈕。[現有視窗與路徑核對](../Sources/MacControl/ComputerUseScreen.swift) · [Claude API 的按住與修飾鍵](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool) · [Cua 拖曳事件](https://cua.ai/docs/cua-driver/reference/mcp-tools/pointer-cursor-and-browser)
 
 **驗收**在合成清單核對 Shift 多選的範圍，在畫布核對經過三個標記點的一條連續筆畫。途中取消後，下一次正常點擊不得延續拖曳或 Shift。背景測試另核對實體游標及前景 App。
 
-**本次增量**只完成 `mac_computer_use` 的截圖綁定左鍵 `click`／`double_click` 修飾鍵：`cmd`、`shift`、`alt`、`ctrl` 會同時套用於每一組 down/up 事件；`method=sky_click` 遇到非空修飾鍵會在送出前拒絕。合成 AppKit fixture 已加入接收端 click 計數和 down/up modifier mask 核對。這不代表第 17 項完成；多點拖曳、限時按住、取消／失焦時釋放，以及背景與前景兩種路徑的完整手勢驗收仍未完成。此次 host preflight 通過，但 GUI acceptance 在送出輸入前中止：fixture 的 `--register`（`LSRegisterURL`）成功返回後，`mac_launch_app` 仍回 `APP_NOT_FOUND`，因 `NSWorkspace.urlsForApplications(withBundleIdentifier:)` 沒有查到該暫存 bundle。因此 click 計數和實際接收 modifier mask 尚未完成 GUI 驗收；fixture 維持 opt-in，沒有改登錄策略、TCC 或桌面設定。
+**先前的 click-modifier 增量記錄**：完成 `mac_computer_use` 的截圖綁定左鍵 `click`／`double_click` 修飾鍵；`cmd`、`shift`、`alt`、`ctrl` 會同時套用於每一組 down/up 事件，`method=sky_click` 遇到非空修飾鍵會在送出前拒絕。合成 AppKit fixture 已加入接收端 click 計數和 down/up modifier mask 核對。當時 host preflight 通過，但 GUI acceptance 在送出輸入前中止：fixture 的 `--register`（`LSRegisterURL`）成功返回後，`mac_launch_app` 仍回 `APP_NOT_FOUND`，因 `NSWorkspace.urlsForApplications(withBundleIdentifier:)` 沒有查到該暫存 bundle。因此 click 計數和實際接收 modifier mask 尚未完成 GUI 驗收；fixture 維持 opt-in，沒有改登錄策略、TCC 或桌面設定。
+
+**本次增量**只完成 `mac_computer_use action=drag` 的可選中間路點 `path`：最多 32 個、必須是非空且只含 x/y 的像素座標物件，並在事件建立前確認每點位於目前截圖範圍。省略時原本的起終點直線拖曳不變；有路點時建立一個 mouse-down、逐段插值並精確經過每個路點及終點、最後一個 mouse-up。送出按下後若取消或安全檢查失敗，沿用既有 best-effort release 和 unknown-outcome 契約；不得重用消耗的 screenshot ID。此次只做離線 helper/schema 測試，未做 GUI 接收端驗收。第 17 項仍未完成：限時按住、其餘手勢、取消／失焦時的實際接收端釋放，以及背景與可見桌面的完整 GUI 驗收都待後續增量。
 
 ### 18．跨 App 傳遞圖片和格式化文字
 

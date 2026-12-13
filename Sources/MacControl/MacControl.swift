@@ -1471,6 +1471,12 @@ private final class MacControlServer: MCPServer {
                         "y": ["type": "number", "description": "Image pixel coordinate from the top-left of the returned screenshot. Required for mouse and scroll actions."],
                         "to_x": ["type": "number", "description": "Drag destination x in returned-image pixels."],
                         "to_y": ["type": "number", "description": "Drag destination y in returned-image pixels."],
+                        "path": ["type": "array", "minItems": 1, "maxItems": ComputerUseDragPath.maximumWaypointCount,
+                                 "items": ["type": "object", "properties": [
+                                     "x": ["type": "number", "description": "Intermediate waypoint x in the same screenshot pixels as the drag endpoints."],
+                                     "y": ["type": "number", "description": "Intermediate waypoint y in the same screenshot pixels as the drag endpoints."]
+                                 ], "required": ["x", "y"], "additionalProperties": false],
+                                 "description": "Optional intermediate image-pixel waypoints for drag only, in order. Each point must be inside the exact latest screenshot. The server sends one mouse-down, interpolates through each waypoint and the destination, then one mouse-up."],
                         "vertical": ["type": "integer", "minimum": -scrollLimit, "maximum": scrollLimit, "description": "For scroll, positive values scroll up. Requires x and y."],
                         "horizontal": ["type": "integer", "minimum": -scrollLimit, "maximum": scrollLimit, "description": "For scroll, positive values scroll left. Requires x and y."],
                         "text": ["type": "string", "maxLength": textLimit, "description": "For type: Unicode text entered with direct key events; the system clipboard is not changed."],
@@ -2001,7 +2007,7 @@ private final class MacControlServer: MCPServer {
                     "region", "stable_for_ms", "timeout_ms", "require_change", "expected_text"]
         case "click", "double_click": return common.union(["x", "y", "method", "modifiers"])
         case "right_click", "move": return common.union(["x", "y"])
-        case "drag": return common.union(["x", "y", "to_x", "to_y"])
+        case "drag": return common.union(["x", "y", "to_x", "to_y", "path"])
         case "scroll": return common.union(["x", "y", "vertical", "horizontal"])
         case "type": return common.union(["text"])
         case "key": return common.union(["key", "modifiers"])
@@ -3276,37 +3282,55 @@ private final class MacControlServer: MCPServer {
         case "drag":
             let start = try computerUsePoint(args, frame: session.frame)
             let end = try computerUsePoint(args, xKey: "to_x", yKey: "to_y", frame: session.frame)
-            let number = Int64(mouseEventNumberCounter.next())
-            let releaseAtStart = try computerUseMouseEvent(.leftMouseUp, point: start, surface: surface,
-                                                           button: .left, eventNumber: number)
-            groups.append(ComputerUseEventGroup(events: [
-                try computerUseMouseEvent(.leftMouseDown, point: start, surface: surface,
-                                          button: .left, eventNumber: number)
-            ], points: [start.global], keyboard: false,
-               beginsMouseDown: true, endsMouseDown: false, releaseIfAborted: releaseAtStart))
-            for step in 1...12 {
-                let fraction = CGFloat(step) / 12
-                let image = CGPoint(x: start.image.x + (end.image.x - start.image.x) * fraction,
-                                    y: start.image.y + (end.image.y - start.image.y) * fraction)
-                let window = CGPoint(x: start.window.x + (end.window.x - start.window.x) * fraction,
-                                     y: start.window.y + (end.window.y - start.window.y) * fraction)
-                let global = CGPoint(x: start.global.x + (end.global.x - start.global.x) * fraction,
-                                     y: start.global.y + (end.global.y - start.global.y) * fraction)
-                let point = ComputerUsePoint(image: image, window: window, global: global)
-                let release = try computerUseMouseEvent(.leftMouseUp, point: point, surface: surface,
-                                                        button: .left, eventNumber: number)
-                groups.append(ComputerUseEventGroup(events: [
-                    try computerUseMouseEvent(.leftMouseDragged, point: point, surface: surface,
-                                              button: .left, eventNumber: number)
-                ], points: [point.global], keyboard: false,
-                   beginsMouseDown: false, endsMouseDown: false, releaseIfAborted: release))
+            let waypoints: [ComputerUseDragWaypoint]
+            do {
+                waypoints = try ComputerUseDragPath.parse(args["path"],
+                                                         imageWidth: session.frame.image.width,
+                                                         imageHeight: session.frame.image.height)
+            } catch {
+                throw ToolFailure(error.localizedDescription)
             }
-            groups.append(ComputerUseEventGroup(events: [
-                try computerUseMouseEvent(.leftMouseUp, point: end, surface: surface,
-                                          button: .left, eventNumber: number)
-            ], points: [end.global], keyboard: false,
-               beginsMouseDown: false, endsMouseDown: true, releaseIfAborted: nil))
-            actionDetail = "drag from image pixels (\(start.image.x), \(start.image.y)) to (\(end.image.x), \(end.image.y))"
+            let number = Int64(mouseEventNumberCounter.next())
+            let plannedSteps = ComputerUseDragPath.eventPlan(
+                from: ComputerUseDragWaypoint(x: Double(start.image.x), y: Double(start.image.y)),
+                through: waypoints,
+                to: ComputerUseDragWaypoint(x: Double(end.image.x), y: Double(end.image.y))
+            )
+            for step in plannedSteps {
+                let point = try computerUsePoint(["x": step.point.x, "y": step.point.y], frame: session.frame)
+                let eventType: CGEventType
+                let beginsMouseDown: Bool
+                let endsMouseDown: Bool
+                switch step.kind {
+                case .mouseDown:
+                    eventType = .leftMouseDown
+                    beginsMouseDown = true
+                    endsMouseDown = false
+                case .mouseDragged:
+                    eventType = .leftMouseDragged
+                    beginsMouseDown = false
+                    endsMouseDown = false
+                case .mouseUp:
+                    eventType = .leftMouseUp
+                    beginsMouseDown = false
+                    endsMouseDown = true
+                }
+                let event = try computerUseMouseEvent(eventType, point: point, surface: surface,
+                                                      button: .left, eventNumber: number)
+                let releaseIfAborted: CGEvent?
+                if endsMouseDown {
+                    releaseIfAborted = nil
+                } else {
+                    releaseIfAborted = try computerUseMouseEvent(.leftMouseUp, point: point, surface: surface,
+                                                                 button: .left, eventNumber: number)
+                }
+                groups.append(ComputerUseEventGroup(events: [event], points: [point.global], keyboard: false,
+                                                    beginsMouseDown: beginsMouseDown,
+                                                    endsMouseDown: endsMouseDown,
+                                                    releaseIfAborted: releaseIfAborted))
+            }
+            let dragDetail = "drag from image pixels (\(start.image.x), \(start.image.y)) to (\(end.image.x), \(end.image.y))"
+            actionDetail = waypoints.isEmpty ? dragDetail : "\(dragDetail) via \(waypoints.count) intermediate waypoints"
 
         case "scroll":
             let point = try computerUsePoint(args, frame: session.frame)
