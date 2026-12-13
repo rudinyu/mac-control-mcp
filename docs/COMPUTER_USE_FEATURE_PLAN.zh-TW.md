@@ -169,7 +169,7 @@
 
 ### 17．帶修飾鍵的點擊、拖曳路徑與限時按住
 
-目前支援快捷鍵、起終點拖曳、帶修飾鍵的截圖綁定點擊、經過多個中間路點的拖曳，以及左鍵 click 和單一按鍵的限時按住。接續增量可完成其他 modifier 手勢、文字或多鍵 chord 按住；按住操作仍須在取消、失焦或工作階段結束時釋放代理已按下的鍵或按鈕。[現有視窗與路徑核對](../Sources/MacControl/ComputerUseScreen.swift) · [Claude API 的按住與修飾鍵](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool) · [Cua 拖曳事件](https://cua.ai/docs/cua-driver/reference/mcp-tools/pointer-cursor-and-browser)
+目前支援快捷鍵、起終點拖曳、帶修飾鍵的截圖綁定點擊與拖曳、經過多個中間路點的拖曳，以及左鍵 click 和單一按鍵的限時按住。接續增量可完成其他 modifier 手勢、文字或多鍵 chord 按住；按住操作仍須在取消、失焦或工作階段結束時釋放代理已按下的鍵或按鈕。[現有視窗與路徑核對](../Sources/MacControl/ComputerUseScreen.swift) · [Claude API 的按住與修飾鍵](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool) · [Cua 拖曳事件](https://cua.ai/docs/cua-driver/reference/mcp-tools/pointer-cursor-and-browser)
 
 **驗收**在合成清單核對 Shift 多選的範圍，在畫布核對經過三個標記點的一條連續筆畫。途中取消後，下一次正常點擊不得延續拖曳或 Shift。背景測試另核對實體游標及前景 App。
 
@@ -179,7 +179,9 @@
 
 **先前的左鍵 click 限時按住增量記錄**：截圖綁定的 `mac_computer_use action=click` 可選 `hold_ms` 1–1000 毫秒；省略時保留原本立即 down/up；`method=sky_click` 及其他 action 會拒絕此參數。按住時以單調時鐘期限分段等待，每段至多 25 毫秒並重驗取消、視窗身分、前景、螢幕簾幕及輸入安全條件。down 已送出後若取消或檢查失敗，會 best-effort mouse-up、回報 unknown outcome 並消耗 screenshot ID。只做離線 helper/runtime argument tests，未做 GUI 接收端驗收；先前 modifier-click fixture 的 Launch Services `APP_NOT_FOUND` known issue 仍未解決。
 
-**本次增量**將同一 `hold_ms` 契約擴充至截圖綁定的單一 `mac_computer_use action=key`：`key` down 持續 1–1000 毫秒後再送 key-up；省略時沿用原本合併的立即 down/up。只允許單一 key，不接受非空 `modifiers`、多鍵 chord 或按住修飾鍵；`type` 與其他 action 在送出前拒絕 `hold_ms`。按住期間沿用每段最多 25 毫秒的 cancellation、TCC/unlocked、curtain、event-post access、Secure Event Input、視窗身分和前景檢查。keydown 已送出後若檢查失敗，會 best-effort key-up、回報 unknown outcome 並消耗 screenshot ID。離線 event-plan/helper 與 protocol tests 已涵蓋；沒有 GUI 接收端驗收。第 17 項仍未完成：type／多鍵 chord／修飾鍵按住、其他 modifier 手勢，以及 click/key 按住和取消／失焦釋放的 GUI 接收端驗收；先前 modifier-click fixture 的 Launch Services `APP_NOT_FOUND` known issue 仍未解決。
+**先前的單一 key 限時按住增量記錄**：`mac_computer_use action=key` 可使用 `hold_ms` 讓單一 key down 持續 1–1000 毫秒後再送 key-up；省略時沿用原本合併的立即 down/up。只允許單一 key，不接受非空 `modifiers`、多鍵 chord 或按住修飾鍵；`type` 與其他 action 拒絕此參數。按住期間每段最多 25 毫秒重驗取消、TCC/unlocked、curtain、event-post access、Secure Event Input、視窗身分和前景。keydown 已送出後若檢查失敗，會 best-effort key-up、回報 unknown outcome 並消耗 screenshot ID。此增量只做離線 event-plan/helper 與 protocol tests，未做 GUI receiver acceptance。
+
+**本次增量**為截圖綁定的 `mac_computer_use action=drag` 加入選填 `modifiers`，只接受不重複的 `cmd`、`shift`、`alt`、`ctrl`。省略時沿用原有空旗標事件；提供時，同一 `CGEventFlags` 會套用到 mouse-down、每個路點／終點插值 drag、mouse-up 和取消時的 best-effort mouse-up，背景與可見桌面路徑相同。沒有擴充其他 action 的修飾鍵語意或增加 hold/chord。離線 drag path/flag helper 與 protocol schema tests 已涵蓋。未做 GUI receiver acceptance；沿用已知 Launch Services 阻礙：fixture `--register` 的 `LSRegisterURL` 成功返回，但 `mac_launch_app` 仍因 `NSWorkspace.urlsForApplications(withBundleIdentifier:)` 找不到暫存 bundle 回 `APP_NOT_FOUND`。第 17 項仍未完成其他 modifier 手勢、按住相關擴充及 GUI receiver acceptance。
 
 ### 18．跨 App 傳遞圖片和格式化文字
 

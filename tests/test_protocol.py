@@ -591,6 +591,20 @@ class MCPProtocolTests(unittest.TestCase):
                 })
                 self.assertEqual(error["code"], "STALE_SCREENSHOT")
 
+    def test_31_computer_use_drag_modifiers_are_declared_for_complete_event_path(self):
+        self.require_compatible_curtain_owner("computer-use drag modifier schema")
+        tool = {item["name"]: item for item in self.request("tools/list")["result"]["tools"]}["mac_computer_use"]
+        properties = tool["inputSchema"]["properties"]
+        self.assertIn("drag", properties["action"]["enum"])
+        modifiers = properties["modifiers"]
+        self.assertEqual(modifiers["type"], "array")
+        self.assertTrue(modifiers["uniqueItems"])
+        self.assertEqual(modifiers["items"]["enum"], ["cmd", "shift", "alt", "ctrl"])
+        description = modifiers["description"]
+        self.assertIn("For drag", description)
+        self.assertIn("every interpolated drag event", description)
+        self.assertIn("best-effort abort release", description)
+
     def test_29_computer_use_wait_region_expected_text_is_optional_local_and_bounded(self):
         self.require_compatible_curtain_owner("computer-use region stability validation")
         tool = {item["name"]: item for item in self.request("tools/list")["result"]["tools"]}["mac_computer_use"]

@@ -71,6 +71,7 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/tests/ComputerUseMouseModifiersTests.swift" \
   -o "$project_dir/.build/computer-use-mouse-modifier-tests"
 swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/Sources/MacControl/ComputerUseMouseModifiers.swift" \
   "$project_dir/Sources/MacControl/ComputerUseDragPath.swift" \
   "$project_dir/tests/ComputerUseDragPathTests.swift" \
   -o "$project_dir/.build/computer-use-drag-path-tests"
