@@ -381,6 +381,51 @@ class OpenAIAdapterTests(unittest.TestCase):
                     self.adapter.handle_call(_openai_call(f"call-bad-drag-{index}", action))
         self.assertEqual(len(self.fake.calls), calls_before)
 
+    def test_openai_move_maps_exact_coordinates_and_allows_only_empty_keys(self) -> None:
+        self._capture()
+        self.assertIn("move", self.adapter.supported_actions)
+        result = self.adapter.handle_call(
+            _openai_call(
+                "call-move-null-keys",
+                {"type": "move", "x": 21, "y": 34, "keys": None},
+            )
+        )
+        arguments = self.fake.calls[-1][1]
+        self.assertEqual(arguments["action"], "move")
+        self.assertEqual((arguments["x"], arguments["y"]), (21, 34))
+        self.assertEqual(arguments["screenshot_id"], "synthetic-1")
+        self.assertNotIn("modifiers", arguments)
+        self.assertTrue(result.mcp_evidence["event_posted"])
+        self.assertEqual(result.mcp_evidence["delivered"], "unknown")
+        self.assertFalse(result.mcp_evidence["verified"])
+
+        self._capture()
+        self.adapter.handle_call(
+            _openai_call("call-move-empty-keys", {"type": "move", "x": 40, "y": 50, "keys": []})
+        )
+        self.assertEqual(self.fake.calls[-1][1]["action"], "move")
+        self.assertNotIn("modifiers", self.fake.calls[-1][1])
+
+    def test_openai_move_rejects_invalid_fields_coordinates_and_nonempty_keys_before_mcp(self) -> None:
+        self._capture()
+        calls_before = len(self.fake.calls)
+        rejected = (
+            {"type": "move", "y": 10},
+            {"type": "move", "x": 10},
+            {"type": "move", "x": 10, "y": 20, "extra": True},
+            {"type": "move", "x": 10.0, "y": 20},
+            {"type": "move", "x": 10, "y": True},
+            {"type": "move", "x": -1, "y": 20},
+            {"type": "move", "x": 10, "y": 480},
+            {"type": "move", "x": 10, "y": 20, "keys": ["SHIFT"]},
+            {"type": "move", "x": 10, "y": 20, "keys": "SHIFT"},
+        )
+        for index, action in enumerate(rejected):
+            with self.subTest(action=action):
+                with self.assertRaises(UnsupportedActionError):
+                    self.adapter.handle_call(_openai_call(f"call-bad-move-{index}", action))
+        self.assertEqual(len(self.fake.calls), calls_before)
+
     def test_openai_mouse_modifier_aliases_map_and_duplicate_aliases_refuse_dispatch(self) -> None:
         self._capture()
         aliases = (
@@ -469,7 +514,6 @@ class OpenAIAdapterTests(unittest.TestCase):
         self._capture()
         unsupported = (
             {"type": "drag", "path": [{"x": 1, "y": 2}]},
-            {"type": "move", "x": 1, "y": 2},
             {"type": "wait"},
             {"type": "click", "button": "wheel", "x": 1, "y": 2},
             {"type": "click", "button": "left", "x": 640, "y": 1},
@@ -1546,6 +1590,75 @@ class AsyncComputerAdapterTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(action=action):
                 with self.assertRaises(UnsupportedActionError):
                     await adapter.handle_call(_openai_call(f"ASYNC_BAD_DRAG_{index}", action))
+        self.assertEqual(len(transport.calls), calls_before)
+
+    async def test_openai_move_maps_without_modifiers_and_records_timeline_action(self) -> None:
+        fake = FakeMCPTransport()
+        transport = AsyncFakeMCPTransport(fake)
+        timeline = OperationTimeline()
+        adapter = AsyncOpenAIComputerAdapter(
+            transport,
+            app="ASYNC_MOVE_APP_SENTINEL",
+            window_id=55,
+            timeline=timeline,
+        )
+        await adapter.handle_call(_openai_call("ASYNC_MOVE_SCREEN", {"type": "screenshot"}))
+        screenshot_token = fake.latest_screenshot_id
+        result = await adapter.handle_call(
+            _openai_call(
+                "ASYNC_MOVE_CALL_SENTINEL",
+                {"type": "move", "x": 21, "y": 34, "keys": None},
+            )
+        )
+        self.assertEqual(result.provider_output["call_id"], "ASYNC_MOVE_CALL_SENTINEL")
+        name, arguments, timeout = transport.calls[-1]
+        self.assertEqual(name, "mac_computer_use")
+        self.assertEqual(arguments["action"], "move")
+        self.assertEqual((arguments["x"], arguments["y"]), (21, 34))
+        self.assertEqual(arguments["screenshot_id"], screenshot_token)
+        self.assertNotIn("modifiers", arguments)
+        self.assertGreater(timeout, 0)
+
+        await adapter.handle_call(_openai_call("ASYNC_MOVE_SCREEN_TWO", {"type": "screenshot"}))
+        await adapter.handle_call(
+            _openai_call(
+                "ASYNC_MOVE_EMPTY_KEYS",
+                {"type": "move", "x": 40, "y": 50, "keys": []},
+            )
+        )
+        self.assertEqual(transport.calls[-1][1]["action"], "move")
+        self.assertNotIn("modifiers", transport.calls[-1][1])
+        self.assertEqual(
+            [event.action for event in timeline.replay()],
+            ["screenshot", "move", "screenshot", "move"],
+        )
+        exported = timeline.to_json()
+        for secret in (
+            "ASYNC_MOVE_APP_SENTINEL", "ASYNC_MOVE_CALL_SENTINEL", "screenshot_id",
+            '"x":', '"y":', '"keys"',
+        ):
+            self.assertNotIn(secret, exported)
+
+    async def test_openai_move_rejects_invalid_input_before_async_mcp(self) -> None:
+        fake = FakeMCPTransport()
+        transport = AsyncFakeMCPTransport(fake)
+        adapter = AsyncOpenAIComputerAdapter(transport, app="TestApp", window_id=55)
+        await adapter.handle_call(_openai_call("ASYNC_MOVE_SCREEN", {"type": "screenshot"}))
+        calls_before = len(transport.calls)
+        rejected = (
+            {"type": "move", "y": 10},
+            {"type": "move", "x": 10},
+            {"type": "move", "x": 10, "y": 20, "extra": True},
+            {"type": "move", "x": 10.0, "y": 20},
+            {"type": "move", "x": 10, "y": True},
+            {"type": "move", "x": 640, "y": 20},
+            {"type": "move", "x": 10, "y": 20, "keys": ["SHIFT"]},
+            {"type": "move", "x": 10, "y": 20, "keys": {"key": "SHIFT"}},
+        )
+        for index, action in enumerate(rejected):
+            with self.subTest(action=action):
+                with self.assertRaises(UnsupportedActionError):
+                    await adapter.handle_call(_openai_call(f"ASYNC_BAD_MOVE_{index}", action))
         self.assertEqual(len(transport.calls), calls_before)
 
     async def test_anthropic_left_click_drag_maps_coordinates_and_modifiers(self) -> None:

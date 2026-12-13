@@ -267,6 +267,8 @@
 
 **本次 OpenAI drag 增量（0.68.0／build 93）：**SDK-free `OpenAIComputerAdapter` 與 async counterpart 新增 Responses API `drag`。只接受 `path` 中 2–34 個 exact integer `{x,y}` 點（起終點各一，中間最多 32 個）；每點都在目前 screenshot 像素範圍內，且拒絕錯形／額外欄位。首點映射 MacControl `x`／`y`，末點映射 `to_x`／`to_y`，中間點映射 `path`；兩點直線拖曳省略中間 `path`。可選 `keys` 沿用 OpenAI modifier alias／重複別名檢查並映射至 `modifiers`。一次 response 仍只 dispatch 一個 action；沿用一次性 screenshot token、拖曳 timeline enum、unknown outcome 和不重試行為。只以 fake transport 測 sync／async 映射、waypoint 上限、bounds、modifier 與預 dispatch 拒絕，未呼叫 OpenAI API 或操作 GUI；完整 provider loop 與實機驗收仍未完成，本切片不代表第 19 項完整驗收。
 
+**本次 OpenAI move 增量（0.69.0／build 94）：**同步與 async `OpenAIComputerAdapter` 新增 Responses API `move`，嚴格只接受 `type`、整數截圖像素 `x`／`y`，以及可選的 absent／null／空陣列 `keys`。任何非空 `keys`、多餘欄位、bool／浮點／缺漏／越界座標都在 MCP dispatch 前拒絕。映射為一次 MacControl `move`；保留一次性 screenshot token、既有 unknown outcome 和不重試語意。`OperationTimeline` 的 computer action enum 納入 `move`，因此選用時間軸可匯入、匯出與 replay 該固定 action enum，但不記座標或 caller 欄位。Fake transport 測試涵蓋 sync／async 派送與拒絕；timeline 測試涵蓋 schema 接受和 round trip，未呼叫 OpenAI API 或操作 GUI。此增量未完成完整 provider loop 或實機驗收。
+
 ## 如何判定可以交付
 
 - MCP 欄位、舊客戶端相容性、視窗幾何、錯誤語意及鎖定競態進入 [既有 CI](../scripts/ci.sh)。無 AX 的背景操作沿用 [AppKit fixture](../tests/BackgroundInputFixture.swift) 和 [桌面驗收入口](../tests/test_background_input_fixture.py)。原生桌面驗收由明確啟用的測試執行，並記錄所用的 macOS、App 版本與顯示器配置。
