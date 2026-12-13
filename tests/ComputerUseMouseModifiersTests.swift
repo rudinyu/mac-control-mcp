@@ -36,6 +36,15 @@ struct ComputerUseMouseModifiersTests {
         precondition(unmodifiedRightClick.allSatisfy { $0.modifierFlags == [] },
                      "omitted right-click modifiers must preserve empty event flags")
 
+        let middleClickPlan = ComputerUseMouseModifiers.middleClickEventPlan(modifierFlags: combined!)
+        precondition(middleClickPlan.map(\.type) == [.otherMouseDown, .otherMouseUp],
+                     "middle click must retain one center-button down followed by one up")
+        precondition(middleClickPlan.allSatisfy { $0.modifierFlags == combined },
+                     "middle mouse down and up must carry the same combined modifier flags")
+        let unmodifiedMiddleClick = ComputerUseMouseModifiers.middleClickEventPlan(modifierFlags: [])
+        precondition(unmodifiedMiddleClick.allSatisfy { $0.modifierFlags == [] },
+                     "omitted middle-click modifiers must preserve empty event flags")
+
         let backgroundScroll = ComputerUseMouseModifiers.scrollEventPlan(
             background: true, modifiers: ["cmd", "shift", "alt", "ctrl"]
         )

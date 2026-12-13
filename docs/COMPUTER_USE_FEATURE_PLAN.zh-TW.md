@@ -273,6 +273,8 @@
 
 **本次 OpenAI scroll modifier 增量（0.71.0／build 96）：**同步與 async OpenAI adapter 的 `scroll` 現接受可選 `keys`，沿用既有 OpenAI alias，僅允許 `ctrl`／`control`、`shift`、`alt`／`option`、`meta`／`cmd`／`command`，並傳成 MacControl `modifiers`；同義重複、未知名稱、普通鍵與錯型在 MCP dispatch 前拒絕。省略、null、空陣列維持舊的無修飾鍵 arguments shape。scroll delta 換算、符號、座標 bounds、single-use screenshot token 與既有錯誤／不重試語意不變。離線 fake tests 覆蓋同步／async alias mapping、空值相容及非法鍵零派送；沒有呼叫 provider API 或操作 GUI。模型 loop 與真實視窗驗收仍未完成。
 
+**本次 middle-click 增量（0.72.0／build 97）：**`mac_computer_use` 新增 `middle_click`，僅接受最新截圖內的整數像素 `x`／`y` 與既有唯一滑鼠 modifiers；在背景精確視窗與可見桌面路徑都建立中心按鈕 down/up 事件並沿用 screenshot token、unknown outcome 與不重試規則。`method=sky_click` 仍拒絕中鍵。OpenAI Responses `click` 的 `button: "wheel"` 映射此動作，可用既有 `keys` modifiers；Anthropic `computer_toolset_20260801` 的 `middle_click` 採明確座標，可選 `text` modifier chord 並將 `super` 映射 `cmd`。timeline action enum 接受 `middle_click`，事件不含座標、修飾鍵或 provider 欄位。離線 fake transport、protocol、timeline 與事件計畫測試涵蓋 sync／async mapping、modifier、輸入拒絕和 event flags；未呼叫真實 provider API，也未操作 GUI，因此不代表實機 App receiver 驗收或第 19 項完成。
+
 ## 如何判定可以交付
 
 - MCP 欄位、舊客戶端相容性、視窗幾何、錯誤語意及鎖定競態進入 [既有 CI](../scripts/ci.sh)。無 AX 的背景操作沿用 [AppKit fixture](../tests/BackgroundInputFixture.swift) 和 [桌面驗收入口](../tests/test_background_input_fixture.py)。原生桌面驗收由明確啟用的測試執行，並記錄所用的 macOS、App 版本與顯示器配置。

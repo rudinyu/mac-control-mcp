@@ -98,7 +98,7 @@ class FakeMCPTransport:
                 return {"isError": True, "content": [{"type": "text", "text": "target changed"}]}
             if action in {"click", "double_click"}:
                 self.keyboard_ready = True
-            elif action in {"right_click", "drag"}:
+            elif action in {"right_click", "middle_click", "drag"}:
                 self.keyboard_ready = False
             elif action == "key" and args.get("key", "").lower() in {
                 "enter", "return", "tab", "escape", "esc"
@@ -409,6 +409,57 @@ class OpenAIAdapterTests(unittest.TestCase):
         self.assertEqual(double_click_args["action"], "double_click")
         self.assertEqual(double_click_args["modifiers"], ["ctrl", "cmd"])
 
+    def test_openai_wheel_click_maps_to_screenshot_bound_middle_click(self) -> None:
+        fake = FakeMCPTransport()
+        timeline = OperationTimeline()
+        adapter = OpenAIComputerAdapter(fake, app="OPENAI_MIDDLE_APP_SENTINEL", window_id=55, timeline=timeline)
+        adapter.handle_call(_openai_call("OPENAI_MIDDLE_SCREEN", {"type": "screenshot"}))
+        screenshot_id = fake.latest_screenshot_id
+
+        result = adapter.handle_call(
+            _openai_call(
+                "OPENAI_MIDDLE_CALL_SENTINEL",
+                {"type": "click", "button": "wheel", "x": 21, "y": 34, "keys": ["SHIFT", "META"]},
+            )
+        )
+
+        name, arguments, _timeout = fake.calls[-1]
+        self.assertEqual(name, "mac_computer_use")
+        self.assertEqual(arguments["action"], "middle_click")
+        self.assertEqual((arguments["x"], arguments["y"]), (21, 34))
+        self.assertEqual(arguments["screenshot_id"], screenshot_id)
+        self.assertEqual(arguments["modifiers"], ["shift", "cmd"])
+        self.assertEqual(result.provider_output["call_id"], "OPENAI_MIDDLE_CALL_SENTINEL")
+        self.assertTrue(result.mcp_evidence["event_posted"])
+        self.assertEqual(result.mcp_evidence["delivered"], "unknown")
+        self.assertFalse(result.mcp_evidence["verified"])
+        self.assertEqual(
+            [event.action for event in timeline.replay()],
+            ["screenshot", "middle_click"],
+        )
+        exported = timeline.to_json()
+        for secret in ("OPENAI_MIDDLE_APP_SENTINEL", "OPENAI_MIDDLE_CALL_SENTINEL", screenshot_id,
+                       '"x":', '"y":', '"modifiers"'):
+            self.assertNotIn(secret, exported)
+
+    def test_openai_wheel_click_rejects_invalid_fields_and_modifiers_before_mcp(self) -> None:
+        self._capture()
+        calls_before = len(self.fake.calls)
+        rejected = (
+            {"type": "click", "button": "back", "x": 1, "y": 2},
+            {"type": "click", "button": "wheel", "x": 1, "y": 2, "extra": 1},
+            {"type": "click", "button": "wheel", "x": 640, "y": 2},
+            {"type": "click", "button": "wheel", "x": 1, "y": 2, "keys": ["HYPER"]},
+            {"type": "click", "button": "wheel", "x": 1, "y": 2, "keys": ["META", "COMMAND"]},
+            {"type": "click", "button": "wheel", "x": 1, "y": 2, "keys": ["SHIFT", "A"]},
+            {"type": "click", "button": "wheel", "x": 1, "y": 2, "keys": "SHIFT"},
+        )
+        for index, action in enumerate(rejected):
+            with self.subTest(action=action):
+                with self.assertRaises(UnsupportedActionError):
+                    self.adapter.handle_call(_openai_call(f"OPENAI_BAD_MIDDLE_{index}", action))
+        self.assertEqual(len(self.fake.calls), calls_before)
+
     def test_openai_drag_maps_path_and_optional_modifiers(self) -> None:
         timeline = OperationTimeline()
         fake = FakeMCPTransport()
@@ -630,7 +681,6 @@ class OpenAIAdapterTests(unittest.TestCase):
         self._capture()
         unsupported = (
             {"type": "drag", "path": [{"x": 1, "y": 2}]},
-            {"type": "click", "button": "wheel", "x": 1, "y": 2},
             {"type": "click", "button": "left", "x": 640, "y": 1},
             {"type": "scroll", "x": 1, "y": 2, "scroll_y": 100},
         )
@@ -945,15 +995,77 @@ class AnthropicAdapterTests(unittest.TestCase):
         definition = self.adapter.toolset_definition()
         self.assertEqual(definition["type"], ANTHROPIC_TOOLSET)
         self.assertIn("left_click_drag", self.adapter.supported_actions)
+        self.assertIn("middle_click", self.adapter.supported_actions)
         self.assertEqual(
             set(definition["configs"]),
             {
-                "zoom", "middle_click", "triple_click", "mouse_move",
+                "zoom", "triple_click", "mouse_move",
                 "left_mouse_down", "left_mouse_up", "cursor_position", "hold_key", "wait",
             },
         )
         self.assertNotIn("left_click_drag", definition["configs"])
+        self.assertNotIn("middle_click", definition["configs"])
         self.assertTrue(all(config == {"enabled": False} for config in definition["configs"].values()))
+
+    def test_middle_click_maps_screenshot_coordinates_modifiers_and_timeline(self) -> None:
+        timeline = OperationTimeline()
+        fake = FakeMCPTransport()
+        adapter = AnthropicComputerAdapter(fake, app="ANTHROPIC_MIDDLE_APP_SENTINEL", window_id=55, timeline=timeline)
+        adapter.handle_response(_anthropic_response(_anthropic_call("ANTHROPIC_MIDDLE_SCREEN", "screenshot", {})))
+        screenshot_id = fake.latest_screenshot_id
+
+        result = adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call(
+                    "ANTHROPIC_MIDDLE_TOOL_SENTINEL",
+                    "middle_click",
+                    {"coordinate": [31, 42], "text": "ctrl+super"},
+                )
+            )
+        )
+
+        name, arguments, _timeout = fake.calls[-1]
+        self.assertEqual(name, "mac_computer_use")
+        self.assertEqual(arguments["action"], "middle_click")
+        self.assertEqual((arguments["x"], arguments["y"]), (31, 42))
+        self.assertEqual(arguments["screenshot_id"], screenshot_id)
+        self.assertEqual(arguments["modifiers"], ["ctrl", "cmd"])
+        self.assertEqual(result.provider_output[0]["tool_use_id"], "ANTHROPIC_MIDDLE_TOOL_SENTINEL")
+        self.assertNotIn("is_error", result.provider_output[0])
+        self.assertTrue(result.mcp_evidence["event_posted"])
+        self.assertEqual(result.mcp_evidence["delivered"], "unknown")
+        self.assertFalse(result.mcp_evidence["verified"])
+        self.assertEqual(
+            [event.action for event in timeline.replay()],
+            ["screenshot", "middle_click"],
+        )
+        exported = timeline.to_json()
+        for secret in ("ANTHROPIC_MIDDLE_APP_SENTINEL", "ANTHROPIC_MIDDLE_TOOL_SENTINEL",
+                       screenshot_id, '"x":', '"y":', '"modifiers"'):
+            self.assertNotIn(secret, exported)
+
+    def test_middle_click_rejects_bad_coordinates_and_modifier_chords_before_mcp(self) -> None:
+        self._capture()
+        calls_before = len(self.fake.calls)
+        rejected = (
+            {},
+            {"coordinate": [640, 1]},
+            {"coordinate": [1, True]},
+            {"coordinate": [1, 2], "extra": "sentinel"},
+            {"coordinate": [1, 2], "text": "hyper"},
+            {"coordinate": [1, 2], "text": "shift+shift"},
+            {"coordinate": [1, 2], "text": "shift+enter"},
+            {"coordinate": [1, 2], "text": ["shift"]},
+        )
+        for index, tool_input in enumerate(rejected):
+            with self.subTest(tool_input=tool_input):
+                result = self.adapter.handle_response(
+                    _anthropic_response(
+                        _anthropic_call(f"ANTHROPIC_BAD_MIDDLE_{index}", "middle_click", tool_input)
+                    )
+                )
+                self.assertTrue(result.provider_output[0]["is_error"])
+        self.assertEqual(len(self.fake.calls), calls_before)
 
     def test_left_click_drag_maps_both_points_and_optional_modifiers(self) -> None:
         self._capture()
@@ -1724,6 +1836,66 @@ class AsyncComputerAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(transport.calls), calls_before)
         self.assertIs(adapter._screenshot, current)
 
+    async def test_openai_wheel_click_maps_to_screenshot_bound_middle_click(self) -> None:
+        fake = FakeMCPTransport()
+        transport = AsyncFakeMCPTransport(fake)
+        timeline = OperationTimeline()
+        adapter = AsyncOpenAIComputerAdapter(
+            transport,
+            app="ASYNC_OPENAI_MIDDLE_APP_SENTINEL",
+            window_id=55,
+            timeline=timeline,
+        )
+        await adapter.handle_call(_openai_call("ASYNC_OPENAI_MIDDLE_SCREEN", {"type": "screenshot"}))
+        screenshot_id = fake.latest_screenshot_id
+
+        result = await adapter.handle_call(
+            _openai_call(
+                "ASYNC_OPENAI_MIDDLE_CALL_SENTINEL",
+                {"type": "click", "button": "wheel", "x": 31, "y": 42, "keys": ["OPTION", "COMMAND"]},
+            )
+        )
+
+        name, arguments, _timeout = transport.calls[-1]
+        self.assertEqual(name, "mac_computer_use")
+        self.assertEqual(arguments["action"], "middle_click")
+        self.assertEqual((arguments["x"], arguments["y"]), (31, 42))
+        self.assertEqual(arguments["screenshot_id"], screenshot_id)
+        self.assertEqual(arguments["modifiers"], ["alt", "cmd"])
+        self.assertEqual(result.provider_output["call_id"], "ASYNC_OPENAI_MIDDLE_CALL_SENTINEL")
+        self.assertTrue(result.mcp_evidence["event_posted"])
+        self.assertEqual(result.mcp_evidence["delivered"], "unknown")
+        self.assertFalse(result.mcp_evidence["verified"])
+        self.assertEqual(
+            [event.action for event in timeline.replay()],
+            ["screenshot", "middle_click"],
+        )
+        exported = timeline.to_json()
+        for secret in ("ASYNC_OPENAI_MIDDLE_APP_SENTINEL", "ASYNC_OPENAI_MIDDLE_CALL_SENTINEL",
+                       screenshot_id, '"x":', '"y":', '"modifiers"'):
+            self.assertNotIn(secret, exported)
+
+    async def test_openai_wheel_click_rejects_invalid_fields_before_async_mcp(self) -> None:
+        fake = FakeMCPTransport()
+        transport = AsyncFakeMCPTransport(fake)
+        adapter = AsyncOpenAIComputerAdapter(transport, app="TestApp", window_id=55)
+        await adapter.handle_call(_openai_call("ASYNC_OPENAI_MIDDLE_SCREEN", {"type": "screenshot"}))
+        calls_before = len(transport.calls)
+        rejected = (
+            {"type": "click", "button": "back", "x": 1, "y": 2},
+            {"type": "click", "button": "wheel", "x": 1, "y": 2, "extra": 1},
+            {"type": "click", "button": "wheel", "x": 640, "y": 2},
+            {"type": "click", "button": "wheel", "x": 1, "y": 2, "keys": ["HYPER"]},
+            {"type": "click", "button": "wheel", "x": 1, "y": 2, "keys": ["META", "COMMAND"]},
+            {"type": "click", "button": "wheel", "x": 1, "y": 2, "keys": ["SHIFT", "A"]},
+            {"type": "click", "button": "wheel", "x": 1, "y": 2, "keys": "SHIFT"},
+        )
+        for index, action in enumerate(rejected):
+            with self.subTest(action=action):
+                with self.assertRaises(UnsupportedActionError):
+                    await adapter.handle_call(_openai_call(f"ASYNC_OPENAI_BAD_MIDDLE_{index}", action))
+        self.assertEqual(len(transport.calls), calls_before)
+
     async def test_openai_drag_maps_path_and_modifiers_with_static_timeline(self) -> None:
         fake = FakeMCPTransport()
         transport = AsyncFakeMCPTransport(fake)
@@ -2006,6 +2178,90 @@ class AsyncComputerAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("shift+super", serialized)
         self.assertNotIn("screenshot_id", serialized)
         self.assertNotIn("to_x", serialized)
+
+    async def test_anthropic_middle_click_maps_coordinates_modifiers_and_timeline(self) -> None:
+        fake = FakeMCPTransport()
+        transport = AsyncFakeMCPTransport(fake)
+        timeline = OperationTimeline()
+        adapter = AsyncAnthropicComputerAdapter(
+            transport,
+            app="ASYNC_ANTHROPIC_MIDDLE_APP_SENTINEL",
+            window_id=55,
+            timeline=timeline,
+        )
+        await adapter.handle_response(
+            _anthropic_response(_anthropic_call("ASYNC_ANTHROPIC_MIDDLE_SCREEN", "screenshot", {}))
+        )
+        screenshot_id = fake.latest_screenshot_id
+
+        result = await adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call(
+                    "ASYNC_ANTHROPIC_MIDDLE_TOOL_SENTINEL",
+                    "middle_click",
+                    {"coordinate": [31, 42], "text": "ctrl+super"},
+                )
+            )
+        )
+
+        name, arguments, timeout = transport.calls[-1]
+        self.assertEqual(name, "mac_computer_use")
+        self.assertEqual(arguments["action"], "middle_click")
+        self.assertEqual((arguments["x"], arguments["y"]), (31, 42))
+        self.assertEqual(arguments["screenshot_id"], screenshot_id)
+        self.assertEqual(arguments["modifiers"], ["ctrl", "cmd"])
+        self.assertEqual(timeout, 60.0)
+        self.assertEqual(result.provider_output[0]["tool_use_id"], "ASYNC_ANTHROPIC_MIDDLE_TOOL_SENTINEL")
+        self.assertTrue(result.mcp_evidence["event_posted"])
+        self.assertEqual(result.mcp_evidence["delivered"], "unknown")
+        self.assertFalse(result.mcp_evidence["verified"])
+        self.assertEqual(
+            [event.action for event in timeline.replay()],
+            ["screenshot", "middle_click"],
+        )
+        exported = timeline.to_json()
+        for secret in (
+            "ASYNC_ANTHROPIC_MIDDLE_APP_SENTINEL",
+            "ASYNC_ANTHROPIC_MIDDLE_TOOL_SENTINEL",
+            screenshot_id,
+            '"x":',
+            '"y":',
+            '"modifiers"',
+            "ctrl+super",
+        ):
+            self.assertNotIn(secret, exported)
+
+    async def test_anthropic_middle_click_rejects_invalid_input_before_async_mcp(self) -> None:
+        fake = FakeMCPTransport()
+        transport = AsyncFakeMCPTransport(fake)
+        adapter = AsyncAnthropicComputerAdapter(transport, app="TestApp", window_id=55)
+        await adapter.handle_response(
+            _anthropic_response(_anthropic_call("ASYNC_ANTHROPIC_MIDDLE_SCREEN", "screenshot", {}))
+        )
+        calls_before = len(transport.calls)
+        rejected = (
+            {},
+            {"coordinate": [640, 1]},
+            {"coordinate": [1, True]},
+            {"coordinate": [1, 2], "extra": "sentinel"},
+            {"coordinate": [1, 2], "text": "hyper"},
+            {"coordinate": [1, 2], "text": "shift+shift"},
+            {"coordinate": [1, 2], "text": "shift+enter"},
+            {"coordinate": [1, 2], "text": ["shift"]},
+        )
+        for index, tool_input in enumerate(rejected):
+            with self.subTest(tool_input=tool_input):
+                result = await adapter.handle_response(
+                    _anthropic_response(
+                        _anthropic_call(
+                            f"ASYNC_ANTHROPIC_BAD_MIDDLE_{index}",
+                            "middle_click",
+                            tool_input,
+                        )
+                    )
+                )
+                self.assertTrue(result.provider_output[0]["is_error"])
+        self.assertEqual(len(transport.calls), calls_before)
 
     async def test_anthropic_left_click_drag_rejects_invalid_input_before_async_mcp(self) -> None:
         fake = FakeMCPTransport()

@@ -15,6 +15,7 @@ struct ComputerUseSkyClickPolicyTests {
 
         try rejected { try ComputerUseSkyClickPolicy.isRequested("mouse", action: "click", background: true) }
         try rejected { try ComputerUseSkyClickPolicy.isRequested("sky_click", action: "right_click", background: true) }
+        try rejected { try ComputerUseSkyClickPolicy.isRequested("sky_click", action: "middle_click", background: true) }
         try rejected { try ComputerUseSkyClickPolicy.isRequested("sky_click", action: "click", background: false) }
 
         let identity = ComputerUseScreenshotIdentity(

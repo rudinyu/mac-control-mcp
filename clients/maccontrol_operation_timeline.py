@@ -35,7 +35,7 @@ _CALL_KINDS = frozenset({"snapshot", "action"})
 _STEP_KINDS = frozenset({"locate", "action", "wait_visible_text", "readback", "navigate", "wait_for_locator"})
 _BROWSER_ACTIONS = frozenset({"click", "fill_text", "check", "uncheck", "select_option", "scroll_into_view", "navigate"})
 _COMPUTER_ACTIONS = frozenset({
-    "screenshot", "click", "double_click", "right_click", "drag", "move", "scroll", "type", "key",
+    "screenshot", "click", "double_click", "right_click", "middle_click", "drag", "move", "scroll", "type", "key",
 })
 NATIVE_MCP_OPERATION_KINDS = MappingProxyType({
     "mac_find": ("snapshot", "locate"),
