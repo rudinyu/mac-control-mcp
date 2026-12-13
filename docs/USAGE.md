@@ -282,6 +282,21 @@ When an app stops answering, as a busy or hung app does, the read stops there in
 {"app": "Slack", "root": "p8w2kd.7", "max_depth": 6}
 ```
 
+### `mac_menu_resolve`
+
+| Parameter | Type | Notes |
+| --- | --- | --- |
+| `app` | string, required | The running app to read, by name or bundle ID. It is not brought forward. |
+| `path` | array of 1–16 strings, required | Exact, case-sensitive labels from a menu bar item through the target item. Each label is 1–200 characters. |
+
+Resolves one menu level at a time from the app's `AXMenuBar`, matching only complete direct-child lists. It understands the common `AXMenuBar → AXMenuBarItem → AXMenu → AXMenuItem` shape and treats a unique `AXMenu` as a transparent submenu container. Duplicate labels, multiple containers, mixed container/direct-item structures, unreadable children, or changed process/tree snapshots fail closed. It never opens a menu, activates the app, or clicks. A closed submenu may not be exposed by the app, in which case no path is claimed. The result includes the resolved path, a `target_ref`, and the registry `snapshot`; the ref names the element observed in this resolution and does not guarantee the menu structure remains unchanged later.
+
+To perform a separate Accessibility action, pass `target_ref` to `mac_ax_action` with the same `app`; that call independently checks whether the ref is current and supports the requested action. `mac_menu_resolve` itself remains read-only.
+
+```json
+{"app": "com.apple.TextEdit", "path": ["File", "Export"]}
+```
+
 ### `mac_find`
 
 | Parameter | Type | Notes |
@@ -345,7 +360,7 @@ Checks about four times a second, looking up the app's windows each time, so a d
 
 | Parameter | Type | Notes |
 | --- | --- | --- |
-| `ref` | string, required | A ref from `mac_ui_tree`, `mac_find`, or `mac_wait`, still current for the app |
+| `ref` | string, required | A current ref from `mac_ui_tree`, `mac_find`, `mac_wait`, or `mac_menu_resolve` for the same app |
 | `action` | string, required | `press`, `show_menu`, `increment`, `decrement`, `confirm`, `cancel`, `raise`, `scroll_to_visible`, `set_value`, `focus`, `select`, `deselect`, `expand`, `collapse`, `check`, or `uncheck` |
 | `value` | string, up to 2000 characters | The text for `set_value`; not allowed with other actions |
 | `app` | string | If given, must be the ref's app; required with `background: true` |
@@ -474,7 +489,7 @@ It has no `structuredContent`, since clients check that against the tool's `outp
 | `retry` | Meaning | Codes |
 | --- | --- | --- |
 | `fix` | Change the arguments, or what they name, such as launching the app | `INVALID_ARGS`, `APP_NOT_FOUND`, `APP_AMBIGUOUS`, `ACTION_UNSUPPORTED` |
-| `refresh` | Take a new `mac_screenshot` or `mac_ui_tree`, and use its coordinates or refs | `STALE_SCREENSHOT`, `STALE_REF` |
+| `refresh` | Take a new `mac_screenshot` or `mac_ui_tree`; for a menu target, resolve the exact path again with `mac_menu_resolve` | `STALE_SCREENSHOT`, `STALE_REF` |
 | `safe` | The same call can be repeated | `FOCUS_LOST`, `APP_UNRESPONSIVE`, `BUSY`, `INTERNAL`, `TIMEOUT` |
 | `user` | The user must act: grant a permission, unlock the Mac, or fix the setup | `PERMISSION_DENIED`, `SCREEN_LOCKED`, `SETUP_PROBLEM`, `CLIPBOARD_UNSAFE` |
 | `check` | The action may have happened, or reached the app without the expected result; look before repeating it | `OUTCOME_UNKNOWN` |
@@ -501,7 +516,7 @@ The server still answers the client's `ping` while a call runs.
 | `Could not determine which app has focus` | Accessibility could not report the focused app. Check the Accessibility permission. |
 | `Call mac_screenshot before mac_mouse` or coordinates rejected | Take a screenshot first, and use coordinates from that image. |
 | `… was not steadily in front for the last mac_screenshot`, `… window moved, resized, or changed`, or `… is not over …` | Nothing was clicked. Take a new screenshot with the same `app`, then click using its coordinates. |
-| `Unknown or expired ref`, `Expired ref … was replaced by snapshot …`, `… no longer exists or has changed`, or `… has quit or relaunched since mac_ui_tree` | Nothing was sent. Read `mac_ui_tree` again and use a ref from it. |
+| `Unknown or expired ref`, `Expired ref … was replaced by snapshot …`, `… no longer exists or has changed`, or `… has quit or relaunched since mac_ui_tree` | Nothing was sent. Read `mac_ui_tree` again, or resolve the exact menu path again with `mac_menu_resolve`, then use a fresh ref. |
 | `… is not a ref` | The value is not shaped like a ref, such as `k3f9q2.12`; refs from earlier versions of mac-control look like `3.12` and no longer work. Read `mac_ui_tree` and use a ref from it. |
 | `… may or may not have happened` | The app did not confirm the action. Read `mac_ui_tree` to see whether it happened before trying again. |
 | Clicks land in the wrong place | The screen changed after the screenshot. Take a new one, and pass `app` so the server can check. |

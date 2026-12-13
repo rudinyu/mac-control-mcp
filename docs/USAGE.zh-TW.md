@@ -284,6 +284,21 @@ App 停止回應時（例如忙碌或當掉），讀取會在那裡停止，不�
 {"app": "Slack", "root": "p8w2kd.7", "max_depth": 6}
 ```
 
+### `mac_menu_resolve`
+
+| 參數 | 型別 | 說明 |
+| --- | --- | --- |
+| `app` | 字串，必填 | 要讀取的執行中 App 名稱或 bundle ID；不會切到前景。 |
+| `path` | 1 到 16 個字串，必填 | 從選單列項目到目標項目的精確、區分大小寫標籤；每段長度為 1 到 200 個字元。 |
+
+從 App 的 `AXMenuBar` 開始逐層解析，只比對完整且直接的子項清單。支援常見的 `AXMenuBar → AXMenuBarItem → AXMenu → AXMenuItem` 結構，並將唯一的 `AXMenu` 視為透明的子選單容器。同層重名、多個容器、容器與直屬項目混合、子項讀取不完整，或程序／樹快照改變時，都會 fail closed。工具不會開啟選單、啟動 App 或點擊。App 可能不會在選單關閉時公開子選單；遇到這種情況就不會宣稱路徑已解析。結果包含解析路徑、`target_ref` 和 registry 的 `snapshot`；ref 指向本次讀到的元素，不保證選單結構之後仍相同。
+
+如要另外執行輔助使用動作，可將 `target_ref` 和同一個 `app` 傳給 `mac_ax_action`；該呼叫會獨立確認 ref 是否仍有效且支援指定動作。`mac_menu_resolve` 本身仍是唯讀工具。
+
+```json
+{"app": "com.apple.TextEdit", "path": ["File", "Export"]}
+```
+
 ### `mac_find`
 
 | 參數 | 型別 | 說明 |
@@ -347,7 +362,7 @@ App 停止回應時（例如忙碌或當掉），讀取會在那裡停止，不�
 
 | 參數 | 型別 | 說明 |
 | --- | --- | --- |
-| `ref` | 字串，必填 | 來自 `mac_ui_tree`、`mac_find` 或 `mac_wait`，而且對該 App 仍然有效的 ref |
+| `ref` | 字串，必填 | 來自 `mac_ui_tree`、`mac_find`、`mac_wait` 或 `mac_menu_resolve`，且仍屬於同一 App 的目前 ref |
 | `action` | 字串，必填 | `press`、`show_menu`、`increment`、`decrement`、`confirm`、`cancel`、`raise`、`scroll_to_visible`、`set_value`、`focus`、`select`、`deselect`、`expand`、`collapse`、`check` 或 `uncheck` |
 | `value` | 字串，最多 2000 個字元 | `set_value` 要設定的文字；其他動作不能使用 |
 | `app` | 字串 | 如果指定，必須是 ref 所屬的 App；`background: true` 時必填 |
@@ -476,7 +491,7 @@ Accessibility 沒有能同時比對 `AXValue` 並設定 `AXSelectedTextRange` �
 | `retry` | 意思 | 錯誤碼 |
 | --- | --- | --- |
 | `fix` | 修改參數或參數指的對象，例如先打開 App | `INVALID_ARGS`、`APP_NOT_FOUND`、`APP_AMBIGUOUS`、`ACTION_UNSUPPORTED` |
-| `refresh` | 重新執行 `mac_screenshot` 或 `mac_ui_tree`，改用新的座標或 ref | `STALE_SCREENSHOT`、`STALE_REF` |
+| `refresh` | 重新執行 `mac_screenshot` 或 `mac_ui_tree`；若是選單目標，請用 `mac_menu_resolve` 重新解析精確路徑 | `STALE_SCREENSHOT`、`STALE_REF` |
 | `safe` | 可以原樣再呼叫一次 | `FOCUS_LOST`、`APP_UNRESPONSIVE`、`BUSY`、`INTERNAL`、`TIMEOUT` |
 | `user` | 需要使用者處理：授予權限、解鎖 Mac 或修正設定 | `PERMISSION_DENIED`、`SCREEN_LOCKED`、`SETUP_PROBLEM`、`CLIPBOARD_UNSAFE` |
 | `check` | 動作可能已經發生，或已送到 App 但沒有出現預期的結果；先確認再決定要不要重做 | `OUTCOME_UNKNOWN` |
@@ -503,7 +518,7 @@ Accessibility 沒有能同時比對 `AXValue` 並設定 `AXSelectedTextRange` �
 | `Could not determine which app has focus` | 輔助使用無法回報焦點所在的 App。請檢查輔助使用權限。 |
 | `Call mac_screenshot before mac_mouse` 或座標被拒絕 | 先截圖，並使用那張截圖的座標。 |
 | `… was not steadily in front for the last mac_screenshot`、`… window moved, resized, or changed` 或 `… is not over …` | 沒有點擊任何東西。用同一個 `app` 重新截圖，再用新截圖的座標點擊。 |
-| `Unknown or expired ref`、`Expired ref … was replaced by snapshot …`、`… no longer exists or has changed` 或 `… has quit or relaunched since mac_ui_tree` | 沒有送出任何動作。重新讀取 `mac_ui_tree`，改用新的 ref。 |
+| `Unknown or expired ref`、`Expired ref … was replaced by snapshot …`、`… no longer exists or has changed` 或 `… has quit or relaunched since mac_ui_tree` | 沒有送出任何動作。重新讀取 `mac_ui_tree`，或用 `mac_menu_resolve` 重新解析精確選單路徑，再改用新的 ref。 |
 | `… is not a ref` | 這個值不是 ref 的格式（例如 `k3f9q2.12`）；舊版 mac-control 的 ref 長得像 `3.12`，已經不能用。重新讀取 `mac_ui_tree`，改用其中的 ref。 |
 | `… may or may not have happened` | App 沒有確認動作是否完成。先讀取 `mac_ui_tree` 確認，再決定要不要重試。 |
 | 點擊位置不對 | 截圖之後畫面變了。重新截圖，並指定 `app`，讓伺服器可以檢查。 |
