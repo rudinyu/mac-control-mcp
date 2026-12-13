@@ -13,6 +13,8 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from clients.maccontrol_operation_timeline import MAX_DURATION_MS, OperationTimeline
+
 
 _SNAPSHOT_TOOL = "mac_browser_snapshot"
 _ACTION_TOOL = "mac_browser_action"
@@ -169,12 +171,16 @@ class BrowserWorkflowRunner:
         *,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
+        timeline: OperationTimeline | None = None,
     ) -> None:
         if not callable(transport):
             raise TypeError("transport must be a callable bound to one initialized MCP session")
+        if timeline is not None and type(timeline) is not OperationTimeline:
+            raise TypeError("timeline must be an OperationTimeline or None")
         self._transport = transport
         self._clock = clock
         self._sleep = sleep
+        self._timeline = timeline
         self._workflows: dict[str, BrowserWorkflow] = {}
 
     def register(self, workflow: BrowserWorkflow) -> None:
@@ -220,7 +226,13 @@ class BrowserWorkflowRunner:
 
             if step.kind == "locate":
                 try:
-                    snapshot = self._snapshot(workflow, step_deadline, include_content=False, cancelled=cancelled)
+                    snapshot = self._snapshot(
+                        workflow,
+                        step_deadline,
+                        include_content=False,
+                        cancelled=cancelled,
+                        step_kind=step.kind,
+                    )
                 except _RunnerStop as stop:
                     record.state = stop.step_state
                     stop_reason = stop.reason
@@ -239,7 +251,14 @@ class BrowserWorkflowRunner:
             if step.kind == "action":
                 # Every mutation is preceded by a new snapshot and exact unique match.
                 try:
-                    snapshot = self._snapshot(workflow, step_deadline, include_content=False, cancelled=cancelled)
+                    snapshot = self._snapshot(
+                        workflow,
+                        step_deadline,
+                        include_content=False,
+                        cancelled=cancelled,
+                        step_kind=step.kind,
+                        action=step.action,
+                    )
                 except _RunnerStop as stop:
                     record.state = stop.step_state
                     stop_reason = stop.reason
@@ -274,7 +293,11 @@ class BrowserWorkflowRunner:
                     arguments["text"] = step.text
                 try:
                     response = self._call_tool(
-                        _ACTION_TOOL, arguments, timeout=min(_MAX_CALL_TIMEOUT_SECONDS, remaining)
+                        _ACTION_TOOL,
+                        arguments,
+                        timeout=min(_MAX_CALL_TIMEOUT_SECONDS, remaining),
+                        step_kind=step.kind,
+                        action=step.action,
                     )
                 except Exception:
                     # Once an action call begins, a lost/timeout response cannot prove non-delivery.
@@ -323,7 +346,11 @@ class BrowserWorkflowRunner:
                         break
                     try:
                         snapshot = self._snapshot(
-                            workflow, step_deadline, include_content=True, cancelled=cancelled
+                            workflow,
+                            step_deadline,
+                            include_content=True,
+                            cancelled=cancelled,
+                            step_kind=step.kind,
                         )
                     except _RunnerStop as stop:
                         record.state = stop.step_state
@@ -349,7 +376,9 @@ class BrowserWorkflowRunner:
 
             if step.kind == "readback":
                 try:
-                    snapshot = self._snapshot(workflow, step_deadline, include_content=True, cancelled=cancelled)
+                    snapshot = self._snapshot(
+                        workflow, step_deadline, include_content=True, cancelled=cancelled, step_kind=step.kind
+                    )
                 except _RunnerStop as stop:
                     record.state = stop.step_state
                     stop_reason = stop.reason
@@ -380,6 +409,8 @@ class BrowserWorkflowRunner:
         *,
         include_content: bool,
         cancelled: Callable[[], bool] | None,
+        step_kind: str,
+        action: str | None = None,
     ) -> Mapping[str, Any]:
         if self._is_cancelled(cancelled):
             raise _RunnerStop("cancelled", "cancelled")
@@ -395,7 +426,11 @@ class BrowserWorkflowRunner:
             arguments["include_content"] = True
         try:
             response = self._call_tool(
-                _SNAPSHOT_TOOL, arguments, timeout=min(_MAX_CALL_TIMEOUT_SECONDS, remaining)
+                _SNAPSHOT_TOOL,
+                arguments,
+                timeout=min(_MAX_CALL_TIMEOUT_SECONDS, remaining),
+                step_kind=step_kind,
+                action=action,
             )
         except TimeoutError:
             raise _RunnerStop("timeout", "timed_out") from None
@@ -410,8 +445,35 @@ class BrowserWorkflowRunner:
             raise _RunnerStop("snapshot_unavailable", "failed")
         return parsed
 
-    def _call_tool(self, name: str, arguments: Mapping[str, Any], *, timeout: float) -> Mapping[str, Any]:
-        response = self._transport(name, dict(arguments), timeout=timeout)
+    def _call_tool(
+        self,
+        name: str,
+        arguments: Mapping[str, Any],
+        *,
+        timeout: float,
+        step_kind: str,
+        action: str | None = None,
+    ) -> Mapping[str, Any]:
+        call_kind = "snapshot" if name == _SNAPSHOT_TOOL else "action" if name == _ACTION_TOOL else None
+        started_ns = time.monotonic_ns() if self._timeline is not None and call_kind is not None else None
+        try:
+            response = self._transport(name, dict(arguments), timeout=timeout)
+        except Exception:
+            self._record_transport_event(
+                call_kind=call_kind,
+                step_kind=step_kind,
+                action=action,
+                started_ns=started_ns,
+                state="transport_raised",
+            )
+            raise
+        self._record_transport_event(
+            call_kind=call_kind,
+            step_kind=step_kind,
+            action=action,
+            started_ns=started_ns,
+            state="transport_returned",
+        )
         if not isinstance(response, Mapping):
             raise TypeError("MCP transport returned a non-object result")
         # Accept either a CallToolResult or the JSON-RPC response envelope.
@@ -419,6 +481,31 @@ class BrowserWorkflowRunner:
         if isinstance(result, Mapping):
             response = result
         return response
+
+    def _record_transport_event(
+        self,
+        *,
+        call_kind: str | None,
+        step_kind: str,
+        action: str | None,
+        started_ns: int | None,
+        state: str,
+    ) -> None:
+        if self._timeline is None or call_kind is None or started_ns is None:
+            return
+        elapsed_ms = (time.monotonic_ns() - started_ns) // 1_000_000
+        duration_ms = min(MAX_DURATION_MS, max(0, elapsed_ms))
+        try:
+            self._timeline.record_browser_call(
+                call_kind=call_kind,
+                step_kind=step_kind,
+                action=action,
+                duration_ms=duration_ms,
+                state=state,
+            )
+        except Exception:
+            # Optional local recording must not change runner dispatch or stop behavior.
+            return
 
     @staticmethod
     def _parse_snapshot(

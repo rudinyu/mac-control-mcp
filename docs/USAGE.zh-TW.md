@@ -7,7 +7,7 @@
 Chrome、Firefox 和 Safari 的網頁操作方式，請參閱[瀏覽器 DOM 控制指南](BROWSER_CONTROL.zh-TW.md)。
 讀取超過單頁上限的可見正文時，可把回傳的一次性 `next_content_cursor` 傳給下一次快照；游標只適用於未變動且仍授權的同一頁面，也不會自動捲動。
 `mac_browser_navigate` 只能導覽目前頁面與目的地來源都已授權的既有分頁；導覽後或結果不明時，先重新取得快照檢查。
-若呼叫端要在同一 MCP session 重用具名的多步瀏覽器流程，可用[本機瀏覽器 workflow runner](COMPUTER_WORKFLOWS.zh-TW.md)；它不包含模型迴圈或批次 MCP 工具。
+若呼叫端要在同一 MCP session 重用具名的多步瀏覽器流程，可用[本機瀏覽器 workflow runner](COMPUTER_WORKFLOWS.zh-TW.md)；它不包含模型迴圈或批次 MCP 工具。可選的本機時間軸只在記憶體記錄消毒後的 transport 結構事件，離線回放不會重新連線或送出輸入。
 
 你通常不會自己呼叫這些工具，而是描述任務，讓代理選擇要用哪些工具。了解它們的運作方式，可以幫你寫出更好的指示，也比較看得懂錯誤訊息。
 
