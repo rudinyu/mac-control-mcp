@@ -923,11 +923,11 @@ class AnthropicComputerAdapter(_MacControlComputerAdapter):
     """Translate one Anthropic ``computer_toolset_20260801`` member call."""
 
     supported_actions = (
-        "screenshot", "left_click", "right_click", "middle_click", "double_click", "left_click_drag",
-        "scroll", "type", "key",
+        "screenshot", "left_click", "right_click", "middle_click", "double_click", "mouse_move",
+        "left_click_drag", "scroll", "type", "key",
     )
     disabled_actions = (
-        "zoom", "triple_click", "mouse_move",
+        "zoom", "triple_click",
         "left_mouse_down", "left_mouse_up", "cursor_position", "hold_key", "wait",
     )
 
@@ -1068,6 +1068,11 @@ class AnthropicComputerAdapter(_MacControlComputerAdapter):
         if name == "screenshot":
             _reject_extra_keys(raw, set(), name)
             return "screenshot", {}
+        if name == "mouse_move":
+            _reject_extra_keys(raw, {"coordinate"}, name)
+            x, y = _point(raw.get("coordinate"))
+            self._check_point(x, y)
+            return "move", {"x": x, "y": y}
         if name in {"left_click", "right_click", "middle_click", "double_click"}:
             _reject_extra_keys(raw, {"coordinate", "text"}, name)
             modifiers = _parse_anthropic_mouse_modifiers(raw.get("text"), name)

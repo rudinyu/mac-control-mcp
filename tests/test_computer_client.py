@@ -996,16 +996,80 @@ class AnthropicAdapterTests(unittest.TestCase):
         self.assertEqual(definition["type"], ANTHROPIC_TOOLSET)
         self.assertIn("left_click_drag", self.adapter.supported_actions)
         self.assertIn("middle_click", self.adapter.supported_actions)
+        self.assertIn("mouse_move", self.adapter.supported_actions)
         self.assertEqual(
             set(definition["configs"]),
             {
-                "zoom", "triple_click", "mouse_move",
+                "zoom", "triple_click",
                 "left_mouse_down", "left_mouse_up", "cursor_position", "hold_key", "wait",
             },
         )
         self.assertNotIn("left_click_drag", definition["configs"])
         self.assertNotIn("middle_click", definition["configs"])
+        self.assertNotIn("mouse_move", definition["configs"])
         self.assertTrue(all(config == {"enabled": False} for config in definition["configs"].values()))
+
+    def test_mouse_move_maps_screenshot_coordinate_and_records_move(self) -> None:
+        timeline = OperationTimeline()
+        fake = FakeMCPTransport()
+        adapter = AnthropicComputerAdapter(
+            fake, app="ANTHROPIC_MOVE_APP_SENTINEL", window_id=55, timeline=timeline
+        )
+        adapter.handle_response(_anthropic_response(_anthropic_call("ANTHROPIC_MOVE_SCREEN", "screenshot", {})))
+        screenshot_id = fake.latest_screenshot_id
+
+        result = adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call(
+                    "ANTHROPIC_MOVE_TOOL_SENTINEL",
+                    "mouse_move",
+                    {"coordinate": [31, 42]},
+                )
+            )
+        )
+
+        self.assertEqual(len(fake.calls), 2)
+        name, arguments, _timeout = fake.calls[-1]
+        self.assertEqual(name, "mac_computer_use")
+        self.assertEqual(arguments["action"], "move")
+        self.assertEqual((arguments["x"], arguments["y"]), (31, 42))
+        self.assertEqual(arguments["screenshot_id"], screenshot_id)
+        self.assertNotIn("modifiers", arguments)
+        self.assertEqual(result.provider_output[0]["tool_use_id"], "ANTHROPIC_MOVE_TOOL_SENTINEL")
+        self.assertTrue(any(block.get("type") == "image" for block in result.provider_output[0]["content"]))
+        self.assertTrue(result.mcp_evidence["event_posted"])
+        self.assertEqual(result.mcp_evidence["delivered"], "unknown")
+        self.assertFalse(result.mcp_evidence["verified"])
+        self.assertEqual([event.action for event in timeline.replay()], ["screenshot", "move"])
+        serialized = timeline.to_json()
+        for secret in (
+            "ANTHROPIC_MOVE_APP_SENTINEL", "ANTHROPIC_MOVE_TOOL_SENTINEL", screenshot_id,
+            '"x":', '"y":', '"coordinate"',
+        ):
+            self.assertNotIn(secret, serialized)
+
+    def test_mouse_move_rejects_invalid_coordinates_and_extra_fields_before_mcp(self) -> None:
+        self._capture()
+        calls_before = len(self.fake.calls)
+        rejected = (
+            {},
+            {"coordinate": [31]},
+            {"coordinate": [31, 42, 0]},
+            {"coordinate": [640, 42]},
+            {"coordinate": [31, True]},
+            {"coordinate": [31.0, 42]},
+            {"coordinate": [31, 42], "text": "shift"},
+            {"coordinate": [31, 42], "modifiers": ["shift"]},
+        )
+        for index, tool_input in enumerate(rejected):
+            with self.subTest(tool_input=tool_input):
+                result = self.adapter.handle_response(
+                    _anthropic_response(
+                        _anthropic_call(f"ANTHROPIC_BAD_MOVE_{index}", "mouse_move", tool_input)
+                    )
+                )
+                self.assertTrue(result.provider_output[0]["is_error"])
+        self.assertEqual(len(self.fake.calls), calls_before)
 
     def test_middle_click_maps_screenshot_coordinates_modifiers_and_timeline(self) -> None:
         timeline = OperationTimeline()
@@ -2230,6 +2294,82 @@ class AsyncComputerAdapterTests(unittest.IsolatedAsyncioTestCase):
             "ctrl+super",
         ):
             self.assertNotIn(secret, exported)
+
+    async def test_anthropic_mouse_move_maps_coordinate_and_records_timeline(self) -> None:
+        fake = FakeMCPTransport()
+        transport = AsyncFakeMCPTransport(fake)
+        timeline = OperationTimeline()
+        adapter = AsyncAnthropicComputerAdapter(
+            transport,
+            app="ASYNC_ANTHROPIC_MOVE_APP_SENTINEL",
+            window_id=55,
+            timeline=timeline,
+        )
+        await adapter.handle_response(
+            _anthropic_response(_anthropic_call("ASYNC_ANTHROPIC_MOVE_SCREEN", "screenshot", {}))
+        )
+        screenshot_id = fake.latest_screenshot_id
+
+        result = await adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call(
+                    "ASYNC_ANTHROPIC_MOVE_TOOL_SENTINEL",
+                    "mouse_move",
+                    {"coordinate": [31, 42]},
+                )
+            )
+        )
+
+        self.assertEqual(len(transport.calls), 2)
+        name, arguments, timeout = transport.calls[-1]
+        self.assertEqual(name, "mac_computer_use")
+        self.assertEqual(arguments["action"], "move")
+        self.assertEqual((arguments["x"], arguments["y"]), (31, 42))
+        self.assertEqual(arguments["screenshot_id"], screenshot_id)
+        self.assertNotIn("modifiers", arguments)
+        self.assertEqual(timeout, 60.0)
+        self.assertEqual(result.provider_output[0]["tool_use_id"], "ASYNC_ANTHROPIC_MOVE_TOOL_SENTINEL")
+        self.assertTrue(any(block.get("type") == "image" for block in result.provider_output[0]["content"]))
+        self.assertTrue(result.mcp_evidence["event_posted"])
+        self.assertEqual(result.mcp_evidence["delivered"], "unknown")
+        self.assertFalse(result.mcp_evidence["verified"])
+        self.assertEqual([event.action for event in timeline.replay()], ["screenshot", "move"])
+        exported = timeline.to_json()
+        for secret in (
+            "ASYNC_ANTHROPIC_MOVE_APP_SENTINEL", "ASYNC_ANTHROPIC_MOVE_TOOL_SENTINEL", screenshot_id,
+            '"x":', '"y":', '"coordinate"',
+        ):
+            self.assertNotIn(secret, exported)
+
+    async def test_anthropic_mouse_move_rejects_invalid_coordinates_before_async_mcp(self) -> None:
+        fake = FakeMCPTransport()
+        transport = AsyncFakeMCPTransport(fake)
+        adapter = AsyncAnthropicComputerAdapter(transport, app="TestApp", window_id=55)
+        await adapter.handle_response(
+            _anthropic_response(_anthropic_call("ASYNC_ANTHROPIC_MOVE_SCREEN", "screenshot", {}))
+        )
+        calls_before = len(transport.calls)
+        rejected = (
+            {},
+            {"coordinate": [31]},
+            {"coordinate": [31, 42, 0]},
+            {"coordinate": [640, 42]},
+            {"coordinate": [31, True]},
+            {"coordinate": [31.0, 42]},
+            {"coordinate": [31, 42], "text": "shift"},
+            {"coordinate": [31, 42], "modifiers": ["shift"]},
+        )
+        for index, tool_input in enumerate(rejected):
+            with self.subTest(tool_input=tool_input):
+                result = await adapter.handle_response(
+                    _anthropic_response(
+                        _anthropic_call(
+                            f"ASYNC_ANTHROPIC_BAD_MOVE_{index}", "mouse_move", tool_input
+                        )
+                    )
+                )
+                self.assertTrue(result.provider_output[0]["is_error"])
+        self.assertEqual(len(transport.calls), calls_before)
 
     async def test_anthropic_middle_click_rejects_invalid_input_before_async_mcp(self) -> None:
         fake = FakeMCPTransport()
