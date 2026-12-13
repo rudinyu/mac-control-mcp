@@ -246,6 +246,75 @@ private struct MenuPathAXReader: MenuPathNodeReader {
         return actions.contains(kAXPressAction as String)
     }
 
+    /// AXPress is allowed on a requested final target only when it is an AXMenuItem,
+    /// its complete direct children prove it is not a submenu, and AXPress is available.
+    func canPressLeafTarget(_ node: AXUIElement) throws -> Bool {
+        guard case .value("AXMenuItem") = try role(of: node, context: targetPressContext()) else {
+            return false
+        }
+        let context = targetPressContext()
+        let childRoles: [String]
+        switch try children(of: node, maximumCount: 128, context: context) {
+        case .complete(let children):
+            var roles: [String] = []
+            for child in children {
+                switch try role(of: child, context: context) {
+                case .value(let role):
+                    guard let role else { return false }
+                    roles.append(role)
+                case .unavailable:
+                    return false
+                }
+            }
+            childRoles = roles
+        case .incomplete, .exceededLimit:
+            return false
+        }
+
+        var rawActions: CFArray?
+        let actionError = try checkedAXCall(node, context: context) {
+            AXUIElementCopyActionNames(node, &rawActions)
+        }
+        guard actionError == .success, let rawActions, let actions = rawActions as? [String] else {
+            if actionError != .success && actionError != .noValue && actionError != .attributeUnsupported {
+                throw readFailure(actionError)
+            }
+            return false
+        }
+        return MenuPathTargetPressPolicy.isEligible(role: "AXMenuItem", childrenComplete: true,
+                                                    childRoles: childRoles,
+                                                    pressActionAvailable: actions.contains(kAXPressAction as String))
+    }
+
+    func pressTarget(_ node: AXUIElement,
+                     validateBeforeSend: () throws -> AXUIElement,
+                     willSend: () -> Void,
+                     didReturn: (Bool) -> Void) throws {
+        guard try canPressLeafTarget(node) else { throw MenuPathReadFailure(kind: .staleElement) }
+        try verifyOwner(node, context: nil)
+        try setMessagingTimeout(node, context: nil)
+        try check(context: nil)
+        let dispatchNode = try validateBeforeSend()
+        guard CFEqual(node, dispatchNode), try canPressLeafTarget(dispatchNode) else {
+            throw MenuPathReadFailure(kind: .staleElement)
+        }
+        try verifyOwner(dispatchNode, context: nil)
+        try check(context: nil)
+        willSend()
+        let error = AXUIElementPerformAction(dispatchNode, kAXPressAction as CFString)
+        didReturn(error == .success)
+        guard error == .success else { throw readFailure(error) }
+        try check(context: nil)
+        try verifyProcessStart()
+        try verifyOwner(dispatchNode, context: nil)
+    }
+
+    private func targetPressContext() -> MenuPathReadContext {
+        MenuPathReadContext(
+            check: { try self.check(context: nil) },
+            remaining: { try self.remainingNanoseconds(context: nil) })
+    }
+
     func pressSubmenu(_ node: AXUIElement,
                       validateBeforeSend: () throws -> AXUIElement,
                       willSend: () -> Void) throws {
@@ -1208,12 +1277,13 @@ private final class MacControlServer: MCPServer {
             ],
             [
                 "name": "mac_menu_resolve",
-                "description": "Resolve AXMenuBar paths with complete direct children; AXMenu wrappers are transparent, ambiguous/mixed structures fail closed. By default this is read-only and does not activate the app. With open_submenus=true, the app must already be frontmost. AXPress only an intermediate item with a unique empty AXMenu child and available AXPress; opening changes the desktop but does not activate the app. Re-read AXMenuBar and re-resolve after each press; stop if process, focused window, or foreground changes. The final path item is never pressed. Refuse if AX cannot prove a submenu. A press attempt or acknowledgment is not confirmation; inspect an unknown outcome before retrying. A closed submenu may not be exposed. Ref is snapshot-bound and does not guarantee the menu structure stays unchanged.",
+                "description": "Resolve exact AXMenuBar paths from complete direct children; ambiguity or incomplete data fails closed. By default this is read-only. `open_submenus:true` and `press_target:true` are visible opt-ins and never activate the app. Intermediate presses require a uniquely proven submenu; final presses require a fresh `AXMenuItem` leaf resolution. Re-resolve after each intermediate submenu press and immediately before the final target press; afterward recheck safety without requiring the old path to remain. Attempts and AX acknowledgments do not verify app effect; the final_leaf_activated field stays false. Any post-attempt failure is OUTCOME_UNKNOWN; inspect before retrying. A closed submenu may not be exposed. Ref is snapshot-bound and does not guarantee the menu structure stays unchanged.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
                         "app": appProperty("Required. Reads only this running app and does not bring it forward."),
                         "open_submenus": ["type": "boolean", "default": false, "description": "Optional, defaults to false. If true, open only uniquely resolved intermediate items that expose one empty AXMenu child and support AXPress; requires the named app to already be frontmost, changes the visible desktop, never activates the app, and never presses the final path item."],
+                        "press_target": ["type": "boolean", "default": false, "description": "Optional, defaults to false. If true, AXPress only the final uniquely resolved AXMenuItem after a fresh full-path re-resolution proves its complete direct children contain no AXMenu and AXPress is available. Requires the exact named app already in the foreground with the same process and focused window, unlocked/TCC/curtain checks, and changes the visible desktop without activating the app. Attempt/AX acknowledgment are reported separately; neither verifies the app effect. Any failure after dispatch is OUTCOME_UNKNOWN. Can be combined with open_submenus."],
                         "path": ["type": "array", "minItems": 1, "maxItems": 16,
                                  "description": "Exact, case-sensitive menu labels from AXMenuBarItem to the target menu item. Each component is matched only among its direct menu children.",
                                  "items": ["type": "string", "minLength": 1, "maxLength": 200,
@@ -1229,14 +1299,17 @@ private final class MacControlServer: MCPServer {
                     ], required: ["component", "role", "ref"])],
                     "target_ref": string, "target_role": string,
                     "open_submenus": ["type": "boolean", "description": "Whether the caller opted in to opening intermediate submenus."],
+                    "press_target": ["type": "boolean", "description": "Whether the caller opted in to AXPress the final AXMenuItem."],
                     "submenu_press_attempts": ["type": "array", "items": string,
                                                "description": "Path components whose AXPress was attempted. An attempt does not prove the menu opened."],
                     "submenu_press_acknowledged": ["type": "array", "items": string,
                                                    "description": "Path components whose AXPress returned success; the path was re-resolved afterward, but this is not application-level confirmation."],
-                    "final_leaf_activated": ["type": "boolean", "description": "Always false; mac_menu_resolve never activates the final path item."],
+                    "target_press_attempted": ["type": "boolean", "description": "Whether the final target AXPress call began. An attempt does not prove the app handled it."],
+                    "target_press_acknowledged": ["type": "boolean", "description": "Whether AXUIElementPerformAction returned success for the final target; this does not verify application-level effect."],
+                    "final_leaf_activated": ["type": "boolean", "description": "Always false: application-level effect is not verified, even if AXPress is acknowledged."],
                     "message": message
-                ], required: ["app", "bundle_id", "pid", "snapshot", "complete", "path", "target_ref", "target_role", "open_submenus", "submenu_press_attempts", "submenu_press_acknowledged", "final_leaf_activated", "message"]),
-                "annotations": ["readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false]
+                ], required: ["app", "bundle_id", "pid", "snapshot", "complete", "path", "target_ref", "target_role", "open_submenus", "press_target", "submenu_press_attempts", "submenu_press_acknowledged", "target_press_attempted", "target_press_acknowledged", "final_leaf_activated", "message"]),
+                "annotations": ["readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false]
             ],
             [
                 "name": "mac_ui_tree",
@@ -1714,12 +1787,13 @@ private final class MacControlServer: MCPServer {
                 throw ToolFailure("\(name) does not take \(unknown.sorted().joined(separator: ", ")). It accepts: \(accepted.isEmpty ? "no parameters" : accepted).")
             }
         }
-        let mutatingMenuOpen = name == "mac_menu_resolve"
-            && MenuPathMutationPolicy.opensSubmenus(args["open_submenus"])
+        let mutatingMenuOperation = name == "mac_menu_resolve"
+            && MenuPathMutationPolicy.mutatesMenu(openSubmenus: args["open_submenus"],
+                                                  pressTarget: args["press_target"])
         if name != "mac_computer_use",
            inputTools.contains(name) || name == "mac_screenshot_markup"
             || (name == "mac_window" && args["action"] as? String != "list")
-            || mutatingMenuOpen {
+            || mutatingMenuOperation {
             computerUseSession = nil
             releaseComputerUseOcclusionKeepAlive()
         }
@@ -1763,7 +1837,7 @@ private final class MacControlServer: MCPServer {
         }
         // Input and the opt-in app mutation are serialized across server instances; every mac_window action but
         // list changes a window, and a call without a valid action is locked to be safe.
-        let requiresMutationLock = inputTools.contains(name) || mutatingMenuOpen
+        let requiresMutationLock = inputTools.contains(name) || mutatingMenuOperation
             || (name == "mac_window" && args["action"] as? String != "list")
         if requiresMutationLock {
             if let regionWaitContext {
@@ -8469,6 +8543,15 @@ private final class MacControlServer: MCPServer {
         } else {
             openSubmenus = false
         }
+        let pressTarget: Bool
+        if let rawPress = args["press_target"] {
+            guard let value = MenuPathMutationPolicy.booleanValue(rawPress) else {
+                throw ToolFailure("press_target must be a boolean; true opts into pressing the final menu item.")
+            }
+            pressTarget = value
+        } else {
+            pressTarget = false
+        }
         guard let appQuery = (args["app"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !appQuery.isEmpty, appQuery.count <= 200 else {
             throw ToolFailure("app must be a running app name or bundle ID of 1 to 200 characters.")
@@ -8487,15 +8570,16 @@ private final class MacControlServer: MCPServer {
         guard menuPathProcessMatches(pid, owner.start) else {
             throw menuPathSnapshotFailure(snapshot: owner.snapshot, issue: "process_changed")
         }
-        if openSubmenus {
+        if openSubmenus || pressTarget {
             try requireUnlocked()
-            try requireCurtainOff("opening AX submenus")
+            try requireCurtainOff(pressTarget ? "pressing an AX menu target" : "opening AX submenus")
             guard let foreground = frontmostFromWorkspace(), !foreground.isTerminated,
                   foreground.processIdentifier == pid,
                   let foregroundStart = processStartTime(pid),
                   foregroundStart.tv_sec == owner.start.tv_sec,
                   foregroundStart.tv_usec == owner.start.tv_usec else {
-                throw ToolFailure("open_submenus requires the exact named app to already be frontmost; the app was not activated and no AXPress was sent.", .focusLost, delivered: false)
+                let operation = pressTarget ? "menu AXPress" : "open_submenus"
+                throw ToolFailure("\(operation) requires the exact named app to already be frontmost; the app was not activated and no AXPress was sent.", .focusLost, delivered: false)
             }
         }
 
@@ -8517,16 +8601,58 @@ private final class MacControlServer: MCPServer {
         let resolver = MenuPathResolver(limits: limits)
         var submenuPressAttempts: [String] = []
         var submenuPressAcknowledged: [String] = []
+        var targetPressEvidence = MenuPathTargetPressEvidence()
 
-        if openSubmenus {
-            var componentIndexByIdentity: [MenuPathAXIdentity: Int] = [:]
-            var resolvedPrefixByCount: [Int: [MenuPathResolvedPrefixComponent<MenuPathAXIdentity>]] = [:]
-            let initialFocusedWindow: MenuPathAXIdentity?
+        let initialFocusedWindow: MenuPathAXIdentity?
+        if openSubmenus || pressTarget {
             do {
                 initialFocusedWindow = try reader.focusedWindowElement(from: appElement).map(MenuPathAXIdentity.init(element:))
             } catch {
                 throw menuPathAXReadFailure(error, stage: "focused_window", snapshot: owner.snapshot)
             }
+            if pressTarget && initialFocusedWindow == nil {
+                throw ToolFailure("press_target requires a provable focused window for the named app; no AXPress was sent.",
+                                  .focusLost, delivered: false)
+            }
+        } else {
+            initialFocusedWindow = nil
+        }
+
+        func validateTargetPressState() throws {
+            try requireUnlocked()
+            try requireCurtainOff("pressing a resolved AX menu target")
+            guard let initialFocusedWindow else {
+                throw ToolFailure("press_target requires a focused window identity; no AXPress was sent.",
+                                  .focusLost, delivered: false)
+            }
+            guard !cancellation.isCancelled else {
+                throw ToolFailure("The target menu operation was cancelled before AXPress; no target press was sent.",
+                                  .timeout, delivered: false)
+            }
+            guard DispatchTime.now().uptimeNanoseconds < operationDeadline else {
+                throw ToolFailure("The bounded menu operation expired before target AXPress; no target press was sent.",
+                                  .timeout, delivered: false)
+            }
+            guard refs.snapshot(of: pid) == owner.snapshot,
+                  menuPathProcessMatches(pid, owner.start),
+                  let foreground = frontmostFromWorkspace(), !foreground.isTerminated,
+                  foreground.processIdentifier == pid,
+                  let foregroundStart = processStartTime(pid),
+                  foregroundStart.tv_sec == owner.start.tv_sec,
+                  foregroundStart.tv_usec == owner.start.tv_usec else {
+                throw ToolFailure("The target process or foreground identity changed before AXPress; no target press was sent.",
+                                  .staleRef, delivered: false)
+            }
+            let focusedWindow = try reader.focusedWindowElement(from: appElement).map(MenuPathAXIdentity.init(element:))
+            guard focusedWindow == initialFocusedWindow else {
+                throw ToolFailure("The target app's focused window changed before AXPress; no target press was sent.",
+                                  .focusLost, delivered: false)
+            }
+        }
+
+        if openSubmenus {
+            var componentIndexByIdentity: [MenuPathAXIdentity: Int] = [:]
+            var resolvedPrefixByCount: [Int: [MenuPathResolvedPrefixComponent<MenuPathAXIdentity>]] = [:]
 
             func validateSubmenuState() throws {
                 try requireUnlocked()
@@ -8714,16 +8840,33 @@ private final class MacControlServer: MCPServer {
                 )
             } catch {
                 if !submenuPressAttempts.isEmpty {
-                    throw menuPathSubmenuOutcomeUnknown(error, snapshot: owner.snapshot,
-                                                        attempts: submenuPressAttempts,
-                                                        acknowledged: submenuPressAcknowledged)
+                    throw menuPathMutationOutcomeUnknown(error, snapshot: owner.snapshot,
+                                                         openSubmenus: openSubmenus,
+                                                         pressTarget: pressTarget,
+                                                         submenuAttempts: submenuPressAttempts,
+                                                         submenuAcknowledged: submenuPressAcknowledged,
+                                                         targetEvidence: targetPressEvidence)
                 }
                 if let openFailure = error as? MenuPathSubmenuOpeningFailure {
                     var failure = ToolFailure("Could not safely open the requested intermediate submenu; no AXPress was sent.", .unsupported, delivered: false)
                     failure.details = ["issue": String(describing: openFailure.issue),
                                        "press_attempt_step_indices": openFailure.pressAttemptStepIndices,
                                        "final_leaf_activated": false]
+                    if pressTarget {
+                        failure.details.merge(menuPathTargetPressEvidenceDetails(
+                            snapshot: owner.snapshot, openSubmenus: openSubmenus, pressTarget: pressTarget,
+                            submenuAttempts: submenuPressAttempts, submenuAcknowledged: submenuPressAcknowledged,
+                            targetEvidence: targetPressEvidence)) { current, _ in current }
+                    }
                     throw failure
+                }
+                if pressTarget {
+                    throw menuPathTargetPressNotSent(error, snapshot: owner.snapshot,
+                                                     openSubmenus: openSubmenus,
+                                                     submenuAttempts: submenuPressAttempts,
+                                                     submenuAcknowledged: submenuPressAcknowledged,
+                                                     targetEvidence: targetPressEvidence,
+                                                     stage: "submenu_preflight")
                 }
                 if let failure = error as? ToolFailure { throw failure }
                 throw menuPathAXReadFailure(error, stage: "submenu_preflight", snapshot: owner.snapshot)
@@ -8798,7 +8941,8 @@ private final class MacControlServer: MCPServer {
             throw menuPathAXReadFailure(MenuPathReadInterruption.timedOut,
                                         stage: "ref_issue", snapshot: owner.snapshot)
         }
-        let targetRef = pathWithRefs.last?["ref"] ?? refs.ref(for: target.node, role: target.role, owner: owner)
+        let targetRef = (pathWithRefs.last?["ref"] as? String)
+            ?? refs.ref(for: target.node, role: target.role, owner: owner)
         guard !cancellation.isCancelled else {
             throw ToolFailure("The menu path read was cancelled before completion; no menu was opened or clicked.", .timeout,
                               delivered: false)
@@ -8807,8 +8951,102 @@ private final class MacControlServer: MCPServer {
             throw menuPathAXReadFailure(MenuPathReadInterruption.timedOut,
                                         stage: "ref_issue", snapshot: owner.snapshot)
         }
+        if pressTarget {
+            let expectedComponents = verifiedPath.steps.map {
+                MenuPathResolvedPrefixComponent(component: $0.component,
+                                                identity: $0.identity,
+                                                role: $0.role)
+            }
+
+            func targetPressRefusal(_ issue: String, _ message: String) -> ToolFailure {
+                var failure = ToolFailure(message, .unsupported, delivered: false)
+                failure.details = ["issue": issue, "snapshot": owner.snapshot]
+                return failure
+            }
+
+            func freshLeafTargetForPress() throws -> AXUIElement {
+                try validateTargetPressState()
+                let freshRoot: AXUIElement
+                do {
+                    freshRoot = try reader.menuBarElement(from: appElement)
+                } catch {
+                    throw menuPathAXReadFailure(error, stage: "target_prepress_menu_bar", snapshot: owner.snapshot)
+                }
+                guard CFEqual(root, freshRoot),
+                      refs.snapshot(of: pid) == owner.snapshot,
+                      menuPathProcessMatches(pid, owner.start) else {
+                    throw menuPathSnapshotFailure(snapshot: owner.snapshot, issue: "target_prepress_snapshot_changed")
+                }
+                let freshResolution = resolver.resolve(path, from: freshRoot, using: reader,
+                                                       isCancelled: { self.cancellation.isCancelled })
+                let freshPath: MenuPathResolvedPath<AXUIElement, MenuPathAXIdentity>
+                switch freshResolution {
+                case .success(let resolved): freshPath = resolved
+                case .failure(let failure):
+                    throw menuPathToolFailure(failure, snapshot: owner.snapshot)
+                }
+                let freshComponents = freshPath.steps.map {
+                    MenuPathResolvedPrefixComponent(component: $0.component,
+                                                    identity: $0.identity,
+                                                    role: $0.role)
+                }
+                guard freshComponents == expectedComponents,
+                      let freshTarget = freshPath.steps.last,
+                      freshTarget.identity == target.identity,
+                      CFEqual(freshTarget.node, target.node) else {
+                    throw menuPathSnapshotFailure(snapshot: owner.snapshot, issue: "target_prepress_path_changed")
+                }
+                let currentTargetRef = refs.ref(for: freshTarget.node, role: freshTarget.role, owner: owner)
+                guard MenuPathTargetPressPolicy.matchesFreshResolution(
+                    expected: expectedComponents,
+                    current: freshComponents,
+                    expectedSnapshot: owner.snapshot,
+                    currentSnapshot: refs.snapshot(of: pid) ?? "",
+                    expectedTargetRef: targetRef,
+                    currentTargetRef: currentTargetRef
+                ) else {
+                    throw menuPathSnapshotFailure(snapshot: owner.snapshot, issue: "target_prepress_ref_or_snapshot_changed")
+                }
+                guard freshTarget.role == "AXMenuItem" else {
+                    throw targetPressRefusal("target_role_unsupported",
+                                             "press_target requires the final path item to have role AXMenuItem; no AXPress was sent.")
+                }
+                guard try reader.canPressLeafTarget(freshTarget.node) else {
+                    throw targetPressRefusal("target_not_a_pressable_leaf",
+                                             "The final AXMenuItem did not expose complete children proving it is not a submenu and an available AXPress action; no AXPress was sent.")
+                }
+                return freshTarget.node
+            }
+
+            do {
+                let freshTarget = try freshLeafTargetForPress()
+                try reader.pressTarget(freshTarget,
+                                       validateBeforeSend: { try freshLeafTargetForPress() },
+                                       willSend: { targetPressEvidence.willSend() },
+                                       didReturn: { targetPressEvidence.actionReturned(success: $0) })
+                try validateTargetPressState()
+            } catch {
+                if targetPressEvidence.attempted || !submenuPressAttempts.isEmpty {
+                    throw menuPathMutationOutcomeUnknown(error, snapshot: owner.snapshot,
+                                                         openSubmenus: openSubmenus,
+                                                         pressTarget: pressTarget,
+                                                         submenuAttempts: submenuPressAttempts,
+                                                         submenuAcknowledged: submenuPressAcknowledged,
+                                                         targetEvidence: targetPressEvidence)
+                }
+                throw menuPathTargetPressNotSent(error, snapshot: owner.snapshot,
+                                                 openSubmenus: openSubmenus,
+                                                 submenuAttempts: submenuPressAttempts,
+                                                 submenuAcknowledged: submenuPressAcknowledged,
+                                                 targetEvidence: targetPressEvidence,
+                                                 stage: "target_preflight")
+            }
+        }
+
         let message: String
-        if !openSubmenus {
+        if pressTarget {
+            message = "AXPress returned success for the exact final AXMenuItem in snapshot \(owner.snapshot). The application effect is unverified; inspect the app before another action."
+        } else if !openSubmenus {
             message = "Resolved the exact AX menu path in snapshot \(owner.snapshot). The target ref identifies this observed element; the app's menu structure may change later. No menu was opened or clicked."
         } else if submenuPressAttempts.isEmpty {
             message = "Resolved the exact AX menu path in snapshot \(owner.snapshot). Requested intermediate levels were already exposed, so no AXPress was sent. The final path item was not activated."
@@ -8825,32 +9063,93 @@ private final class MacControlServer: MCPServer {
             "target_ref": targetRef,
             "target_role": target.role,
             "open_submenus": openSubmenus,
+            "press_target": pressTarget,
             "submenu_press_attempts": submenuPressAttempts,
             "submenu_press_acknowledged": submenuPressAcknowledged,
+            "target_press_attempted": targetPressEvidence.attempted,
+            "target_press_acknowledged": targetPressEvidence.acknowledged,
             "final_leaf_activated": false,
             "message": message
         ]
         } catch {
-            if !submenuPressAttempts.isEmpty {
-                if let failure = error as? ToolFailure, failure.kind == .outcomeUnknown { throw failure }
-                throw menuPathSubmenuOutcomeUnknown(error, snapshot: owner.snapshot,
-                                                    attempts: submenuPressAttempts,
-                                                    acknowledged: submenuPressAcknowledged)
+            if targetPressEvidence.attempted || !submenuPressAttempts.isEmpty {
+                throw menuPathMutationOutcomeUnknown(error, snapshot: owner.snapshot,
+                                                     openSubmenus: openSubmenus,
+                                                     pressTarget: pressTarget,
+                                                     submenuAttempts: submenuPressAttempts,
+                                                     submenuAcknowledged: submenuPressAcknowledged,
+                                                     targetEvidence: targetPressEvidence)
+            }
+            if pressTarget {
+                throw menuPathTargetPressNotSent(error, snapshot: owner.snapshot,
+                                                 openSubmenus: openSubmenus,
+                                                 submenuAttempts: submenuPressAttempts,
+                                                 submenuAcknowledged: submenuPressAcknowledged,
+                                                 targetEvidence: targetPressEvidence,
+                                                 stage: "target_preflight")
             }
             throw error
         }
     }
 
-    private func menuPathSubmenuOutcomeUnknown(_ error: Error, snapshot: String,
-                                               attempts: [String], acknowledged: [String]) -> ToolFailure {
-        var failure = ToolFailure("An intermediate submenu AXPress was attempted, but its result may be unknown. Inspect the app before calling again. The final path item was not activated.", .outcomeUnknown)
-        failure.details = ["issue": "submenu_outcome_unknown",
-                           "snapshot": snapshot,
-                           "open_submenus": true,
-                           "submenu_press_attempts": attempts,
-                           "submenu_press_acknowledged": acknowledged,
-                           "final_leaf_activated": false,
-                           "cause": String(describing: error)]
+    private func menuPathTargetPressEvidenceDetails(snapshot: String,
+                                                    openSubmenus: Bool,
+                                                    pressTarget: Bool,
+                                                    submenuAttempts: [String],
+                                                    submenuAcknowledged: [String],
+                                                    targetEvidence: MenuPathTargetPressEvidence) -> [String: Any] {
+        ["snapshot": snapshot,
+         "open_submenus": openSubmenus,
+         "press_target": pressTarget,
+         "submenu_press_attempts": submenuAttempts,
+         "submenu_press_acknowledged": submenuAcknowledged,
+         "target_press_attempted": targetEvidence.attempted,
+         "target_press_acknowledged": targetEvidence.acknowledged,
+         "final_leaf_activated": false]
+    }
+
+    private func menuPathMutationOutcomeUnknown(_ error: Error,
+                                                snapshot: String,
+                                                openSubmenus: Bool,
+                                                pressTarget: Bool,
+                                                submenuAttempts: [String],
+                                                submenuAcknowledged: [String],
+                                                targetEvidence: MenuPathTargetPressEvidence) -> ToolFailure {
+        if let existing = error as? ToolFailure,
+           MenuPathMutationOutcomePolicy.isAlreadyWrappedUnknownOutcome(code: existing.kind.rawValue,
+                                                                         details: existing.details) {
+            return existing
+        }
+        var failure = ToolFailure("A menu AXPress was attempted, but the application outcome is unknown. Inspect the app before calling again; do not retry this press.", .outcomeUnknown)
+        var details = menuPathTargetPressEvidenceDetails(snapshot: snapshot,
+                                                        openSubmenus: openSubmenus,
+                                                        pressTarget: pressTarget,
+                                                        submenuAttempts: submenuAttempts,
+                                                        submenuAcknowledged: submenuAcknowledged,
+                                                        targetEvidence: targetEvidence)
+        details["issue"] = "menu_press_outcome_unknown"
+        details["cause"] = String(describing: error)
+        failure.details = details
+        return failure
+    }
+
+    private func menuPathTargetPressNotSent(_ error: Error,
+                                            snapshot: String,
+                                            openSubmenus: Bool,
+                                            submenuAttempts: [String],
+                                            submenuAcknowledged: [String],
+                                            targetEvidence: MenuPathTargetPressEvidence,
+                                            stage: String) -> ToolFailure {
+        let original = error as? ToolFailure ?? menuPathAXReadFailure(error, stage: stage, snapshot: snapshot)
+        var failure = ToolFailure(original.description, original.kind, delivered: false)
+        failure.details = original.details
+        failure.details.merge(menuPathTargetPressEvidenceDetails(snapshot: snapshot,
+                                                                 openSubmenus: openSubmenus,
+                                                                 pressTarget: true,
+                                                                 submenuAttempts: submenuAttempts,
+                                                                 submenuAcknowledged: submenuAcknowledged,
+                                                                 targetEvidence: targetEvidence)) { _, new in new }
+        failure.details["stage"] = stage
         return failure
     }
 

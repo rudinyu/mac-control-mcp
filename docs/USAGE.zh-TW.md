@@ -347,14 +347,17 @@ App 停止回應時（例如忙碌或當掉），讀取會在那裡停止，不�
 | `app` | 字串，必填 | 要讀取的執行中 App 名稱或 bundle ID；不會切到前景。 |
 | `path` | 1 到 16 個字串，必填 | 從選單列項目到目標項目的精確、區分大小寫標籤；每段長度為 1 到 200 個字元。 |
 | `open_submenus` | 布林，選填；預設 `false` | 明確選擇逐層開啟中間子選單。指定 App 必須已在前景；這會改變可見桌面，但不會啟動 App，也不會按下最後的路徑項目。 |
+| `press_target` | 布林，選填；預設 `false` | 明確選擇對最後目標送出 AXPress。必須先從新的 AXMenuBar 重新解析完整路徑，證明目標為 `AXMenuItem`、完整子項清單沒有 `AXMenu`，且支援 AXPress。指定 App 必須已在前景，PID／程序啟動時間和焦點視窗須相同；這會改變可見桌面，但不會啟動 App。 |
 
 省略或設為 `false` 時，工具只從 App 的 `AXMenuBar` 逐層解析，並比對完整的直接子項清單。支援常見的 `AXMenuBar → AXMenuBarItem → AXMenu → AXMenuItem` 結構，並將唯一的 `AXMenu` 視為透明的子選單容器。同層重名、多個容器、容器與直屬項目混合、子項讀取不完整，或程序／樹快照改變時，都會 fail closed。
 
 只有明確指定 `open_submenus:true` 才會嘗試開啟中間層：唯一解析出的中間選單項目必須正好公開一個 `AXMenu` 子容器，且該容器的完整子項清單為空，並支援 AXPress。每次按下後都會重新讀取選單列並重新解析下一段，同時確認程序、焦點視窗和前景身分不變；指定 App 必須原本就在前景，工具不會啟動它。若子選單已公開便不會再次按下，以免將其關閉。最後一個路徑項目永遠不會被按下。此選項會改變可見桌面；不支援在背景展開子選單。若 App 沒有公開足以證明該項目是子選單的 AX 結構，工具會拒絕展開；請使用新截圖和視覺操作路徑。
 
-結果包含解析路徑、`target_ref` 和 registry 的 `snapshot`；ref 指向本次讀到的元素，不保證選單結構之後仍相同。`submenu_press_attempts` 記錄已開始呼叫 AXPress 的路徑項目；`submenu_press_acknowledged` 記錄回傳成功的呼叫，兩者都不代表 App 已處理該動作。若按下後路徑或身分檢查失敗，結果會是 `OUTCOME_UNKNOWN`；重試前先檢查 App。若 UI 已改變或 AX 無法解析，請先觀察，再用新截圖搭配 `mac_computer_use` 視覺滑鼠／鍵盤路徑重新定位。不要沿用舊 ref 或座標，也不要把按下嘗試當成成功。`final_leaf_activated` 永遠是 `false`。
+只有明確指定 `press_target:true` 才會按下最後一項。送出前會從新的 `AXMenuBar` 重新解析完整路徑，逐項核對 component、role、AX identity，並確認 registry snapshot、`target_ref` 和焦點視窗仍相同。目標角色必須恰為 `AXMenuItem`，完整直接子項清單必須可讀且沒有 `AXMenu` 子項，並且 AXPress action 可用；無法證明是 leaf 或仍是子選單時會拒絕。此操作需要指定 App 原本就在前景、同一 PID／程序啟動時間與焦點視窗，以及解鎖、Accessibility/TCC 和 Screen Curtain 安全條件；不會啟動 App。送出前檢查失敗會回報 `delivered:false`。`target_press_attempted` 為 true 後，AXPress 錯誤或安全檢查失敗都回報 `OUTCOME_UNKNOWN`，不可直接重送，應先檢查 App。若同時使用 `open_submenus:true`，中間層的 `submenu_press_attempts`／`submenu_press_acknowledged` 與最後目標的 `target_press_attempted`／`target_press_acknowledged` 分開記錄。AXPress acknowledgement 只代表 `AXUIElementPerformAction` 回傳成功，不代表 App 效果已確認；`final_leaf_activated` 保持 `false`。最後一項被執行後選單可以關閉，工具不要求舊路徑仍存在。
 
-如要另外執行輔助使用動作，可將 `target_ref` 和同一個 `app` 傳給 `mac_ax_action`；該呼叫會獨立確認 ref 是否仍有效且支援指定動作。省略 `open_submenus` 或設為 `false` 時，`mac_menu_resolve` 維持唯讀。
+結果包含解析路徑、`target_ref` 和 registry 的 `snapshot`；ref 指向本次讀到的元素，不保證選單結構之後仍相同。`submenu_press_attempts` 記錄中間項目已開始呼叫 AXPress；`submenu_press_acknowledged` 記錄中間呼叫回傳成功。最後目標則用獨立的 attempt／ack 欄位回報。這些證據都不代表 App 已處理該動作。若任何 AXPress 已送出但結果或安全狀態不明，回報 `OUTCOME_UNKNOWN`；重試前先檢查 App。若 UI 已改變或 AX 無法解析，請先觀察，再用新截圖搭配 `mac_computer_use` 視覺滑鼠／鍵盤路徑重新定位。不要沿用舊 ref 或座標，也不要把按下嘗試或 AX acknowledgement 當成 App 已成功執行。`final_leaf_activated` 保持 `false`，表示 App 效果尚未驗證。
+
+如要另外執行輔助使用動作，可將 `target_ref` 和同一個 `app` 傳給 `mac_ax_action`；該呼叫會獨立確認 ref 是否仍有效且支援指定動作。省略 `open_submenus` 與 `press_target`，或兩者都設為 `false` 時，`mac_menu_resolve` 維持唯讀。
 
 ```json
 {"app": "com.apple.TextEdit", "path": ["File", "Export"]}

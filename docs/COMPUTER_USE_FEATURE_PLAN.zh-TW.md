@@ -141,6 +141,8 @@
 
 **本次 PR 增量（0.39.0／build 64）：**`mac_menu_resolve` 預設仍是唯讀。呼叫端可選 `open_submenus:true`，但只能在指定 App 已是前景時，逐層 AXPress 唯一解析的中間項目；該項目必須公開唯一 `AXMenu` 子容器、完整空子項清單和可用 AXPress 動作。每次按下後重新讀取 AXMenuBar 並解析下一段，確認程序、前景與焦點視窗身分不變。最後的目標項目不會被按下。若 App 未公開足以證明 submenu 的結構，工具拒絕展開並要求改用新截圖視覺路徑。此增量不支援背景展開，也尚未實作檔案對話框流程。沒有執行 GUI 驗收；已知 `MenuPathAXIntegration` fixture 曾成功編譯並啟動，但在啟動子 App 前因測試程序獨立 `AXIsProcessTrusted=false` 而停止，即使 MacControl Accessibility 狀態為 true。未修改 TCC 或權限；真實 AX submenu 開啟仍待有授權的 macOS 測試身分／裝置驗收。
 
+**本次 PR 增量（0.43.0／build 68）：**新增選填 `press_target:true`；省略或 `false` 時維持唯讀（除非另選 `open_submenus:true`）。僅當指定 App 已在前景、程序/PID 啟動身分及焦點視窗相同，且解鎖、TCC、Screen Curtain 安全檢查通過時，才可按下完整解析路徑的最後一項。送出前會從新的 AXMenuBar 重解析並逐項核對 component、role、AX identity、snapshot 與 `target_ref`；最後項必須恰為 `AXMenuItem`、完整子項讀取中沒有 `AXMenu`，且可用 AXPress。中間 submenu press 後會重解析；leaf press 後只重驗安全狀態和程序/前景/焦點身分，不要求選單仍開啟。輸出分開記錄中間項與最後目標的 attempt/AX acknowledgement；後者只代表 AXPress API 回傳成功，`final_leaf_activated` 一律維持 `false`，因 App 效果未驗證。送出前拒絕回 `delivered:false`；任何已開始的 AXPress 若出錯或後續安全檢查失敗，回 `OUTCOME_UNKNOWN` 並保留已知 attempt/ack 證據，不自動重送。可與 `open_submenus:true` 合用，兩類 evidence 不混合。只新增離線 policy/schema/protocol 覆蓋，未做 GUI acceptance；沿用已知 `MenuPathAXIntegration` 在啟動子 App 前被獨立 `AXIsProcessTrusted=false` 阻擋的限制，未改 TCC/權限。
+
 若某次 AXPress 已開始但後續解析或身分檢查失敗，回報 `OUTCOME_UNKNOWN`，不可直接重送。先觀察目前 UI；若 AX 路徑不可讀或狀態已改變，使用新截圖及 `mac_computer_use` 的視覺滑鼠／鍵盤路徑重新定位，不沿用舊 ref 或座標，也不把 AXPress attempt 當成成功。視覺路徑仍需依其自身的新截圖與安全條件執行。
 
 **驗收**用兩層同名選單、兩個同時開啟的面板及已存在的同名檔案測試。核對選到的完整路徑、正確面板和實際產生的測試檔。取消、出現覆寫提示或新檔沒有寫入時，分別回報其結果。

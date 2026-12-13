@@ -738,4 +738,58 @@ enum MenuPathMutationPolicy {
     static func opensSubmenus(_ value: Any?) -> Bool {
         booleanValue(value) == true
     }
+
+    static func pressesTarget(_ value: Any?) -> Bool {
+        booleanValue(value) == true
+    }
+
+    static func mutatesMenu(openSubmenus: Any?, pressTarget: Any?) -> Bool {
+        opensSubmenus(openSubmenus) || pressesTarget(pressTarget)
+    }
+}
+
+enum MenuPathTargetPressPolicy {
+    static func isEligible(role: String, childrenComplete: Bool,
+                           childRoles: [String]?, pressActionAvailable: Bool) -> Bool {
+        guard role == "AXMenuItem", childrenComplete,
+              let childRoles, !childRoles.contains("AXMenu"),
+              pressActionAvailable else { return false }
+        return true
+    }
+
+    static func matchesFreshResolution<Identity: Hashable>(
+        expected: [MenuPathResolvedPrefixComponent<Identity>],
+        current: [MenuPathResolvedPrefixComponent<Identity>],
+        expectedSnapshot: String,
+        currentSnapshot: String,
+        expectedTargetRef: String,
+        currentTargetRef: String
+    ) -> Bool {
+        !expected.isEmpty
+            && expected == current
+            && expectedSnapshot == currentSnapshot
+            && !expectedTargetRef.isEmpty
+            && expectedTargetRef == currentTargetRef
+    }
+}
+
+struct MenuPathTargetPressEvidence: Equatable {
+    private(set) var attempted = false
+    private(set) var acknowledged = false
+
+    mutating func willSend() {
+        attempted = true
+    }
+
+    mutating func actionReturned(success: Bool) {
+        if attempted && success { acknowledged = true }
+    }
+}
+
+enum MenuPathMutationOutcomePolicy {
+    static func isAlreadyWrappedUnknownOutcome(code: String, details: [String: Any]) -> Bool {
+        code == "OUTCOME_UNKNOWN"
+            && details["submenu_press_attempts"] != nil
+            && details["target_press_attempted"] != nil
+    }
 }
