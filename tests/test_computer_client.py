@@ -409,6 +409,73 @@ class OpenAIAdapterTests(unittest.TestCase):
         self.assertEqual(double_click_args["action"], "double_click")
         self.assertEqual(double_click_args["modifiers"], ["ctrl", "cmd"])
 
+    def test_openai_right_click_maps_modifiers_and_preserves_empty_shape(self) -> None:
+        fake = FakeMCPTransport()
+        timeline = OperationTimeline()
+        adapter = OpenAIComputerAdapter(
+            fake, app="OPENAI_RIGHT_MOD_APP_SENTINEL", window_id=55, timeline=timeline
+        )
+        adapter.handle_call(_openai_call("OPENAI_RIGHT_MOD_SCREEN", {"type": "screenshot"}))
+        screenshot_id = fake.latest_screenshot_id
+        result = adapter.handle_call(
+            _openai_call(
+                "OPENAI_RIGHT_MOD_CALL_SENTINEL",
+                {
+                    "type": "click",
+                    "button": "right",
+                    "x": 21,
+                    "y": 34,
+                    "keys": ["CONTROL", "OPTION", "COMMAND"],
+                },
+            )
+        )
+
+        name, arguments, _timeout = fake.calls[-1]
+        self.assertEqual(name, "mac_computer_use")
+        self.assertEqual(arguments["action"], "right_click")
+        self.assertEqual((arguments["x"], arguments["y"]), (21, 34))
+        self.assertEqual(arguments["screenshot_id"], screenshot_id)
+        self.assertEqual(arguments["modifiers"], ["ctrl", "alt", "cmd"])
+        self.assertEqual(result.provider_output["call_id"], "OPENAI_RIGHT_MOD_CALL_SENTINEL")
+        self.assertTrue(result.mcp_evidence["event_posted"])
+        self.assertEqual(result.mcp_evidence["delivered"], "unknown")
+        self.assertFalse(result.mcp_evidence["verified"])
+        evidence_json = json.dumps(result.mcp_evidence)
+        for secret in (
+            "OPENAI_RIGHT_MOD_CALL_SENTINEL", screenshot_id,
+            '"x":21', '"y":34',
+            '"modifiers"', '"ctrl"', '"cmd"',
+        ):
+            self.assertNotIn(secret, evidence_json)
+
+        for index, optional in enumerate(({"keys": None}, {"keys": []}, {})):
+            adapter.handle_call(
+                _openai_call(f"OPENAI_RIGHT_EMPTY_SCREEN_{index}", {"type": "screenshot"})
+            )
+            adapter.handle_call(
+                _openai_call(
+                    f"OPENAI_RIGHT_EMPTY_CALL_{index}",
+                    {"type": "click", "button": "right", "x": 12, "y": 13, **optional},
+                )
+            )
+            self.assertEqual(fake.calls[-1][1]["action"], "right_click")
+            self.assertNotIn("modifiers", fake.calls[-1][1])
+
+        self.assertEqual(
+            [event.action for event in timeline.replay()],
+            [
+                "screenshot", "right_click", "screenshot", "right_click",
+                "screenshot", "right_click", "screenshot", "right_click",
+            ],
+        )
+        exported = timeline.to_json()
+        for secret in (
+            "OPENAI_RIGHT_MOD_APP_SENTINEL", "OPENAI_RIGHT_MOD_CALL_SENTINEL",
+            screenshot_id,
+            '"x":', '"y":', '"modifiers"', '"keys"',
+        ):
+            self.assertNotIn(secret, exported)
+
     def test_openai_wheel_click_maps_to_screenshot_bound_middle_click(self) -> None:
         fake = FakeMCPTransport()
         timeline = OperationTimeline()
@@ -648,11 +715,17 @@ class OpenAIAdapterTests(unittest.TestCase):
         self._capture()
         calls_before = len(self.fake.calls)
         rejected = (
-            {"type": "click", "button": "right", "x": 1, "y": 2, "keys": ["SHIFT"]},
             {"type": "click", "button": "left", "x": 1, "y": 2, "keys": ["HYPER"]},
             {"type": "double_click", "x": 1, "y": 2, "keys": ["CTRL", "CONTROL"]},
             {"type": "click", "button": "left", "x": 1, "y": 2, "keys": ["SHIFT", "A"]},
             {"type": "double_click", "x": 1, "y": 2, "keys": ["ENTER"]},
+            {"type": "click", "button": "right", "x": 1, "y": 2, "keys": ["HYPER"]},
+            {"type": "click", "button": "right", "x": 1, "y": 2, "keys": ["SUPER"]},
+            {"type": "click", "button": "right", "x": 1, "y": 2, "keys": ["META", "COMMAND"]},
+            {"type": "click", "button": "right", "x": 1, "y": 2, "keys": ["SHIFT", "A"]},
+            {"type": "click", "button": "right", "x": 1, "y": 2, "keys": "SHIFT"},
+            {"type": "click", "button": "right", "x": 1, "y": 2, "keys": {"modifier": "SHIFT"}},
+            {"type": "click", "button": "right", "x": 1, "y": 2, "keys": [True]},
         )
         for index, action in enumerate(rejected):
             with self.subTest(action=action):
@@ -2216,6 +2289,79 @@ class AsyncComputerAdapterTests(unittest.IsolatedAsyncioTestCase):
                        screenshot_id, '"x":', '"y":', '"modifiers"'):
             self.assertNotIn(secret, exported)
 
+    async def test_openai_right_click_maps_modifiers_and_preserves_empty_shape(self) -> None:
+        fake = FakeMCPTransport()
+        transport = AsyncFakeMCPTransport(fake)
+        timeline = OperationTimeline()
+        adapter = AsyncOpenAIComputerAdapter(
+            transport,
+            app="ASYNC_OPENAI_RIGHT_MOD_APP_SENTINEL",
+            window_id=55,
+            timeline=timeline,
+        )
+        await adapter.handle_call(
+            _openai_call("ASYNC_OPENAI_RIGHT_MOD_SCREEN", {"type": "screenshot"})
+        )
+        screenshot_id = fake.latest_screenshot_id
+        result = await adapter.handle_call(
+            _openai_call(
+                "ASYNC_OPENAI_RIGHT_MOD_CALL_SENTINEL",
+                {
+                    "type": "click",
+                    "button": "right",
+                    "x": 31,
+                    "y": 42,
+                    "keys": ["CONTROL", "OPTION", "COMMAND"],
+                },
+            )
+        )
+
+        name, arguments, _timeout = transport.calls[-1]
+        self.assertEqual(name, "mac_computer_use")
+        self.assertEqual(arguments["action"], "right_click")
+        self.assertEqual((arguments["x"], arguments["y"]), (31, 42))
+        self.assertEqual(arguments["screenshot_id"], screenshot_id)
+        self.assertEqual(arguments["modifiers"], ["ctrl", "alt", "cmd"])
+        self.assertEqual(result.provider_output["call_id"], "ASYNC_OPENAI_RIGHT_MOD_CALL_SENTINEL")
+        self.assertTrue(result.mcp_evidence["event_posted"])
+        self.assertEqual(result.mcp_evidence["delivered"], "unknown")
+        self.assertFalse(result.mcp_evidence["verified"])
+        evidence_json = json.dumps(result.mcp_evidence)
+        for secret in (
+            "ASYNC_OPENAI_RIGHT_MOD_CALL_SENTINEL", screenshot_id, '"x":31', '"y":42',
+            '"modifiers"', '"ctrl"', '"cmd"',
+        ):
+            self.assertNotIn(secret, evidence_json)
+
+        for index, optional in enumerate(({"keys": None}, {"keys": []}, {})):
+            await adapter.handle_call(
+                _openai_call(
+                    f"ASYNC_OPENAI_RIGHT_EMPTY_SCREEN_{index}", {"type": "screenshot"}
+                )
+            )
+            await adapter.handle_call(
+                _openai_call(
+                    f"ASYNC_OPENAI_RIGHT_EMPTY_CALL_{index}",
+                    {"type": "click", "button": "right", "x": 12, "y": 13, **optional},
+                )
+            )
+            self.assertEqual(transport.calls[-1][1]["action"], "right_click")
+            self.assertNotIn("modifiers", transport.calls[-1][1])
+
+        self.assertEqual(
+            [event.action for event in timeline.replay()],
+            [
+                "screenshot", "right_click", "screenshot", "right_click",
+                "screenshot", "right_click", "screenshot", "right_click",
+            ],
+        )
+        exported = timeline.to_json()
+        for secret in (
+            "ASYNC_OPENAI_RIGHT_MOD_APP_SENTINEL", "ASYNC_OPENAI_RIGHT_MOD_CALL_SENTINEL",
+            screenshot_id, '"x":', '"y":', '"modifiers"', '"keys"',
+        ):
+            self.assertNotIn(secret, exported)
+
     async def test_openai_wheel_click_rejects_invalid_fields_before_async_mcp(self) -> None:
         fake = FakeMCPTransport()
         transport = AsyncFakeMCPTransport(fake)
@@ -2230,6 +2376,14 @@ class AsyncComputerAdapterTests(unittest.IsolatedAsyncioTestCase):
             {"type": "click", "button": "wheel", "x": 1, "y": 2, "keys": ["META", "COMMAND"]},
             {"type": "click", "button": "wheel", "x": 1, "y": 2, "keys": ["SHIFT", "A"]},
             {"type": "click", "button": "wheel", "x": 1, "y": 2, "keys": "SHIFT"},
+            {"type": "click", "button": "right", "x": 1, "y": 2, "extra": 1},
+            {"type": "click", "button": "right", "x": 640, "y": 2},
+            {"type": "click", "button": "right", "x": 1, "y": 2, "keys": ["HYPER"]},
+            {"type": "click", "button": "right", "x": 1, "y": 2, "keys": ["SUPER"]},
+            {"type": "click", "button": "right", "x": 1, "y": 2, "keys": ["META", "COMMAND"]},
+            {"type": "click", "button": "right", "x": 1, "y": 2, "keys": ["SHIFT", "A"]},
+            {"type": "click", "button": "right", "x": 1, "y": 2, "keys": {"modifier": "SHIFT"}},
+            {"type": "click", "button": "right", "x": 1, "y": 2, "keys": [True]},
         )
         for index, action in enumerate(rejected):
             with self.subTest(action=action):

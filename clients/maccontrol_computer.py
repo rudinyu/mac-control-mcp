@@ -755,8 +755,6 @@ class OpenAIComputerAdapter(_MacControlComputerAdapter):
             button = raw.get("button")
             if not isinstance(button, str) or button not in {"left", "right", "wheel"}:
                 raise UnsupportedActionError(f"OpenAI click button {button!r} is not supported.")
-            if button == "right" and modifiers:
-                raise UnsupportedActionError("OpenAI right-click does not support modifier keys.")
             x, y = self._openai_point(raw)
             parameters = {"x": x, "y": y}
             if modifiers:
