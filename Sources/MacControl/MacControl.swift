@@ -776,7 +776,7 @@ private let recordingStartAllowance = 1
 private let recordingStopSeconds = Double(recordingKillSeconds + 5)
 private let scrollLimit = 20
 private let mouseActions = ["move", "click", "double_click", "right_click", "drag"]
-private let computerUseActions = ["screenshot", "wait_region", "click", "double_click", "triple_click", "right_click", "middle_click", "move", "drag", "scroll", "type", "key"]
+private let computerUseActions = ["screenshot", "zoom", "wait_region", "click", "double_click", "triple_click", "right_click", "middle_click", "move", "drag", "scroll", "type", "key"]
 private let windowActions = ["list", "focus", "move", "resize", "minimize", "restore"]
 private let keyModifiers = ["cmd", "shift", "alt", "ctrl"]
 // Tools that send input or perform a bounded per-app mutation, and how long another server's operation is serialized.
@@ -1691,7 +1691,7 @@ private final class MacControlServer: MCPServer {
                         "app": appProperty("Required; this same running app and exact PID/process/window are required for every action."),
                         "pid": ["type": "integer", "minimum": 1, "maximum": Int32.max,
                                 "description": "Optional exact running process ID from mac_list_apps or a prior result. It must match app."],
-                        "action": ["type": "string", "enum": computerUseActions, "description": "Capture a screenshot, wait for stable pixels in a bounded region, or perform exactly one input action against the exact screenshot_id from the immediately preceding mac_computer_use result."],
+                        "action": ["type": "string", "enum": computerUseActions, "description": "Capture a screenshot, return a read-only zoom crop, wait for stable pixels, or perform one input action against the immediately preceding screenshot_id."],
                         "screenshot_id": ["type": "string", "description": "Required for every action except screenshot. Use the fresh one-use ID returned by the previous mac_computer_use call."],
                         "method": ["type": "string", "enum": ["sky_click"], "description": "Optional explicit SkyLight route for action=click or action=double_click only. Requires background:true and the exact fresh mac_computer_use screenshot_id. Targets the exact captured PID/window without AX point lookup or moving the physical cursor. It is not interchangeable with mac_mouse method=sky_click. Protected authentication processes, active Secure Event Input, stale identity, or unavailable runtime SPI are refused. No per-control AX lookup is done, so third-party password fields may be unidentifiable if they do not enable Secure Event Input. A click that activates Secure Event Input may be reported as unknown after posting."],
                         "x": ["type": "number", "description": "Image pixel coordinate from the top-left of the returned screenshot. Required for mouse and scroll actions."],
@@ -1725,7 +1725,7 @@ private final class MacControlServer: MCPServer {
                             "x": ["type": "integer", "minimum": 0], "y": ["type": "integer", "minimum": 0],
                             "width": ["type": "integer", "minimum": 1], "height": ["type": "integer", "minimum": 1]
                         ], "required": ["x", "y", "width", "height"], "additionalProperties": false,
-                                   "description": "For wait_region only: top-left pixel rectangle within the immediately preceding screenshot. Pixel stability and optional expected_text checks are restricted to these pixels."],
+                                   "description": "For wait_region: pixel rectangle within the immediately preceding screenshot. For zoom: exact half-open crop rectangle in the same screenshot coordinate space; zoom is read-only and does not change future action coordinates."],
                         "expected_text": ["type": "string", "minLength": 1,
                                           "maxLength": ExpectedTextRegion.maximumExpectedTextLength,
                                           "description": "For wait_region only: optional substring to detect with local Apple Vision OCR inside region. Matching is case- and diacritic-insensitive with Unicode compatibility and whitespace normalization. Blank text is rejected. The recognized text is never returned or sent to a remote service."],
@@ -1750,6 +1750,8 @@ private final class MacControlServer: MCPServer {
                     "window_frame": ["type": ["object", "null"], "properties": rectangle["properties"]],
                     "presentation_frame": ["type": ["object", "null"], "properties": rectangle["properties"]],
                     "width": ["type": ["integer", "null"]], "height": ["type": ["integer", "null"]],
+                    "image_width": ["type": ["integer", "null"], "description": "Pixel width of the JPEG image block. For zoom this is the bounded crop image size; width remains the full screenshot token coordinate width."],
+                    "image_height": ["type": ["integer", "null"], "description": "Pixel height of the JPEG image block. For zoom this is the bounded crop image size; height remains the full screenshot token coordinate height."],
                     "screenshot_id": ["type": ["string", "null"]], "keyboard_ready": boolean,
                     "event_posted": eventPosted,
                     "delivered": ["type": ["boolean", "string"], "enum": [true, false, "unknown"], "description": "unknown after a posted input attempt; posting does not confirm receipt or handling."],
@@ -1789,7 +1791,7 @@ private final class MacControlServer: MCPServer {
                         ], "required": ["window_id", "bounds", "title"]]]
                     ]]
                 ], required: ["action", "app", "bundle_id", "pid", "window_id", "background", "mode", "full_resolution",
-                              "capture_method", "coordinate_space", "window_frame", "presentation_frame", "width", "height", "screenshot_id",
+                              "capture_method", "coordinate_space", "window_frame", "presentation_frame", "width", "height", "image_width", "image_height", "screenshot_id",
                               "keyboard_ready", "event_posted", "delivered", "verified", "foreground_app_before",
                     "foreground_app_after", "foreground_changed", "message"]),
                 "annotations": ["readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true]
@@ -2215,6 +2217,14 @@ private final class MacControlServer: MCPServer {
             return try computerUseWaitRegion(appQuery: appQuery, target: target,
                                              session: session, context: regionWaitContext)
         }
+        if action == "zoom" {
+            let region = try computerUseZoomRegion(args["region"], frame: session.frame)
+            // Unlike input actions, zoom consumes the token before recapture starts. A failed or
+            // cancelled read cannot leave the prior screenshot available for later input.
+            computerUseSession = nil
+            return try computerUseZoom(region: region, appQuery: appQuery,
+                                       target: target, session: session)
+        }
         return try computerUseAction(action, args: args, target: target, session: session,
                                      skyLightClick: skyLightClick,
                                      holdMilliseconds: holdMilliseconds,
@@ -2297,6 +2307,8 @@ private final class MacControlServer: MCPServer {
     private func computerUseAllowedArguments(for action: String) -> Set<String> {
         let common: Set<String> = ["app", "action", "screenshot_id", "background", "window_id", "full_resolution", "pid", "wait_after_ms"]
         switch action {
+        case "zoom":
+            return ["app", "action", "screenshot_id", "background", "window_id", "full_resolution", "pid", "region"]
         case "wait_region":
             return ["app", "action", "screenshot_id", "background", "window_id", "full_resolution", "pid",
                     "region", "stable_for_ms", "timeout_ms", "require_change", "expected_text"]
@@ -2425,6 +2437,127 @@ private final class MacControlServer: MCPServer {
     private func computerUseScreenshotMessage(app: NSRunningApplication, frame: ComputerUseScreen.Frame) -> String {
         let mode = frame.surface.background ? "background window" : "visible desktop window"
         return "Captured the exact \(mode) for \(app.localizedName ?? "the app") using \(frame.surface.captureMethod), at \(frame.image.width) x \(frame.image.height) image pixels. Use x/y from the image's top-left. This screenshot_id permits one action; its result will contain a fresh image and ID."
+    }
+
+    private func computerUseZoomRegion(_ raw: Any?, frame: ComputerUseScreen.Frame) throws -> ComputerUseZoom.PixelRect {
+        guard let region = raw as? [String: Any] else {
+            throw ToolFailure("region is required for zoom and must contain integer x, y, width, and height.")
+        }
+        let unexpected = Set(region.keys).subtracting(["x", "y", "width", "height"])
+        guard unexpected.isEmpty else {
+            throw ToolFailure("region contains unsupported zoom fields.")
+        }
+        let x = try computerUseZoomInteger(region["x"], name: "region.x")
+        let y = try computerUseZoomInteger(region["y"], name: "region.y")
+        let width = try computerUseZoomInteger(region["width"], name: "region.width")
+        let height = try computerUseZoomInteger(region["height"], name: "region.height")
+        guard width > 0, height > 0,
+              x <= frame.image.width, y <= frame.image.height,
+              width <= frame.image.width - x, height <= frame.image.height - y else {
+            throw ToolFailure("zoom region must be a positive half-open pixel rectangle fully inside the current screenshot.")
+        }
+        return ComputerUseZoom.PixelRect(x: x, y: y, width: width, height: height)
+    }
+
+    private func computerUseZoomInteger(_ raw: Any?, name: String) throws -> Int {
+        guard let number = raw as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID() else {
+            throw ToolFailure("\(name) must be an exact non-negative integer.")
+        }
+        let numberType = String(cString: number.objCType)
+        guard numberType != "f", numberType != "d",
+              number.doubleValue.isFinite,
+              number.doubleValue >= 0,
+              number.doubleValue <= Double(Int32.max),
+              number.doubleValue.rounded(.towardZero) == number.doubleValue else {
+            throw ToolFailure("\(name) must be an exact non-negative integer.")
+        }
+        return number.intValue
+    }
+
+    private func computerUseZoom(region: ComputerUseZoom.PixelRect, appQuery: String,
+                                 target: NSRunningApplication,
+                                 session: ComputerUseSession) throws -> [String: Any] {
+        let original = session.frame
+        let originalSurface = original.surface
+        guard originalSurface.background else {
+            throw ToolFailure("zoom requires a background-window screenshot; no screenshot token was issued.", .unsupported)
+        }
+        guard !SkyLightInputPolicy.isProtectedAuthenticationTarget(bundleIdentifier: target.bundleIdentifier) else {
+            throw ToolFailure("Screenshot-driven control is disabled for a system authentication app.", .unsupported)
+        }
+        try requireUnlocked()
+        try requireCurtainOff("mac_computer_use zoom")
+        try ComputerUseScreen.validate(originalSurface, for: target, points: [], keyboard: false)
+        let foregroundBefore = frontmostFromWorkspace()
+        guard computerUseForegroundMatches(foregroundBefore, surface: originalSurface) else {
+            throw ToolFailure("The foreground app changed since the screenshot; no zoom image or replacement token is safe.", .focusLost)
+        }
+
+        // Capture once at native resolution, without activation. Both the crop and the renewed
+        // coordinate-frame image below are derived from this exact verified capture.
+        let nativeFrame = try ComputerUseScreen.capture(app: target, windowID: originalSurface.windowID,
+                                                        background: true, fullResolution: true,
+                                                        allowActivation: false)
+        guard computerUseZoomSurfacesMatch(originalSurface, nativeFrame.surface) else {
+            throw ToolFailure("The zoom capture no longer matches the exact screenshot process, window, geometry, foreground, or display; no replacement token was issued.", .staleScreenshot)
+        }
+        try ComputerUseScreen.validate(nativeFrame.surface, for: target, points: [], keyboard: false)
+        guard let nativeRegion = ComputerUseZoom.nativePixelRect(
+            x: region.x, y: region.y, width: region.width, height: region.height,
+            coordinateWidth: original.image.width, coordinateHeight: original.image.height,
+            imageWidth: nativeFrame.image.width, imageHeight: nativeFrame.image.height),
+              let crop = ComputerUseZoom.crop(nativeFrame.image, to: nativeRegion),
+              let preparedImage = ComputerUseZoom.prepareAnthropicImage(
+                crop, maximumWidth: original.image.width, maximumHeight: original.image.height) else {
+            throw ToolFailure("The requested zoom crop could not be mapped and encoded within the bounded native-pixel and Anthropic image limits; no replacement token was issued.", .unsupported)
+        }
+        let coordinateFrame = try ComputerUseScreen.coordinateFrame(
+            from: nativeFrame, width: original.image.width, height: original.image.height,
+            fullResolution: originalSurface.fullResolution)
+        guard computerUseZoomSurfacesMatch(originalSurface, coordinateFrame.surface) else {
+            throw ToolFailure("The renewed screenshot token could not preserve the original coordinate-frame identity or mode.", .staleScreenshot)
+        }
+        try ComputerUseScreen.validate(coordinateFrame.surface, for: target, points: [], keyboard: false)
+        let foregroundAfter = frontmostFromWorkspace()
+        guard computerUseForegroundMatches(foregroundAfter, surface: originalSurface) else {
+            throw ToolFailure("The foreground app changed during zoom; no replacement screenshot token was issued.", .focusLost)
+        }
+
+        let message = "Returned a read-only crop from the same exact background-window capture. The crop image dimensions are separate from the full-window screenshot token; future coordinates remain in the original full-window image-pixel space. No input or Accessibility action was performed."
+        return try computerUseResponse(
+            action: "zoom", appQuery: appQuery, app: target, frame: coordinateFrame,
+            keyboardReady: session.keyboardReady, eventPosted: false,
+            before: foregroundBefore, after: foregroundAfter, message: message,
+            preEncodedJPEG: preparedImage.jpeg,
+            imageDimensions: (preparedImage.image.width, preparedImage.image.height),
+            validateBeforeScreenshotToken: {
+                try self.requireUnlocked()
+                try self.requireCurtainOff("mac_computer_use zoom token registration")
+                try ComputerUseScreen.validate(nativeFrame.surface, for: target, points: [], keyboard: false)
+                try ComputerUseScreen.validate(coordinateFrame.surface, for: target, points: [], keyboard: false)
+                guard self.computerUseZoomSurfacesMatch(originalSurface, nativeFrame.surface),
+                      self.computerUseForegroundMatches(self.frontmostFromWorkspace(), surface: originalSurface) else {
+                    throw ToolFailure("The target window or foreground changed before the zoom token could be registered.", .staleScreenshot)
+                }
+            })
+    }
+
+    private func computerUseZoomSurfacesMatch(_ expected: ComputerUseScreen.Surface,
+                                              _ observed: ComputerUseScreen.Surface) -> Bool {
+        expected.pid == observed.pid
+            && expected.processStart.tv_sec == observed.processStart.tv_sec
+            && expected.processStart.tv_usec == observed.processStart.tv_usec
+            && expected.windowID == observed.windowID
+            && expected.frame == observed.frame
+            && expected.presentationFrame == observed.presentationFrame
+            && observed.background
+            && expected.topology == observed.topology
+            && expected.displayID == observed.displayID
+            && expected.nativeScale == observed.nativeScale
+            && expected.foregroundPID == observed.foregroundPID
+            && expected.foregroundProcessStart.tv_sec == observed.foregroundProcessStart.tv_sec
+            && expected.foregroundProcessStart.tv_usec == observed.foregroundProcessStart.tv_usec
     }
 
     private func computerUseAccessibilityObservation(app: NSRunningApplication, appQuery: String,
@@ -2616,7 +2749,8 @@ private final class MacControlServer: MCPServer {
             "background": background, "mode": background ? "background_window" : "visible_desktop",
             "full_resolution": fullResolution, "capture_method": "unavailable",
             "coordinate_space": NSNull(), "window_frame": NSNull(), "presentation_frame": NSNull(),
-            "width": NSNull(), "height": NSNull(), "screenshot_id": NSNull(),
+            "width": NSNull(), "height": NSNull(), "image_width": NSNull(), "image_height": NSNull(),
+            "screenshot_id": NSNull(),
             "keyboard_ready": false, "event_posted": false, "delivered": false, "verified": false,
             "code": failure?.kind.rawValue ?? FailureKind.outcomeUnknown.rawValue,
             "retry": failure?.kind.retry ?? FailureKind.outcomeUnknown.retry,
@@ -2642,6 +2776,7 @@ private final class MacControlServer: MCPServer {
                                      captureError: Error? = nil,
                                      occlusionKeepAlive: WindowOcclusionKeepAliveOutcome? = nil,
                                      preEncodedJPEG: Data? = nil,
+                                     imageDimensions: (width: Int, height: Int)? = nil,
                                      additionalFields: [String: Any] = [:],
                                      validateBeforeScreenshotToken: (() throws -> Void)? = nil,
                                      issueScreenshotID: Bool = true,
@@ -2708,6 +2843,8 @@ private final class MacControlServer: MCPServer {
                                    "height": Double(surface.presentationFrame.height)],
             "width": frame.image.width,
             "height": frame.image.height,
+            "image_width": imageDimensions?.width ?? frame.image.width,
+            "image_height": imageDimensions?.height ?? frame.image.height,
             "screenshot_id": screenshotID as Any? ?? NSNull(),
             "keyboard_ready": keyboardReady,
             "event_posted": eventPosted,

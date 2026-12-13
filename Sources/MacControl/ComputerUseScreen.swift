@@ -46,6 +46,35 @@ enum ComputerUseScreen {
         let image: CGImage
     }
 
+    /// Re-express a verified full-resolution capture in an existing screenshot token's image
+    /// dimensions. This preserves its coordinate frame and mode while deriving pixels from the
+    /// same capture used for a zoom crop.
+    static func coordinateFrame(from nativeFrame: Frame, width: Int, height: Int,
+                                fullResolution: Bool) throws -> Frame {
+        guard nativeFrame.surface.background, nativeFrame.surface.fullResolution,
+              width > 0, height > 0,
+              width <= 16_384, height <= 16_384,
+              width <= 40_000_000 / height else {
+            throw ToolFailure("The full-resolution capture could not be safely projected into the existing screenshot coordinate frame.", .unsupported)
+        }
+        guard let image = (nativeFrame.image.width == width && nativeFrame.image.height == height)
+            ? nativeFrame.image
+            : ComputerUseZoom.resize(nativeFrame.image, width: width, height: height) else {
+            throw ToolFailure("The full-resolution capture could not be safely projected into the existing screenshot coordinate frame.", .unsupported)
+        }
+        let source = nativeFrame.surface
+        let surface = Surface(pid: source.pid, processStart: source.processStart,
+                              windowID: source.windowID, frame: source.frame,
+                              presentationFrame: source.presentationFrame,
+                              fullResolution: fullResolution, background: source.background,
+                              topology: source.topology, displayID: source.displayID,
+                              nativeScale: source.nativeScale,
+                              foregroundPID: source.foregroundPID,
+                              foregroundProcessStart: source.foregroundProcessStart,
+                              captureMethod: source.captureMethod)
+        return Frame(surface: surface, image: image)
+    }
+
     private struct Window {
         let id: CGWindowID
         let pid: pid_t

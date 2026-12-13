@@ -57,12 +57,13 @@ Anthropic 使用 `await adapter.handle_response(message)`。兩個 async adapter
 ## 證據與截圖 token
 
 - 第一次呼叫需先送一個 provider `screenshot` action。後續視覺輸入只能使用 adapter 剛收到的 MacControl `screenshot_id`；ID 在 adapter 內管理，不會出現在 provider output 或 `mcp_evidence`。
-- 每個 MacControl 輸入都在 transport 呼叫前消耗本機 token。成功輸入會收到新的視窗圖和下一個一次性 token；timeout、協定錯誤、stale ID、未確認或無法驗證的回應都不會重放舊動作。
+- 每個 MacControl 輸入與 Anthropic `zoom` 都在 transport 呼叫前消耗本機 token。成功輸入或 zoom 會收到新的完整視窗 token；timeout、協定錯誤、stale ID、未確認或無法驗證的回應都不會重放舊動作。
 - adapter 固定要求 `background: true`、`mode: "background_window"`、`coordinate_space: "image_pixels_top_left"`，並固定 PID／window ID／bundle ID 目標。座標必須是最新回傳影像中的整數像素，並落在該圖寬高內。它不支援全桌面或未縮放的桌面座標。
 - MacControl 截圖回應必須是 `keyboard_ready=false`、`event_posted=false`、`delivered=false`、`verified=false`。只有 MacControl 回傳 `keyboard_ready=true` 時，adapter 才送 `type` 或 `key`；該狀態須來自同一目標視窗的 click／double click 後圖像。右鍵與拖曳會關閉此狀態；Enter、Return、Tab、Escape 也會關閉。
+- `zoom` 同樣是唯讀觀察，回應必須是 `event_posted=false`、`delivered=false`、`verified=false`，並保留既有 `keyboard_ready`。MCP 的 `width`／`height` 與新 screenshot token 綁定完整視窗座標空間；`image_width`／`image_height` 描述回傳的 crop JPEG，adapter 會分開驗證，不以 crop 尺寸改變後續座標。
 - 輸入成功回應必須保留 `event_posted=true`、`delivered="unknown"`、`verified=false`。這只表示事件已嘗試張貼，不表示 App 已接收或畫面效果已驗證。`mcp_evidence` 保留原始結構化證據但去除 `screenshot_id`；provider output 只包含 provider 協定要求的圖片，沒有 MCP metadata。
 - 截圖 JPEG 只在記憶體中轉交 provider output，不寫入檔案或記錄。若呼叫端把圖片送給遠端模型服務，圖片仍會離開本機；這由呼叫端的 provider 流程決定。
-- Claude 目前 computer toolset 的上限是最長邊 2,576 px、影像視覺 token 4,784。adapter 不會縮圖或換算座標；超限時回傳 `is_error` 並作廢 token，避免送出無法符合規格的圖片。
+- Claude 目前 computer toolset 的上限是最長邊 2,576 px、影像視覺 token 4,784。一般完整視窗截圖不會在 adapter 端縮圖或換算座標；`zoom` 則由 MacControl 將 native-pixel crop 等比例縮到不超過原完整視窗截圖的寬高及 Anthropic 上限，不會放大 crop，並以同一 capture 重建維持原座標尺寸的完整視窗 token。若 crop、重取視窗或幾何驗證超限／失敗，會 fail closed 且不發新 ID。
 
 ## 支援的動作
 
@@ -76,6 +77,7 @@ Anthropic 使用 `await adapter.handle_response(message)`。兩個 async adapter
 | OpenAI Responses | `scroll` | 需要 x/y、`scroll_x` 和 `scroll_y`；採官方 integration recipe 的 `max(1, abs(round(delta / 100)))`，ties-to-even，並反轉水平／垂直符號以符合 MacControl 的 positive-left/up 線數。可選 `keys` 僅接受 `ctrl`／`control`、`shift`、`alt`／`option`、`meta`／`cmd`／`command`，映射到 MacControl `modifiers`；省略、null 或空陣列不帶修飾鍵。 |
 | OpenAI Responses | `type`、`keypress` | `type` 為 1–2,000 字元；`keypress` 限一個 MacControl 支援的字元或命名鍵，可含唯一的 `cmd`、`shift`、`alt`、`ctrl` 對應修飾鍵。 |
 | Anthropic `computer_toolset_20260801` | `screenshot` | 回傳匹配 `tool_use_id`、`toolset_name: "computer"` 的 `tool_result`，附 JPEG image block。文字明示圖片只涵蓋所選 App 視窗，座標原點在圖片左上。 |
+| Anthropic `computer_toolset_20260801` | `zoom` | 僅接受 `region: [x0, y0, x1, y1]` 四個 exact integer，使用目前完整視窗截圖的 half-open pixel rectangle；`x1`／`y1` 可等於右／下邊界。只讀、不送 mouse／keyboard／AX。MacControl 以同一 exact background window 的 native-resolution capture 產生 crop，並回傳 crop JPEG；新的 screenshot token 仍是完整視窗、保留先前 token 尺寸與 `full_resolution` 模式，`width`／`height` 是座標大小，`image_width`／`image_height` 是 crop JPEG 大小。Crop 只等比例縮小，不會超過原完整圖尺寸或 Anthropic image 上限；下游座標仍相對原完整圖。 |
 | Anthropic `computer_toolset_20260801` | `left_click`、`right_click`、`middle_click`、`double_click`、`triple_click` | 必須提供明確整數 `coordinate`。`left_click`、`middle_click`、`double_click`、`triple_click` 可選 `text` chord，僅支援 `shift`、`ctrl`、`alt`、`super`，其中 `super` 映射為 Mac `cmd`；右鍵 click 不接受非空 chord。`middle_click` 映射為 MacControl 截圖綁定的中心按鈕事件；`triple_click` 以三組左鍵 down/up 事件送出，click state 依序為 1、2、3，三組沿用相同 modifiers。 |
 | Anthropic `computer_toolset_20260801` | `mouse_move` | 必須提供 `coordinate: [x, y]` 的兩個整數截圖像素座標；兩個座標均須在最新 MacControl 視窗截圖範圍內。只映射成一次 `mac_computer_use action=move`，不接受額外欄位或 modifiers。 |
 | Anthropic `computer_toolset_20260801` | `left_click_drag` | 必須提供 `start_coordinate` 與 `coordinate` 兩個截圖像素整數點，可選 `text` chord（僅支援 `shift`、`ctrl`、`alt`、`super`，`super` 映射為 Mac `cmd`）；起點映射 MacControl drag 的 `x`／`y`，終點映射 `to_x`／`to_y`。兩點都必須落在目前截圖範圍內。 |
@@ -83,7 +85,7 @@ Anthropic 使用 `await adapter.handle_response(message)`。兩個 async adapter
 | Anthropic `computer_toolset_20260801` | `wait` | 僅接受有限數字 `duration`（秒），範圍 0–300，不接受額外欄位。Adapter 在本機等待後只派送一次唯讀 `screenshot`，並回傳該新圖；等待前會作廢舊 screenshot token。Async adapter 的等待可由 task cancellation 中止。timeline 只記實際 screenshot transport。 |
 | Anthropic `computer_toolset_20260801` | `type`、`key` | `type` 為 1–2,000 字元；`key` 支援一個 key/chord，`repeat` 可省略或為 exact integer 1–100（預設 1）。省略或 1 不加 MacControl 欄位；大於 1 時以一次 `mac_computer_use action=key` 傳入 `repeat`。 |
 
-Claude toolset 的 5 個不支援 member（`zoom`、`left_mouse_down`、`left_mouse_up`、`cursor_position`、`hold_key`）會由 `toolset_definition()` 以每 member `{"enabled": false}` 明確停用。未知成員、縮放圖、浮點／其他座標格式、未知／重複／非修飾鍵 chord、OpenAI 不支援的 click button、缺少／格式錯誤／非空的 OpenAI `pending_safety_checks`、不完整 provider call 和多 action 批次都在 MCP dispatch 前拒絕。OpenAI `keys` 與 Anthropic `text` 若省略或為空，維持不加 modifier 的既有行為。
+Claude toolset 的 4 個不支援 member（`left_mouse_down`、`left_mouse_up`、`cursor_position`、`hold_key`）會由 `toolset_definition()` 以每 member `{"enabled": false}` 明確停用。Anthropic zoom 的 bool／float／反向／空／越界或多餘區域欄位，其他 unsupported member、未知／重複／非修飾鍵 chord、OpenAI 不支援的 click button、缺少／格式錯誤／非空的 OpenAI `pending_safety_checks`、不完整 provider call 和多 action 批次都在 MCP dispatch 前拒絕。OpenAI `keys` 與 Anthropic `text` 若省略或為空，維持不加 modifier 的既有行為。
 
 OpenAI action 中其他 click buttons，以及上表未明列支援 modifier 的動作仍不支援。OpenAI `drag` 使用 `path` 座標物件陣列；Anthropic `left_click_drag` 則使用 `start_coordinate`／`coordinate` pair，兩者分別嚴格映射到 MacControl 起點、終點和最多 32 個中間 waypoint。Anthropic 工具規格描述完整顯示器，而 MacControl adapter 僅能提供並操作一個指定 App 視窗，不能視為完整 Anthropic 桌面環境。
 
@@ -95,7 +97,7 @@ OpenAI action 中其他 click buttons，以及上表未明列支援 modifier 的
 
 ## 選用的本機操作時間軸
 
-`OpenAIComputerAdapter`、`AnthropicComputerAdapter` 和兩個 async counterpart 都接受 `timeline=OperationTimeline()`；省略時不記錄。每次實際呼叫 transport 後，只記固定 `computer_use_visual` 路徑、`screenshot`／`click`／`double_click`／`right_click`／`middle_click`／`drag`／`move`／`scroll`／`type`／`key` enum、耗時毫秒，以及 `transport_returned` 或 `transport_raised`。新時間軸使用 schema v2；只有 transport 拋錯時才記固定 `failure_kind`：`timeout`、`transport_error` 或 `interrupted`。回傳的 MCP 結果即使帶 `isError` 也沒有 `failure_kind`。目前 adapter 不支援的動作不會被派送，也不會產生事件。
+`OpenAIComputerAdapter`、`AnthropicComputerAdapter` 和兩個 async counterpart 都接受 `timeline=OperationTimeline()`；省略時不記錄。每次實際呼叫 transport 後，只記固定 `computer_use_visual` 路徑、`screenshot`／`zoom`／`click`／`double_click`／`right_click`／`middle_click`／`drag`／`move`／`scroll`／`type`／`key` enum、耗時毫秒，以及 `transport_returned` 或 `transport_raised`。新時間軸使用 schema v2；只有 transport 拋錯時才記固定 `failure_kind`：`timeout`、`transport_error` 或 `interrupted`。回傳的 MCP 結果即使帶 `isError` 也沒有 `failure_kind`。目前 adapter 不支援的動作不會被派送，也不會產生事件。
 
 事件不包含 App／視窗識別、provider call/tool ID、座標、修飾鍵、鍵名、輸入文字、URL、截圖 ID、JPEG／OCR、回應本文、例外類別／文字／物件，也不回報 delivery 或 verification。時間軸只在記憶體保存；呼叫端可自行使用 `to_json()` 匯出，`replay()` 只檢視已消毒事件且不派送任何 transport。既有 browser-only v1 JSON 仍可匯入；未修改的 v1 輸入匯出仍保留 v1，新增記錄時升級至 v2。記錄器已滿或記錄過程拋錯時會略過該筆，adapter 的 dispatch、token 消耗、錯誤處理及回傳圖片維持原有行為。此選項不會額外呼叫 provider API 或增加桌面輸入。
 
@@ -129,7 +131,7 @@ Async wrapper 只 `await` 一次並原樣轉交工具名稱、arguments 物件�
 
 ## 驗證狀態與限制
 
-`python3 -B tests/test_computer_client.py` 使用合成 JPEG marker 與 fake MCP transport，離線檢查 provider 參數和 mouse modifier 映射、錯誤 chord 在 dispatch 前拒絕、token/keyboard 契約、失敗與 timeout、stale token、錯誤證據、target pinning、批次拒絕、provider result shape，以及 sync／async 兩 provider adapter 的 timeline 隱私／回傳行為和記錄器滿載／例外行為；另驗證 async OpenAI／Anthropic screenshot 與輸入流程、timeout／一般錯誤／取消分類、取消原樣傳播及輸入 token 作廢。`python3 -B tests/test_maccontrol_browser_workflow.py` 覆蓋 browser transport 的三種固定失敗分類與原有停止／中斷行為。`python3 -B tests/test_maccontrol_operation_timeline.py` 驗證未修改 browser-only v1 匯入仍 byte-stable、追加事件時升級 v2、computer-use 與 native MCP allowlist/path-kind 配對、sync／async native transport 精確轉送工具名／arguments／timeout 和回傳物件、timeout／一般錯誤／中斷分類與原例外身份保留、async task cancellation 傳播、returned event 不可含 `failure_kind`、隱私 sentinel 未進入匯出或 replay、未知工具透傳，以及記錄器滿載／失敗時的行為；replay 維持離線且不派送。這些不是 OpenAI／Anthropic API 呼叫，也不是 SDK 相容性測試。未做實機視窗驗收，未在真實 provider 端驗證 JPEG／限制回應；支援範圍限於表格中的單視窗、單 action 子集。真實 macOS MCP session 的 transport 由呼叫端供應。
+`python3 -B tests/test_computer_client.py` 使用合成 JPEG marker 與 fake MCP transport，離線檢查 provider 參數和 mouse modifier 映射、Anthropic zoom sync／async 區域驗證、crop 與完整 token 尺寸分離、唯讀 evidence、失敗／取消時 token 作廢、輸入座標仍限於完整視窗尺寸、錯誤 chord／zoom 欄位在 dispatch 前拒絕、target pinning、批次拒絕、provider result shape，以及兩 provider adapter 的 timeline 隱私／記錄器行為。`ComputerUseZoomTests.swift` 覆蓋 half-open pixel mapping、邊界與無效區域、實際 crop 尺寸、Anthropic JPEG 上限與比例。`test_protocol.py` 檢查 MCP schema 的 zoom action、region 和分離的 JPEG 尺寸欄位。這些是離線合成測試；未呼叫 provider API，也未操作真實 GUI 或視窗。`python3 -B tests/test_maccontrol_browser_workflow.py` 覆蓋 browser workflow transport 行為。`python3 -B tests/test_maccontrol_operation_timeline.py` 驗證 browser-only v1 byte-stable round-trip、schema v2 升級、computer-use／native MCP enum、隱私及 replay 不派送。真實 macOS MCP session 的 transport 仍由呼叫端供應；此切片沒有完成第 19 項或實機 zoom 驗收。
 
 ## 官方 schema 來源
 

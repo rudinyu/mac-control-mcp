@@ -23,6 +23,7 @@ from clients.maccontrol_computer import (
     OpenAIComputerAdapter,
     StaleScreenshotError,
     UnsupportedActionError,
+    _jpeg_dimensions,
 )
 from clients.maccontrol_operation_timeline import MAX_EVENTS, OperationTimeline
 
@@ -63,6 +64,7 @@ class FakeMCPTransport:
         self.latest_screenshot_id: str | None = None
         self.next_id = 1
         self.screenshot_id_prefix = "synthetic"
+        self.zoom_image_dimensions: tuple[int, int] | None = None
         self.keyboard_ready = False
         self.raise_next: BaseException | None = None
         self.error_next = False
@@ -108,6 +110,13 @@ class FakeMCPTransport:
         screenshot_id = f"{self.screenshot_id_prefix}-{self.next_id}"
         self.next_id += 1
         self.latest_screenshot_id = screenshot_id
+        image_width, image_height = self.width, self.height
+        if action == "zoom":
+            region = args.get("region", {})
+            image_width, image_height = (
+                self.zoom_image_dimensions
+                or (region.get("width", 1), region.get("height", 1))
+            )
         metadata = {
             "action": action,
             "app": args["app"],
@@ -120,10 +129,12 @@ class FakeMCPTransport:
             "coordinate_space": "image_pixels_top_left",
             "width": self.width,
             "height": self.height,
+            "image_width": image_width,
+            "image_height": image_height,
             "screenshot_id": screenshot_id,
             "keyboard_ready": self.keyboard_ready,
-            "event_posted": action != "screenshot",
-            "delivered": "unknown" if action != "screenshot" else False,
+            "event_posted": action not in {"screenshot", "zoom"},
+            "delivered": "unknown" if action not in {"screenshot", "zoom"} else False,
             "verified": False,
             "foreground_changed": False,
             "foreground_app_before": "OtherApp",
@@ -134,7 +145,13 @@ class FakeMCPTransport:
         self.metadata_override = {}
         result = {
             "structuredContent": metadata,
-            "content": [{"type": "image", "mimeType": "image/jpeg", "data": self.jpeg}],
+            "content": [{
+                "type": "image",
+                "mimeType": "image/jpeg",
+                "data": base64.b64encode(
+                    _synthetic_jpeg(image_width, image_height, image_marker=self.image_marker)
+                ).decode("ascii"),
+            }],
             "isError": False,
         }
         result.update(self.response_extra)
@@ -1071,14 +1088,15 @@ class AnthropicAdapterTests(unittest.TestCase):
         self.assertIn("middle_click", self.adapter.supported_actions)
         self.assertIn("triple_click", self.adapter.supported_actions)
         self.assertIn("mouse_move", self.adapter.supported_actions)
+        self.assertIn("zoom", self.adapter.supported_actions)
         self.assertIn("wait", self.adapter.supported_actions)
         self.assertEqual(
             set(definition["configs"]),
             {
-                "zoom",
                 "left_mouse_down", "left_mouse_up", "cursor_position", "hold_key",
             },
         )
+        self.assertNotIn("zoom", definition["configs"])
         self.assertNotIn("left_click_drag", definition["configs"])
         self.assertNotIn("middle_click", definition["configs"])
         self.assertNotIn("triple_click", definition["configs"])
@@ -1834,13 +1852,12 @@ class AnthropicAdapterTests(unittest.TestCase):
         self.assertTrue(stale.provider_output[0]["is_error"])
         self.assertEqual(len(self.fake.calls), calls_before)
 
-    def test_anthropic_refuses_implicit_coordinates_and_zoom(self) -> None:
+    def test_anthropic_refuses_implicit_coordinates(self) -> None:
         self._capture()
         unsupported = (
             ("left_click", {}),
             ("scroll", {"scroll_direction": "up", "scroll_amount": 1}),
             ("scroll", {"coordinate": [1, 2], "scroll_direction": "up", "scroll_amount": 1.5}),
-            ("zoom", {"region": [1, 2, 3, 4]}),
         )
         calls_before = len(self.fake.calls)
         for index, (name, tool_input) in enumerate(unsupported):
@@ -1850,6 +1867,162 @@ class AnthropicAdapterTests(unittest.TestCase):
                 )
                 self.assertTrue(result.provider_output[0]["is_error"])
         self.assertEqual(len(self.fake.calls), calls_before)
+
+    def test_anthropic_zoom_returns_read_only_crop_and_refreshes_full_coordinate_token(self) -> None:
+        timeline = OperationTimeline()
+        fake = FakeMCPTransport()
+        adapter = AnthropicComputerAdapter(
+            fake, app="ANTHROPIC_ZOOM_APP_SENTINEL", window_id=55, timeline=timeline
+        )
+        adapter.handle_response(
+            _anthropic_response(_anthropic_call("ANTHROPIC_ZOOM_SCREEN", "screenshot", {}))
+        )
+        adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call("ANTHROPIC_ZOOM_CLICK", "left_click", {"coordinate": [3, 4]})
+            )
+        )
+        old_token = adapter._screenshot
+        self.assertIsNotNone(old_token)
+        self.assertTrue(old_token.keyboard_ready)
+
+        result = adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call("ANTHROPIC_ZOOM_TOOL_SENTINEL", "zoom", {"region": [10, 20, 110, 70]})
+            )
+        )
+        self.assertNotIn("is_error", result.provider_output[0])
+        name, arguments, timeout = fake.calls[-1]
+        self.assertEqual(name, "mac_computer_use")
+        self.assertEqual(arguments["action"], "zoom")
+        self.assertEqual(arguments["region"], {"x": 10, "y": 20, "width": 100, "height": 50})
+        self.assertEqual(arguments["screenshot_id"], old_token.screenshot_id)
+        self.assertGreater(timeout, 0)
+        self.assertFalse(result.mcp_evidence["event_posted"])
+        self.assertFalse(result.mcp_evidence["delivered"])
+        self.assertFalse(result.mcp_evidence["verified"])
+        self.assertTrue(result.mcp_evidence["keyboard_ready"])
+        self.assertEqual((result.mcp_evidence["width"], result.mcp_evidence["height"]), (640, 480))
+        self.assertEqual((result.mcp_evidence["image_width"], result.mcp_evidence["image_height"]), (100, 50))
+        self.assertNotIn("screenshot_id", result.mcp_evidence)
+        image_block = next(block for block in result.provider_output[0]["content"] if block["type"] == "image")
+        image_data = base64.b64decode(image_block["source"]["data"], validate=True)
+        self.assertEqual(_jpeg_dimensions(image_data), (100, 50))
+        text_block = result.provider_output[0]["content"][0]["text"]
+        self.assertIn("read-only", text_block)
+        self.assertIn("original full-window screenshot pixel space", text_block)
+        self.assertNotIn("event_posted=true", text_block)
+
+        refreshed = adapter._screenshot
+        self.assertIsNotNone(refreshed)
+        self.assertNotEqual(refreshed.screenshot_id, old_token.screenshot_id)
+        self.assertEqual((refreshed.width, refreshed.height), (640, 480))
+        self.assertTrue(refreshed.keyboard_ready)
+        coordinate_check = adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call("ANTHROPIC_ZOOM_EDGE_INPUT", "left_click", {"coordinate": [639, 479]})
+            )
+        )
+        self.assertNotIn("is_error", coordinate_check.provider_output[0])
+        self.assertEqual(fake.calls[-1][1]["action"], "click")
+        self.assertEqual((fake.calls[-1][1]["x"], fake.calls[-1][1]["y"]), (639, 479))
+        self.assertEqual(fake.calls[-1][1]["screenshot_id"], refreshed.screenshot_id)
+        click_refreshed = adapter._screenshot
+        self.assertNotEqual(click_refreshed.screenshot_id, refreshed.screenshot_id)
+        next_input = adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call("ANTHROPIC_ZOOM_NEXT_INPUT", "key", {"text": "a"})
+            )
+        )
+        self.assertNotIn("is_error", next_input.provider_output[0])
+        self.assertEqual(fake.calls[-1][1]["action"], "key")
+        self.assertEqual(fake.calls[-1][1]["screenshot_id"], click_refreshed.screenshot_id)
+        edge_zoom = adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call("ANTHROPIC_ZOOM_EDGE_REGION", "zoom", {"region": [630, 470, 640, 480]})
+            )
+        )
+        self.assertNotIn("is_error", edge_zoom.provider_output[0])
+        self.assertEqual(fake.calls[-1][1]["region"], {"x": 630, "y": 470, "width": 10, "height": 10})
+        self.assertEqual((edge_zoom.mcp_evidence["width"], edge_zoom.mcp_evidence["height"]), (640, 480))
+        self.assertEqual((edge_zoom.mcp_evidence["image_width"], edge_zoom.mcp_evidence["image_height"]), (10, 10))
+        self.assertEqual([event.action for event in timeline.replay()], ["screenshot", "click", "zoom", "click", "key", "zoom"])
+        exported = timeline.to_json()
+        for secret in (
+            "ANTHROPIC_ZOOM_APP_SENTINEL", "ANTHROPIC_ZOOM_SCREEN", "ANTHROPIC_ZOOM_TOOL_SENTINEL",
+            "ANTHROPIC_ZOOM_EDGE_INPUT", "ANTHROPIC_ZOOM_NEXT_INPUT", "ANTHROPIC_ZOOM_EDGE_REGION",
+            old_token.screenshot_id, refreshed.screenshot_id, click_refreshed.screenshot_id,
+            '"region"', '"x":', '"y":', '"image_width"',
+        ):
+            self.assertNotIn(secret, exported)
+
+    def test_anthropic_zoom_rejects_invalid_regions_before_mcp_and_preserves_token(self) -> None:
+        self._capture()
+        current = self.adapter._screenshot
+        calls_before = len(self.fake.calls)
+        rejected = (
+            {},
+            {"region": [0, 0, 0, 1]},
+            {"region": [0, 0, 1, 0]},
+            {"region": [2, 2, 1, 3]},
+            {"region": [-1, 0, 1, 1]},
+            {"region": [0, 0, 641, 1]},
+            {"region": [0, 0, 1, 481]},
+            {"region": [True, 0, 1, 1]},
+            {"region": [0, 0.0, 1, 1]},
+            {"region": [0, 0, 1]},
+            {"region": [0, 0, 1, 1], "extra": "ZOOM_EXTRA_SENTINEL"},
+        )
+        for index, tool_input in enumerate(rejected):
+            with self.subTest(tool_input=tool_input):
+                result = self.adapter.handle_response(
+                    _anthropic_response(
+                        _anthropic_call(f"ANTHROPIC_ZOOM_BAD_{index}", "zoom", tool_input)
+                    )
+                )
+                self.assertTrue(result.provider_output[0]["is_error"])
+        self.assertEqual(len(self.fake.calls), calls_before)
+        self.assertIs(self.adapter._screenshot, current)
+
+    def test_anthropic_zoom_transport_failure_consumes_token_without_input_claim_or_retry(self) -> None:
+        timeline = OperationTimeline()
+        fake = FakeMCPTransport()
+        adapter = AnthropicComputerAdapter(fake, app="TestApp", window_id=55, timeline=timeline)
+        adapter.handle_response(_anthropic_response(_anthropic_call("zoom-fail-screen", "screenshot", {})))
+        fake.raise_next = TimeoutError("ZOOM_RAW_ERROR_SENTINEL")
+        result = adapter.handle_response(
+            _anthropic_response(_anthropic_call("zoom-fail-tool", "zoom", {"region": [1, 2, 8, 9]}))
+        )
+        self.assertTrue(result.provider_output[0]["is_error"])
+        message = result.provider_output[0]["content"][0]["text"]
+        self.assertNotIn("may have been posted", message)
+        self.assertNotIn("ZOOM_RAW_ERROR_SENTINEL", message)
+        self.assertIsNone(adapter._screenshot)
+        calls_after_timeout = len(fake.calls)
+        stale = adapter.handle_response(
+            _anthropic_response(_anthropic_call("zoom-fail-stale", "left_click", {"coordinate": [2, 3]}))
+        )
+        self.assertTrue(stale.provider_output[0]["is_error"])
+        self.assertEqual(len(fake.calls), calls_after_timeout)
+        self.assertEqual([event.action for event in timeline.replay()], ["screenshot", "zoom"])
+        self.assertEqual([event.failure_kind for event in timeline.replay()], [None, "timeout"])
+
+    def test_anthropic_zoom_malformed_crop_response_consumes_token_without_input_claim(self) -> None:
+        fake = FakeMCPTransport()
+        adapter = AnthropicComputerAdapter(fake, app="TestApp", window_id=55)
+        adapter.handle_response(
+            _anthropic_response(_anthropic_call("zoom-bad-screen", "screenshot", {}))
+        )
+        fake.metadata_override = {"image_width": 99}
+        result = adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call("zoom-bad-response", "zoom", {"region": [1, 2, 20, 30]})
+            )
+        )
+        self.assertTrue(result.provider_output[0]["is_error"])
+        self.assertNotIn("may have been posted", result.provider_output[0]["content"][0]["text"])
+        self.assertIsNone(adapter._screenshot)
+        self.assertEqual(len(fake.calls), 2)
 
     def test_anthropic_server_timeout_returns_error_without_retry(self) -> None:
         self._capture()
@@ -3260,6 +3433,107 @@ class AsyncComputerAdapterTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(extra.provider_output[0]["is_error"])
         self.assertEqual(len(transport.calls), calls_before)
+
+    async def test_async_anthropic_zoom_refreshes_read_only_crop_and_preserves_token_coordinates(self) -> None:
+        fake = FakeMCPTransport()
+        transport = AsyncFakeMCPTransport(fake)
+        timeline = OperationTimeline()
+        adapter = AsyncAnthropicComputerAdapter(
+            transport, app="ASYNC_ANTHROPIC_ZOOM_APP_SENTINEL", window_id=55, timeline=timeline
+        )
+        await adapter.handle_response(
+            _anthropic_response(_anthropic_call("ASYNC_ZOOM_SCREEN", "screenshot", {}))
+        )
+        await adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call("ASYNC_ZOOM_CLICK", "left_click", {"coordinate": [3, 4]})
+            )
+        )
+        previous = adapter._screenshot
+        self.assertTrue(previous.keyboard_ready)
+        zoom_result = await adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call("ASYNC_ZOOM_TOOL_SENTINEL", "zoom", {"region": [10, 20, 110, 70]})
+            )
+        )
+        self.assertNotIn("is_error", zoom_result.provider_output[0])
+        self.assertEqual(transport.calls[-1][1]["action"], "zoom")
+        self.assertEqual(transport.calls[-1][1]["screenshot_id"], previous.screenshot_id)
+        self.assertEqual(transport.calls[-1][1]["region"], {"x": 10, "y": 20, "width": 100, "height": 50})
+        self.assertFalse(zoom_result.mcp_evidence["event_posted"])
+        self.assertFalse(zoom_result.mcp_evidence["delivered"])
+        self.assertTrue(zoom_result.mcp_evidence["keyboard_ready"])
+        self.assertEqual((zoom_result.mcp_evidence["width"], zoom_result.mcp_evidence["height"]), (640, 480))
+        self.assertEqual((zoom_result.mcp_evidence["image_width"], zoom_result.mcp_evidence["image_height"]), (100, 50))
+        image_block = next(block for block in zoom_result.provider_output[0]["content"] if block["type"] == "image")
+        image_data = base64.b64decode(image_block["source"]["data"], validate=True)
+        self.assertEqual(_jpeg_dimensions(image_data), (100, 50))
+        renewed = adapter._screenshot
+        self.assertNotEqual(renewed.screenshot_id, previous.screenshot_id)
+        self.assertEqual((renewed.width, renewed.height), (640, 480))
+
+        edge_click = await adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call("ASYNC_ZOOM_EDGE_CLICK", "left_click", {"coordinate": [639, 479]})
+            )
+        )
+        self.assertNotIn("is_error", edge_click.provider_output[0])
+        self.assertEqual((transport.calls[-1][1]["x"], transport.calls[-1][1]["y"]), (639, 479))
+        self.assertEqual(transport.calls[-1][1]["screenshot_id"], renewed.screenshot_id)
+        self.assertEqual([event.action for event in timeline.replay()], ["screenshot", "click", "zoom", "click"])
+        serialized = timeline.to_json()
+        for secret in (
+            "ASYNC_ANTHROPIC_ZOOM_APP_SENTINEL", "ASYNC_ZOOM_TOOL_SENTINEL", "ASYNC_ZOOM_EDGE_CLICK",
+            previous.screenshot_id, renewed.screenshot_id, '"region"', '"x":', '"image_width"',
+        ):
+            self.assertNotIn(secret, serialized)
+
+    async def test_async_anthropic_zoom_rejects_invalid_regions_without_dispatch(self) -> None:
+        fake = FakeMCPTransport()
+        transport = AsyncFakeMCPTransport(fake)
+        adapter = AsyncAnthropicComputerAdapter(transport, app="TestApp", window_id=55)
+        await adapter.handle_response(
+            _anthropic_response(_anthropic_call("ASYNC_ZOOM_BAD_SCREEN", "screenshot", {}))
+        )
+        current = adapter._screenshot
+        calls_before = len(transport.calls)
+        invalid_inputs = (
+            {"region": []}, {"region": [0, 0, 0, 1]}, {"region": [0, 0, 1, 0]},
+            {"region": [5, 5, 4, 6]}, {"region": [0, 0, 641, 1]},
+            {"region": [0, 0, 1, 481]}, {"region": [True, 0, 1, 1]},
+            {"region": [0.0, 0, 1, 1]}, {"region": [0, 0, 1, 1], "extra": "sentinel"},
+        )
+        for index, tool_input in enumerate(invalid_inputs):
+            with self.subTest(tool_input=tool_input):
+                result = await adapter.handle_response(
+                    _anthropic_response(
+                        _anthropic_call(f"ASYNC_ZOOM_BAD_{index}", "zoom", tool_input)
+                    )
+                )
+                self.assertTrue(result.provider_output[0]["is_error"])
+        self.assertEqual(len(transport.calls), calls_before)
+        self.assertIs(adapter._screenshot, current)
+
+    async def test_async_anthropic_zoom_cancellation_consumes_token_without_retry(self) -> None:
+        fake = FakeMCPTransport()
+        transport = AsyncFakeMCPTransport(fake)
+        timeline = OperationTimeline()
+        adapter = AsyncAnthropicComputerAdapter(transport, app="TestApp", window_id=55, timeline=timeline)
+        await adapter.handle_response(
+            _anthropic_response(_anthropic_call("ASYNC_ZOOM_CANCEL_SCREEN", "screenshot", {}))
+        )
+        fake.raise_next = asyncio.CancelledError()
+        with self.assertRaises(asyncio.CancelledError):
+            await adapter.handle_response(
+                _anthropic_response(
+                    _anthropic_call("ASYNC_ZOOM_CANCEL_TOOL", "zoom", {"region": [1, 2, 8, 9]})
+                )
+            )
+        self.assertEqual(len(transport.calls), 2)
+        self.assertEqual(transport.calls[-1][1]["action"], "zoom")
+        self.assertIsNone(adapter._screenshot)
+        self.assertEqual([event.action for event in timeline.replay()], ["screenshot", "zoom"])
+        self.assertEqual(tuple(timeline.replay())[-1].failure_kind, "interrupted")
 
     async def test_anthropic_wait_invalidates_sleeps_and_dispatches_only_fresh_screenshots(self) -> None:
         fake = FakeMCPTransport()
