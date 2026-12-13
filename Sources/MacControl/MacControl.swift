@@ -776,7 +776,7 @@ private let recordingStartAllowance = 1
 private let recordingStopSeconds = Double(recordingKillSeconds + 5)
 private let scrollLimit = 20
 private let mouseActions = ["move", "click", "double_click", "right_click", "drag"]
-private let computerUseActions = ["screenshot", "wait_region", "click", "double_click", "right_click", "middle_click", "move", "drag", "scroll", "type", "key"]
+private let computerUseActions = ["screenshot", "wait_region", "click", "double_click", "triple_click", "right_click", "middle_click", "move", "drag", "scroll", "type", "key"]
 private let windowActions = ["list", "focus", "move", "resize", "minimize", "restore"]
 private let keyModifiers = ["cmd", "shift", "alt", "ctrl"]
 // Tools that send input or perform a bounded per-app mutation, and how long another server's operation is serialized.
@@ -1711,7 +1711,7 @@ private final class MacControlServer: MCPServer {
                         "keys": ["type": "array", "minItems": 2, "maxItems": 4,
                                  "items": ["type": "string"], "uniqueItems": true,
                                  "description": "For action=key only: 2–4 unique ordinary key names, in key-down order. Requires hold_ms and is mutually exclusive with key. Modifiers belong in the modifiers field. Names that alias the same physical key are rejected."],
-                        "modifiers": ["type": "array", "items": ["type": "string", "enum": keyModifiers], "uniqueItems": true, "description": "For click, double_click, right_click, or middle_click, applies the same cmd, shift, alt, or ctrl flags to mouse down and mouse up. For drag, applies the same flags to mouse-down, every interpolated drag event, mouse-up, and best-effort abort release. For scroll, applies the same flags to the single event in background window-numbered and visible desktop routing. Nonempty modifiers are unsupported with method=sky_click, which only supports click or double_click. For key, applies key modifiers; with hold_ms, presses the unique modifiers before one key or a 2–4 ordinary-key chord, then releases all held keys on success or abort. Other actions do not accept this field."],
+                        "modifiers": ["type": "array", "items": ["type": "string", "enum": keyModifiers], "uniqueItems": true, "description": "For click, double_click, triple_click, right_click, or middle_click, applies the same cmd, shift, alt, or ctrl flags to mouse down and mouse up. For drag, applies the same flags to mouse-down, every interpolated drag event, mouse-up, and best-effort abort release. For scroll, applies the same flags to the single event in background window-numbered and visible desktop routing. Nonempty modifiers are unsupported with method=sky_click, which only supports click or double_click. For key, applies key modifiers; with hold_ms, presses the unique modifiers before one key or a 2–4 ordinary-key chord, then releases all held keys on success or abort. Other actions do not accept this field."],
                         "hold_ms": ["type": "integer", "minimum": 1, "maximum": ComputerUseInputHold.maximumMilliseconds,
                                     "description": "Optional for action=click or action=key. Holds the left mouse button or key chord down for 1–1000 ms before release, revalidating cancellation, window identity, foreground and input safety at intervals no longer than 25 ms. For action=key, use either key for one ordinary key or keys for a unique 2–4 ordinary-key chord; keys requires hold_ms. Optional modifiers form a modifier chord: they are pressed first and released last. Every posted key and modifier is released on success and best-effort on abort. Omitted preserves immediate click/key behavior. Unsupported with method=sky_click."],
                         "background": ["type": "boolean", "description": "Must match the screenshot's mode. Default true; background actions do not activate the app or move the hardware pointer. Set false explicitly on the screenshot call to opt into visible desktop input."],
@@ -2295,6 +2295,7 @@ private final class MacControlServer: MCPServer {
                     "region", "stable_for_ms", "timeout_ms", "require_change", "expected_text"]
         case "click": return common.union(["x", "y", "method", "modifiers", "hold_ms"])
         case "double_click": return common.union(["x", "y", "method", "modifiers"])
+        case "triple_click": return common.union(["x", "y", "modifiers"])
         case "right_click", "middle_click": return common.union(["x", "y", "modifiers"])
         case "move": return common.union(["x", "y"])
         case "drag": return common.union(["x", "y", "to_x", "to_y", "path", "modifiers"])
@@ -3660,7 +3661,7 @@ private final class MacControlServer: MCPServer {
         var actionDetail = action
 
         switch action {
-        case "click", "double_click", "right_click", "middle_click", "move":
+        case "click", "double_click", "triple_click", "right_click", "middle_click", "move":
             let point = try computerUsePoint(args, frame: session.frame)
             if skyLightClick {
                 guard let clickCount = SkyLightInputPolicy.clickCount(for: action) else {
@@ -3699,6 +3700,26 @@ private final class MacControlServer: MCPServer {
                                                       button: .left, clickCount: clickState, eventNumber: clickNumber,
                                                       modifierFlags: mouseModifierFlags)
                         ], points: [point.global], keyboard: false,
+                           beginsHeldInput: false, endsHeldInput: false, releaseHeldInputIfAborted: nil))
+                    }
+                    clickContextPoints = [point.global]
+                case "triple_click":
+                    let clickEvents = ComputerUseMouseModifiers.tripleClickEventPlan(
+                        modifierFlags: mouseModifierFlags
+                    )
+                    var clickNumber = number
+                    for pairStart in stride(from: 0, to: clickEvents.count, by: 2) {
+                        if pairStart > 0 {
+                            clickNumber = Int64(mouseEventNumberCounter.next())
+                        }
+                        let pair = Array(clickEvents[pairStart..<(pairStart + 2)])
+                        let events = try pair.map { plannedEvent in
+                            try computerUseMouseEvent(plannedEvent.type, point: point, surface: surface,
+                                                      button: .left, clickCount: plannedEvent.clickCount,
+                                                      eventNumber: clickNumber,
+                                                      modifierFlags: plannedEvent.modifierFlags)
+                        }
+                        groups.append(ComputerUseEventGroup(events: events, points: [point.global], keyboard: false,
                            beginsHeldInput: false, endsHeldInput: false, releaseHeldInputIfAborted: nil))
                     }
                     clickContextPoints = [point.global]

@@ -573,7 +573,7 @@ class _MacControlComputerAdapter:
             if bundle_id != previous.target.bundle_id:
                 raise MCPProtocolError("MacControl returned a different app bundle after input.")
             expected_keyboard_ready = previous.keyboard_ready
-            if action in {"click", "double_click"}:
+            if action in {"click", "double_click", "triple_click"}:
                 expected_keyboard_ready = True
             elif action in {"right_click", "drag"}:
                 expected_keyboard_ready = False
@@ -923,11 +923,11 @@ class AnthropicComputerAdapter(_MacControlComputerAdapter):
     """Translate one Anthropic ``computer_toolset_20260801`` member call."""
 
     supported_actions = (
-        "screenshot", "left_click", "right_click", "middle_click", "double_click", "mouse_move",
+        "screenshot", "left_click", "right_click", "middle_click", "double_click", "triple_click", "mouse_move",
         "left_click_drag", "scroll", "type", "key",
     )
     disabled_actions = (
-        "zoom", "triple_click",
+        "zoom",
         "left_mouse_down", "left_mouse_up", "cursor_position", "hold_key", "wait",
     )
 
@@ -1073,7 +1073,7 @@ class AnthropicComputerAdapter(_MacControlComputerAdapter):
             x, y = _point(raw.get("coordinate"))
             self._check_point(x, y)
             return "move", {"x": x, "y": y}
-        if name in {"left_click", "right_click", "middle_click", "double_click"}:
+        if name in {"left_click", "right_click", "middle_click", "double_click", "triple_click"}:
             _reject_extra_keys(raw, {"coordinate", "text"}, name)
             modifiers = _parse_anthropic_mouse_modifiers(raw.get("text"), name)
             if name == "right_click" and modifiers:
@@ -1085,6 +1085,7 @@ class AnthropicComputerAdapter(_MacControlComputerAdapter):
                 "right_click": "right_click",
                 "middle_click": "middle_click",
                 "double_click": "double_click",
+                "triple_click": "triple_click",
             }[name]
             parameters = {"x": x, "y": y}
             if modifiers:

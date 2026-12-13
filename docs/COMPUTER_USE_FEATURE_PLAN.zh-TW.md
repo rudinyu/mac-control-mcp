@@ -277,6 +277,8 @@
 
 **本次 Anthropic mouse-move 增量（0.73.0／build 98）：**同步與 async `AnthropicComputerAdapter` 將 `computer_toolset_20260801` 的 `mouse_move` 從 disabled configs 移至 supported members，只接受必填 `coordinate: [x,y]` 兩個 exact integer，並以最新截圖 bounds 驗證後映射到一次 MacControl `move`。缺少／錯形／bool／浮點／越界座標及額外欄位（含 modifiers）在 MCP dispatch 前拒絕；沿用單一 action、一次性 screenshot token、既有 `move` timeline enum、unknown delivery evidence，且不重試。離線 fake tests 涵蓋 sync／async mapping、截圖 evidence、timeline 和零派送拒絕；沒有呼叫 provider API 或操作 GUI。Anthropic 使用完整顯示器座標，而此 adapter 仍只操作指定 App 視窗；此切片不代表實機 hover 接收驗收或第 19 項完成。
 
+**本次 Anthropic triple-click 增量（0.74.0／build 99）：**`mac_computer_use` 新增截圖綁定的 `triple_click`，只接受明確整數像素 `x`／`y`、最新截圖範圍內座標和既有 modifiers；以三組左鍵 down/up 事件送出，click state 依序為 1、2、3。Anthropic `computer_toolset_20260801` 的 `triple_click` 從 disabled members 移至支援，沿用明確座標與 `shift`／`ctrl`／`alt`／`super` chord（`super` 映射 `cmd`）；sync／async 每次只派送一個 MacControl action，消耗一次 screenshot token，不重試，事件證據仍為未驗證。`method=sky_click` 與 `hold_ms` 不支援 triple-click。Timeline enum 和 protocol schema 納入此固定 action。離線 fake／event-plan 測試涵蓋 sync／async 映射、錯誤輸入拒絕、click states、modifier flags 和隱私；沒有呼叫 provider API 或操作 GUI，因此不代表指定 App 的真實三連點驗收或第 19 項完成。
+
 ## 如何判定可以交付
 
 - MCP 欄位、舊客戶端相容性、視窗幾何、錯誤語意及鎖定競態進入 [既有 CI](../scripts/ci.sh)。無 AX 的背景操作沿用 [AppKit fixture](../tests/BackgroundInputFixture.swift) 和 [桌面驗收入口](../tests/test_background_input_fixture.py)。原生桌面驗收由明確啟用的測試執行，並記錄所用的 macOS、App 版本與顯示器配置。

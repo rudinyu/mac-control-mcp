@@ -87,7 +87,7 @@ Chrome、Firefox 和 Safari 的網頁操作方式，請參閱[瀏覽器 DOM 控�
 
 若背景點擊需要明確指定另一條路徑，請先取得新的截圖，再於 `click` 或 `double_click` 傳入 `method: "sky_click"`。此路徑使用 `mac_computer_use` 自己的一次性截圖 ID，並透過 SkyLight 指向截圖中的確切 PID 和視窗；它不會查詢點擊位置的 AX 元素，也不會移動實體游標。必須使用 `background: true`、已知且未變更的前景 App，並具備輔助使用、事件傳送權限及所需的執行時 SPI。系統驗證程序和目前已啟用的 Secure Event Input 會在送出前拒絕操作；點擊後也會再次檢查 Secure Event Input。如果點擊本身啟用了該功能，點擊可能已經送出，結果會標為未知。此路徑不查詢控制項的 AX 密碼屬性，因此無法辨識所有第三方密碼欄位；欄位若沒有啟用 Secure Event Input，可能與一般控制項無法區分。請勿把螢幕座標點擊當成密碼欄位辨識。對於你已確認類型的控制項，這條視覺路徑仍可作為不依賴 AX 的操作方式。這與 `mac_mouse` 的 `method: "sky_click"` 是不同路徑，兩者的截圖 ID 不能互換。事件送出不代表 App 已處理；請先查看回傳的新畫面。
 
-截圖綁定的 `click` 和 `double_click` 可傳入 `modifiers`，內容為 `cmd`、`shift`、`alt`、`ctrl` 中不重複的項目；每個 mouse-down 和 mouse-up 都套用相同旗標。`right_click` 也接受這份清單，並將相同旗標套用於 `rightMouseDown` 與 `rightMouseUp`。`middle_click` 也接受這份清單，並將旗標套用於中心按鈕的按下與放開事件。`drag` 接受這份清單，並將相同旗標套用於 mouse-down、每個插值拖曳事件、mouse-up 和取消時的 best-effort 放開事件，背景視窗編號與可見桌面模式皆相同。`scroll` 也接受這份清單，並在背景視窗編號及可見桌面路徑的單一事件上套用相同旗標。其他動作不接受滑鼠修飾鍵。`method: "sky_click"` 只支援左鍵 `click` 和 `double_click`，不支援右鍵或中鍵；非空修飾鍵會在送出前拒絕。原有的一次性截圖 ID 與事件僅代表已送出的證據規則不變。
+截圖綁定的 `click`、`double_click` 和 `triple_click` 可傳入 `modifiers`，內容為 `cmd`、`shift`、`alt`、`ctrl` 中不重複的項目；每個 mouse-down 和 mouse-up 都套用相同旗標。`triple_click` 會送出三組左鍵按下／放開事件，click state 依序為 1、2、3。`right_click` 也接受這份清單，並將相同旗標套用於 `rightMouseDown` 與 `rightMouseUp`。`middle_click` 也接受這份清單，並將旗標套用於中心按鈕的按下與放開事件。`drag` 接受這份清單，並將相同旗標套用於 mouse-down、每個插值拖曳事件、mouse-up 和取消時的 best-effort 放開事件，背景視窗編號與可見桌面模式皆相同。`scroll` 也接受這份清單，並在背景視窗編號及可見桌面路徑的單一事件上套用相同旗標。其他動作不接受滑鼠修飾鍵。`method: "sky_click"` 只支援左鍵 `click` 和 `double_click`，不支援右鍵、中鍵或三連點；非空修飾鍵會在送出前拒絕。原有的一次性截圖 ID 與事件僅代表已送出的證據規則不變。
 
 ```json
 {"app":"TextEdit","action":"right_click","screenshot_id":"mac_computer_use回傳的新ID","x":120,"y":80,"modifiers":["ctrl"]}
@@ -95,6 +95,10 @@ Chrome、Firefox 和 Safari 的網頁操作方式，請參閱[瀏覽器 DOM 控�
 
 ```json
 {"app":"TextEdit","action":"middle_click","screenshot_id":"mac_computer_use回傳的新ID","x":120,"y":80,"modifiers":["shift"]}
+```
+
+```json
+{"app":"TextEdit","action":"triple_click","screenshot_id":"mac_computer_use回傳的新ID","x":120,"y":80,"modifiers":["shift"]}
 ```
 
 ```json
@@ -129,7 +133,7 @@ Chrome、Firefox 和 Safari 的網頁操作方式，請參閱[瀏覽器 DOM 控�
 {"app":"TextEdit","action":"click","screenshot_id":"mac_computer_use回傳的新ID","x":120,"y":80,"method":"sky_click","background":true}
 ```
 
-支援的動作有 `screenshot`、`click`、`double_click`、`right_click`、`middle_click`、`move`、`drag`、`scroll`、`type` 和 `key`。預設在背景操作。若 macOS 只保留縮圖，或 App 忽略背景輸入，任務允許接管可見桌面時，可用 `background: false` 重新截圖，讓目標 App 切到前景。後續輸入沿用同一模式。
+支援的動作有 `screenshot`、`click`、`double_click`、`triple_click`、`right_click`、`middle_click`、`move`、`drag`、`scroll`、`type` 和 `key`。預設在背景操作。若 macOS 只保留縮圖，或 App 忽略背景輸入，任務允許接管可見桌面時，可用 `background: false` 重新截圖，讓目標 App 切到前景。後續輸入沿用同一模式。
 
 若要嘗試讓被遮住的背景視窗繼續呈現，可在 `action: "screenshot"` 並設 `background: true` 時傳入 `keep_alive_when_occluded: true`；預設為 `false`。只有初始截圖通過一般驗證、符合原生尺寸，且能證明視窗有一部分可見時才會啟用。結果會回報 `occlusion_keep_alive.status`（`enabled`、`already_enabled`、`not_armed`、`unavailable` 或 `failed`），也可能附上原因。這是實驗性的盡力功能，使用執行時載入的 SkyLight SPI，不保證不同 App 或其他 Space 都能持續呈現。輔助程式結束時的清理、重新啟動時的復原，以及視窗關閉時都會嘗試還原原本設定；若共用鎖仍由另一個輔助程式持有，或無法確認程序或視窗身分，復原會保留記錄並等待重試，且不會阻塞目前持鎖的輔助程式。若 App 程序仍在執行，但 WindowServer 查詢未回傳已關閉視窗的可用資料，清理會繼續等待；只關閉視窗不一定能清除記錄，需等查詢恢復或程序結束。原本設定會在 SkyLight 設定變更後立即寫入復原記錄，因此輔助程式若剛好在兩者之間突然結束，通知可能維持停用且沒有復原記錄。此 SPI 無法將設定變更和記錄寫入合併為單一交易。
 
