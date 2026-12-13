@@ -87,6 +87,15 @@ swiftc -module-cache-path "$cache" -parse-as-library \
 swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/MacControl/Failure.swift" "$project_dir/Sources/Shared/JSON.swift" \
   "$project_dir/Sources/Shared/Cancellation.swift" \
+  "$project_dir/Sources/MacControl/VisualStability.swift" \
+  "$project_dir/Sources/MacControl/ComputerUseWaitDeadline.swift" \
+  "$project_dir/Sources/MacControl/VisualRegionPixelAdapter.swift" \
+  "$project_dir/Sources/MacControl/ExpectedTextRegion.swift" \
+  "$project_dir/tests/ExpectedTextRegionTests.swift" \
+  -o "$project_dir/.build/expected-text-region-tests"
+swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/Sources/MacControl/Failure.swift" "$project_dir/Sources/Shared/JSON.swift" \
+  "$project_dir/Sources/Shared/Cancellation.swift" \
   "$project_dir/Sources/MacControl/SharedLock.swift" \
   "$project_dir/Sources/MacControl/ComputerUseWaitDeadline.swift" \
   "$project_dir/tests/ComputerUseWaitTokenCommitTests.swift" \
@@ -141,6 +150,7 @@ swiftc -module-cache-path "$cache" -parse-as-library \
 "$project_dir/.build/computer-use-post-action-wait-tests"
 "$project_dir/.build/visual-stability-tests"
 "$project_dir/.build/visual-region-pixel-adapter-tests"
+"$project_dir/.build/expected-text-region-tests"
 "$project_dir/.build/computer-use-wait-token-commit-tests"
 "$project_dir/.build/window-occlusion-keep-alive-tests"
 "$project_dir/.build/computer-use-observation-tests"

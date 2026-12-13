@@ -403,6 +403,7 @@ private struct ComputerUseRegionWaitRequest {
     let stableForMilliseconds: Int
     let timeoutMilliseconds: Int
     let requiresChange: Bool
+    let normalizedExpectedText: String?
 }
 
 private struct ComputerUseRegionWaitContext {
@@ -414,6 +415,7 @@ private struct ComputerUseRegionWaitContext {
 private struct ComputerUseRegionSample {
     let frame: ComputerUseScreen.Frame
     let fingerprint: String
+    let expectedTextObserved: Bool?
     let capturedAtNanoseconds: UInt64
     let foregroundBefore: NSRunningApplication
 }
@@ -1455,7 +1457,7 @@ private final class MacControlServer: MCPServer {
             ],
             [
                 "name": "mac_computer_use",
-                "description": "Capture an app window. Inputs consume the latest one-use screenshot_id and return a fresh image. wait_region consumes it and waits for pixel-only region stability (no OCR/AX); late WindowServer calls fail without a new ID. background:true preserves foreground/cursor; background:false opts into visible input and must match each action. full_resolution uses native pixels. method=sky_click (click/double_click only) targets this token's window via SkyLight without AX hit-testing/cursor movement; requires background:true, uses IDs separate from mac_mouse. Auth apps and Secure Event Input are blocked; password fields may be unidentifiable. Requires Screen Recording, unlocked session and Screen Curtain off; input needs Accessibility/event access. Posting is unverified; inspect before retry.",
+                "description": "Capture window. Input consumes latest one-use screenshot_id and returns a new image. wait_region may match expected_text using local Vision on the region crop; it returns a boolean, never OCR text. Failed waits issue no new ID. background:true preserves foreground/cursor; background:false sends visible input and must match each action. full_resolution uses native pixels. sky_click (click/double_click only) targets this token's window via SkyLight without AX hit-testing or cursor movement; requires background:true; its IDs are separate from mac_mouse. Auth apps and Secure Event Input are blocked; password fields may be unidentified. Requires Screen Recording, unlocked session and Screen Curtain off; input needs Accessibility/event access. Posting is unverified; inspect before retry.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
@@ -1483,7 +1485,10 @@ private final class MacControlServer: MCPServer {
                             "x": ["type": "integer", "minimum": 0], "y": ["type": "integer", "minimum": 0],
                             "width": ["type": "integer", "minimum": 1], "height": ["type": "integer", "minimum": 1]
                         ], "required": ["x", "y", "width", "height"], "additionalProperties": false,
-                                   "description": "For wait_region only: top-left pixel rectangle within the immediately preceding screenshot. Stability compares pixels only; it does not recognize text."],
+                                   "description": "For wait_region only: top-left pixel rectangle within the immediately preceding screenshot. Pixel stability and optional expected_text checks are restricted to these pixels."],
+                        "expected_text": ["type": "string", "minLength": 1,
+                                          "maxLength": ExpectedTextRegion.maximumExpectedTextLength,
+                                          "description": "For wait_region only: optional substring to detect with local Apple Vision OCR inside region. Matching is case- and diacritic-insensitive with Unicode compatibility and whitespace normalization. Blank text is rejected. The recognized text is never returned or sent to a remote service."],
                         "stable_for_ms": ["type": "integer", "minimum": 100, "maximum": 5000, "default": 500,
                                           "description": "For wait_region only: required duration of unchanged region pixels. Default 500."],
                         "require_change": ["type": "boolean", "default": false,
@@ -1536,6 +1541,7 @@ private final class MacControlServer: MCPServer {
                         "status": ["type": "string", "enum": ["stable"]], "pixels_changed": boolean,
                         "stable_observation_count": integer, "observation_count": integer
                     ], "required": ["status", "pixels_changed", "stable_observation_count", "observation_count"]],
+                    "expected_text_observed": ["type": "boolean", "description": "Present only when expected_text was requested; true means local Vision matched text inside the requested region after the pixels were stable. OCR text is not returned."],
                     "capture_reason": optionalString,
                     "capture_details": ["type": "object", "properties": [
                         "candidates": ["type": "array", "items": ["type": "object", "properties": [
@@ -1623,7 +1629,7 @@ private final class MacControlServer: MCPServer {
             if let regionWaitContext {
                 do {
                     guard try computerUseWaitRegionLock(deadline: regionWaitContext.deadline) else {
-                        throw ToolFailure("The region pixel stability wait expired while waiting for the shared input lock; no screenshot token was issued.", .timeout)
+                        throw ToolFailure("The region wait expired while waiting for the shared input lock; no screenshot token was issued.", .timeout)
                     }
                 } catch let cancellationError as CancelledError {
                     computerUseWaitRegionExpireQueuedToken(arguments: args)
@@ -1992,7 +1998,7 @@ private final class MacControlServer: MCPServer {
         switch action {
         case "wait_region":
             return ["app", "action", "screenshot_id", "background", "window_id", "full_resolution", "pid",
-                    "region", "stable_for_ms", "timeout_ms", "require_change"]
+                    "region", "stable_for_ms", "timeout_ms", "require_change", "expected_text"]
         case "click", "double_click": return common.union(["x", "y", "method", "modifiers"])
         case "right_click", "move": return common.union(["x", "y"])
         case "drag": return common.union(["x", "y", "to_x", "to_y"])
@@ -2878,13 +2884,16 @@ private final class MacControlServer: MCPServer {
         let stableForNanoseconds = UInt64(request.stableForMilliseconds) * 1_000_000
         let policy = VisualRegionStabilityPolicy(
             stableForNanoseconds: stableForNanoseconds,
-            noProgressAfterNanoseconds: request.requiresChange
-                ? timeoutNanoseconds : min(3_000_000_000, timeoutNanoseconds),
+            noProgressAfterNanoseconds: ExpectedTextRegion.noProgressAfterNanoseconds(
+                timeoutNanoseconds: timeoutNanoseconds,
+                requiresChange: request.requiresChange,
+                expectedText: request.normalizedExpectedText),
             timeoutAfterNanoseconds: timeoutNanoseconds,
             maximumObservationAgeNanoseconds: min(2_000_000_000, timeoutNanoseconds),
             minimumStableObservations: 2,
             minimumNoProgressObservations: 3,
-            maximumObservations: 120)
+            maximumObservations: ExpectedTextRegion.maximumObservationCount(
+                timeoutNanoseconds: timeoutNanoseconds))
         var engine = VisualRegionStabilityEngine(expectedScope: scope, policy: policy,
                                                  startedAtNanoseconds: startedAt,
                                                  requiresPixelChange: request.requiresChange,
@@ -2916,8 +2925,21 @@ private final class MacControlServer: MCPServer {
                     width: request.width, height: request.height) else {
                     throw ToolFailure("The requested region could not be fingerprinted within the pixel bound.", .unsupported)
                 }
-                try deadline.check(message: "The region pixel stability wait reached its bounded timeout; no screenshot token was issued.")
+                let expectedTextObserved: Bool?
+                if let expectedText = request.normalizedExpectedText {
+                    do {
+                        expectedTextObserved = try ExpectedTextRegion.visionTextObserved(
+                            normalizedExpectedText: expectedText, in: frame.image,
+                            x: request.x, y: request.y, width: request.width, height: request.height)
+                    } catch {
+                        throw ToolFailure("Local Vision recognition failed inside the requested region; no screenshot token was issued.", .unsupported)
+                    }
+                } else {
+                    expectedTextObserved = nil
+                }
+                try deadline.check(message: "The bounded region wait expired; no screenshot token was issued.")
                 return ComputerUseRegionSample(frame: frame, fingerprint: fingerprint,
+                                               expectedTextObserved: expectedTextObserved,
                                                capturedAtNanoseconds: capturedAt,
                                                foregroundBefore: foregroundBefore)
             }
@@ -2927,7 +2949,9 @@ private final class MacControlServer: MCPServer {
                                                       metadataFingerprint: metadataFingerprint,
                                                       isComplete: true,
                                                       capturedAtNanoseconds: sample.capturedAtNanoseconds)
-            let decision = engine.observe(observation, conditionSatisfied: true,
+            let conditionSatisfied = request.normalizedExpectedText == nil
+                || sample.expectedTextObserved == true
+            let decision = engine.observe(observation, conditionSatisfied: conditionSatisfied,
                                           nowNanoseconds: DispatchTime.now().uptimeNanoseconds)
             finalSample = sample
             finalDecision = decision
@@ -2938,14 +2962,16 @@ private final class MacControlServer: MCPServer {
                 try computerUseWaitRegionPause(deadline: deadline, cancellation: requestCancellation)
                 continue
             case let .stopped(reason):
-                throw computerUseWaitRegionFailure(reason)
+                throw computerUseWaitRegionFailure(reason,
+                                                   expectedTextRequested: request.normalizedExpectedText != nil)
             }
             break
         }
 
         guard let firstSample, let finalSample, let finalDecision,
               case .stable = finalDecision.status else {
-            throw ToolFailure("The requested region did not reach a stable pixel state.", .timeout)
+            throw ToolFailure(ExpectedTextRegion.timeoutMessage(
+                expectedTextRequested: request.normalizedExpectedText != nil), .timeout)
         }
         let stability: [String: Any] = [
             "status": "stable",
@@ -2953,7 +2979,16 @@ private final class MacControlServer: MCPServer {
             "stable_observation_count": finalDecision.stableObservationCount,
             "observation_count": finalDecision.observationCount
         ]
-        let message = "The selected region's pixels stayed unchanged through \(finalDecision.observationCount) complete observations. This checks pixels only; it does not confirm text or the effect of an earlier action."
+        let message: String
+        if request.normalizedExpectedText == nil {
+            message = "The selected region's pixels stayed unchanged through \(finalDecision.observationCount) complete observations. This checks pixels only; it does not confirm text or the effect of an earlier action."
+        } else {
+            message = "Local Vision detected the requested text inside the selected region, and its pixels stayed unchanged through \(finalDecision.observationCount) complete observations. OCR text is not returned; this does not confirm the effect of an earlier action."
+        }
+        var additionalFields: [String: Any] = ["region_stability": stability]
+        if request.normalizedExpectedText != nil {
+            additionalFields["expected_text_observed"] = true
+        }
         let finalization = try computerUseWaitRegionRunBounded(deadline: deadline,
                                                                cancellation: requestCancellation) {
             _ = try self.computerUseWaitRegionValidate(expected: surface,
@@ -2978,10 +3013,10 @@ private final class MacControlServer: MCPServer {
                 frame: finalSample.frame, keyboardReady: false, eventPosted: false,
                 before: firstSample.foregroundBefore, after: foregroundAfter,
                 message: message, preEncodedJPEG: jpeg,
-                additionalFields: ["region_stability": stability],
+                additionalFields: additionalFields,
                 validateBeforeScreenshotToken: {
                     try requestCancellation.check()
-                    try deadline.check(message: "The region pixel stability wait reached its bounded timeout; no screenshot token was issued.")
+                    try deadline.check(message: "The bounded region wait expired; no screenshot token was issued.")
                 },
                 preparedScreenshotID: screenshotID, registerScreenshotSession: false)
             // Payload JSON and image Base64 can take time. Reconfirm the same window, foreground,
@@ -2992,14 +3027,14 @@ private final class MacControlServer: MCPServer {
                                                        size: expectedSize, target: target,
                                                        deadline: deadline,
                                                        cancellation: requestCancellation)
-            try deadline.check(message: "The region pixel stability wait reached its bounded timeout; no screenshot token was issued.")
+            try deadline.check(message: "The bounded region wait expired; no screenshot token was issued.")
             return ComputerUseRegionFinalization(screenshotID: screenshotID,
                                                  frame: finalSample.frame,
                                                  response: response)
         }
         try ComputerUseWaitTokenCommit.perform(validate: {
             try requestCancellation.check()
-            try deadline.check(message: "The region pixel stability wait reached its bounded timeout; no screenshot token was issued.")
+            try deadline.check(message: "The bounded region wait expired; no screenshot token was issued.")
         }, issue: {
             self.computerUseSession = ComputerUseSession(screenshotID: finalization.screenshotID,
                                                         appQuery: appQuery,
@@ -3059,7 +3094,7 @@ private final class MacControlServer: MCPServer {
     private func computerUseWaitRegionCheckDeadline(_ deadline: ComputerUseWaitDeadline,
                                                     cancellation: Cancellation) throws {
         try cancellation.check()
-        try deadline.check(message: "The region pixel stability wait reached its bounded timeout; no screenshot token was issued.")
+        try deadline.check(message: "The bounded region wait expired; no screenshot token was issued.")
     }
 
     private func computerUseWaitRegionPause(deadline: ComputerUseWaitDeadline,
@@ -3068,10 +3103,10 @@ private final class MacControlServer: MCPServer {
                                  deadline.remainingNanoseconds() ?? 0)
         while remainingPause > 0 {
             try cancellation.check()
-            let interval = min(10_000_000, remainingPause)
+            let interval = min(ExpectedTextRegion.observationPauseSliceNanoseconds, remainingPause)
             usleep(useconds_t(max(1, interval / 1_000)))
             remainingPause -= interval
-            try deadline.check(message: "The region pixel stability wait reached its bounded timeout; no screenshot token was issued.")
+            try deadline.check(message: "The bounded region wait expired; no screenshot token was issued.")
         }
     }
 
@@ -3079,7 +3114,7 @@ private final class MacControlServer: MCPServer {
                                                     cancellation: Cancellation,
                                                     operation: @escaping () throws -> T) throws -> T {
         try cancellation.check()
-        try deadline.check(message: "The region pixel stability wait reached its bounded timeout; no screenshot token was issued.")
+        try deadline.check(message: "The bounded region wait expired; no screenshot token was issued.")
         let captureLock = SharedLock("computer-use-region-capture")
         guard try captureLock.tryLock() else {
             throw ToolFailure("A previous read-only region capture is still completing; this wait did not start another capture.", .busy)
@@ -3100,12 +3135,12 @@ private final class MacControlServer: MCPServer {
         while true {
             try cancellation.check()
             guard let remaining = deadline.remainingNanoseconds() else {
-                throw ToolFailure("The region pixel stability wait reached its bounded timeout; no screenshot token was issued.", .timeout)
+                throw ToolFailure("The bounded region wait expired; no screenshot token was issued.", .timeout)
             }
             let interval = min(UInt64(25_000_000), remaining)
             if done.wait(timeout: .now() + .nanoseconds(Int(interval))) == .success {
                 try cancellation.check()
-                try deadline.check(message: "The region pixel stability wait reached its bounded timeout; no screenshot token was issued.")
+                try deadline.check(message: "The bounded region wait expired; no screenshot token was issued.")
                 guard let result = box.result else {
                     throw ToolFailure("The isolated read-only region capture returned no result.", .internalError)
                 }
@@ -3114,10 +3149,12 @@ private final class MacControlServer: MCPServer {
         }
     }
 
-    private func computerUseWaitRegionFailure(_ reason: VisualRegionStopReason) -> ToolFailure {
+    private func computerUseWaitRegionFailure(_ reason: VisualRegionStopReason,
+                                              expectedTextRequested: Bool) -> ToolFailure {
         switch reason {
         case .timedOut, .noProgress, .cycleDetected, .observationLimit:
-            return ToolFailure("The region pixels did not reach a stable state before the bounded wait stopped; no screenshot token was issued.", .timeout)
+            return ToolFailure(ExpectedTextRegion.timeoutMessage(
+                expectedTextRequested: expectedTextRequested), .timeout)
         case .scopeChanged, .snapshotExpired:
             return ToolFailure("The selected window or region scope changed during the wait; capture it again before another action.", .staleScreenshot)
         case .invalidPolicy, .invalidScope, .incompleteObservation, .invalidFingerprint, .invalidTime:
@@ -3489,6 +3526,19 @@ private final class MacControlServer: MCPServer {
     }
 
     private func computerUseRegionWaitRequest(_ args: [String: Any]) throws -> ComputerUseRegionWaitRequest {
+        let normalizedExpectedText: String?
+        if let rawExpectedText = args["expected_text"] {
+            guard let expectedText = rawExpectedText as? String else {
+                throw ToolFailure("expected_text must be a string.")
+            }
+            do {
+                normalizedExpectedText = try ExpectedTextRegion.validatedExpectedText(expectedText)
+            } catch let error as ExpectedTextRegionError {
+                throw ToolFailure(error.localizedDescription)
+            }
+        } else {
+            normalizedExpectedText = nil
+        }
         guard let region = args["region"] as? [String: Any] else {
             throw ToolFailure("region is required and must contain integer x, y, width, and height pixel values.")
         }
@@ -3519,7 +3569,8 @@ private final class MacControlServer: MCPServer {
         return ComputerUseRegionWaitRequest(x: x, y: y, width: width, height: height,
                                             stableForMilliseconds: stableForMilliseconds,
                                             timeoutMilliseconds: timeoutMilliseconds,
-                                            requiresChange: requiresChange)
+                                            requiresChange: requiresChange,
+                                            normalizedExpectedText: normalizedExpectedText)
     }
 
     private func computerUseRequiredInteger(_ raw: Any?, name: String) throws -> Int {
