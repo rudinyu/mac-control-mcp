@@ -189,6 +189,8 @@
 
 **本次增量**只提供標準函式庫 Python 配接核心、呼叫端注入的同 session MCP transport、fake transport 離線測試與 [使用限制](COMPUTER_CLIENT.zh-TW.md)。每次只派送一個 action；Claude 批次整批拒絕並作廢舊圖；截圖 token 在輸入前消耗，錯誤／timeout 不重試。Claude toolset 停用不支援的 member，且只接受 MacControl 回傳視窗圖尺寸上限內的圖片，不縮圖或改座標。這個增量不實作第 15 項的連線管理、provider SDK／模型 API loop、全桌面顯示或真實 App 驗收；Claude schema 的全顯示器座標語意與 MacControl 單一視窗能力仍有限制，因此第 19 項尚未完成全部驗收。
 
+**修飾鍵增量**在既有無 SDK、呼叫端注入 MCP transport 的核心上加入單 action modifier 對應。OpenAI Responses 的左鍵 `click` 與 `double_click` 可選 `keys`，只接受 `ctrl`/`control`、`shift`、`alt`/`option`、`meta`/`cmd`/`command`（大小寫不拘），並轉為 Mac `cmd`、`shift`、`alt`、`ctrl`；帶修飾鍵的右鍵 click、scroll 及其他非 click action 拒絕。Anthropic `computer_toolset_20260801` 的 `left_click`、`double_click` 可選 `text` modifier chord，只支援 `shift`、`ctrl`、`alt`、`super`（`super`→`cmd`）；帶修飾鍵的 `right_click` 拒絕。省略或空 modifiers 維持無修飾鍵行為；重複、未知及普通鍵 chord 在 MCP dispatch 前拒絕。fake MCP 單測涵蓋映射和拒絕，不呼叫真實模型 API、不操作 GUI。模型 loop、SDK/runtime integration、真實 provider API 與實機視窗驗收仍未完成；本項仍限單一 App 視窗及文件列出的 action 子集。
+
 ## 如何判定可以交付
 
 - MCP 欄位、舊客戶端相容性、視窗幾何、錯誤語意及鎖定競態進入 [既有 CI](../scripts/ci.sh)。無 AX 的背景操作沿用 [AppKit fixture](../tests/BackgroundInputFixture.swift) 和 [桌面驗收入口](../tests/test_background_input_fixture.py)。原生桌面驗收由明確啟用的測試執行，並記錄所用的 macOS、App 版本與顯示器配置。

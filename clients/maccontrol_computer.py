@@ -75,6 +75,12 @@ _ANTHROPIC_MODIFIERS = {
     "COMMAND": "cmd",
     "SUPER": "cmd",
 }
+_ANTHROPIC_MOUSE_MODIFIERS = {
+    "SHIFT": "shift",
+    "CTRL": "ctrl",
+    "ALT": "alt",
+    "SUPER": "cmd",
+}
 
 
 class ToolsCallTransport(Protocol):
@@ -181,6 +187,41 @@ def _empty_modifiers(value: Any, action: str, *, shape: str) -> None:
     if shape == "array" and isinstance(value, list) and not value:
         return
     raise UnsupportedActionError(f"{action} modifier keys are not supported.")
+
+
+def _parse_modifier_array(value: Any, aliases: Mapping[str, str], action: str) -> list[str]:
+    if value is None:
+        return []
+    if not isinstance(value, list) or any(not isinstance(part, str) for part in value):
+        raise UnsupportedActionError(f"{action} keys must be an array of modifier names.")
+    modifiers: list[str] = []
+    for part in value:
+        modifier = aliases.get(part.strip().upper())
+        if modifier is None:
+            raise UnsupportedActionError(f"{action} keys may contain modifiers only.")
+        modifiers.append(modifier)
+    if len(modifiers) != len(set(modifiers)):
+        raise UnsupportedActionError(f"{action} keys must not repeat a modifier.")
+    return modifiers
+
+
+def _parse_anthropic_mouse_modifiers(value: Any, action: str) -> list[str]:
+    if value is None or value == "":
+        return []
+    if not isinstance(value, str):
+        raise UnsupportedActionError(f"{action} text must be a modifier chord string.")
+    parts = value.split("+")
+    if any(not part.strip() for part in parts):
+        raise UnsupportedActionError(f"{action} modifier chord has an empty component.")
+    modifiers: list[str] = []
+    for part in parts:
+        modifier = _ANTHROPIC_MOUSE_MODIFIERS.get(part.strip().upper())
+        if modifier is None:
+            raise UnsupportedActionError(f"{action} text may contain modifiers only.")
+        modifiers.append(modifier)
+    if len(modifiers) != len(set(modifiers)):
+        raise UnsupportedActionError(f"{action} modifier chord must not repeat a modifier.")
+    return modifiers
 
 
 def _key_name(value: str) -> str:
@@ -557,17 +598,25 @@ class OpenAIComputerAdapter(_MacControlComputerAdapter):
             return "screenshot", {}
         if action == "click":
             _reject_extra_keys(raw, {"type", "button", "x", "y", "keys"}, action)
-            _empty_modifiers(raw.get("keys"), action, shape="array")
+            modifiers = _parse_modifier_array(raw.get("keys"), _OPENAI_MODIFIERS, action)
             button = raw.get("button")
             if not isinstance(button, str) or button not in {"left", "right"}:
                 raise UnsupportedActionError(f"OpenAI click button {button!r} is not supported.")
+            if button == "right" and modifiers:
+                raise UnsupportedActionError("OpenAI right-click does not support modifier keys.")
             x, y = self._openai_point(raw)
-            return ("click" if button == "left" else "right_click"), {"x": x, "y": y}
+            parameters = {"x": x, "y": y}
+            if modifiers:
+                parameters["modifiers"] = modifiers
+            return ("click" if button == "left" else "right_click"), parameters
         if action == "double_click":
             _reject_extra_keys(raw, {"type", "x", "y", "keys"}, action)
-            _empty_modifiers(raw.get("keys"), action, shape="array")
+            modifiers = _parse_modifier_array(raw.get("keys"), _OPENAI_MODIFIERS, action)
             x, y = self._openai_point(raw)
-            return "double_click", {"x": x, "y": y}
+            parameters = {"x": x, "y": y}
+            if modifiers:
+                parameters["modifiers"] = modifiers
+            return "double_click", parameters
         if action == "scroll":
             _reject_extra_keys(raw, {"type", "x", "y", "scroll_x", "scroll_y", "keys"}, action)
             _empty_modifiers(raw.get("keys"), action, shape="array")
@@ -772,11 +821,16 @@ class AnthropicComputerAdapter(_MacControlComputerAdapter):
             return "screenshot", {}
         if name in {"left_click", "right_click", "double_click"}:
             _reject_extra_keys(raw, {"coordinate", "text"}, name)
-            _empty_modifiers(raw.get("text"), name, shape="string")
+            modifiers = _parse_anthropic_mouse_modifiers(raw.get("text"), name)
+            if name == "right_click" and modifiers:
+                raise UnsupportedActionError("Anthropic right_click does not support modifier keys.")
             x, y = _point(raw.get("coordinate"))
             self._check_point(x, y)
             action = {"left_click": "click", "right_click": "right_click", "double_click": "double_click"}[name]
-            return action, {"x": x, "y": y}
+            parameters = {"x": x, "y": y}
+            if modifiers:
+                parameters["modifiers"] = modifiers
+            return action, parameters
         if name == "scroll":
             _reject_extra_keys(raw, {"scroll_direction", "scroll_amount", "coordinate", "text"}, name)
             _empty_modifiers(raw.get("text"), name, shape="string")
