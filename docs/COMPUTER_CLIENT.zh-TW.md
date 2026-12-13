@@ -74,12 +74,13 @@ Anthropic 使用 `await adapter.handle_response(message)`。兩個 async adapter
 | OpenAI Responses | `type`、`keypress` | `type` 為 1–2,000 字元；`keypress` 限一個 MacControl 支援的字元或命名鍵，可含唯一的 `cmd`、`shift`、`alt`、`ctrl` 對應修飾鍵。 |
 | Anthropic `computer_toolset_20260801` | `screenshot` | 回傳匹配 `tool_use_id`、`toolset_name: "computer"` 的 `tool_result`，附 JPEG image block。文字明示圖片只涵蓋所選 App 視窗，座標原點在圖片左上。 |
 | Anthropic `computer_toolset_20260801` | `left_click`、`right_click`、`double_click` | 必須提供明確整數 `coordinate`。`left_click`、`double_click` 可選 `text` chord，僅支援 `shift`、`ctrl`、`alt`、`super`，其中 `super` 映射為 Mac `cmd`；右鍵 click 不接受非空 chord。 |
+| Anthropic `computer_toolset_20260801` | `left_click_drag` | 必須提供 `start_coordinate` 與 `coordinate` 兩個截圖像素整數點，可選 `text` chord（僅支援 `shift`、`ctrl`、`alt`、`super`，`super` 映射為 Mac `cmd`）；起點映射 MacControl drag 的 `x`／`y`，終點映射 `to_x`／`to_y`。兩點都必須落在目前截圖範圍內。 |
 | Anthropic `computer_toolset_20260801` | `scroll` | 必須提供座標、方向與 1–20 的整數 `scroll_amount`；不支援省略座標或修飾鍵。 |
 | Anthropic `computer_toolset_20260801` | `type`、`key` | `type` 為 1–2,000 字元；`key` 僅支援一個 key/chord、`repeat` 必須為 1。 |
 
-Claude toolset 的 10 個不支援 member（`zoom`、`middle_click`、`triple_click`、`left_click_drag`、`mouse_move`、`left_mouse_down`、`left_mouse_up`、`cursor_position`、`hold_key`、`wait`）會由 `toolset_definition()` 以每 member `{"enabled": false}` 明確停用。未知成員、縮放圖、浮點／其他座標格式、未知／重複／非修飾鍵 chord、右鍵或捲動 modifiers、缺少／格式錯誤／非空的 OpenAI `pending_safety_checks`、不完整 provider call 和多 action 批次都在 MCP dispatch 前拒絕。OpenAI `keys` 與 Anthropic `text` 若省略或為空，維持不加 modifier 的既有行為。
+Claude toolset 的 9 個不支援 member（`zoom`、`middle_click`、`triple_click`、`mouse_move`、`left_mouse_down`、`left_mouse_up`、`cursor_position`、`hold_key`、`wait`）會由 `toolset_definition()` 以每 member `{"enabled": false}` 明確停用。未知成員、縮放圖、浮點／其他座標格式、未知／重複／非修飾鍵 chord、右鍵或捲動 modifiers、缺少／格式錯誤／非空的 OpenAI `pending_safety_checks`、不完整 provider call 和多 action 批次都在 MCP dispatch 前拒絕。OpenAI `keys` 與 Anthropic `text` 若省略或為空，維持不加 modifier 的既有行為。
 
-OpenAI action 的完整 schema 仍允許 `drag`、`move`、`wait`、其他 click buttons，以及 click 以外動作的 modifier keys；此 adapter 不實作這些操作。Anthropic 工具規格描述完整顯示器，而 MacControl adapter 僅能提供並操作一個指定 App 視窗，不能視為完整 Anthropic 桌面環境。
+OpenAI action 的完整 schema 仍允許 `drag`、`move`、`wait`、其他 click buttons，以及 click 以外動作的 modifier keys；此 adapter 不實作這些操作。OpenAI drag 的路徑 schema 與 Anthropic 的起點／終點座標 pair 不同，這個增量只支援 Anthropic `left_click_drag`。Anthropic 工具規格描述完整顯示器，而 MacControl adapter 僅能提供並操作一個指定 App 視窗，不能視為完整 Anthropic 桌面環境。
 
 ## 錯誤處理
 

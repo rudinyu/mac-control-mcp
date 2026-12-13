@@ -866,9 +866,12 @@ class AsyncOpenAIComputerAdapter(OpenAIComputerAdapter):
 class AnthropicComputerAdapter(_MacControlComputerAdapter):
     """Translate one Anthropic ``computer_toolset_20260801`` member call."""
 
-    supported_actions = ("screenshot", "left_click", "right_click", "double_click", "scroll", "type", "key")
+    supported_actions = (
+        "screenshot", "left_click", "right_click", "double_click", "left_click_drag",
+        "scroll", "type", "key",
+    )
     disabled_actions = (
-        "zoom", "middle_click", "triple_click", "left_click_drag", "mouse_move",
+        "zoom", "middle_click", "triple_click", "mouse_move",
         "left_mouse_down", "left_mouse_up", "cursor_position", "hold_key", "wait",
     )
 
@@ -1021,6 +1024,22 @@ class AnthropicComputerAdapter(_MacControlComputerAdapter):
             if modifiers:
                 parameters["modifiers"] = modifiers
             return action, parameters
+        if name == "left_click_drag":
+            _reject_extra_keys(raw, {"start_coordinate", "coordinate", "text"}, name)
+            modifiers = _parse_anthropic_mouse_modifiers(raw.get("text"), name)
+            start_x, start_y = _point(raw.get("start_coordinate"), "start_coordinate")
+            end_x, end_y = _point(raw.get("coordinate"))
+            self._check_point(start_x, start_y)
+            self._check_point(end_x, end_y)
+            parameters = {
+                "x": start_x,
+                "y": start_y,
+                "to_x": end_x,
+                "to_y": end_y,
+            }
+            if modifiers:
+                parameters["modifiers"] = modifiers
+            return "drag", parameters
         if name == "scroll":
             _reject_extra_keys(raw, {"scroll_direction", "scroll_amount", "coordinate", "text"}, name)
             _empty_modifiers(raw.get("text"), name, shape="string")

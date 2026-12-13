@@ -263,6 +263,8 @@
 
 **修飾鍵增量**在既有無 SDK、呼叫端注入 MCP transport 的核心上加入單 action modifier 對應。OpenAI Responses 的左鍵 `click` 與 `double_click` 可選 `keys`，只接受 `ctrl`/`control`、`shift`、`alt`/`option`、`meta`/`cmd`/`command`（大小寫不拘），並轉為 Mac `cmd`、`shift`、`alt`、`ctrl`；帶修飾鍵的右鍵 click、scroll 及其他非 click action 拒絕。Anthropic `computer_toolset_20260801` 的 `left_click`、`double_click` 可選 `text` modifier chord，只支援 `shift`、`ctrl`、`alt`、`super`（`super`→`cmd`）；帶修飾鍵的 `right_click` 拒絕。省略或空 modifiers 維持無修飾鍵行為；重複、未知及普通鍵 chord 在 MCP dispatch 前拒絕。fake MCP 單測涵蓋映射和拒絕，不呼叫真實模型 API、不操作 GUI。模型 loop、SDK/runtime integration、真實 provider API 與實機視窗驗收仍未完成；本項仍限單一 App 視窗及文件列出的 action 子集。
 
+**本次 Anthropic drag 增量（0.67.0／build 92）：**SDK-free `AnthropicComputerAdapter` 與 async counterpart 新增 `left_click_drag`，並從 toolset 的 disabled config 移除；其餘複雜 member 維持停用。嚴格接受 `start_coordinate: [x,y]`、`coordinate: [x,y]` 兩個 exact integer 截圖像素點，拒絕缺漏／額外欄位、bool／浮點／錯形座標及超出最新截圖範圍的任一端點；可選 `text` 沿用既有 `shift`／`ctrl`／`alt`／`super` chord 驗證，`super` 映射 Mac `cmd`。每次仍只送一個 MacControl `drag`，使用最新 screenshot token，不重試且沿用既有 unknown outcome 與 timeline `drag` enum。OpenAI drag 的 path schema 不同，仍不支援。離線 fake transport sync／async 測試涵蓋參數映射、modifier、無效／重複輸入拒絕和零 MCP dispatch；沒有呼叫 provider API 或操作 GUI。完整顯示器與單一視窗座標差異及其他 provider loop／實機驗收仍未完成，本切片不代表第 19 項完整驗收。
+
 ## 如何判定可以交付
 
 - MCP 欄位、舊客戶端相容性、視窗幾何、錯誤語意及鎖定競態進入 [既有 CI](../scripts/ci.sh)。無 AX 的背景操作沿用 [AppKit fixture](../tests/BackgroundInputFixture.swift) 和 [桌面驗收入口](../tests/test_background_input_fixture.py)。原生桌面驗收由明確啟用的測試執行，並記錄所用的 macOS、App 版本與顯示器配置。
