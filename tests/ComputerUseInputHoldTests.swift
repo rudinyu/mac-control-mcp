@@ -162,6 +162,8 @@ struct ComputerUseInputHoldTests {
                                                        keyNames: ["a", "b"])
                      && ComputerUseKeyboardReadiness.next(after: "scroll", current: true),
                      "ordinary keys and non-invalidating actions preserve readiness")
+        precondition(!ComputerUseKeyboardReadiness.next(after: "middle_click", current: true),
+                     "middle click does not establish keyboard readiness")
         precondition(ComputerUseKeyboardReadiness.next(after: "click", current: false)
                      && !ComputerUseKeyboardReadiness.next(after: "drag", current: true),
                      "click establishes readiness while a drag clears it")

@@ -43,6 +43,13 @@ enum ComputerUseMouseModifiers {
         ]
     }
 
+    static func middleClickEventPlan(modifierFlags: CGEventFlags) -> [ComputerUseMouseEventPlan] {
+        [
+            ComputerUseMouseEventPlan(type: .otherMouseDown, modifierFlags: modifierFlags),
+            ComputerUseMouseEventPlan(type: .otherMouseUp, modifierFlags: modifierFlags),
+        ]
+    }
+
     static func scrollEventPlan(background: Bool, modifiers: [String]) -> ComputerUseScrollEventPlan? {
         guard let modifierFlags = flags(for: modifiers) else { return nil }
         return ComputerUseScrollEventPlan(

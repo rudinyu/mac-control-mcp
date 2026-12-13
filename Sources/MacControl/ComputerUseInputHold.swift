@@ -240,7 +240,7 @@ enum ComputerUseKeyboardReadiness {
         switch action {
         case "click", "double_click":
             return true
-        case "right_click", "drag":
+        case "right_click", "middle_click", "drag":
             return false
         case "key":
             return current && !keyNames.contains {

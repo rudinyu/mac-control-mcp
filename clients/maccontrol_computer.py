@@ -752,7 +752,7 @@ class OpenAIComputerAdapter(_MacControlComputerAdapter):
             _reject_extra_keys(raw, {"type", "button", "x", "y", "keys"}, action)
             modifiers = _parse_modifier_array(raw.get("keys"), _OPENAI_MODIFIERS, action)
             button = raw.get("button")
-            if not isinstance(button, str) or button not in {"left", "right"}:
+            if not isinstance(button, str) or button not in {"left", "right", "wheel"}:
                 raise UnsupportedActionError(f"OpenAI click button {button!r} is not supported.")
             if button == "right" and modifiers:
                 raise UnsupportedActionError("OpenAI right-click does not support modifier keys.")
@@ -760,7 +760,8 @@ class OpenAIComputerAdapter(_MacControlComputerAdapter):
             parameters = {"x": x, "y": y}
             if modifiers:
                 parameters["modifiers"] = modifiers
-            return ("click" if button == "left" else "right_click"), parameters
+            mapped_action = {"left": "click", "right": "right_click", "wheel": "middle_click"}[button]
+            return mapped_action, parameters
         if action == "double_click":
             _reject_extra_keys(raw, {"type", "x", "y", "keys"}, action)
             modifiers = _parse_modifier_array(raw.get("keys"), _OPENAI_MODIFIERS, action)
@@ -922,11 +923,11 @@ class AnthropicComputerAdapter(_MacControlComputerAdapter):
     """Translate one Anthropic ``computer_toolset_20260801`` member call."""
 
     supported_actions = (
-        "screenshot", "left_click", "right_click", "double_click", "left_click_drag",
+        "screenshot", "left_click", "right_click", "middle_click", "double_click", "left_click_drag",
         "scroll", "type", "key",
     )
     disabled_actions = (
-        "zoom", "middle_click", "triple_click", "mouse_move",
+        "zoom", "triple_click", "mouse_move",
         "left_mouse_down", "left_mouse_up", "cursor_position", "hold_key", "wait",
     )
 
@@ -1067,14 +1068,19 @@ class AnthropicComputerAdapter(_MacControlComputerAdapter):
         if name == "screenshot":
             _reject_extra_keys(raw, set(), name)
             return "screenshot", {}
-        if name in {"left_click", "right_click", "double_click"}:
+        if name in {"left_click", "right_click", "middle_click", "double_click"}:
             _reject_extra_keys(raw, {"coordinate", "text"}, name)
             modifiers = _parse_anthropic_mouse_modifiers(raw.get("text"), name)
             if name == "right_click" and modifiers:
                 raise UnsupportedActionError("Anthropic right_click does not support modifier keys.")
             x, y = _point(raw.get("coordinate"))
             self._check_point(x, y)
-            action = {"left_click": "click", "right_click": "right_click", "double_click": "double_click"}[name]
+            action = {
+                "left_click": "click",
+                "right_click": "right_click",
+                "middle_click": "middle_click",
+                "double_click": "double_click",
+            }[name]
             parameters = {"x": x, "y": y}
             if modifiers:
                 parameters["modifiers"] = modifiers

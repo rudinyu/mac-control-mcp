@@ -70,18 +70,18 @@ Anthropic 使用 `await adapter.handle_response(message)`。兩個 async adapter
 | --- | --- | --- |
 | OpenAI Responses | `screenshot` | 回傳 `computer_call_output`，含 `computer_screenshot` type 與 JPEG data URL；不附加未定義欄位。 |
 | OpenAI Responses | `wait` | 僅接受 `{type: "wait"}`。client 固定本機等待 2 秒，先作廢舊 screenshot token，再只呼叫一次 `mac_computer_use action=screenshot`；不送輸入。回傳新 `computer_call_output`，timeline 只記 transport 的 `screenshot`。 |
-| OpenAI Responses | `click`、`double_click` | 僅支援明確整數像素座標。左鍵 click 與 double click 可選 `keys` 修飾鍵陣列；接受 `ctrl`/`control`、`shift`、`alt`/`option`、`meta`/`cmd`/`command`（不分大小寫），分別映射到 Mac `ctrl`、`shift`、`alt`、`cmd`。只接受修飾鍵，不接受普通按鍵或重複別名。右鍵 click 不接受非空 `keys`。 |
+| OpenAI Responses | `click`（left/right/wheel）、`double_click` | 僅支援明確整數像素座標。左鍵 click、wheel/middle click 與 double click 可選 `keys` 修飾鍵陣列；接受 `ctrl`/`control`、`shift`、`alt`/`option`、`meta`/`cmd`/`command`（不分大小寫），分別映射到 Mac `ctrl`、`shift`、`alt`、`cmd`。wheel click 映射為 MacControl `middle_click`；只接受修飾鍵，不接受普通按鍵或重複別名。右鍵 click 不接受非空 `keys`。 |
 | OpenAI Responses | `drag` | `path` 必須含 2–34 個只有整數 `x`／`y` 的座標物件；第一點和最後一點作為起點／終點，中間最多 32 點映射 MacControl `path`，每點都需在最新截圖範圍內。可選 `keys` 只接受既有 OpenAI 修飾鍵 alias，並映射 MacControl `modifiers`。 |
 | OpenAI Responses | `move` | 必須提供截圖像素整數 `x`／`y` 並在最新截圖範圍內。`keys` 只接受省略、null 或空陣列；MacControl move 不支援修飾鍵。映射為一次背景 `mouseMoved` 動作。 |
 | OpenAI Responses | `scroll` | 需要 x/y、`scroll_x` 和 `scroll_y`；採官方 integration recipe 的 `max(1, abs(round(delta / 100)))`，ties-to-even，並反轉水平／垂直符號以符合 MacControl 的 positive-left/up 線數。可選 `keys` 僅接受 `ctrl`／`control`、`shift`、`alt`／`option`、`meta`／`cmd`／`command`，映射到 MacControl `modifiers`；省略、null 或空陣列不帶修飾鍵。 |
 | OpenAI Responses | `type`、`keypress` | `type` 為 1–2,000 字元；`keypress` 限一個 MacControl 支援的字元或命名鍵，可含唯一的 `cmd`、`shift`、`alt`、`ctrl` 對應修飾鍵。 |
 | Anthropic `computer_toolset_20260801` | `screenshot` | 回傳匹配 `tool_use_id`、`toolset_name: "computer"` 的 `tool_result`，附 JPEG image block。文字明示圖片只涵蓋所選 App 視窗，座標原點在圖片左上。 |
-| Anthropic `computer_toolset_20260801` | `left_click`、`right_click`、`double_click` | 必須提供明確整數 `coordinate`。`left_click`、`double_click` 可選 `text` chord，僅支援 `shift`、`ctrl`、`alt`、`super`，其中 `super` 映射為 Mac `cmd`；右鍵 click 不接受非空 chord。 |
+| Anthropic `computer_toolset_20260801` | `left_click`、`right_click`、`middle_click`、`double_click` | 必須提供明確整數 `coordinate`。`left_click`、`middle_click`、`double_click` 可選 `text` chord，僅支援 `shift`、`ctrl`、`alt`、`super`，其中 `super` 映射為 Mac `cmd`；右鍵 click 不接受非空 chord。`middle_click` 映射為 MacControl 截圖綁定的中心按鈕事件。 |
 | Anthropic `computer_toolset_20260801` | `left_click_drag` | 必須提供 `start_coordinate` 與 `coordinate` 兩個截圖像素整數點，可選 `text` chord（僅支援 `shift`、`ctrl`、`alt`、`super`，`super` 映射為 Mac `cmd`）；起點映射 MacControl drag 的 `x`／`y`，終點映射 `to_x`／`to_y`。兩點都必須落在目前截圖範圍內。 |
 | Anthropic `computer_toolset_20260801` | `scroll` | 必須提供座標、方向與 1–20 的整數 `scroll_amount`；不支援省略座標或修飾鍵。 |
 | Anthropic `computer_toolset_20260801` | `type`、`key` | `type` 為 1–2,000 字元；`key` 僅支援一個 key/chord、`repeat` 必須為 1。 |
 
-Claude toolset 的 9 個不支援 member（`zoom`、`middle_click`、`triple_click`、`mouse_move`、`left_mouse_down`、`left_mouse_up`、`cursor_position`、`hold_key`、`wait`）會由 `toolset_definition()` 以每 member `{"enabled": false}` 明確停用。未知成員、縮放圖、浮點／其他座標格式、未知／重複／非修飾鍵 chord、OpenAI 右鍵 click 或 Anthropic scroll modifiers、缺少／格式錯誤／非空的 OpenAI `pending_safety_checks`、不完整 provider call 和多 action 批次都在 MCP dispatch 前拒絕。OpenAI `keys` 與 Anthropic `text` 若省略或為空，維持不加 modifier 的既有行為。
+Claude toolset 的 8 個不支援 member（`zoom`、`triple_click`、`mouse_move`、`left_mouse_down`、`left_mouse_up`、`cursor_position`、`hold_key`、`wait`）會由 `toolset_definition()` 以每 member `{"enabled": false}` 明確停用。未知成員、縮放圖、浮點／其他座標格式、未知／重複／非修飾鍵 chord、OpenAI 不支援的 click button、OpenAI 右鍵 modifiers 或 Anthropic scroll modifiers、缺少／格式錯誤／非空的 OpenAI `pending_safety_checks`、不完整 provider call 和多 action 批次都在 MCP dispatch 前拒絕。OpenAI `keys` 與 Anthropic `text` 若省略或為空，維持不加 modifier 的既有行為。
 
 OpenAI action 中其他 click buttons，以及上表未明列支援 modifier 的動作仍不支援。OpenAI `drag` 使用 `path` 座標物件陣列；Anthropic `left_click_drag` 則使用 `start_coordinate`／`coordinate` pair，兩者分別嚴格映射到 MacControl 起點、終點和最多 32 個中間 waypoint。Anthropic 工具規格描述完整顯示器，而 MacControl adapter 僅能提供並操作一個指定 App 視窗，不能視為完整 Anthropic 桌面環境。
 
@@ -93,7 +93,7 @@ OpenAI action 中其他 click buttons，以及上表未明列支援 modifier 的
 
 ## 選用的本機操作時間軸
 
-`OpenAIComputerAdapter`、`AnthropicComputerAdapter` 和兩個 async counterpart 都接受 `timeline=OperationTimeline()`；省略時不記錄。每次實際呼叫 transport 後，只記固定 `computer_use_visual` 路徑、`screenshot`／`click`／`double_click`／`right_click`／`drag`／`move`／`scroll`／`type`／`key` enum、耗時毫秒，以及 `transport_returned` 或 `transport_raised`。新時間軸使用 schema v2；只有 transport 拋錯時才記固定 `failure_kind`：`timeout`、`transport_error` 或 `interrupted`。回傳的 MCP 結果即使帶 `isError` 也沒有 `failure_kind`。目前 adapter 不支援的動作不會被派送，也不會產生事件。
+`OpenAIComputerAdapter`、`AnthropicComputerAdapter` 和兩個 async counterpart 都接受 `timeline=OperationTimeline()`；省略時不記錄。每次實際呼叫 transport 後，只記固定 `computer_use_visual` 路徑、`screenshot`／`click`／`double_click`／`right_click`／`middle_click`／`drag`／`move`／`scroll`／`type`／`key` enum、耗時毫秒，以及 `transport_returned` 或 `transport_raised`。新時間軸使用 schema v2；只有 transport 拋錯時才記固定 `failure_kind`：`timeout`、`transport_error` 或 `interrupted`。回傳的 MCP 結果即使帶 `isError` 也沒有 `failure_kind`。目前 adapter 不支援的動作不會被派送，也不會產生事件。
 
 事件不包含 App／視窗識別、provider call/tool ID、座標、修飾鍵、鍵名、輸入文字、URL、截圖 ID、JPEG／OCR、回應本文、例外類別／文字／物件，也不回報 delivery 或 verification。時間軸只在記憶體保存；呼叫端可自行使用 `to_json()` 匯出，`replay()` 只檢視已消毒事件且不派送任何 transport。既有 browser-only v1 JSON 仍可匯入；未修改的 v1 輸入匯出仍保留 v1，新增記錄時升級至 v2。記錄器已滿或記錄過程拋錯時會略過該筆，adapter 的 dispatch、token 消耗、錯誤處理及回傳圖片維持原有行為。此選項不會額外呼叫 provider API 或增加桌面輸入。
 
