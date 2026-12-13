@@ -1,6 +1,6 @@
 # 瀏覽器 DOM 控制
 
-MacControl 新增 `mac_browser_tabs`、`mac_browser_snapshot`、`mac_browser_action` 與 `mac_browser_navigate`，支援 Chrome、Firefox 和 Safari。這些工具使用瀏覽器擴充功能作為獨立的控制來源，不經過 macOS 輔助使用權限。
+MacControl 新增 `mac_browser_tabs`、`mac_browser_snapshot`、`mac_browser_action`、`mac_browser_navigate`、`mac_browser_download` 與 `mac_browser_download_status`，支援 Chrome、Firefox 和 Safari。這些工具使用瀏覽器擴充功能作為獨立的控制來源，不經過 macOS 輔助使用權限。
 
 ## 設定 Chrome 和 Firefox
 
@@ -48,5 +48,7 @@ Safari app 與 app extension 共用 `group.tw.com.eaman.MacControlBrowser`。這
 `mac_browser_action` 支援 `click`、`fill_text`、`check`、`uncheck`、`select_option` 與 `scroll_into_view`。不接受 JavaScript 或 CSS selector。`fill_text` 會拒絕密碼欄位與非文字輸入欄位，不會回傳欄位內容，並回報輸入文字是否與讀回結果相符。點擊可能送出表單或觸發其他頁面操作；重大操作前請先詢問使用者。
 
 `mac_browser_navigate` 會依 `browser` 和 `tab_id` 導覽一個已存在的分頁，不會建立新分頁，也不會讀取頁面內容。導覽前，目前頁面與目的地來源都必須已在擴充功能中授權；工具不會要求或授予權限。網址必須是沒有帳號／密碼、最多 4,096 個 Unicode 字元的絕對 HTTP 或 HTTPS URL。導覽可能替換頁面及未儲存狀態。回傳網址會移除查詢字串和片段。`delivered: true` 只表示瀏覽器接受 `tabs.update` 呼叫；不會檢查頁面是否載入，因此 `verified` 一律為 false。若 `outcome_unknown` 為 true，先檢查目前分頁或重新取得快照，再決定是否重試。依 MCP 取消語意，送出後取消呼叫不會收到工具結果，因此重試前仍須先檢查分頁。後續快照會重新檢查轉址後頁面的網站授權，未授權來源不會回傳 DOM。
+
+`mac_browser_download` 會從指定的既有 `tab_id` 開始直接下載。來源頁面與下載目的地來源都必須已在擴充功能授權；Chrome／Firefox 的擴充功能 popup 還必須由使用者點擊「啟用瀏覽器下載追蹤」，授予選擇性的 `downloads` 權限。工具本身不會要求權限。它只把網址交給瀏覽器下載 API，因此使用該瀏覽器設定檔的 cookie，並遵照瀏覽器原有的下載資料夾、檔名衝突與存檔對話框設定。呼叫端不能指定檔名、路徑、headers 或 body。結果不會包含網址、query、fragment、檔名、本機路徑或檔案內容。成功開始後會回傳不透明的 `download_ref`；`mac_browser_download_status` 必須搭配同一個 browser 和 tab，才能回報進行中、完成、中斷或取消，以及已知的 byte 數。參照資料只放在暫存工作階段，最多 32 筆、保留不超過 30 分鐘；每次讀取狀態都會重新檢查目前頁面、原始來源和目的地授權，以及選擇性的 `downloads` 權限。狀態工具唯讀，不會開啟、取消、移除下載或讀取檔案。固定的 `browser_default_downloads` 標籤不代表某個檔案的實際路徑或下載位置。此增量不支援 Safari 下載追蹤。若下載開始或保存參照的結果不明，請先查看瀏覽器下載管理員再決定是否重試；MCP 呼叫若在送出後取消，依語意不會收到工具結果，也須先檢查下載管理員。
 
 動作結果包含 `delivered`、`outcome_unknown` 和 `verified`。若 `outcome_unknown` 為 true，`delivered` 會是 null，表示動作可能已送到頁面，但沒有收到回覆。重試前先讀取新快照並檢查頁面現況，避免重複點擊或送出表單。已確認在送出前失敗時，會回報 `delivered: false` 和 `outcome_unknown: false`。點擊已送出不代表頁面結果已確認；請再讀取新快照。多個 MacControl MCP 程序會透過使用者專屬的私有 Unix socket 共用目前的 owner。次要程序會把瀏覽器請求轉送給 owner；由 owner 保留 Native Messaging 與 Safari bridge socket，並序列化瀏覽器資料流存取。取消轉送中的請求會關閉該請求的連線，並取消 owner 的等待；已中止的 Chrome 或 Firefox 資料流會先退役，不會再供後續請求使用。擴充功能只會在 Native Messaging handshake 成功後回報 `connected`。Safari 則在成功收到輪詢回覆後才回報已連線，輪詢失敗時會回到未連線狀態。

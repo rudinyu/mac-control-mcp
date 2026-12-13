@@ -780,7 +780,7 @@ private let computerUseActions = ["screenshot", "wait_region", "click", "double_
 private let windowActions = ["list", "focus", "move", "resize", "minimize", "restore"]
 private let keyModifiers = ["cmd", "shift", "alt", "ctrl"]
 // Tools that send input or perform a bounded per-app mutation, and how long another server's operation is serialized.
-private let inputTools: Set<String> = ["mac_mouse", "mac_scroll", "mac_type_text", "mac_paste_file", "mac_paste_clipboard", "mac_key", "mac_ax_action", "mac_ax_select_text", "mac_browser_action", "mac_browser_navigate", "mac_screenshot", "mac_computer_use", "mac_record_start", "mac_request_screen_recording", "mac_launch_app", "mac_prepare_web_accessibility"]
+private let inputTools: Set<String> = ["mac_mouse", "mac_scroll", "mac_type_text", "mac_paste_file", "mac_paste_clipboard", "mac_key", "mac_ax_action", "mac_ax_select_text", "mac_browser_action", "mac_browser_navigate", "mac_browser_download", "mac_screenshot", "mac_computer_use", "mac_record_start", "mac_request_screen_recording", "mac_launch_app", "mac_prepare_web_accessibility"]
 private let appLaunchWaitSeconds: TimeInterval = 10
 private let inputLockSeconds: TimeInterval = 10
 // MacControl.app, whose screen-saver-level windows are the Screen Curtain's panels.
@@ -1899,7 +1899,7 @@ private final class MacControlServer: MCPServer {
                 browserBridgeEvidence: browserControl.diagnosticRegistrationEvidence))
         case "mac_curtain_status": return toolResult(curtainStatus())
         case "mac_curtain_enable": return toolResult(try enableCurtain())
-        case "mac_browser_tabs", "mac_browser_snapshot", "mac_browser_action", "mac_browser_navigate":
+        case "mac_browser_tabs", "mac_browser_snapshot", "mac_browser_action", "mac_browser_navigate", "mac_browser_download", "mac_browser_download_status":
             return try browserControl.call(name, arguments: args, cancellation: cancellation)
         case "mac_screenshot": return try screenshot(args)
         case "mac_screenshot_markup": return try screenshotMarkup(args)

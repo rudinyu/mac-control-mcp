@@ -2,6 +2,8 @@ const api = globalThis.browser || globalThis.chrome;
 const site = document.getElementById("site");
 const status = document.getElementById("status");
 const button = document.getElementById("grant");
+const downloadPermissionButton = document.getElementById("download-permission");
+const downloadStatus = document.getElementById("download-status");
 let pattern = null;
 
 function call(owner, method, ...args) {
@@ -26,6 +28,24 @@ function call(owner, method, ...args) {
   }
 })().catch(error => { site.textContent = `Could not read the current tab: ${error.message}`; });
 
+(async () => {
+  if (!api.downloads?.download || !api.downloads?.search) {
+    downloadPermissionButton.textContent = "Download tracking unavailable";
+    downloadStatus.textContent = "This browser does not expose download tracking.";
+    return;
+  }
+  try {
+    const granted = await call(api.permissions, "contains", { permissions: ["downloads"] });
+    downloadPermissionButton.disabled = granted;
+    downloadPermissionButton.textContent = granted ? "Download tracking enabled" : "Enable browser download tracking";
+    downloadStatus.textContent = granted
+      ? "Downloads use the browser's normal profile and destination."
+      : "Optional permission; requested only when you click this button.";
+  } catch {
+    downloadStatus.textContent = "Could not check the optional downloads permission.";
+  }
+})();
+
 button.addEventListener("click", async () => {
   button.disabled = true;
   status.textContent = "Waiting for browser permission…";
@@ -40,5 +60,19 @@ button.addEventListener("click", async () => {
     status.textContent = `Setup needs your attention: ${error.message}`;
   } finally {
     button.disabled = false;
+  }
+});
+
+downloadPermissionButton.addEventListener("click", async () => {
+  downloadPermissionButton.disabled = true;
+  downloadStatus.textContent = "Waiting for the browser downloads permission…";
+  try {
+    const granted = await call(api.permissions, "request", { permissions: ["downloads"] });
+    if (!granted) throw new Error("The downloads permission was not granted.");
+    downloadPermissionButton.textContent = "Download tracking enabled";
+    downloadStatus.textContent = "Downloads use the browser's normal profile and destination.";
+  } catch (error) {
+    downloadPermissionButton.disabled = false;
+    downloadStatus.textContent = `Download tracking needs your attention: ${error.message}`;
   }
 });

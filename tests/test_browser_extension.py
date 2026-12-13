@@ -30,6 +30,15 @@ class BrowserExtensionTests(unittest.TestCase):
                 self.assertNotIn("content_scripts", manifest)
                 self.assertNotIn("host_permissions", manifest)
                 self.assertIn("activeTab", manifest.get("permissions", []))
+                if browser == "chrome":
+                    self.assertIn("storage", manifest.get("permissions", []))
+                    self.assertIn("downloads", manifest.get("optional_permissions", []))
+                elif browser == "firefox":
+                    self.assertIn("downloads", manifest.get("optional_permissions", []))
+                    self.assertNotIn("storage", manifest.get("permissions", []))
+                else:
+                    self.assertNotIn("downloads", manifest.get("permissions", []))
+                    self.assertNotIn("downloads", manifest.get("optional_permissions", []))
                 if browser in {"chrome", "safari"}:
                     self.assertIn("scripting", manifest.get("permissions", []))
 
@@ -42,12 +51,58 @@ class BrowserExtensionTests(unittest.TestCase):
         self.assertIn("nativeMessaging", firefox["optional_permissions"])
         self.assertIn("http://*/*", firefox["optional_permissions"])
         self.assertIn("https://*/*", firefox["optional_permissions"])
+        self.assertIn("downloads", chrome["optional_permissions"])
+        self.assertIn("downloads", firefox["optional_permissions"])
+        self.assertIn("storage", chrome["permissions"])
+        self.assertNotIn("storage", firefox["permissions"])
+        self.assertNotIn("downloads", safari.get("permissions", []))
+        self.assertNotIn("downloads", safari.get("optional_permissions", []))
         self.assertIn("nativeMessaging", safari["permissions"])
         self.assertEqual(set(safari["optional_host_permissions"]), {"http://*/*", "https://*/*"})
         safari_popup = (EXTENSION / "popup/popup-safari.js").read_text(encoding="utf-8")
         self.assertIn("api.permissions.request({ origins: [pattern] })", safari_popup)
         self.assertEqual(firefox["browser_specific_settings"]["gecko"]["id"],
                          "maccontrol-browser@openai.example")
+
+    def test_download_permission_is_separate_user_opt_in_and_safari_is_unsupported(self):
+        popup = (EXTENSION / "popup.js").read_text(encoding="utf-8")
+        safari_popup = (EXTENSION / "popup/popup-safari.js").read_text(encoding="utf-8")
+        html = (EXTENSION / "popup/popup.html").read_text(encoding="utf-8")
+        self.assertIn('id="download-permission"', html)
+        self.assertIn('id="download-status"', html)
+        self.assertIn('call(api.permissions, "request", { permissions: ["downloads"] })', popup)
+        self.assertNotIn('request({ permissions: ["downloads"], origins:', popup)
+        self.assertIn('Download tracking unsupported in Safari', safari_popup)
+        self.assertIn('Chrome and Firefox only', safari_popup)
+
+    def test_download_flow_has_bounded_opaque_tracking_and_never_returns_file_details(self):
+        core = (EXTENSION / "shared/background-core.js").read_text(encoding="utf-8")
+        swift = (ROOT / "Sources/MacControl/BrowserControl.swift").read_text(encoding="utf-8")
+        mac_control = (ROOT / "Sources/MacControl/MacControl.swift").read_text(encoding="utf-8")
+        self.assertIn('request.command === "download"', core)
+        self.assertIn('request.command === "download_status"', core)
+        self.assertIn('call(api.downloads, "download", { url: destination })', core)
+        self.assertIn('call(api.downloads, "search", { id: entry.download_id })', core)
+        self.assertIn('const maximumDownloadRefs = 32', core)
+        self.assertIn('const downloadRefLifetimeMs = 30 * 60 * 1000', core)
+        self.assertIn('const downloadEntriesKey = "maccontrolDownloadRefsV1"', core)
+        self.assertIn('api.storage?.session', core)
+        self.assertIn('source_origin: sourceOrigin', core)
+        self.assertIn('destination_origin: destinationOrigin', core)
+        self.assertIn('!await hasSitePermission(destination)', core)
+        self.assertIn('downloadsStillGranted = await downloadPermissionGranted()', core)
+        self.assertIn('downloadRef: null, delivered: null, outcomeUnknown: true', core)
+        self.assertIn('destination: downloadDestinationLabel', core)
+        self.assertNotIn('api.downloads.cancel(', core)
+        self.assertNotIn('api.downloads.erase(', core)
+        self.assertNotIn('api.downloads.open(', core)
+        self.assertIn('"name": "mac_browser_download"', swift)
+        self.assertIn('"name": "mac_browser_download_status"', swift)
+        self.assertIn('"command": "download", "tab_id": tabID, "url": destinationURL', swift)
+        self.assertIn('"command": "download_status", "tab_id": tabID, "download_ref": downloadRef', swift)
+        self.assertIn('"mac_browser_download"', mac_control)
+        self.assertIn('"mac_browser_download_status"', mac_control)
+        self.assertIn('Safari download tracking is unsupported', swift)
 
     def test_native_host_connection_name_manifest_name_and_filename_match(self):
         core = (EXTENSION / "shared/background-core.js").read_text(encoding="utf-8")
@@ -72,15 +127,17 @@ class BrowserExtensionTests(unittest.TestCase):
         self.assertIsNotNone(input_tools)
         self.assertIn('"mac_browser_action"', input_tools.group(1))
         self.assertIn('"mac_browser_navigate"', input_tools.group(1))
+        self.assertIn('"mac_browser_download"', input_tools.group(1))
+        self.assertNotIn('"mac_browser_download_status"', input_tools.group(1), "status reads must remain read-only")
         self.assertIn("let requestCancellation = cancellation", browser_control)
-        self.assertIn('if name == "mac_browser_action" || name == "mac_browser_navigate" { try cancellation.check() }', browser_control)
+        self.assertIn('if name == "mac_browser_action" || name == "mac_browser_navigate" || name == "mac_browser_download" { try cancellation.check() }', browser_control)
         self.assertIn('try cancellation?.check()', browser_control)
         self.assertIn('if mayChangeState { dispatched = true }', browser_control)
         self.assertIn("if sent { retire(peer, browser: browser) }", browser_control)
         self.assertIn("while !peer.ioLock.try()", browser_control)
         self.assertIn('beforeWrite: { try self.markDispatched(request) }', browser_control)
         self.assertIn('try beforeWrite?()', wire)
-        self.assertIn('"mac_browser_tabs", "mac_browser_snapshot", "mac_browser_action", "mac_browser_navigate"', mac_control)
+        self.assertIn('"mac_browser_tabs", "mac_browser_snapshot", "mac_browser_action", "mac_browser_navigate", "mac_browser_download", "mac_browser_download_status"', mac_control)
 
     def test_navigation_is_authorized_same_tab_only_and_never_reads_content(self):
         core = (EXTENSION / "shared/background-core.js").read_text(encoding="utf-8")
@@ -97,7 +154,7 @@ class BrowserExtensionTests(unittest.TestCase):
         self.assertIn('verified: false, user_action_required: false', core)
         self.assertIn('if (authority.includes("@")) return null;', core)
         self.assertIn('delivered: null,\n            outcome_unknown: true', core)
-        self.assertIn('if name == "mac_browser_action" || name == "mac_browser_navigate" { try cancellation.check() }', swift)
+        self.assertIn('if name == "mac_browser_action" || name == "mac_browser_navigate" || name == "mac_browser_download" { try cancellation.check() }', swift)
 
     def test_action_outcome_schema_and_retry_guidance_cover_unknown_delivery(self):
         source = (ROOT / "Sources/MacControl/BrowserControl.swift").read_text(encoding="utf-8")

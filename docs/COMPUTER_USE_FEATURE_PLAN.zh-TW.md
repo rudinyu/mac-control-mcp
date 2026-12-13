@@ -165,6 +165,8 @@
 
 **驗收**只對本機站點傳送指定的測試檔，以接收端核對內容雜湊。測取消選檔、轉址、同名下載、下載中斷及工作階段斷線。取消選檔時服務端收到的檔案數為零，下載成功必須能核對完成後的檔案，同名既有檔案需保留。
 
+**本次增量（0.47.0／build 72）：** 新增 Chrome／Firefox `mac_browser_download` 直接下載與唯讀 `mac_browser_download_status`。下載前確認指定分頁目前來源及目的地 origin 都已授權，且使用者已從 popup 的獨立按鈕授予選擇性 `downloads` 權限；MCP 呼叫不要求權限。只傳 URL 給瀏覽器下載 API，沿用該 profile 的 cookies、預設下載目的地、檔名衝突和存檔對話框行為；不接收檔名／路徑／headers／body，不讀檔案 bytes，也不回傳 URL、檔名、本機路徑或內容。狀態參照以隨機 token 綁定瀏覽器下載 ID、tab、來源／目的地 origin 與建立時間，限制每個工作階段最多 32 筆、30 分鐘到期；每次查詢重新檢查目前、原始來源與目的地網站權限及下載權限。未知開始或參照保存結果須先查看瀏覽器下載管理員再考慮重試；MCP 在 dispatch 後取消時 client 收不到結果，也須先檢查管理員。Safari 下載追蹤及透過原生選檔器上傳仍是 known issues。只做 fake API／background 離線測試，沒有用真實瀏覽器、下載網站或使用者資料做 acceptance。
+
 ### 15．用同一連線執行有條件的多步流程
 
 參考 Cua Driver 的批次步驟與 open-computer-use 的持續連線 CLI，增加可重用的具名流程。每步可帶等待條件、預期結果及逾時。由 Codex 或 Claude 執行時，每步沿用該宿主的工具呼叫與審核。獨立 CLI 會標明從本機終端機執行，權限取決於該連線的 Helper 及本機設定。兩種入口都要核對目標，純畫面步驟取得新圖後才選點。首批流程可提供 LINE 與 WeChat 搜尋，各自標明測過的 App 版本、語言與欄位名稱。[現有 MCP 入口](../Sources/Shared/MCPServer.swift) · [Cua 批次步驟](https://cua.ai/docs/cua-driver/reference/mcp-tools/batch-recording-and-settings) · [Cua 的 App 操作範例](https://cua.ai/docs/cua-driver/guides/recipes) · [open-computer-use 持續連線 CLI](https://github.com/iFurySt/open-computer-use/blob/v1.1.7/skills/open-computer-use/references/usage.md#L84-L106)

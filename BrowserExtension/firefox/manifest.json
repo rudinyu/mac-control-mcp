@@ -6,7 +6,7 @@
   "description": "Per-site authorized, bounded DOM control for MacControl.",
   "browser_specific_settings": { "gecko": { "id": "maccontrol-browser@openai.example", "strict_min_version": "115.0" } },
   "permissions": ["activeTab"],
-  "optional_permissions": ["nativeMessaging", "http://*/*", "https://*/*"],
+  "optional_permissions": ["nativeMessaging", "downloads", "http://*/*", "https://*/*"],
   "background": { "scripts": ["background.js", "shared/background-core.js"], "persistent": true },
   "browser_action": { "default_popup": "popup/popup.html", "default_title": "MacControl site access" }
 }

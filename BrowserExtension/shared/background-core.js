@@ -7,6 +7,11 @@
     safari: "com.openai.maccontrol.browser.safari"
   };
   const browserName = globalThis.MACCONTROL_BROWSER || (globalThis.browser ? "firefox" : "chrome");
+  const downloadEntriesKey = "maccontrolDownloadRefsV1";
+  const maximumDownloadRefs = 32;
+  const downloadRefLifetimeMs = 30 * 60 * 1000;
+  const downloadDestinationLabel = "browser_default_downloads";
+  let memoryDownloadEntries = [];
   let nativePort = null;
   let nativeReady = false;
   let connectionState = "disconnected";
@@ -71,6 +76,198 @@
           url.username !== "" || url.password !== "") return null;
       return url.href;
     } catch { return null; }
+  }
+
+  function downloadTrackingSupported() {
+    return browserName !== "safari" && typeof api.downloads?.download === "function" &&
+      typeof api.downloads?.search === "function";
+  }
+
+  async function downloadPermissionGranted() {
+    if (!api.permissions) return false;
+    return await call(api.permissions, "contains", { permissions: ["downloads"] }) === true;
+  }
+
+  function isDownloadRef(value) {
+    return typeof value === "string" && /^bcd-[0-9a-f]{48}$/.test(value);
+  }
+
+  function validDownloadEntry(entry) {
+    return !!entry && typeof entry === "object" && isDownloadRef(entry.ref) &&
+      Number.isSafeInteger(entry.download_id) && entry.download_id >= 0 &&
+      Number.isInteger(entry.tab_id) && entry.tab_id >= 0 &&
+      typeof entry.source_origin === "string" && pageOrigin(entry.source_origin) === entry.source_origin &&
+      typeof entry.destination_origin === "string" && pageOrigin(entry.destination_origin) === entry.destination_origin &&
+      Number.isSafeInteger(entry.created_at) && entry.created_at >= 0;
+  }
+
+  async function readDownloadEntries() {
+    if (browserName === "chrome") {
+      const session = api.storage?.session;
+      if (!session || typeof session.get !== "function" || typeof session.set !== "function") {
+        throw new Error("Chrome session storage is unavailable.");
+      }
+      const stored = await call(session, "get", downloadEntriesKey);
+      if (stored?.[downloadEntriesKey] === undefined) return [];
+      if (!Array.isArray(stored[downloadEntriesKey])) throw new Error("Stored download references are invalid.");
+      return stored[downloadEntriesKey];
+    }
+    return memoryDownloadEntries.slice();
+  }
+
+  async function writeDownloadEntries(entries) {
+    if (browserName === "chrome") {
+      await call(api.storage.session, "set", { [downloadEntriesKey]: entries });
+    } else {
+      memoryDownloadEntries = entries.slice();
+    }
+  }
+
+  function opaqueDownloadRef(entries) {
+    if (!globalThis.crypto?.getRandomValues || typeof Uint8Array !== "function") {
+      throw new Error("Secure random values are unavailable.");
+    }
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const bytes = new Uint8Array(24);
+      globalThis.crypto.getRandomValues(bytes);
+      const ref = `bcd-${Array.from(bytes, value => value.toString(16).padStart(2, "0")).join("")}`;
+      if (!entries.some(entry => entry?.ref === ref)) return ref;
+    }
+    throw new Error("Could not create a unique download reference.");
+  }
+
+  function downloadStartResult(base, request, status, message, options = {}) {
+    return { ...base, tab_id: request.tab_id, download_ref: options.downloadRef ?? null, status,
+      bytes_received: null, file_size: null, destination: downloadDestinationLabel,
+      delivered: Object.prototype.hasOwnProperty.call(options, "delivered") ? options.delivered : false, outcome_unknown: options.outcomeUnknown ?? false,
+      user_action_required: options.userActionRequired ?? false, message };
+  }
+
+  function downloadStatusResult(base, request, status, message, options = {}) {
+    return { ...base, tab_id: request.tab_id, download_ref: isDownloadRef(request.download_ref) ? request.download_ref : null, status,
+      bytes_received: options.bytesReceived ?? null, file_size: options.fileSize ?? null,
+      destination: downloadDestinationLabel, user_action_required: options.userActionRequired ?? false, message };
+  }
+
+  async function startDownload(request, base, initialTab) {
+    if (!downloadTrackingSupported()) {
+      return downloadStartResult(base, request, "unsupported", "Download tracking is unsupported by this browser extension.");
+    }
+    const destination = navigationURL(request.url);
+    if (!destination) {
+      return downloadStartResult(base, request, "invalid", "url must be an absolute HTTP(S) URL without credentials, whitespace, or control characters.");
+    }
+    const sourceOrigin = pageOrigin(initialTab?.url || "");
+    const destinationOrigin = pageOrigin(destination);
+    if (!sourceOrigin || !destinationOrigin) {
+      return downloadStartResult(base, request, "permission_required", "The current page and destination must be authorized HTTP(S) origins.", { userActionRequired: true });
+    }
+
+    let entries;
+    try {
+      if (!await downloadPermissionGranted()) {
+        return downloadStartResult(base, request, "permission_required", "Enable download tracking from the browser extension popup before starting a download.", { userActionRequired: true });
+      }
+      const storedEntries = await readDownloadEntries();
+      const now = Date.now();
+      entries = storedEntries.filter(entry => validDownloadEntry(entry) && now >= entry.created_at &&
+        now - entry.created_at < downloadRefLifetimeMs);
+      if (entries.length !== storedEntries.length) await writeDownloadEntries(entries);
+    } catch {
+      return downloadStartResult(base, request, "unavailable", "The session-only download tracker is unavailable; no download was started.", { userActionRequired: true });
+    }
+    if (entries.length >= maximumDownloadRefs) {
+      return downloadStartResult(base, request, "limit_reached", "The session tracker already holds 32 active references. Wait for one to expire before starting another tracked download.");
+    }
+
+    let ref;
+    try { ref = opaqueDownloadRef(entries); }
+    catch {
+      return downloadStartResult(base, request, "unavailable", "A secure download reference could not be created; no download was started.", { userActionRequired: true });
+    }
+
+    // Recheck the exact tab and both site grants after storage work, immediately before dispatch.
+    let currentTab;
+    let permissionsStillValid = false;
+    let downloadsStillGranted = false;
+    try {
+      currentTab = await call(api.tabs, "get", request.tab_id);
+      const currentOrigin = pageOrigin(currentTab?.url || "");
+      permissionsStillValid = !!currentTab && currentOrigin === sourceOrigin &&
+        await hasSitePermission(currentTab.url || "") && await hasSitePermission(destination);
+      downloadsStillGranted = await downloadPermissionGranted();
+    } catch { /* fail closed below */ }
+    if (!permissionsStillValid || !downloadsStillGranted) {
+      return downloadStartResult(base, request, "permission_required", "The current tab, site grant, or optional downloads permission changed before dispatch. Recheck permissions and retry.", { userActionRequired: true });
+    }
+
+    let downloadID;
+    try {
+      // Supply only the URL. Browser defaults control cookies, destination, filename conflicts, and save dialogs.
+      downloadID = await call(api.downloads, "download", { url: destination });
+      if (!Number.isInteger(downloadID) || downloadID < 0) throw new Error("The browser returned no download ID.");
+    } catch {
+      return downloadStartResult(base, request, "unknown", "The download may have started but its response was lost. Check the browser download manager before deciding whether to retry.", { downloadRef: null, delivered: null, outcomeUnknown: true, userActionRequired: true });
+    }
+
+    const entry = { ref, download_id: downloadID, tab_id: request.tab_id, source_origin: sourceOrigin,
+      destination_origin: destinationOrigin, created_at: Date.now() };
+    try {
+      await writeDownloadEntries([...entries, entry]);
+    } catch {
+      return downloadStartResult(base, request, "unknown", "The browser accepted the download, but its session reference could not be saved. Check the browser download manager before deciding whether to retry.", { downloadRef: null, delivered: null, outcomeUnknown: true, userActionRequired: true });
+    }
+    return downloadStartResult(base, request, "started", "The browser accepted this download. It uses the browser profile's normal cookies and default downloads destination; use the returned reference to check status.", { downloadRef: ref, delivered: true });
+  }
+
+  async function readDownloadStatus(request, base) {
+    if (!downloadTrackingSupported()) {
+      return downloadStatusResult(base, request, "unsupported", "Download tracking is unsupported by this browser extension.");
+    }
+    if (!isDownloadRef(request.download_ref)) {
+      return downloadStatusResult(base, request, "unknown", "The download reference is invalid, unknown, or expired.");
+    }
+    let entries;
+    try { entries = await readDownloadEntries(); }
+    catch {
+      return downloadStatusResult(base, request, "unavailable", "The session-only download tracker is unavailable.", { userActionRequired: true });
+    }
+    const entry = entries.find(candidate => candidate?.ref === request.download_ref);
+    if (!validDownloadEntry(entry) || entry.tab_id !== request.tab_id || Date.now() < entry.created_at ||
+        Date.now() - entry.created_at >= downloadRefLifetimeMs) {
+      return downloadStatusResult(base, request, "unknown", "The download reference is unknown, expired, or belongs to a different tab.");
+    }
+
+    let authorized = false;
+    let downloadsGranted = false;
+    try {
+      const currentTab = await call(api.tabs, "get", request.tab_id);
+      authorized = !!currentTab && !!pageOrigin(currentTab.url || "") &&
+        await hasSitePermission(currentTab.url || "") && await hasSitePermission(entry.source_origin) &&
+        await hasSitePermission(entry.destination_origin);
+      downloadsGranted = await downloadPermissionGranted();
+    } catch { /* fail closed below */ }
+    if (!authorized || !downloadsGranted) {
+      return downloadStatusResult(base, request, "permission_required", "The original site or optional downloads permission is no longer granted.", { userActionRequired: true });
+    }
+
+    let items;
+    try { items = await call(api.downloads, "search", { id: entry.download_id }); }
+    catch {
+      return downloadStatusResult(base, request, "unavailable", "The browser could not read this download's status.", { userActionRequired: true });
+    }
+    const item = Array.isArray(items) ? items.find(candidate => candidate?.id === entry.download_id) : null;
+    if (!item) return downloadStatusResult(base, request, "unknown", "The browser no longer has status for this reference. Check its download manager.");
+
+    let status = "unknown";
+    if (item.state === "in_progress") status = "in_progress";
+    else if (item.state === "complete") status = "complete";
+    else if (item.state === "interrupted" && item.error === "USER_CANCELED") status = "cancelled";
+    else if (item.state === "interrupted") status = "interrupted";
+    const bytesReceived = Number.isSafeInteger(item.bytesReceived) && item.bytesReceived >= 0 ? item.bytesReceived : null;
+    const fileSize = Number.isSafeInteger(item.fileSize) && item.fileSize >= 0 ? item.fileSize : null;
+    return downloadStatusResult(base, request, status, "Download status read from the browser. No file contents or local file details are returned.",
+      { bytesReceived, fileSize });
   }
 
   function redactURL(rawURL) {
@@ -238,6 +435,12 @@
             verified: false, user_action_required: true,
             message: "The current page has not been granted to the extension. Grant its site access in the browser extension controls before navigating." };
         }
+        if (request.command === "download") {
+          return downloadStartResult(base, request, "permission_required", "The current page has not been granted to the extension. Grant its site access in the browser extension controls before downloading.", { userActionRequired: true });
+        }
+        if (request.command === "download_status") {
+          return downloadStatusResult(base, request, "permission_required", "The current page has not been granted to the extension.", { userActionRequired: true });
+        }
         return { ...base, user_action_required: true,
           message: "This site has not been granted to the extension. Open its toolbar popup, grant this site's access, and connect MacControl." };
       }
@@ -278,6 +481,8 @@
             message: `Navigation may have been dispatched but its response was lost. Inspect the current tab or take a fresh snapshot before deciding whether to retry; do not retry blindly. Details: ${String(error?.message || error)}` };
         }
       }
+      if (request.command === "download") return await startDownload(request, base, tab);
+      if (request.command === "download_status") return await readDownloadStatus(request, base);
       if (request.command === "snapshot") {
         const includeContent = request.include_content === true;
         const hasContentCursor = Object.prototype.hasOwnProperty.call(request, "content_cursor");
@@ -347,6 +552,15 @@
       }
       throw new Error("Unsupported browser command.");
     } catch (error) {
+      if (request?.command === "download") {
+        return downloadStartResult(base, request, "unavailable",
+          "The browser could not safely verify download permissions or session state; no download was dispatched.",
+          { userActionRequired: true });
+      }
+      if (request?.command === "download_status") {
+        return downloadStatusResult(base, request, "unavailable",
+          "The browser could not safely verify download permissions or status.", { userActionRequired: true });
+      }
       return { ...base, message: String(error?.message || error), delivered: false, verified: false };
     }
   }

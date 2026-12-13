@@ -2,7 +2,13 @@ const api = globalThis.browser || globalThis.chrome;
 const site = document.getElementById("site");
 const status = document.getElementById("status");
 const button = document.getElementById("grant");
+const downloadPermissionButton = document.getElementById("download-permission");
+const downloadStatus = document.getElementById("download-status");
 let pattern = null;
+
+downloadPermissionButton.disabled = true;
+downloadPermissionButton.textContent = "Download tracking unsupported in Safari";
+downloadStatus.textContent = "This increment supports download tracking in Chrome and Firefox only.";
 
 (async () => {
   const tab = (await api.tabs.query({ active: true, currentWindow: true }))[0];

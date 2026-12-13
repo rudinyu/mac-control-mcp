@@ -614,12 +614,20 @@ async function testSnapshotStopsBeforeUnrefableControl() {
 }
 
 function createBackgroundFixture({ authorized = true, authorizedOrigins = null, navigateAt = null,
-  redirectURL = null, failNavigationUpdate = false } = {}) {
+  redirectURL = null, failNavigationUpdate = false, browserName = "chrome", downloadsPermission = false,
+  downloadsAPI = true, failDownloadStart = false, failDownloadStorageRead = false,
+  failDownloadStorageWrite = false, failDownloadSearch = false, downloadNow = 1_000_000 } = {}) {
   let runtimeListener;
   let nativeMessageListener;
   let scriptRuns = 0;
   let navigationUpdates = 0;
   let createdTabs = 0;
+  let downloadNowValue = downloadNow;
+  let nextDownloadID = 100;
+  let storedDownloadEntries = [];
+  const downloadItems = new Map();
+  const downloadCalls = [];
+  const downloadSearches = [];
   const permissionChecks = new Map();
   const sitePattern = "https://example.test/*";
   const grantedOrigins = new Set(authorizedOrigins || (authorized ? [sitePattern] : []));
@@ -628,9 +636,11 @@ function createBackgroundFixture({ authorized = true, authorizedOrigins = null, 
   let pageIdentity = { token: "document-a-fixture-token", origin: "https://example.test",
     href: tab.url, mutation_epoch: 0, mutation_tracking: true };
   let port;
+  const grantedPermissions = new Set(["nativeMessaging", ...(downloadsPermission ? ["downloads"] : [])]);
+  let randomCounter = 0;
   const permissions = {
     contains: async query => {
-      if (query.permissions) return query.permissions.includes("nativeMessaging");
+      if (query.permissions) return query.permissions.every(permission => grantedPermissions.has(permission));
       if (query.origins) {
         const pattern = query.origins[0];
         const count = (permissionChecks.get(pattern) || 0) + 1;
@@ -641,6 +651,32 @@ function createBackgroundFixture({ authorized = true, authorizedOrigins = null, 
       return false;
     }
   };
+  const downloads = downloadsAPI ? {
+    async download(options) {
+      downloadCalls.push({ ...options });
+      assert.deepEqual(Object.keys(options), ["url"], "download must not override browser defaults or provide local paths");
+      const id = nextDownloadID++;
+      downloadItems.set(id, { id, state: "in_progress", bytesReceived: 17, totalBytes: 80,
+        filename: "/Users/example/secret-name.pdf", url: options.url });
+      if (failDownloadStart) throw new Error("fixture lost download response");
+      return id;
+    },
+    async search(query) {
+      downloadSearches.push({ ...query });
+      if (failDownloadSearch) throw new Error("fixture status lookup failed");
+      return downloadItems.has(query.id) ? [{ ...downloadItems.get(query.id) }] : [];
+    }
+  } : undefined;
+  const storage = browserName === "chrome" ? { session: {
+    async get(key) {
+      if (failDownloadStorageRead) throw new Error("fixture session read failed");
+      return { [key]: storedDownloadEntries.map(entry => ({ ...entry })) };
+    },
+    async set(values) {
+      if (failDownloadStorageWrite) throw new Error("fixture session write failed");
+      storedDownloadEntries = values.maccontrolDownloadRefsV1.map(entry => ({ ...entry }));
+    }
+  } } : undefined;
   const runtime = {
     onMessage: { addListener: listener => { runtimeListener = listener; } },
     onStartup: { addListener() {} }, onInstalled: { addListener() {} },
@@ -652,7 +688,7 @@ function createBackgroundFixture({ authorized = true, authorizedOrigins = null, 
         responses: [],
         postMessage(message) {
           if (message.type === "hello") {
-            queueMicrotask(() => onMessageListeners.forEach(listener => listener({ type: "ready", browser: "chrome" })));
+            queueMicrotask(() => onMessageListeners.forEach(listener => listener({ type: "ready", browser: browserName })));
           } else {
             this.responses.push(message);
             this.resolveResponse?.(message);
@@ -724,8 +760,14 @@ function createBackgroundFixture({ authorized = true, authorizedOrigins = null, 
       return [];
     }
   };
-  const context = { browser: { runtime, permissions, tabs, scripting }, MACCONTROL_BROWSER: "chrome", URL, Promise, Map, Set, String, Number,
-    Boolean, Object, Array, Math, RegExp, setTimeout, clearTimeout };
+  class FakeDate extends Date { static now() { return downloadNowValue; } }
+  const context = { browser: { runtime, permissions, tabs, scripting, ...(downloads ? { downloads } : {}), ...(storage ? { storage } : {}) },
+    MACCONTROL_BROWSER: browserName, URL, Promise, Map, Set, String, Number, Uint8Array,
+    Boolean, Object, Array, Math, RegExp, Date: FakeDate, crypto: { getRandomValues(bytes) {
+      randomCounter += 1;
+      for (let index = 0; index < bytes.length; index += 1) bytes[index] = (randomCounter + index * 17) & 0xff;
+      return bytes;
+    } }, setTimeout, clearTimeout };
   vm.runInNewContext(backgroundSource, context, { filename: "background-core.js" });
 
   return {
@@ -739,7 +781,19 @@ function createBackgroundFixture({ authorized = true, authorizedOrigins = null, 
     },
     get scriptRuns() { return scriptRuns; },
     get navigationUpdates() { return navigationUpdates; },
-    get createdTabs() { return createdTabs; }
+    get createdTabs() { return createdTabs; },
+    get downloadCalls() { return downloadCalls; },
+    get downloadSearches() { return downloadSearches; },
+    get storedDownloadEntries() { return storedDownloadEntries.map(entry => ({ ...entry })); },
+    setDownloadState(state, properties = {}) {
+      const item = [...downloadItems.values()].at(-1);
+      assert.ok(item, "a download must have started before setting its state");
+      Object.assign(item, properties, { state });
+    },
+    grantDownloadPermission() { grantedPermissions.add("downloads"); },
+    revokeDownloadPermission() { grantedPermissions.delete("downloads"); },
+    revokeOrigin(pattern) { grantedOrigins.delete(pattern); },
+    advanceTime(milliseconds) { downloadNowValue += milliseconds; }
   };
 }
 
@@ -881,6 +935,179 @@ async function testAuthorizedExistingTabNavigation() {
   assert.equal(redirected.scriptRuns, 0, "an unapproved redirect must be rejected before DOM access");
 }
 
+async function testAuthorizedDownloadTracking() {
+  const grants = ["https://example.test/*", "https://download.test/*"];
+  const deniedPermission = createBackgroundFixture({ authorizedOrigins: grants });
+  await deniedPermission.connect();
+  const denied = await deniedPermission.request({ command: "download", tab_id: 7,
+    url: "https://download.test/report.pdf?token=secret" });
+  assert.equal(denied.status, "permission_required");
+  assert.equal(deniedPermission.downloadCalls.length, 0, "a tool call must not request downloads permission");
+
+  const deniedOrigin = createBackgroundFixture({ authorizedOrigins: ["https://example.test/*"], downloadsPermission: true });
+  await deniedOrigin.connect();
+  const originDenied = await deniedOrigin.request({ command: "download", tab_id: 7, url: "https://download.test/report.pdf" });
+  assert.equal(originDenied.status, "permission_required");
+  assert.equal(deniedOrigin.downloadCalls.length, 0);
+
+  const deniedCurrent = createBackgroundFixture({ authorized: false, downloadsPermission: true });
+  await deniedCurrent.connect();
+  const currentDenied = await deniedCurrent.request({ command: "download", tab_id: 7, url: "https://download.test/a" });
+  assert.equal(currentDenied.status, "permission_required");
+  assert.equal(deniedCurrent.downloadCalls.length, 0);
+
+  const allowed = createBackgroundFixture({ authorizedOrigins: grants, downloadsPermission: true });
+  await allowed.connect();
+  const started = await allowed.request({ command: "download", tab_id: 7,
+    url: "https://download.test/report.pdf?token=secret#part" });
+  assert.equal(started.status, "started");
+  assert.equal(started.delivered, true);
+  assert.equal(started.outcome_unknown, false);
+  assert.match(started.download_ref, /^bcd-[0-9a-f]{48}$/);
+  assert.equal(started.destination, "browser_default_downloads");
+  assert.equal(allowed.downloadCalls.length, 1);
+  assert.equal(allowed.scriptRuns, 0, "downloads must not inject scripts or read page DOM");
+  assert.equal(allowed.downloadCalls[0].url, "https://download.test/report.pdf?token=secret#part");
+  assert.deepEqual(JSON.parse(JSON.stringify(allowed.storedDownloadEntries.map(entry => ({ tab_id: entry.tab_id,
+    source_origin: entry.source_origin, destination_origin: entry.destination_origin })))), [{ tab_id: 7,
+    source_origin: "https://example.test", destination_origin: "https://download.test" }]);
+  const visibleStart = JSON.stringify(started);
+  for (const secret of ["report.pdf", "/Users/example/", "token=secret", "secret-name.pdf"]) {
+    assert.equal(visibleStart.includes(secret), false, `download result leaked ${secret}`);
+  }
+
+  const inProgress = await allowed.request({ command: "download_status", tab_id: 7, download_ref: started.download_ref });
+  assert.equal(inProgress.status, "in_progress");
+  assert.equal(inProgress.bytes_received, 17);
+  assert.equal(inProgress.file_size, null, "the eventual total is not reported as the current file size");
+  assert.equal(inProgress.destination, "browser_default_downloads");
+  assert.deepEqual(allowed.downloadSearches, [{ id: 100 }]);
+  for (const secret of ["report.pdf", "/Users/example/", "download.test", "secret-name.pdf"]) {
+    assert.equal(JSON.stringify(inProgress).includes(secret), false, `status result leaked ${secret}`);
+  }
+  allowed.setDownloadState("complete", { bytesReceived: 80, totalBytes: 80, fileSize: 80 });
+  const complete = await allowed.request({ command: "download_status", tab_id: 7, download_ref: started.download_ref });
+  assert.equal(complete.status, "complete");
+  assert.equal(complete.bytes_received, 80);
+  assert.equal(complete.file_size, 80);
+  allowed.setDownloadState("interrupted", { error: "NETWORK_FAILED" });
+  const interrupted = await allowed.request({ command: "download_status", tab_id: 7, download_ref: started.download_ref });
+  assert.equal(interrupted.status, "interrupted");
+  allowed.setDownloadState("interrupted", { error: "USER_CANCELED" });
+  const cancelled = await allowed.request({ command: "download_status", tab_id: 7, download_ref: started.download_ref });
+  assert.equal(cancelled.status, "cancelled");
+
+  const wrongTab = await allowed.request({ command: "download_status", tab_id: 8, download_ref: started.download_ref });
+  assert.equal(wrongTab.status, "unknown");
+  assert.equal(allowed.downloadSearches.length, 4, "wrong-tab references must not query the downloads API");
+  const malformed = await allowed.request({ command: "download_status", tab_id: 7, download_ref: "forged" });
+  assert.equal(malformed.status, "unknown");
+  assert.equal(allowed.downloadSearches.length, 4);
+  assert.equal(allowed.createdTabs, 0, "downloads must not create a tab");
+
+  const expired = createBackgroundFixture({ authorizedOrigins: grants, downloadsPermission: true });
+  await expired.connect();
+  const expiringStart = await expired.request({ command: "download", tab_id: 7, url: "https://download.test/a" });
+  expired.advanceTime(30 * 60 * 1000);
+  const expiredResult = await expired.request({ command: "download_status", tab_id: 7, download_ref: expiringStart.download_ref });
+  assert.equal(expiredResult.status, "unknown");
+  assert.equal(expired.downloadSearches.length, 0);
+
+  const revoked = createBackgroundFixture({ authorizedOrigins: grants, downloadsPermission: true });
+  await revoked.connect();
+  const revokedStart = await revoked.request({ command: "download", tab_id: 7, url: "https://download.test/a" });
+  revoked.revokeOrigin("https://download.test/*");
+  const revokedStatus = await revoked.request({ command: "download_status", tab_id: 7, download_ref: revokedStart.download_ref });
+  assert.equal(revokedStatus.status, "permission_required");
+  assert.equal(revoked.downloadSearches.length, 0);
+  revoked.grantDownloadPermission();
+  revoked.revokeDownloadPermission();
+  const noDownloadsPermission = await revoked.request({ command: "download_status", tab_id: 7, download_ref: revokedStart.download_ref });
+  assert.equal(noDownloadsPermission.status, "permission_required");
+
+  const revokedDownloads = createBackgroundFixture({ authorizedOrigins: grants, downloadsPermission: true });
+  await revokedDownloads.connect();
+  const permissionStart = await revokedDownloads.request({ command: "download", tab_id: 7, url: "https://download.test/a" });
+  revokedDownloads.revokeDownloadPermission();
+  const permissionStatus = await revokedDownloads.request({ command: "download_status", tab_id: 7,
+    download_ref: permissionStart.download_ref });
+  assert.equal(permissionStatus.status, "permission_required");
+  assert.equal(revokedDownloads.downloadSearches.length, 0);
+
+  const malformedURLs = ["/relative", "file:///tmp/file", "javascript:alert(1)",
+    "https://user:pass@download.test/file", "https://@download.test/file"];
+  for (const url of malformedURLs) {
+    const invalid = createBackgroundFixture({ authorizedOrigins: grants, downloadsPermission: true });
+    await invalid.connect();
+    const result = await invalid.request({ command: "download", tab_id: 7, url });
+    assert.equal(result.status, "invalid", url);
+    assert.equal(invalid.downloadCalls.length, 0, url);
+  }
+
+  const noAPI = createBackgroundFixture({ browserName: "chrome", authorizedOrigins: grants, downloadsPermission: true,
+    downloadsAPI: false });
+  await noAPI.connect();
+  const unsupported = await noAPI.request({ command: "download", tab_id: 7, url: "https://download.test/a" });
+  assert.equal(unsupported.status, "unsupported");
+  assert.equal(noAPI.downloadCalls.length, 0);
+
+  const permissionRace = createBackgroundFixture({ authorizedOrigins: grants, downloadsPermission: true,
+    navigateAt: "permission-revoked-before-dispatch" });
+  await permissionRace.connect();
+  const raced = await permissionRace.request({ command: "download", tab_id: 7, url: "https://download.test/a" });
+  assert.equal(raced.status, "permission_required");
+  assert.equal(permissionRace.downloadCalls.length, 0);
+
+  const readFailure = createBackgroundFixture({ authorizedOrigins: grants, downloadsPermission: true, failDownloadStorageRead: true });
+  await readFailure.connect();
+  const unavailable = await readFailure.request({ command: "download", tab_id: 7, url: "https://download.test/a" });
+  assert.equal(unavailable.status, "unavailable");
+  assert.equal(readFailure.downloadCalls.length, 0);
+
+  const lostStart = createBackgroundFixture({ authorizedOrigins: grants, downloadsPermission: true, failDownloadStart: true });
+  await lostStart.connect();
+  const unknownStart = await lostStart.request({ command: "download", tab_id: 7, url: "https://download.test/a" });
+  assert.equal(unknownStart.delivered, null);
+  assert.equal(unknownStart.outcome_unknown, true);
+  assert.equal(unknownStart.download_ref, null, "an unknown download ID must not produce an unqueryable ref");
+  assert.match(unknownStart.message, /download manager before deciding whether to retry/);
+  assert.equal(lostStart.downloadCalls.length, 1);
+
+  const lostStorage = createBackgroundFixture({ authorizedOrigins: grants, downloadsPermission: true, failDownloadStorageWrite: true });
+  await lostStorage.connect();
+  const storageUnknown = await lostStorage.request({ command: "download", tab_id: 7, url: "https://download.test/a" });
+  assert.equal(storageUnknown.delivered, null);
+  assert.equal(storageUnknown.outcome_unknown, true);
+  assert.equal(storageUnknown.download_ref, null, "a ref is returned only when its lookup mapping was stored");
+  assert.equal(lostStorage.downloadCalls.length, 1);
+
+  const searchFailure = createBackgroundFixture({ authorizedOrigins: grants, downloadsPermission: true, failDownloadSearch: true });
+  await searchFailure.connect();
+  const searchStart = await searchFailure.request({ command: "download", tab_id: 7, url: "https://download.test/a" });
+  const unavailableStatus = await searchFailure.request({ command: "download_status", tab_id: 7,
+    download_ref: searchStart.download_ref });
+  assert.equal(unavailableStatus.status, "unavailable");
+  assert.equal(searchFailure.downloadCalls.length, 1);
+
+  const firefox = createBackgroundFixture({ browserName: "firefox", authorizedOrigins: grants, downloadsPermission: true });
+  await firefox.connect();
+  const firefoxStart = await firefox.request({ command: "download", tab_id: 7, url: "https://download.test/a" });
+  assert.equal(firefoxStart.status, "started");
+  assert.equal(firefox.storedDownloadEntries.length, 0, "Firefox fixture exercises the session-only in-memory ref store");
+  const firefoxStatus = await firefox.request({ command: "download_status", tab_id: 7, download_ref: firefoxStart.download_ref });
+  assert.equal(firefoxStatus.status, "in_progress");
+
+  const capped = createBackgroundFixture({ authorizedOrigins: grants, downloadsPermission: true });
+  await capped.connect();
+  for (let index = 0; index < 32; index += 1) {
+    const result = await capped.request({ command: "download", tab_id: 7, url: `https://download.test/${index}` });
+    assert.equal(result.status, "started");
+  }
+  const overCap = await capped.request({ command: "download", tab_id: 7, url: "https://download.test/overflow" });
+  assert.equal(overCap.status, "limit_reached");
+  assert.equal(capped.downloadCalls.length, 32);
+}
+
 (async () => {
   await testDOMContentBoundaries();
   await testContentCursorPages();
@@ -889,6 +1116,7 @@ async function testAuthorizedExistingTabNavigation() {
   await testSnapshotStopsBeforeUnrefableControl();
   await testAuthorizationAndNavigation();
   await testAuthorizedExistingTabNavigation();
+  await testAuthorizedDownloadTracking();
   process.stdout.write(process.argv.includes("--emit-json") ? `${unicodeJSON}\n` : "browser content fixture passed\n");
 })().catch(error => {
   process.stderr.write(`${error.stack || error}\n`);

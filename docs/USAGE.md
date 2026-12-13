@@ -7,6 +7,7 @@ This guide explains how an agent controls your Mac with mac-control-mcp, with ev
 For Chrome, Firefox, and Safari page access, see [Browser DOM control](BROWSER_CONTROL.md).
 When reading visible body content beyond one bounded page, continue with the returned single-use `next_content_cursor`; it is tied to the unchanged authorized page and does not scroll.
 `mac_browser_navigate` can change an existing authorized tab only when both its current site and destination origin are already permitted; inspect a fresh snapshot after navigation or an unknown outcome.
+`mac_browser_download` starts a direct download only after the source and destination sites and the optional browser `downloads` permission are already authorized; check `mac_browser_download_status` with its opaque ref, and inspect the browser download manager before retrying an unknown start.
 
 You normally do not call these tools yourself. You describe a task, and the agent picks the tools. Knowing how they work helps you write better requests and understand errors.
 
