@@ -105,6 +105,11 @@ private struct MenuPathTests {
         testRefusesAnUnprovenSubmenuParent()
         testOnlyExplicitBooleanEnablesMutation()
         testMutationFlagRequiresAnActualBoolean()
+        testTargetPressRequiresAnExactAXMenuItemLeaf()
+        testTargetPressRequiresTheSameFreshPathSnapshotAndRef()
+        testTargetPressEvidenceSeparatesAttemptAndAcknowledgement()
+        testMenuMutationUnknownOutcomeIsNotWrappedTwice()
+        testEitherExplicitMenuOptionEnablesMutationGate()
         print("Menu path tests passed")
     }
 
@@ -596,6 +601,99 @@ private struct MenuPathTests {
         precondition(!MenuPathMutationPolicy.opensSubmenus(NSNumber(value: 1)),
                      "integer truthy values must not opt into a visible mutation")
         precondition(!MenuPathMutationPolicy.opensSubmenus("true"))
+    }
+
+    private static func testTargetPressRequiresAnExactAXMenuItemLeaf() {
+        precondition(MenuPathTargetPressPolicy.isEligible(role: "AXMenuItem", childrenComplete: true,
+                                                          childRoles: [], pressActionAvailable: true))
+        precondition(!MenuPathTargetPressPolicy.isEligible(role: "AXMenuBarItem", childrenComplete: true,
+                                                           childRoles: [], pressActionAvailable: true))
+        precondition(!MenuPathTargetPressPolicy.isEligible(role: "AXMenuItem", childrenComplete: false,
+                                                           childRoles: nil, pressActionAvailable: true))
+        precondition(!MenuPathTargetPressPolicy.isEligible(role: "AXMenuItem", childrenComplete: true,
+                                                           childRoles: ["AXMenu"], pressActionAvailable: true),
+                     "a final submenu item must not be pressed as a leaf")
+        precondition(!MenuPathTargetPressPolicy.isEligible(role: "AXMenuItem", childrenComplete: true,
+                                                           childRoles: nil, pressActionAvailable: true),
+                     "unreadable child roles cannot prove a leaf")
+        precondition(!MenuPathTargetPressPolicy.isEligible(role: "AXMenuItem", childrenComplete: true,
+                                                           childRoles: [], pressActionAvailable: false))
+    }
+
+    private static func testTargetPressRequiresTheSameFreshPathSnapshotAndRef() {
+        let expected = [
+            MenuPathResolvedPrefixComponent(component: "File", identity: "file", role: "AXMenuBarItem"),
+            MenuPathResolvedPrefixComponent(component: "Save", identity: "save", role: "AXMenuItem"),
+        ]
+        precondition(MenuPathTargetPressPolicy.matchesFreshResolution(
+            expected: expected, current: expected, expectedSnapshot: "snapshot-a", currentSnapshot: "snapshot-a",
+            expectedTargetRef: "snapshot-a.2", currentTargetRef: "snapshot-a.2"
+        ))
+
+        let changedIdentity = [expected[0],
+            MenuPathResolvedPrefixComponent(component: "Save", identity: "replacement", role: "AXMenuItem")]
+        let changedComponent = [expected[0],
+            MenuPathResolvedPrefixComponent(component: "Export", identity: "save", role: "AXMenuItem")]
+        let changedRole = [expected[0],
+            MenuPathResolvedPrefixComponent(component: "Save", identity: "save", role: "AXMenu")]
+        for changed in [changedIdentity, changedComponent, changedRole] {
+            precondition(!MenuPathTargetPressPolicy.matchesFreshResolution(
+                expected: expected, current: changed, expectedSnapshot: "snapshot-a", currentSnapshot: "snapshot-a",
+                expectedTargetRef: "snapshot-a.2", currentTargetRef: "snapshot-a.2"
+            ), "a changed component, role, or identity must fail before AXPress")
+        }
+        precondition(!MenuPathTargetPressPolicy.matchesFreshResolution(
+            expected: expected, current: expected, expectedSnapshot: "snapshot-a", currentSnapshot: "snapshot-b",
+            expectedTargetRef: "snapshot-a.2", currentTargetRef: "snapshot-a.2"
+        ))
+        precondition(!MenuPathTargetPressPolicy.matchesFreshResolution(
+            expected: expected, current: expected, expectedSnapshot: "snapshot-a", currentSnapshot: "snapshot-a",
+            expectedTargetRef: "snapshot-a.2", currentTargetRef: "snapshot-a.3"
+        ))
+    }
+
+    private static func testTargetPressEvidenceSeparatesAttemptAndAcknowledgement() {
+        var notSent = MenuPathTargetPressEvidence()
+        precondition(!notSent.attempted && !notSent.acknowledged)
+        notSent.actionReturned(success: true)
+        precondition(!notSent.attempted && !notSent.acknowledged,
+                     "a success callback cannot invent an attempt")
+
+        var rejectedByAX = MenuPathTargetPressEvidence()
+        rejectedByAX.willSend()
+        rejectedByAX.actionReturned(success: false)
+        precondition(rejectedByAX.attempted && !rejectedByAX.acknowledged)
+
+        var acknowledged = MenuPathTargetPressEvidence()
+        acknowledged.willSend()
+        acknowledged.actionReturned(success: true)
+        precondition(acknowledged.attempted && acknowledged.acknowledged,
+                     "AXPress acknowledgment is recorded separately from application effect verification")
+    }
+
+    private static func testMenuMutationUnknownOutcomeIsNotWrappedTwice() {
+        let details: [String: Any] = [
+            "submenu_press_attempts": ["File"],
+            "target_press_attempted": true,
+            "target_press_acknowledged": true,
+            "cause": "post-action foreground check failed",
+        ]
+        precondition(MenuPathMutationOutcomePolicy.isAlreadyWrappedUnknownOutcome(
+            code: "OUTCOME_UNKNOWN", details: details))
+        precondition(!MenuPathMutationOutcomePolicy.isAlreadyWrappedUnknownOutcome(
+            code: "OUTCOME_UNKNOWN", details: ["cause": "unwrapped"]))
+        precondition(!MenuPathMutationOutcomePolicy.isAlreadyWrappedUnknownOutcome(
+            code: "FOCUS_LOST", details: details))
+    }
+
+    private static func testEitherExplicitMenuOptionEnablesMutationGate() {
+        precondition(!MenuPathMutationPolicy.mutatesMenu(openSubmenus: nil, pressTarget: nil))
+        precondition(!MenuPathMutationPolicy.mutatesMenu(openSubmenus: NSNumber(value: false),
+                                                         pressTarget: NSNumber(value: false)))
+        precondition(MenuPathMutationPolicy.mutatesMenu(openSubmenus: NSNumber(value: true), pressTarget: nil))
+        precondition(MenuPathMutationPolicy.mutatesMenu(openSubmenus: nil, pressTarget: NSNumber(value: true)))
+        precondition(!MenuPathMutationPolicy.mutatesMenu(openSubmenus: NSNumber(value: 1),
+                                                         pressTarget: "true"))
     }
 
     private static func testRefusesAnUnprovenSubmenuParent() {

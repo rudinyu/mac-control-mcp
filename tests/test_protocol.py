@@ -1083,17 +1083,27 @@ class MCPProtocolTests(unittest.TestCase):
         listed = {tool["name"]: tool for tool in self.request("tools/list")["result"]["tools"]}
         tool = listed["mac_menu_resolve"]
         self.assertEqual(tool["inputSchema"]["required"], ["app", "path"])
-        self.assertEqual(set(tool["inputSchema"]["properties"]), {"app", "path", "open_submenus"})
+        self.assertEqual(set(tool["inputSchema"]["properties"]), {"app", "path", "open_submenus", "press_target"})
         self.assertEqual(tool["inputSchema"]["properties"]["open_submenus"]["type"], "boolean")
         self.assertFalse(tool["inputSchema"]["properties"]["open_submenus"]["default"])
         self.assertIn("defaults to false", tool["inputSchema"]["properties"]["open_submenus"]["description"])
+        self.assertEqual(tool["inputSchema"]["properties"]["press_target"]["type"], "boolean")
+        self.assertFalse(tool["inputSchema"]["properties"]["press_target"]["default"])
+        self.assertIn("defaults to false", tool["inputSchema"]["properties"]["press_target"]["description"])
+        self.assertIn("complete direct children", tool["inputSchema"]["properties"]["press_target"]["description"])
+        self.assertIn("OUTCOME_UNKNOWN", tool["inputSchema"]["properties"]["press_target"]["description"])
+        self.assertIn("already in the foreground", tool["inputSchema"]["properties"]["press_target"]["description"])
         self.assertEqual(tool["inputSchema"]["properties"]["path"]["maxItems"], 16)
         self.assertEqual(tool["inputSchema"]["properties"]["path"]["items"]["maxLength"], 200)
         self.assertFalse(tool["annotations"]["readOnlyHint"])
+        self.assertTrue(tool["annotations"]["destructiveHint"])
         self.assertIn("By default this is read-only", tool["description"])
-        self.assertIn("does not activate", tool["description"])
-        self.assertIn("must already be frontmost", tool["description"])
-        self.assertIn("final path item is never pressed", tool["description"])
+        self.assertIn("never activate the app", tool["description"])
+        self.assertIn("final presses require a fresh", tool["description"])
+        self.assertIn("press_target:true", tool["description"])
+        self.assertIn("immediately before the final target press", tool["description"])
+        self.assertNotIn("before and after each press", tool["description"])
+        self.assertIn("final_leaf_activated field stays false", tool["description"])
         self.assertIn("does not guarantee the menu structure stays unchanged", tool["description"])
         self.assertIn("closed submenu may not be exposed", tool["description"])
         self.assertEqual(
@@ -1102,7 +1112,8 @@ class MCPProtocolTests(unittest.TestCase):
         )
         self.assertEqual(tool["outputSchema"]["required"], [
             "app", "bundle_id", "pid", "snapshot", "complete", "path", "target_ref", "target_role",
-            "open_submenus", "submenu_press_attempts", "submenu_press_acknowledged", "final_leaf_activated", "message",
+            "open_submenus", "press_target", "submenu_press_attempts", "submenu_press_acknowledged",
+            "target_press_attempted", "target_press_acknowledged", "final_leaf_activated", "message",
         ])
 
         response = self.request("tools/call", {
@@ -1125,6 +1136,16 @@ class MCPProtocolTests(unittest.TestCase):
             self.assertEqual(no_mutation["code"], "APP_NOT_FOUND")
             self.assertFalse(no_mutation["delivered"])
 
+        for press_target in (None, False, True):
+            arguments = {"app": "No Such App 7f3c", "path": ["File", "Export"]}
+            if press_target is not None:
+                arguments["press_target"] = press_target
+            result = self.request("tools/call", {"name": "mac_menu_resolve", "arguments": arguments})["result"]
+            self.assertTrue(result["isError"])
+            no_target = json.loads(result["content"][0]["text"])["error"]
+            self.assertEqual(no_target["code"], "APP_NOT_FOUND")
+            self.assertFalse(no_target["delivered"])
+
         malformed = self.request("tools/call", {
             "name": "mac_menu_resolve",
             "arguments": {"app": "No Such App 7f3c", "path": ["File"], "open_submenus": 1},
@@ -1132,6 +1153,15 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertTrue(malformed["isError"])
         invalid_flag = json.loads(malformed["content"][0]["text"])["error"]
         self.assertEqual(invalid_flag["code"], "INVALID_ARGS")
+
+        malformed_target = self.request("tools/call", {
+            "name": "mac_menu_resolve",
+            "arguments": {"app": "No Such App 7f3c", "path": ["File"], "press_target": 1},
+        })["result"]
+        self.assertTrue(malformed_target["isError"])
+        invalid_target_flag = json.loads(malformed_target["content"][0]["text"])["error"]
+        self.assertEqual(invalid_target_flag["code"], "INVALID_ARGS")
+        self.assertFalse(invalid_target_flag["delivered"])
 
     def test_14_ax_select_text_schema_and_private_errors(self):
         listed = {tool["name"]: tool for tool in self.request("tools/list")["result"]["tools"]}
