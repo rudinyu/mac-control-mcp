@@ -90,7 +90,7 @@ class OperationTimelineTests(unittest.TestCase):
         timeline = OperationTimeline()
         actions = (
             "screenshot", "click", "double_click", "right_click",
-            "drag", "scroll", "type", "key",
+            "drag", "move", "scroll", "type", "key",
         )
         for index, action in enumerate(actions):
             timeline.record_computer_use_call(

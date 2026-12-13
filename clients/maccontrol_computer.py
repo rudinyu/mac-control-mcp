@@ -701,7 +701,9 @@ class _MacControlComputerAdapter:
 class OpenAIComputerAdapter(_MacControlComputerAdapter):
     """Translate one Responses API ``computer_call`` into one MacControl call."""
 
-    supported_actions = ("screenshot", "click", "double_click", "drag", "scroll", "type", "keypress")
+    supported_actions = (
+        "screenshot", "click", "double_click", "drag", "move", "scroll", "type", "keypress",
+    )
 
     def handle_call(self, call: Mapping[str, Any]) -> DispatchResult:
         if not isinstance(call, Mapping) or call.get("type") != "computer_call":
@@ -789,6 +791,11 @@ class OpenAIComputerAdapter(_MacControlComputerAdapter):
             if modifiers:
                 parameters["modifiers"] = modifiers
             return "drag", parameters
+        if action == "move":
+            _reject_extra_keys(raw, {"type", "x", "y", "keys"}, action)
+            _empty_modifiers(raw.get("keys"), action, shape="array")
+            x, y = self._openai_point(raw)
+            return "move", {"x": x, "y": y}
         if action == "scroll":
             _reject_extra_keys(raw, {"type", "x", "y", "scroll_x", "scroll_y", "keys"}, action)
             _empty_modifiers(raw.get("keys"), action, shape="array")
