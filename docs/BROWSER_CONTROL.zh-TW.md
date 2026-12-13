@@ -1,6 +1,6 @@
 # 瀏覽器 DOM 控制
 
-MacControl 新增 `mac_browser_tabs`、`mac_browser_snapshot` 與 `mac_browser_action`，支援 Chrome、Firefox 和 Safari。這些工具使用瀏覽器擴充功能作為獨立的控制來源，不經過 macOS 輔助使用權限。
+MacControl 新增 `mac_browser_tabs`、`mac_browser_snapshot`、`mac_browser_action` 與 `mac_browser_navigate`，支援 Chrome、Firefox 和 Safari。這些工具使用瀏覽器擴充功能作為獨立的控制來源，不經過 macOS 輔助使用權限。
 
 ## 設定 Chrome 和 Firefox
 
@@ -46,5 +46,7 @@ Safari app 與 app extension 共用 `group.tw.com.eaman.MacControlBrowser`。這
 可見度檢查會保守略過任何計算樣式中 `clip` 或 `clip-path` 非預設值的正文元素與祖先。正文與控制標籤的目標矩形必須完整位於 window viewport（`innerWidth` × `innerHeight`）內；完全在 viewport 外、部分越界，或 viewport 尺寸未知／為零時都會略過，也不回傳該控制項的 aria-label、title、placeholder 或 alt。視窗外的 link 仍可能以空標籤附 ref，供 `scroll_into_view` 使用。正文節點自身若有 `overflow-x` 或 `overflow-y` 設為 `auto`、`clip`、`hidden`、`overlay` 或 `scroll`，也會略過；祖先的 overflow 裁切框則必須完整包含節點矩形，部分或完全越界的節點都會略過。文字節點若其直接父元素的計算文字色彩 alpha 為 0，也會略過；這項檢查只看文字節點的直接父元素，讓自行設定不透明文字色彩的子元素仍可讀取。這是 DOM 矩形與文字色彩檢查，不會完整模擬 CSS mask、轉換後的非矩形繪製或其他元素遮擋，因此不代表像素級可見度。
 
 `mac_browser_action` 支援 `click`、`fill_text`、`check`、`uncheck`、`select_option` 與 `scroll_into_view`。不接受 JavaScript 或 CSS selector。`fill_text` 會拒絕密碼欄位與非文字輸入欄位，不會回傳欄位內容，並回報輸入文字是否與讀回結果相符。點擊可能送出表單或觸發其他頁面操作；重大操作前請先詢問使用者。
+
+`mac_browser_navigate` 會依 `browser` 和 `tab_id` 導覽一個已存在的分頁，不會建立新分頁，也不會讀取頁面內容。導覽前，目前頁面與目的地來源都必須已在擴充功能中授權；工具不會要求或授予權限。網址必須是沒有帳號／密碼、最多 4,096 個 Unicode 字元的絕對 HTTP 或 HTTPS URL。導覽可能替換頁面及未儲存狀態。回傳網址會移除查詢字串和片段。`delivered: true` 只表示瀏覽器接受 `tabs.update` 呼叫；不會檢查頁面是否載入，因此 `verified` 一律為 false。若 `outcome_unknown` 為 true，先檢查目前分頁或重新取得快照，再決定是否重試。依 MCP 取消語意，送出後取消呼叫不會收到工具結果，因此重試前仍須先檢查分頁。後續快照會重新檢查轉址後頁面的網站授權，未授權來源不會回傳 DOM。
 
 動作結果包含 `delivered`、`outcome_unknown` 和 `verified`。若 `outcome_unknown` 為 true，`delivered` 會是 null，表示動作可能已送到頁面，但沒有收到回覆。重試前先讀取新快照並檢查頁面現況，避免重複點擊或送出表單。已確認在送出前失敗時，會回報 `delivered: false` 和 `outcome_unknown: false`。點擊已送出不代表頁面結果已確認；請再讀取新快照。多個 MacControl MCP 程序會透過使用者專屬的私有 Unix socket 共用目前的 owner。次要程序會把瀏覽器請求轉送給 owner；由 owner 保留 Native Messaging 與 Safari bridge socket，並序列化瀏覽器資料流存取。取消轉送中的請求會關閉該請求的連線，並取消 owner 的等待；已中止的 Chrome 或 Firefox 資料流會先退役，不會再供後續請求使用。擴充功能只會在 Native Messaging handshake 成功後回報 `connected`。Safari 則在成功收到輪詢回覆後才回報已連線，輪詢失敗時會回到未連線狀態。
