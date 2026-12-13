@@ -28,12 +28,14 @@ _BROWSERS = {"chrome", "firefox", "safari"}
 _ACTIONS = {"click", "fill_text", "check", "uncheck", "select_option", "scroll_into_view"}
 _STEP_KINDS = {"locate", "action", "wait_visible_text", "readback"}
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_CONTENT_CURSOR = re.compile(r"bcp-[0-9a-f]{48}")
 _MAX_STEPS = 32
 _MAX_TOTAL_TIMEOUT_MS = 120_000
 _MAX_STEP_TIMEOUT_MS = 30_000
 _MAX_EXPECTED_TEXT = 400
 _MAX_ACTION_TEXT = 2_000
 _MAX_CALL_TIMEOUT_SECONDS = 10.0
+_MAX_CONTENT_PAGES = 16
 _WORKFLOW_JSON_SCHEMA = "maccontrol.browser-workflow"
 _WORKFLOW_JSON_VERSION = 1
 _MAX_WORKFLOW_JSON_BYTES = 65_536
@@ -377,10 +379,10 @@ class BrowserWorkflowRunner:
                         stop_reason = "cancelled"
                         break
                     try:
-                        snapshot = self._snapshot(
+                        observed = self._scan_visible_text(
                             workflow,
                             step_deadline,
-                            include_content=True,
+                            step.expected_text or "",
                             cancelled=cancelled,
                             step_kind=step.kind,
                         )
@@ -388,7 +390,6 @@ class BrowserWorkflowRunner:
                         record.state = stop.step_state
                         stop_reason = stop.reason
                         break
-                    observed = self._contains_text(snapshot.get("content"), step.expected_text or "")
                     if observed:
                         record.state = "observed"
                         record.observed = True
@@ -408,14 +409,17 @@ class BrowserWorkflowRunner:
 
             if step.kind == "readback":
                 try:
-                    snapshot = self._snapshot(
-                        workflow, step_deadline, include_content=True, cancelled=cancelled, step_kind=step.kind
+                    observed = self._scan_visible_text(
+                        workflow,
+                        step_deadline,
+                        step.expected_text or "",
+                        cancelled=cancelled,
+                        step_kind=step.kind,
                     )
                 except _RunnerStop as stop:
                     record.state = stop.step_state
                     stop_reason = stop.reason
                     break
-                observed = self._contains_text(snapshot.get("content"), step.expected_text or "")
                 record.observed = observed
                 if observed:
                     record.state = "verified"
@@ -443,7 +447,13 @@ class BrowserWorkflowRunner:
         cancelled: Callable[[], bool] | None,
         step_kind: str,
         action: str | None = None,
+        content_cursor: str | None = None,
     ) -> Mapping[str, Any]:
+        if content_cursor is not None and (
+            not include_content or type(content_cursor) is not str or
+            _CONTENT_CURSOR.fullmatch(content_cursor) is None
+        ):
+            raise _RunnerStop("content_unavailable", "failed")
         if self._is_cancelled(cancelled):
             raise _RunnerStop("cancelled", "cancelled")
         remaining = self._remaining(deadline)
@@ -456,6 +466,8 @@ class BrowserWorkflowRunner:
         }
         if include_content:
             arguments["include_content"] = True
+        if content_cursor is not None:
+            arguments["content_cursor"] = content_cursor
         try:
             response = self._call_tool(
                 _SNAPSHOT_TOOL,
@@ -476,6 +488,35 @@ class BrowserWorkflowRunner:
         if parsed is None:
             raise _RunnerStop("snapshot_unavailable", "failed")
         return parsed
+
+    def _scan_visible_text(
+        self,
+        workflow: BrowserWorkflow,
+        deadline: float,
+        expected_text: str,
+        *,
+        cancelled: Callable[[], bool] | None,
+        step_kind: str,
+    ) -> bool:
+        seen_cursors: set[str] = set()
+        content_cursor: str | None = None
+        for page_index in range(_MAX_CONTENT_PAGES):
+            snapshot = self._snapshot(
+                workflow,
+                deadline,
+                include_content=True,
+                cancelled=cancelled,
+                step_kind=step_kind,
+                content_cursor=content_cursor,
+            )
+            content_cursor = self._next_content_cursor(snapshot, seen_cursors)
+            if self._contains_text(snapshot.get("content"), expected_text):
+                return True
+            if content_cursor is None:
+                return False
+            if page_index + 1 == _MAX_CONTENT_PAGES:
+                raise _RunnerStop("content_unavailable", "failed")
+        return False
 
     def _call_tool(
         self,
@@ -644,6 +685,23 @@ class BrowserWorkflowRunner:
                 if expected_text in item["text"]:
                     return True
         return False
+
+    @staticmethod
+    def _next_content_cursor(snapshot: Mapping[str, Any], seen_cursors: set[str]) -> str | None:
+        truncated = snapshot.get("content_truncated")
+        if "content_truncated" in snapshot and type(truncated) is not bool:
+            raise _RunnerStop("content_unavailable", "failed")
+        cursor = snapshot.get("next_content_cursor")
+        if cursor is None:
+            if truncated is True:
+                raise _RunnerStop("content_unavailable", "failed")
+            return None
+        if truncated is False:
+            raise _RunnerStop("content_unavailable", "failed")
+        if type(cursor) is not str or _CONTENT_CURSOR.fullmatch(cursor) is None or cursor in seen_cursors:
+            raise _RunnerStop("content_unavailable", "failed")
+        seen_cursors.add(cursor)
+        return cursor
 
     @staticmethod
     def _is_cancelled(cancelled: Callable[[], bool] | None) -> bool:
@@ -1105,10 +1163,10 @@ class AsyncBrowserWorkflowRunner(BrowserWorkflowRunner):
                         stop_reason = "cancelled"
                         break
                     try:
-                        snapshot = await self._snapshot(
+                        observed = await self._scan_visible_text(
                             workflow,
                             step_deadline,
-                            include_content=True,
+                            step.expected_text or "",
                             cancelled=cancelled,
                             step_kind=step.kind,
                         )
@@ -1116,7 +1174,6 @@ class AsyncBrowserWorkflowRunner(BrowserWorkflowRunner):
                         record.state = stop.step_state
                         stop_reason = stop.reason
                         break
-                    observed = self._contains_text(snapshot.get("content"), step.expected_text or "")
                     if observed:
                         record.state = "observed"
                         record.observed = True
@@ -1136,10 +1193,10 @@ class AsyncBrowserWorkflowRunner(BrowserWorkflowRunner):
 
             if step.kind == "readback":
                 try:
-                    snapshot = await self._snapshot(
+                    observed = await self._scan_visible_text(
                         workflow,
                         step_deadline,
-                        include_content=True,
+                        step.expected_text or "",
                         cancelled=cancelled,
                         step_kind=step.kind,
                     )
@@ -1147,7 +1204,6 @@ class AsyncBrowserWorkflowRunner(BrowserWorkflowRunner):
                     record.state = stop.step_state
                     stop_reason = stop.reason
                     break
-                observed = self._contains_text(snapshot.get("content"), step.expected_text or "")
                 record.observed = observed
                 if observed:
                     record.state = "verified"
@@ -1175,7 +1231,13 @@ class AsyncBrowserWorkflowRunner(BrowserWorkflowRunner):
         cancelled: Callable[[], bool] | None,
         step_kind: str,
         action: str | None = None,
+        content_cursor: str | None = None,
     ) -> Mapping[str, Any]:
+        if content_cursor is not None and (
+            not include_content or type(content_cursor) is not str or
+            _CONTENT_CURSOR.fullmatch(content_cursor) is None
+        ):
+            raise _RunnerStop("content_unavailable", "failed")
         if self._is_cancelled(cancelled):
             raise _RunnerStop("cancelled", "cancelled")
         remaining = self._remaining(deadline)
@@ -1188,6 +1250,8 @@ class AsyncBrowserWorkflowRunner(BrowserWorkflowRunner):
         }
         if include_content:
             arguments["include_content"] = True
+        if content_cursor is not None:
+            arguments["content_cursor"] = content_cursor
         try:
             response = await self._call_tool(
                 _SNAPSHOT_TOOL,
@@ -1210,6 +1274,35 @@ class AsyncBrowserWorkflowRunner(BrowserWorkflowRunner):
         if parsed is None:
             raise _RunnerStop("snapshot_unavailable", "failed")
         return parsed
+
+    async def _scan_visible_text(
+        self,
+        workflow: BrowserWorkflow,
+        deadline: float,
+        expected_text: str,
+        *,
+        cancelled: Callable[[], bool] | None,
+        step_kind: str,
+    ) -> bool:
+        seen_cursors: set[str] = set()
+        content_cursor: str | None = None
+        for page_index in range(_MAX_CONTENT_PAGES):
+            snapshot = await self._snapshot(
+                workflow,
+                deadline,
+                include_content=True,
+                cancelled=cancelled,
+                step_kind=step_kind,
+                content_cursor=content_cursor,
+            )
+            content_cursor = self._next_content_cursor(snapshot, seen_cursors)
+            if self._contains_text(snapshot.get("content"), expected_text):
+                return True
+            if content_cursor is None:
+                return False
+            if page_index + 1 == _MAX_CONTENT_PAGES:
+                raise _RunnerStop("content_unavailable", "failed")
+        return False
 
     async def _call_tool(
         self,
