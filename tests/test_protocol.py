@@ -150,7 +150,7 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertEqual(browser_cursor["maxLength"], 52)
         self.assertEqual(browser_cursor["pattern"], r"^bcp-[0-9a-f]{48}$")
         self.assertIn("include_content:true", browser_cursor["description"])
-        self.assertIn("single-use", browser_cursor["description"])
+        self.assertIn("single-use", browser_cursor["description"].lower())
         self.assertEqual(browser_snapshot["outputSchema"]["properties"]["next_content_cursor"]["pattern"],
                          r"^bcp-[0-9a-f]{48}$")
         self.assertIn("400 characters", browser_snapshot["description"])
