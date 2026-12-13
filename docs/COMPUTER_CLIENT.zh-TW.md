@@ -1,0 +1,83 @@
+# OpenAI／Claude Computer Use 配接器
+
+`clients/maccontrol_computer.py` 是一個使用 Python 標準函式庫的輸入配接核心。它接收呼叫端已取得的 provider tool call，透過呼叫端注入的同步 MCP `tools/call` transport 呼叫同一 session 中的 `mac_computer_use`，再把最新的 JPEG 視窗圖整理成該 provider 的 tool result。
+
+此模組不實作模型迴圈、不安裝或匯入 OpenAI／Anthropic SDK、不讀取 API key，也不呼叫外部模型 API。呼叫端負責建立 MCP session、管理模型憑證和 provider 對話，並把 `DispatchResult.provider_output` 送回同一個 provider 對話。
+
+## 使用方式
+
+transport 必須已綁定一個初始化完成的 MCP session，接受 `(tool_name, arguments, timeout=seconds)`，並回傳 MCP tools/call 的 mapping 結果，其中包含 `structuredContent` 與 `content` 圖片區塊。此介面不建立 session，也不接管背景工作。
+
+```python
+from clients.maccontrol_computer import OpenAIComputerAdapter
+
+adapter = OpenAIComputerAdapter(
+    caller_bound_tools_call,
+    app="Safari",
+    window_id=None,          # 可選；若已知目標視窗，請明確傳入 ID
+    full_resolution=False,  # MacControl 的預設視窗像素模式
+    timeout=60.0,
+)
+
+# 每次只交一個完整的 Responses API computer_call。
+result = adapter.handle_call(computer_call)
+send_to_same_provider_conversation(result.provider_output)
+inspect_locally(result.mcp_evidence)
+```
+
+Anthropic 使用 `AnthropicComputerAdapter`。把 `toolset_definition()` 放進 provider 的 `tools`，並在呼叫端設定單一 computer member per turn（例如 `tool_choice` 的 `disable_parallel_tool_use: true`）；adapter 仍會拒絕同一回應中的多個 computer `tool_use`，並為每個 block 回傳 `is_error: true`，不呼叫 MCP。
+
+```python
+from clients.maccontrol_computer import AnthropicComputerAdapter
+
+adapter = AnthropicComputerAdapter(caller_bound_tools_call, app="Safari")
+tool_definition = adapter.toolset_definition()
+result = adapter.handle_response(anthropic_message)
+send_to_same_provider_conversation(result.provider_output)
+```
+
+如果其他程式碼透過同一 MCP session 呼叫 `mac_computer_use`，先呼叫 `adapter.invalidate()`。若 MCP transport timeout、回應無法驗證或 session 狀態不明，adapter 會丟棄本機 token；先取得新截圖、檢查畫面，再交下一個視覺輸入。它不會自動重試。`invalidate()` 只作廢截圖 token，不會解除已固定的 PID／window ID／bundle ID；要換 App 或視窗，請建立新的 adapter instance。
+
+## 證據與截圖 token
+
+- 第一次呼叫需先送一個 provider `screenshot` action。後續視覺輸入只能使用 adapter 剛收到的 MacControl `screenshot_id`；ID 在 adapter 內管理，不會出現在 provider output 或 `mcp_evidence`。
+- 每個 MacControl 輸入都在 transport 呼叫前消耗本機 token。成功輸入會收到新的視窗圖和下一個一次性 token；timeout、協定錯誤、stale ID、未確認或無法驗證的回應都不會重放舊動作。
+- adapter 固定要求 `background: true`、`mode: "background_window"`、`coordinate_space: "image_pixels_top_left"`，並固定 PID／window ID／bundle ID 目標。座標必須是最新回傳影像中的整數像素，並落在該圖寬高內。它不支援全桌面或未縮放的桌面座標。
+- MacControl 截圖回應必須是 `keyboard_ready=false`、`event_posted=false`、`delivered=false`、`verified=false`。只有 MacControl 回傳 `keyboard_ready=true` 時，adapter 才送 `type` 或 `key`；該狀態須來自同一目標視窗的 click／double click 後圖像。右鍵與拖曳會關閉此狀態；Enter、Return、Tab、Escape 也會關閉。
+- 輸入成功回應必須保留 `event_posted=true`、`delivered="unknown"`、`verified=false`。這只表示事件已嘗試張貼，不表示 App 已接收或畫面效果已驗證。`mcp_evidence` 保留原始結構化證據但去除 `screenshot_id`；provider output 只包含 provider 協定要求的圖片，沒有 MCP metadata。
+- 截圖 JPEG 只在記憶體中轉交 provider output，不寫入檔案或記錄。若呼叫端把圖片送給遠端模型服務，圖片仍會離開本機；這由呼叫端的 provider 流程決定。
+- Claude 目前 computer toolset 的上限是最長邊 2,576 px、影像視覺 token 4,784。adapter 不會縮圖或換算座標；超限時回傳 `is_error` 並作廢 token，避免送出無法符合規格的圖片。
+
+## 支援的動作
+
+| Provider | 支援的單次動作 | MacControl 對應與限制 |
+| --- | --- | --- |
+| OpenAI Responses | `screenshot` | 回傳 `computer_call_output`，含 `computer_screenshot` type 與 JPEG data URL；不附加未定義欄位。 |
+| OpenAI Responses | `click`、`double_click` | 僅支援明確整數像素座標；click 僅 left/right；不支援滑鼠修飾鍵。 |
+| OpenAI Responses | `scroll` | 需要 x/y、`scroll_x` 和 `scroll_y`；採官方 integration recipe 的 `max(1, abs(round(delta / 100)))`，ties-to-even，並反轉水平／垂直符號以符合 MacControl 的 positive-left/up 線數。修飾鍵拒絕。 |
+| OpenAI Responses | `type`、`keypress` | `type` 為 1–2,000 字元；`keypress` 限一個 MacControl 支援的字元或命名鍵，可含唯一的 `cmd`、`shift`、`alt`、`ctrl` 對應修飾鍵。 |
+| Anthropic `computer_toolset_20260801` | `screenshot` | 回傳匹配 `tool_use_id`、`toolset_name: "computer"` 的 `tool_result`，附 JPEG image block。文字明示圖片只涵蓋所選 App 視窗，座標原點在圖片左上。 |
+| Anthropic `computer_toolset_20260801` | `left_click`、`right_click`、`double_click` | 必須提供明確整數 `coordinate`；拒絕省略座標和 `text` 修飾鍵。 |
+| Anthropic `computer_toolset_20260801` | `scroll` | 必須提供座標、方向與 1–20 的整數 `scroll_amount`；不支援省略座標或修飾鍵。 |
+| Anthropic `computer_toolset_20260801` | `type`、`key` | `type` 為 1–2,000 字元；`key` 僅支援一個 key/chord、`repeat` 必須為 1。 |
+
+Claude toolset 的 10 個不支援 member（`zoom`、`middle_click`、`triple_click`、`left_click_drag`、`mouse_move`、`left_mouse_down`、`left_mouse_up`、`cursor_position`、`hold_key`、`wait`）會由 `toolset_definition()` 以每 member `{"enabled": false}` 明確停用。其餘未知成員、縮放圖、浮點／其他座標格式、未支援按鍵、滑鼠 modifiers、缺少／格式錯誤／非空的 OpenAI `pending_safety_checks`、不完整 provider call 和多 action 批次都拒絕。
+
+OpenAI action 的完整 schema 仍允許 `drag`、`move`、`wait`、更多 click buttons 及滑鼠 modifiers；此 adapter 目前不實作這些動作。Anthropic 工具規格描述完整顯示器，而 MacControl adapter 僅能提供並操作一個指定 App 視窗，不能視為完整 Anthropic 桌面環境。
+
+## 錯誤處理
+
+- Python 呼叫遇到 timeout 或 MCP 錯誤時會拋 `MCPDispatchError`，其中 `outcome_unknown` 區分截圖觀察和可能已送出的輸入。協定或回應證據不符時會拋 `MCPProtocolError`；若視覺輸入可能已張貼，錯誤文字會要求不要重送並先取新截圖。
+- Anthropic tool call 以 `tool_result` 和 `is_error: true` 回報拒絕／失敗。若輸入已送出、回覆未知或圖片無法提供，錯誤文字會明示可能已張貼、效果未確認、禁止直接重送，且應先擷取新圖。
+- 單一動作錯誤不會自動重試。若 provider 回應內同時包含其他 computer calls，整批在送 MCP 前拒絕；每一個 `tool_use` 都收到 error result，舊 token 作廢。
+
+## 驗證狀態與限制
+
+`python3 -B tests/test_computer_client.py` 使用合成 JPEG marker 與 fake MCP transport，離線檢查 provider 參數映射、token/keyboard 契約、失敗與 timeout、stale token、錯誤證據、target pinning、批次拒絕及 provider result shape。這不是 OpenAI／Anthropic API 呼叫，也不是 SDK 相容性測試。未做實機視窗驗收，未在真實 provider 端驗證 JPEG／限制回應；支援範圍限於表格中的單視窗、單 action 子集。真實 macOS MCP session 的 transport 由呼叫端供應。
+
+## 官方 schema 來源
+
+- [OpenAI Computer use guide](https://developers.openai.com/api/docs/guides/tools-computer-use)：Responses `computer_call` 的 ordered `actions[]`、`status` 和 `computer_call_output` 圖片回傳。
+- [OpenAI Computer use integration recipes](https://developers.openai.com/api/docs/guides/tools-computer-use-integration)：動作按鍵／button 對應、scroll delta 至 wheel click 的 ties-to-even 換算。
+- [OpenAI Responses API reference](https://developers.openai.com/api/reference/resources/responses/methods/create)：computer action/output 欄位和 `pending_safety_checks`。
+- [Anthropic Computer use tool](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool)：`computer_toolset_20260801` member、tool result、configs、座標及圖片尺寸限制。
