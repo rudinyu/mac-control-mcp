@@ -1,0 +1,386 @@
+"""Offline contract tests for the caller-owned browser workflow runner."""
+
+from __future__ import annotations
+
+import json
+import sys
+import unittest
+from pathlib import Path
+from typing import Any, Mapping
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from clients.maccontrol_browser_workflow import (
+    BrowserWorkflow,
+    BrowserWorkflowRunner,
+    Locator,
+    WorkflowDefinitionError,
+    WorkflowStep,
+)
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class FakeBrowserMCP:
+    """Implements only the two existing browser tools; no browser is launched."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict[str, Any], float]] = []
+        self.snapshot_refs: list[str] = []
+        self.action_calls: list[dict[str, Any]] = []
+        self.snapshot_count = 0
+        self.filled_value: str | None = None
+        self.duplicate_target = False
+        self.snapshot_browser: str | None = None
+        self.omit_snapshot_browser = False
+        self.malformed_item = False
+        self.truncated_snapshot = False
+        self.visible = True
+        self.action_result: dict[str, Any] | None = None
+        self.raise_action: Exception | None = None
+        self.clock: FakeClock | None = None
+        self.advance_on_action_seconds = 0.0
+
+    def __call__(
+        self,
+        name: str,
+        arguments: Mapping[str, Any],
+        *,
+        timeout: float,
+    ) -> Mapping[str, Any]:
+        tool = name
+        arguments = dict(arguments)
+        self.calls.append((tool, arguments, timeout))
+        if tool == "mac_browser_snapshot":
+            self.snapshot_count += 1
+            ref = f"mc-{self.snapshot_count:032x}"
+            self.snapshot_refs.append(ref)
+            items: list[dict[str, Any]] = [{"role": "textbox", "text": "Search", "ref": ref}]
+            if self.duplicate_target:
+                items.append({"role": "textbox", "text": "Search", "ref": f"mc-{self.snapshot_count + 100:032x}"})
+            if self.malformed_item:
+                items.append({"text": "Search"})
+            evidence: dict[str, Any] = {
+                "connected": True,
+                "user_action_required": False,
+                "busy": False,
+                "owner_active": False,
+                "tab_id": arguments["tab_id"],
+                "url": "https://private.example.test/form?token=do-not-return",
+                "title": "Private synthetic form",
+                "items": items,
+                "truncated": self.truncated_snapshot,
+            }
+            if not self.omit_snapshot_browser:
+                evidence["browser"] = self.snapshot_browser or arguments["browser"]
+            if arguments.get("include_content") is True:
+                evidence["content"] = ([{"type": "paragraph", "text": "Saved: private synthetic value"}]
+                                        if self.visible and self.filled_value is not None else [])
+                evidence["content_truncated"] = False
+            return {"isError": False, "structuredContent": evidence, "content": []}
+        if tool != "mac_browser_action":
+            raise AssertionError(f"unexpected tool: {tool}")
+
+        self.action_calls.append(arguments)
+        if self.clock is not None:
+            self.clock.now += self.advance_on_action_seconds
+        if self.raise_action is not None:
+            error, self.raise_action = self.raise_action, None
+            raise error
+        if arguments["ref"] != self.snapshot_refs[-1]:
+            raise AssertionError("action did not use the most recent snapshot ref")
+        if self.action_result is not None:
+            return {"isError": False, "structuredContent": dict(self.action_result), "content": []}
+        self.filled_value = arguments.get("text")
+        return {
+            "isError": False,
+            "structuredContent": {
+                "browser": arguments["browser"],
+                "connected": True,
+                "user_action_required": False,
+                "busy": False,
+                "owner_active": False,
+                "tab_id": arguments["tab_id"],
+                "action": arguments["action"],
+                "delivered": True,
+                "outcome_unknown": False,
+                "verified": arguments["action"] == "fill_text",
+                "message": "Sensitive form value must not escape this fake response.",
+            },
+            "content": [],
+        }
+
+def _form_workflow() -> BrowserWorkflow:
+    return BrowserWorkflow(
+        name="synthetic_form",
+        browser="chrome",
+        tab_id=17,
+        steps=(
+            WorkflowStep.locate("locate", role="textbox", label="Search"),
+            WorkflowStep.act("fill", role="textbox", label="Search", action="fill_text",
+                             text="private synthetic value"),
+            WorkflowStep.wait_for_text("wait", expected_text="Saved", timeout_ms=100, poll_interval_ms=25),
+            WorkflowStep.readback_text("readback", expected_text="Saved"),
+        ),
+    )
+
+
+class BrowserWorkflowTests(unittest.TestCase):
+    def make_runner(self, fake: FakeBrowserMCP, clock: FakeClock | None = None) -> BrowserWorkflowRunner:
+        clock = clock or FakeClock()
+        return BrowserWorkflowRunner(fake, clock=clock, sleep=clock.sleep)
+
+    def test_synthetic_form_locate_fill_wait_readback_uses_fresh_refs_and_redacts(self) -> None:
+        fake = FakeBrowserMCP()
+        runner = self.make_runner(fake)
+        runner.register(_form_workflow())
+
+        result = runner.run("synthetic_form")
+        report = result.as_dict()
+
+        self.assertEqual(report["state"], "completed")
+        self.assertIsNone(report["stop_reason"])
+        self.assertEqual([step["state"] for step in report["steps"]],
+                         ["observed", "verified", "observed", "verified"])
+        self.assertEqual(len(fake.action_calls), 1)
+        self.assertEqual(fake.action_calls[0]["action"], "fill_text")
+        self.assertEqual(fake.action_calls[0]["ref"], fake.snapshot_refs[1])
+        self.assertNotEqual(fake.action_calls[0]["ref"], fake.snapshot_refs[0])
+        self.assertEqual(fake.snapshot_count, 4)
+        self.assertEqual([call[0] for call in fake.calls], [
+            "mac_browser_snapshot", "mac_browser_snapshot", "mac_browser_action",
+            "mac_browser_snapshot", "mac_browser_snapshot",
+        ])
+        self.assertTrue(all(timeout > 0 for _, _, timeout in fake.calls))
+        serialized = json.dumps(report)
+        for private in ("private synthetic value", "Sensitive form value", "Saved", "https://",
+                        "private.example.test", "Private synthetic form", "Search"):
+            self.assertNotIn(private, serialized)
+
+    def test_action_only_workflow_completion_does_not_claim_effect_verification(self) -> None:
+        fake = FakeBrowserMCP()
+        runner = self.make_runner(fake)
+        runner.register(BrowserWorkflow(
+            "click_only", "chrome", 17,
+            (WorkflowStep.act("click", role="textbox", label="Search", action="click"),),
+        ))
+
+        report = runner.run("click_only").as_dict()
+
+        self.assertEqual(report["state"], "completed")
+        self.assertEqual(report["steps"][0]["state"], "dispatched_unverified")
+        self.assertIsNone(report["last_confirmed_step_id"])
+        self.assertIs(report["steps"][0]["verified"], False)
+
+    def test_ambiguous_exact_role_and_label_never_dispatches(self) -> None:
+        fake = FakeBrowserMCP()
+        fake.duplicate_target = True
+        runner = self.make_runner(fake)
+        runner.register(BrowserWorkflow(
+            "ambiguous", "chrome", 17,
+            (WorkflowStep.act("fill", role="textbox", label="Search", action="fill_text", text="x"),),
+        ))
+
+        result = runner.run("ambiguous").as_dict()
+
+        self.assertEqual(result["stop_reason"], "ambiguous")
+        self.assertEqual(result["steps"][0]["match_count"], 2)
+        self.assertEqual(fake.action_calls, [])
+        self.assertEqual([call[0] for call in fake.calls], ["mac_browser_snapshot"])
+
+    def test_missing_or_different_browser_identity_is_rejected_before_dispatch(self) -> None:
+        for case in ("missing", "different"):
+            with self.subTest(case=case):
+                fake = FakeBrowserMCP()
+                if case == "missing":
+                    fake.omit_snapshot_browser = True
+                else:
+                    fake.snapshot_browser = "firefox"
+                runner = self.make_runner(fake)
+                runner.register(BrowserWorkflow(
+                    "browser_identity", "chrome", 17,
+                    (WorkflowStep.act("fill", role="textbox", label="Search", action="fill_text", text="x"),),
+                ))
+
+                result = runner.run("browser_identity").as_dict()
+
+                self.assertEqual(result["stop_reason"], "snapshot_unavailable")
+                self.assertEqual(fake.action_calls, [])
+                self.assertEqual([call[0] for call in fake.calls], ["mac_browser_snapshot"])
+
+    def test_malformed_snapshot_items_are_rejected_before_dispatch(self) -> None:
+        fake = FakeBrowserMCP()
+        fake.malformed_item = True
+        runner = self.make_runner(fake)
+        runner.register(BrowserWorkflow(
+            "malformed_snapshot", "chrome", 17,
+            (WorkflowStep.act("fill", role="textbox", label="Search", action="fill_text", text="x"),),
+        ))
+
+        result = runner.run("malformed_snapshot").as_dict()
+
+        self.assertEqual(result["stop_reason"], "snapshot_unavailable")
+        self.assertEqual(fake.action_calls, [])
+        self.assertEqual([call[0] for call in fake.calls], ["mac_browser_snapshot"])
+
+    def test_truncated_control_list_cannot_prove_unique_target(self) -> None:
+        fake = FakeBrowserMCP()
+        fake.truncated_snapshot = True
+        runner = self.make_runner(fake)
+        runner.register(BrowserWorkflow(
+            "truncated_snapshot", "chrome", 17,
+            (WorkflowStep.act("fill", role="textbox", label="Search", action="fill_text", text="x"),),
+        ))
+
+        result = runner.run("truncated_snapshot").as_dict()
+
+        self.assertEqual(result["stop_reason"], "snapshot_unavailable")
+        self.assertEqual(fake.action_calls, [])
+        self.assertEqual([call[0] for call in fake.calls], ["mac_browser_snapshot"])
+
+    def test_condition_timeout_does_not_repeat_the_mutation(self) -> None:
+        fake = FakeBrowserMCP()
+        fake.visible = False
+        clock = FakeClock()
+        runner = self.make_runner(fake, clock)
+        runner.register(BrowserWorkflow(
+            "timeout", "chrome", 17,
+            (
+                WorkflowStep.act("fill", role="textbox", label="Search", action="fill_text", text="x"),
+                WorkflowStep.wait_for_text("wait", expected_text="Saved", timeout_ms=50, poll_interval_ms=25),
+            ),
+        ))
+
+        result = runner.run("timeout").as_dict()
+
+        self.assertEqual(result["stop_reason"], "condition_timeout")
+        self.assertEqual(result["steps"][0]["state"], "verified")
+        self.assertEqual(result["steps"][1]["state"], "condition_timeout")
+        self.assertEqual(len(fake.action_calls), 1)
+        self.assertEqual(fake.snapshot_count, 3)
+
+    def test_cancellation_after_acknowledged_action_stops_before_next_step(self) -> None:
+        fake = FakeBrowserMCP()
+        runner = self.make_runner(fake)
+        runner.register(BrowserWorkflow(
+            "cancel", "chrome", 17,
+            (
+                WorkflowStep.act("fill", role="textbox", label="Search", action="fill_text", text="x"),
+                WorkflowStep.wait_for_text("wait", expected_text="Saved"),
+            ),
+        ))
+
+        result = runner.run("cancel", cancelled=lambda: bool(fake.action_calls)).as_dict()
+
+        self.assertEqual(result["stop_reason"], "cancelled")
+        self.assertEqual(result["steps"][0]["state"], "verified")
+        self.assertEqual(result["steps"][1]["state"], "not_run")
+        self.assertEqual(len(fake.action_calls), 1)
+        self.assertEqual(fake.snapshot_count, 1)
+
+    def test_unknown_dispatch_response_stops_without_retry(self) -> None:
+        fake = FakeBrowserMCP()
+        fake.action_result = {
+            "browser": "chrome",
+            "connected": True,
+            "user_action_required": False,
+            "tab_id": 17,
+            "action": "fill_text",
+            "delivered": None,
+            "outcome_unknown": True,
+            "verified": False,
+            "message": "Inspect the page before retrying.",
+        }
+        runner = self.make_runner(fake)
+        runner.register(BrowserWorkflow(
+            "unknown", "chrome", 17,
+            (WorkflowStep.act("fill", role="textbox", label="Search", action="fill_text", text="x"),),
+        ))
+
+        result = runner.run("unknown").as_dict()
+
+        self.assertEqual(result["stop_reason"], "outcome_unknown")
+        self.assertEqual(result["steps"][0]["state"], "outcome_unknown")
+        self.assertIsNone(result["steps"][0]["delivered"])
+        self.assertEqual(len(fake.action_calls), 1)
+
+    def test_action_transport_timeout_is_unknown_and_never_retried(self) -> None:
+        fake = FakeBrowserMCP()
+        fake.raise_action = TimeoutError("simulated response loss")
+        runner = self.make_runner(fake)
+        runner.register(BrowserWorkflow(
+            "action_timeout", "chrome", 17,
+            (WorkflowStep.act("fill", role="textbox", label="Search", action="fill_text", text="x"),),
+        ))
+
+        result = runner.run("action_timeout").as_dict()
+
+        self.assertEqual(result["stop_reason"], "outcome_unknown")
+        self.assertEqual(result["steps"][0]["state"], "outcome_unknown")
+        self.assertEqual(len(fake.action_calls), 1)
+
+    def test_action_ack_after_deadline_is_retained_but_workflow_stops(self) -> None:
+        fake = FakeBrowserMCP()
+        clock = FakeClock()
+        fake.clock = clock
+        fake.advance_on_action_seconds = 2
+        runner = self.make_runner(fake, clock)
+        runner.register(BrowserWorkflow(
+            "late_ack", "chrome", 17,
+            (WorkflowStep.act("fill", role="textbox", label="Search", action="fill_text", text="x",
+                              timeout_ms=1_000),),
+        ))
+
+        result = runner.run("late_ack", timeout_ms=5_000).as_dict()
+
+        self.assertEqual(result["stop_reason"], "timeout")
+        self.assertEqual(result["steps"][0]["state"], "verified")
+        self.assertEqual(len(fake.action_calls), 1)
+
+    def test_stale_ref_response_stops_without_retry(self) -> None:
+        fake = FakeBrowserMCP()
+        fake.action_result = {
+            "browser": "chrome",
+            "connected": True,
+            "user_action_required": False,
+            "tab_id": 17,
+            "action": "fill_text",
+            "delivered": False,
+            "outcome_unknown": False,
+            "verified": False,
+            "message": "The snapshot ref is stale or changed.",
+        }
+        runner = self.make_runner(fake)
+        runner.register(BrowserWorkflow(
+            "stale", "chrome", 17,
+            (WorkflowStep.act("fill", role="textbox", label="Search", action="fill_text", text="x"),),
+        ))
+
+        result = runner.run("stale").as_dict()
+
+        self.assertEqual(result["stop_reason"], "stale_ref")
+        self.assertEqual(result["steps"][0]["state"], "stale_ref")
+        self.assertEqual(len(fake.action_calls), 1)
+
+    def test_invalid_definition_is_rejected_before_any_transport_call(self) -> None:
+        fake = FakeBrowserMCP()
+        runner = self.make_runner(fake)
+        with self.assertRaises(WorkflowDefinitionError):
+            runner.register(BrowserWorkflow(
+                "bad_action", "chrome", 17,
+                (WorkflowStep.act("fill", role="textbox", label="Search", action="javascript", text="x"),),
+            ))
+        self.assertEqual(fake.calls, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
