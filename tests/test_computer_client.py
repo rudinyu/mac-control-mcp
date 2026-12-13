@@ -998,18 +998,131 @@ class AnthropicAdapterTests(unittest.TestCase):
         self.assertIn("middle_click", self.adapter.supported_actions)
         self.assertIn("triple_click", self.adapter.supported_actions)
         self.assertIn("mouse_move", self.adapter.supported_actions)
+        self.assertIn("wait", self.adapter.supported_actions)
         self.assertEqual(
             set(definition["configs"]),
             {
                 "zoom",
-                "left_mouse_down", "left_mouse_up", "cursor_position", "hold_key", "wait",
+                "left_mouse_down", "left_mouse_up", "cursor_position", "hold_key",
             },
         )
         self.assertNotIn("left_click_drag", definition["configs"])
         self.assertNotIn("middle_click", definition["configs"])
         self.assertNotIn("triple_click", definition["configs"])
         self.assertNotIn("mouse_move", definition["configs"])
+        self.assertNotIn("wait", definition["configs"])
         self.assertTrue(all(config == {"enabled": False} for config in definition["configs"].values()))
+
+    def test_wait_invalidates_sleeps_and_dispatches_only_fresh_screenshots(self) -> None:
+        timeline = OperationTimeline()
+        fake = FakeMCPTransport()
+        adapter = AnthropicComputerAdapter(
+            fake, app="ANTHROPIC_WAIT_APP_SENTINEL", window_id=55, timeline=timeline
+        )
+        adapter.handle_response(
+            _anthropic_response(_anthropic_call("ANTHROPIC_WAIT_INITIAL", "screenshot", {}))
+        )
+        sleep_calls: list[float] = []
+
+        def mocked_sleep(seconds: float) -> None:
+            sleep_calls.append(seconds)
+            self.assertIsNone(adapter._screenshot)
+
+        with patch("clients.maccontrol_computer.time.sleep", side_effect=mocked_sleep) as sleep:
+            for index, seconds in enumerate((0, 1.25, 300)):
+                old_token = adapter._screenshot.screenshot_id
+                calls_before = len(fake.calls)
+                result = adapter.handle_response(
+                    _anthropic_response(
+                        _anthropic_call(
+                            f"ANTHROPIC_WAIT_TOOL_{index}", "wait", {"duration": seconds}
+                        )
+                    )
+                )
+                self.assertEqual(len(fake.calls), calls_before + 1)
+                self.assertEqual(fake.calls[-1][1]["action"], "screenshot")
+                self.assertNotIn("duration", fake.calls[-1][1])
+                self.assertNotEqual(adapter._screenshot.screenshot_id, old_token)
+                self.assertEqual(result.provider_output[0]["tool_use_id"], f"ANTHROPIC_WAIT_TOOL_{index}")
+                self.assertNotIn("is_error", result.provider_output[0])
+                self.assertTrue(any(
+                    block.get("type") == "image"
+                    for block in result.provider_output[0]["content"]
+                ))
+
+        self.assertEqual(sleep_calls, [0.0, 1.25, 300.0])
+        self.assertEqual(sleep.call_count, 3)
+        self.assertEqual([call[1]["action"] for call in fake.calls], ["screenshot"] * 4)
+        self.assertEqual([event.action for event in timeline.replay()], ["screenshot"] * 4)
+        exported = timeline.to_json()
+        for secret in (
+            "ANTHROPIC_WAIT_APP_SENTINEL", "ANTHROPIC_WAIT_INITIAL", "ANTHROPIC_WAIT_TOOL_",
+            "screenshot_id", '"duration"', '"wait"',
+        ):
+            self.assertNotIn(secret, exported)
+
+    def test_wait_rejects_invalid_duration_before_sleep_or_dispatch(self) -> None:
+        self._capture()
+        current = self.adapter._screenshot
+        calls_before = len(self.fake.calls)
+        invalid_inputs = (
+            {},
+            {"duration": None},
+            {"duration": True},
+            {"duration": "1"},
+            {"duration": []},
+            {"duration": float("nan")},
+            {"duration": float("inf")},
+            {"duration": -float("inf")},
+            {"duration": -0.01},
+            {"duration": 300.01},
+            {"duration": 10**1000},
+            {"duration": 1, "extra": "WAIT_EXTRA_SENTINEL"},
+        )
+        with patch("clients.maccontrol_computer.time.sleep") as sleep:
+            for index, tool_input in enumerate(invalid_inputs):
+                with self.subTest(tool_input=tool_input):
+                    result = self.adapter.handle_response(
+                        _anthropic_response(
+                            _anthropic_call(f"ANTHROPIC_BAD_WAIT_{index}", "wait", tool_input)
+                        )
+                    )
+                    self.assertTrue(result.provider_output[0]["is_error"])
+        sleep.assert_not_called()
+        self.assertEqual(len(self.fake.calls), calls_before)
+        self.assertIs(self.adapter._screenshot, current)
+
+    def test_wait_screenshot_timeout_is_not_retried(self) -> None:
+        timeline = OperationTimeline()
+        fake = FakeMCPTransport()
+        adapter = AnthropicComputerAdapter(fake, app="TestApp", window_id=55, timeline=timeline)
+        adapter.handle_response(
+            _anthropic_response(_anthropic_call("ANTHROPIC_WAIT_TIMEOUT_SCREEN", "screenshot", {}))
+        )
+        old_token = adapter._screenshot.screenshot_id
+
+        def fail_transport_after_wait(seconds: float) -> None:
+            self.assertEqual(seconds, 0.5)
+            self.assertIsNone(adapter._screenshot)
+            fake.raise_next = TimeoutError("ANTHROPIC_WAIT_TIMEOUT_SENTINEL")
+
+        with patch("clients.maccontrol_computer.time.sleep", side_effect=fail_transport_after_wait):
+            result = adapter.handle_response(
+                _anthropic_response(
+                    _anthropic_call("ANTHROPIC_WAIT_TIMEOUT_CALL", "wait", {"duration": 0.5})
+                )
+            )
+
+        self.assertTrue(result.provider_output[0]["is_error"])
+        self.assertEqual([call[1]["action"] for call in fake.calls], ["screenshot", "screenshot"])
+        self.assertIsNone(adapter._screenshot)
+        self.assertEqual([event.action for event in timeline.replay()], ["screenshot", "screenshot"])
+        self.assertEqual(tuple(timeline.replay())[-1].failure_kind, "timeout")
+        exported = timeline.to_json()
+        self.assertNotIn("ANTHROPIC_WAIT_TIMEOUT_CALL", exported)
+        self.assertNotIn("ANTHROPIC_WAIT_TIMEOUT_SENTINEL", exported)
+        self.assertNotIn("wait", exported)
+        self.assertEqual(old_token, fake.latest_screenshot_id)
 
     def test_triple_click_maps_screenshot_coordinates_modifiers_and_timeline(self) -> None:
         timeline = OperationTimeline()
@@ -2783,6 +2896,193 @@ class AsyncComputerAdapterTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertTrue(result.provider_output[0]["is_error"])
         self.assertEqual(len(transport.calls), calls_before)
+
+    async def test_anthropic_wait_invalidates_sleeps_and_dispatches_only_fresh_screenshots(self) -> None:
+        fake = FakeMCPTransport()
+        transport_calls: list[tuple[str, Mapping[str, Any], float]] = []
+
+        async def immediate_transport(
+            name: str, arguments: Mapping[str, Any], *, timeout: float
+        ) -> Mapping[str, Any]:
+            transport_calls.append((name, arguments, timeout))
+            return fake(name, arguments, timeout=timeout)
+
+        timeline = OperationTimeline()
+        adapter = AsyncAnthropicComputerAdapter(
+            immediate_transport,
+            app="ASYNC_ANTHROPIC_WAIT_APP_SENTINEL",
+            window_id=55,
+            timeline=timeline,
+        )
+        await adapter.handle_response(
+            _anthropic_response(_anthropic_call("ASYNC_ANTHROPIC_WAIT_INITIAL", "screenshot", {}))
+        )
+        sleep_calls: list[float] = []
+        real_asyncio_sleep = asyncio.sleep
+
+        async def mocked_sleep(seconds: float) -> None:
+            sleep_calls.append(seconds)
+            self.assertIsNone(adapter._screenshot)
+            if seconds == 0:
+                await real_asyncio_sleep(0)
+
+        with patch("clients.maccontrol_computer.asyncio.sleep", new=mocked_sleep):
+            for index, seconds in enumerate((0, 1.25, 300)):
+                old_token = adapter._screenshot.screenshot_id
+                calls_before = len(transport_calls)
+                result = await adapter.handle_response(
+                    _anthropic_response(
+                        _anthropic_call(
+                            f"ASYNC_ANTHROPIC_WAIT_TOOL_{index}", "wait", {"duration": seconds}
+                        )
+                    )
+                )
+                self.assertEqual(len(transport_calls), calls_before + 1)
+                self.assertEqual(transport_calls[-1][1]["action"], "screenshot")
+                self.assertNotIn("duration", transport_calls[-1][1])
+                self.assertNotEqual(adapter._screenshot.screenshot_id, old_token)
+                self.assertEqual(
+                    result.provider_output[0]["tool_use_id"], f"ASYNC_ANTHROPIC_WAIT_TOOL_{index}"
+                )
+                self.assertNotIn("is_error", result.provider_output[0])
+                self.assertTrue(any(
+                    block.get("type") == "image"
+                    for block in result.provider_output[0]["content"]
+                ))
+
+        self.assertEqual(sleep_calls, [0.0, 1.25, 300.0])
+        self.assertEqual([call[1]["action"] for call in transport_calls], ["screenshot"] * 4)
+        self.assertEqual([event.action for event in timeline.replay()], ["screenshot"] * 4)
+        exported = timeline.to_json()
+        for secret in (
+            "ASYNC_ANTHROPIC_WAIT_APP_SENTINEL", "ASYNC_ANTHROPIC_WAIT_INITIAL",
+            "ASYNC_ANTHROPIC_WAIT_TOOL_", "screenshot_id", '"duration"', '"wait"',
+        ):
+            self.assertNotIn(secret, exported)
+
+    async def test_anthropic_wait_rejects_invalid_duration_before_async_sleep_or_dispatch(self) -> None:
+        fake = FakeMCPTransport()
+        transport = AsyncFakeMCPTransport(fake)
+        adapter = AsyncAnthropicComputerAdapter(transport, app="TestApp", window_id=55)
+        await adapter.handle_response(
+            _anthropic_response(_anthropic_call("ASYNC_ANTHROPIC_BAD_WAIT_SCREEN", "screenshot", {}))
+        )
+        current = adapter._screenshot
+        calls_before = len(transport.calls)
+        invalid_inputs = (
+            {},
+            {"duration": None},
+            {"duration": True},
+            {"duration": "1"},
+            {"duration": []},
+            {"duration": float("nan")},
+            {"duration": float("inf")},
+            {"duration": -float("inf")},
+            {"duration": -0.01},
+            {"duration": 300.01},
+            {"duration": 10**1000},
+            {"duration": 1, "extra": "ASYNC_WAIT_EXTRA_SENTINEL"},
+        )
+
+        async def forbidden_sleep(_seconds: float) -> None:
+            raise AssertionError("invalid wait must not sleep")
+
+        with patch("clients.maccontrol_computer.asyncio.sleep", new=forbidden_sleep):
+            for index, tool_input in enumerate(invalid_inputs):
+                with self.subTest(tool_input=tool_input):
+                    result = await adapter.handle_response(
+                        _anthropic_response(
+                            _anthropic_call(f"ASYNC_ANTHROPIC_BAD_WAIT_{index}", "wait", tool_input)
+                        )
+                    )
+                    self.assertTrue(result.provider_output[0]["is_error"])
+        self.assertEqual(len(transport.calls), calls_before)
+        self.assertIs(adapter._screenshot, current)
+
+    async def test_anthropic_wait_cancellation_propagates_and_keeps_token_invalidated(self) -> None:
+        fake = FakeMCPTransport()
+        transport = AsyncFakeMCPTransport(fake)
+        adapter = AsyncAnthropicComputerAdapter(transport, app="TestApp", window_id=55)
+        await adapter.handle_response(
+            _anthropic_response(_anthropic_call("ASYNC_ANTHROPIC_WAIT_CANCEL_SCREEN", "screenshot", {}))
+        )
+        old_token = fake.latest_screenshot_id
+        started = asyncio.Event()
+
+        async def blocked_sleep(seconds: float) -> None:
+            self.assertEqual(seconds, 0.5)
+            self.assertIsNone(adapter._screenshot)
+            started.set()
+            await asyncio.Future()
+
+        with patch("clients.maccontrol_computer.asyncio.sleep", new=blocked_sleep):
+            task = asyncio.create_task(
+                adapter.handle_response(
+                    _anthropic_response(
+                        _anthropic_call(
+                            "ASYNC_ANTHROPIC_WAIT_CANCEL_TOOL", "wait", {"duration": 0.5}
+                        )
+                    )
+                )
+            )
+            await asyncio.wait_for(started.wait(), timeout=1.0)
+            task.cancel("ASYNC_ANTHROPIC_WAIT_CANCEL_SENTINEL")
+            with self.assertRaises(asyncio.CancelledError) as caught:
+                await task
+
+        self.assertTrue(task.cancelled())
+        self.assertIn("ASYNC_ANTHROPIC_WAIT_CANCEL_SENTINEL", str(caught.exception))
+        self.assertIsNone(adapter._screenshot)
+        self.assertEqual([call[1]["action"] for call in transport.calls], ["screenshot"])
+        self.assertEqual(fake.latest_screenshot_id, old_token)
+        refused = await adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call(
+                    "ASYNC_ANTHROPIC_WAIT_CANCEL_REUSE", "left_click", {"coordinate": [10, 10]}
+                )
+            )
+        )
+        self.assertTrue(refused.provider_output[0]["is_error"])
+        self.assertEqual(len(transport.calls), 1)
+
+    async def test_anthropic_wait_screenshot_timeout_is_not_retried(self) -> None:
+        fake = FakeMCPTransport()
+        transport = AsyncFakeMCPTransport(fake)
+        timeline = OperationTimeline()
+        adapter = AsyncAnthropicComputerAdapter(
+            transport, app="ASYNC_ANTHROPIC_WAIT_TIMEOUT_APP", window_id=55, timeline=timeline
+        )
+        await adapter.handle_response(
+            _anthropic_response(_anthropic_call("ASYNC_ANTHROPIC_WAIT_TIMEOUT_SCREEN", "screenshot", {}))
+        )
+        real_asyncio_sleep = asyncio.sleep
+
+        async def fail_transport_after_wait(seconds: float) -> None:
+            if seconds == 0:
+                await real_asyncio_sleep(0)
+                return
+            self.assertEqual(seconds, 0.5)
+            self.assertIsNone(adapter._screenshot)
+            fake.raise_next = TimeoutError("ASYNC_ANTHROPIC_WAIT_TIMEOUT_SENTINEL")
+
+        with patch("clients.maccontrol_computer.asyncio.sleep", new=fail_transport_after_wait):
+            result = await adapter.handle_response(
+                _anthropic_response(
+                    _anthropic_call(
+                        "ASYNC_ANTHROPIC_WAIT_TIMEOUT_TOOL", "wait", {"duration": 0.5}
+                    )
+                )
+            )
+
+        self.assertTrue(result.provider_output[0]["is_error"])
+        self.assertEqual([call[1]["action"] for call in transport.calls], ["screenshot", "screenshot"])
+        self.assertIsNone(adapter._screenshot)
+        self.assertEqual([event.action for event in timeline.replay()], ["screenshot", "screenshot"])
+        self.assertEqual(tuple(timeline.replay())[-1].failure_kind, "timeout")
+        exported = timeline.to_json()
+        self.assertNotIn("ASYNC_ANTHROPIC_WAIT_TIMEOUT_TOOL", exported)
+        self.assertNotIn("ASYNC_ANTHROPIC_WAIT_TIMEOUT_SENTINEL", exported)
+        self.assertNotIn("wait", exported)
 
     async def test_full_or_failing_recorder_does_not_change_async_screenshot_result(self) -> None:
         full_timeline = OperationTimeline()

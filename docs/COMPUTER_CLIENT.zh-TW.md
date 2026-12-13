@@ -80,9 +80,10 @@ Anthropic 使用 `await adapter.handle_response(message)`。兩個 async adapter
 | Anthropic `computer_toolset_20260801` | `mouse_move` | 必須提供 `coordinate: [x, y]` 的兩個整數截圖像素座標；兩個座標均須在最新 MacControl 視窗截圖範圍內。只映射成一次 `mac_computer_use action=move`，不接受額外欄位或 modifiers。 |
 | Anthropic `computer_toolset_20260801` | `left_click_drag` | 必須提供 `start_coordinate` 與 `coordinate` 兩個截圖像素整數點，可選 `text` chord（僅支援 `shift`、`ctrl`、`alt`、`super`，`super` 映射為 Mac `cmd`）；起點映射 MacControl drag 的 `x`／`y`，終點映射 `to_x`／`to_y`。兩點都必須落在目前截圖範圍內。 |
 | Anthropic `computer_toolset_20260801` | `scroll` | 必須提供明確整數 `coordinate`、方向與 1–20 的整數 `scroll_amount`；仍不接受省略座標。可選 `text` modifier chord 僅支援 `shift`、`ctrl`、`alt`、`super`，其中 `super` 映射 Mac `cmd`；省略或空值維持無 modifiers。 |
+| Anthropic `computer_toolset_20260801` | `wait` | 僅接受有限數字 `duration`（秒），範圍 0–300，不接受額外欄位。Adapter 在本機等待後只派送一次唯讀 `screenshot`，並回傳該新圖；等待前會作廢舊 screenshot token。Async adapter 的等待可由 task cancellation 中止。timeline 只記實際 screenshot transport。 |
 | Anthropic `computer_toolset_20260801` | `type`、`key` | `type` 為 1–2,000 字元；`key` 僅支援一個 key/chord、`repeat` 必須為 1。 |
 
-Claude toolset 的 6 個不支援 member（`zoom`、`left_mouse_down`、`left_mouse_up`、`cursor_position`、`hold_key`、`wait`）會由 `toolset_definition()` 以每 member `{"enabled": false}` 明確停用。未知成員、縮放圖、浮點／其他座標格式、未知／重複／非修飾鍵 chord、OpenAI 不支援的 click button、OpenAI 右鍵 modifiers、缺少／格式錯誤／非空的 OpenAI `pending_safety_checks`、不完整 provider call 和多 action 批次都在 MCP dispatch 前拒絕。OpenAI `keys` 與 Anthropic `text` 若省略或為空，維持不加 modifier 的既有行為。
+Claude toolset 的 5 個不支援 member（`zoom`、`left_mouse_down`、`left_mouse_up`、`cursor_position`、`hold_key`）會由 `toolset_definition()` 以每 member `{"enabled": false}` 明確停用。未知成員、縮放圖、浮點／其他座標格式、未知／重複／非修飾鍵 chord、OpenAI 不支援的 click button、OpenAI 右鍵 modifiers、缺少／格式錯誤／非空的 OpenAI `pending_safety_checks`、不完整 provider call 和多 action 批次都在 MCP dispatch 前拒絕。OpenAI `keys` 與 Anthropic `text` 若省略或為空，維持不加 modifier 的既有行為。
 
 OpenAI action 中其他 click buttons，以及上表未明列支援 modifier 的動作仍不支援。OpenAI `drag` 使用 `path` 座標物件陣列；Anthropic `left_click_drag` 則使用 `start_coordinate`／`coordinate` pair，兩者分別嚴格映射到 MacControl 起點、終點和最多 32 個中間 waypoint。Anthropic 工具規格描述完整顯示器，而 MacControl adapter 僅能提供並操作一個指定 App 視窗，不能視為完整 Anthropic 桌面環境。
 

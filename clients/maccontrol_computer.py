@@ -29,6 +29,7 @@ ANTHROPIC_TOOLSET = "computer_toolset_20260801"
 _SCROLL_LIMIT = 20
 _MAX_DRAG_WAYPOINTS = 32
 _OPENAI_WAIT_SECONDS = 2.0
+_ANTHROPIC_WAIT_MAX_SECONDS = 300.0
 _TEXT_LIMIT = 2000
 _MAX_IMAGE_BYTES = 20 * 1024 * 1024
 _MAX_CALL_IDS = 4096
@@ -924,11 +925,11 @@ class AnthropicComputerAdapter(_MacControlComputerAdapter):
 
     supported_actions = (
         "screenshot", "left_click", "right_click", "middle_click", "double_click", "triple_click", "mouse_move",
-        "left_click_drag", "scroll", "type", "key",
+        "left_click_drag", "scroll", "type", "key", "wait",
     )
     disabled_actions = (
         "zoom",
-        "left_mouse_down", "left_mouse_up", "cursor_position", "hold_key", "wait",
+        "left_mouse_down", "left_mouse_up", "cursor_position", "hold_key",
     )
 
     @classmethod
@@ -968,6 +969,10 @@ class AnthropicComputerAdapter(_MacControlComputerAdapter):
         try:
             self._claim_provider_id(tool_id)
             action, parameters = self._map_action(block.get("name"), block.get("input"))
+            if action == "wait":
+                self.invalidate()
+                time.sleep(parameters["duration"])
+                action, parameters = "screenshot", {}
             capture = self._perform_for_provider(action, parameters)
             action_dispatched = action != "screenshot"
             self._validate_image_limits(capture)
@@ -1068,6 +1073,25 @@ class AnthropicComputerAdapter(_MacControlComputerAdapter):
         if name == "screenshot":
             _reject_extra_keys(raw, set(), name)
             return "screenshot", {}
+        if name == "wait":
+            _reject_extra_keys(raw, {"duration"}, name)
+            duration = raw.get("duration")
+            error_message = (
+                f"Anthropic wait duration must be a finite number from 0 to {_ANTHROPIC_WAIT_MAX_SECONDS:g} seconds."
+            )
+            if isinstance(duration, bool) or not isinstance(duration, (int, float)):
+                raise UnsupportedActionError(error_message)
+            try:
+                duration_seconds = float(duration)
+            except (OverflowError, ValueError):
+                raise UnsupportedActionError(error_message) from None
+            if (
+                not math.isfinite(duration_seconds)
+                or duration_seconds < 0
+                or duration_seconds > _ANTHROPIC_WAIT_MAX_SECONDS
+            ):
+                raise UnsupportedActionError(error_message)
+            return "wait", {"duration": duration_seconds}
         if name == "mouse_move":
             _reject_extra_keys(raw, {"coordinate"}, name)
             x, y = _point(raw.get("coordinate"))
@@ -1200,6 +1224,10 @@ class AsyncAnthropicComputerAdapter(AnthropicComputerAdapter):
         try:
             self._claim_provider_id(tool_id)
             action, parameters = self._map_action(block.get("name"), block.get("input"))
+            if action == "wait":
+                self.invalidate()
+                await asyncio.sleep(parameters["duration"])
+                action, parameters = "screenshot", {}
             capture = await self._perform_for_provider_async(action, parameters)
             action_dispatched = action != "screenshot"
             self._validate_image_limits(capture)
