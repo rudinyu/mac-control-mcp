@@ -1,4 +1,4 @@
-"""Privacy-safe, in-memory events for offline browser and computer-use review.
+"""Privacy-safe, in-memory events for offline browser, computer-use, and MCP review.
 
 This module intentionally has no browser, transport, input, filesystem, or network
 dependency. Events describe only fixed operation/action enums, duration, and whether
@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any
 
 
@@ -21,13 +22,32 @@ MAX_DURATION_MS = 86_400_000
 
 _BROWSER_OPERATION_PATH = "browser_dom"
 _COMPUTER_OPERATION_PATH = "computer_use_visual"
-_OPERATION_PATHS = frozenset({_BROWSER_OPERATION_PATH, _COMPUTER_OPERATION_PATH})
+_NATIVE_MCP_OPERATION_PATH = "native_mcp"
+_OPERATION_PATHS = frozenset({
+    _BROWSER_OPERATION_PATH,
+    _COMPUTER_OPERATION_PATH,
+    _NATIVE_MCP_OPERATION_PATH,
+})
 _CALL_KINDS = frozenset({"snapshot", "action"})
 _STEP_KINDS = frozenset({"locate", "action", "wait_visible_text", "readback"})
 _BROWSER_ACTIONS = frozenset({"click", "fill_text", "check", "uncheck", "select_option", "scroll_into_view"})
 _COMPUTER_ACTIONS = frozenset({
     "screenshot", "click", "double_click", "right_click", "drag", "scroll", "type", "key",
 })
+NATIVE_MCP_OPERATION_KINDS = MappingProxyType({
+    "mac_find": ("snapshot", "locate"),
+    "mac_ui_tree": ("snapshot", "readback"),
+    "mac_menu_resolve": ("snapshot", "locate"),
+    "mac_screenshot": ("snapshot", "readback"),
+    "mac_screenshot_markup": ("snapshot", "readback"),
+    "mac_ax_action": ("action", "action"),
+    "mac_ax_select_text": ("action", "action"),
+    "mac_mouse": ("action", "action"),
+    "mac_scroll": ("action", "action"),
+    "mac_type_text": ("action", "action"),
+    "mac_key": ("action", "action"),
+})
+NATIVE_MCP_OPERATIONS = frozenset(NATIVE_MCP_OPERATION_KINDS)
 _STATES = frozenset({"transport_returned", "transport_raised"})
 _BASE_FIELDS = frozenset({"sequence", "operation_path", "call_kind", "step_kind", "duration_ms", "state"})
 _OPTIONAL_FIELDS = frozenset({"action"})
@@ -117,6 +137,32 @@ class OperationTimeline:
             duration_ms=duration_ms,
             state=state,
             action=action,
+        )
+        self._events.append(event)
+        return event
+
+    def record_native_mcp_call(
+        self,
+        *,
+        tool_name: str,
+        duration_ms: int,
+        state: str,
+    ) -> TimelineEvent:
+        """Append one fixed-enum direct native MCP transport outcome."""
+
+        if len(self._events) >= MAX_EVENTS:
+            raise OverflowError("operation timeline event limit reached")
+        if type(tool_name) is not str or tool_name not in NATIVE_MCP_OPERATION_KINDS:
+            raise ValueError("native MCP tool name is unsupported")
+        call_kind, step_kind = NATIVE_MCP_OPERATION_KINDS[tool_name]
+        event = _make_event(
+            sequence=len(self._events) + 1,
+            operation_path=_NATIVE_MCP_OPERATION_PATH,
+            call_kind=call_kind,
+            step_kind=step_kind,
+            duration_ms=duration_ms,
+            state=state,
+            action=tool_name,
         )
         self._events.append(event)
         return event
@@ -223,9 +269,13 @@ def _make_event(
                 raise ValueError("action step requires a supported action enum")
         elif action is not None:
             raise ValueError("only action steps may include an action enum")
-    else:
+    elif operation_path == _COMPUTER_OPERATION_PATH:
         if call_kind != "action" or step_kind != "action" or action not in _COMPUTER_ACTIONS:
             raise ValueError("computer-use events require a supported action enum")
+    else:
+        expected_kinds = NATIVE_MCP_OPERATION_KINDS.get(action)
+        if expected_kinds is None or (call_kind, step_kind) != expected_kinds:
+            raise ValueError("native MCP event kind does not match its fixed tool enum")
     return TimelineEvent(
         sequence=sequence,
         call_kind=call_kind,
