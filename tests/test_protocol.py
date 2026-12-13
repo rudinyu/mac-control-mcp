@@ -1019,7 +1019,8 @@ class MCPProtocolTests(unittest.TestCase):
         properties = tool["inputSchema"]["properties"]
         self.assertIn("wait_region", properties["action"]["enum"])
         self.assertIn("local Vision", tool["description"])
-        self.assertIn("never OCR text", tool["description"])
+        self.assertIn("returns no OCR text", tool["description"])
+        self.assertIn("pixel data", tool["description"])
         self.assertEqual(properties["region"]["type"], "object")
         self.assertEqual(properties["region"]["required"], ["x", "y", "width", "height"])
         self.assertEqual(properties["stable_for_ms"]["default"], 500)
@@ -1040,21 +1041,40 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertIs(include_text_diff["default"], False)
         self.assertIn("local OCR", include_text_diff["description"])
         self.assertIn("only region_stability.text_changed", include_text_diff["description"])
+        include_pixel_diff = properties["include_pixel_diff"]
+        self.assertEqual(include_pixel_diff["type"], "boolean")
+        self.assertIs(include_pixel_diff["default"], False)
+        self.assertIn("changed_pixel_count", include_pixel_diff["description"])
+        self.assertIn("half-open screenshot-pixel bounds", include_pixel_diff["description"])
+        self.assertIn("64 MiB", include_pixel_diff["description"])
         region_result = tool["outputSchema"]["properties"]["region_stability"]
         self.assertEqual(region_result["properties"]["status"]["enum"], ["stable"])
         self.assertEqual(region_result["properties"]["pixels_changed"]["type"], "boolean")
         self.assertEqual(region_result["properties"]["observation_count"]["type"], "integer")
         self.assertEqual(region_result["properties"]["text_changed"]["type"], "boolean")
         self.assertNotIn("text_changed", region_result["required"])
+        self.assertNotIn("pixel_diff", region_result["required"])
         self.assertEqual(set(region_result["properties"]), {
-            "status", "pixels_changed", "text_changed", "stable_observation_count", "observation_count"
+            "status", "pixels_changed", "text_changed", "pixel_diff",
+            "stable_observation_count", "observation_count"
         })
+        pixel_diff = region_result["properties"]["pixel_diff"]
+        self.assertEqual(set(pixel_diff["properties"]), {"changed_pixel_count", "bounds"})
+        self.assertEqual(pixel_diff["properties"]["changed_pixel_count"]["type"], "integer")
+        bounds = pixel_diff["properties"]["bounds"]
+        self.assertEqual(bounds["type"], ["object", "null"])
+        self.assertEqual(set(bounds["properties"]), {"x", "y", "width", "height"})
+        self.assertEqual(bounds["required"], ["x", "y", "width", "height"])
+        self.assertIn("half-open", bounds["description"])
+        self.assertIn("null when no RGBA8 pixel changed", bounds["description"])
+        self.assertIn("never pixel data", pixel_diff["description"])
         expected_result = tool["outputSchema"]["properties"]["expected_text_observed"]
         self.assertEqual(expected_result["type"], "boolean")
         self.assertNotIn("expected_text_observed", tool["outputSchema"]["required"])
         self.assertNotIn("recognized_text", tool["outputSchema"]["properties"])
         self.assertNotIn("ocr_text", str(tool["outputSchema"]))
         self.assertNotIn("fingerprint", str(region_result))
+        self.assertNotIn("rgba_data", str(region_result))
         docs_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs")
         with open(os.path.join(docs_dir, "USAGE.md"), encoding="utf-8") as usage:
             english_usage = usage.read()
@@ -1063,6 +1083,8 @@ class MCPProtocolTests(unittest.TestCase):
         for usage in (english_usage, traditional_chinese_usage):
             self.assertIn("error.region_wait", usage)
             self.assertIn("needs_fresh_observation", usage)
+            self.assertIn("include_pixel_diff", usage)
+            self.assertIn("changed_pixel_count", usage)
             for stop_reason in ("timed_out", "no_progress", "cycle_detected", "observation_limit"):
                 self.assertIn(stop_reason, usage)
 
@@ -1077,6 +1099,8 @@ class MCPProtocolTests(unittest.TestCase):
             {"app": "TextEdit", "action": "wait_region", "region": valid_region, "require_change": "yes"},
             {"app": "TextEdit", "action": "wait_region", "region": valid_region, "include_text_diff": "yes"},
             {"app": "TextEdit", "action": "wait_region", "region": valid_region, "include_text_diff": 1},
+            {"app": "TextEdit", "action": "wait_region", "region": valid_region, "include_pixel_diff": "yes"},
+            {"app": "TextEdit", "action": "wait_region", "region": valid_region, "include_pixel_diff": 1},
             {"app": "TextEdit", "action": "wait_region", "region": valid_region, "expected_text": ""},
             {"app": "TextEdit", "action": "wait_region", "region": valid_region, "expected_text": " \t "},
             {"app": "TextEdit", "action": "wait_region", "region": valid_region,

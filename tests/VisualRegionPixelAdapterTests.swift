@@ -22,6 +22,9 @@ private enum VisualRegionPixelAdapterTests {
                      "changing pixels inside the requested rectangle must change its fingerprint")
         precondition(VisualRegionPixelAdapter.fingerprint(image: first, x: -1, y: 0, width: 1, height: 1) == nil)
         precondition(VisualRegionPixelAdapter.fingerprint(image: first, x: 15, y: 15, width: 2, height: 2) == nil)
+        testPixelDiffReturnsNullBoundsForUnchangedCrop()
+        testPixelDiffCountsSeparatedPixelsInFullImageCoordinates()
+        testPixelDiffRejectsInvalidAndOverBudgetInputs()
         testTopLeftPixelRows()
         testFractionalWindowEdgesRemainInScope()
         let deadline = ComputerUseWaitDeadline(uptimeNanoseconds: 100)
@@ -42,6 +45,61 @@ private enum VisualRegionPixelAdapterTests {
             }
         }
         print("Visual region pixel adapter tests passed")
+    }
+
+    private static func testPixelDiffReturnsNullBoundsForUnchangedCrop() {
+        let first = pixelImage(width: 9, height: 7) { _, _ in [12, 34, 56, 255] }
+        let same = pixelImage(width: 9, height: 7) { _, _ in [12, 34, 56, 255] }
+        guard let diff = VisualRegionPixelAdapter.pixelDiff(
+            baseline: first, final: same, x: 3, y: 2, width: 4, height: 3) else {
+            preconditionFailure("an identical in-bounds ROI must produce a diff summary")
+        }
+        precondition(diff.changedPixelCount == 0)
+        precondition(diff.bounds == nil, "unchanged pixels must use null bounds")
+    }
+
+    private static func testPixelDiffCountsSeparatedPixelsInFullImageCoordinates() {
+        let changedLocations: Set<Int> = [3 + 3 * 10, 7 + 3 * 10, 5 + 6 * 10]
+        let baseline = pixelImage(width: 10, height: 8) { _, _ in [0, 0, 0, 255] }
+        let final = pixelImage(width: 10, height: 8) { x, y in
+            changedLocations.contains(x + y * 10) ? [255, 12, 90, 255] : [0, 0, 0, 255]
+        }
+        guard let diff = VisualRegionPixelAdapter.pixelDiff(
+            baseline: baseline, final: final, x: 2, y: 2, width: 6, height: 5) else {
+            preconditionFailure("a bounded crop with separated changes must produce a diff summary")
+        }
+        precondition(diff.changedPixelCount == 3,
+                     "the exact count must not count unchanged pixels inside the bounding rectangle")
+        precondition(diff.bounds == VisualRegionPixelDiffBounds(x: 3, y: 3, width: 5, height: 4),
+                     "the half-open bounds must include the crop offset in full screenshot pixels")
+        if let bounds = diff.bounds {
+            precondition(bounds.x + bounds.width == 8 && bounds.y + bounds.height == 7,
+                         "the rectangle's right and bottom edges are exclusive")
+        }
+    }
+
+    private static func testPixelDiffRejectsInvalidAndOverBudgetInputs() {
+        let onePixel = Data([0, 0, 0, 255])
+        precondition(VisualRegionPixelAdapter.rgba8Difference(
+            baseline: onePixel, final: onePixel, width: 1, height: 1,
+            originX: Int.max, originY: 0) == nil,
+            "bounds whose half-open endpoint overflows must be rejected")
+        precondition(VisualRegionPixelAdapter.rgba8Difference(
+            baseline: onePixel, final: onePixel, width: 1, height: 1,
+            originX: 0, originY: -1) == nil,
+            "negative full-image origins must be rejected")
+        precondition(VisualRegionPixelAdapter.rgba8Difference(
+            baseline: onePixel, final: onePixel, width: 4096, height: 2049) == nil,
+            "the combined baseline and final RGBA8 buffers must stay within 64 MiB")
+
+        let small = pixelImage(width: 2, height: 2) { _, _ in [0, 0, 0, 255] }
+        let differentSize = pixelImage(width: 3, height: 2) { _, _ in [0, 0, 0, 255] }
+        precondition(VisualRegionPixelAdapter.pixelDiff(
+            baseline: small, final: differentSize, x: 0, y: 0, width: 1, height: 1) == nil,
+            "different screenshot geometry must fail closed")
+        precondition(VisualRegionPixelAdapter.pixelDiff(
+            baseline: small, final: small, x: 2, y: 2, width: 1, height: 1) == nil,
+            "a crop beyond the screenshot bounds must fail closed")
     }
 
     private static func testTopLeftPixelRows() {
@@ -96,17 +154,22 @@ private enum VisualRegionPixelAdapterTests {
 
     private static func image(background: [UInt8], region: [UInt8],
                               rect: (x: Int, y: Int, width: Int, height: Int)) -> CGImage {
-        let width = 16
-        let height = 16
+        pixelImage(width: 16, height: 16) { column, row in
+            let inside = column >= rect.x && column < rect.x + rect.width
+                && row >= rect.y && row < rect.y + rect.height
+            return inside ? region + [255] : background + [255]
+        }
+    }
+
+    private static func pixelImage(width: Int, height: Int,
+                                   colorAt: (Int, Int) -> [UInt8]) -> CGImage {
         var pixels = [UInt8]()
         pixels.reserveCapacity(width * height * 4)
         for row in 0..<height {
             for column in 0..<width {
-                let inside = column >= rect.x && column < rect.x + rect.width
-                    && row >= rect.y && row < rect.y + rect.height
-                let color = inside ? region : background
+                let color = colorAt(column, row)
+                precondition(color.count == 4)
                 pixels.append(contentsOf: color)
-                pixels.append(255)
             }
         }
         let data = Data(pixels) as CFData
