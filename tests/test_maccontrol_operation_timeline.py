@@ -8,15 +8,22 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from clients.maccontrol_operation_timeline import (
     MAX_EVENTS,
     MAX_JSON_BYTES,
+    NATIVE_MCP_OPERATIONS,
+    NATIVE_MCP_OPERATION_KINDS,
     OperationTimeline,
     SCHEMA,
     SCHEMA_VERSION,
+)
+from clients.maccontrol_timeline_transport import (
+    NATIVE_MCP_TOOL_ALLOWLIST,
+    NativeMCPTimelineTransport,
 )
 
 
@@ -98,6 +105,227 @@ class OperationTimelineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             OperationTimeline.from_json(json.dumps(payload))
 
+        with self.assertRaises(ValueError):
+            timeline.record_native_mcp_call(
+                tool_name="mac_secret_tool",
+                duration_ms=0,
+                state="transport_returned",
+            )
+
+    def test_native_mcp_events_use_only_the_fixed_direct_tool_allowlist(self) -> None:
+        timeline = OperationTimeline()
+        for index, tool_name in enumerate(sorted(NATIVE_MCP_OPERATIONS)):
+            timeline.record_native_mcp_call(
+                tool_name=tool_name,
+                duration_ms=index,
+                state="transport_returned" if index % 2 == 0 else "transport_raised",
+            )
+
+        serialized = timeline.to_json()
+        payload = json.loads(serialized)
+        events = tuple(timeline.replay())
+        self.assertEqual([event.operation_path for event in events], ["native_mcp"] * len(events))
+        self.assertEqual([event.action for event in events], sorted(NATIVE_MCP_OPERATIONS))
+        self.assertEqual(
+            [(event.call_kind, event.step_kind) for event in events],
+            [NATIVE_MCP_OPERATION_KINDS[name] for name in sorted(NATIVE_MCP_OPERATIONS)],
+        )
+        self.assertEqual([event.as_dict() for event in events], payload["events"])
+        self.assertEqual(OperationTimeline.from_json(serialized).to_json(), serialized)
+
+        invalid_path_payload = _valid_payload()
+        invalid_path_payload["events"][0]["operation_path"] = "native_mcp"
+        invalid_path_payload["events"][0]["action"] = "not_a_native_tool"
+        with self.assertRaises(ValueError):
+            OperationTimeline.from_json(json.dumps(invalid_path_payload))
+
+        invalid_observation_kind = _valid_payload()
+        invalid_observation_kind["events"][0]["operation_path"] = "native_mcp"
+        invalid_observation_kind["events"][0]["action"] = "mac_find"
+        with self.assertRaises(ValueError):
+            OperationTimeline.from_json(json.dumps(invalid_observation_kind))
+
+        invalid_input_kind = _valid_payload()
+        invalid_input_kind["events"][0]["operation_path"] = "native_mcp"
+        invalid_input_kind["events"][0]["action"] = "mac_ax_action"
+        invalid_input_kind["events"][0]["call_kind"] = "snapshot"
+        invalid_input_kind["events"][0]["step_kind"] = "readback"
+        with self.assertRaises(ValueError):
+            OperationTimeline.from_json(json.dumps(invalid_input_kind))
+
+    def test_native_transport_forwards_exact_allowlisted_calls_and_redacts_payloads(self) -> None:
+        timeline = OperationTimeline()
+        response = {
+            "result_body": "RESPONSE_BODY_SENTINEL",
+            "image": "BASE64_IMAGE_SENTINEL",
+        }
+        calls: list[tuple[object, object, object]] = []
+
+        def transport(name: str, arguments: object, *, timeout: object) -> object:
+            calls.append((name, arguments, timeout))
+            return response
+
+        wrapped = NativeMCPTimelineTransport(transport, timeline)
+        sentinel_arguments = {
+            "app": "APP_IDENTIFIER_SENTINEL",
+            "window_id": "WINDOW_ID_SENTINEL",
+            "provider_call_id": "CALL_ID_SENTINEL",
+            "tool_use_id": "TOOL_ID_SENTINEL",
+            "url": "URL_SENTINEL",
+            "origin": "ORIGIN_SENTINEL",
+            "screenshot_id": "SCREENSHOT_ID_SENTINEL",
+            "image": "IMAGE_BYTES_SENTINEL",
+            "ocr": "OCR_SENTINEL",
+            "text": "TEXT_SENTINEL",
+            "x": "COORDINATE_X_SENTINEL",
+            "y": "COORDINATE_Y_SENTINEL",
+            "keys": ["KEY_SENTINEL"],
+            "modifiers": ["MODIFIER_SENTINEL"],
+            "password": "PASSWORD_SENTINEL",
+            "chat": "CHAT_SENTINEL",
+        }
+        forwarded_arguments: list[dict[str, str]] = []
+        forwarded_timeouts: list[float] = []
+        for index, tool_name in enumerate(NATIVE_MCP_TOOL_ALLOWLIST):
+            arguments = {**sentinel_arguments, "call_index": index}
+            timeout = 17.25 + index / 100
+            forwarded_arguments.append(arguments)
+            forwarded_timeouts.append(timeout)
+            result = wrapped(tool_name, arguments, timeout=timeout)
+            self.assertIs(result, response)
+
+        self.assertEqual(len(calls), len(NATIVE_MCP_TOOL_ALLOWLIST))
+        for index, (name, arguments, timeout) in enumerate(calls):
+            self.assertIs(name, NATIVE_MCP_TOOL_ALLOWLIST[index])
+            self.assertIs(arguments, forwarded_arguments[index])
+            self.assertIs(timeout, forwarded_timeouts[index])
+
+        events = tuple(timeline.replay())
+        self.assertEqual([event.action for event in events], list(NATIVE_MCP_TOOL_ALLOWLIST))
+        self.assertTrue(all(event.operation_path == "native_mcp" for event in events))
+        self.assertTrue(all(event.state == "transport_returned" for event in events))
+        exported = timeline.to_json()
+        replayed = json.dumps([event.as_dict() for event in events], sort_keys=True)
+        for secret in (
+            "APP_IDENTIFIER_SENTINEL", "WINDOW_ID_SENTINEL", "CALL_ID_SENTINEL",
+            "TOOL_ID_SENTINEL", "URL_SENTINEL", "ORIGIN_SENTINEL", "SCREENSHOT_ID_SENTINEL",
+            "IMAGE_BYTES_SENTINEL", "BASE64_IMAGE_SENTINEL", "OCR_SENTINEL", "TEXT_SENTINEL",
+            "COORDINATE_X_SENTINEL", "COORDINATE_Y_SENTINEL", "KEY_SENTINEL",
+            "MODIFIER_SENTINEL", "PASSWORD_SENTINEL", "CHAT_SENTINEL", "RESPONSE_BODY_SENTINEL",
+        ):
+            self.assertNotIn(secret, exported)
+            self.assertNotIn(secret, replayed)
+        self.assertNotIn("delivered", exported)
+        self.assertNotIn("verified", exported)
+
+    def test_native_transport_passes_unknown_tools_without_recording(self) -> None:
+        timeline = OperationTimeline()
+        arguments = {"text": "UNKNOWN_TOOL_SECRET"}
+        result = {"response": "UNKNOWN_RESULT_SECRET"}
+        calls: list[tuple[object, object, object]] = []
+
+        def transport(name: object, args: object, *, timeout: object) -> object:
+            calls.append((name, args, timeout))
+            return result
+
+        wrapped = NativeMCPTimelineTransport(transport, timeline)
+        tool_name = "mac_unknown_tool"
+        timeout = 23.75
+        actual = wrapped(tool_name, arguments, timeout=timeout)
+        self.assertIs(actual, result)
+        self.assertEqual(len(calls), 1)
+        self.assertIs(calls[0][0], tool_name)
+        self.assertIs(calls[0][1], arguments)
+        self.assertEqual(calls[0][2], timeout)
+        self.assertEqual(len(timeline), 0)
+
+    def test_native_transport_preserves_exception_identity_and_records_only_state(self) -> None:
+        timeline = OperationTimeline()
+        raised = TimeoutError("RAW_TRANSPORT_EXCEPTION_SENTINEL")
+        calls: list[tuple[object, object, object]] = []
+
+        def transport(name: object, args: object, *, timeout: object) -> object:
+            calls.append((name, args, timeout))
+            raise raised
+
+        wrapped = NativeMCPTimelineTransport(transport, timeline)
+        with self.assertRaises(TimeoutError) as caught:
+            wrapped("mac_ax_action", {"action": "RAW_ACTION_SECRET"}, timeout=8.5)
+        self.assertIs(caught.exception, raised)
+        self.assertEqual(len(calls), 1)
+        event = next(timeline.replay())
+        self.assertEqual(event.operation_path, "native_mcp")
+        self.assertEqual(event.action, "mac_ax_action")
+        self.assertEqual(event.state, "transport_raised")
+        exported = timeline.to_json()
+        replayed = json.dumps(event.as_dict(), sort_keys=True)
+        for secret in ("RAW_TRANSPORT_EXCEPTION_SENTINEL", "RAW_ACTION_SECRET"):
+            self.assertNotIn(secret, exported)
+            self.assertNotIn(secret, replayed)
+
+    def test_native_transport_recorder_failures_and_full_timeline_are_best_effort(self) -> None:
+        full_timeline = OperationTimeline()
+        for _ in range(MAX_EVENTS):
+            full_timeline.record_browser_call(
+                call_kind="snapshot",
+                step_kind="locate",
+                duration_ms=0,
+                state="transport_returned",
+            )
+        response = {"body": "FULL_RECORDER_RESPONSE_SENTINEL"}
+        calls: list[int] = []
+
+        def transport(name: str, arguments: object, *, timeout: object) -> object:
+            calls.append(1)
+            return response
+
+        wrapped = NativeMCPTimelineTransport(transport, full_timeline)
+        self.assertIs(wrapped("mac_find", {"text": "NOT_STORED"}, timeout=4.0), response)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(full_timeline), MAX_EVENTS)
+
+        recorder_failure_timeline = OperationTimeline()
+        recorder_failure_response = {"body": "RECORDER_FAILURE_RESPONSE_SENTINEL"}
+
+        def recorder_failure_transport(name: str, arguments: object, *, timeout: object) -> object:
+            calls.append(1)
+            return recorder_failure_response
+
+        recorder_failure_wrapper = NativeMCPTimelineTransport(
+            recorder_failure_transport,
+            recorder_failure_timeline,
+        )
+        with patch.object(
+            OperationTimeline,
+            "record_native_mcp_call",
+            side_effect=RuntimeError("RECORDER_FAILURE_SENTINEL"),
+        ):
+            self.assertIs(
+                recorder_failure_wrapper("mac_find", {"text": "NOT_STORED"}, timeout=3.0),
+                recorder_failure_response,
+            )
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(recorder_failure_timeline), 0)
+
+        timeline = OperationTimeline()
+        raw_error = RuntimeError("TRANSPORT_ERROR_IDENTITY_SENTINEL")
+
+        def raising_transport(name: str, arguments: object, *, timeout: object) -> object:
+            calls.append(1)
+            raise raw_error
+
+        wrapped = NativeMCPTimelineTransport(raising_transport, timeline)
+        with patch.object(
+            OperationTimeline,
+            "record_native_mcp_call",
+            side_effect=RuntimeError("RECORDER_FAILURE_SENTINEL"),
+        ):
+            with self.assertRaises(RuntimeError) as caught:
+                wrapped("mac_key", {"key": "RAW_KEY_SENTINEL"}, timeout=2.0)
+        self.assertIs(caught.exception, raw_error)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(timeline), 0)
+
     def test_export_is_deterministic_versioned_and_replay_is_read_only(self) -> None:
         timeline = OperationTimeline()
         timeline.record_browser_call(
@@ -168,7 +396,9 @@ class OperationTimelineTests(unittest.TestCase):
                 imported_roots.update(alias.name.split(".", 1)[0] for alias in node.names)
             elif isinstance(node, ast.ImportFrom) and node.module:
                 imported_roots.add(node.module.split(".", 1)[0])
-        self.assertTrue(imported_roots <= {"__future__", "json", "collections", "dataclasses", "typing"})
+        self.assertTrue(
+            imported_roots <= {"__future__", "json", "collections", "dataclasses", "types", "typing"}
+        )
 
     def test_import_rejects_invalid_envelopes_events_and_duplicate_keys(self) -> None:
         malformed_payloads = []
