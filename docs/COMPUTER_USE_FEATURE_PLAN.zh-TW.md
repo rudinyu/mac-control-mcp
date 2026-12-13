@@ -299,6 +299,8 @@
 
 **本次 wait_region 文字差異增量（0.83.0／build 108）：**`wait_region` 新增預設關閉的 `include_text_diff`。啟用後，使用本機 Vision 分別辨識被消耗截圖的指定 ROI 與最終穩定 ROI，以既有 Unicode／空白／大小寫／變音符號正規化後比較；輸出只在 `region_stability` 加入 `text_changed: boolean`，不回傳 OCR 文字、fingerprint 或原始錯誤。若同時使用 `expected_text`，每個新觀察只做一次 OCR，再同時判斷預期文字與最終文字差異。baseline／取樣 OCR 都納入既有 deadline 與 cancellation；任何 OCR 錯誤 fail closed、不發新 screenshot token，缺省參數則保留 pixel-only 路徑。離線 helper／schema 測試涵蓋變更與不變、預設與錯型、expected_text 共用辨識、錯誤與輸出隱私；沒有操作 GUI 或真實 App，本增量不代表第 9 項或第 19 項完整驗收。
 
+**本次 wait_region timeline 增量（0.84.0／build 109）：**`OperationTimeline.record_computer_use_call()` 的 `computer_use_visual` 固定 action enum 新增 `wait_region`，供直接操作 `mac_computer_use` 的呼叫端記錄並 round-trip `call_kind=action`、`step_kind=action`、耗時、transport 狀態及必要的固定 failure kind；OpenAI／Anthropic adapter 尚不會派送這個 action。事件不接受也不保存 ROI、OCR／expected text、`include_text_diff`／`text_changed`、screenshot ID、fingerprint 或其他 caller payload；replay 只檢視消毒事件，不派送。離線測試涵蓋 enum round-trip、額外 payload 欄位拒絕與隱私；未操作 GUI 或呼叫 provider API。此項只補齊 `wait_region` 的本機時間軸分類，不代表第 16 項完整驗收。
+
 ## 如何判定可以交付
 
 - MCP 欄位、舊客戶端相容性、視窗幾何、錯誤語意及鎖定競態進入 [既有 CI](../scripts/ci.sh)。無 AX 的背景操作沿用 [AppKit fixture](../tests/BackgroundInputFixture.swift) 和 [桌面驗收入口](../tests/test_background_input_fixture.py)。原生桌面驗收由明確啟用的測試執行，並記錄所用的 macOS、App 版本與顯示器配置。

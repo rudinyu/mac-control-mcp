@@ -89,7 +89,7 @@ class OperationTimelineTests(unittest.TestCase):
     def test_visual_computer_use_events_have_fixed_path_and_action_enums(self) -> None:
         timeline = OperationTimeline()
         actions = (
-            "screenshot", "zoom", "click", "double_click", "triple_click", "right_click", "middle_click",
+            "screenshot", "zoom", "wait_region", "click", "double_click", "triple_click", "right_click", "middle_click",
             "drag", "move", "scroll", "type", "key",
         )
         for index, action in enumerate(actions):
@@ -107,6 +107,50 @@ class OperationTimelineTests(unittest.TestCase):
         self.assertEqual([event.action for event in replayed], list(actions))
         self.assertEqual([event.as_dict() for event in replayed], payload["events"])
         self.assertEqual(OperationTimeline.from_json(serialized).to_json(), serialized)
+
+    def test_wait_region_round_trip_contains_only_the_fixed_action_enum(self) -> None:
+        timeline = OperationTimeline()
+        timeline.record_computer_use_call(
+            action="wait_region",
+            duration_ms=31,
+            state="transport_returned",
+        )
+
+        serialized = timeline.to_json()
+        payload = json.loads(serialized)
+        event = payload["events"][0]
+        self.assertEqual(event["operation_path"], "computer_use_visual")
+        self.assertEqual(event["call_kind"], "action")
+        self.assertEqual(event["step_kind"], "action")
+        self.assertEqual(event["action"], "wait_region")
+        self.assertEqual(event["duration_ms"], 31)
+        self.assertEqual(event["state"], "transport_returned")
+        self.assertEqual(set(event), {
+            "sequence", "operation_path", "call_kind", "step_kind", "action", "duration_ms", "state",
+        })
+        self.assertEqual(OperationTimeline.from_json(serialized).to_json(), serialized)
+        replayed = tuple(OperationTimeline.from_json(serialized).replay())
+        self.assertEqual([item.as_dict() for item in replayed], payload["events"])
+
+        for extra_field, sentinel in (
+            ("region", {"x": 1, "y": 2, "width": 3, "height": 4}),
+            ("expected_text", "OCR_TEXT_SENTINEL"),
+            ("include_text_diff", True),
+            ("screenshot_id", "SCREENSHOT_ID_SENTINEL"),
+            ("recognized_text", "RECOGNIZED_TEXT_SENTINEL"),
+            ("text_changed", True),
+            ("fingerprint", "FINGERPRINT_SENTINEL"),
+        ):
+            malformed = json.loads(serialized)
+            malformed["events"][0][extra_field] = sentinel
+            with self.subTest(extra_field=extra_field), self.assertRaises(ValueError):
+                OperationTimeline.from_json(json.dumps(malformed))
+
+        for secret in (
+            "OCR_TEXT_SENTINEL", "SCREENSHOT_ID_SENTINEL", "RECOGNIZED_TEXT_SENTINEL",
+            "FINGERPRINT_SENTINEL", "include_text_diff", "expected_text", "screenshot_id",
+        ):
+            self.assertNotIn(secret, serialized)
 
     def test_operation_path_and_action_enums_are_strict_and_path_specific(self) -> None:
         timeline = OperationTimeline()
