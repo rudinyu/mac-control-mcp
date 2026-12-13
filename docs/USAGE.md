@@ -84,7 +84,7 @@ For screenshot-bound `click` and `double_click`, you can pass `modifiers` as a u
 {"app":"TextEdit","action":"right_click","screenshot_id":"fresh-id-from-mac_computer_use","x":120,"y":80,"modifiers":["ctrl"]}
 ```
 
-For a screenshot-bound left `click` or one `key` action, optional `hold_ms` holds the left button or named key down for 1–1000 ms; omitting it keeps the existing immediate down/up behavior. A key hold applies only to the one named key: nonempty `modifiers`, multi-key chords, `type`, and holding modifier keys are unsupported. Keyboard input still requires `keyboard_ready: true` from a fresh screenshot and Secure Event Input to be off. While held, MacControl repeats cancellation, screenshot-window identity, foreground, curtain, and input-safety checks at intervals no longer than 25 ms, using a monotonic deadline and bounded sleeps. If a check fails after mouse-down or key-down, it makes a best-effort matching release and reports an unknown outcome; the screenshot ID is consumed, so inspect a fresh screenshot before deciding what to do next. `hold_ms` is rejected for every other action and with `method: "sky_click"`, which does not support held clicks.
+For a screenshot-bound left `click` or one `key` action, optional `hold_ms` holds the left button or named key down for 1–1000 ms; omitting it keeps the existing immediate down/up behavior. For a key hold, an optional unique `modifiers` list may contain `cmd`, `shift`, `alt`, and/or `ctrl` with exactly one non-modifier key. MacControl presses modifiers in order, presses the key, waits for the bounded duration, then releases the key and modifiers in reverse order. Text, multiple ordinary keys, holding a modifier by itself, and `type` with `hold_ms` are unsupported. Keyboard input still requires `keyboard_ready: true` from a fresh screenshot and Secure Event Input to be off. While held, MacControl repeats cancellation, screenshot-window identity, foreground, curtain, and input-safety checks at intervals no longer than 25 ms, using a monotonic deadline and bounded sleeps. If a check fails after any key-down, it makes a best-effort key-up for every posted key/modifier and reports an unknown outcome; the screenshot ID is consumed, so inspect a fresh screenshot before deciding what to do next. `hold_ms` is rejected for every other action and with `method: "sky_click"`, which does not support held clicks.
 
 ```json
 {"app":"TextEdit","action":"click","screenshot_id":"fresh-id-from-mac_computer_use","x":120,"y":80,"hold_ms":450}
@@ -92,6 +92,10 @@ For a screenshot-bound left `click` or one `key` action, optional `hold_ms` hold
 
 ```json
 {"app":"TextEdit","action":"key","screenshot_id":"fresh-id-from-mac_computer_use","key":"enter","hold_ms":120}
+```
+
+```json
+{"app":"TextEdit","action":"key","screenshot_id":"fresh-id-from-mac_computer_use","key":"s","modifiers":["cmd","shift"],"hold_ms":250}
 ```
 
 `drag` keeps its existing `x`, `y`, `to_x`, and `to_y` endpoints and may add `path` with 1–32 intermediate `{ "x": number, "y": number }` points, in order and in pixels from the exact latest screenshot. Every waypoint must be inside that image; malformed, empty, oversized, non-finite, or out-of-bounds paths are rejected before any event is posted. The server sends one mouse-down, interpolates through each waypoint and the destination while held, and sends one mouse-up. Omitting `path` preserves the existing straight drag. If a check fails after the down event was posted, MacControl makes a best-effort release and reports an unknown outcome; the consumed screenshot ID cannot be replayed. Take a fresh screenshot and inspect before deciding what to do next.
