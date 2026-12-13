@@ -12,6 +12,23 @@
   }
   const documentToken = createDocumentToken();
   let snapshotGeneration = 0;
+  const contentCursors = new Map();
+  const contentQueryVersion = 1;
+  const contentCursorLifetimeMs = 30_000;
+  const maxContentCursors = 32;
+  const contentCursorPattern = /^bcp-[0-9a-f]{48}$/;
+  let mutationEpoch = 0;
+  let mutationTrackingAvailable = false;
+  let mutationObserver = null;
+  if (typeof globalThis.MutationObserver === "function") {
+    try {
+      mutationObserver = new globalThis.MutationObserver(() => { mutationEpoch += 1; });
+      mutationObserver.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+      mutationTrackingAvailable = true;
+    } catch {
+      mutationObserver = null;
+    }
+  }
   const itemSelector = "a,button,input,textarea,select,[role],h1,h2,h3,h4";
   const contentSelector = "h1,h2,h3,h4,h5,h6,p,li,td,th";
   const maxText = 240;
@@ -29,6 +46,7 @@
   const maxAncestorChecksPerRequest = 50000;
   let textScanState = {
     remaining: maxTextScanUnitsPerRequest,
+    characterScanBudgetExhausted: false,
     ancestorChecksRemaining: maxAncestorChecksPerRequest,
     ancestorCheckLimitReached: false,
     truncated: false
@@ -203,6 +221,7 @@
     const available = textScanState.remaining;
     const budget = Math.min(maxTextNodeScanUnits, available);
     if (budget <= 0) {
+      textScanState.characterScanBudgetExhausted = true;
       textScanState.truncated = true;
       return { text: "", truncated: true, budgetLimited: true };
     }
@@ -257,6 +276,10 @@
       pendingSpace = false;
     }
     textScanState.remaining = Math.max(0, textScanState.remaining - index);
+    const scanBudgetExhausted = !outputLimited && raw.length > scanLimit && index >= scanLimit;
+    if (textScanState.remaining === 0 || scanBudgetExhausted) {
+      textScanState.characterScanBudgetExhausted = true;
+    }
     if (index < raw.length) truncated = true;
     if (truncated) textScanState.truncated = true;
     const budgetLimited = !outputLimited && available < maxTextNodeScanUnits &&
@@ -403,38 +426,121 @@
     return null;
   }
 
-  function visibleContent() {
+  function visibleContent(startPosition = { index: 0, textOffset: 0 }) {
     const content = [];
     const candidates = document.querySelectorAll(contentSelector);
     let used = 0;
     let truncated = false;
     let scanned = 0;
-    for (const element of candidates) {
-      if (textScanState.ancestorCheckLimitReached) { truncated = true; break; }
-      if (scanned >= maxContentCandidates) { truncated = true; break; }
+    let candidateIndex = startPosition.index;
+    let nextPosition = null;
+    for (; candidateIndex < candidates.length;) {
+      if (scanned >= maxContentCandidates || content.length >= maxContentItems || used >= maxContentPageText) {
+        truncated = true;
+        nextPosition = { index: candidateIndex, textOffset: 0 };
+        break;
+      }
+      const currentIndex = candidateIndex;
+      const element = candidates[candidateIndex];
+      candidateIndex += 1;
       scanned += 1;
-      if (content.length >= maxContentItems) { truncated = true; break; }
+      if (textScanState.ancestorCheckLimitReached) { truncated = true; break; }
       if (!contentType(element) || !visibleTextElement(element) || forbiddenTextElement(element)) {
+        if (currentIndex === startPosition.index && startPosition.textOffset > 0) {
+          return { content: [], content_truncated: true, cursor_error: true };
+        }
         if (textScanState.ancestorCheckLimitReached) { truncated = true; break; }
         continue;
       }
-      const remaining = Math.max(0, maxContentPageText - used);
-      const extracted = visibleText(element, Math.min(maxContentText, remaining));
+      const extracted = visibleText(element, maxContentText);
       if (textScanState.ancestorCheckLimitReached) { truncated = true; break; }
+      const textOffset = currentIndex === startPosition.index ? startPosition.textOffset : 0;
+      if (textOffset > extracted.text.length) {
+        return { content: [], content_truncated: true, cursor_error: true };
+      }
       if (!extracted.text) {
+        if (textOffset > 0) return { content: [], content_truncated: true, cursor_error: true };
         if (extracted.truncated) truncated = true;
         continue;
       }
-      content.push({ type: contentType(element), text: extracted.text });
-      used += extracted.text.length;
+      const suffix = extracted.text.slice(textOffset);
+      const remaining = Math.max(0, maxContentPageText - used);
+      let chunkLength = Math.min(suffix.length, remaining);
+      if (chunkLength > 0 && chunkLength < suffix.length) {
+        const lastUnit = suffix.charCodeAt(chunkLength - 1);
+        const nextUnit = suffix.charCodeAt(chunkLength);
+        if (lastUnit >= 0xD800 && lastUnit <= 0xDBFF && nextUnit >= 0xDC00 && nextUnit <= 0xDFFF) {
+          chunkLength -= 1;
+        }
+      }
+      const text = suffix.slice(0, chunkLength);
+      if (text) {
+        content.push({ type: contentType(element), text });
+        used += text.length;
+      }
       if (extracted.truncated) truncated = true;
+      if (textOffset + chunkLength < extracted.text.length) {
+        truncated = true;
+        nextPosition = { index: currentIndex, textOffset: textOffset + chunkLength };
+        break;
+      }
     }
     if (textScanState.truncated) truncated = true;
-    return { content, content_truncated: truncated };
+    const progressed = nextPosition && (nextPosition.index > startPosition.index ||
+      (nextPosition.index === startPosition.index && nextPosition.textOffset > startPosition.textOffset));
+    return { content, content_truncated: truncated, next_position: progressed ? nextPosition : null };
   }
 
   function documentIdentity() {
-    return { token: documentToken, origin: globalThis.location?.origin || "" };
+    return { token: documentToken, origin: globalThis.location?.origin || "",
+      href: globalThis.location?.href || "", mutation_epoch: mutationEpoch,
+      mutation_tracking: mutationTrackingAvailable };
+  }
+
+  function pruneContentCursors() {
+    const now = Date.now();
+    for (const [token, state] of contentCursors) {
+      if (state.expiresAt <= now) contentCursors.delete(token);
+    }
+    while (contentCursors.size >= maxContentCursors) {
+      const oldest = contentCursors.keys().next().value;
+      if (oldest === undefined) break;
+      contentCursors.delete(oldest);
+    }
+  }
+
+  function issueContentCursor(position, epoch) {
+    if (!mutationTrackingAvailable || !globalThis.crypto || typeof globalThis.crypto.getRandomValues !== "function") return null;
+    pruneContentCursors();
+    const bytes = new Uint8Array(24);
+    try { globalThis.crypto.getRandomValues(bytes); } catch { return null; }
+    const token = `bcp-${Array.from(bytes, value => value.toString(16).padStart(2, "0")).join("")}`;
+    if (!contentCursorPattern.test(token) || contentCursors.has(token)) return null;
+    contentCursors.set(token, {
+      index: position.index,
+      textOffset: position.textOffset,
+      mutationEpoch: epoch,
+      documentToken,
+      documentHref: globalThis.location?.href || "",
+      queryVersion: contentQueryVersion,
+      expiresAt: Date.now() + contentCursorLifetimeMs
+    });
+    return token;
+  }
+
+  function consumeContentCursor(token) {
+    if (typeof token !== "string" || !contentCursorPattern.test(token)) return null;
+    const state = contentCursors.get(token);
+    if (!state) return null;
+    contentCursors.delete(token);
+    if (state.expiresAt <= Date.now() || state.documentToken !== documentToken ||
+        state.documentHref !== (globalThis.location?.href || "") ||
+        state.queryVersion !== contentQueryVersion || !mutationTrackingAvailable ||
+        state.mutationEpoch !== mutationEpoch || !Number.isInteger(state.index) || state.index < 0 ||
+        !Number.isInteger(state.textOffset) || state.textOffset < 0 || state.textOffset > maxContentText) {
+      return null;
+    }
+    return { index: state.index, textOffset: state.textOffset, mutationEpoch: state.mutationEpoch };
   }
 
   function findRef(ref) {
@@ -506,18 +612,47 @@
   api.runtime.onMessage.addListener(request => {
     if (request?.command === "identity") return Promise.resolve(documentIdentity());
     if (request?.command === "snapshot") {
-      textScanState = { remaining: maxTextScanUnitsPerRequest,
+      const hasCursor = Object.prototype.hasOwnProperty.call(request, "content_cursor");
+      if (hasCursor && (request.include_content !== true || typeof request.content_cursor !== "string")) {
+        return Promise.resolve({ items: [], truncated: false, content_cursor_error: true,
+          document_identity: documentIdentity() });
+      }
+      const startPosition = hasCursor ? consumeContentCursor(request.content_cursor) : { index: 0, textOffset: 0 };
+      if (!startPosition) {
+        return Promise.resolve({ items: [], truncated: false, content_cursor_error: true,
+          document_identity: documentIdentity() });
+      }
+      if (hasCursor && !mutationTrackingAvailable) {
+        return Promise.resolve({ items: [], truncated: false, content_cursor_error: true,
+          document_identity: documentIdentity() });
+      }
+      textScanState = { remaining: maxTextScanUnitsPerRequest, characterScanBudgetExhausted: false,
         ancestorChecksRemaining: maxAncestorChecksPerRequest, ancestorCheckLimitReached: false, truncated: false };
       const result = snapshot(Math.max(1, Math.min(100, Number(request.max_items) || 60)));
       if (request.include_content === true) {
-        const content = visibleContent();
-        return Promise.resolve({ ...result, ...content, truncated: result.truncated || textScanState.truncated,
+        const initialMutationEpoch = mutationEpoch;
+        const content = visibleContent(startPosition);
+        if (content.cursor_error || mutationEpoch !== initialMutationEpoch ||
+            (hasCursor && startPosition.mutationEpoch !== initialMutationEpoch)) {
+          return Promise.resolve({ items: [], truncated: false, content_cursor_error: true,
+            document_identity: documentIdentity() });
+        }
+        const continuationSafe = !textScanState.characterScanBudgetExhausted && !textScanState.ancestorCheckLimitReached;
+        const nextContentCursor = continuationSafe && content.next_position &&
+          issueContentCursor(content.next_position, initialMutationEpoch);
+        const { next_position: _nextPosition, cursor_error: _cursorError, ...visibleContentResult } = content;
+        return Promise.resolve({ ...result, ...visibleContentResult,
+          ...(nextContentCursor ? { next_content_cursor: nextContentCursor } : {}),
+          truncated: result.truncated || textScanState.truncated, document_identity: documentIdentity() });
+      }
+      if (hasCursor) {
+        return Promise.resolve({ items: [], truncated: false, content_cursor_error: true,
           document_identity: documentIdentity() });
       }
       return Promise.resolve(result);
     }
     if (request?.command === "action") {
-      textScanState = { remaining: maxTextScanUnitsPerRequest,
+      textScanState = { remaining: maxTextScanUnitsPerRequest, characterScanBudgetExhausted: false,
         ancestorChecksRemaining: maxAncestorChecksPerRequest, ancestorCheckLimitReached: false, truncated: false };
       return Promise.resolve(action(request));
     }

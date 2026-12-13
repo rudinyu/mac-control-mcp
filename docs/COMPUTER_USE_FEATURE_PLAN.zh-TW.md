@@ -155,6 +155,8 @@
 
 **驗收**在本機測試網站讀取超過單頁上限的表格，再操作兩個同標題分頁，核對取得的列與目的分頁。跨到未授權網站時停止讀取，表單值、可編輯區草稿及隱藏內容不出現在輸出，也不自動改走畫面路徑。另提供選用的獨立 Chromium 測試設定檔，以假網站驗證測試登入狀態、分頁和下載資料均與日常設定檔分開。Chrome、Firefox、Safari 的實際擴充功能各自驗收。[Cua 的獨立瀏覽器設定檔](https://cua.ai/docs/cua-driver/guides/browsers#use-an-isolated-browser)
 
+**本次增量（0.45.0／build 70）：** `mac_browser_snapshot` 在明確設定 `include_content:true` 時，可用一次性 `next_content_cursor` 續讀由 40 筆、6,000 字或 500 候選節點分頁上限留下的可見正文。續讀仍只看當前可見 DOM，不會自動捲動；游標綁定同一隔離文件、完整 URL、固定查詢版本及 MutationObserver epoch，每頁重新核對目前網站授權，30 秒過期；重用、偽造、DOM 變更、導覽、目前網站權限已撤銷或頁面 URL 改變都要求重新快照。游標僅保存索引、文字 offset、epoch、文件 token、頁面 URL 和期限，不保存頁面文字；單項 400 字硬上限的尾段不能續讀。若 MutationObserver／安全亂數不可用或其他掃描安全上限造成截斷，回傳截斷狀態但不提供游標。以 fake DOM/background 離線覆蓋分頁順序、尾頁、單次使用、期限、DOM/document/tab/URL/授權邊界；未使用真實瀏覽器或外部網站驗收，Chrome、Firefox、Safari 的即時擴充功能驗收仍待完成。
+
 ### 14．在指定網頁上傳檔案並確認下載完成
 
 以已授權的來源、分頁和檔案欄位綁定一次選檔操作。先用原生選檔面板處理使用者指定的檔案，再依各瀏覽器實測決定能否提供直接選檔。下載可回報完成、取消或失敗，以及目的地與實際大小。擴充功能有權讀 DOM 並不足以設定原生 file input，所需的檔案存取或下載權限須在該瀏覽器另行判定。[現有擴充功能](../BrowserExtension/shared/dom-agent.js) · [Cua 上傳與下載](https://cua.ai/docs/cua-driver/guides/browsers)

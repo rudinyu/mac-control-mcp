@@ -99,6 +99,12 @@ class HTMLAnchorElement extends Element {
   constructor(options = {}) { super("a", options); this.href = options.href || "https://example.test/"; }
 }
 
+class FakeMutationObserver {
+  constructor(callback) { this.callback = callback; }
+  observe() { this.observing = true; }
+  trigger() { if (this.observing) this.callback([]); }
+}
+
 function descendants(rootElement) {
   const result = [];
   const visit = element => {
@@ -113,7 +119,7 @@ function descendants(rootElement) {
   return result;
 }
 
-function makeDOMAgent(elements, viewport = { width: 1000, height: 1000 }) {
+function makeDOMAgent(elements, viewport = { width: 1000, height: 1000 }, options = {}) {
   const body = new Element("body");
   for (const element of elements) body.append(element);
   let listener;
@@ -137,6 +143,11 @@ function makeDOMAgent(elements, viewport = { width: 1000, height: 1000 }) {
   };
   const runtime = { onMessage: { addListener: value => { listener = value; } } };
   let tokenCounter = 0;
+  let randomCounter = 0;
+  let now = 1_000_000;
+  let observer;
+  const location = { origin: "https://example.test", href: "https://example.test/page" };
+  class FakeDate extends Date { static now() { return now; } }
   const computedStyle = element => {
     const style = { ...element.style };
     if (!Object.hasOwn(style, "color")) {
@@ -150,11 +161,25 @@ function makeDOMAgent(elements, viewport = { width: 1000, height: 1000 }) {
     Element, HTMLInputElement, HTMLTextAreaElement, HTMLSelectElement, HTMLButtonElement, HTMLAnchorElement,
     NodeFilter: { SHOW_TEXT: 4 }, document, getComputedStyle: computedStyle,
     innerWidth: viewport.width, innerHeight: viewport.height,
-    location: { origin: "https://example.test" }, crypto: { randomUUID: () => `doc-fixture-token-${++tokenCounter}` },
-    browser: { runtime }, Map, Math, String, Number, Boolean, Promise, JSON, Set, RegExp, Event
+    location,
+    crypto: options.crypto === false ? undefined : {
+      randomUUID: () => `doc-fixture-token-${++tokenCounter}`,
+      getRandomValues: bytes => {
+        randomCounter += 1;
+        for (let index = 0; index < bytes.length; index += 1) bytes[index] = (randomCounter + index) & 0xff;
+        return bytes;
+      }
+    },
+    MutationObserver: options.mutationTracking === false ? undefined : class extends FakeMutationObserver {
+      constructor(callback) { super(callback); observer = this; }
+    },
+    browser: { runtime }, Map, Math, String, Number, Boolean, Promise, JSON, Set, RegExp, Event, Date: FakeDate
   };
   vm.runInNewContext(domAgentSource, context, { filename: "dom-agent.js" });
-  return { listener, getListener: () => listener };
+  return { listener, getListener: () => listener,
+    triggerMutation() { observer?.trigger(); },
+    changeURL(url) { location.href = url; },
+    advanceClock(milliseconds) { now += milliseconds; } };
 }
 
 function paragraph(text, options = {}) {
@@ -348,6 +373,34 @@ async function testDOMContentBoundaries() {
   assert.equal(capped.content_truncated, true);
   assert.ok(capped.content.reduce((total, item) => total + item.text.length, 0) <= 6000);
   assert.ok(capped.content.every(item => item.text.length <= 400));
+  assert.match(capped.next_content_cursor, /^bcp-[0-9a-f]{48}$/);
+  const afterCappedItems = await textCapDOM.getListener()({ command: "snapshot", max_items: 1, include_content: true,
+    content_cursor: capped.next_content_cursor });
+  assert.equal(afterCappedItems.content.length, 10);
+  assert.equal(afterCappedItems.content_truncated, true);
+  assert.equal(Object.hasOwn(afterCappedItems, "next_content_cursor"), false);
+
+  const budgetExhaustedBeforeCandidateLimit = makeDOMAgent([
+    ...Array.from({ length: 7 }, () => paragraph(" ".repeat(8192))),
+    ...Array.from({ length: 503 }, (_, index) => paragraph(`after-budget-${index}`))
+  ]);
+  const budgetExhaustedPage = await budgetExhaustedBeforeCandidateLimit.getListener()({
+    command: "snapshot", max_items: 1, include_content: true
+  });
+  assert.equal(budgetExhaustedPage.content_truncated, true);
+  assert.equal(budgetExhaustedPage.content.length, 0);
+  assert.equal(Object.hasOwn(budgetExhaustedPage, "next_content_cursor"), false);
+
+  const nodeScanLimitBeforeCandidateLimit = makeDOMAgent([
+    paragraph(" ".repeat(100_000)),
+    ...Array.from({ length: 503 }, () => paragraph(" ".repeat(8192)))
+  ]);
+  const nodeScanLimitPage = await nodeScanLimitBeforeCandidateLimit.getListener()({
+    command: "snapshot", max_items: 1, include_content: true
+  });
+  assert.equal(nodeScanLimitPage.content_truncated, true);
+  assert.equal(nodeScanLimitPage.content.length, 0);
+  assert.equal(Object.hasOwn(nodeScanLimitPage, "next_content_cursor"), false);
 
   const oversizedText = paragraph(" ".repeat(100000));
   const pressured = makeDOMAgent([oversizedText, paragraph("after oversized whitespace"),
@@ -377,6 +430,114 @@ async function testDOMContentBoundaries() {
   const legacy = await dom.getListener()({ command: "snapshot", max_items: 10 });
   assert.equal(Object.hasOwn(legacy, "content"), false);
   assert.equal(Object.hasOwn(legacy, "document_identity"), false);
+}
+
+async function testContentCursorPages() {
+  const paragraphs = Array.from({ length: 95 }, (_, index) => paragraph(`cursor-item-${index}`));
+  const dom = makeDOMAgent(paragraphs);
+  const first = await dom.getListener()({ command: "snapshot", max_items: 100, include_content: true });
+  assert.equal(first.content.length, 40);
+  assert.equal(first.content[0].text, "cursor-item-0");
+  assert.equal(first.content[39].text, "cursor-item-39");
+  assert.equal(first.content_truncated, true);
+  assert.match(first.next_content_cursor, /^bcp-[0-9a-f]{48}$/);
+  assert(!first.next_content_cursor.includes("cursor-item"));
+
+  const second = await dom.getListener()({ command: "snapshot", max_items: 100, include_content: true,
+    content_cursor: first.next_content_cursor });
+  assert.equal(second.content.length, 40);
+  assert.equal(second.content[0].text, "cursor-item-40");
+  assert.equal(second.content[39].text, "cursor-item-79");
+  assert.match(second.next_content_cursor, /^bcp-[0-9a-f]{48}$/);
+
+  const finalPage = await dom.getListener()({ command: "snapshot", max_items: 100, include_content: true,
+    content_cursor: second.next_content_cursor });
+  assert.equal(finalPage.content.length, 15);
+  assert.equal(finalPage.content[0].text, "cursor-item-80");
+  assert.equal(finalPage.content[14].text, "cursor-item-94");
+  assert.equal(Object.hasOwn(finalPage, "next_content_cursor"), false);
+  assert.equal(finalPage.content_truncated, false);
+
+  const replay = await dom.getListener()({ command: "snapshot", max_items: 100, include_content: true,
+    content_cursor: first.next_content_cursor });
+  assert.equal(replay.content_cursor_error, true);
+  assert.equal(Object.hasOwn(replay, "content"), false);
+
+  const offsetDOM = makeDOMAgent([
+    ...Array.from({ length: 15 }, () => paragraph("a".repeat(374))), paragraph("b".repeat(400)), paragraph("after-offset")
+  ]);
+  const offsetFirst = await offsetDOM.getListener()({ command: "snapshot", max_items: 100, include_content: true });
+  assert.equal(offsetFirst.content.length, 16);
+  assert.equal(offsetFirst.content[14].text.length, 374);
+  assert.equal(offsetFirst.content[15].text, "b".repeat(390));
+  assert.match(offsetFirst.next_content_cursor, /^bcp-[0-9a-f]{48}$/);
+  const offsetFinal = await offsetDOM.getListener()({ command: "snapshot", max_items: 100, include_content: true,
+    content_cursor: offsetFirst.next_content_cursor });
+  assert.deepEqual(JSON.parse(JSON.stringify(offsetFinal.content)), [
+    { type: "paragraph", text: "b".repeat(10) }, { type: "paragraph", text: "after-offset" }
+  ]);
+  assert.equal(Object.hasOwn(offsetFinal, "next_content_cursor"), false);
+
+  const candidatesDOM = makeDOMAgent([
+    ...Array.from({ length: 505 }, () => paragraph("")), paragraph("after-candidate-limit")
+  ]);
+  const candidateFirst = await candidatesDOM.getListener()({ command: "snapshot", max_items: 100, include_content: true });
+  assert.equal(candidateFirst.content.length, 0);
+  assert.equal(candidateFirst.content_truncated, true);
+  assert.match(candidateFirst.next_content_cursor, /^bcp-[0-9a-f]{48}$/);
+  const candidateFinal = await candidatesDOM.getListener()({ command: "snapshot", max_items: 100, include_content: true,
+    content_cursor: candidateFirst.next_content_cursor });
+  assert.equal(candidateFinal.content.length, 1);
+  assert.equal(candidateFinal.content[0].text, "after-candidate-limit");
+  assert.equal(Object.hasOwn(candidateFinal, "next_content_cursor"), false);
+
+  const singleItemCap = makeDOMAgent([paragraph("z".repeat(500))]);
+  const cappedItem = await singleItemCap.getListener()({ command: "snapshot", max_items: 100, include_content: true });
+  assert.equal(cappedItem.content[0].text.length, 400);
+  assert.equal(cappedItem.content_truncated, true);
+  assert.equal(Object.hasOwn(cappedItem, "next_content_cursor"), false);
+
+  const expiredDOM = makeDOMAgent(Array.from({ length: 41 }, (_, index) => paragraph(`expire-${index}`)));
+  const expiringPage = await expiredDOM.getListener()({ command: "snapshot", max_items: 100, include_content: true });
+  expiredDOM.advanceClock(30_001);
+  const expired = await expiredDOM.getListener()({ command: "snapshot", max_items: 100, include_content: true,
+    content_cursor: expiringPage.next_content_cursor });
+  assert.equal(expired.content_cursor_error, true);
+
+  const mutationDOM = makeDOMAgent(Array.from({ length: 41 }, (_, index) => paragraph(`mutate-${index}`)));
+  const mutationPage = await mutationDOM.getListener()({ command: "snapshot", max_items: 100, include_content: true });
+  mutationDOM.triggerMutation();
+  const mutated = await mutationDOM.getListener()({ command: "snapshot", max_items: 100, include_content: true,
+    content_cursor: mutationPage.next_content_cursor });
+  assert.equal(mutated.content_cursor_error, true);
+
+  const sameDocumentNavigation = makeDOMAgent(Array.from({ length: 41 }, (_, index) => paragraph(`spa-${index}`)));
+  const spaPage = await sameDocumentNavigation.getListener()({ command: "snapshot", max_items: 100, include_content: true });
+  sameDocumentNavigation.changeURL("https://example.test/changed-without-dom-mutation");
+  const spaChanged = await sameDocumentNavigation.getListener()({ command: "snapshot", max_items: 100,
+    include_content: true, content_cursor: spaPage.next_content_cursor });
+  assert.equal(spaChanged.content_cursor_error, true);
+
+  const otherDocument = makeDOMAgent(Array.from({ length: 41 }, (_, index) => paragraph(`other-${index}`)));
+  const crossDocument = await otherDocument.getListener()({ command: "snapshot", max_items: 100, include_content: true,
+    content_cursor: mutationPage.next_content_cursor });
+  assert.equal(crossDocument.content_cursor_error, true);
+
+  for (const unsupported of [
+    makeDOMAgent(Array.from({ length: 41 }, (_, index) => paragraph(`observer-${index}`)), undefined,
+      { mutationTracking: false }),
+    makeDOMAgent(Array.from({ length: 41 }, (_, index) => paragraph(`crypto-${index}`)), undefined,
+      { crypto: false })
+  ]) {
+    const page = await unsupported.getListener()({ command: "snapshot", max_items: 100, include_content: true });
+    assert.equal(page.content.length, 40);
+    assert.equal(page.content_truncated, true);
+    assert.equal(Object.hasOwn(page, "next_content_cursor"), false);
+  }
+
+  const missingOptIn = await dom.getListener()({ command: "snapshot", max_items: 100,
+    content_cursor: first.next_content_cursor });
+  assert.equal(missingOptIn.content_cursor_error, true);
 }
 
 async function testUnicodeTruncation() {
@@ -458,7 +619,9 @@ function createBackgroundFixture({ authorized = true, navigateAt = null } = {}) 
   let scriptRuns = 0;
   const sitePattern = "https://example.test/*";
   const tab = { id: 7, url: "https://example.test/page", title: "Example" };
-  let pageIdentity = { token: "document-a-fixture-token", origin: "https://example.test" };
+  const otherTab = { id: 8, url: "https://example.test/other", title: "Other" };
+  let pageIdentity = { token: "document-a-fixture-token", origin: "https://example.test",
+    href: tab.url, mutation_epoch: 0, mutation_tracking: true };
   let port;
   const permissions = {
     contains: async query => {
@@ -490,16 +653,37 @@ function createBackgroundFixture({ authorized = true, navigateAt = null } = {}) 
     }
   };
   const tabs = {
-    async get() { return { ...tab }; },
-    async sendMessage(_tabID, message) {
+    async get(tabID) { return tabID === 7 ? { ...tab } : tabID === 8 ? { ...otherTab } : null; },
+    async sendMessage(tabID, message) {
       if (message.command === "snapshot") {
-        if (navigateAt === "snapshot") tab.url = "https://outside.test/login";
+        const identityBeforeRead = tabID === 7 ? { ...pageIdentity } : {
+          token: "document-b-fixture-token", origin: "https://example.test", href: otherTab.url,
+          mutation_epoch: 0, mutation_tracking: true
+        };
+        if (tabID === 7 && navigateAt === "snapshot") {
+          tab.url = "https://outside.test/login";
+          pageIdentity.href = tab.url;
+          pageIdentity.origin = "https://outside.test";
+          pageIdentity.token = "document-b-fixture-token";
+        }
+        if (tabID === 7 && navigateAt === "same-origin-navigation") {
+          tab.url = "https://example.test/changed";
+          pageIdentity.href = tab.url;
+        }
+        if (tabID === 7 && navigateAt === "authorization") authorized = false;
+        if (tabID === 7 && navigateAt === "mutation") pageIdentity.mutation_epoch += 1;
+        if (message.content_cursor && tabID === 8) return { content_cursor_error: true,
+          document_identity: identityBeforeRead };
         return { items: [], truncated: false, ...(message.include_content ? {
           content: [{ type: "paragraph", text: "safe visible body" }], content_truncated: false,
-          document_identity: { ...pageIdentity }
+          ...(!message.content_cursor ? { next_content_cursor: `bcp-${"a".repeat(48)}` } : {}),
+          document_identity: identityBeforeRead
         } : {}) };
       }
-      if (message.command === "identity") return { ...pageIdentity };
+      if (message.command === "identity") {
+        return tabID === 7 ? { ...pageIdentity } : { token: "document-b-fixture-token",
+          origin: "https://example.test", href: otherTab.url, mutation_epoch: 0, mutation_tracking: true };
+      }
       throw new Error("unexpected message");
     }
   };
@@ -508,7 +692,8 @@ function createBackgroundFixture({ authorized = true, navigateAt = null } = {}) 
       scriptRuns += 1;
       if (navigateAt === "injection") {
         tab.url = "https://outside.test/login";
-        pageIdentity = { token: "document-b-fixture-token", origin: "https://outside.test" };
+        pageIdentity = { token: "document-b-fixture-token", origin: "https://outside.test", href: tab.url,
+          mutation_epoch: 0, mutation_tracking: true };
       }
       return [];
     }
@@ -542,6 +727,7 @@ async function testAuthorizationAndNavigation() {
   await allowed.connect();
   const allowedResult = await allowed.request({ command: "snapshot", tab_id: 7, include_content: true });
   assert.deepEqual(JSON.parse(JSON.stringify(allowedResult.content)), [{ type: "paragraph", text: "safe visible body" }]);
+  assert.match(allowedResult.next_content_cursor, /^bcp-[0-9a-f]{48}$/);
   assert.equal(Object.hasOwn(allowedResult, "document_identity"), false);
   assert.equal(allowed.scriptRuns, 1);
 
@@ -557,10 +743,35 @@ async function testAuthorizationAndNavigation() {
     assert.equal(Object.hasOwn(racingResult, "content"), false, `${navigateAt} navigation leaked content`);
     assert.equal(racingResult.user_action_required, true);
   }
+
+  for (const navigateAt of ["same-origin-navigation", "authorization", "mutation"]) {
+    const racing = createBackgroundFixture({ navigateAt });
+    await racing.connect();
+    const racingResult = await racing.request({ command: "snapshot", tab_id: 7, include_content: true });
+    assert.equal(Object.hasOwn(racingResult, "content"), false, `${navigateAt} invalidated content`);
+    assert.equal(racingResult.user_action_required, true);
+  }
+
+  const cursorSource = createBackgroundFixture();
+  await cursorSource.connect();
+  const cursorPage = await cursorSource.request({ command: "snapshot", tab_id: 7, include_content: true });
+  const noOptIn = await cursorSource.request({ command: "snapshot", tab_id: 7,
+    content_cursor: cursorPage.next_content_cursor });
+  assert.equal(Object.hasOwn(noOptIn, "content"), false);
+  assert.equal(noOptIn.user_action_required, true);
+  const malformed = await cursorSource.request({ command: "snapshot", tab_id: 7, include_content: true,
+    content_cursor: "forged" });
+  assert.equal(Object.hasOwn(malformed, "content"), false);
+  assert.equal(malformed.user_action_required, true);
+  const crossTab = await cursorSource.request({ command: "snapshot", tab_id: 8, include_content: true,
+    content_cursor: cursorPage.next_content_cursor });
+  assert.equal(Object.hasOwn(crossTab, "content"), false);
+  assert.equal(crossTab.user_action_required, true);
 }
 
 (async () => {
   await testDOMContentBoundaries();
+  await testContentCursorPages();
   const unicodeJSON = await testUnicodeTruncation();
   await testSnapshotRefsRemainStableAcrossScanBudget();
   await testSnapshotStopsBeforeUnrefableControl();

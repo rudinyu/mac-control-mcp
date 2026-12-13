@@ -124,7 +124,10 @@ class BrowserExtensionTests(unittest.TestCase):
         self.assertIn('if includeContent { payload["include_content"] = true }', swift)
         self.assertIn('request.include_content === true', core)
         self.assertIn('currentIdentity.token !== documentIdentity.token', core)
-        self.assertIn('currentOrigin !== authorizedOrigin || !stillAuthorized', core)
+        self.assertIn('currentOrigin !== authorizedOrigin', core)
+        self.assertIn('!stillAuthorized', core)
+        self.assertIn('"content_cursor": ["type": "string", "maxLength": 52', swift)
+        self.assertIn('"next_content_cursor": ["type": "string", "maxLength": 52', swift)
         self.assertIn('const maxContentItems = 40', agent)
         self.assertIn('const maxContentText = 400', agent)
         self.assertIn('const maxContentPageText = 6000', agent)
@@ -143,6 +146,33 @@ class BrowserExtensionTests(unittest.TestCase):
         self.assertIn('像素級可見度', docs)
         self.assertIn('UTF-16 code units', docs)
         self.assertNotIn("element.innerText", agent)
+
+    def test_browser_content_cursor_is_single_use_page_bound_and_bounded(self):
+        swift = (ROOT / "Sources/MacControl/BrowserControl.swift").read_text(encoding="utf-8")
+        core = (EXTENSION / "shared/background-core.js").read_text(encoding="utf-8")
+        agent = (EXTENSION / "shared/dom-agent.js").read_text(encoding="utf-8")
+        english = (ROOT / "docs/BROWSER_CONTROL.md").read_text(encoding="utf-8")
+        chinese = (ROOT / "docs/BROWSER_CONTROL.zh-TW.md").read_text(encoding="utf-8")
+        self.assertIn('"content_cursor": ["type": "string", "maxLength": 52', swift)
+        self.assertIn('"next_content_cursor": ["type": "string", "maxLength": 52', swift)
+        self.assertIn('content_cursor requires include_content:true.', swift)
+        self.assertIn('payload["content_cursor"] = contentCursor', swift)
+        self.assertIn('if includeContent {', swift)
+        self.assertIn('content_cursor: request.content_cursor', core)
+        self.assertIn('contentCursors.delete(token)', agent)
+        self.assertIn('state.queryVersion !== contentQueryVersion', agent)
+        self.assertIn('state.mutationEpoch !== mutationEpoch', agent)
+        self.assertIn('documentHref: globalThis.location?.href || ""', agent)
+        self.assertIn('state.documentHref !== (globalThis.location?.href || "")', agent)
+        self.assertIn('expiresAt: Date.now() + contentCursorLifetimeMs', agent)
+        self.assertIn('const contentCursorLifetimeMs = 30_000', agent)
+        self.assertIn('new globalThis.MutationObserver', agent)
+        self.assertIn('currentIdentity.href !== authorizedURL', core)
+        self.assertIn('currentIdentity.mutation_epoch !== documentIdentity.mutation_epoch', core)
+        self.assertIn('await hasSitePermission(currentTab?.url || "")', core)
+        self.assertIn('state stores positions and metadata only, never page text', english)
+        self.assertIn('超出尾段不能透過續讀取得', chinese)
+        self.assertIn('不發游標', chinese)
 
     def test_browser_content_fixture_covers_authorization_navigation_and_content_boundaries(self):
         completed = subprocess.run(
@@ -183,7 +213,7 @@ class BrowserExtensionTests(unittest.TestCase):
             completed = subprocess.run(
                 [str(executable)], check=True, capture_output=True, text=True
             )
-        self.assertIn("Browser include_content accepts only JSON booleans", completed.stdout)
+        self.assertIn("Browser content booleans and cursors are validated", completed.stdout)
 
     def test_extension_status_requires_a_native_handshake_and_reports_safari_poll_state(self):
         core = (EXTENSION / "shared/background-core.js").read_text(encoding="utf-8")

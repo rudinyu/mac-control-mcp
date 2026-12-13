@@ -14,6 +14,14 @@ struct BrowserContentBooleanFixture {
                 fatalError("Unexpected boolean classification for JSON value: \(literal)")
             }
         }
-        print("Browser include_content accepts only JSON booleans")
+        let validCursor = "bcp-" + String(repeating: "a", count: 48)
+        guard browserContentCursorValue(validCursor) == validCursor,
+              browserContentCursorValue("forged") == nil,
+              browserContentCursorValue("bcp-" + String(repeating: "A", count: 48)) == nil,
+              browserContentCursorValue("bcp-" + String(repeating: "a", count: 47)) == nil,
+              browserContentCursorValue(NSNumber(value: 1)) == nil else {
+            fatalError("Browser content cursor validation accepted a malformed value")
+        }
+        print("Browser content booleans and cursors are validated")
     }
 }
