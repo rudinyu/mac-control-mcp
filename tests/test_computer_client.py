@@ -309,13 +309,72 @@ class OpenAIAdapterTests(unittest.TestCase):
         result = self.adapter.handle_call(
             _openai_call(
                 "call-scroll",
-                {"type": "scroll", "x": 10, "y": 11, "scroll_x": 250, "scroll_y": -120},
+                {
+                    "type": "scroll",
+                    "x": 10,
+                    "y": 11,
+                    "scroll_x": 250,
+                    "scroll_y": -120,
+                    "keys": ["CONTROL", "OPTION", "COMMAND"],
+                },
             )
         )
         args = self.fake.calls[-1][1]
         self.assertEqual(args["horizontal"], -2)
         self.assertEqual(args["vertical"], 1)
+        self.assertEqual(args["modifiers"], ["ctrl", "alt", "cmd"])
         self.assertFalse(result.mcp_evidence["verified"])
+
+    def test_openai_scroll_empty_or_missing_keys_keep_unmodified_shape(self) -> None:
+        self._capture()
+        for index, optional in enumerate(({"keys": None}, {"keys": []}, {})):
+            with self.subTest(optional=optional):
+                self.adapter.handle_call(
+                    _openai_call(
+                        f"call-scroll-unmodified-{index}",
+                        {
+                            "type": "scroll",
+                            "x": 10,
+                            "y": 11,
+                            "scroll_x": 100,
+                            "scroll_y": 0,
+                            **optional,
+                        },
+                    )
+                )
+                self.assertEqual(self.fake.calls[-1][1]["action"], "scroll")
+                self.assertNotIn("modifiers", self.fake.calls[-1][1])
+
+    def test_openai_scroll_rejects_invalid_modifiers_before_mcp(self) -> None:
+        self._capture()
+        calls_before = len(self.fake.calls)
+        rejected = (
+            ["HYPER"],
+            ["SHIFT", "SHIFT"],
+            ["META", "COMMAND"],
+            ["SHIFT", "A"],
+            "SHIFT",
+            {"modifier": "SHIFT"},
+            [None],
+            [True],
+        )
+        for index, keys in enumerate(rejected):
+            with self.subTest(keys=keys):
+                with self.assertRaises(UnsupportedActionError):
+                    self.adapter.handle_call(
+                        _openai_call(
+                            f"call-bad-scroll-modifier-{index}",
+                            {
+                                "type": "scroll",
+                                "x": 10,
+                                "y": 11,
+                                "scroll_x": 100,
+                                "scroll_y": 0,
+                                "keys": keys,
+                            },
+                        )
+                    )
+        self.assertEqual(len(self.fake.calls), calls_before)
 
     def test_openai_keypress_maps_one_key_and_modifier(self) -> None:
         self._capture()
@@ -574,7 +633,6 @@ class OpenAIAdapterTests(unittest.TestCase):
             {"type": "click", "button": "wheel", "x": 1, "y": 2},
             {"type": "click", "button": "left", "x": 640, "y": 1},
             {"type": "scroll", "x": 1, "y": 2, "scroll_y": 100},
-            {"type": "scroll", "x": 1, "y": 2, "scroll_x": 0, "scroll_y": 100, "keys": ["SHIFT"]},
         )
         for index, action in enumerate(unsupported):
             with self.subTest(action=action):
@@ -1823,6 +1881,82 @@ class AsyncComputerAdapterTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(action=action):
                 with self.assertRaises(UnsupportedActionError):
                     await adapter.handle_call(_openai_call(f"ASYNC_BAD_MOVE_{index}", action))
+        self.assertEqual(len(transport.calls), calls_before)
+
+    async def test_openai_scroll_maps_modifiers_and_preserves_unmodified_shape(self) -> None:
+        fake = FakeMCPTransport()
+        transport = AsyncFakeMCPTransport(fake)
+        adapter = AsyncOpenAIComputerAdapter(transport, app="TestApp", window_id=55)
+        await adapter.handle_call(_openai_call("ASYNC_SCROLL_SCREEN", {"type": "screenshot"}))
+
+        result = await adapter.handle_call(
+            _openai_call(
+                "ASYNC_SCROLL_MODIFIERS",
+                {
+                    "type": "scroll",
+                    "x": 10,
+                    "y": 11,
+                    "scroll_x": 250,
+                    "scroll_y": -120,
+                    "keys": ["CONTROL", "OPTION", "COMMAND"],
+                },
+            )
+        )
+        arguments = transport.calls[-1][1]
+        self.assertEqual(arguments["action"], "scroll")
+        self.assertEqual((arguments["horizontal"], arguments["vertical"]), (-2, 1))
+        self.assertEqual(arguments["modifiers"], ["ctrl", "alt", "cmd"])
+        self.assertFalse(result.mcp_evidence["verified"])
+
+        for index, optional in enumerate(({"keys": None}, {"keys": []}, {})):
+            await adapter.handle_call(
+                _openai_call(
+                    f"ASYNC_SCROLL_UNMODIFIED_{index}",
+                    {
+                        "type": "scroll",
+                        "x": 12,
+                        "y": 13,
+                        "scroll_x": 100,
+                        "scroll_y": 0,
+                        **optional,
+                    },
+                )
+            )
+            self.assertEqual(transport.calls[-1][1]["action"], "scroll")
+            self.assertNotIn("modifiers", transport.calls[-1][1])
+
+    async def test_openai_scroll_rejects_invalid_modifiers_before_async_mcp(self) -> None:
+        fake = FakeMCPTransport()
+        transport = AsyncFakeMCPTransport(fake)
+        adapter = AsyncOpenAIComputerAdapter(transport, app="TestApp", window_id=55)
+        await adapter.handle_call(_openai_call("ASYNC_SCROLL_SCREEN", {"type": "screenshot"}))
+        calls_before = len(transport.calls)
+        rejected = (
+            ["HYPER"],
+            ["SHIFT", "SHIFT"],
+            ["META", "COMMAND"],
+            ["SHIFT", "A"],
+            "SHIFT",
+            {"modifier": "SHIFT"},
+            [None],
+            [True],
+        )
+        for index, keys in enumerate(rejected):
+            with self.subTest(keys=keys):
+                with self.assertRaises(UnsupportedActionError):
+                    await adapter.handle_call(
+                        _openai_call(
+                            f"ASYNC_BAD_SCROLL_MODIFIER_{index}",
+                            {
+                                "type": "scroll",
+                                "x": 10,
+                                "y": 11,
+                                "scroll_x": 100,
+                                "scroll_y": 0,
+                                "keys": keys,
+                            },
+                        )
+                    )
         self.assertEqual(len(transport.calls), calls_before)
 
     async def test_anthropic_left_click_drag_maps_coordinates_and_modifiers(self) -> None:
