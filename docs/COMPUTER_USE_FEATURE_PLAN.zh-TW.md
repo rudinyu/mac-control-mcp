@@ -293,6 +293,8 @@
 
 **本次 Anthropic hold_key 增量（0.80.0／build 105）：**啟用 `computer_toolset_20260801` 的 `hold_key` member，沿用既有 Anthropic key chord／modifier alias 解析；只接受一個支援的 key 與唯一 modifier chord、exact input fields、finite numeric 秒數，並要求 duration 可精確換成整數毫秒且在 MacControl 現有 1–1000 ms 範圍。同步與 async adapter 將其映射到單次 `mac_computer_use action=key` 的 `key`、`modifiers`、`hold_ms`；無效 key／duration／額外欄位在 dispatch 前拒絕，沿用 screenshot token、既有 unknown-outcome／不重試與 timeline 固定 `key` enum，不記 key 名、chord 或 duration。`hold_key` 從 disabled members 移至 supported actions；未擴大 native hold 上限。離線 fake tests 覆蓋 sync／async chord 映射、1 ms／1000 ms 邊界、非整毫秒與錯誤輸入零派送、token 更新和 timeline 隱私；未呼叫 provider API 或操作 GUI，也未驗證真實 App 的按鍵接收情形。本增量不代表第 19 項完整驗收。
 
+**本次 OpenAI computer batch 增量（0.81.0／build 106）：**sync／async `OpenAIComputerAdapter` 現接受 1–16 個有序 `computer_call.actions`；維持單 action 相容。批次會在 MCP dispatch 前驗證所有 action schema、鍵／修飾鍵和依目前截圖座標範圍，空清單、17 項以上、任何無效後續項目及批次中 `screenshot` 都 fail closed 且保留目前 token。有效批次逐項只 dispatch 一次、每次沿用上一個成功回傳的新 screenshot token；`wait` 仍固定本機等待 2 秒後取得新 screenshot，provider 最後只收到一張終態截圖。keyboard readiness 在每項 dispatch 前依最新回傳狀態檢查。首個 runtime error 即停止、無 retry、不送後續項目；錯誤只帶失敗 action index、先前 transport 完成數和 timeout／unknown flags，不回顯 action 內容或原始例外；部分批次會使 token 失效，已完成項目效果仍未驗證。若截圖座標尺寸變更且批次尚有座標項目，會在派送下一項前停止並要求新觀察。離線 fake sync／async tests 涵蓋 click→type token succession、16 項成功／17 項拒絕、空／中途 screenshot／後續 malformed action 預驗證拒絕、partial failure 停止、不重試及 token invalidation、座標空間變更停止與 timeline 隱私；未呼叫 OpenAI API 或操作 GUI。本增量不代表第 19 項完整驗收。
+
 ## 如何判定可以交付
 
 - MCP 欄位、舊客戶端相容性、視窗幾何、錯誤語意及鎖定競態進入 [既有 CI](../scripts/ci.sh)。無 AX 的背景操作沿用 [AppKit fixture](../tests/BackgroundInputFixture.swift) 和 [桌面驗收入口](../tests/test_background_input_fixture.py)。原生桌面驗收由明確啟用的測試執行，並記錄所用的 macOS、App 版本與顯示器配置。

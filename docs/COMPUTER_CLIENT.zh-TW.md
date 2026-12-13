@@ -22,7 +22,7 @@ adapter = OpenAIComputerAdapter(
     timeline=timeline,
 )
 
-# 每次只交一個完整的 Responses API computer_call。
+# 可交單一 action，或最多 16 個有序 action 的 Responses API computer_call。
 result = adapter.handle_call(computer_call)
 send_to_same_provider_conversation(result.provider_output)
 inspect_locally(result.mcp_evidence)
@@ -67,7 +67,9 @@ Anthropic 使用 `await adapter.handle_response(message)`。兩個 async adapter
 
 ## 支援的動作
 
-| Provider | 支援的單次動作 | MacControl 對應與限制 |
+OpenAI Responses 的 `actions` 可包含 1–16 個有序項目。批次在任何 MCP 呼叫前會完整驗證 action 欄位、修飾鍵、座標與當前截圖範圍；空清單、超過 16 項、無效的後續項目，以及批次中出現的 `screenshot` 都會整批拒絕並保留目前 token。有效批次逐項呼叫 MacControl，每次使用上一項成功回傳的新 token；`wait` 仍是固定 2 秒本機等待後取得新截圖。provider 只收到最後一張截圖，不會收到中間畫面。若執行中失敗，會停止後續 action、不重試，並回報失敗的 1-based index 與先前完成 transport 的項目數；已完成項目的 UI 效果仍未驗證，partial batch 會作廢 token。若回傳截圖尺寸改變而批次尚有座標項目，會在下一項派送前停止並要求 caller 重新觀察。
+
+| Provider | 支援的 action | MacControl 對應與限制 |
 | --- | --- | --- |
 | OpenAI Responses | `screenshot` | 回傳 `computer_call_output`，含 `computer_screenshot` type 與 JPEG data URL；不附加未定義欄位。 |
 | OpenAI Responses | `wait` | 僅接受 `{type: "wait"}`。client 固定本機等待 2 秒，先作廢舊 screenshot token，再只呼叫一次 `mac_computer_use action=screenshot`；不送輸入。回傳新 `computer_call_output`，timeline 只記 transport 的 `screenshot`。 |
@@ -86,15 +88,15 @@ Anthropic 使用 `await adapter.handle_response(message)`。兩個 async adapter
 | Anthropic `computer_toolset_20260801` | `type`、`key` | `type` 為 1–2,000 字元；`key` 支援一個 key/chord，`repeat` 可省略或為 exact integer 1–100（預設 1）。省略或 1 不加 MacControl 欄位；大於 1 時以一次 `mac_computer_use action=key` 傳入 `repeat`。 |
 | Anthropic `computer_toolset_20260801` | `hold_key` | `text` 支援一個 key 與唯一 modifier chord；`duration` 必須是 0.001–1 秒、可精確換成整數毫秒的有限數字。映射為一次 `mac_computer_use action=key` 並使用 `hold_ms`；按住期間以不超過 25 ms 的間隔重新驗證安全狀態，取消或驗證失敗時 best-effort 放開已按下的鍵。Anthropic 規格允許到 300 秒，但 MacControl 原生上限為 1,000 ms；超出此範圍會在派送前拒絕，沒有延長按住或分段重送。 |
 
-Claude toolset 的 3 個不支援 member（`left_mouse_down`、`left_mouse_up`、`cursor_position`）會由 `toolset_definition()` 以每 member `{"enabled": false}` 明確停用。Anthropic `hold_key` 不支援超過 MacControl 1,000 ms 原生上限的 duration；zoom 的 bool／float／反向／空／越界或多餘區域欄位，其他 unsupported member、未知／重複／非修飾鍵 chord、OpenAI 不支援的 click button、缺少／格式錯誤／非空的 OpenAI `pending_safety_checks`、不完整 provider call 和多 action 批次都在 MCP dispatch 前拒絕。OpenAI `keys` 與 Anthropic `text` 若省略或為空，維持不加 modifier 的既有行為。
+Claude toolset 的 3 個不支援 member（`left_mouse_down`、`left_mouse_up`、`cursor_position`）會由 `toolset_definition()` 以每 member `{"enabled": false}` 明確停用。Anthropic `hold_key` 不支援超過 MacControl 1,000 ms 原生上限的 duration；zoom 的 bool／float／反向／空／越界或多餘區域欄位，其他 unsupported member、未知／重複／非修飾鍵 chord、OpenAI 不支援的 click button、缺少／格式錯誤／非空的 OpenAI `pending_safety_checks`、不完整 provider call、空／超限／含中途 screenshot 的 OpenAI batch，以及 batch 中任何預驗證失敗都在 MCP dispatch 前拒絕。OpenAI `keys` 與 Anthropic `text` 若省略或為空，維持不加 modifier 的既有行為。
 
 OpenAI action 中其他 click buttons，以及上表未明列支援 modifier 的動作仍不支援。OpenAI `drag` 使用 `path` 座標物件陣列；Anthropic `left_click_drag` 則使用 `start_coordinate`／`coordinate` pair，兩者分別嚴格映射到 MacControl 起點、終點和最多 32 個中間 waypoint。Anthropic 工具規格描述完整顯示器，而 MacControl adapter 僅能提供並操作一個指定 App 視窗，不能視為完整 Anthropic 桌面環境。
 
 ## 錯誤處理
 
-- Python 呼叫遇到 timeout 或 MCP 錯誤時會拋 `MCPDispatchError`，其中 `outcome_unknown` 區分截圖觀察和可能已送出的輸入。協定或回應證據不符時會拋 `MCPProtocolError`；若視覺輸入可能已張貼，錯誤文字會要求不要重送並先取新截圖。
+- 單 action Python 呼叫遇到 timeout 或 MCP 錯誤時會拋 `MCPDispatchError`，其中 `outcome_unknown` 區分截圖觀察和可能已送出的輸入。OpenAI 批次會用 `OpenAIComputerBatchError` 提供失敗 index、已完成項數和 unknown／timeout 狀態，不帶原始 action／transport 錯誤文字。協定或回應證據不符時會拋 `MCPProtocolError`；若視覺輸入可能已張貼，錯誤文字會要求不要重送並先取新截圖。
 - Anthropic tool call 以 `tool_result` 和 `is_error: true` 回報拒絕／失敗。若輸入已送出、回覆未知或圖片無法提供，錯誤文字會明示可能已張貼、效果未確認、禁止直接重送，且應先擷取新圖。
-- 單一動作錯誤不會自動重試。若 provider 回應內同時包含其他 computer calls，整批在送 MCP 前拒絕；每一個 `tool_use` 都收到 error result，舊 token 作廢。
+- 單一動作或批次 action 錯誤都不會自動重試。OpenAI 批次失敗時會停止後續項目；若已有項目完成，token 會作廢，錯誤只回報索引、完成數與 unknown 狀態，不包含原始 action 或例外文字。若 provider 回應內同時包含多個 Anthropic computer calls，整批在送 MCP 前拒絕；每一個 `tool_use` 都收到 error result，舊 token 作廢。
 
 ## 選用的本機操作時間軸
 
@@ -132,7 +134,7 @@ Async wrapper 只 `await` 一次並原樣轉交工具名稱、arguments 物件�
 
 ## 驗證狀態與限制
 
-`python3 -B tests/test_computer_client.py` 使用合成 JPEG marker 與 fake MCP transport，離線檢查 provider 參數和 mouse modifier 映射、Anthropic zoom sync／async 區域驗證、crop 與完整 token 尺寸分離、hold_key key/chord 映射和整數毫秒界線、錯誤 duration 預派送拒絕、唯讀 evidence、失敗／取消時 token 作廢、輸入座標仍限於完整視窗尺寸、錯誤 chord／zoom 欄位在 dispatch 前拒絕、target pinning、批次拒絕、provider result shape，以及兩 provider adapter 的 timeline 隱私／記錄器行為。`ComputerUseZoomTests.swift` 覆蓋 half-open pixel mapping、邊界與無效區域、實際 crop 尺寸、Anthropic JPEG 上限與比例。`test_protocol.py` 檢查 MCP schema 的 zoom action、region 和分離的 JPEG 尺寸欄位。這些是離線合成測試；未呼叫 provider API，也未操作真實 GUI 或視窗。`python3 -B tests/test_maccontrol_browser_workflow.py` 覆蓋 browser workflow transport 行為。`python3 -B tests/test_maccontrol_operation_timeline.py` 驗證 browser-only v1 byte-stable round-trip、schema v2 升級、computer-use／native MCP enum、隱私及 replay 不派送。真實 macOS MCP session 的 transport 仍由呼叫端供應；此切片沒有完成第 19 項或實機 hold_key／zoom 驗收。
+`python3 -B tests/test_computer_client.py` 使用合成 JPEG marker 與 fake MCP transport，離線檢查 provider 參數和 mouse modifier 映射、Anthropic zoom sync／async 區域驗證、crop 與完整 token 尺寸分離、hold_key key/chord 映射和整數毫秒界線、錯誤 duration 預派送拒絕、唯讀 evidence、失敗／取消時 token 作廢、輸入座標仍限於完整視窗尺寸、錯誤 chord／zoom 欄位在 dispatch 前拒絕、target pinning、OpenAI sync／async 1–16 action 批次的 click→type token 更新、空／17 項超限／中途 screenshot／後續格式錯誤的整批預驗證拒絕、partial failure 停止與 token 作廢、尺寸變更時停止座標派送、provider result shape，以及兩 provider adapter 的 timeline 隱私／記錄器行為。`ComputerUseZoomTests.swift` 覆蓋 half-open pixel mapping、邊界與無效區域、實際 crop 尺寸、Anthropic JPEG 上限與比例。`test_protocol.py` 檢查 MCP schema 的 zoom action、region 和分離的 JPEG 尺寸欄位。這些是離線合成測試；未呼叫 provider API，也未操作真實 GUI 或視窗。`python3 -B tests/test_maccontrol_browser_workflow.py` 覆蓋 browser workflow transport 行為。`python3 -B tests/test_maccontrol_operation_timeline.py` 驗證 browser-only v1 byte-stable round-trip、schema v2 升級、computer-use／native MCP enum、隱私及 replay 不派送。真實 macOS MCP session 的 transport 仍由呼叫端供應；此切片沒有完成第 19 項或實機 hold_key／zoom／batch 驗收。
 
 ## 官方 schema 來源
 
