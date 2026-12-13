@@ -807,7 +807,7 @@ class OpenAIComputerAdapter(_MacControlComputerAdapter):
             return "move", {"x": x, "y": y}
         if action == "scroll":
             _reject_extra_keys(raw, {"type", "x", "y", "scroll_x", "scroll_y", "keys"}, action)
-            _empty_modifiers(raw.get("keys"), action, shape="array")
+            modifiers = _parse_modifier_array(raw.get("keys"), _OPENAI_MODIFIERS, action)
             if "scroll_x" not in raw or "scroll_y" not in raw:
                 raise UnsupportedActionError("OpenAI scroll requires both scroll_x and scroll_y.")
             x, y = self._openai_point(raw)
@@ -818,7 +818,10 @@ class OpenAIComputerAdapter(_MacControlComputerAdapter):
             if horizontal == 0 and vertical == 0:
                 raise UnsupportedActionError("OpenAI scroll needs a non-zero scroll_x or scroll_y.")
             self._validate_scroll(horizontal, vertical)
-            return "scroll", {"x": x, "y": y, "horizontal": horizontal, "vertical": vertical}
+            parameters = {"x": x, "y": y, "horizontal": horizontal, "vertical": vertical}
+            if modifiers:
+                parameters["modifiers"] = modifiers
+            return "scroll", parameters
         if action == "type":
             _reject_extra_keys(raw, {"type", "text"}, action)
             text = raw.get("text")
