@@ -63,6 +63,19 @@ result = await runner.run("synthetic_form", timeout_ms=30000)
 
 兩種 runner 都由呼叫端持有 MCP session 與 transport。async runner 每次只 await 一次已派送的工具呼叫；`wait_for_text` 會依輪詢間隔發出多次獨立的唯讀 snapshot。
 
+## Workflow 定義 JSON
+
+呼叫端可用 `BrowserWorkflow.to_json()` 取得確定排序、緊湊的 schema v1 JSON，再自行決定是否及如何保存；`BrowserWorkflow.from_json(raw, tab_id=...)` 只解析並驗證定義，不建立 runner、不呼叫 transport，也不讀寫檔案。JSON 不包含 session-scoped `tab_id`；載入時必須由 caller 提供目前 session 中已核對的非負 tab ID，不能沿用保存時的 ID。匯出與匯入都限制在 64 KiB UTF-8 JSON；匯入會依現有 workflow 規則重新驗證，並 fail closed 拒絕重複鍵、未知或缺少欄位、非有限數值、錯誤型別及無效定義。
+
+預設 `include_sensitive_text=False`。若定義包含 locator label、action 輸入文字或 wait/readback 預期文字，序列化會直接拒絕，不會部分匯出或將值替換成可執行性不同的資料；目前可執行的每種 step 都需要這類文字，所以一般 workflow 預設會拒絕匯出。只有呼叫端明確指定 `include_sensitive_text=True` 才會把這些 bounded 字串放進 JSON；這些值可能包含敏感內容，保存、存取控制、保留期限和刪除都由呼叫端負責。
+
+```python
+definition_json = workflow.to_json(include_sensitive_text=True)
+current_tab_id = 17  # caller 已在目前 session 核對目標分頁
+restored_definition = BrowserWorkflow.from_json(definition_json, tab_id=current_tab_id)
+# definition_json 是否寫入檔案或其他儲存空間，由呼叫端決定
+```
+
 每個 step ID 只能是簡短識別字，且在同一流程中不可重複。runner 先驗證整份定義，再開始呼叫工具；每個流程最多 32 步，總逾時最多 120 秒，每個 step 最多 30 秒。等待輪詢間隔為 25–1000 毫秒。
 
 `locate` 與 `action` 的 `label` 會和最新 `mac_browser_snapshot` 項目的 `text` 完全相等比對，並同時比對 `role`。零個或多個命中都停止流程；只有唯一命中才會繼續。若控制項清單有 `truncated:true`、項目格式不完整，或 browser/tab 身分不符，runner 無法證明唯一性時會拒絕操作。每次 mutation 前 runner 都重新取得 snapshot，再以該次 snapshot 的 ref 呼叫一個 `mac_browser_action`。舊 ref 不會沿用。

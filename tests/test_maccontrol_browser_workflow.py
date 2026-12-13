@@ -593,6 +593,196 @@ class BrowserWorkflowTests(unittest.TestCase):
         self.assertEqual(len(timeline), MAX_EVENTS)
 
 
+class BrowserWorkflowSerializationTests(unittest.TestCase):
+    @staticmethod
+    def workflow() -> BrowserWorkflow:
+        return BrowserWorkflow(
+            name="json_workflow",
+            browser="chrome",
+            tab_id=23,
+            steps=(
+                WorkflowStep.locate("locate", role="textbox", label="JSON_LOCATOR_SECRET"),
+                WorkflowStep.act(
+                    "fill",
+                    role="textbox",
+                    label="JSON_LOCATOR_SECRET",
+                    action="fill_text",
+                    text="JSON_ACTION_TEXT_SECRET",
+                    timeout_ms=2_500,
+                ),
+                WorkflowStep.wait_for_text(
+                    "wait", expected_text="JSON_EXPECTED_TEXT_SECRET", timeout_ms=4_000,
+                    poll_interval_ms=200,
+                ),
+                WorkflowStep.readback_text(
+                    "readback", expected_text="JSON_READBACK_TEXT_SECRET", timeout_ms=1_500
+                ),
+            ),
+        )
+
+    @staticmethod
+    def encode_payload(payload: dict[str, Any]) -> str:
+        return json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
+
+    def assert_rejected_without_echo(self, raw: Any, sentinel: str) -> None:
+        with self.assertRaises(WorkflowDefinitionError) as caught:
+            BrowserWorkflow.from_json(raw, tab_id=23)
+        self.assertNotIn(sentinel, str(caught.exception))
+
+    def test_explicit_text_serialization_is_canonical_and_round_trips(self) -> None:
+        workflow = self.workflow()
+
+        with patch.object(BrowserWorkflowRunner, "__init__", side_effect=AssertionError("runner created")), \
+                patch("builtins.open", side_effect=AssertionError("file opened")):
+            encoded = workflow.to_json(include_sensitive_text=True)
+            restored = BrowserWorkflow.from_json(encoded, tab_id=23)
+
+        self.assertEqual(restored, workflow)
+        self.assertEqual(encoded, workflow.to_json(include_sensitive_text=True))
+        self.assertEqual(encoded, restored.to_json(include_sensitive_text=True))
+        self.assertEqual(json.loads(encoded)["version"], 1)
+        self.assertNotIn("tab_id", json.loads(encoded))
+        self.assertIn("JSON_LOCATOR_SECRET", encoded)
+        self.assertIn("JSON_ACTION_TEXT_SECRET", encoded)
+        self.assertIn("JSON_EXPECTED_TEXT_SECRET", encoded)
+        self.assertNotIn(": ", encoded)
+        self.assertNotIn(", ", encoded)
+
+        rebound = BrowserWorkflow.from_json(encoded, tab_id=98)
+        self.assertNotEqual(rebound.tab_id, workflow.tab_id)
+        self.assertEqual(rebound.tab_id, 98)
+        self.assertEqual(rebound.to_json(include_sensitive_text=True), encoded)
+
+        with self.assertRaises(TypeError):
+            BrowserWorkflow.from_json(encoded)
+
+    def test_default_refuses_sensitive_text_and_opt_in_flag_requires_exact_bool(self) -> None:
+        workflow = self.workflow()
+        with self.assertRaises(WorkflowDefinitionError) as caught:
+            workflow.to_json()
+        self.assertNotIn("JSON_LOCATOR_SECRET", str(caught.exception))
+        self.assertNotIn("JSON_ACTION_TEXT_SECRET", str(caught.exception))
+
+        expected_only = BrowserWorkflow(
+            "expected_only",
+            "chrome",
+            23,
+            (WorkflowStep.readback_text("readback", expected_text="JSON_EXPECTED_ONLY_SECRET"),),
+        )
+        with self.assertRaises(WorkflowDefinitionError) as expected_error:
+            expected_only.to_json()
+        self.assertNotIn("JSON_EXPECTED_ONLY_SECRET", str(expected_error.exception))
+
+        for invalid_flag in (None, 0, 1, "true"):
+            with self.subTest(invalid_flag=type(invalid_flag).__name__):
+                with self.assertRaises(WorkflowDefinitionError):
+                    workflow.to_json(include_sensitive_text=invalid_flag)  # type: ignore[arg-type]
+
+    def test_import_rejects_duplicate_unknown_missing_and_unsupported_fields(self) -> None:
+        canonical = self.workflow().to_json(include_sensitive_text=True)
+        base = json.loads(canonical)
+
+        duplicate = canonical.replace(
+            '"schema":"maccontrol.browser-workflow"',
+            '"schema":"maccontrol.browser-workflow","schema":"DUPLICATE_FIELD_SECRET"',
+            1,
+        )
+        self.assert_rejected_without_echo(duplicate, "DUPLICATE_FIELD_SECRET")
+
+        duplicate_nested = canonical.replace(
+            '"role":"textbox"', '"role":"textbox","role":"DUPLICATE_ROLE_SECRET"', 1
+        )
+        self.assert_rejected_without_echo(duplicate_nested, "DUPLICATE_ROLE_SECRET")
+
+        unknown = dict(base)
+        unknown["unknown"] = "UNKNOWN_FIELD_SECRET"
+        self.assert_rejected_without_echo(self.encode_payload(unknown), "UNKNOWN_FIELD_SECRET")
+
+        persisted_tab_id = dict(base)
+        persisted_tab_id["tab_id"] = "PERSISTED_TAB_ID_SECRET"
+        self.assert_rejected_without_echo(self.encode_payload(persisted_tab_id), "PERSISTED_TAB_ID_SECRET")
+
+        missing = dict(base)
+        del missing["browser"]
+        self.assert_rejected_without_echo(self.encode_payload(missing), "JSON_LOCATOR_SECRET")
+
+        unsupported_schema = dict(base)
+        unsupported_schema["schema"] = "UNSUPPORTED_SCHEMA_SECRET"
+        self.assert_rejected_without_echo(self.encode_payload(unsupported_schema), "UNSUPPORTED_SCHEMA_SECRET")
+
+        unsupported_version = dict(base)
+        unsupported_version["version"] = 2
+        self.assert_rejected_without_echo(self.encode_payload(unsupported_version), "JSON_EXPECTED_TEXT_SECRET")
+
+        bad_nested = json.loads(canonical)
+        del bad_nested["steps"][0]["locator"]["label"]
+        self.assert_rejected_without_echo(self.encode_payload(bad_nested), "JSON_LOCATOR_SECRET")
+
+    def test_import_rejects_bad_types_nonfinite_constants_and_invalid_definitions(self) -> None:
+        canonical = self.workflow().to_json(include_sensitive_text=True)
+        base = json.loads(canonical)
+
+        bad_step_timeout = json.loads(canonical)
+        bad_step_timeout["steps"][1]["timeout_ms"] = 2.5
+        self.assert_rejected_without_echo(self.encode_payload(bad_step_timeout), "JSON_ACTION_TEXT_SECRET")
+
+        bad_text_type = json.loads(canonical)
+        bad_text_type["steps"][1]["text"] = 17
+        self.assert_rejected_without_echo(self.encode_payload(bad_text_type), "JSON_ACTION_TEXT_SECRET")
+
+        invalid_action = json.loads(canonical)
+        invalid_action["steps"][1]["action"] = "UNSUPPORTED_ACTION_SECRET"
+        self.assert_rejected_without_echo(self.encode_payload(invalid_action), "UNSUPPORTED_ACTION_SECRET")
+
+        nonfinite = canonical.replace('"version":1', '"version":NaN')
+        self.assert_rejected_without_echo(nonfinite, "NaN")
+
+        malformed = '{"schema":"MALFORMED_INPUT_SECRET",'
+        self.assert_rejected_without_echo(malformed, "MALFORMED_INPUT_SECRET")
+
+        empty_steps = dict(base)
+        empty_steps["steps"] = []
+        self.assert_rejected_without_echo(self.encode_payload(empty_steps), "JSON_LOCATOR_SECRET")
+
+    def test_import_requires_valid_current_tab_id(self) -> None:
+        canonical = self.workflow().to_json(include_sensitive_text=True)
+        for invalid_tab_id in (True, -1, 1.5, None):
+            with self.subTest(tab_id_type=type(invalid_tab_id).__name__):
+                with self.assertRaises(WorkflowDefinitionError):
+                    BrowserWorkflow.from_json(canonical, tab_id=invalid_tab_id)  # type: ignore[arg-type]
+
+    def test_import_enforces_utf8_byte_limit_raw_type_and_unicode(self) -> None:
+        oversize_ascii = "ASCII_LIMIT_SECRET" + ("x" * (65_537 - len("ASCII_LIMIT_SECRET")))
+        self.assertEqual(len(oversize_ascii), 65_537)
+        self.assert_rejected_without_echo(oversize_ascii, "ASCII_LIMIT_SECRET")
+
+        oversize_utf8 = '"' + ("é" * 32_768) + '"'
+        self.assertGreater(len(oversize_utf8.encode("utf-8")), 65_536)
+        self.assertLess(len(oversize_utf8), 65_536)
+        self.assert_rejected_without_echo(oversize_utf8, "é")
+
+        self.assert_rejected_without_echo(b"{}", "{}")
+        self.assert_rejected_without_echo("\ud800", "\ud800")
+
+    def test_export_enforces_utf8_byte_limit_without_echo(self) -> None:
+        steps = tuple(
+            WorkflowStep.act(
+                f"fill_{index}",
+                role="r" * 64,
+                label="L" * 512,
+                action="fill_text",
+                text="EXPORT_SECRET" + ("x" * 1_987),
+            )
+            for index in range(32)
+        )
+        workflow = BrowserWorkflow("large_workflow", "chrome", 23, steps)
+
+        with self.assertRaises(WorkflowDefinitionError) as caught:
+            workflow.to_json(include_sensitive_text=True)
+
+        self.assertNotIn("EXPORT_SECRET", str(caught.exception))
+
+
 class AsyncBrowserWorkflowTests(unittest.IsolatedAsyncioTestCase):
     def make_runner(
         self,
