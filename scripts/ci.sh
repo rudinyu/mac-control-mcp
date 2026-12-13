@@ -50,6 +50,10 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   swiftc -module-cache-path "$cache" -parse-as-library $(project_files "$menu_path_ax_integration_sources") \
     -o "$project_dir/.build/menu-path-ax-integration"
 )
+# The read-only AX fixture is opt-in; default CI never launches a desktop child.
+python3 -B "$project_dir/tests/test_menu_path_ax_integration.py" \
+  "$project_dir/.build/menu-path-ax-integration"
+python3 -B "$project_dir/tests/test_menu_path_ax_integration_runner.py"
 # Compile only. Running the real AX fixture is separately gated by local UI preflight.
 swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/MacControl/WindowDiscovery.swift" "$project_dir/tests/WindowDiscoveryTests.swift" \

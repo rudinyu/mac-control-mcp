@@ -143,6 +143,10 @@
 
 **本次 PR 增量（0.43.0／build 68）：**新增選填 `press_target:true`；省略或 `false` 時維持唯讀（除非另選 `open_submenus:true`）。僅當指定 App 已在前景、程序/PID 啟動身分及焦點視窗相同，且解鎖、TCC、Screen Curtain 安全檢查通過時，才可按下完整解析路徑的最後一項。送出前會從新的 AXMenuBar 重解析並逐項核對 component、role、AX identity、snapshot 與 `target_ref`；最後項必須恰為 `AXMenuItem`、完整子項讀取中沒有 `AXMenu`，且可用 AXPress。中間 submenu press 後會重解析；leaf press 後只重驗安全狀態和程序/前景/焦點身分，不要求選單仍開啟。輸出分開記錄中間項與最後目標的 attempt/AX acknowledgement；後者只代表 AXPress API 回傳成功，`final_leaf_activated` 一律維持 `false`，因 App 效果未驗證。送出前拒絕回 `delivered:false`；任何已開始的 AXPress 若出錯或後續安全檢查失敗，回 `OUTCOME_UNKNOWN` 並保留已知 attempt/ack 證據，不自動重送。可與 `open_submenus:true` 合用，兩類 evidence 不混合。只新增離線 policy/schema/protocol 覆蓋，未做 GUI acceptance；沿用已知 `MenuPathAXIntegration` 在啟動子 App 前被獨立 `AXIsProcessTrusted=false` 阻擋的限制，未改 TCC/權限。
 
+**本次 fixture runner 增量（0.50.0／build 75）：**`scripts/ci.sh` 編譯 `MenuPathAXIntegration` 後會呼叫 `tests/test_menu_path_ax_integration.py`；未明確設定 `MACCONTROL_RUN_MENU_PATH_AX_INTEGRATION=1` 時只輸出 SKIP，不啟動桌面 fixture。opt-in runner 限時 60 秒並以獨立 process group 執行，逾時會送 TERM；若群組仍存在才送 KILL，並確認清理狀態。只有 fixture binary 自己通過既有 `AXIsProcessTrusted()` 檢查才會啟動無視窗合成 child；不會請求或修改 TCC。使用方式見 [mac_menu_resolve 指南](USAGE.zh-TW.md#mac_menu_resolve)。本機以 Xcode toolchain 編譯成功；一次 opt-in 執行回報既有精確 preflight 訊息 `Accessibility permission is not available; no permission prompt or setting change was requested.`，runner 將它標為 SKIP，沒有啟動 child。實際 AX 選單解析仍待已有 process-level Accessibility trust 的測試環境驗收。
+
+**已知 runner 限制：**目前 host 在 fixture leader 已退出、只剩 orphaned 子程序時，會拒絕查詢或傳送訊號到該 process group。runner 會 fail closed 並回報 `cleanup unverified`，不會宣稱子程序已清理；對應測試改用約 0.3 秒後自行退出並寫入結束標記的合成子程序。leader 仍存活時的逾時清理路徑已通過本機測試。
+
 若某次 AXPress 已開始但後續解析或身分檢查失敗，回報 `OUTCOME_UNKNOWN`，不可直接重送。先觀察目前 UI；若 AX 路徑不可讀或狀態已改變，使用新截圖及 `mac_computer_use` 的視覺滑鼠／鍵盤路徑重新定位，不沿用舊 ref 或座標，也不把 AXPress attempt 當成成功。視覺路徑仍需依其自身的新截圖與安全條件執行。
 
 **驗收**用兩層同名選單、兩個同時開啟的面板及已存在的同名檔案測試。核對選到的完整路徑、正確面板和實際產生的測試檔。取消、出現覆寫提示或新檔沒有寫入時，分別回報其結果。
