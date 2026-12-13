@@ -82,10 +82,14 @@ Chrome、Firefox 和 Safari 的網頁操作方式，請參閱[瀏覽器 DOM 控�
 
 截圖綁定的 `click` 和 `double_click` 可傳入 `modifiers`，內容為 `cmd`、`shift`、`alt`、`ctrl` 中不重複的項目。背景視窗編號路徑和可見桌面路徑都會在事件序列的每個 mouse-down 與 mouse-up 上套用相同旗標。其他動作不接受滑鼠修飾鍵。`method: "sky_click"` 不支援修飾鍵；若 `modifiers` 非空，會在送出前拒絕。原有的一次性截圖 ID 與事件僅代表已送出的證據規則不變。
 
-截圖綁定的左鍵 `click` 可選擇傳入 `hold_ms`，按住 1–1000 毫秒；省略時仍維持原本立即 down/up 的點擊。按住期間，MacControl 會以單調時鐘期限及有界等待，每隔不超過 25 毫秒重驗取消狀態、截圖視窗身分、前景、螢幕簾幕和輸入安全條件。若 mouse-down 已送出後檢查失敗，會盡力送出 mouse-up 並回報結果未知；截圖 ID 已消耗，請先取得新截圖並檢查狀態，再決定下一步。其他 action 不接受 `hold_ms`；`method: "sky_click"` 不支援按住，會在送出事件前拒絕。
+截圖綁定的左鍵 `click` 或單一 `key` 動作可選擇傳入 `hold_ms`，按住左鍵或指定按鍵 1–1000 毫秒；省略時維持原本立即 down/up 行為。鍵盤按住只支援一個指定按鍵，不支援非空 `modifiers`、多鍵 chord、`type` 或按住修飾鍵；鍵盤動作仍須使用回傳 `keyboard_ready: true` 的新截圖，且 Secure Event Input 必須關閉。按住期間，MacControl 會以單調時鐘期限及有界等待，每隔不超過 25 毫秒重驗取消狀態、截圖視窗身分、前景、螢幕簾幕和輸入安全條件。若 mouse-down 或 key-down 已送出後檢查失敗，會盡力送出對應的 up 並回報結果未知；截圖 ID 已消耗，請先取得新截圖並檢查狀態，再決定下一步。其他 action 不接受 `hold_ms`；`method: "sky_click"` 不支援按住，會在送出事件前拒絕。
 
 ```json
 {"app":"TextEdit","action":"click","screenshot_id":"mac_computer_use回傳的新ID","x":120,"y":80,"hold_ms":450}
+```
+
+```json
+{"app":"TextEdit","action":"key","screenshot_id":"mac_computer_use回傳的新ID","key":"enter","hold_ms":120}
 ```
 
 `drag` 沿用既有的 `x`、`y`、`to_x`、`to_y` 起終點，也可選擇傳入 `path`，包含 1–32 個依序排列的中間 `{ "x": 數字, "y": 數字 }` 點，座標使用最新確切截圖的像素。每個路點都必須在該影像內；格式錯誤、空陣列、超過上限、非有限值或越界的路徑會在送出任何事件前拒絕。伺服器只按下一次滑鼠，按住時經過每個路點與終點，最後放開一次。省略 `path` 時保留原本的直線拖曳。若按下事件送出後檢查失敗，MacControl 會盡力放開並回報結果未知；已消耗的截圖 ID 不可重用。請重新截圖並檢查狀態，再決定下一步。

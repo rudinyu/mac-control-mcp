@@ -1482,8 +1482,8 @@ private final class MacControlServer: MCPServer {
                         "text": ["type": "string", "maxLength": textLimit, "description": "For type: Unicode text entered with direct key events; the system clipboard is not changed."],
                         "key": ["type": "string", "description": "For key: a character on the active keyboard layout or a named key such as enter, return, tab, escape, backspace, delete, arrows, or F1-F20."],
                         "modifiers": ["type": "array", "items": ["type": "string", "enum": keyModifiers], "uniqueItems": true, "description": "For click or double_click, applies the same cmd, shift, alt, or ctrl flags to mouse down and mouse up. Nonempty modifiers are unsupported with method=sky_click. For key, applies key modifiers. Other actions do not accept this field."],
-                        "hold_ms": ["type": "integer", "minimum": 1, "maximum": ComputerUseClickHold.maximumMilliseconds,
-                                    "description": "Optional action=click only. Holds the left mouse button down for 1–1000 ms before mouse-up, revalidating cancellation, window identity, foreground and input safety at intervals no longer than 25 ms. Omitted preserves the immediate click. Unsupported with method=sky_click."],
+                        "hold_ms": ["type": "integer", "minimum": 1, "maximum": ComputerUseInputHold.maximumMilliseconds,
+                                    "description": "Optional for action=click or action=key. Holds the left mouse button or one named key down for 1–1000 ms before release, revalidating cancellation, window identity, foreground and input safety at intervals no longer than 25 ms. Key holds are single-key only; modifiers/chords are not held. Omitted preserves immediate click/key behavior. Unsupported with method=sky_click."],
                         "background": ["type": "boolean", "description": "Must match the screenshot's mode. Default true; background actions do not activate the app or move the hardware pointer. Set false explicitly on the screenshot call to opt into visible desktop input."],
                         "window_id": ["type": "integer", "minimum": 1, "maximum": 4294967295, "description": "Optional exact window ID from mac_window list or a prior candidate list; the same ID is pinned for every action."],
                         "full_resolution": ["type": "boolean", "description": "Capture native pixels instead of one image pixel per point. Must match the screenshot mode. Default false."],
@@ -1842,12 +1842,17 @@ private final class MacControlServer: MCPServer {
         let skyLightClick = try ComputerUseSkyClickPolicy.isRequested(args["method"],
                                                                      action: action,
                                                                      background: background)
-        let holdMilliseconds = try ComputerUseClickHold.milliseconds(args["hold_ms"])
-        guard args["hold_ms"] == nil || action == "click" else {
-            throw ToolFailure("hold_ms is only used with action=click; no input was sent.")
+        let holdMilliseconds = try ComputerUseInputHold.milliseconds(args["hold_ms"])
+        guard args["hold_ms"] == nil || action == "click" || action == "key" else {
+            throw ToolFailure("hold_ms is only used with action=click or action=key; no input was sent.")
         }
         guard holdMilliseconds == 0 || !skyLightClick else {
             throw ToolFailure("hold_ms is unsupported with method=sky_click; no mouse event was sent.")
+        }
+        if holdMilliseconds > 0, action == "key" {
+            guard args["modifiers"] == nil || (args["modifiers"] as? [String])?.isEmpty == true else {
+                throw ToolFailure("hold_ms with action=key supports one key only; modifier keys and chords are not held.")
+            }
         }
 
         if action == "screenshot" {
@@ -2021,7 +2026,7 @@ private final class MacControlServer: MCPServer {
         case "drag": return common.union(["x", "y", "to_x", "to_y", "path"])
         case "scroll": return common.union(["x", "y", "vertical", "horizontal"])
         case "type": return common.union(["text"])
-        case "key": return common.union(["key", "modifiers"])
+        case "key": return common.union(["key", "modifiers", "hold_ms"])
         default: return common
         }
     }
@@ -2481,21 +2486,21 @@ private final class MacControlServer: MCPServer {
         let events: [CGEvent]
         let points: [CGPoint]
         let keyboard: Bool
-        let beginsMouseDown: Bool
-        let endsMouseDown: Bool
-        let releaseIfAborted: CGEvent?
-        let holdAfterPostingMilliseconds: Int?
+        let beginsHeldInput: Bool
+        let endsHeldInput: Bool
+        let releaseHeldInputIfAborted: CGEvent?
+        let holdMilliseconds: Int?
 
         init(events: [CGEvent], points: [CGPoint], keyboard: Bool,
-             beginsMouseDown: Bool, endsMouseDown: Bool,
-             releaseIfAborted: CGEvent?, holdAfterPostingMilliseconds: Int? = nil) {
+             beginsHeldInput: Bool, endsHeldInput: Bool,
+             releaseHeldInputIfAborted: CGEvent?, holdMilliseconds: Int? = nil) {
             self.events = events
             self.points = points
             self.keyboard = keyboard
-            self.beginsMouseDown = beginsMouseDown
-            self.endsMouseDown = endsMouseDown
-            self.releaseIfAborted = releaseIfAborted
-            self.holdAfterPostingMilliseconds = holdAfterPostingMilliseconds
+            self.beginsHeldInput = beginsHeldInput
+            self.endsHeldInput = endsHeldInput
+            self.releaseHeldInputIfAborted = releaseHeldInputIfAborted
+            self.holdMilliseconds = holdMilliseconds
         }
     }
 
@@ -2687,13 +2692,13 @@ private final class MacControlServer: MCPServer {
                                         unicodePayload: piece, keyCode: 0, flags: [])
             ]
             groups.append(ComputerUseEventGroup(events: pair, points: [], keyboard: true,
-                                                beginsMouseDown: false, endsMouseDown: false,
-                                                releaseIfAborted: nil))
+                                                beginsHeldInput: false, endsHeldInput: false,
+                                                releaseHeldInputIfAborted: nil))
         }
         return groups
     }
 
-    private func computerUseKeyEvents(_ keyName: String, modifiers: [String],
+    private func computerUseKeyEvents(_ keyName: String, modifiers: [String], holdMilliseconds: Int,
                                       surface: ComputerUseScreen.Surface) throws -> ([ComputerUseEventGroup], String) {
         let code: CGKeyCode
         if let named = namedKeyCodes[keyName] {
@@ -2713,20 +2718,25 @@ private final class MacControlServer: MCPServer {
         guard let characters = visualKeyCharacters(keyName, code: code, flags: flags) else {
             throw ToolFailure("Could not translate \(keyName) for the current keyboard layout; no key was sent.", .unsupported)
         }
-        let events = [
-            try computerUseKeyEvent(surface: surface, keyDown: true,
-                                    characters: characters.characters,
-                                    charactersIgnoringModifiers: characters.charactersIgnoringModifiers,
-                                    keyCode: code, flags: flags),
-            try computerUseKeyEvent(surface: surface, keyDown: false,
-                                    characters: characters.characters,
-                                    charactersIgnoringModifiers: characters.charactersIgnoringModifiers,
-                                    keyCode: code, flags: flags)
-        ]
-        return ([ComputerUseEventGroup(events: events, points: [], keyboard: true,
-                                       beginsMouseDown: false, endsMouseDown: false,
-                                       releaseIfAborted: nil)],
-                (modifiers + [keyName]).joined(separator: "+"))
+        let keyDown = try computerUseKeyEvent(surface: surface, keyDown: true,
+                                              characters: characters.characters,
+                                              charactersIgnoringModifiers: characters.charactersIgnoringModifiers,
+                                              keyCode: code, flags: flags)
+        let keyUp = try computerUseKeyEvent(surface: surface, keyDown: false,
+                                            characters: characters.characters,
+                                            charactersIgnoringModifiers: characters.charactersIgnoringModifiers,
+                                            keyCode: code, flags: flags)
+        let groups = try ComputerUseInputHold.eventPlan(milliseconds: holdMilliseconds,
+                                                        downEvent: keyDown, upEvent: keyUp).map { plan in
+            ComputerUseEventGroup(events: plan.events, points: [], keyboard: true,
+                                  beginsHeldInput: plan.beginsHeldInput,
+                                  endsHeldInput: plan.endsHeldInput,
+                                  releaseHeldInputIfAborted: plan.releaseHeldInputIfAborted,
+                                  holdMilliseconds: plan.holdMilliseconds)
+        }
+        let description = (modifiers + [keyName]).joined(separator: "+")
+        let holdDetail = holdMilliseconds > 0 ? " held for \(holdMilliseconds) ms" : ""
+        return (groups, "\(description)\(holdDetail)")
     }
 
     private func computerUseValidate(_ group: ComputerUseEventGroup, target: NSRunningApplication,
@@ -2739,7 +2749,7 @@ private final class MacControlServer: MCPServer {
         try SkyLightInputSPI.shared.requirePostEventAccess()
         if group.keyboard {
             guard !IsSecureEventInputEnabled() else {
-                throw ToolFailure("Secure Event Input became active; no later keyboard events were sent.", .unsupported)
+                throw ToolFailure("Secure Event Input became active; the requested keyboard action was stopped.", .unsupported)
             }
             guard !SkyLightInputPolicy.isProtectedAuthenticationTarget(bundleIdentifier: target.bundleIdentifier) else {
                 throw ToolFailure("Keyboard input is disabled for a system authentication app.", .unsupported)
@@ -2779,8 +2789,8 @@ private final class MacControlServer: MCPServer {
                                                session: ComputerUseSession) throws -> Int {
         let surface = session.frame.surface
         let group = ComputerUseEventGroup(events: [], points: [plan.point.global], keyboard: false,
-                                          beginsMouseDown: false, endsMouseDown: false,
-                                          releaseIfAborted: nil)
+                                          beginsHeldInput: false, endsHeldInput: false,
+                                          releaseHeldInputIfAborted: nil)
         let spi = SkyLightInputSPI.shared
         guard spi.keyboardCapability.isAvailable else {
             throw ToolFailure("method=sky_click cannot establish target-only window focus: \(spi.keyboardCapability.unavailableReason); no mouse event was sent.", .unsupported)
@@ -3266,20 +3276,13 @@ private final class MacControlServer: MCPServer {
                     let up = try computerUseMouseEvent(.leftMouseUp, point: point, surface: surface,
                                                        button: .left, eventNumber: number,
                                                        modifierFlags: mouseModifierFlags)
-                    if holdMilliseconds > 0 {
-                        groups = [
-                            ComputerUseEventGroup(events: [down], points: [point.global], keyboard: false,
-                                                  beginsMouseDown: true, endsMouseDown: false,
-                                                  releaseIfAborted: up,
-                                                  holdAfterPostingMilliseconds: holdMilliseconds),
-                            ComputerUseEventGroup(events: [up], points: [point.global], keyboard: false,
-                                                  beginsMouseDown: false, endsMouseDown: true,
-                                                  releaseIfAborted: nil)
-                        ]
-                    } else {
-                        groups = [ComputerUseEventGroup(events: [down, up], points: [point.global], keyboard: false,
-                                                        beginsMouseDown: false, endsMouseDown: false,
-                                                        releaseIfAborted: nil)]
+                    groups = try ComputerUseInputHold.eventPlan(milliseconds: holdMilliseconds,
+                                                                 downEvent: down, upEvent: up).map { plan in
+                        ComputerUseEventGroup(events: plan.events, points: [point.global], keyboard: false,
+                                              beginsHeldInput: plan.beginsHeldInput,
+                                              endsHeldInput: plan.endsHeldInput,
+                                              releaseHeldInputIfAborted: plan.releaseHeldInputIfAborted,
+                                              holdMilliseconds: plan.holdMilliseconds)
                     }
                     clickContextPoints = [point.global]
                 case "double_click":
@@ -3293,7 +3296,7 @@ private final class MacControlServer: MCPServer {
                                                       button: .left, clickCount: clickState, eventNumber: clickNumber,
                                                       modifierFlags: mouseModifierFlags)
                         ], points: [point.global], keyboard: false,
-                           beginsMouseDown: false, endsMouseDown: false, releaseIfAborted: nil))
+                           beginsHeldInput: false, endsHeldInput: false, releaseHeldInputIfAborted: nil))
                     }
                     clickContextPoints = [point.global]
                 case "right_click":
@@ -3303,14 +3306,14 @@ private final class MacControlServer: MCPServer {
                         try computerUseMouseEvent(.rightMouseUp, point: point, surface: surface,
                                                   button: .right, eventNumber: number)
                     ], points: [point.global], keyboard: false,
-                       beginsMouseDown: false, endsMouseDown: false, releaseIfAborted: nil)]
+                       beginsHeldInput: false, endsHeldInput: false, releaseHeldInputIfAborted: nil)]
                     clickContextPoints = [point.global]
                 default:
                     groups = [ComputerUseEventGroup(events: [
                         try computerUseMouseEvent(.mouseMoved, point: point, surface: surface,
                                                   button: .left, eventNumber: number)
                     ], points: [point.global], keyboard: false,
-                       beginsMouseDown: false, endsMouseDown: false, releaseIfAborted: nil)]
+                       beginsHeldInput: false, endsHeldInput: false, releaseHeldInputIfAborted: nil)]
                 }
                 let modifierDetail = mouseModifiers.isEmpty ? "" : " with modifiers \(mouseModifiers.joined(separator: "+"))"
                 let holdDetail = action == "click" && holdMilliseconds > 0 ? " held for \(holdMilliseconds) ms" : ""
@@ -3337,35 +3340,35 @@ private final class MacControlServer: MCPServer {
             for step in plannedSteps {
                 let point = try computerUsePoint(["x": step.point.x, "y": step.point.y], frame: session.frame)
                 let eventType: CGEventType
-                let beginsMouseDown: Bool
-                let endsMouseDown: Bool
+                let beginsHeldInput: Bool
+                let endsHeldInput: Bool
                 switch step.kind {
                 case .mouseDown:
                     eventType = .leftMouseDown
-                    beginsMouseDown = true
-                    endsMouseDown = false
+                    beginsHeldInput = true
+                    endsHeldInput = false
                 case .mouseDragged:
                     eventType = .leftMouseDragged
-                    beginsMouseDown = false
-                    endsMouseDown = false
+                    beginsHeldInput = false
+                    endsHeldInput = false
                 case .mouseUp:
                     eventType = .leftMouseUp
-                    beginsMouseDown = false
-                    endsMouseDown = true
+                    beginsHeldInput = false
+                    endsHeldInput = true
                 }
                 let event = try computerUseMouseEvent(eventType, point: point, surface: surface,
                                                       button: .left, eventNumber: number)
-                let releaseIfAborted: CGEvent?
-                if endsMouseDown {
-                    releaseIfAborted = nil
+                let releaseHeldInputIfAborted: CGEvent?
+                if endsHeldInput {
+                    releaseHeldInputIfAborted = nil
                 } else {
-                    releaseIfAborted = try computerUseMouseEvent(.leftMouseUp, point: point, surface: surface,
+                    releaseHeldInputIfAborted = try computerUseMouseEvent(.leftMouseUp, point: point, surface: surface,
                                                                  button: .left, eventNumber: number)
                 }
                 groups.append(ComputerUseEventGroup(events: [event], points: [point.global], keyboard: false,
-                                                    beginsMouseDown: beginsMouseDown,
-                                                    endsMouseDown: endsMouseDown,
-                                                    releaseIfAborted: releaseIfAborted))
+                                                    beginsHeldInput: beginsHeldInput,
+                                                    endsHeldInput: endsHeldInput,
+                                                    releaseHeldInputIfAborted: releaseHeldInputIfAborted))
             }
             let dragDetail = "drag from image pixels (\(start.image.x), \(start.image.y)) to (\(end.image.x), \(end.image.y))"
             actionDetail = waypoints.isEmpty ? dragDetail : "\(dragDetail) via \(waypoints.count) intermediate waypoints"
@@ -3382,7 +3385,7 @@ private final class MacControlServer: MCPServer {
                 try computerUseScrollEvent(vertical: vertical, horizontal: horizontal,
                                            point: point, surface: surface)
             ], points: [point.global], keyboard: false,
-               beginsMouseDown: false, endsMouseDown: false, releaseIfAborted: nil)]
+               beginsHeldInput: false, endsHeldInput: false, releaseHeldInputIfAborted: nil)]
             actionDetail = "scroll at image pixel (\(point.image.x), \(point.image.y))"
 
         case "type":
@@ -3405,7 +3408,9 @@ private final class MacControlServer: MCPServer {
                   modifiers.allSatisfy(keyModifiers.contains) else {
                 throw ToolFailure("modifiers may contain unique names from \(keyModifiers.joined(separator: ", ")).")
             }
-            let (keyGroups, description) = try computerUseKeyEvents(keyName, modifiers: modifiers, surface: surface)
+            let (keyGroups, description) = try computerUseKeyEvents(keyName, modifiers: modifiers,
+                                                                     holdMilliseconds: holdMilliseconds,
+                                                                     surface: surface)
             groups = keyGroups
             actionDetail = description
 
@@ -3428,8 +3433,8 @@ private final class MacControlServer: MCPServer {
                                                       actionDetail: actionDetail,
                                                       target: target, session: session)
         } else {
-            var mouseDownIsActive = false
-            var releaseIfAborted: CGEvent?
+            var heldInputIsActive = false
+            var releaseHeldInputIfAborted: CGEvent?
             var holdRecentlyValidated = false
             for group in groups {
                 do {
@@ -3438,17 +3443,17 @@ private final class MacControlServer: MCPServer {
                     }
                     holdRecentlyValidated = false
                     if posted == 0 { computerUseSession = nil }
-                    if group.beginsMouseDown { mouseDownIsActive = true }
+                    if group.beginsHeldInput { heldInputIsActive = true }
                     for event in group.events {
                         if surface.background { event.postToPid(target.processIdentifier) }
                         else { event.post(tap: .cghidEventTap) }
                         posted += 1
                     }
-                    if group.endsMouseDown { mouseDownIsActive = false }
-                    if mouseDownIsActive { releaseIfAborted = group.releaseIfAborted ?? releaseIfAborted }
-                    else { releaseIfAborted = nil }
-                    if let holdMilliseconds = group.holdAfterPostingMilliseconds {
-                        try ComputerUseClickHold.wait(holdMilliseconds, validate: {
+                    if group.endsHeldInput { heldInputIsActive = false }
+                    if heldInputIsActive { releaseHeldInputIfAborted = group.releaseHeldInputIfAborted ?? releaseHeldInputIfAborted }
+                    else { releaseHeldInputIfAborted = nil }
+                    if let holdMilliseconds = group.holdMilliseconds {
+                        try ComputerUseInputHold.wait(holdMilliseconds, validate: {
                             try computerUseValidate(group, target: target, session: session)
                         })
                         // The wait's final validation precedes at most one 25 ms sleep;
@@ -3457,9 +3462,9 @@ private final class MacControlServer: MCPServer {
                     }
                 } catch {
                     computerUseSession = nil
-                    if mouseDownIsActive, let releaseIfAborted {
-                        if surface.background { releaseIfAborted.postToPid(target.processIdentifier) }
-                        else { releaseIfAborted.post(tap: .cghidEventTap) }
+                    if heldInputIsActive, let releaseHeldInputIfAborted {
+                        if surface.background { releaseHeldInputIfAborted.postToPid(target.processIdentifier) }
+                        else { releaseHeldInputIfAborted.post(tap: .cghidEventTap) }
                         posted += 1
                     }
                     if posted > 0 {
