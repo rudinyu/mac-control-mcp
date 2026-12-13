@@ -175,7 +175,9 @@
 
 **先前的 click-modifier 增量記錄**：完成 `mac_computer_use` 的截圖綁定左鍵 `click`／`double_click` 修飾鍵；`cmd`、`shift`、`alt`、`ctrl` 會同時套用於每一組 down/up 事件，`method=sky_click` 遇到非空修飾鍵會在送出前拒絕。合成 AppKit fixture 已加入接收端 click 計數和 down/up modifier mask 核對。當時 host preflight 通過，但 GUI acceptance 在送出輸入前中止：fixture 的 `--register`（`LSRegisterURL`）成功返回後，`mac_launch_app` 仍回 `APP_NOT_FOUND`，因 `NSWorkspace.urlsForApplications(withBundleIdentifier:)` 沒有查到該暫存 bundle。因此 click 計數和實際接收 modifier mask 尚未完成 GUI 驗收；fixture 維持 opt-in，沒有改登錄策略、TCC 或桌面設定。
 
-**本次增量**只完成 `mac_computer_use action=drag` 的可選中間路點 `path`：最多 32 個、必須是非空且只含 x/y 的像素座標物件，並在事件建立前確認每點位於目前截圖範圍。省略時原本的起終點直線拖曳不變；有路點時建立一個 mouse-down、逐段插值並精確經過每個路點及終點、最後一個 mouse-up。送出按下後若取消或安全檢查失敗，沿用既有 best-effort release 和 unknown-outcome 契約；不得重用消耗的 screenshot ID。此次只做離線 helper/schema 測試，未做 GUI 接收端驗收。第 17 項仍未完成：限時按住、其餘手勢、取消／失焦時的實際接收端釋放，以及背景與可見桌面的完整 GUI 驗收都待後續增量。
+**先前的多點拖曳增量記錄**：`mac_computer_use action=drag` 加入可選中間路點 `path`，最多 32 個且只接受非空 x/y 像素座標物件；事件建立前會確認每點位於截圖範圍。省略時保留舊起終點直線拖曳；有路點時一次 mouse-down，逐段插值並精確經過路點及終點，最後 mouse-up。按下後若取消或安全檢查失敗，沿用 best-effort release 和 unknown-outcome 契約。此增量只做離線 helper/schema 測試，未做 GUI 接收端驗收。
+
+**本次增量**只完成截圖綁定的 `mac_computer_use action=click` 限時左鍵按住：可選 `hold_ms` 為 1–1000 毫秒；省略時保留原本立即 down/up；`method=sky_click` 及其他 action 拒絕此參數。按住時以單調時鐘期限分段等待，每段至多 25 毫秒並重驗取消、視窗身分、前景、螢幕簾幕及輸入安全條件。down 已送出後若取消或檢查失敗，會 best-effort mouse-up、回報 unknown outcome 並消耗 screenshot ID。只做離線 helper/runtime argument tests，未做 GUI 接收端驗收。第 17 項仍未完成：鍵盤限時按住、其他 hold/修飾手勢，以及按住手勢和取消／失焦釋放的 GUI 接收端驗收；先前 modifier-click fixture 的 Launch Services `APP_NOT_FOUND` known issue 仍未解決。
 
 ### 18．跨 App 傳遞圖片和格式化文字
 
