@@ -170,6 +170,37 @@ class OperationTimelineTests(unittest.TestCase):
                         state="transport_returned",
                     )
 
+    def test_wait_for_locator_records_only_snapshot_enum_without_payload(self) -> None:
+        timeline = OperationTimeline()
+        event = timeline.record_browser_call(
+            call_kind="snapshot",
+            step_kind="wait_for_locator",
+            duration_ms=6,
+            state="transport_returned",
+        )
+        self.assertEqual(event.operation_path, "browser_dom")
+        self.assertIsNone(event.action)
+        self.assertEqual(set(event.as_dict()), {
+            "sequence", "operation_path", "call_kind", "step_kind", "duration_ms", "state",
+        })
+        self.assertEqual(OperationTimeline.from_json(timeline.to_json()).to_json(), timeline.to_json())
+
+        with self.assertRaises(ValueError):
+            timeline.record_browser_call(
+                call_kind="action",
+                step_kind="wait_for_locator",
+                duration_ms=0,
+                state="transport_returned",
+            )
+        with self.assertRaises(ValueError):
+            timeline.record_browser_call(
+                call_kind="snapshot",
+                step_kind="wait_for_locator",
+                action="WAIT_LOCATOR_LABEL_SECRET",
+                duration_ms=0,
+                state="transport_returned",
+            )
+
     def test_native_mcp_events_use_only_the_fixed_direct_tool_allowlist(self) -> None:
         timeline = OperationTimeline()
         for index, tool_name in enumerate(sorted(NATIVE_MCP_OPERATIONS)):

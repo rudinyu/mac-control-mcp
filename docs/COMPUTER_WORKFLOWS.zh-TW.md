@@ -110,6 +110,8 @@ restored_definition = BrowserWorkflow.from_json(definition_json, tab_id=current_
 
 `locate` 與 `action` 的 `label` 會和最新 `mac_browser_snapshot` 項目的 `text` 完全相等比對，並同時比對 `role`。零個或多個命中都停止流程；只有唯一命中才會繼續。若控制項清單有 `truncated:true`、項目格式不完整，或 browser/tab 身分不符，runner 無法證明唯一性時會拒絕操作。每次 mutation 前 runner 都重新取得 snapshot，再以該次 snapshot 的 ref 呼叫一個 `mac_browser_action`。舊 ref 不會沿用。
 
+`WorkflowStep.wait_for_locator(step_id, role=..., label=...)` 會在同一 browser/tab 以唯讀 `mac_browser_snapshot` 有界輪詢同一個 exact role/text。零個命中會繼續等；一個命中以 `state="observed"`、`match_count=1` 完成該步，後續 action 仍會先重新 snapshot 再使用新 ref；多個命中立即以 `ambiguous` 停止。截斷清單、格式錯誤、身份不符或 transport error 會 fail closed；timeout 與 caller cancellation 也會停止，永不派送 action。`poll_interval_ms` 限於 25–1000 毫秒，沿用既有 step／整體逾時上限。JSON schema v1 以嚴格欄位保存 locator 與輪詢間隔；label 仍是敏感文字，預設拒絕序列化，只有 `include_sensitive_text=True` 才保存，匯入時 caller 仍須重新綁定目前 tab。
+
 目前支援 `click`、`fill_text`、`check`、`uncheck`、`select_option`、`scroll_into_view`。`fill_text` 與 `select_option` 的文字必須由 caller 明確提供，最多 2,000 字。`wait_for_text` 與 `readback_text` 只使用 `include_content:true` 的唯讀 snapshot；若回應含 `next_content_cursor`，runner 會以 `content_cursor` 在同一 browser/tab 續讀，且 cursor 只用於 snapshot，不會傳給 action 或當作 ref。cursor 必須符合 `bcp-` 加 48 個小寫十六進位字元的格式；每次文字掃描最多讀 16 頁，不自動捲動。重複／格式錯誤的 cursor、錯型或與 cursor 不一致的 `content_truncated`、內容標示截斷卻沒有續讀 cursor，或第 16 頁仍未找到預期文字且有下一 cursor，都會 fail closed 並停止該步；已在第 16 頁找到預期文字時可完成該步。若舊回應提供 cursor 但沒有 `content_truncated`，仍會驗證 cursor 格式並續讀。過期 cursor、MCP error 或無效 snapshot 也會停止，不會重送 mutation。文字只在 runner 記憶體內比對；頁面文字和 cursor 都不會寫入結果或 timeline。欄位值不會由 `mac_browser_snapshot` 提供，因此讀回只能確認可見正文中的預期文字，不能讀取或聲稱驗證輸入欄位的值。
 
 ## 停止與輸出
@@ -120,7 +122,7 @@ runner 回傳每個 step 的最後狀態，以及 `last_confirmed_step_id`。頂
 
 ## 範圍
 
-選用的 `OperationTimeline` 只記錄每次 browser transport 呼叫的固定 `browser_dom` 路徑、snapshot/action 類型、固定 step/action enum（導覽只記 `step_kind=navigate`／`action=navigate`）、耗時，以及 transport `transport_returned`／`transport_raised` 狀態。只有 transport 拋錯時才加上固定 `failure_kind`：`timeout`、`transport_error` 或 `interrupted`；MCP 回傳 `isError` 仍是 `transport_returned`。這些狀態只描述本機 transport 的呼叫結果，不代表 action 已送達或頁面效果已驗證；workflow 的 `outcome_unknown` 仍維持未知。紀錄不含 workflow 名稱、step ID、locator role/label、輸入或預期文字、頁面內容、URL/origin、browser/tab ID、ref、截圖、圖片、OCR 或錯誤字串。
+選用的 `OperationTimeline` 只記錄每次 browser transport 呼叫的固定 `browser_dom` 路徑、snapshot/action 類型、固定 step/action enum（導覽只記 `step_kind=navigate`／`action=navigate`；定位等待只記 `step_kind=wait_for_locator` 的 snapshot outcome）、耗時，以及 transport `transport_returned`／`transport_raised` 狀態。只有 transport 拋錯時才加上固定 `failure_kind`：`timeout`、`transport_error` 或 `interrupted`；MCP 回傳 `isError` 仍是 `transport_returned`。這些狀態只描述本機 transport 的呼叫結果，不代表 action 已送達或頁面效果已驗證；workflow 的 `outcome_unknown` 仍維持未知。紀錄不含 workflow 名稱、step ID、locator role/label、輸入或預期文字、頁面內容、URL/origin、browser/tab ID、ref、截圖、圖片、OCR 或錯誤字串。
 
 `OperationTimeline` 預設不建立；明確傳給 runner 才會在記憶體內記錄，最多 256 筆。新時間軸的 `to_json()` 輸出 schema version 2 deterministic JSON，輸出最多 64 KiB；未修改的舊 v1 timeline 匯入再匯出仍保留 v1。它不寫檔。`from_json()` 對重複欄位、未知欄位、錯誤 enum/type、超量事件或超量 JSON fail closed。`replay()` 只逐筆讀取已消毒的不可變事件，不接受或呼叫 transport，也不連線瀏覽器或送出輸入；`clear()` 只清除此物件的記憶體內容。達到紀錄上限或紀錄器發生錯誤時，runner 仍照原有流程執行，不改變呼叫順序、停止條件或重試行為。
 
