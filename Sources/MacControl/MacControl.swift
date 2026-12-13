@@ -1511,9 +1511,9 @@ private final class MacControlServer: MCPServer {
                         "horizontal": ["type": "integer", "minimum": -scrollLimit, "maximum": scrollLimit, "description": "For scroll, positive values scroll left. Requires x and y."],
                         "text": ["type": "string", "maxLength": textLimit, "description": "For type: Unicode text entered with direct key events; the system clipboard is not changed."],
                         "key": ["type": "string", "description": "For key: a character on the active keyboard layout or a named key such as enter, return, tab, escape, backspace, delete, arrows, or F1-F20."],
-                        "modifiers": ["type": "array", "items": ["type": "string", "enum": keyModifiers], "uniqueItems": true, "description": "For click, double_click, or right_click, applies the same cmd, shift, alt, or ctrl flags to mouse down and mouse up. For drag, applies the same flags to mouse-down, every interpolated drag event, mouse-up, and best-effort abort release. Nonempty modifiers are unsupported with method=sky_click, which only supports click or double_click. For key, applies key modifiers. Other actions do not accept this field."],
+                        "modifiers": ["type": "array", "items": ["type": "string", "enum": keyModifiers], "uniqueItems": true, "description": "For click, double_click, or right_click, applies the same cmd, shift, alt, or ctrl flags to mouse down and mouse up. For drag, applies the same flags to mouse-down, every interpolated drag event, mouse-up, and best-effort abort release. Nonempty modifiers are unsupported with method=sky_click, which only supports click or double_click. For key, applies key modifiers; with hold_ms, presses the unique modifiers around one key and releases every key on success or abort. Other actions do not accept this field."],
                         "hold_ms": ["type": "integer", "minimum": 1, "maximum": ComputerUseInputHold.maximumMilliseconds,
-                                    "description": "Optional for action=click or action=key. Holds the left mouse button or one named key down for 1–1000 ms before release, revalidating cancellation, window identity, foreground and input safety at intervals no longer than 25 ms. Key holds are single-key only; modifiers/chords are not held. Omitted preserves immediate click/key behavior. Unsupported with method=sky_click."],
+                                    "description": "Optional for action=click or action=key. Holds the left mouse button or one named key down for 1–1000 ms before release, revalidating cancellation, window identity, foreground and input safety at intervals no longer than 25 ms. For action=key, a modifier chord may hold unique modifiers cmd/shift/alt/ctrl with one key; the key and every modifier are released on success and best-effort on abort. No text or multiple ordinary keys are held. Omitted preserves immediate click/key behavior. Unsupported with method=sky_click."],
                         "background": ["type": "boolean", "description": "Must match the screenshot's mode. Default true; background actions do not activate the app or move the hardware pointer. Set false explicitly on the screenshot call to opt into visible desktop input."],
                         "window_id": ["type": "integer", "minimum": 1, "maximum": 4294967295, "description": "Optional exact window ID from mac_window list or a prior candidate list; the same ID is pinned for every action."],
                         "full_resolution": ["type": "boolean", "description": "Capture native pixels instead of one image pixel per point. Must match the screenshot mode. Default false."],
@@ -1880,9 +1880,23 @@ private final class MacControlServer: MCPServer {
         guard holdMilliseconds == 0 || !skyLightClick else {
             throw ToolFailure("hold_ms is unsupported with method=sky_click; no mouse event was sent.")
         }
-        if holdMilliseconds > 0, action == "key" {
-            guard args["modifiers"] == nil || (args["modifiers"] as? [String])?.isEmpty == true else {
-                throw ToolFailure("hold_ms with action=key supports one key only; modifier keys and chords are not held.")
+        if holdMilliseconds > 0, action == "key", let rawModifiers = args["modifiers"] {
+            guard let modifiers = rawModifiers as? [String] else {
+                throw ToolFailure("modifiers must be an array of names.")
+            }
+            guard modifiers.count <= keyModifiers.count, Set(modifiers).count == modifiers.count,
+                  modifiers.allSatisfy(keyModifiers.contains) else {
+                throw ToolFailure("A held key chord accepts unique modifiers from \(keyModifiers.joined(separator: ", ")).")
+            }
+        }
+        if holdMilliseconds > 0, action == "key",
+           let rawKey = args["key"] as? String {
+            let keyName = rawKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !keyName.isEmpty else {
+                throw ToolFailure("key must be a character or named key.")
+            }
+            guard !keyModifiers.contains(keyName) else {
+                throw ToolFailure("hold_ms requires one non-modifier key; modifier-only holds are unsupported.")
             }
         }
 
@@ -2520,12 +2534,12 @@ private final class MacControlServer: MCPServer {
         let keyboard: Bool
         let beginsHeldInput: Bool
         let endsHeldInput: Bool
-        let releaseHeldInputIfAborted: CGEvent?
+        let releaseHeldInputIfAborted: [CGEvent]?
         let holdMilliseconds: Int?
 
         init(events: [CGEvent], points: [CGPoint], keyboard: Bool,
              beginsHeldInput: Bool, endsHeldInput: Bool,
-             releaseHeldInputIfAborted: CGEvent?, holdMilliseconds: Int? = nil) {
+             releaseHeldInputIfAborted: [CGEvent]?, holdMilliseconds: Int? = nil) {
             self.events = events
             self.points = points
             self.keyboard = keyboard
@@ -2749,6 +2763,34 @@ private final class MacControlServer: MCPServer {
         if modifiers.contains("ctrl") { flags.insert(.maskControl) }
         guard let characters = visualKeyCharacters(keyName, code: code, flags: flags) else {
             throw ToolFailure("Could not translate \(keyName) for the current keyboard layout; no key was sent.", .unsupported)
+        }
+        if holdMilliseconds > 0, !modifiers.isEmpty {
+            let modifierFlagValues: [String: UInt64] = [
+                "cmd": CGEventFlags.maskCommand.rawValue,
+                "shift": CGEventFlags.maskShift.rawValue,
+                "alt": CGEventFlags.maskAlternate.rawValue,
+                "ctrl": CGEventFlags.maskControl.rawValue
+            ]
+            let plan = try ComputerUseInputHold.keyChordEventPlan(keyCode: code,
+                                                                  modifiers: modifiers,
+                                                                  modifierFlagValues: modifierFlagValues,
+                                                                  milliseconds: holdMilliseconds)
+            let makeEvent: (ComputerUsePlannedKeyEvent) throws -> CGEvent = { item in
+                try self.computerUseKeyEvent(surface: surface, keyDown: item.isKeyDown,
+                                             characters: item.isModifier ? "" : characters.characters,
+                                             charactersIgnoringModifiers: item.isModifier ? "" : characters.charactersIgnoringModifiers,
+                                             keyCode: item.keyCode,
+                                             flags: CGEventFlags(rawValue: item.modifierFlags))
+            }
+            let groups = try plan.map { group in
+                ComputerUseEventGroup(events: try group.events.map(makeEvent), points: [], keyboard: true,
+                                      beginsHeldInput: group.beginsHeldInput,
+                                      endsHeldInput: group.endsHeldInput,
+                                      releaseHeldInputIfAborted: try group.releaseHeldInputIfAborted?.map(makeEvent),
+                                      holdMilliseconds: group.holdMilliseconds)
+            }
+            let description = (modifiers + [keyName]).joined(separator: "+")
+            return (groups, "\(description) held for \(holdMilliseconds) ms")
         }
         let keyDown = try computerUseKeyEvent(surface: surface, keyDown: true,
                                               characters: characters.characters,
@@ -3395,13 +3437,13 @@ private final class MacControlServer: MCPServer {
                 let event = try computerUseMouseEvent(eventType, point: point, surface: surface,
                                                       button: .left, eventNumber: number,
                                                       modifierFlags: step.modifierFlags)
-                let releaseHeldInputIfAborted: CGEvent?
+                let releaseHeldInputIfAborted: [CGEvent]?
                 if endsHeldInput {
                     releaseHeldInputIfAborted = nil
                 } else {
-                    releaseHeldInputIfAborted = try computerUseMouseEvent(.leftMouseUp, point: point, surface: surface,
-                                                                 button: .left, eventNumber: number,
-                                                                 modifierFlags: step.abortReleaseModifierFlags)
+                    releaseHeldInputIfAborted = [try computerUseMouseEvent(.leftMouseUp, point: point, surface: surface,
+                                                                  button: .left, eventNumber: number,
+                                                                  modifierFlags: step.abortReleaseModifierFlags)]
                 }
                 groups.append(ComputerUseEventGroup(events: [event], points: [point.global], keyboard: false,
                                                     beginsHeldInput: beginsHeldInput,
@@ -3472,7 +3514,7 @@ private final class MacControlServer: MCPServer {
                                                       target: target, session: session)
         } else {
             var heldInputIsActive = false
-            var releaseHeldInputIfAborted: CGEvent?
+            var releaseHeldInputIfAborted: [CGEvent]?
             var holdRecentlyValidated = false
             for group in groups {
                 do {
@@ -3501,9 +3543,11 @@ private final class MacControlServer: MCPServer {
                 } catch {
                     computerUseSession = nil
                     if heldInputIsActive, let releaseHeldInputIfAborted {
-                        if surface.background { releaseHeldInputIfAborted.postToPid(target.processIdentifier) }
-                        else { releaseHeldInputIfAborted.post(tap: .cghidEventTap) }
-                        posted += 1
+                        for releaseEvent in releaseHeldInputIfAborted {
+                            if surface.background { releaseEvent.postToPid(target.processIdentifier) }
+                            else { releaseEvent.post(tap: .cghidEventTap) }
+                            posted += 1
+                        }
                     }
                     if posted > 0 {
                         throw computerUseUnknownFailure(action: action, actionDetail: actionDetail,

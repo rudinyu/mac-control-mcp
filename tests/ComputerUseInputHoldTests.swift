@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 
 @main
 struct ComputerUseInputHoldTests {
@@ -38,7 +39,7 @@ struct ComputerUseInputHoldTests {
         let heldClick = try ComputerUseInputHold.eventPlan(milliseconds: 250,
                                                             downEvent: "mouse-down", upEvent: "mouse-up")
         precondition(heldClick.count == 2 && heldClick[0].events == ["mouse-down"]
-                     && heldClick[0].releaseHeldInputIfAborted == "mouse-up"
+                     && heldClick[0].releaseHeldInputIfAborted == ["mouse-up"]
                      && heldClick[0].holdMilliseconds == 250
                      && heldClick[1].events == ["mouse-up"] && heldClick[1].endsHeldInput,
                      "click hold must retain matching best-effort mouse-up while sharing held-input plan")
@@ -47,7 +48,7 @@ struct ComputerUseInputHoldTests {
                                                          downEvent: "key-down", upEvent: "key-up")
         precondition(heldKey.count == 2)
         precondition(heldKey[0].events == ["key-down"] && heldKey[0].beginsHeldInput
-                     && !heldKey[0].endsHeldInput && heldKey[0].releaseHeldInputIfAborted == "key-up"
+                     && !heldKey[0].endsHeldInput && heldKey[0].releaseHeldInputIfAborted == ["key-up"]
                      && heldKey[0].holdMilliseconds == 450,
                      "held key plan must post only key-down before validation wait")
         precondition(heldKey[1].events == ["key-up"] && !heldKey[1].beginsHeldInput
@@ -56,6 +57,97 @@ struct ComputerUseInputHoldTests {
                      "held key plan must put key-up in a separate ending group")
         try rejected { try ComputerUseInputHold.eventPlan(milliseconds: 1_001,
                                                            downEvent: "d", upEvent: "u") }
+
+        let commandFlag = CGEventFlags.maskCommand.rawValue
+        let shiftFlag = CGEventFlags.maskShift.rawValue
+        let chordFlags = commandFlag | shiftFlag
+        let testFlags: [String: UInt64] = [
+            "cmd": commandFlag,
+            "shift": shiftFlag,
+            "alt": CGEventFlags.maskAlternate.rawValue,
+            "ctrl": CGEventFlags.maskControl.rawValue
+        ]
+        let heldChord = try ComputerUseInputHold.keyChordEventPlan(keyCode: 6,
+                                                                   modifiers: ["shift", "cmd"],
+                                                                   modifierFlagValues: testFlags,
+                                                                   milliseconds: 250)
+        precondition(heldChord.count == 3)
+        precondition(heldChord[0].events == [
+            ComputerUsePlannedKeyEvent(keyCode: 55, isKeyDown: true, modifierFlags: commandFlag, isModifier: true),
+            ComputerUsePlannedKeyEvent(keyCode: 56, isKeyDown: true, modifierFlags: chordFlags, isModifier: true)
+        ], "modifier downs must use canonical order and accumulate the requested flags")
+        precondition(heldChord[0].beginsHeldInput && !heldChord[0].endsHeldInput
+                     && heldChord[0].releaseHeldInputIfAborted == [
+                        ComputerUsePlannedKeyEvent(keyCode: 56, isKeyDown: false, modifierFlags: commandFlag, isModifier: true),
+                        ComputerUsePlannedKeyEvent(keyCode: 55, isKeyDown: false, modifierFlags: 0, isModifier: true)
+                     ] && heldChord[0].holdMilliseconds == nil,
+                     "abort after modifier downs must release all posted modifiers in reverse order")
+        precondition(heldChord[1].events == [
+            ComputerUsePlannedKeyEvent(keyCode: 6, isKeyDown: true, modifierFlags: chordFlags, isModifier: false)
+        ] && heldChord[1].beginsHeldInput && heldChord[1].releaseHeldInputIfAborted == [
+            ComputerUsePlannedKeyEvent(keyCode: 6, isKeyDown: false, modifierFlags: chordFlags, isModifier: false),
+            ComputerUsePlannedKeyEvent(keyCode: 56, isKeyDown: false, modifierFlags: commandFlag, isModifier: true),
+            ComputerUsePlannedKeyEvent(keyCode: 55, isKeyDown: false, modifierFlags: 0, isModifier: true)
+        ] && heldChord[1].holdMilliseconds == 250,
+                     "the main key must be held with the modifier flags and cleanup must release every key")
+        precondition(heldChord[2].events == heldChord[1].releaseHeldInputIfAborted
+                     && heldChord[2].endsHeldInput
+                     && heldChord[2].releaseHeldInputIfAborted == nil
+                     && heldChord[2].events.last?.modifierFlags == 0,
+                     "successful chord release must end with no active modifier flags")
+        let allModifierFlags = [commandFlag, shiftFlag,
+                                CGEventFlags.maskAlternate.rawValue,
+                                CGEventFlags.maskControl.rawValue]
+        let allFlags = allModifierFlags.reduce(UInt64(0)) { $0 | $1 }
+        let allModifierChord = try ComputerUseInputHold.keyChordEventPlan(
+            keyCode: 6, modifiers: ["ctrl", "alt", "shift", "cmd"],
+            modifierFlagValues: testFlags, milliseconds: 25)
+        precondition(allModifierChord[0].events.map(\.keyCode) == [55, 56, 58, 59]
+                     && allModifierChord[0].events.map(\.modifierFlags) == [
+                        allModifierFlags[0], allModifierFlags[0] | allModifierFlags[1],
+                        allModifierFlags[0] | allModifierFlags[1] | allModifierFlags[2],
+                        allFlags
+                     ] && allModifierChord[1].events[0].modifierFlags == allFlags,
+                     "cmd/shift/alt/ctrl must map to their CGEventFlags and compose on the held key")
+        var successfulChordClock: UInt64 = 0
+        try ComputerUseInputHold.wait(250, nowNanoseconds: { successfulChordClock }, validate: {},
+                                      sleepNanoseconds: { successfulChordClock += $0 })
+        precondition(successfulChordClock == 250_000_000,
+                     "a successful modifier chord must wait for the requested bounded duration before release")
+
+        let abortEvents = heldChord[1].releaseHeldInputIfAborted ?? []
+        for abort in [TestHoldAbort.cancelled, .deadline] {
+            var abortClock: UInt64 = 0
+            var checks = 0
+            var posted = heldChord[0].events + heldChord[1].events
+            do {
+                try ComputerUseInputHold.wait(250, nowNanoseconds: { abortClock }, validate: {
+                    checks += 1
+                    if checks == 2 { throw abort }
+                }, sleepNanoseconds: { abortClock += $0 })
+                preconditionFailure("an aborting hold validation must stop the chord")
+            } catch let observed as TestHoldAbort {
+                precondition(observed == abort)
+            }
+            posted += abortEvents
+            precondition(Array(posted.suffix(3)) == [
+                ComputerUsePlannedKeyEvent(keyCode: 6, isKeyDown: false, modifierFlags: chordFlags, isModifier: false),
+                ComputerUsePlannedKeyEvent(keyCode: 56, isKeyDown: false, modifierFlags: commandFlag, isModifier: true),
+                ComputerUsePlannedKeyEvent(keyCode: 55, isKeyDown: false, modifierFlags: 0, isModifier: true)
+            ], "cancellation/deadline failure must best-effort release the key and every modifier")
+        }
+        try rejected {
+            try ComputerUseInputHold.keyChordEventPlan(keyCode: 6, modifiers: ["cmd", "cmd"],
+                                                       modifierFlagValues: testFlags, milliseconds: 250)
+        }
+        try rejected {
+            try ComputerUseInputHold.keyChordEventPlan(keyCode: 6, modifiers: ["capslock"],
+                                                       modifierFlagValues: testFlags, milliseconds: 250)
+        }
+        try rejected {
+            try ComputerUseInputHold.keyChordEventPlan(keyCode: 6, modifiers: ["cmd"],
+                                                       modifierFlagValues: [:], milliseconds: 250)
+        }
 
         var clock: UInt64 = 50
         var validationCount = 0
@@ -111,4 +203,9 @@ struct ComputerUseInputHoldTests {
 
 private enum TestCancellation: Error {
     case cancelled
+}
+
+private enum TestHoldAbort: Error, Equatable {
+    case cancelled
+    case deadline
 }

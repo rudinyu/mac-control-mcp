@@ -7,14 +7,25 @@ struct ComputerUseInputHoldEventGroupPlan<Event> {
     let events: [Event]
     let beginsHeldInput: Bool
     let endsHeldInput: Bool
-    let releaseHeldInputIfAborted: Event?
+    let releaseHeldInputIfAborted: [Event]?
     let holdMilliseconds: Int?
+}
+
+struct ComputerUsePlannedKeyEvent: Equatable {
+    let keyCode: UInt16
+    let isKeyDown: Bool
+    let modifierFlags: UInt64
+    let isModifier: Bool
 }
 
 enum ComputerUseInputHold {
     static let maximumMilliseconds = 1_000
     static let maximumValidationIntervalMilliseconds = 25
     private static let nanosecondsPerMillisecond: UInt64 = 1_000_000
+    private static let modifierOrder = ["cmd", "shift", "alt", "ctrl"]
+    private static let modifierKeyCodes: [String: UInt16] = [
+        "cmd": 55, "shift": 56, "alt": 58, "ctrl": 59
+    ]
 
     static func milliseconds(_ raw: Any?) throws -> Int {
         guard let raw else { return 0 }
@@ -64,9 +75,62 @@ enum ComputerUseInputHold {
             ComputerUseInputHoldEventGroupPlan(events: [downEvent],
                                                beginsHeldInput: true,
                                                endsHeldInput: false,
-                                               releaseHeldInputIfAborted: upEvent,
+                                               releaseHeldInputIfAborted: [upEvent],
                                                holdMilliseconds: milliseconds),
             ComputerUseInputHoldEventGroupPlan(events: [upEvent],
+                                               beginsHeldInput: false,
+                                               endsHeldInput: true,
+                                               releaseHeldInputIfAborted: nil,
+                                               holdMilliseconds: nil)
+        ]
+    }
+
+    /// Builds a physical modifier chord around one key for a bounded hold.
+    /// The caller supplies platform modifier flag values so this pure plan can be tested offline.
+    static func keyChordEventPlan(keyCode: UInt16, modifiers: [String],
+                                  modifierFlagValues: [String: UInt64], milliseconds: Int) throws
+        -> [ComputerUseInputHoldEventGroupPlan<ComputerUsePlannedKeyEvent>] {
+        guard (1...maximumMilliseconds).contains(milliseconds) else {
+            throw ToolFailure("hold_ms must be an integer from 1 to \(maximumMilliseconds).")
+        }
+        guard !modifiers.isEmpty,
+              modifiers.count == Set(modifiers).count,
+              modifiers.allSatisfy({ modifierKeyCodes[$0] != nil && modifierFlagValues[$0] != nil && modifierFlagValues[$0] != 0 }) else {
+            throw ToolFailure("A held key chord requires unique modifiers from cmd, shift, alt, and ctrl.")
+        }
+
+        let modifierNames = modifierOrder.filter(Set(modifiers).contains)
+        let chordFlags = modifierNames.reduce(UInt64(0)) { $0 | modifierFlagValues[$1]! }
+        var activeFlags: UInt64 = 0
+        let modifierDownEvents = modifierNames.map { name -> ComputerUsePlannedKeyEvent in
+            activeFlags |= modifierFlagValues[name]!
+            return ComputerUsePlannedKeyEvent(keyCode: modifierKeyCodes[name]!, isKeyDown: true,
+                                              modifierFlags: activeFlags, isModifier: true)
+        }
+
+        activeFlags = chordFlags
+        let modifierUpEvents = modifierNames.reversed().map { name -> ComputerUsePlannedKeyEvent in
+            activeFlags &= ~modifierFlagValues[name]!
+            return ComputerUsePlannedKeyEvent(keyCode: modifierKeyCodes[name]!, isKeyDown: false,
+                                              modifierFlags: activeFlags, isModifier: true)
+        }
+        let keyDown = ComputerUsePlannedKeyEvent(keyCode: keyCode, isKeyDown: true,
+                                                modifierFlags: chordFlags, isModifier: false)
+        let keyUp = ComputerUsePlannedKeyEvent(keyCode: keyCode, isKeyDown: false,
+                                              modifierFlags: chordFlags, isModifier: false)
+
+        return [
+            ComputerUseInputHoldEventGroupPlan(events: modifierDownEvents,
+                                               beginsHeldInput: true,
+                                               endsHeldInput: false,
+                                               releaseHeldInputIfAborted: modifierUpEvents,
+                                               holdMilliseconds: nil),
+            ComputerUseInputHoldEventGroupPlan(events: [keyDown],
+                                               beginsHeldInput: true,
+                                               endsHeldInput: false,
+                                               releaseHeldInputIfAborted: [keyUp] + modifierUpEvents,
+                                               holdMilliseconds: milliseconds),
+            ComputerUseInputHoldEventGroupPlan(events: [keyUp] + modifierUpEvents,
                                                beginsHeldInput: false,
                                                endsHeldInput: true,
                                                releaseHeldInputIfAborted: nil,
