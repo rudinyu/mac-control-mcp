@@ -528,6 +528,11 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertTrue(properties["keys"]["uniqueItems"])
         self.assertIn("Requires hold_ms", properties["keys"]["description"])
         self.assertIn("mutually exclusive with key", properties["keys"]["description"])
+        self.assertEqual(properties["repeat"]["type"], "integer")
+        self.assertEqual(properties["repeat"]["minimum"], 1)
+        self.assertEqual(properties["repeat"]["maximum"], 100)
+        self.assertEqual(properties["repeat"]["default"], 1)
+        self.assertIn("cannot be combined with hold_ms", properties["repeat"]["description"])
         self.assertEqual(properties["path"]["type"], "array")
         self.assertEqual(properties["path"]["minItems"], 1)
         self.assertEqual(properties["path"]["maxItems"], 32)
@@ -882,6 +887,39 @@ class MCPProtocolTests(unittest.TestCase):
                 error = self.error_details("mac_computer_use", {
                     "app": "TextEdit", "action": "scroll", "modifiers": invalid,
                 })
+                self.assertEqual(error["code"], "INVALID_ARGS")
+
+    def test_35_computer_use_key_repeat_is_bounded_and_conflicts_with_holds(self):
+        self.require_compatible_curtain_owner("computer-use key repeat argument validation")
+        tool = {item["name"]: item for item in self.request("tools/list")["result"]["tools"]}["mac_computer_use"]
+        repeat = tool["inputSchema"]["properties"]["repeat"]
+        self.assertEqual((repeat["type"], repeat["minimum"], repeat["maximum"], repeat["default"]),
+                         ("integer", 1, 100, 1))
+
+        for invalid in (True, 1.0, 1.5, 0, 101, "2", None):
+            with self.subTest(invalid_repeat=invalid):
+                error = self.error_details("mac_computer_use", {
+                    "app": "TextEdit", "action": "key", "key": "a", "repeat": invalid,
+                })
+                self.assertEqual(error["code"], "INVALID_ARGS")
+
+        for valid in ({}, {"repeat": 1}, {"repeat": 100}):
+            with self.subTest(valid_repeat=valid):
+                error = self.error_details("mac_computer_use", {
+                    "app": "TextEdit", "action": "key", "key": "a", **valid,
+                })
+                self.assertEqual(error["code"], "STALE_SCREENSHOT",
+                                 "valid repeat values must pass validation and then require a fresh screenshot")
+
+        for incompatible in (
+            {"repeat": 2, "hold_ms": 1},
+            {"repeat": 2, "keys": ["a", "b"], "hold_ms": 1},
+        ):
+            with self.subTest(incompatible_repeat=incompatible):
+                arguments = {"app": "TextEdit", "action": "key", **incompatible}
+                if "keys" not in incompatible:
+                    arguments["key"] = "a"
+                error = self.error_details("mac_computer_use", arguments)
                 self.assertEqual(error["code"], "INVALID_ARGS")
 
     def test_mac_paste_file_schema_and_offline_argument_guards(self):

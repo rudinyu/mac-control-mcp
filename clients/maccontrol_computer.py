@@ -1165,10 +1165,13 @@ class AnthropicComputerAdapter(_MacControlComputerAdapter):
         if name == "key":
             _reject_extra_keys(raw, {"text", "repeat"}, name)
             repeat = raw.get("repeat", 1)
-            if not _is_int(repeat) or repeat != 1:
-                raise UnsupportedActionError("Anthropic key repeat values other than 1 are not supported.")
+            if not _is_int(repeat) or not 1 <= repeat <= 100:
+                raise UnsupportedActionError("Anthropic key repeat must be an integer from 1 to 100.")
             key, modifiers = _parse_key_chord(raw.get("text"))
-            return "key", {"key": key, "modifiers": modifiers}
+            parameters: dict[str, Any] = {"key": key, "modifiers": modifiers}
+            if repeat > 1:
+                parameters["repeat"] = repeat
+            return "key", parameters
         raise UnsupportedActionError(f"Anthropic computer member {name!r} is not supported.")
 
 
