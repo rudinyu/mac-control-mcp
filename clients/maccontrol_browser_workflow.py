@@ -100,6 +100,7 @@ class WorkflowStep:
     timeout_ms: int = 5_000
     poll_interval_ms: int = 100
     url: str | None = None
+    present: bool = True
 
     @classmethod
     def locate(
@@ -142,8 +143,9 @@ class WorkflowStep:
         label: str,
         timeout_ms: int = 5_000,
         poll_interval_ms: int = 100,
+        present: bool = True,
     ) -> "WorkflowStep":
-        """Wait for one exact role/label match in read-only snapshots."""
+        """Wait for exact role/label presence or absence in read-only snapshots."""
 
         return cls(
             step_id=step_id,
@@ -151,6 +153,7 @@ class WorkflowStep:
             locator=Locator(role, label),
             timeout_ms=timeout_ms,
             poll_interval_ms=poll_interval_ms,
+            present=present,
         )
 
     @classmethod
@@ -481,7 +484,7 @@ class BrowserWorkflowRunner:
                         break
                     count = self._match_count(snapshot["items"], step.locator)
                     record.match_count = count
-                    if count == 1:
+                    if count == (1 if step.present else 0):
                         record.state = "observed"
                         last_confirmed = step.step_id
                         observed = True
@@ -497,7 +500,6 @@ class BrowserWorkflowRunner:
                     break
                 if not observed:
                     record.state = "condition_timeout"
-                    record.match_count = 0
                     stop_reason = "condition_timeout"
                     break
                 continue
@@ -1016,6 +1018,11 @@ class BrowserWorkflowRunner:
                     raise WorkflowDefinitionError("poll_interval_ms must be between 25 and 1000")
             elif step.poll_interval_ms != 100:
                 raise WorkflowDefinitionError("poll_interval_ms is only configurable for wait steps")
+            if step.kind == "wait_for_locator":
+                if type(step.present) is not bool:
+                    raise WorkflowDefinitionError("present must be a boolean")
+            elif step.present is not True:
+                raise WorkflowDefinitionError("present is only configurable for wait_for_locator steps")
             if step.kind == "navigate":
                 _validate_navigation_url(step.url)
             elif step.url is not None:
@@ -1060,6 +1067,8 @@ def _workflow_to_json(workflow: BrowserWorkflow, *, include_sensitive_text: bool
             item["expected_text"] = step.expected_text
         if step.kind in {"wait_visible_text", "wait_for_locator"}:
             item["poll_interval_ms"] = step.poll_interval_ms
+        if step.kind == "wait_for_locator" and step.present is False:
+            item["present"] = False
         if step.url is not None:
             item["url"] = step.url
         steps.append(item)
@@ -1136,6 +1145,10 @@ def _workflow_step_from_json(value: Any) -> WorkflowStep:
     if type(value) is not dict or type(value.get("kind")) is not str:
         raise WorkflowDefinitionError("workflow JSON step has an unsupported shape")
     kind = value["kind"]
+    if "present" in value and (
+        kind != "wait_for_locator" or type(value["present"]) is not bool
+    ):
+        raise WorkflowDefinitionError("workflow JSON present field is invalid")
     if kind in {"locate", "action"}:
         base_fields = {"step_id", "kind", "timeout_ms", "locator"}
         if kind == "action":
@@ -1186,8 +1199,11 @@ def _workflow_step_from_json(value: Any) -> WorkflowStep:
             timeout_ms=item["timeout_ms"],
         )
     if kind == "wait_for_locator":
+        fields = {"step_id", "kind", "timeout_ms", "poll_interval_ms", "locator"}
+        if "present" in value:
+            fields.add("present")
         item = _require_workflow_json_fields(
-            value, {"step_id", "kind", "timeout_ms", "poll_interval_ms", "locator"}
+            value, fields
         )
         locator_data = _require_workflow_json_fields(item["locator"], {"role", "label"})
         return WorkflowStep.wait_for_locator(
@@ -1196,6 +1212,7 @@ def _workflow_step_from_json(value: Any) -> WorkflowStep:
             label=_require_workflow_json_string(locator_data["label"]),
             timeout_ms=item["timeout_ms"],
             poll_interval_ms=item["poll_interval_ms"],
+            present=item.get("present", True),
         )
     if kind == "navigate":
         item = _require_workflow_json_fields(value, {"step_id", "kind", "url", "timeout_ms"})
@@ -1395,7 +1412,7 @@ class AsyncBrowserWorkflowRunner(BrowserWorkflowRunner):
                         break
                     count = self._match_count(snapshot["items"], step.locator)
                     record.match_count = count
-                    if count == 1:
+                    if count == (1 if step.present else 0):
                         record.state = "observed"
                         last_confirmed = step.step_id
                         observed = True
@@ -1411,7 +1428,6 @@ class AsyncBrowserWorkflowRunner(BrowserWorkflowRunner):
                     break
                 if not observed:
                     record.state = "condition_timeout"
-                    record.match_count = 0
                     stop_reason = "condition_timeout"
                     break
                 continue

@@ -209,6 +209,8 @@
 
 **本次 bounded first slice（0.61.0／build 86）：**為同步與 async runner 增加 `WorkflowStep.wait_for_locator`：在同一 browser/tab 以唯讀 snapshot 輪詢 exact role/text，零命中續等、一個命中以 `observed`／`match_count=1` 完成、多命中立即 `ambiguous`；截斷、格式錯誤或身份不符 snapshot fail closed。逾時與取消停止，沒有 action／mutation dispatch；caller 後續 action 仍會重新 snapshot 並取最新 ref。poll interval 維持 25–1000 毫秒，既有單步與總逾時上限不變。schema v1 JSON 嚴格保存 wait_for_locator 的 locator 與輪詢參數；label 預設拒絕匯出，只有 opt-in 才保存，`tab_id` 仍不入 JSON、載入需 caller rebind。timeline 只加入固定 `wait_for_locator` step enum 並記錄 snapshot transport outcome，不留 label 或結果文字。sync／async fake-only 測試涵蓋延遲出現、timeout、歧義、無效 snapshot、取消、JSON／timeline 隱私及後續 action fresh ref；未啟動真實瀏覽器或外部服務。此切片不代表第 15 項／第 16 項完整驗收。
 
+**本次 bounded first slice（0.62.0／build 87）：**擴充同步與 async `WorkflowStep.wait_for_locator`，可明確指定 `present=False` 等待唯一 exact role/text 從 snapshot 消失；0 個命中完成為 `observed`／`match_count=0`，1 個命中繼續輪詢，多個命中仍立即 `ambiguous`。預設 `present=True` 保持原有等待出現語意。schema v1 JSON 舊定義缺少 `present` 時仍視為 true；輸出省略 true、只在 false 時寫入，而且欄位只允許 exact bool 與 wait_for_locator。同步／async fake-only 測試覆蓋等待出現／消失、timeout、歧義、無效 snapshot、取消，以及 label 不進結果／timeline 的隱私界線；等待全程唯讀，不派送 mutation。此增量只補足第 15 項 locator 消失等待，不代表第 15 項／第 16 項完整驗收。
+
 ### 17．帶修飾鍵的點擊、拖曳路徑與限時按住
 
 目前支援快捷鍵、起終點拖曳、帶修飾鍵的截圖綁定左鍵／右鍵點擊與拖曳及捲動、經過多個中間路點的拖曳，以及左鍵 click 和鍵盤「修飾鍵＋單鍵或 2–4 普通鍵」的限時按住。`type` 是逐字 Unicode 輸入，使用成對文字事件，不代表可持續按住的實體單鍵；文字按住列為 known issue，需先定義接收端行為，目前維持逐字輸入。按住操作須在取消、失焦或工作階段結束時釋放代理已按下的鍵或按鈕。[現有視窗與路徑核對](../Sources/MacControl/ComputerUseScreen.swift) · [Claude API 的按住與修飾鍵](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool) · [Cua 拖曳事件](https://cua.ai/docs/cua-driver/reference/mcp-tools/pointer-cursor-and-browser)

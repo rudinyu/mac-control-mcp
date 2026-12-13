@@ -101,6 +101,7 @@ class FakeBrowserMCP:
         self.target_role = "textbox"
         self.target_text = "Search"
         self.target_appears_after_snapshot_count: int | None = None
+        self.target_disappears_after_snapshot_count: int | None = None
         self.page_url = "https://private.example.test/form?token=do-not-return"
         self.page_title = "Private synthetic form"
         self.page_content = "Saved: private synthetic value"
@@ -130,6 +131,9 @@ class FakeBrowserMCP:
             target_visible = (
                 self.target_appears_after_snapshot_count is None or
                 self.snapshot_count >= self.target_appears_after_snapshot_count
+            ) and (
+                self.target_disappears_after_snapshot_count is None or
+                self.snapshot_count < self.target_disappears_after_snapshot_count
             )
             items: list[dict[str, Any]] = (
                 [{"role": self.target_role, "text": self.target_text, "ref": ref}]
@@ -937,6 +941,107 @@ class BrowserWorkflowTests(unittest.TestCase):
         self.assertNotIn("WAIT_LOCATOR_LABEL_SECRET", exported)
         self.assertNotIn("WAIT_LOCATOR_LABEL_SECRET", report)
 
+    def test_wait_for_locator_can_wait_until_exact_match_disappears(self) -> None:
+        fake = FakeBrowserMCP()
+        fake.target_text = "WAIT_FOR_ABSENT_LABEL_SECRET"
+        fake.target_disappears_after_snapshot_count = 3
+        timeline = OperationTimeline()
+        clock = FakeClock()
+        runner = self.make_runner(fake, clock, timeline=timeline)
+        runner.register(BrowserWorkflow(
+            "wait_for_absence", "chrome", 17,
+            (WorkflowStep.wait_for_locator(
+                "wait", role="textbox", label="WAIT_FOR_ABSENT_LABEL_SECRET",
+                timeout_ms=200, poll_interval_ms=25, present=False,
+            ),),
+        ))
+
+        result = runner.run("wait_for_absence")
+
+        self.assertEqual(result.state, "completed")
+        self.assertEqual(result.steps[0].state, "observed")
+        self.assertEqual(result.steps[0].match_count, 0)
+        self.assertEqual(fake.snapshot_count, 3)
+        self.assertEqual(clock.now, 0.05)
+        self.assertEqual(fake.action_calls, [])
+        self.assertEqual([event.step_kind for event in timeline.replay()], [
+            "wait_for_locator", "wait_for_locator", "wait_for_locator",
+        ])
+        self.assertNotIn("WAIT_FOR_ABSENT_LABEL_SECRET", timeline.to_json())
+        self.assertNotIn("WAIT_FOR_ABSENT_LABEL_SECRET", json.dumps(result.as_dict()))
+
+    def test_wait_for_locator_absence_timeout_ambiguity_invalid_snapshot_and_cancel(self) -> None:
+        for scenario in ("timeout", "ambiguous", "invalid_snapshot", "cancelled"):
+            with self.subTest(scenario=scenario):
+                fake = FakeBrowserMCP()
+                fake.target_text = "WAIT_FOR_ABSENT_LABEL_SECRET"
+                if scenario == "ambiguous":
+                    fake.duplicate_target = True
+                elif scenario == "invalid_snapshot":
+                    fake.truncated_snapshot = True
+                timeline = OperationTimeline()
+                clock = FakeClock()
+                runner = self.make_runner(fake, clock, timeline=timeline)
+                runner.register(BrowserWorkflow(
+                    f"wait_absence_{scenario}", "firefox", 22,
+                    (WorkflowStep.wait_for_locator(
+                        "wait", role="textbox", label="WAIT_FOR_ABSENT_LABEL_SECRET",
+                        timeout_ms=50, poll_interval_ms=25, present=False,
+                    ),),
+                ))
+                cancelled = (lambda: fake.snapshot_count >= 1) if scenario == "cancelled" else None
+
+                result = runner.run(f"wait_absence_{scenario}", cancelled=cancelled)
+
+                expected_reason = {
+                    "timeout": "condition_timeout",
+                    "ambiguous": "ambiguous",
+                    "invalid_snapshot": "snapshot_unavailable",
+                    "cancelled": "cancelled",
+                }[scenario]
+                self.assertEqual(result.stop_reason, expected_reason)
+                self.assertEqual(result.steps[0].state, {
+                    "timeout": "condition_timeout",
+                    "ambiguous": "ambiguous",
+                    "invalid_snapshot": "failed",
+                    "cancelled": "cancelled",
+                }[scenario])
+                self.assertEqual(fake.action_calls, [])
+                self.assertNotIn("WAIT_FOR_ABSENT_LABEL_SECRET", timeline.to_json())
+                self.assertNotIn("WAIT_FOR_ABSENT_LABEL_SECRET", json.dumps(result.as_dict()))
+                self.assertTrue(all(
+                    event.call_kind == "snapshot" and event.step_kind == "wait_for_locator"
+                    for event in timeline.replay()
+                ))
+                if scenario == "timeout":
+                    self.assertEqual(fake.snapshot_count, 2)
+                    self.assertEqual(result.steps[0].match_count, 1)
+                else:
+                    self.assertEqual(fake.snapshot_count, 1)
+
+    def test_wait_for_locator_present_must_be_exact_bool_and_is_step_specific(self) -> None:
+        fake = FakeBrowserMCP()
+        runner = self.make_runner(fake)
+        for present in (None, 0, 1, "true"):
+            with self.subTest(present=present):
+                with self.assertRaises(WorkflowDefinitionError):
+                    runner.register(BrowserWorkflow(
+                        f"invalid_present_{type(present).__name__}", "chrome", 17,
+                        (WorkflowStep.wait_for_locator(
+                            "wait", role="textbox", label="Search", present=present,
+                        ),),
+                    ))
+
+        with self.assertRaises(WorkflowDefinitionError):
+            runner.register(BrowserWorkflow(
+                "present_on_action", "chrome", 17,
+                (WorkflowStep(
+                    step_id="action", kind="action", locator=Locator("button", "Search"),
+                    action="click", present=False,
+                ),),
+            ))
+        self.assertEqual(fake.calls, [])
+
     def test_wait_for_locator_stops_on_timeout_ambiguity_invalid_snapshot_and_cancel(self) -> None:
         scenarios = ("timeout", "ambiguous", "invalid_snapshot", "cancelled")
         for scenario in scenarios:
@@ -1225,12 +1330,41 @@ class BrowserWorkflowSerializationTests(unittest.TestCase):
         self.assertNotIn("tab_id", payload)
         self.assertEqual(payload["version"], 1)
         self.assertEqual(payload["steps"][0]["kind"], "wait_for_locator")
+        self.assertNotIn("present", payload["steps"][0])
         self.assertEqual(payload["steps"][0]["poll_interval_ms"], 250)
         self.assertEqual(payload["steps"][0]["locator"]["label"], "WAIT_LOCATOR_JSON_LABEL_SECRET")
         restored = BrowserWorkflow.from_json(encoded, tab_id=91)
         self.assertEqual(restored.tab_id, 91)
         self.assertEqual(restored.steps, workflow.steps)
+        self.assertIs(restored.steps[0].present, True)
         self.assertEqual(restored.to_json(include_sensitive_text=True), encoded)
+
+        absent_workflow = BrowserWorkflow(
+            "json_wait_locator_absent", "chrome", 23,
+            (WorkflowStep.wait_for_locator(
+                "wait", role="textbox", label="WAIT_LOCATOR_JSON_LABEL_SECRET",
+                timeout_ms=1_500, poll_interval_ms=250, present=False,
+            ),),
+        )
+        absent_encoded = absent_workflow.to_json(include_sensitive_text=True)
+        absent_payload = json.loads(absent_encoded)
+        self.assertIs(absent_payload["steps"][0]["present"], False)
+        absent_restored = BrowserWorkflow.from_json(absent_encoded, tab_id=92)
+        self.assertIs(absent_restored.steps[0].present, False)
+        self.assertEqual(absent_restored.to_json(include_sensitive_text=True), absent_encoded)
+
+        for invalid_present in (None, 0, 1, "false"):
+            malformed = json.loads(absent_encoded)
+            malformed["steps"][0]["present"] = invalid_present
+            with self.subTest(present=invalid_present):
+                with self.assertRaises(WorkflowDefinitionError):
+                    BrowserWorkflow.from_json(self.encode_payload(malformed), tab_id=92)
+
+        other_kind = self.workflow().to_json(include_sensitive_text=True)
+        other_kind_payload = json.loads(other_kind)
+        other_kind_payload["steps"][0]["present"] = False
+        with self.assertRaises(WorkflowDefinitionError):
+            BrowserWorkflow.from_json(self.encode_payload(other_kind_payload), tab_id=91)
 
         malformed = json.loads(encoded)
         malformed["steps"][0]["poll_interval_ms"] = 24
@@ -2372,6 +2506,86 @@ class AsyncBrowserWorkflowTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(fake.snapshot_count, 2)
                     self.assertEqual(result.steps[0].match_count, 0)
                 elif scenario in {"ambiguous", "invalid_snapshot", "cancelled"}:
+                    self.assertEqual(fake.snapshot_count, 1)
+
+    async def test_async_wait_for_locator_can_wait_until_exact_match_disappears(self) -> None:
+        fake = FakeBrowserMCP()
+        fake.target_text = "ASYNC_WAIT_FOR_ABSENT_LABEL_SECRET"
+        fake.target_disappears_after_snapshot_count = 3
+        timeline = OperationTimeline()
+        runner, transport, clock = self.make_runner(fake, timeline=timeline)
+        runner.register(BrowserWorkflow(
+            "async_wait_for_absence", "safari", 52,
+            (WorkflowStep.wait_for_locator(
+                "wait", role="textbox", label="ASYNC_WAIT_FOR_ABSENT_LABEL_SECRET",
+                timeout_ms=200, poll_interval_ms=25, present=False,
+            ),),
+        ))
+
+        result = await runner.run("async_wait_for_absence")
+
+        self.assertEqual(result.state, "completed")
+        self.assertEqual(result.steps[0].state, "observed")
+        self.assertEqual(result.steps[0].match_count, 0)
+        self.assertEqual(fake.snapshot_count, 3)
+        self.assertEqual(clock.now, 0.05)
+        self.assertEqual(fake.action_calls, [])
+        self.assertEqual([name for name, _, _ in transport.calls], [
+            "mac_browser_snapshot", "mac_browser_snapshot", "mac_browser_snapshot",
+        ])
+        self.assertTrue(all(
+            event.call_kind == "snapshot" and event.step_kind == "wait_for_locator"
+            for event in timeline.replay()
+        ))
+        self.assertNotIn("ASYNC_WAIT_FOR_ABSENT_LABEL_SECRET", timeline.to_json())
+        self.assertNotIn("ASYNC_WAIT_FOR_ABSENT_LABEL_SECRET", json.dumps(result.as_dict()))
+
+    async def test_async_wait_for_locator_absence_timeout_ambiguity_invalid_snapshot_and_cancel(self) -> None:
+        for scenario in ("timeout", "ambiguous", "invalid_snapshot", "cancelled"):
+            with self.subTest(scenario=scenario):
+                fake = FakeBrowserMCP()
+                fake.target_text = "ASYNC_WAIT_FOR_ABSENT_LABEL_SECRET"
+                if scenario == "ambiguous":
+                    fake.duplicate_target = True
+                elif scenario == "invalid_snapshot":
+                    fake.truncated_snapshot = True
+                timeline = OperationTimeline()
+                runner, _, _ = self.make_runner(fake, timeline=timeline)
+                runner.register(BrowserWorkflow(
+                    f"async_wait_absence_{scenario}", "firefox", 22,
+                    (WorkflowStep.wait_for_locator(
+                        "wait", role="textbox", label="ASYNC_WAIT_FOR_ABSENT_LABEL_SECRET",
+                        timeout_ms=50, poll_interval_ms=25, present=False,
+                    ),),
+                ))
+                cancelled = (lambda: fake.snapshot_count >= 1) if scenario == "cancelled" else None
+
+                result = await runner.run(f"async_wait_absence_{scenario}", cancelled=cancelled)
+
+                expected_reason = {
+                    "timeout": "condition_timeout",
+                    "ambiguous": "ambiguous",
+                    "invalid_snapshot": "snapshot_unavailable",
+                    "cancelled": "cancelled",
+                }[scenario]
+                self.assertEqual(result.stop_reason, expected_reason)
+                self.assertEqual(result.steps[0].state, {
+                    "timeout": "condition_timeout",
+                    "ambiguous": "ambiguous",
+                    "invalid_snapshot": "failed",
+                    "cancelled": "cancelled",
+                }[scenario])
+                self.assertEqual(fake.action_calls, [])
+                self.assertNotIn("ASYNC_WAIT_FOR_ABSENT_LABEL_SECRET", timeline.to_json())
+                self.assertNotIn("ASYNC_WAIT_FOR_ABSENT_LABEL_SECRET", json.dumps(result.as_dict()))
+                self.assertTrue(all(
+                    event.call_kind == "snapshot" and event.step_kind == "wait_for_locator"
+                    for event in timeline.replay()
+                ))
+                if scenario == "timeout":
+                    self.assertEqual(fake.snapshot_count, 2)
+                    self.assertEqual(result.steps[0].match_count, 1)
+                else:
                     self.assertEqual(fake.snapshot_count, 1)
 
 
