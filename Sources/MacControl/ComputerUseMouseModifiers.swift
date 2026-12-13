@@ -1,5 +1,10 @@
 import CoreGraphics
 
+struct ComputerUseMouseEventPlan: Equatable {
+    let type: CGEventType
+    let modifierFlags: CGEventFlags
+}
+
 enum ComputerUseMouseModifiers {
     static let supportedNames = ["cmd", "shift", "alt", "ctrl"]
 
@@ -19,5 +24,12 @@ enum ComputerUseMouseModifiers {
             }
         }
         return flags
+    }
+
+    static func rightClickEventPlan(modifierFlags: CGEventFlags) -> [ComputerUseMouseEventPlan] {
+        [
+            ComputerUseMouseEventPlan(type: .rightMouseDown, modifierFlags: modifierFlags),
+            ComputerUseMouseEventPlan(type: .rightMouseUp, modifierFlags: modifierFlags),
+        ]
     }
 }
