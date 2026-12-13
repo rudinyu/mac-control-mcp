@@ -380,6 +380,16 @@ App 停止回應時（例如忙碌或當掉），讀取會在那裡停止，不�
 
 如要另外執行輔助使用動作，可將 `target_ref` 和同一個 `app` 傳給 `mac_ax_action`；該呼叫會獨立確認 ref 是否仍有效且支援指定動作。省略 `open_submenus` 與 `press_target`，或兩者都設為 `false` 時，`mac_menu_resolve` 維持唯讀。
 
+本機可選擇執行合成 AppKit/Accessibility 選單 fixture；CI 預設只編譯 fixture 並略過桌面執行。`scripts/ci.sh` 編譯後，可用以下命令明確啟用：
+
+```sh
+MACCONTROL_RUN_MENU_PATH_AX_INTEGRATION=1 python3 -B tests/test_menu_path_ax_integration.py .build/menu-path-ax-integration
+```
+
+fixture binary 必須已具備自己的 Accessibility trust（`AXIsProcessTrusted()` 為 true）。未授權時 runner 會報告 SKIP；不會跳出權限提示或修改任何設定。fixture 只啟動無視窗的合成 AppKit child，並驗證前景 App 未變。
+
+已知限制：目前 host 在 fixture 主程序已退出而只剩子程序時，可能拒絕查詢或傳送訊號到該孤立 process group。runner 會回報 `cleanup unverified`，不會宣稱子程序已清理；測試子程序會在約 0.3 秒後自行退出。主程序仍存活時的逾時清理測試已通過。
+
 ```json
 {"app": "com.apple.TextEdit", "path": ["File", "Export"]}
 {"app": "com.apple.TextEdit", "path": ["File", "Export", "PDF…"], "open_submenus": true}
