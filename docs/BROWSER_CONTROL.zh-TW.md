@@ -37,7 +37,7 @@ Safari app 與 app extension 共用 `group.tw.com.eaman.MacControlBrowser`。這
 {"browser":"chrome"}
 ```
 
-先呼叫 `mac_browser_tabs`，再把回傳的 `tab_id` 傳給 `mac_browser_snapshot`。快照最多回傳 100 個可見語意控制項與短標籤，並附上暫時性 ref。密碼欄位與所有表單值都不會回傳。分頁與快照網址會保留來源與路徑，但預設遮蔽查詢字串與片段。refs 儲存在擴充功能隔離的 JavaScript 世界；每次建立新快照都會使前一份快照的 refs 失效。執行動作前，擴充功能會確認目標仍連接於頁面且可見，角色、標籤、無障礙名稱、類型與啟用狀態皆未變，並再次確認目標適用於要求的動作。頁面變更後請重新取得快照。
+先呼叫 `mac_browser_tabs`，再把回傳的 `tab_id` 傳給 `mac_browser_snapshot`。快照最多回傳 100 個可見語意控制項與短標籤，並附上暫時性 ref。密碼欄位與所有表單值都不會回傳。明確標記為 `contenteditable="true"` 或 `contenteditable="plaintext-only"` 的頂層編輯區，只有提供外部 `aria-label` 或 `title` 才會以 textbox 列出；快照標籤和 ref fingerprint 不會讀取編輯區草稿文字。分頁與快照網址會保留來源與路徑，但預設遮蔽查詢字串與片段。refs 儲存在擴充功能隔離的 JavaScript 世界；每次建立新快照都會使前一份快照的 refs 失效。執行動作前，擴充功能會確認目標仍連接於頁面且可見，角色、標籤、無障礙名稱、類型與啟用狀態皆未變，並再次確認目標適用於要求的動作。頁面變更後請重新取得快照。
 
 正文讀取預設關閉。只有在呼叫 `mac_browser_snapshot` 時明確設定 `include_content: true`，才會多回傳 `content`；其中固定欄位為 `type` 與 `text`，類型為 `heading`、`paragraph`、`list_item` 或 `table_cell`。每次最多 40 筆、每筆最多 400 字，正文總長最多 6,000 字，候選節點最多檢查 500 個；`content_truncated` 表示其中一項上限截斷了結果。每個文字節點最多掃描 8,192 個 UTF-16 code units，每次請求共用的掃描上限為 50,000 個；祖先／可見性檢查每次最多 50,000 次；任一上限用盡會提早停止並標記 `truncated` 或 `content_truncated`。只讀取可見文字，並排除隱藏祖先、表單控制項及其子樹、`contenteditable`、`role=textbox/searchbox/combobox` 編輯區，以及 `role=spinbutton/slider/scrollbar/progressbar/meter` 數值元件及其子樹，還有 script、style、template。原生非密碼表單控制項仍保留自己的標籤與 ref，但不讀取欄位值。若掃描預算不足以穩定驗證某項標籤，快照會停止列舉並標記 `truncated`，確保回傳的每個控制項都有可操作 ref。背景端會在讀取前後核對網站授權、來源與文件識別；文件或授權不一致時會丟棄正文並要求重新取得快照。未設定 `include_content` 的舊呼叫仍只回傳原本的語意項目。
 
@@ -45,7 +45,7 @@ Safari app 與 app extension 共用 `group.tw.com.eaman.MacControlBrowser`。這
 
 可見度檢查會保守略過任何計算樣式中 `clip` 或 `clip-path` 非預設值的正文元素與祖先。正文與控制標籤的目標矩形必須完整位於 window viewport（`innerWidth` × `innerHeight`）內；完全在 viewport 外、部分越界，或 viewport 尺寸未知／為零時都會略過，也不回傳該控制項的 aria-label、title、placeholder 或 alt。視窗外的 link 仍可能以空標籤附 ref，供 `scroll_into_view` 使用。正文節點自身若有 `overflow-x` 或 `overflow-y` 設為 `auto`、`clip`、`hidden`、`overlay` 或 `scroll`，也會略過；祖先的 overflow 裁切框則必須完整包含節點矩形，部分或完全越界的節點都會略過。文字節點若其直接父元素的計算文字色彩 alpha 為 0，也會略過；這項檢查只看文字節點的直接父元素，讓自行設定不透明文字色彩的子元素仍可讀取。這是 DOM 矩形與文字色彩檢查，不會完整模擬 CSS mask、轉換後的非矩形繪製或其他元素遮擋，因此不代表像素級可見度。
 
-`mac_browser_action` 支援 `click`、`fill_text`、`check`、`uncheck`、`select_option` 與 `scroll_into_view`。不接受 JavaScript 或 CSS selector。`fill_text` 會拒絕密碼欄位與非文字輸入欄位，不會回傳欄位內容，並回報輸入文字是否與讀回結果相符。點擊可能送出表單或觸發其他頁面操作；重大操作前請先詢問使用者。
+`mac_browser_action` 支援 `click`、`fill_text`、`check`、`uncheck`、`select_option` 與 `scroll_into_view`。不接受 JavaScript 或 CSS selector。`fill_text` 可填入既有非密碼文字欄位，或上述有外部名稱的頂層 contenteditable 編輯區；編輯區用純文字取代原內容並觸發 `input`／`change` 事件，不保留原有 markup。停用、`aria-disabled="true"`、`aria-readonly="true"`、不支援的編輯區值或過期 ref 都會拒絕操作。回應只含派送及布林驗證狀態，不回傳欄位或草稿內容。點擊可能送出表單或觸發其他頁面操作；重大操作前請先詢問使用者。
 
 `mac_browser_navigate` 會依 `browser` 和 `tab_id` 導覽一個已存在的分頁，不會建立新分頁，也不會讀取頁面內容。導覽前，目前頁面與目的地來源都必須已在擴充功能中授權；工具不會要求或授予權限。網址必須是沒有帳號／密碼、最多 4,096 個 Unicode 字元的絕對 HTTP 或 HTTPS URL。導覽可能替換頁面及未儲存狀態。回傳網址會移除查詢字串和片段。`delivered: true` 只表示瀏覽器接受 `tabs.update` 呼叫；不會檢查頁面是否載入，因此 `verified` 一律為 false。若 `outcome_unknown` 為 true，先檢查目前分頁或重新取得快照，再決定是否重試。依 MCP 取消語意，送出後取消呼叫不會收到工具結果，因此重試前仍須先檢查分頁。後續快照會重新檢查轉址後頁面的網站授權，未授權來源不會回傳 DOM。
 
