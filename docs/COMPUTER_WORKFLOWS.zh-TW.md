@@ -1,6 +1,6 @@
 # 本機瀏覽器工作流程 runner
 
-`clients/maccontrol_browser_workflow.py` 提供標準函式庫 Python runner，讓呼叫端在同一個已初始化的 MCP session 中重用具名瀏覽器流程。runner 不建立 MCP session、不呼叫模型 API，也不包含 provider SDK 或模型迴圈。呼叫端注入現有的 tools/call transport；每次 `mac_browser_snapshot` 或 `mac_browser_action` 都是獨立、依序的工具呼叫。
+`clients/maccontrol_browser_workflow.py` 提供標準函式庫 Python runner，讓呼叫端在同一個已初始化的 MCP session 中重用具名瀏覽器流程。runner 不建立 MCP session、不呼叫模型 API，也不包含 provider SDK 或模型迴圈。呼叫端注入現有的同步或非同步 tools/call transport；每次 `mac_browser_snapshot` 或 `mac_browser_action` 都是獨立、依序的工具呼叫。
 
 ## 定義與執行
 
@@ -33,6 +33,36 @@ result = runner.run("synthetic_form", timeout_ms=30000)
 report = result.as_dict()
 ```
 
+若呼叫端使用 async MCP transport，可改用 `AsyncBrowserWorkflowRunner`；註冊的 `BrowserWorkflow` 與步驟定義相同，執行時需 await：
+
+```python
+from clients.maccontrol_browser_workflow import (
+    AsyncBrowserWorkflowRunner,
+    BrowserWorkflow,
+    WorkflowStep,
+)
+from clients.maccontrol_operation_timeline import OperationTimeline
+
+timeline = OperationTimeline()  # 選用
+runner = AsyncBrowserWorkflowRunner(existing_async_mcp_tools_call, timeline=timeline)
+workflow = BrowserWorkflow(
+    name="synthetic_form",
+    browser="chrome",
+    tab_id=17,
+    steps=(
+        WorkflowStep.locate("locate", role="textbox", label="Search"),
+        WorkflowStep.act("fill", role="textbox", label="Search",
+                          action="fill_text", text="example query"),
+        WorkflowStep.wait_for_text("wait", expected_text="Saved"),
+        WorkflowStep.readback_text("readback", expected_text="Saved"),
+    ),
+)
+runner.register(workflow)
+result = await runner.run("synthetic_form", timeout_ms=30000)
+```
+
+兩種 runner 都由呼叫端持有 MCP session 與 transport。async runner 每次只 await 一次已派送的工具呼叫；`wait_for_text` 會依輪詢間隔發出多次獨立的唯讀 snapshot。
+
 每個 step ID 只能是簡短識別字，且在同一流程中不可重複。runner 先驗證整份定義，再開始呼叫工具；每個流程最多 32 步，總逾時最多 120 秒，每個 step 最多 30 秒。等待輪詢間隔為 25–1000 毫秒。
 
 `locate` 與 `action` 的 `label` 會和最新 `mac_browser_snapshot` 項目的 `text` 完全相等比對，並同時比對 `role`。零個或多個命中都停止流程；只有唯一命中才會繼續。若控制項清單有 `truncated:true`、項目格式不完整，或 browser/tab 身分不符，runner 無法證明唯一性時會拒絕操作。每次 mutation 前 runner 都重新取得 snapshot，再以該次 snapshot 的 ref 呼叫一個 `mac_browser_action`。舊 ref 不會沿用。
@@ -43,13 +73,13 @@ report = result.as_dict()
 
 runner 回傳每個 step 的最後狀態，以及 `last_confirmed_step_id`。頂層 `state: "completed"` 只表示定義中的步驟都已執行完；若最後一步是 mutation，step 仍可能是 `dispatched_unverified`，且不會更新 `last_confirmed_step_id`。這不代表頁面效果已確認。結果只保留流程／step 識別字、狀態、命中數、可用時的 `delivered`／`verified` 布林值和 `observed`；不包含 locator label、填入值、頁面文字、網址或原始錯誤訊息。`dispatched_unverified` 表示工具確認已送出，但沒有確認頁面效果。
 
-取消、逾時、bridge／owner 不可用、snapshot 無效、ref 過期、零命中或多重命中都會停止流程。`run(..., cancelled=...)` 接受呼叫端的取消檢查函式，runner 在工具呼叫前後與 polling 間隔檢查；同步 transport 本身必須遵守收到的 `timeout`，取消不會中斷正在執行的 transport。動作呼叫開始後若 transport timeout、回覆格式錯誤、`delivered:null` 或 `outcome_unknown:true`，該 step 標為 `outcome_unknown`；runner 絕不重送。先用新的 snapshot 檢查頁面，再由 caller 決定後續步驟。取消若發生於 mutation dispatch 後，MCP server 也可能抑制結果；此時 caller 應先重新觀察，不能盲目重試。
+取消、逾時、bridge／owner 不可用、snapshot 無效、ref 過期、零命中或多重命中都會停止流程。`run(..., cancelled=...)` 接受呼叫端的取消檢查函式，runner 在工具呼叫前後與 polling 間隔檢查；同步 transport 本身必須遵守收到的 `timeout`。async transport 也必須自行遵守每次收到的 `timeout`，配合 task cancellation 並傳出 `CancelledError`；runner 無法強制終止忽略期限或取消的 transport。async runner 也接受相同的取消檢查函式；若呼叫端取消正在等待的 task，runner 會記錄 in-flight transport 的中斷並原樣傳出 `CancelledError`，不會派送下一步。動作呼叫開始後若 transport timeout、回覆格式錯誤、`delivered:null` 或 `outcome_unknown:true`，該 step 標為 `outcome_unknown`；runner 絕不重送。先用新的 snapshot 檢查頁面，再由 caller 決定後續步驟。取消若發生於 mutation dispatch 後，MCP server 也可能抑制結果；此時 caller 應先重新觀察，不能盲目重試。
 
 ## 範圍
 
-選用的 `OperationTimeline` 只記錄每次 browser transport 呼叫的固定 `browser_dom` 路徑、snapshot/action 類型、固定 step/action enum、耗時，以及 transport `transport_returned`／`transport_raised` 狀態。這些狀態只描述本機 transport 的呼叫結果，不代表 action 已送達或頁面效果已驗證；workflow 的 `outcome_unknown` 仍維持未知。紀錄不含 workflow 名稱、step ID、locator role/label、輸入或預期文字、頁面內容、URL/origin、browser/tab ID、ref、截圖、圖片、OCR 或錯誤字串。
+選用的 `OperationTimeline` 只記錄每次 browser transport 呼叫的固定 `browser_dom` 路徑、snapshot/action 類型、固定 step/action enum、耗時，以及 transport `transport_returned`／`transport_raised` 狀態。只有 transport 拋錯時才加上固定 `failure_kind`：`timeout`、`transport_error` 或 `interrupted`；MCP 回傳 `isError` 仍是 `transport_returned`。這些狀態只描述本機 transport 的呼叫結果，不代表 action 已送達或頁面效果已驗證；workflow 的 `outcome_unknown` 仍維持未知。紀錄不含 workflow 名稱、step ID、locator role/label、輸入或預期文字、頁面內容、URL/origin、browser/tab ID、ref、截圖、圖片、OCR 或錯誤字串。
 
-`OperationTimeline` 預設不建立；明確傳給 runner 才會在記憶體內記錄，最多 256 筆。`to_json()` 回傳 schema version 1 的 deterministic JSON 字串，輸出最多 64 KiB；它不寫檔。`from_json()` 對重複欄位、未知欄位、錯誤 enum/type、超量事件或超量 JSON fail closed。`replay()` 只逐筆讀取已消毒的不可變事件，不接受或呼叫 transport，也不連線瀏覽器或送出輸入；`clear()` 只清除此物件的記憶體內容。達到紀錄上限或紀錄器發生錯誤時，runner 仍照原有流程執行，不改變呼叫順序、停止條件或重試行為。
+`OperationTimeline` 預設不建立；明確傳給 runner 才會在記憶體內記錄，最多 256 筆。新時間軸的 `to_json()` 輸出 schema version 2 deterministic JSON，輸出最多 64 KiB；未修改的舊 v1 timeline 匯入再匯出仍保留 v1。它不寫檔。`from_json()` 對重複欄位、未知欄位、錯誤 enum/type、超量事件或超量 JSON fail closed。`replay()` 只逐筆讀取已消毒的不可變事件，不接受或呼叫 transport，也不連線瀏覽器或送出輸入；`clear()` 只清除此物件的記憶體內容。達到紀錄上限或紀錄器發生錯誤時，runner 仍照原有流程執行，不改變呼叫順序、停止條件或重試行為。
 
 ```python
 exported = timeline.to_json()  # 呼叫端可自行決定是否保留這個字串
