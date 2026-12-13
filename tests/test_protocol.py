@@ -136,7 +136,7 @@ class MCPProtocolTests(unittest.TestCase):
             {tool["name"] for tool in listed},
             {
                 "mac_status", "mac_diagnostics", "mac_curtain_status", "mac_curtain_enable", "mac_list_apps", "mac_launch_app", "mac_screenshot", "mac_screenshot_markup", "mac_request_screen_recording", "mac_ui_tree", "mac_menu_resolve", "mac_prepare_web_accessibility", "mac_ax_action", "mac_ax_select_text", "mac_find", "mac_wait", "mac_window", "mac_record_start",
-                "mac_record_status", "mac_record_stop", "mac_mouse", "mac_scroll", "mac_type_text", "mac_paste_file", "mac_key",
+                "mac_record_status", "mac_record_stop", "mac_mouse", "mac_scroll", "mac_type_text", "mac_paste_file", "mac_paste_clipboard", "mac_key",
                 "mac_computer_use",
                 "mac_browser_tabs", "mac_browser_snapshot", "mac_browser_action",
             },
@@ -772,6 +772,47 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertIn("### `mac_paste_file`", traditional_chinese)
         self.assertIn("newer clipboard contents are left untouched", english)
         self.assertIn("較新的剪貼簿內容會保留", traditional_chinese)
+
+    def test_mac_paste_clipboard_schema_and_offline_source_guards(self):
+        self.require_compatible_curtain_owner("local clipboard source transfer contract")
+        listed = {item["name"]: item for item in self.request("tools/list")["result"]["tools"]}
+        tool = listed["mac_paste_clipboard"]
+        schema = tool["inputSchema"]
+        self.assertEqual(schema["required"], ["format", "app", "background", "screenshot_id"])
+        self.assertFalse(schema["additionalProperties"])
+        properties = schema["properties"]
+        self.assertEqual(set(properties), {"format", "app", "background", "screenshot_id", "field"})
+        self.assertEqual(properties["format"]["type"], "string")
+        self.assertEqual(properties["format"]["enum"], ["png", "rtf"])
+        self.assertEqual(properties["background"]["enum"], [True])
+        self.assertIn("fresh MacControl screenshot token", properties["screenshot_id"]["description"])
+        self.assertIn("selected type", tool["description"])
+        self.assertIn("exactly one item", tool["description"])
+        self.assertIn("never returned", tool["description"])
+        self.assertFalse(tool["annotations"]["readOnlyHint"])
+        self.assertTrue(tool["annotations"]["destructiveHint"])
+        output = tool["outputSchema"]["properties"]
+        for name in ("format", "bytes", "event_posted", "delivered", "verified",
+                     "clipboard_restored", "clipboard_change_preserved"):
+            self.assertIn(name, output)
+        self.assertEqual(output["format"]["enum"], ["png", "rtf"])
+
+        for arguments in (
+            {"app": "TextEdit", "background": True, "screenshot_id": "malformed"},
+            {"format": "pdf", "app": "TextEdit", "background": True, "screenshot_id": "malformed"},
+        ):
+            response = self.request("tools/call", {"name": "mac_paste_clipboard", "arguments": arguments})["result"]
+            self.assertTrue(response["isError"])
+            error = json.loads(response["content"][0]["text"])["error"]
+            self.assertEqual(error["code"], "INVALID_ARGS")
+            self.assertFalse(error["delivered"])
+            self.assertNotIn("event_posted", error)
+
+        no_screenshot = self.error_details("mac_paste_clipboard", {
+            "format": "png", "app": "TextEdit", "background": True,
+        })
+        self.assertEqual(no_screenshot["code"], "STALE_SCREENSHOT")
+        self.assertFalse(no_screenshot["delivered"])
 
     def test_29_computer_use_wait_region_expected_text_is_optional_local_and_bounded(self):
         self.require_compatible_curtain_owner("computer-use region stability validation")
