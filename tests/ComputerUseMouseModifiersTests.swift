@@ -27,6 +27,15 @@ struct ComputerUseMouseModifiersTests {
         precondition(ComputerUseMouseModifiers.flags(for: ["Shift"]) == nil,
                      "modifier names are exact and case-sensitive")
 
+        let rightClickPlan = ComputerUseMouseModifiers.rightClickEventPlan(modifierFlags: combined!)
+        precondition(rightClickPlan.map(\.type) == [.rightMouseDown, .rightMouseUp],
+                     "right click must retain one down followed by one up")
+        precondition(rightClickPlan.allSatisfy { $0.modifierFlags == combined },
+                     "right mouse down and up must carry the same combined modifier flags")
+        let unmodifiedRightClick = ComputerUseMouseModifiers.rightClickEventPlan(modifierFlags: [])
+        precondition(unmodifiedRightClick.allSatisfy { $0.modifierFlags == [] },
+                     "omitted right-click modifiers must preserve empty event flags")
+
         print("Computer-use mouse modifier flag tests passed")
     }
 }

@@ -605,6 +605,30 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertIn("every interpolated drag event", description)
         self.assertIn("best-effort abort release", description)
 
+    def test_32_computer_use_right_click_modifiers_are_declared_in_contract(self):
+        self.require_compatible_curtain_owner("computer-use right-click modifier schema")
+        tool = {item["name"]: item for item in self.request("tools/list")["result"]["tools"]}["mac_computer_use"]
+        properties = tool["inputSchema"]["properties"]
+        self.assertIn("right_click", properties["action"]["enum"])
+        modifiers = properties["modifiers"]
+        self.assertTrue(modifiers["uniqueItems"])
+        self.assertEqual(modifiers["items"]["enum"], ["cmd", "shift", "alt", "ctrl"])
+        description = modifiers["description"]
+        self.assertIn("For click, double_click, or right_click", description)
+        self.assertIn("mouse down and mouse up", description)
+        self.assertIn("only supports click or double_click", description)
+        self.assertNotIn("right_click", properties["method"]["description"])
+
+        docs_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs")
+        with open(os.path.join(docs_dir, "USAGE.md"), encoding="utf-8") as usage:
+            english = usage.read()
+        with open(os.path.join(docs_dir, "USAGE.zh-TW.md"), encoding="utf-8") as usage:
+            traditional_chinese = usage.read()
+        self.assertIn("`right_click` also accepts this list", english)
+        self.assertIn("`right_click` 也接受這份清單", traditional_chinese)
+        self.assertIn('"action":"right_click"', english)
+        self.assertIn('"action":"right_click"', traditional_chinese)
+
     def test_29_computer_use_wait_region_expected_text_is_optional_local_and_bounded(self):
         self.require_compatible_curtain_owner("computer-use region stability validation")
         tool = {item["name"]: item for item in self.request("tools/list")["result"]["tools"]}["mac_computer_use"]
