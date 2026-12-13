@@ -71,6 +71,10 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/tests/ComputerUseMouseModifiersTests.swift" \
   -o "$project_dir/.build/computer-use-mouse-modifier-tests"
 swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/Sources/MacControl/ComputerUseDragPath.swift" \
+  "$project_dir/tests/ComputerUseDragPathTests.swift" \
+  -o "$project_dir/.build/computer-use-drag-path-tests"
+swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/MacControl/Failure.swift" "$project_dir/Sources/Shared/JSON.swift" \
   "$project_dir/Sources/Shared/Cancellation.swift" \
   "$project_dir/Sources/MacControl/ComputerUsePostActionWait.swift" \
@@ -147,6 +151,7 @@ swiftc -module-cache-path "$cache" -parse-as-library \
 "$project_dir/.build/capability-diagnostics-tests"
 "$project_dir/.build/computer-use-sky-click-policy-tests"
 "$project_dir/.build/computer-use-mouse-modifier-tests"
+"$project_dir/.build/computer-use-drag-path-tests"
 "$project_dir/.build/computer-use-post-action-wait-tests"
 "$project_dir/.build/visual-stability-tests"
 "$project_dir/.build/visual-region-pixel-adapter-tests"

@@ -82,6 +82,12 @@ Chrome、Firefox 和 Safari 的網頁操作方式，請參閱[瀏覽器 DOM 控�
 
 截圖綁定的 `click` 和 `double_click` 可傳入 `modifiers`，內容為 `cmd`、`shift`、`alt`、`ctrl` 中不重複的項目。背景視窗編號路徑和可見桌面路徑都會在事件序列的每個 mouse-down 與 mouse-up 上套用相同旗標。其他動作不接受滑鼠修飾鍵。`method: "sky_click"` 不支援修飾鍵；若 `modifiers` 非空，會在送出前拒絕。原有的一次性截圖 ID 與事件僅代表已送出的證據規則不變。
 
+`drag` 沿用既有的 `x`、`y`、`to_x`、`to_y` 起終點，也可選擇傳入 `path`，包含 1–32 個依序排列的中間 `{ "x": 數字, "y": 數字 }` 點，座標使用最新確切截圖的像素。每個路點都必須在該影像內；格式錯誤、空陣列、超過上限、非有限值或越界的路徑會在送出任何事件前拒絕。伺服器只按下一次滑鼠，按住時經過每個路點與終點，最後放開一次。省略 `path` 時保留原本的直線拖曳。若按下事件送出後檢查失敗，MacControl 會盡力放開並回報結果未知；已消耗的截圖 ID 不可重用。請重新截圖並檢查狀態，再決定下一步。
+
+```json
+{"app":"TextEdit","action":"drag","screenshot_id":"mac_computer_use回傳的新ID","x":40,"y":40,"to_x":180,"to_y":100,"path":[{"x":90,"y":40},{"x":120,"y":70}]}
+```
+
 ```json
 {"app":"TextEdit","action":"click","screenshot_id":"mac_computer_use回傳的新ID","x":120,"y":80,"method":"sky_click","background":true}
 ```
