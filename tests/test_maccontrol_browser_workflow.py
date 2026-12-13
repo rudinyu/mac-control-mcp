@@ -82,6 +82,7 @@ class FakeBrowserMCP:
         self.action_calls: list[dict[str, Any]] = []
         self.snapshot_count = 0
         self.error_next_snapshot = False
+        self.raise_next_snapshot: BaseException | None = None
         self.filled_value: str | None = None
         self.duplicate_target = False
         self.snapshot_browser: str | None = None
@@ -123,6 +124,9 @@ class FakeBrowserMCP:
         self.calls.append((tool, arguments, timeout))
         if tool == "mac_browser_snapshot":
             self.snapshot_count += 1
+            if self.raise_next_snapshot is not None:
+                error, self.raise_next_snapshot = self.raise_next_snapshot, None
+                raise error
             if self.error_next_snapshot:
                 self.error_next_snapshot = False
                 return {"isError": True, "content": [{"text": "SYNTHETIC_MCP_ERROR"}]}
@@ -322,6 +326,168 @@ class BrowserWorkflowTests(unittest.TestCase):
         self.assertEqual(report["steps"][0]["state"], "dispatched_unverified")
         self.assertIsNone(report["last_confirmed_step_id"])
         self.assertIs(report["steps"][0]["verified"], False)
+
+    def test_action_zero_match_still_stops_when_skip_if_missing_is_default(self) -> None:
+        fake = FakeBrowserMCP()
+        fake.target_appears_after_snapshot_count = 99
+        runner = self.make_runner(fake)
+        runner.register(BrowserWorkflow(
+            "default_action_missing", "chrome", 17,
+            (WorkflowStep.act("act", role="textbox", label="Search", action="click"),),
+        ))
+
+        result = runner.run("default_action_missing")
+
+        self.assertEqual(result.stop_reason, "not_found")
+        self.assertEqual(result.steps[0].state, "not_found")
+        self.assertEqual(result.steps[0].match_count, 0)
+        self.assertEqual(fake.action_calls, [])
+
+    def test_action_skip_if_missing_skips_without_dispatch_and_continues(self) -> None:
+        fake = FakeBrowserMCP()
+        fake.target_text = "ACTION_SKIP_LABEL_SENTINEL"
+        fake.target_appears_after_snapshot_count = 99
+        timeline = OperationTimeline()
+        runner = self.make_runner(fake, timeline=timeline)
+        runner.register(BrowserWorkflow(
+            "skip_missing_action", "chrome", 17,
+            (
+                WorkflowStep.act(
+                    "conditional", role="textbox", label="ACTION_SKIP_LABEL_SENTINEL",
+                    action="click", skip_if_missing=True,
+                ),
+                WorkflowStep.wait_for_locator(
+                    "confirm_absent", role="textbox", label="ACTION_SKIP_LABEL_SENTINEL",
+                    present=False,
+                ),
+            ),
+        ))
+
+        result = runner.run("skip_missing_action")
+
+        self.assertEqual(result.state, "completed")
+        self.assertEqual([step.state for step in result.steps], ["skipped", "observed"])
+        self.assertEqual([step.match_count for step in result.steps], [0, 0])
+        self.assertEqual(fake.action_calls, [])
+        self.assertEqual([name for name, _, _ in fake.calls], [
+            "mac_browser_snapshot", "mac_browser_snapshot",
+        ])
+        self.assertEqual([event.step_kind for event in timeline.replay()], [
+            "action", "wait_for_locator",
+        ])
+        self.assertNotIn("ACTION_SKIP_LABEL_SENTINEL", timeline.to_json())
+        self.assertNotIn("ACTION_SKIP_LABEL_SENTINEL", json.dumps(result.as_dict(), sort_keys=True))
+
+    def test_action_skip_if_missing_dispatches_once_for_one_fresh_match(self) -> None:
+        fake = FakeBrowserMCP()
+        fake.target_text = "ACTION_SKIP_MATCH_LABEL_SENTINEL"
+        timeline = OperationTimeline()
+        runner = self.make_runner(fake, timeline=timeline)
+        runner.register(BrowserWorkflow(
+            "conditional_action_match", "safari", 29,
+            (WorkflowStep.act(
+                "conditional", role="textbox", label="ACTION_SKIP_MATCH_LABEL_SENTINEL",
+                action="click", skip_if_missing=True,
+            ),),
+        ))
+
+        result = runner.run("conditional_action_match")
+
+        self.assertEqual(result.steps[0].state, "dispatched_unverified")
+        self.assertEqual(result.steps[0].match_count, 1)
+        self.assertEqual(len(fake.action_calls), 1)
+        self.assertEqual(fake.action_calls[0]["ref"], fake.snapshot_refs[0])
+        self.assertEqual([name for name, _, _ in fake.calls], [
+            "mac_browser_snapshot", "mac_browser_action",
+        ])
+        self.assertNotIn("ACTION_SKIP_MATCH_LABEL_SENTINEL", timeline.to_json())
+        self.assertNotIn("ACTION_SKIP_MATCH_LABEL_SENTINEL", json.dumps(result.as_dict(), sort_keys=True))
+
+    def test_action_skip_if_missing_fails_closed_for_ambiguity_invalid_snapshot_cancel_and_errors(self) -> None:
+        scenarios = ("ambiguous", "truncated", "malformed", "mismatched", "mcp_error", "timeout", "transport_error", "cancelled")
+        for scenario in scenarios:
+            with self.subTest(scenario=scenario):
+                fake = FakeBrowserMCP()
+                fake.target_text = "ACTION_SKIP_FAILURE_LABEL_SENTINEL"
+                if scenario == "ambiguous":
+                    fake.duplicate_target = True
+                elif scenario == "truncated":
+                    fake.truncated_snapshot = True
+                elif scenario == "malformed":
+                    fake.malformed_item = True
+                elif scenario == "mismatched":
+                    fake.snapshot_browser = "firefox"
+                elif scenario == "mcp_error":
+                    fake.error_next_snapshot = True
+                elif scenario == "timeout":
+                    fake.raise_next_snapshot = TimeoutError("ACTION_SKIP_TIMEOUT_SENTINEL")
+                elif scenario == "transport_error":
+                    fake.raise_next_snapshot = RuntimeError("ACTION_SKIP_TRANSPORT_ERROR_SENTINEL")
+                timeline = OperationTimeline()
+                runner = self.make_runner(fake, timeline=timeline)
+                runner.register(BrowserWorkflow(
+                    f"skip_failure_{scenario}", "chrome", 17,
+                    (WorkflowStep.act(
+                        "conditional", role="textbox", label="ACTION_SKIP_FAILURE_LABEL_SENTINEL",
+                        action="click", skip_if_missing=True,
+                    ),),
+                ))
+                cancelled = (lambda: fake.snapshot_count >= 1) if scenario == "cancelled" else None
+
+                result = runner.run(f"skip_failure_{scenario}", cancelled=cancelled)
+
+                expected_reason = {
+                    "ambiguous": "ambiguous",
+                    "truncated": "snapshot_unavailable",
+                    "malformed": "snapshot_unavailable",
+                    "mismatched": "snapshot_unavailable",
+                    "mcp_error": "snapshot_unavailable",
+                    "timeout": "timeout",
+                    "transport_error": "transport_error",
+                    "cancelled": "cancelled",
+                }[scenario]
+                expected_state = {
+                    "ambiguous": "ambiguous",
+                    "truncated": "failed",
+                    "malformed": "failed",
+                    "mismatched": "failed",
+                    "mcp_error": "failed",
+                    "timeout": "timed_out",
+                    "transport_error": "failed",
+                    "cancelled": "cancelled",
+                }[scenario]
+                self.assertEqual(result.stop_reason, expected_reason)
+                self.assertEqual(result.steps[0].state, expected_state)
+                self.assertEqual(fake.action_calls, [])
+                self.assertEqual(len(fake.calls), 1)
+                self.assertEqual(fake.calls[0][0], "mac_browser_snapshot")
+                self.assertNotIn("ACTION_SKIP_FAILURE_LABEL_SENTINEL", timeline.to_json())
+                self.assertNotIn("ACTION_SKIP_TIMEOUT_SENTINEL", timeline.to_json())
+                self.assertNotIn("ACTION_SKIP_TRANSPORT_ERROR_SENTINEL", timeline.to_json())
+                self.assertNotIn("ACTION_SKIP_FAILURE_LABEL_SENTINEL", json.dumps(result.as_dict(), sort_keys=True))
+
+    def test_skip_if_missing_requires_exact_bool_and_only_applies_to_action(self) -> None:
+        fake = FakeBrowserMCP()
+        runner = self.make_runner(fake)
+        for value in (None, 0, 1, "true"):
+            with self.subTest(value=value):
+                with self.assertRaises(WorkflowDefinitionError):
+                    runner.register(BrowserWorkflow(
+                        f"invalid_skip_{type(value).__name__}", "chrome", 17,
+                        (WorkflowStep.act(
+                            "conditional", role="textbox", label="Search", action="click",
+                            skip_if_missing=value,
+                        ),),
+                    ))
+        with self.assertRaises(WorkflowDefinitionError):
+            runner.register(BrowserWorkflow(
+                "skip_on_locate", "chrome", 17,
+                (WorkflowStep(
+                    step_id="locate", kind="locate", locator=Locator("button", "Search"),
+                    skip_if_missing=True,
+                ),),
+            ))
+        self.assertEqual(fake.calls, [])
 
     def test_ambiguous_exact_role_and_label_never_dispatches(self) -> None:
         fake = FakeBrowserMCP()
@@ -1371,6 +1537,64 @@ class BrowserWorkflowSerializationTests(unittest.TestCase):
         with self.assertRaises(WorkflowDefinitionError):
             BrowserWorkflow.from_json(self.encode_payload(malformed), tab_id=91)
 
+    def test_action_skip_if_missing_json_is_strict_backward_compatible_and_private(self) -> None:
+        skip_workflow = BrowserWorkflow(
+            "json_conditional_action", "chrome", 23,
+            (WorkflowStep.act(
+                "conditional", role="button", label="SKIP_JSON_LABEL_SECRET",
+                action="click", skip_if_missing=True,
+            ),),
+        )
+        with self.assertRaises(WorkflowDefinitionError) as caught:
+            skip_workflow.to_json()
+        self.assertNotIn("SKIP_JSON_LABEL_SECRET", str(caught.exception))
+
+        encoded = skip_workflow.to_json(include_sensitive_text=True)
+        payload = json.loads(encoded)
+        self.assertIs(payload["steps"][0]["skip_if_missing"], True)
+        restored = BrowserWorkflow.from_json(encoded, tab_id=91)
+        self.assertIs(restored.steps[0].skip_if_missing, True)
+        self.assertEqual(restored.to_json(include_sensitive_text=True), encoded)
+
+        default_workflow = BrowserWorkflow(
+            "json_default_action", "chrome", 23,
+            (WorkflowStep.act(
+                "conditional", role="button", label="SKIP_JSON_LABEL_SECRET", action="click",
+            ),),
+        )
+        default_encoded = default_workflow.to_json(include_sensitive_text=True)
+        default_payload = json.loads(default_encoded)
+        self.assertNotIn("skip_if_missing", default_payload["steps"][0])
+        legacy_restored = BrowserWorkflow.from_json(default_encoded, tab_id=92)
+        self.assertIs(legacy_restored.steps[0].skip_if_missing, False)
+        self.assertEqual(legacy_restored.to_json(include_sensitive_text=True), default_encoded)
+
+        explicit_false = json.loads(default_encoded)
+        explicit_false["steps"][0]["skip_if_missing"] = False
+        explicit_false_encoded = self.encode_payload(explicit_false)
+        explicit_false_restored = BrowserWorkflow.from_json(explicit_false_encoded, tab_id=93)
+        self.assertIs(explicit_false_restored.steps[0].skip_if_missing, False)
+        self.assertEqual(explicit_false_restored.to_json(include_sensitive_text=True), default_encoded)
+
+        for invalid in (None, 0, 1, "true"):
+            malformed = json.loads(encoded)
+            malformed["steps"][0]["skip_if_missing"] = invalid
+            with self.subTest(skip_if_missing=invalid):
+                with self.assertRaises(WorkflowDefinitionError):
+                    BrowserWorkflow.from_json(self.encode_payload(malformed), tab_id=91)
+
+        other_kind = {
+            "schema": "maccontrol.browser-workflow", "version": 1,
+            "name": "json_locate", "browser": "chrome",
+            "steps": [{
+                "step_id": "locate", "kind": "locate", "timeout_ms": 500,
+                "locator": {"role": "button", "label": "SKIP_JSON_LABEL_SECRET"},
+                "skip_if_missing": True,
+            }],
+        }
+        with self.assertRaises(WorkflowDefinitionError):
+            BrowserWorkflow.from_json(self.encode_payload(other_kind), tab_id=91)
+
     @staticmethod
     def _content_step(kind: str) -> WorkflowStep:
         if kind == "wait_visible_text":
@@ -1808,6 +2032,189 @@ class AsyncBrowserWorkflowTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(all(event.operation_path == "browser_dom" for event in events))
         self.assertTrue(all(event.failure_kind is None for event in events))
+
+    async def test_async_action_skip_if_missing_skips_without_dispatch_and_continues(self) -> None:
+        fake = FakeBrowserMCP()
+        fake.target_text = "ASYNC_ACTION_SKIP_LABEL_SENTINEL"
+        fake.target_appears_after_snapshot_count = 99
+        timeline = OperationTimeline()
+        runner, transport, _ = self.make_runner(fake, timeline=timeline)
+        runner.register(BrowserWorkflow(
+            "async_skip_missing_action", "safari", 52,
+            (
+                WorkflowStep.act(
+                    "conditional", role="textbox", label="ASYNC_ACTION_SKIP_LABEL_SENTINEL",
+                    action="click", skip_if_missing=True,
+                ),
+                WorkflowStep.wait_for_locator(
+                    "confirm_absent", role="textbox", label="ASYNC_ACTION_SKIP_LABEL_SENTINEL",
+                    present=False,
+                ),
+            ),
+        ))
+
+        result = await runner.run("async_skip_missing_action")
+
+        self.assertEqual(result.state, "completed")
+        self.assertEqual([step.state for step in result.steps], ["skipped", "observed"])
+        self.assertEqual([step.match_count for step in result.steps], [0, 0])
+        self.assertEqual(fake.action_calls, [])
+        self.assertEqual([name for name, _, _ in transport.calls], [
+            "mac_browser_snapshot", "mac_browser_snapshot",
+        ])
+        self.assertEqual([event.step_kind for event in timeline.replay()], [
+            "action", "wait_for_locator",
+        ])
+        self.assertNotIn("ASYNC_ACTION_SKIP_LABEL_SENTINEL", timeline.to_json())
+        self.assertNotIn("ASYNC_ACTION_SKIP_LABEL_SENTINEL", json.dumps(result.as_dict(), sort_keys=True))
+
+    async def test_async_action_skip_if_missing_dispatches_once_for_one_fresh_match(self) -> None:
+        fake = FakeBrowserMCP()
+        fake.target_text = "ASYNC_ACTION_SKIP_MATCH_LABEL_SENTINEL"
+        timeline = OperationTimeline()
+        runner, transport, _ = self.make_runner(fake, timeline=timeline)
+        runner.register(BrowserWorkflow(
+            "async_conditional_action_match", "safari", 52,
+            (WorkflowStep.act(
+                "conditional", role="textbox", label="ASYNC_ACTION_SKIP_MATCH_LABEL_SENTINEL",
+                action="click", skip_if_missing=True,
+            ),),
+        ))
+
+        result = await runner.run("async_conditional_action_match")
+
+        self.assertEqual(result.steps[0].state, "dispatched_unverified")
+        self.assertEqual(result.steps[0].match_count, 1)
+        self.assertEqual(len(fake.action_calls), 1)
+        self.assertEqual(fake.action_calls[0]["ref"], fake.snapshot_refs[0])
+        self.assertEqual([name for name, _, _ in transport.calls], [
+            "mac_browser_snapshot", "mac_browser_action",
+        ])
+        self.assertNotIn("ASYNC_ACTION_SKIP_MATCH_LABEL_SENTINEL", timeline.to_json())
+        self.assertNotIn("ASYNC_ACTION_SKIP_MATCH_LABEL_SENTINEL", json.dumps(result.as_dict(), sort_keys=True))
+
+    async def test_async_action_skip_if_missing_fails_closed_for_ambiguity_invalid_snapshot_cancel_and_errors(self) -> None:
+        scenarios = ("ambiguous", "truncated", "malformed", "mismatched", "mcp_error", "timeout", "transport_error", "cancelled")
+        for scenario in scenarios:
+            with self.subTest(scenario=scenario):
+                fake = FakeBrowserMCP()
+                fake.target_text = "ASYNC_ACTION_SKIP_FAILURE_LABEL_SENTINEL"
+                if scenario == "ambiguous":
+                    fake.duplicate_target = True
+                elif scenario == "truncated":
+                    fake.truncated_snapshot = True
+                elif scenario == "malformed":
+                    fake.malformed_item = True
+                elif scenario == "mismatched":
+                    fake.snapshot_browser = "firefox"
+                elif scenario == "mcp_error":
+                    fake.error_next_snapshot = True
+                elif scenario == "timeout":
+                    fake.raise_next_snapshot = TimeoutError("ASYNC_ACTION_SKIP_TIMEOUT_SENTINEL")
+                elif scenario == "transport_error":
+                    fake.raise_next_snapshot = RuntimeError("ASYNC_ACTION_SKIP_TRANSPORT_ERROR_SENTINEL")
+                timeline = OperationTimeline()
+                runner, transport, _ = self.make_runner(fake, timeline=timeline)
+                runner.register(BrowserWorkflow(
+                    f"async_skip_failure_{scenario}", "safari", 52,
+                    (WorkflowStep.act(
+                        "conditional", role="textbox", label="ASYNC_ACTION_SKIP_FAILURE_LABEL_SENTINEL",
+                        action="click", skip_if_missing=True,
+                    ),),
+                ))
+                cancelled = (lambda: fake.snapshot_count >= 1) if scenario == "cancelled" else None
+
+                result = await runner.run(f"async_skip_failure_{scenario}", cancelled=cancelled)
+
+                expected_reason = {
+                    "ambiguous": "ambiguous",
+                    "truncated": "snapshot_unavailable",
+                    "malformed": "snapshot_unavailable",
+                    "mismatched": "snapshot_unavailable",
+                    "mcp_error": "snapshot_unavailable",
+                    "timeout": "timeout",
+                    "transport_error": "transport_error",
+                    "cancelled": "cancelled",
+                }[scenario]
+                expected_state = {
+                    "ambiguous": "ambiguous",
+                    "truncated": "failed",
+                    "malformed": "failed",
+                    "mismatched": "failed",
+                    "mcp_error": "failed",
+                    "timeout": "timed_out",
+                    "transport_error": "failed",
+                    "cancelled": "cancelled",
+                }[scenario]
+                self.assertEqual(result.stop_reason, expected_reason)
+                self.assertEqual(result.steps[0].state, expected_state)
+                self.assertEqual(fake.action_calls, [])
+                self.assertEqual([name for name, _, _ in transport.calls], ["mac_browser_snapshot"])
+                self.assertNotIn("ASYNC_ACTION_SKIP_FAILURE_LABEL_SENTINEL", timeline.to_json())
+                self.assertNotIn("ASYNC_ACTION_SKIP_TIMEOUT_SENTINEL", timeline.to_json())
+                self.assertNotIn("ASYNC_ACTION_SKIP_TRANSPORT_ERROR_SENTINEL", timeline.to_json())
+                self.assertNotIn("ASYNC_ACTION_SKIP_FAILURE_LABEL_SENTINEL", json.dumps(result.as_dict(), sort_keys=True))
+
+    async def test_async_action_skip_if_missing_propagates_task_cancellation_before_dispatch(self) -> None:
+        started = asyncio.Event()
+        calls: list[str] = []
+        timeline = OperationTimeline()
+
+        async def paused_transport(
+            name: str, arguments: Mapping[str, Any], *, timeout: float
+        ) -> Mapping[str, Any]:
+            calls.append(name)
+            if name == "mac_browser_snapshot":
+                started.set()
+                await asyncio.Event().wait()
+            return {"isError": True, "content": []}
+
+        clock = FakeClock()
+
+        async def sleep(seconds: float) -> None:
+            clock.sleep(seconds)
+            await asyncio.sleep(0)
+
+        runner = AsyncBrowserWorkflowRunner(
+            paused_transport, clock=clock, sleep=sleep, timeline=timeline
+        )
+        runner.register(BrowserWorkflow(
+            "async_skip_cancelled", "safari", 52,
+            (WorkflowStep.act(
+                "conditional", role="textbox", label="ASYNC_SKIP_CANCEL_LABEL_SENTINEL",
+                action="click", skip_if_missing=True,
+            ),),
+        ))
+        task = asyncio.create_task(runner.run("async_skip_cancelled"))
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+        task.cancel("ASYNC_SKIP_TASK_CANCEL_SENTINEL")
+
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+        self.assertEqual(calls, ["mac_browser_snapshot"])
+        event = next(timeline.replay())
+        self.assertEqual((event.call_kind, event.step_kind, event.action, event.state, event.failure_kind),
+                         ("snapshot", "action", "click", "transport_raised", "interrupted"))
+        self.assertNotIn("ASYNC_SKIP_CANCEL_LABEL_SENTINEL", timeline.to_json())
+        self.assertNotIn("ASYNC_SKIP_TASK_CANCEL_SENTINEL", timeline.to_json())
+
+    async def test_async_action_zero_match_still_stops_when_skip_if_missing_is_default(self) -> None:
+        fake = FakeBrowserMCP()
+        fake.target_appears_after_snapshot_count = 99
+        runner, transport, _ = self.make_runner(fake)
+        runner.register(BrowserWorkflow(
+            "async_default_action_missing", "safari", 52,
+            (WorkflowStep.act("act", role="textbox", label="Search", action="click"),),
+        ))
+
+        result = await runner.run("async_default_action_missing")
+
+        self.assertEqual(result.stop_reason, "not_found")
+        self.assertEqual(result.steps[0].state, "not_found")
+        self.assertEqual(result.steps[0].match_count, 0)
+        self.assertEqual([name for name, _, _ in transport.calls], ["mac_browser_snapshot"])
+        self.assertEqual(fake.action_calls, [])
 
     async def test_ambiguous_target_fails_closed_without_action_dispatch(self) -> None:
         fake = FakeBrowserMCP()

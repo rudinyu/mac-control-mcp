@@ -101,6 +101,7 @@ class WorkflowStep:
     poll_interval_ms: int = 100
     url: str | None = None
     present: bool = True
+    skip_if_missing: bool = False
 
     @classmethod
     def locate(
@@ -118,9 +119,10 @@ class WorkflowStep:
         action: str,
         text: str | None = None,
         timeout_ms: int = 5_000,
+        skip_if_missing: bool = False,
     ) -> "WorkflowStep":
         return cls(step_id=step_id, kind="action", locator=Locator(role, label), action=action,
-                   text=text, timeout_ms=timeout_ms)
+                   text=text, timeout_ms=timeout_ms, skip_if_missing=skip_if_missing)
 
     @classmethod
     def wait_for_text(
@@ -546,6 +548,17 @@ class BrowserWorkflowRunner:
                 matches = self._matching_items(snapshot["items"], step.locator)
                 record.match_count = len(matches)
                 if len(matches) != 1:
+                    if len(matches) == 0 and step.skip_if_missing:
+                        if self._is_cancelled(cancelled):
+                            record.state = "cancelled"
+                            stop_reason = "cancelled"
+                            break
+                        if self._remaining(step_deadline) <= 0:
+                            record.state = "timed_out"
+                            stop_reason = "timeout"
+                            break
+                        record.state = "skipped"
+                        continue
                     record.state = "ambiguous" if len(matches) > 1 else "not_found"
                     stop_reason = record.state
                     break
@@ -1023,6 +1036,11 @@ class BrowserWorkflowRunner:
                     raise WorkflowDefinitionError("present must be a boolean")
             elif step.present is not True:
                 raise WorkflowDefinitionError("present is only configurable for wait_for_locator steps")
+            if step.kind == "action":
+                if type(step.skip_if_missing) is not bool:
+                    raise WorkflowDefinitionError("skip_if_missing must be a boolean")
+            elif step.skip_if_missing is not False:
+                raise WorkflowDefinitionError("skip_if_missing is only configurable for action steps")
             if step.kind == "navigate":
                 _validate_navigation_url(step.url)
             elif step.url is not None:
@@ -1069,6 +1087,8 @@ def _workflow_to_json(workflow: BrowserWorkflow, *, include_sensitive_text: bool
             item["poll_interval_ms"] = step.poll_interval_ms
         if step.kind == "wait_for_locator" and step.present is False:
             item["present"] = False
+        if step.kind == "action" and step.skip_if_missing is True:
+            item["skip_if_missing"] = True
         if step.url is not None:
             item["url"] = step.url
         steps.append(item)
@@ -1149,6 +1169,10 @@ def _workflow_step_from_json(value: Any) -> WorkflowStep:
         kind != "wait_for_locator" or type(value["present"]) is not bool
     ):
         raise WorkflowDefinitionError("workflow JSON present field is invalid")
+    if "skip_if_missing" in value and (
+        kind != "action" or type(value["skip_if_missing"]) is not bool
+    ):
+        raise WorkflowDefinitionError("workflow JSON skip_if_missing field is invalid")
     if kind in {"locate", "action"}:
         base_fields = {"step_id", "kind", "timeout_ms", "locator"}
         if kind == "action":
@@ -1158,6 +1182,8 @@ def _workflow_step_from_json(value: Any) -> WorkflowStep:
             fields = base_fields | {"action"}
             if action in {"fill_text", "select_option"}:
                 fields.add("text")
+            if "skip_if_missing" in value:
+                fields.add("skip_if_missing")
         else:
             fields = base_fields
         item = _require_workflow_json_fields(value, fields)
@@ -1178,6 +1204,7 @@ def _workflow_step_from_json(value: Any) -> WorkflowStep:
             action=action,
             text=text,
             timeout_ms=item["timeout_ms"],
+            skip_if_missing=item.get("skip_if_missing", False),
         )
     if kind == "wait_visible_text":
         item = _require_workflow_json_fields(
@@ -1474,6 +1501,17 @@ class AsyncBrowserWorkflowRunner(BrowserWorkflowRunner):
                 matches = self._matching_items(snapshot["items"], step.locator)
                 record.match_count = len(matches)
                 if len(matches) != 1:
+                    if len(matches) == 0 and step.skip_if_missing:
+                        if self._is_cancelled(cancelled):
+                            record.state = "cancelled"
+                            stop_reason = "cancelled"
+                            break
+                        if self._remaining(step_deadline) <= 0:
+                            record.state = "timed_out"
+                            stop_reason = "timeout"
+                            break
+                        record.state = "skipped"
+                        continue
                     record.state = "ambiguous" if len(matches) > 1 else "not_found"
                     stop_reason = record.state
                     break
