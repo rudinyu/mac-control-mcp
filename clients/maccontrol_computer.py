@@ -1,0 +1,831 @@
+"""Small, SDK-free adapters for provider computer-use calls and MacControl MCP.
+
+The caller owns the provider loop, credentials, and an already initialized MCP
+session. This module only translates one provider action into one
+``tools/call(mac_computer_use)`` request and packages the returned screenshot.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Callable, Protocol
+
+
+TOOL_NAME = "mac_computer_use"
+ANTHROPIC_TOOLSET = "computer_toolset_20260801"
+
+_SCROLL_LIMIT = 20
+_TEXT_LIMIT = 2000
+_MAX_IMAGE_BYTES = 20 * 1024 * 1024
+_MAX_CALL_IDS = 4096
+
+_MAC_MODIFIERS = {"cmd", "shift", "alt", "ctrl"}
+_KEY_ALIASES = {
+    "ENTER": "enter",
+    "RETURN": "return",
+    "ESC": "esc",
+    "ESCAPE": "escape",
+    "TAB": "tab",
+    "SPACE": "space",
+    "BACKSPACE": "backspace",
+    "DELETE": "delete",
+    "DEL": "delete",
+    "HOME": "home",
+    "END": "end",
+    "PAGEUP": "pageup",
+    "PAGEDOWN": "pagedown",
+    "UP": "up",
+    "ARROWUP": "up",
+    "DOWN": "down",
+    "ARROWDOWN": "down",
+    "LEFT": "left",
+    "ARROWLEFT": "left",
+    "RIGHT": "right",
+    "ARROWRIGHT": "right",
+}
+_NAMED_KEYS = {
+    "enter", "return", "tab", "space", "backspace", "escape", "esc",
+    "delete", "forwarddelete", "help", "home", "end", "pageup", "pagedown",
+    "left", "right", "down", "up",
+    *(f"f{number}" for number in range(1, 21)),
+}
+_SINGLE_KEYS = set("abcdefghijklmnopqrstuvwxyz0123456789-=][;'\\,./`")
+_OPENAI_MODIFIERS = {
+    "CTRL": "ctrl",
+    "CONTROL": "ctrl",
+    "SHIFT": "shift",
+    "ALT": "alt",
+    "OPTION": "alt",
+    "META": "cmd",
+    "CMD": "cmd",
+    "COMMAND": "cmd",
+}
+_ANTHROPIC_MODIFIERS = {
+    "CTRL": "ctrl",
+    "CONTROL": "ctrl",
+    "SHIFT": "shift",
+    "ALT": "alt",
+    "OPTION": "alt",
+    "META": "cmd",
+    "CMD": "cmd",
+    "COMMAND": "cmd",
+    "SUPER": "cmd",
+}
+
+
+class ToolsCallTransport(Protocol):
+    """A synchronous caller-owned MCP tools/call transport for one MCP session."""
+
+    def __call__(
+        self,
+        name: str,
+        arguments: Mapping[str, Any],
+        *,
+        timeout: float,
+    ) -> Mapping[str, Any]: ...
+
+
+class ComputerClientError(Exception):
+    """Base error for rejected provider calls or invalid MCP responses."""
+
+
+class UnsupportedActionError(ComputerClientError):
+    """The provider requested an action or parameter this adapter cannot map."""
+
+
+class StaleScreenshotError(ComputerClientError):
+    """No current MacControl screenshot token is available for visual input."""
+
+
+class MCPProtocolError(ComputerClientError):
+    """MacControl returned an invalid or mismatched screenshot response."""
+
+    def __init__(self, message: str, *, outcome_unknown: bool = False):
+        self.outcome_unknown = outcome_unknown
+        super().__init__(message)
+
+
+class MCPDispatchError(ComputerClientError):
+    """A tools/call failed; the operation is never automatically retried."""
+
+    def __init__(self, action: str, *, outcome_unknown: bool, timed_out: bool = False):
+        self.action = action
+        self.outcome_unknown = outcome_unknown
+        self.timed_out = timed_out
+        state = "may have been sent" if outcome_unknown else "was not confirmed"
+        reason = "timed out" if timed_out else "failed"
+        super().__init__(
+            f"MacControl {action} {reason}; its outcome {state}. "
+            "No retry was attempted. Capture a fresh screenshot before further input."
+        )
+
+
+@dataclass(frozen=True)
+class DispatchResult:
+    """Provider-shaped output plus local MCP evidence; image bytes are not logged."""
+
+    provider_output: Any
+    mcp_evidence: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class _Target:
+    pid: int
+    window_id: int
+    bundle_id: str | None
+
+
+@dataclass(frozen=True)
+class _Screenshot:
+    screenshot_id: str
+    target: _Target
+    width: int
+    height: int
+    keyboard_ready: bool
+
+
+@dataclass(frozen=True)
+class _Capture:
+    metadata: Mapping[str, Any]
+    image_base64: str
+    width: int
+    height: int
+
+
+def _is_int(value: Any) -> bool:
+    return type(value) is int
+
+
+def _require_string(value: Any, name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise UnsupportedActionError(f"{name} must be a non-empty string.")
+    return value
+
+
+def _reject_extra_keys(value: Mapping[str, Any], allowed: set[str], action: str) -> None:
+    extra = set(value) - allowed
+    if extra:
+        names = ", ".join(sorted(str(key) for key in extra))
+        raise UnsupportedActionError(f"Unsupported {action} fields: {names}.")
+
+
+def _empty_modifiers(value: Any, action: str, *, shape: str) -> None:
+    if value is None:
+        return
+    if shape == "string" and value == "":
+        return
+    if shape == "array" and isinstance(value, list) and not value:
+        return
+    raise UnsupportedActionError(f"{action} modifier keys are not supported.")
+
+
+def _key_name(value: str) -> str:
+    token = value.strip()
+    alias = _KEY_ALIASES.get(token.upper())
+    key = alias if alias is not None else token.lower()
+    if key not in _NAMED_KEYS and key not in _SINGLE_KEYS:
+        raise UnsupportedActionError(f"Unsupported key name: {value!r}.")
+    return key
+
+
+def _parse_key_sequence(value: Any, modifier_aliases: Mapping[str, str]) -> tuple[str, list[str]]:
+    if not isinstance(value, list) or not value or any(not isinstance(part, str) for part in value):
+        raise UnsupportedActionError("keypress keys must be a non-empty array of strings.")
+    modifiers: list[str] = []
+    keys: list[str] = []
+    for part in value:
+        normalized = part.strip()
+        modifier = modifier_aliases.get(normalized.upper())
+        if modifier is not None:
+            modifiers.append(modifier)
+        else:
+            keys.append(_key_name(normalized))
+    if len(keys) != 1 or len(modifiers) != len(set(modifiers)):
+        raise UnsupportedActionError(
+            "A key action must contain exactly one supported key and unique modifiers."
+        )
+    return keys[0], modifiers
+
+
+def _parse_key_chord(value: Any) -> tuple[str, list[str]]:
+    if not isinstance(value, str) or not value.strip():
+        raise UnsupportedActionError("key text must name a supported key.")
+    parts = value.split("+")
+    if any(not part.strip() for part in parts):
+        raise UnsupportedActionError("Empty key-chord components are not supported.")
+    modifiers: list[str] = []
+    keys: list[str] = []
+    for part in parts:
+        normalized = part.strip()
+        modifier = _ANTHROPIC_MODIFIERS.get(normalized.upper())
+        if modifier is not None:
+            modifiers.append(modifier)
+        else:
+            keys.append(_key_name(normalized))
+    if len(keys) != 1 or len(modifiers) != len(set(modifiers)):
+        raise UnsupportedActionError(
+            "A key action must contain exactly one supported key and unique modifiers."
+        )
+    return keys[0], modifiers
+
+
+def _point(value: Any, name: str = "coordinate") -> tuple[int, int]:
+    if (
+        not isinstance(value, (list, tuple))
+        or len(value) != 2
+        or not _is_int(value[0])
+        or not _is_int(value[1])
+    ):
+        raise UnsupportedActionError(f"{name} must be a two-integer image-pixel coordinate.")
+    return value[0], value[1]
+
+
+def _jpeg_dimensions(data: bytes) -> tuple[int, int]:
+    """Read JPEG SOF dimensions without an imaging dependency."""
+
+    if len(data) < 4 or not data.startswith(b"\xff\xd8") or not data.endswith(b"\xff\xd9"):
+        raise MCPProtocolError("MacControl did not return a complete JPEG image.")
+    offset = 2
+    sof_markers = {
+        0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+        0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF,
+    }
+    while offset < len(data) - 2:
+        if data[offset] != 0xFF:
+            raise MCPProtocolError("Malformed JPEG marker stream.")
+        while offset < len(data) and data[offset] == 0xFF:
+            offset += 1
+        if offset >= len(data):
+            break
+        marker = data[offset]
+        offset += 1
+        if marker in {0xD8, 0xD9, 0x01} or 0xD0 <= marker <= 0xD7:
+            continue
+        if offset + 2 > len(data):
+            break
+        segment_length = int.from_bytes(data[offset:offset + 2], "big")
+        if segment_length < 2 or offset + segment_length > len(data):
+            raise MCPProtocolError("Malformed JPEG segment length.")
+        if marker in sof_markers:
+            if segment_length < 7:
+                raise MCPProtocolError("JPEG frame header is incomplete.")
+            height = int.from_bytes(data[offset + 3:offset + 5], "big")
+            width = int.from_bytes(data[offset + 5:offset + 7], "big")
+            if width <= 0 or height <= 0:
+                raise MCPProtocolError("JPEG dimensions must be positive.")
+            return width, height
+        offset += segment_length
+    raise MCPProtocolError("JPEG has no supported frame header.")
+
+
+class _MacControlComputerAdapter:
+    def __init__(
+        self,
+        transport: ToolsCallTransport,
+        *,
+        app: str,
+        window_id: int | None = None,
+        full_resolution: bool = False,
+        timeout: float = 60.0,
+    ) -> None:
+        if not callable(transport):
+            raise TypeError("transport must be a callable bound to one initialized MCP session.")
+        self._transport = transport
+        self.app = _require_string(app, "app").strip()
+        if window_id is not None and (not _is_int(window_id) or window_id <= 0 or window_id > 0xFFFFFFFF):
+            raise ValueError("window_id must be a positive 32-bit integer.")
+        if type(full_resolution) is not bool:
+            raise TypeError("full_resolution must be a boolean.")
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("timeout must be a finite positive number of seconds.")
+        self.window_id = window_id
+        self.full_resolution = full_resolution
+        self.timeout = float(timeout)
+        self._target: _Target | None = None
+        self._screenshot: _Screenshot | None = None
+        self._seen_screenshot_ids: set[str] = set()
+        self._seen_provider_ids: set[str] = set()
+
+    def invalidate(self) -> None:
+        """Invalidate the local token after any outside MCP call or session uncertainty."""
+
+        self._screenshot = None
+
+    def _claim_provider_id(self, call_id: str) -> None:
+        if call_id in self._seen_provider_ids:
+            raise UnsupportedActionError("This provider call ID has already been handled or refused.")
+        if len(self._seen_provider_ids) >= _MAX_CALL_IDS:
+            raise UnsupportedActionError("This adapter session reached its provider-call limit.")
+        self._seen_provider_ids.add(call_id)
+
+    def _target_args(self) -> dict[str, Any]:
+        arguments: dict[str, Any] = {
+            "app": self.app,
+            "background": True,
+            "full_resolution": self.full_resolution,
+        }
+        if self._target is not None:
+            arguments["pid"] = self._target.pid
+            arguments["window_id"] = self._target.window_id
+        elif self.window_id is not None:
+            arguments["window_id"] = self.window_id
+        return arguments
+
+    def _perform(self, action: str, parameters: Mapping[str, Any]) -> _Capture:
+        screenshot_action = action == "screenshot"
+        previous = self._screenshot
+        if not screenshot_action:
+            if previous is None:
+                raise StaleScreenshotError("Request a fresh MacControl screenshot before input.")
+            if action in {"type", "key"} and previous.keyboard_ready is not True:
+                raise UnsupportedActionError(
+                    "Keyboard input requires keyboard_ready=true from a fresh post-click screenshot."
+                )
+
+        arguments = self._target_args()
+        arguments["action"] = action
+        if not screenshot_action:
+            assert previous is not None
+            arguments["screenshot_id"] = previous.screenshot_id
+        arguments.update(parameters)
+
+        # Consume locally before sending. A timeout or malformed result must never replay the action.
+        self._screenshot = None
+        try:
+            result = self._transport(TOOL_NAME, arguments, timeout=self.timeout)
+        except TimeoutError:
+            raise MCPDispatchError(action, outcome_unknown=not screenshot_action, timed_out=True) from None
+        except Exception:
+            raise MCPDispatchError(action, outcome_unknown=not screenshot_action) from None
+
+        if not isinstance(result, Mapping):
+            raise MCPProtocolError("The MCP transport returned a non-object result.")
+        metadata = result.get("structuredContent")
+        if result.get("isError") is True:
+            raise MCPDispatchError(
+                action,
+                outcome_unknown=not screenshot_action,
+            )
+        if not isinstance(metadata, Mapping):
+            raise MCPProtocolError("MacControl returned no structuredContent evidence.")
+        if metadata.get("action") != action:
+            raise MCPProtocolError("MacControl returned evidence for a different action.")
+        if metadata.get("background") is not True or metadata.get("mode") != "background_window":
+            raise MCPProtocolError("MacControl did not preserve the required background-window target.")
+        if metadata.get("full_resolution") is not self.full_resolution:
+            raise MCPProtocolError("MacControl returned a different screenshot resolution mode.")
+        if metadata.get("coordinate_space") != "image_pixels_top_left":
+            raise MCPProtocolError("MacControl returned an unsupported coordinate space.")
+        if metadata.get("foreground_changed") is not False:
+            raise MCPProtocolError("MacControl could not confirm an unchanged foreground app.")
+        if type(metadata.get("keyboard_ready")) is not bool:
+            raise MCPProtocolError("MacControl returned no boolean keyboard_ready state.")
+        if metadata.get("verified") is not False:
+            raise MCPProtocolError("Unexpected MacControl verification semantics; refusing to upgrade evidence.")
+
+        event_posted = metadata.get("event_posted")
+        delivered = metadata.get("delivered")
+        if screenshot_action:
+            if event_posted is not False or delivered is not False or metadata["keyboard_ready"] is not False:
+                raise MCPProtocolError("A screenshot response violated the observation-only contract.")
+        else:
+            if event_posted is not True or delivered != "unknown":
+                raise MCPProtocolError("An input response did not report the expected unverified event evidence.")
+            if metadata.get("code") is not None:
+                raise MCPProtocolError("MacControl returned an input outcome code; inspect with a new screenshot.")
+            if previous is None:
+                raise MCPProtocolError("The input token disappeared before response validation.")
+            if metadata.get("pid") != previous.target.pid or metadata.get("window_id") != previous.target.window_id:
+                raise MCPProtocolError("MacControl returned a different process or window after input.")
+            bundle_id = metadata.get("bundle_id")
+            if bundle_id != previous.target.bundle_id:
+                raise MCPProtocolError("MacControl returned a different app bundle after input.")
+            expected_keyboard_ready = previous.keyboard_ready
+            if action in {"click", "double_click"}:
+                expected_keyboard_ready = True
+            elif action in {"right_click", "drag"}:
+                expected_keyboard_ready = False
+            elif action == "key" and str(parameters.get("key", "")).lower() in {
+                "enter", "return", "tab", "escape", "esc"
+            }:
+                expected_keyboard_ready = False
+            if metadata["keyboard_ready"] is not expected_keyboard_ready:
+                raise MCPProtocolError("MacControl returned an unexpected keyboard_ready transition.")
+
+        pid = metadata.get("pid")
+        window_id = metadata.get("window_id")
+        width = metadata.get("width")
+        height = metadata.get("height")
+        screenshot_id = metadata.get("screenshot_id")
+        bundle_id = metadata.get("bundle_id")
+        if not _is_int(pid) or pid <= 0 or not _is_int(window_id) or window_id <= 0:
+            raise MCPProtocolError("MacControl returned no exact process/window identity.")
+        if self.window_id is not None and window_id != self.window_id:
+            raise MCPProtocolError("MacControl selected a different window than requested.")
+        if not _is_int(width) or width <= 0 or not _is_int(height) or height <= 0:
+            raise MCPProtocolError("MacControl returned invalid image-pixel dimensions.")
+        if not isinstance(screenshot_id, str) or not screenshot_id:
+            raise MCPProtocolError("MacControl returned no fresh screenshot_id.")
+        if screenshot_id in self._seen_screenshot_ids:
+            raise MCPProtocolError("MacControl reused a screenshot_id in this adapter session.")
+        if len(self._seen_screenshot_ids) >= _MAX_CALL_IDS:
+            raise MCPProtocolError("This adapter session reached its screenshot-token limit.")
+        if bundle_id is not None and not isinstance(bundle_id, str):
+            raise MCPProtocolError("MacControl returned an invalid bundle ID.")
+
+        target = _Target(pid=pid, window_id=window_id, bundle_id=bundle_id)
+        if self._target is not None and target != self._target:
+            raise MCPProtocolError("MacControl changed the pinned target process or window.")
+        if self._target is None:
+            self._target = target
+
+        image_base64 = self._extract_image(result)
+        decoded = base64.b64decode(image_base64, validate=True)
+        image_width, image_height = _jpeg_dimensions(decoded)
+        if (image_width, image_height) != (width, height):
+            raise MCPProtocolError(
+                "Screenshot metadata dimensions do not match the returned JPEG pixel dimensions."
+            )
+
+        self._seen_screenshot_ids.add(screenshot_id)
+        self._screenshot = _Screenshot(
+            screenshot_id=screenshot_id,
+            target=target,
+            width=width,
+            height=height,
+            keyboard_ready=metadata["keyboard_ready"],
+        )
+        safe_evidence = {key: value for key, value in metadata.items() if key != "screenshot_id"}
+        return _Capture(
+            metadata=safe_evidence,
+            image_base64=image_base64,
+            width=width,
+            height=height,
+        )
+
+    def _perform_for_provider(self, action: str, parameters: Mapping[str, Any]) -> _Capture:
+        try:
+            return self._perform(action, parameters)
+        except MCPProtocolError as error:
+            if action == "screenshot":
+                raise
+            raise MCPProtocolError(
+                f"{error} The input may have been posted, but its outcome is unknown. "
+                "Do not resend it; request a fresh screenshot before further input.",
+                outcome_unknown=True,
+            ) from None
+
+    @staticmethod
+    def _extract_image(result: Mapping[str, Any]) -> str:
+        content = result.get("content")
+        if not isinstance(content, list):
+            raise MCPProtocolError("MacControl returned no content blocks.")
+        images = [block for block in content if isinstance(block, Mapping) and block.get("type") == "image"]
+        if len(images) != 1:
+            raise MCPProtocolError("MacControl must return exactly one screenshot image.")
+        image = images[0]
+        if image.get("mimeType") != "image/jpeg":
+            raise MCPProtocolError("Only MacControl's image/jpeg screenshot format is supported.")
+        encoded = image.get("data")
+        if not isinstance(encoded, str) or not encoded:
+            raise MCPProtocolError("MacControl returned no base64 screenshot data.")
+        if len(encoded) > ((_MAX_IMAGE_BYTES + 2) // 3) * 4:
+            raise MCPProtocolError("MacControl screenshot exceeds the adapter image-size limit.")
+        try:
+            decoded = base64.b64decode(encoded, validate=True)
+        except (binascii.Error, ValueError):
+            raise MCPProtocolError("MacControl screenshot data is not valid base64.") from None
+        if len(decoded) > _MAX_IMAGE_BYTES:
+            raise MCPProtocolError("MacControl screenshot exceeds the adapter image-size limit.")
+        return encoded
+
+    def _check_point(self, x: int, y: int) -> None:
+        current = self._screenshot
+        if current is None:
+            raise StaleScreenshotError("Request a fresh MacControl screenshot before coordinate input.")
+        if x < 0 or y < 0 or x >= current.width or y >= current.height:
+            raise UnsupportedActionError(
+                f"Coordinate ({x}, {y}) is outside the latest {current.width}x{current.height} screenshot."
+            )
+
+    def _evidence_result(self, capture: _Capture, provider_output: Any) -> DispatchResult:
+        return DispatchResult(provider_output=provider_output, mcp_evidence=dict(capture.metadata))
+
+
+class OpenAIComputerAdapter(_MacControlComputerAdapter):
+    """Translate one Responses API ``computer_call`` into one MacControl call."""
+
+    supported_actions = ("screenshot", "click", "double_click", "scroll", "type", "keypress")
+
+    def handle_call(self, call: Mapping[str, Any]) -> DispatchResult:
+        if not isinstance(call, Mapping) or call.get("type") != "computer_call":
+            raise UnsupportedActionError("Expected an OpenAI Responses computer_call object.")
+        call_id = _require_string(call.get("call_id"), "call_id")
+        self._claim_provider_id(call_id)
+        if call.get("status") != "completed":
+            raise UnsupportedActionError("Only completed OpenAI computer_call items can be dispatched.")
+        pending = call.get("pending_safety_checks")
+        if not isinstance(pending, list) or pending:
+            raise UnsupportedActionError("OpenAI safety checks must be empty before dispatch.")
+        actions = call.get("actions")
+        if not isinstance(actions, list) or len(actions) != 1:
+            if isinstance(actions, list) and len(actions) > 1:
+                self.invalidate()
+            raise UnsupportedActionError("Exactly one OpenAI computer action is allowed per call.")
+        action, parameters = self._map_action(actions[0])
+        capture = self._perform_for_provider(action, parameters)
+        provider_output = {
+            "type": "computer_call_output",
+            "call_id": call_id,
+            "output": {
+                "type": "computer_screenshot",
+                "image_url": f"data:image/jpeg;base64,{capture.image_base64}",
+            },
+        }
+        return self._evidence_result(capture, provider_output)
+
+    def _map_action(self, raw: Any) -> tuple[str, dict[str, Any]]:
+        if not isinstance(raw, Mapping):
+            raise UnsupportedActionError("An OpenAI computer action must be an object.")
+        action = raw.get("type")
+        if action == "screenshot":
+            _reject_extra_keys(raw, {"type"}, action)
+            return "screenshot", {}
+        if action == "click":
+            _reject_extra_keys(raw, {"type", "button", "x", "y", "keys"}, action)
+            _empty_modifiers(raw.get("keys"), action, shape="array")
+            button = raw.get("button")
+            if not isinstance(button, str) or button not in {"left", "right"}:
+                raise UnsupportedActionError(f"OpenAI click button {button!r} is not supported.")
+            x, y = self._openai_point(raw)
+            return ("click" if button == "left" else "right_click"), {"x": x, "y": y}
+        if action == "double_click":
+            _reject_extra_keys(raw, {"type", "x", "y", "keys"}, action)
+            _empty_modifiers(raw.get("keys"), action, shape="array")
+            x, y = self._openai_point(raw)
+            return "double_click", {"x": x, "y": y}
+        if action == "scroll":
+            _reject_extra_keys(raw, {"type", "x", "y", "scroll_x", "scroll_y", "keys"}, action)
+            _empty_modifiers(raw.get("keys"), action, shape="array")
+            if "scroll_x" not in raw or "scroll_y" not in raw:
+                raise UnsupportedActionError("OpenAI scroll requires both scroll_x and scroll_y.")
+            x, y = self._openai_point(raw)
+            scroll_x = self._openai_delta(raw["scroll_x"], "scroll_x")
+            scroll_y = self._openai_delta(raw["scroll_y"], "scroll_y")
+            horizontal = -self._provider_scroll_lines(scroll_x)
+            vertical = -self._provider_scroll_lines(scroll_y)
+            if horizontal == 0 and vertical == 0:
+                raise UnsupportedActionError("OpenAI scroll needs a non-zero scroll_x or scroll_y.")
+            self._validate_scroll(horizontal, vertical)
+            return "scroll", {"x": x, "y": y, "horizontal": horizontal, "vertical": vertical}
+        if action == "type":
+            _reject_extra_keys(raw, {"type", "text"}, action)
+            text = raw.get("text")
+            if not isinstance(text, str) or not text or len(text) > _TEXT_LIMIT:
+                raise UnsupportedActionError(f"OpenAI type text must contain 1 to {_TEXT_LIMIT} characters.")
+            return "type", {"text": text}
+        if action == "keypress":
+            _reject_extra_keys(raw, {"type", "keys"}, action)
+            key, modifiers = _parse_key_sequence(raw.get("keys"), _OPENAI_MODIFIERS)
+            return "key", {"key": key, "modifiers": modifiers}
+        raise UnsupportedActionError(f"OpenAI computer action {action!r} is not supported.")
+
+    def _openai_point(self, action: Mapping[str, Any]) -> tuple[int, int]:
+        x, y = action.get("x"), action.get("y")
+        if not _is_int(x) or not _is_int(y):
+            raise UnsupportedActionError("OpenAI x and y must be integer screenshot-pixel coordinates.")
+        self._check_point(x, y)
+        return x, y
+
+    @staticmethod
+    def _openai_delta(value: Any, name: str) -> int:
+        if not _is_int(value):
+            raise UnsupportedActionError(f"OpenAI {name} must be an integer pixel delta.")
+        return value
+
+    @staticmethod
+    def _provider_scroll_lines(delta: int) -> int:
+        if delta == 0:
+            return 0
+        lines = int(round(delta / 100))
+        if lines == 0:
+            lines = 1 if delta > 0 else -1
+        return lines
+
+    @staticmethod
+    def _validate_scroll(horizontal: int, vertical: int) -> None:
+        if abs(horizontal) > _SCROLL_LIMIT or abs(vertical) > _SCROLL_LIMIT:
+            raise UnsupportedActionError(
+                f"Mapped scroll values must fit MacControl's +/-{_SCROLL_LIMIT} line limit."
+            )
+
+
+class AnthropicComputerAdapter(_MacControlComputerAdapter):
+    """Translate one Anthropic ``computer_toolset_20260801`` member call."""
+
+    supported_actions = ("screenshot", "left_click", "right_click", "double_click", "scroll", "type", "key")
+    disabled_actions = (
+        "zoom", "middle_click", "triple_click", "left_click_drag", "mouse_move",
+        "left_mouse_down", "left_mouse_up", "cursor_position", "hold_key", "wait",
+    )
+
+    @classmethod
+    def toolset_definition(cls) -> dict[str, Any]:
+        """Return an official toolset declaration with unsupported members disabled."""
+
+        return {
+            "type": ANTHROPIC_TOOLSET,
+            "configs": {name: {"enabled": False} for name in cls.disabled_actions},
+        }
+
+    def handle_response(self, response: Mapping[str, Any]) -> DispatchResult:
+        if not isinstance(response, Mapping) or not isinstance(response.get("content"), list):
+            raise UnsupportedActionError("Expected an Anthropic Message response with content blocks.")
+        blocks = response["content"]
+        computer_calls = [
+            block for block in blocks
+            if isinstance(block, Mapping)
+            and block.get("type") == "tool_use"
+            and block.get("toolset_name") == "computer"
+        ]
+        if not computer_calls:
+            return DispatchResult(provider_output=[], mcp_evidence={})
+        if response.get("stop_reason") != "tool_use":
+            return self._error_results(computer_calls, "Anthropic response was not stopped for tool use.")
+        if len(computer_calls) != 1:
+            self.invalidate()
+            return self._error_results(
+                computer_calls,
+                "This adapter accepts one computer action per response; the batch was rejected before any MCP call. Capture a fresh screenshot before a new single action.",
+            )
+
+        block = computer_calls[0]
+        tool_id = _require_string(block.get("id"), "tool_use id")
+        action: str | None = None
+        action_dispatched = False
+        try:
+            self._claim_provider_id(tool_id)
+            action, parameters = self._map_action(block.get("name"), block.get("input"))
+            capture = self._perform_for_provider(action, parameters)
+            action_dispatched = action != "screenshot"
+            self._validate_image_limits(capture)
+        except ComputerClientError as error:
+            message = str(error)
+            if action_dispatched or getattr(error, "outcome_unknown", False):
+                if "Do not resend it" not in message:
+                    message += (
+                        " The input may have been posted and its effect is unverified. "
+                        "Do not resend it; capture a fresh screenshot before any further input."
+                    )
+            return self._error_results(
+                [block],
+                message,
+                claim_ids=tool_id not in self._seen_provider_ids,
+            )
+
+        content: list[dict[str, Any]]
+        if action == "screenshot":
+            content = [
+                {
+                    "type": "text",
+                    "text": "This image is the selected app window only. Coordinates use its top-left image-pixel origin; the full desktop is not captured.",
+                },
+                self._anthropic_image(capture.image_base64),
+            ]
+        else:
+            content = [
+                {
+                    "type": "text",
+                    "text": (
+                        "MacControl reports event_posted=true, delivered=unknown, verified=false. "
+                        "The event receipt and UI effect are unverified; inspect this screenshot before deciding what to do next."
+                    ),
+                },
+                self._anthropic_image(capture.image_base64),
+            ]
+        provider_output = [
+            {
+                "type": "tool_result",
+                "tool_use_id": tool_id,
+                "toolset_name": "computer",
+                "content": content,
+            }
+        ]
+        return self._evidence_result(capture, provider_output)
+
+    def _validate_image_limits(self, capture: _Capture) -> None:
+        # computer_toolset_20260801 accepts at most 2,576 px on the long edge and
+        # 4,784 visual tokens. Do not resize here: returned coordinates must stay
+        # in the exact image-pixel space exposed by MacControl.
+        visual_tokens = ((capture.width + 27) // 28) * ((capture.height + 27) // 28)
+        if max(capture.width, capture.height) > 2576 or visual_tokens > 4784:
+            self.invalidate()
+            raise UnsupportedActionError(
+                "MacControl's window image exceeds the current Anthropic computer-tool image limits. "
+                "This adapter does not resize screenshots or remap coordinates; capture a smaller "
+                "window image before starting a new provider turn."
+            )
+
+    def _error_results(
+        self,
+        blocks: Sequence[Mapping[str, Any]],
+        message: str,
+        *,
+        claim_ids: bool = True,
+    ) -> DispatchResult:
+        results: list[dict[str, Any]] = []
+        for block in blocks:
+            tool_id = block.get("id")
+            if not isinstance(tool_id, str) or not tool_id:
+                raise UnsupportedActionError("Anthropic computer tool_use block has no valid id.")
+            if claim_ids:
+                self._claim_provider_id(tool_id)
+            results.append({
+                "type": "tool_result",
+                "tool_use_id": tool_id,
+                "toolset_name": "computer",
+                "content": [{"type": "text", "text": message}],
+                "is_error": True,
+            })
+        return DispatchResult(provider_output=results, mcp_evidence={})
+
+    @staticmethod
+    def _anthropic_image(image_base64: str) -> dict[str, Any]:
+        return {
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": "image/jpeg",
+                "data": image_base64,
+            },
+        }
+
+    def _map_action(self, name: Any, raw: Any) -> tuple[str, dict[str, Any]]:
+        if not isinstance(name, str) or not isinstance(raw, Mapping):
+            raise UnsupportedActionError("Anthropic computer tool_use needs a name and object input.")
+        if name == "screenshot":
+            _reject_extra_keys(raw, set(), name)
+            return "screenshot", {}
+        if name in {"left_click", "right_click", "double_click"}:
+            _reject_extra_keys(raw, {"coordinate", "text"}, name)
+            _empty_modifiers(raw.get("text"), name, shape="string")
+            x, y = _point(raw.get("coordinate"))
+            self._check_point(x, y)
+            action = {"left_click": "click", "right_click": "right_click", "double_click": "double_click"}[name]
+            return action, {"x": x, "y": y}
+        if name == "scroll":
+            _reject_extra_keys(raw, {"scroll_direction", "scroll_amount", "coordinate", "text"}, name)
+            _empty_modifiers(raw.get("text"), name, shape="string")
+            x, y = _point(raw.get("coordinate"))
+            self._check_point(x, y)
+            direction = raw.get("scroll_direction")
+            amount = raw.get("scroll_amount")
+            if (
+                not isinstance(direction, str)
+                or direction not in {"up", "down", "left", "right"}
+                or isinstance(amount, bool)
+                or not isinstance(amount, (int, float))
+                or not math.isfinite(amount)
+                or int(amount) != amount
+                or amount <= 0
+                or amount > _SCROLL_LIMIT
+            ):
+                raise UnsupportedActionError(
+                    f"Anthropic scroll direction must be up/down/left/right and amount an integer from 1 to {_SCROLL_LIMIT}."
+                )
+            lines = int(amount)
+            vertical = lines if direction == "up" else -lines if direction == "down" else 0
+            horizontal = lines if direction == "left" else -lines if direction == "right" else 0
+            return "scroll", {"x": x, "y": y, "vertical": vertical, "horizontal": horizontal}
+        if name == "type":
+            _reject_extra_keys(raw, {"text"}, name)
+            text = raw.get("text")
+            if not isinstance(text, str) or not text or len(text) > _TEXT_LIMIT:
+                raise UnsupportedActionError(f"Anthropic type text must contain 1 to {_TEXT_LIMIT} characters.")
+            return "type", {"text": text}
+        if name == "key":
+            _reject_extra_keys(raw, {"text", "repeat"}, name)
+            repeat = raw.get("repeat", 1)
+            if not _is_int(repeat) or repeat != 1:
+                raise UnsupportedActionError("Anthropic key repeat values other than 1 are not supported.")
+            key, modifiers = _parse_key_chord(raw.get("text"))
+            return "key", {"key": key, "modifiers": modifiers}
+        raise UnsupportedActionError(f"Anthropic computer member {name!r} is not supported.")
+
+
+__all__ = [
+    "ANTHROPIC_TOOLSET",
+    "ComputerClientError",
+    "DispatchResult",
+    "MCPDispatchError",
+    "MCPProtocolError",
+    "OpenAIComputerAdapter",
+    "AnthropicComputerAdapter",
+    "StaleScreenshotError",
+    "ToolsCallTransport",
+    "UnsupportedActionError",
+]

@@ -185,6 +185,8 @@
 
 **驗收**用兩套 API 格式的本機測試資料，對同一扇合成視窗完成相同任務並核對接收端。另測縮放圖、舊圖、未支援的手勢、一次要求多個依賴同一張舊圖的點擊。第一個輸入消耗截圖後，下一個需要座標的輸入要先重新觀察。自動化測試可離線執行，實際模型 API 的相容性另列出驗證過的 SDK 版本與結果。
 
+**本次增量**只提供標準函式庫 Python 配接核心、呼叫端注入的同 session MCP transport、fake transport 離線測試與 [使用限制](COMPUTER_CLIENT.zh-TW.md)。每次只派送一個 action；Claude 批次整批拒絕並作廢舊圖；截圖 token 在輸入前消耗，錯誤／timeout 不重試。Claude toolset 停用不支援的 member，且只接受 MacControl 回傳視窗圖尺寸上限內的圖片，不縮圖或改座標。這個增量不實作第 15 項的連線管理、provider SDK／模型 API loop、全桌面顯示或真實 App 驗收；Claude schema 的全顯示器座標語意與 MacControl 單一視窗能力仍有限制，因此第 19 項尚未完成全部驗收。
+
 ## 如何判定可以交付
 
 - MCP 欄位、舊客戶端相容性、視窗幾何、錯誤語意及鎖定競態進入 [既有 CI](../scripts/ci.sh)。無 AX 的背景操作沿用 [AppKit fixture](../tests/BackgroundInputFixture.swift) 和 [桌面驗收入口](../tests/test_background_input_fixture.py)。原生桌面驗收由明確啟用的測試執行，並記錄所用的 macOS、App 版本與顯示器配置。
