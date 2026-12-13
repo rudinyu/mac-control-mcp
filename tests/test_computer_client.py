@@ -1623,6 +1623,99 @@ class AnthropicAdapterTests(unittest.TestCase):
         self.assertEqual(self.fake.calls[-1][1]["key"], "left")
         self.assertEqual(self.fake.calls[-1][1]["modifiers"], ["cmd"])
 
+    def test_anthropic_key_repeat_maps_one_dispatch_and_keeps_default_shape_private(self) -> None:
+        fake = FakeMCPTransport()
+        timeline = OperationTimeline()
+        adapter = AnthropicComputerAdapter(
+            fake, app="ANTHROPIC_KEY_REPEAT_APP_SENTINEL", window_id=55, timeline=timeline
+        )
+        adapter.handle_response(
+            _anthropic_response(_anthropic_call("ANTHROPIC_KEY_REPEAT_SCREEN", "screenshot", {}))
+        )
+        adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call("ANTHROPIC_KEY_REPEAT_CLICK", "left_click", {"coordinate": [10, 20]})
+            )
+        )
+        calls_before_keys = len(fake.calls)
+
+        default_result = adapter.handle_response(
+            _anthropic_response(_anthropic_call("ANTHROPIC_KEY_REPEAT_DEFAULT", "key", {"text": "a"}))
+        )
+        default_arguments = fake.calls[-1][1]
+        self.assertEqual(default_arguments["action"], "key")
+        self.assertEqual(default_arguments["key"], "a")
+        self.assertNotIn("repeat", default_arguments)
+        self.assertNotIn("is_error", default_result.provider_output[0])
+
+        explicit_one = adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call("ANTHROPIC_KEY_REPEAT_ONE", "key", {"text": "b", "repeat": 1})
+            )
+        )
+        self.assertNotIn("repeat", fake.calls[-1][1])
+        self.assertNotIn("is_error", explicit_one.provider_output[0])
+
+        repeat_result = adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call("ANTHROPIC_KEY_REPEAT_MAX", "key", {"text": "ctrl+c", "repeat": 100})
+            )
+        )
+        self.assertEqual(fake.calls[-1][1]["action"], "key")
+        self.assertEqual(fake.calls[-1][1]["key"], "c")
+        self.assertEqual(fake.calls[-1][1]["modifiers"], ["ctrl"])
+        self.assertEqual(fake.calls[-1][1]["repeat"], 100)
+        self.assertNotIn("is_error", repeat_result.provider_output[0])
+        self.assertEqual(len(fake.calls), calls_before_keys + 3)
+        self.assertEqual(
+            [event.action for event in timeline.replay()],
+            ["screenshot", "click", "key", "key", "key"],
+        )
+        serialized = timeline.to_json()
+        for secret in (
+            "ANTHROPIC_KEY_REPEAT_APP_SENTINEL", "ANTHROPIC_KEY_REPEAT_DEFAULT",
+            "ANTHROPIC_KEY_REPEAT_MAX", '"key":', '"repeat"', '"c"', '"ctrl"',
+        ):
+            self.assertNotIn(secret, serialized)
+        for result in (default_result, explicit_one, repeat_result):
+            evidence = json.dumps(result.mcp_evidence)
+            for secret in (
+                "ANTHROPIC_KEY_REPEAT_DEFAULT", "ANTHROPIC_KEY_REPEAT_ONE",
+                "ANTHROPIC_KEY_REPEAT_MAX", '"key":', '"repeat"', '"c"', '"ctrl"',
+            ):
+                self.assertNotIn(secret, evidence)
+
+    def test_anthropic_key_repeat_rejects_invalid_values_before_mcp_dispatch(self) -> None:
+        self._capture()
+        self.adapter.handle_response(
+            _anthropic_response(_anthropic_call("ANTHROPIC_KEY_REPEAT_CLICK", "left_click", {"coordinate": [1, 2]}))
+        )
+        calls_before = len(self.fake.calls)
+        invalid_values = (None, True, 1.0, 1.5, 0, 101, "2", [])
+        for index, repeat in enumerate(invalid_values):
+            with self.subTest(repeat=repeat):
+                result = self.adapter.handle_response(
+                    _anthropic_response(
+                        _anthropic_call(
+                            f"ANTHROPIC_KEY_REPEAT_BAD_{index}",
+                            "key",
+                            {"text": "a", "repeat": repeat},
+                        )
+                    )
+                )
+                self.assertTrue(result.provider_output[0]["is_error"])
+        extra = self.adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call(
+                    "ANTHROPIC_KEY_REPEAT_EXTRA",
+                    "key",
+                    {"text": "a", "repeat": 2, "extra": "REPEAT_EXTRA_SENTINEL"},
+                )
+            )
+        )
+        self.assertTrue(extra.provider_output[0]["is_error"])
+        self.assertEqual(len(self.fake.calls), calls_before)
+
     def test_anthropic_scroll_maps_text_modifiers_and_preserves_empty_shape(self) -> None:
         timeline = OperationTimeline()
         fake = FakeMCPTransport()
@@ -3049,6 +3142,123 @@ class AsyncComputerAdapterTests(unittest.IsolatedAsyncioTestCase):
                     )
                 )
                 self.assertTrue(result.provider_output[0]["is_error"])
+        self.assertEqual(len(transport.calls), calls_before)
+
+    async def test_anthropic_key_repeat_maps_one_dispatch_and_keeps_default_shape_private(self) -> None:
+        fake = FakeMCPTransport()
+        transport = AsyncFakeMCPTransport(fake)
+        timeline = OperationTimeline()
+        adapter = AsyncAnthropicComputerAdapter(
+            transport, app="ASYNC_ANTHROPIC_KEY_REPEAT_APP_SENTINEL", window_id=55, timeline=timeline
+        )
+        await adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call("ASYNC_ANTHROPIC_KEY_REPEAT_SCREEN", "screenshot", {})
+            )
+        )
+        await adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call(
+                    "ASYNC_ANTHROPIC_KEY_REPEAT_CLICK", "left_click", {"coordinate": [10, 20]}
+                )
+            )
+        )
+        calls_before_keys = len(transport.calls)
+
+        default_result = await adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call("ASYNC_ANTHROPIC_KEY_REPEAT_DEFAULT", "key", {"text": "a"})
+            )
+        )
+        self.assertEqual(transport.calls[-1][1]["action"], "key")
+        self.assertEqual(transport.calls[-1][1]["key"], "a")
+        self.assertNotIn("repeat", transport.calls[-1][1])
+        self.assertNotIn("is_error", default_result.provider_output[0])
+
+        explicit_one = await adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call(
+                    "ASYNC_ANTHROPIC_KEY_REPEAT_ONE", "key", {"text": "b", "repeat": 1}
+                )
+            )
+        )
+        self.assertNotIn("repeat", transport.calls[-1][1])
+        self.assertNotIn("is_error", explicit_one.provider_output[0])
+
+        repeat_result = await adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call(
+                    "ASYNC_ANTHROPIC_KEY_REPEAT_MAX",
+                    "key",
+                    {"text": "ctrl+c", "repeat": 100},
+                )
+            )
+        )
+        self.assertEqual(transport.calls[-1][1]["action"], "key")
+        self.assertEqual(transport.calls[-1][1]["key"], "c")
+        self.assertEqual(transport.calls[-1][1]["modifiers"], ["ctrl"])
+        self.assertEqual(transport.calls[-1][1]["repeat"], 100)
+        self.assertNotIn("is_error", repeat_result.provider_output[0])
+        self.assertEqual(len(transport.calls), calls_before_keys + 3)
+        self.assertEqual(
+            [event.action for event in timeline.replay()],
+            ["screenshot", "click", "key", "key", "key"],
+        )
+        serialized = timeline.to_json()
+        for secret in (
+            "ASYNC_ANTHROPIC_KEY_REPEAT_APP_SENTINEL",
+            "ASYNC_ANTHROPIC_KEY_REPEAT_DEFAULT",
+            "ASYNC_ANTHROPIC_KEY_REPEAT_MAX", '"key":', '"repeat"', '"c"', '"ctrl"',
+        ):
+            self.assertNotIn(secret, serialized)
+        for result in (default_result, explicit_one, repeat_result):
+            evidence = json.dumps(result.mcp_evidence)
+            for secret in (
+                "ASYNC_ANTHROPIC_KEY_REPEAT_DEFAULT", "ASYNC_ANTHROPIC_KEY_REPEAT_ONE",
+                "ASYNC_ANTHROPIC_KEY_REPEAT_MAX", '"key":', '"repeat"', '"c"', '"ctrl"'
+            ):
+                self.assertNotIn(secret, evidence)
+
+    async def test_anthropic_key_repeat_rejects_invalid_values_before_async_mcp(self) -> None:
+        fake = FakeMCPTransport()
+        transport = AsyncFakeMCPTransport(fake)
+        adapter = AsyncAnthropicComputerAdapter(transport, app="TestApp", window_id=55)
+        await adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call("ASYNC_ANTHROPIC_KEY_REPEAT_SCREEN", "screenshot", {})
+            )
+        )
+        await adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call(
+                    "ASYNC_ANTHROPIC_KEY_REPEAT_CLICK", "left_click", {"coordinate": [1, 2]}
+                )
+            )
+        )
+        calls_before = len(transport.calls)
+        invalid_values = (None, True, 1.0, 1.5, 0, 101, "2", [])
+        for index, repeat in enumerate(invalid_values):
+            with self.subTest(repeat=repeat):
+                result = await adapter.handle_response(
+                    _anthropic_response(
+                        _anthropic_call(
+                            f"ASYNC_ANTHROPIC_KEY_REPEAT_BAD_{index}",
+                            "key",
+                            {"text": "a", "repeat": repeat},
+                        )
+                    )
+                )
+                self.assertTrue(result.provider_output[0]["is_error"])
+        extra = await adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call(
+                    "ASYNC_ANTHROPIC_KEY_REPEAT_EXTRA",
+                    "key",
+                    {"text": "a", "repeat": 2, "extra": "ASYNC_REPEAT_EXTRA_SENTINEL"},
+                )
+            )
+        )
+        self.assertTrue(extra.provider_output[0]["is_error"])
         self.assertEqual(len(transport.calls), calls_before)
 
     async def test_anthropic_wait_invalidates_sleeps_and_dispatches_only_fresh_screenshots(self) -> None:

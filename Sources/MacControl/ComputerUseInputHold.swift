@@ -21,6 +21,7 @@ struct ComputerUsePlannedKeyEvent: Equatable {
 enum ComputerUseInputHold {
     static let maximumMilliseconds = 1_000
     static let maximumValidationIntervalMilliseconds = 25
+    static let maximumRepeatCount = 100
     private static let nanosecondsPerMillisecond: UInt64 = 1_000_000
     private static let modifierOrder = ["cmd", "shift", "alt", "ctrl"]
     private static let modifierKeyCodes: [String: UInt16] = [
@@ -83,6 +84,41 @@ enum ComputerUseInputHold {
                                                releaseHeldInputIfAborted: nil,
                                                holdMilliseconds: nil)
         ]
+    }
+
+    /// Parses the optional key repeat count without accepting booleans or floating-point JSON numbers.
+    static func repeatCount(_ raw: Any?) throws -> Int {
+        guard let raw else { return 1 }
+        guard let number = raw as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID() else {
+            throw ToolFailure("repeat must be an integer from 1 to \(maximumRepeatCount).")
+        }
+        let numberType = String(cString: number.objCType)
+        guard ["c", "s", "i", "l", "q", "C", "S", "I", "L", "Q"].contains(numberType) else {
+            throw ToolFailure("repeat must be an integer from 1 to \(maximumRepeatCount).")
+        }
+        let value = number.doubleValue
+        guard value.isFinite, value.rounded(.towardZero) == value,
+              (1...Double(maximumRepeatCount)).contains(value) else {
+            throw ToolFailure("repeat must be an integer from 1 to \(maximumRepeatCount).")
+        }
+        return Int(value)
+    }
+
+    /// Makes one separately validated down/up group for each key press in a bounded repeat action.
+    static func repeatedKeyEventPlan<Event>(repeatCount: Int, makeEvents: () throws -> (Event, Event)) throws
+        -> [ComputerUseInputHoldEventGroupPlan<Event>] {
+        guard (1...maximumRepeatCount).contains(repeatCount) else {
+            throw ToolFailure("repeat must be an integer from 1 to \(maximumRepeatCount).")
+        }
+        return try (0..<repeatCount).map { _ in
+            let (downEvent, upEvent) = try makeEvents()
+            return ComputerUseInputHoldEventGroupPlan(events: [downEvent, upEvent],
+                                                      beginsHeldInput: false,
+                                                      endsHeldInput: false,
+                                                      releaseHeldInputIfAborted: nil,
+                                                      holdMilliseconds: nil)
+        }
     }
 
     /// Builds a physical modifier chord around one key for a bounded hold.

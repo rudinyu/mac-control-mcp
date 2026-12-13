@@ -12,8 +12,18 @@ struct ComputerUseInputHoldTests {
         precondition(minimum == 1)
         precondition(maximum == 1_000)
 
+        let omittedRepeat = try ComputerUseInputHold.repeatCount(nil)
+        let minimumRepeat = try ComputerUseInputHold.repeatCount(1)
+        let maximumRepeat = try ComputerUseInputHold.repeatCount(100)
+        precondition(omittedRepeat == 1, "an omitted key repeat must preserve one press")
+        precondition(minimumRepeat == 1)
+        precondition(maximumRepeat == 100)
+
         for invalid: Any in [true, 0, -1, 1_001, 1.5, "10", NSNull()] {
             try rejected { try ComputerUseInputHold.milliseconds(invalid) }
+        }
+        for invalid: Any in [true, 0, 101, 1.0, 1.5, "2", NSNull()] {
+            try rejected { try ComputerUseInputHold.repeatCount(invalid) }
         }
         try rejected { try ComputerUseInputHold.validationIntervals(milliseconds: 0) }
         try rejected { try ComputerUseInputHold.validationIntervals(milliseconds: 1_001) }
@@ -35,6 +45,35 @@ struct ComputerUseInputHoldTests {
         precondition(!immediate[0].beginsHeldInput && !immediate[0].endsHeldInput
                      && immediate[0].releaseHeldInputIfAborted == nil
                      && immediate[0].holdMilliseconds == nil)
+
+        var singleFactoryCalls = 0
+        let repeatedOne = try ComputerUseInputHold.repeatedKeyEventPlan(repeatCount: 1) {
+            singleFactoryCalls += 1
+            return ("key-down-\(singleFactoryCalls)", "key-up-\(singleFactoryCalls)")
+        }
+        precondition(singleFactoryCalls == 1 && repeatedOne.count == 1
+                     && repeatedOne[0].events == ["key-down-1", "key-up-1"]
+                     && !repeatedOne[0].beginsHeldInput && !repeatedOne[0].endsHeldInput,
+                     "repeat=1 must remain one immediate down/up pair")
+        var maximumFactoryCalls = 0
+        let repeatedMaximum = try ComputerUseInputHold.repeatedKeyEventPlan(repeatCount: 100) {
+            maximumFactoryCalls += 1
+            return ("key-down-\(maximumFactoryCalls)", "key-up-\(maximumFactoryCalls)")
+        }
+        precondition(maximumFactoryCalls == 100 && repeatedMaximum.count == 100
+                     && repeatedMaximum.enumerated().allSatisfy { index, group in
+                         group.events == ["key-down-\(index + 1)", "key-up-\(index + 1)"]
+                     }
+                     && repeatedMaximum.allSatisfy { !$0.beginsHeldInput && !$0.endsHeldInput },
+                     "repeat=100 must build a fresh down/up pair per separately validated group")
+        try rejected {
+            try ComputerUseInputHold.repeatedKeyEventPlan(
+                repeatCount: 0, makeEvents: { ("key-down", "key-up") })
+        }
+        try rejected {
+            try ComputerUseInputHold.repeatedKeyEventPlan(
+                repeatCount: 101, makeEvents: { ("key-down", "key-up") })
+        }
 
         let heldClick = try ComputerUseInputHold.eventPlan(milliseconds: 250,
                                                             downEvent: "mouse-down", upEvent: "mouse-up")

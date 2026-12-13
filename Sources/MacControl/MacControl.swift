@@ -1708,6 +1708,8 @@ private final class MacControlServer: MCPServer {
                         "horizontal": ["type": "integer", "minimum": -scrollLimit, "maximum": scrollLimit, "description": "For scroll, positive values scroll left. Requires x and y."],
                         "text": ["type": "string", "maxLength": textLimit, "description": "For type: Unicode text entered with direct key events; the system clipboard is not changed."],
                         "key": ["type": "string", "description": "For key: a character on the active keyboard layout or a named key such as enter, return, tab, escape, backspace, delete, arrows, or F1-F20."],
+                        "repeat": ["type": "integer", "minimum": 1, "maximum": ComputerUseInputHold.maximumRepeatCount,
+                                   "default": 1, "description": "For action=key with key only: repeat one key down/up pair 1–100 times in this single action. Omitted or 1 preserves one press; values above 1 cannot be combined with hold_ms or the held multi-key keys chord."],
                         "keys": ["type": "array", "minItems": 2, "maxItems": 4,
                                  "items": ["type": "string"], "uniqueItems": true,
                                  "description": "For action=key only: 2–4 unique ordinary key names, in key-down order. Requires hold_ms and is mutually exclusive with key. Modifiers belong in the modifiers field. Names that alias the same physical key are rejected."],
@@ -2086,6 +2088,10 @@ private final class MacControlServer: MCPServer {
                                                                      action: action,
                                                                      background: background)
         let holdMilliseconds = try ComputerUseInputHold.milliseconds(args["hold_ms"])
+        let keyRepeatCount = try ComputerUseInputHold.repeatCount(action == "key" ? args["repeat"] : nil)
+        guard keyRepeatCount == 1 || holdMilliseconds == 0 else {
+            throw ToolFailure("repeat above 1 cannot be combined with hold_ms or a held key chord; no input was sent.")
+        }
         guard args["hold_ms"] == nil || action == "click" || action == "key" else {
             throw ToolFailure("hold_ms is only used with action=click or action=key; no input was sent.")
         }
@@ -2212,6 +2218,7 @@ private final class MacControlServer: MCPServer {
         return try computerUseAction(action, args: args, target: target, session: session,
                                      skyLightClick: skyLightClick,
                                      holdMilliseconds: holdMilliseconds,
+                                     repeatCount: keyRepeatCount,
                                      resolvedMultiKeys: resolvedMultiKeys,
                                      waitAfterMilliseconds: waitAfterMilliseconds)
     }
@@ -2301,7 +2308,7 @@ private final class MacControlServer: MCPServer {
         case "drag": return common.union(["x", "y", "to_x", "to_y", "path", "modifiers"])
         case "scroll": return common.union(["x", "y", "vertical", "horizontal", "modifiers"])
         case "type": return common.union(["text"])
-        case "key": return common.union(["key", "keys", "modifiers", "hold_ms"])
+        case "key": return common.union(["key", "keys", "modifiers", "hold_ms", "repeat"])
         default: return common
         }
     }
@@ -3082,7 +3089,11 @@ private final class MacControlServer: MCPServer {
     }
 
     private func computerUseKeyEvents(_ keyName: String, modifiers: [String], holdMilliseconds: Int,
+                                      repeatCount: Int,
                                       surface: ComputerUseScreen.Surface) throws -> ([ComputerUseEventGroup], String) {
+        guard repeatCount == 1 || holdMilliseconds == 0 else {
+            throw ToolFailure("repeat above 1 cannot be combined with hold_ms; no input was sent.")
+        }
         let code: CGKeyCode
         if let named = namedKeyCodes[keyName] {
             code = named
@@ -3129,16 +3140,32 @@ private final class MacControlServer: MCPServer {
             let description = (modifiers + [keyName]).joined(separator: "+")
             return (groups, "\(description) held for \(holdMilliseconds) ms")
         }
-        let keyDown = try computerUseKeyEvent(surface: surface, keyDown: true,
-                                              characters: characters.characters,
-                                              charactersIgnoringModifiers: characters.charactersIgnoringModifiers,
-                                              keyCode: code, flags: flags)
-        let keyUp = try computerUseKeyEvent(surface: surface, keyDown: false,
-                                            characters: characters.characters,
-                                            charactersIgnoringModifiers: characters.charactersIgnoringModifiers,
-                                            keyCode: code, flags: flags)
-        let groups = try ComputerUseInputHold.eventPlan(milliseconds: holdMilliseconds,
-                                                        downEvent: keyDown, upEvent: keyUp).map { plan in
+        let eventPlan: [ComputerUseInputHoldEventGroupPlan<CGEvent>]
+        if repeatCount > 1 {
+            eventPlan = try ComputerUseInputHold.repeatedKeyEventPlan(repeatCount: repeatCount) {
+                let keyDown = try self.computerUseKeyEvent(surface: surface, keyDown: true,
+                                                           characters: characters.characters,
+                                                           charactersIgnoringModifiers: characters.charactersIgnoringModifiers,
+                                                           keyCode: code, flags: flags)
+                let keyUp = try self.computerUseKeyEvent(surface: surface, keyDown: false,
+                                                         characters: characters.characters,
+                                                         charactersIgnoringModifiers: characters.charactersIgnoringModifiers,
+                                                         keyCode: code, flags: flags)
+                return (keyDown, keyUp)
+            }
+        } else {
+            let keyDown = try computerUseKeyEvent(surface: surface, keyDown: true,
+                                                  characters: characters.characters,
+                                                  charactersIgnoringModifiers: characters.charactersIgnoringModifiers,
+                                                  keyCode: code, flags: flags)
+            let keyUp = try computerUseKeyEvent(surface: surface, keyDown: false,
+                                                characters: characters.characters,
+                                                charactersIgnoringModifiers: characters.charactersIgnoringModifiers,
+                                                keyCode: code, flags: flags)
+            eventPlan = try ComputerUseInputHold.eventPlan(milliseconds: holdMilliseconds,
+                                                           downEvent: keyDown, upEvent: keyUp)
+        }
+        let groups = eventPlan.map { plan in
             ComputerUseEventGroup(events: plan.events, points: [], keyboard: true,
                                   beginsHeldInput: plan.beginsHeldInput,
                                   endsHeldInput: plan.endsHeldInput,
@@ -3608,6 +3635,7 @@ private final class MacControlServer: MCPServer {
     private func computerUseAction(_ action: String, args: [String: Any], target: NSRunningApplication,
                                    session: ComputerUseSession, skyLightClick: Bool,
                                    holdMilliseconds: Int,
+                                   repeatCount: Int,
                                    resolvedMultiKeys: [ComputerUseResolvedKey]?,
                                    waitAfterMilliseconds: Int) throws -> [String: Any] {
         let surface = session.frame.surface
@@ -3866,6 +3894,7 @@ private final class MacControlServer: MCPServer {
                 guard !keyName.isEmpty else { throw ToolFailure("key must be a character or named key.") }
                 (keyGroups, description) = try computerUseKeyEvents(keyName, modifiers: modifiers,
                                                                       holdMilliseconds: holdMilliseconds,
+                                                                      repeatCount: repeatCount,
                                                                       surface: surface)
             }
             groups = keyGroups

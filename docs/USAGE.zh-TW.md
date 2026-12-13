@@ -105,6 +105,8 @@ Chrome、Firefox 和 Safari 的網頁操作方式，請參閱[瀏覽器 DOM 控�
 {"app":"TextEdit","action":"scroll","screenshot_id":"mac_computer_use回傳的新ID","x":120,"y":80,"vertical":-3,"modifiers":["shift"]}
 ```
 
+`action: "key"` 可選 `repeat`，必須是 1–100 的 exact integer（預設 1）。省略或 1 仍只送一組 key down/up，且 MacControl arguments 不增加 `repeat` 欄位。大於 1 時，同一個 MCP action 會建立指定數量的全新 down/up 事件組；每組前都重新檢查取消狀態、目標／視窗／frame、前景、鍵盤準備狀態與 Secure Event Input。`repeat` 大於 1 不可搭配 `hold_ms` 或需按住的多鍵 `keys` chord。若前幾組已送出而後續安全檢查失敗，結果為未知；截圖 ID 已消耗，系統不會自動重試。Operation timeline 只記固定 `key` action，不記 key 名稱或 repeat 數量。
+
 截圖綁定的左鍵 `click` 或 `key` 動作可選擇傳入 `hold_ms`，按住左鍵或鍵盤輸入 1–1000 毫秒；省略時維持原本立即 down/up 行為。`key` 單一普通鍵沿用 `key` 欄位，可搭配既有的 `modifiers`。若要按住 2–4 個普通鍵，請依按下順序放入 `keys`，並且必須提供 `hold_ms`；`key` 和 `keys` 不可同時出現。可選的修飾鍵依 `cmd`、`shift`、`alt`、`ctrl` 固定順序按下，再依輸入順序按下普通鍵；等待指定時間後先以反向順序放開普通鍵，再依反向順序放開修飾鍵。空白／未知名稱、重複名稱或指向同一實體按鍵的別名、放在 `keys` 中的修飾鍵，以及超過四個普通鍵都會在送出事件前拒絕。仍不支援文字或單獨按住修飾鍵。鍵盤動作須使用回傳 `keyboard_ready: true` 的新截圖，且 Secure Event Input 必須關閉。按住期間，MacControl 會以單調時鐘期限及有界等待，每隔不超過 25 毫秒重驗取消狀態、截圖視窗身分、前景、螢幕簾幕和輸入安全條件。若任何 key-down 已送出後檢查失敗，會盡力逐一送出所有已按下按鍵與修飾鍵的 key-up，並回報結果未知；截圖 ID 已消耗，請先取得新截圖並檢查狀態，再決定下一步。其他 action 不接受 `hold_ms`；`method: "sky_click"` 不支援按住，會在送出事件前拒絕。
 
 ```json

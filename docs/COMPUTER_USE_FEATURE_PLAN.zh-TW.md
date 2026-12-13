@@ -285,6 +285,8 @@
 
 **本次 OpenAI right-click modifier 增量（0.77.0／build 102）：**sync／async `OpenAIComputerAdapter` 的 Responses `click` 在 `button: "right"` 時現接受可選 `keys` modifier，沿用 `ctrl`／`control`、`shift`、`alt`／`option`、`meta`／`cmd`／`command` alias 與既有重複別名拒絕，映射成一次 MacControl `right_click` 的 `modifiers`。省略、null 或空陣列維持原本不帶 modifiers 的參數 shape；未知鍵、重複／同義別名、一般按鍵、錯型、額外欄位與越界座標仍在 dispatch 前拒絕。沿用單 action、一次性 screenshot token、既有未驗證 evidence、timeline 隱私與不重試行為；沒有新增其他 click button。Fake transport 測試覆蓋 sync／async alias mapping、空值相容、錯誤輸入零派送、evidence 與 timeline 隱私，未呼叫 OpenAI API 或操作 GUI；完整 provider loop 和實機驗收仍未完成。
 
+**本次 Anthropic key repeat 增量（0.78.0／build 103）：**`computer_toolset_20260801` 的 `key` member 現接受 `repeat` exact integer 1–100，省略預設 1。Sync／async provider adapter 對省略與 1 維持舊 arguments shape，不送 `repeat: 1`；只有大於 1 時才在同一個 `mac_computer_use action=key` 加 repeat 欄位。原生 schema、action allowlist 和 runtime 僅對 key action 接受該欄位；native event planner 每次為一組 down/up 建立新事件並獨立進行 cancellation、window/frame/foreground 與 input-safety revalidation。Repeat 大於 1 與 `hold_ms`／held multi-key `keys` chord 不相容，fail closed；token、keyboard readiness、Secure Event Input、protected app、unknown outcome/no retry 保持既有契約。Timeline 仍只記固定 `key` enum，沒有 key name 或 repeat 數。Fake provider、protocol/schema、native event planner 測試涵蓋型別／範圍、1／100 pair 數、零派送拒絕、單次 MCP action 與隱私；未呼叫真實 provider API 或操作 GUI，未做真實 App 接收端驗收。
+
 ## 如何判定可以交付
 
 - MCP 欄位、舊客戶端相容性、視窗幾何、錯誤語意及鎖定競態進入 [既有 CI](../scripts/ci.sh)。無 AX 的背景操作沿用 [AppKit fixture](../tests/BackgroundInputFixture.swift) 和 [桌面驗收入口](../tests/test_background_input_fixture.py)。原生桌面驗收由明確啟用的測試執行，並記錄所用的 macOS、App 版本與顯示器配置。
