@@ -63,6 +63,7 @@ class FakeBrowserMCP:
         self.ref_value: str | None = None
         self.extra_snapshot_evidence: dict[str, Any] = {}
         self.extra_action_evidence: dict[str, Any] = {}
+        self.content_pages: dict[str | None, Mapping[str, Any]] | None = None
 
     def __call__(
         self,
@@ -101,9 +102,18 @@ class FakeBrowserMCP:
             if not self.omit_snapshot_browser:
                 evidence["browser"] = self.snapshot_browser or arguments["browser"]
             if arguments.get("include_content") is True:
-                evidence["content"] = ([{"type": "paragraph", "text": self.page_content}]
-                                        if self.visible and self.filled_value is not None else [])
-                evidence["content_truncated"] = False
+                if self.content_pages is None:
+                    evidence["content"] = ([{"type": "paragraph", "text": self.page_content}]
+                                            if self.visible and self.filled_value is not None else [])
+                    evidence["content_truncated"] = False
+                else:
+                    page = self.content_pages.get(arguments.get("content_cursor"))
+                    if page is None:
+                        raise AssertionError("unexpected content cursor in synthetic test")
+                    evidence["content"] = page.get("content", [])
+                    for field in ("content_truncated", "next_content_cursor"):
+                        if field in page:
+                            evidence[field] = page[field]
             evidence.update(self.extra_snapshot_evidence)
             return {"isError": False, "structuredContent": evidence, "content": []}
         if tool != "mac_browser_action":
@@ -782,6 +792,192 @@ class BrowserWorkflowSerializationTests(unittest.TestCase):
 
         self.assertNotIn("EXPORT_SECRET", str(caught.exception))
 
+    @staticmethod
+    def _content_step(kind: str) -> WorkflowStep:
+        if kind == "wait_visible_text":
+            return WorkflowStep.wait_for_text(
+                "scan", expected_text="PAGINATED_EXPECTED_SECRET", timeout_ms=2_000
+            )
+        return WorkflowStep.readback_text(
+            "scan", expected_text="PAGINATED_EXPECTED_SECRET", timeout_ms=2_000
+        )
+
+    @staticmethod
+    def _paginated_pages(cursor: str) -> dict[str | None, Mapping[str, Any]]:
+        return {
+            None: {
+                "content": [{"type": "paragraph", "text": "FIRST_PAGE_PRIVATE_SECRET"}],
+                "content_truncated": True,
+                "next_content_cursor": cursor,
+            },
+            cursor: {
+                "content": [{"type": "paragraph", "text": "PAGINATED_EXPECTED_SECRET"}],
+                "content_truncated": False,
+            },
+        }
+
+    @staticmethod
+    def _assert_cursor_privacy(
+        test: unittest.TestCase,
+        result: Any,
+        timeline: OperationTimeline,
+        cursor: str,
+    ) -> None:
+        event_json = timeline.to_json()
+        result_json = json.dumps(result.as_dict(), sort_keys=True)
+        replay_json = json.dumps([event.as_dict() for event in timeline.replay()], sort_keys=True)
+        for secret in ("bcp-", cursor, "PAGINATED_EXPECTED_SECRET", "FIRST_PAGE_PRIVATE_SECRET"):
+            test.assertNotIn(secret, event_json)
+            test.assertNotIn(secret, result_json)
+            test.assertNotIn(secret, replay_json)
+
+    def test_readback_and_wait_follow_content_cursor_without_dispatch(self) -> None:
+        cursor = "bcp-" + "a" * 48
+        for kind in ("wait_visible_text", "readback"):
+            with self.subTest(kind=kind):
+                fake = FakeBrowserMCP()
+                pages = self._paginated_pages(cursor)
+                if kind == "readback":
+                    first_page = dict(pages[None])
+                    first_page.pop("content_truncated")
+                    pages[None] = first_page
+                fake.content_pages = pages
+                timeline = OperationTimeline()
+                clock = FakeClock()
+                runner = BrowserWorkflowRunner(fake, clock=clock, sleep=clock.sleep, timeline=timeline)
+                workflow = BrowserWorkflow("cursor_scan", "chrome", 17, (self._content_step(kind),))
+                runner.register(workflow)
+
+                result = runner.run("cursor_scan")
+
+                self.assertEqual(result.state, "completed")
+                self.assertEqual(result.steps[0].state, "observed" if kind == "wait_visible_text" else "verified")
+                self.assertEqual(fake.action_calls, [])
+                snapshot_calls = [arguments for name, arguments, _ in fake.calls if name == "mac_browser_snapshot"]
+                self.assertEqual(len(snapshot_calls), 2)
+                self.assertTrue(all(arguments["browser"] == "chrome" for arguments in snapshot_calls))
+                self.assertTrue(all(arguments["tab_id"] == 17 for arguments in snapshot_calls))
+                self.assertTrue(all(arguments["include_content"] is True for arguments in snapshot_calls))
+                self.assertNotIn("content_cursor", snapshot_calls[0])
+                self.assertEqual(snapshot_calls[1]["content_cursor"], cursor)
+                self._assert_cursor_privacy(self, result, timeline, cursor)
+
+    def test_invalid_or_incomplete_content_cursor_stops_without_dispatch(self) -> None:
+        cursor = "bcp-" + "b" * 48
+        cases: dict[str, dict[str | None, Mapping[str, Any]]] = {
+            "truncated_without_cursor": {
+                None: {
+                    "content": [{"type": "paragraph", "text": "PAGINATED_EXPECTED_SECRET"}],
+                    "content_truncated": True,
+                },
+            },
+            "malformed_cursor": {
+                None: {
+                    "content": [{"type": "paragraph", "text": "PAGINATED_EXPECTED_SECRET"}],
+                    "content_truncated": True,
+                    "next_content_cursor": "bcp-BAD",
+                },
+            },
+            "malformed_truncated": {
+                None: {
+                    "content": [{"type": "paragraph", "text": "PAGINATED_EXPECTED_SECRET"}],
+                    "content_truncated": 1,
+                },
+            },
+            "false_truncated_with_cursor": {
+                None: {"content": [], "content_truncated": False, "next_content_cursor": cursor},
+            },
+            "repeated_cursor": {
+                None: {"content": [], "content_truncated": True, "next_content_cursor": cursor},
+                cursor: {
+                    "content": [{"type": "paragraph", "text": "PAGINATED_EXPECTED_SECRET"}],
+                    "content_truncated": True,
+                    "next_content_cursor": cursor,
+                },
+            },
+        }
+        page_limit: dict[str | None, Mapping[str, Any]] = {}
+        cursors = [f"bcp-{index:048x}" for index in range(1, 17)]
+        for page_index in range(16):
+            page_key = None if page_index == 0 else cursors[page_index - 1]
+            page_limit[page_key] = {
+                "content": [],
+                "content_truncated": True,
+                "next_content_cursor": cursors[page_index],
+            }
+        cases["page_limit"] = page_limit
+
+        for name, pages in cases.items():
+            with self.subTest(case=name):
+                fake = FakeBrowserMCP()
+                fake.content_pages = pages
+                timeline = OperationTimeline()
+                runner = BrowserWorkflowRunner(fake, timeline=timeline)
+                workflow = BrowserWorkflow("cursor_scan", "chrome", 17, (self._content_step("readback"),))
+                runner.register(workflow)
+
+                result = runner.run("cursor_scan")
+
+                self.assertEqual(result.stop_reason, "content_unavailable")
+                self.assertEqual(result.steps[0].state, "failed")
+                self.assertEqual(fake.action_calls, [])
+                self.assertEqual(fake.snapshot_count, 16 if name == "page_limit" else (2 if name == "repeated_cursor" else 1))
+                self._assert_cursor_privacy(self, result, timeline, cursor)
+
+    def test_page_limit_preserves_match_on_last_page(self) -> None:
+        cursors = [f"bcp-{index + 200:048x}" for index in range(16)]
+        pages: dict[str | None, Mapping[str, Any]] = {}
+        for page_index in range(16):
+            page_key = None if page_index == 0 else cursors[page_index - 1]
+            pages[page_key] = {
+                "content": ([{"type": "paragraph", "text": "PAGINATED_EXPECTED_SECRET"}]
+                            if page_index == 15 else []),
+                "content_truncated": True,
+                "next_content_cursor": cursors[page_index],
+            }
+        fake = FakeBrowserMCP()
+        fake.content_pages = pages
+        timeline = OperationTimeline()
+        runner = BrowserWorkflowRunner(fake, timeline=timeline)
+        runner.register(BrowserWorkflow("cursor_last_page_match", "chrome", 17,
+                                        (self._content_step("readback"),)))
+
+        result = runner.run("cursor_last_page_match")
+
+        self.assertEqual(result.state, "completed")
+        self.assertTrue(result.steps[0].observed)
+        self.assertEqual(fake.snapshot_count, 16)
+        self.assertEqual(fake.action_calls, [])
+        self._assert_cursor_privacy(self, result, timeline, cursors[-1])
+
+    def test_content_cursor_is_not_passed_to_mutation_or_ref(self) -> None:
+        cursor = "bcp-" + "e" * 48
+        fake = FakeBrowserMCP()
+        fake.content_pages = self._paginated_pages(cursor)
+        runner = BrowserWorkflowRunner(fake)
+        runner.register(BrowserWorkflow(
+            "cursor_then_action",
+            "chrome",
+            17,
+            (
+                self._content_step("wait_visible_text"),
+                WorkflowStep.act("act", role="textbox", label="Search", action="click"),
+            ),
+        ))
+
+        result = runner.run("cursor_then_action")
+
+        self.assertEqual(result.state, "completed")
+        self.assertEqual(len(fake.action_calls), 1)
+        self.assertNotIn("content_cursor", fake.action_calls[0])
+        self.assertEqual(fake.action_calls[0]["ref"], fake.snapshot_refs[-1])
+        action_snapshots = [
+            arguments for name, arguments, _ in fake.calls
+            if name == "mac_browser_snapshot" and arguments.get("include_content") is not True
+        ]
+        self.assertEqual(len(action_snapshots), 1)
+        self.assertNotIn("content_cursor", action_snapshots[0])
+
 
 class AsyncBrowserWorkflowTests(unittest.IsolatedAsyncioTestCase):
     def make_runner(
@@ -1172,6 +1368,162 @@ class AsyncBrowserWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(failing_fake.action_calls), 1)
         self.assertEqual(len(failing_transport.calls), 2)
         self.assertEqual(len(failing_timeline), 0)
+
+
+    async def test_readback_and_wait_follow_content_cursor_without_dispatch(self) -> None:
+        cursor = "bcp-" + "c" * 48
+        for kind in ("wait_visible_text", "readback"):
+            with self.subTest(kind=kind):
+                fake = FakeBrowserMCP()
+                pages = BrowserWorkflowSerializationTests._paginated_pages(cursor)
+                if kind == "readback":
+                    first_page = dict(pages[None])
+                    first_page.pop("content_truncated")
+                    pages[None] = first_page
+                fake.content_pages = pages
+                timeline = OperationTimeline()
+                runner, transport, _ = self.make_runner(fake, timeline=timeline)
+                workflow = BrowserWorkflow(
+                    "async_cursor_scan", "firefox", 29,
+                    (BrowserWorkflowSerializationTests._content_step(kind),),
+                )
+                runner.register(workflow)
+
+                result = await runner.run("async_cursor_scan")
+
+                self.assertEqual(result.state, "completed")
+                self.assertEqual(result.steps[0].state, "observed" if kind == "wait_visible_text" else "verified")
+                self.assertEqual(fake.action_calls, [])
+                snapshot_calls = [arguments for name, arguments, _ in transport.calls
+                                  if name == "mac_browser_snapshot"]
+                self.assertEqual(len(snapshot_calls), 2)
+                self.assertTrue(all(arguments["browser"] == "firefox" for arguments in snapshot_calls))
+                self.assertTrue(all(arguments["tab_id"] == 29 for arguments in snapshot_calls))
+                self.assertTrue(all(arguments["include_content"] is True for arguments in snapshot_calls))
+                self.assertNotIn("content_cursor", snapshot_calls[0])
+                self.assertEqual(snapshot_calls[1]["content_cursor"], cursor)
+                BrowserWorkflowSerializationTests._assert_cursor_privacy(self, result, timeline, cursor)
+
+    async def test_invalid_or_incomplete_content_cursor_stops_without_dispatch(self) -> None:
+        cursor = "bcp-" + "d" * 48
+        cases: dict[str, dict[str | None, Mapping[str, Any]]] = {
+            "truncated_without_cursor": {
+                None: {
+                    "content": [{"type": "paragraph", "text": "PAGINATED_EXPECTED_SECRET"}],
+                    "content_truncated": True,
+                },
+            },
+            "malformed_cursor": {
+                None: {
+                    "content": [{"type": "paragraph", "text": "PAGINATED_EXPECTED_SECRET"}],
+                    "content_truncated": True,
+                    "next_content_cursor": "bcp-BAD",
+                },
+            },
+            "malformed_truncated": {
+                None: {
+                    "content": [{"type": "paragraph", "text": "PAGINATED_EXPECTED_SECRET"}],
+                    "content_truncated": "not-bool",
+                },
+            },
+            "false_truncated_with_cursor": {
+                None: {"content": [], "content_truncated": False, "next_content_cursor": cursor},
+            },
+            "repeated_cursor": {
+                None: {"content": [], "content_truncated": True, "next_content_cursor": cursor},
+                cursor: {
+                    "content": [{"type": "paragraph", "text": "PAGINATED_EXPECTED_SECRET"}],
+                    "content_truncated": True,
+                    "next_content_cursor": cursor,
+                },
+            },
+        }
+        page_limit: dict[str | None, Mapping[str, Any]] = {}
+        cursors = [f"bcp-{index + 100:048x}" for index in range(16)]
+        for page_index in range(16):
+            page_key = None if page_index == 0 else cursors[page_index - 1]
+            page_limit[page_key] = {
+                "content": [],
+                "content_truncated": True,
+                "next_content_cursor": cursors[page_index],
+            }
+        cases["page_limit"] = page_limit
+
+        for name, pages in cases.items():
+            with self.subTest(case=name):
+                fake = FakeBrowserMCP()
+                fake.content_pages = pages
+                timeline = OperationTimeline()
+                runner, transport, _ = self.make_runner(fake, timeline=timeline)
+                runner.register(BrowserWorkflow(
+                    "async_cursor_scan", "safari", 31,
+                    (BrowserWorkflowSerializationTests._content_step("readback"),),
+                ))
+
+                result = await runner.run("async_cursor_scan")
+
+                self.assertEqual(result.stop_reason, "content_unavailable")
+                self.assertEqual(result.steps[0].state, "failed")
+                self.assertEqual(fake.action_calls, [])
+                self.assertEqual(
+                    fake.snapshot_count,
+                    16 if name == "page_limit" else (2 if name == "repeated_cursor" else 1),
+                )
+                BrowserWorkflowSerializationTests._assert_cursor_privacy(self, result, timeline, cursor)
+
+    async def test_page_limit_preserves_match_on_last_page(self) -> None:
+        cursors = [f"bcp-{index + 300:048x}" for index in range(16)]
+        pages: dict[str | None, Mapping[str, Any]] = {}
+        for page_index in range(16):
+            page_key = None if page_index == 0 else cursors[page_index - 1]
+            pages[page_key] = {
+                "content": ([{"type": "paragraph", "text": "PAGINATED_EXPECTED_SECRET"}]
+                            if page_index == 15 else []),
+                "content_truncated": True,
+                "next_content_cursor": cursors[page_index],
+            }
+        fake = FakeBrowserMCP()
+        fake.content_pages = pages
+        timeline = OperationTimeline()
+        runner, _, _ = self.make_runner(fake, timeline=timeline)
+        runner.register(BrowserWorkflow("async_cursor_last_page_match", "chrome", 17,
+                                        (BrowserWorkflowSerializationTests._content_step("readback"),)))
+
+        result = await runner.run("async_cursor_last_page_match")
+
+        self.assertEqual(result.state, "completed")
+        self.assertTrue(result.steps[0].observed)
+        self.assertEqual(fake.snapshot_count, 16)
+        self.assertEqual(fake.action_calls, [])
+        BrowserWorkflowSerializationTests._assert_cursor_privacy(self, result, timeline, cursors[-1])
+
+    async def test_content_cursor_is_not_passed_to_mutation_or_ref(self) -> None:
+        cursor = "bcp-" + "f" * 48
+        fake = FakeBrowserMCP()
+        fake.content_pages = BrowserWorkflowSerializationTests._paginated_pages(cursor)
+        runner, transport, _ = self.make_runner(fake)
+        runner.register(BrowserWorkflow(
+            "async_cursor_then_action",
+            "chrome",
+            17,
+            (
+                BrowserWorkflowSerializationTests._content_step("wait_visible_text"),
+                WorkflowStep.act("act", role="textbox", label="Search", action="click"),
+            ),
+        ))
+
+        result = await runner.run("async_cursor_then_action")
+
+        self.assertEqual(result.state, "completed")
+        self.assertEqual(len(fake.action_calls), 1)
+        self.assertNotIn("content_cursor", fake.action_calls[0])
+        self.assertEqual(fake.action_calls[0]["ref"], fake.snapshot_refs[-1])
+        action_snapshots = [
+            arguments for name, arguments, _ in transport.calls
+            if name == "mac_browser_snapshot" and arguments.get("include_content") is not True
+        ]
+        self.assertEqual(len(action_snapshots), 1)
+        self.assertNotIn("content_cursor", action_snapshots[0])
 
 
 if __name__ == "__main__":

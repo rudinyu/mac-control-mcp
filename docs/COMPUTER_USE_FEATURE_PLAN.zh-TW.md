@@ -201,6 +201,8 @@
 
 **本次 bounded first slice（0.57.0／build 82）：**為 `BrowserWorkflow` 增加確定排序的 schema v1 JSON 匯出與嚴格匯入，供 caller 自行決定是否保存 workflow 定義。`to_json()` 預設拒絕寫出 locator label、action text、expected text；只有明確給 exact bool `include_sensitive_text=True` 才會序列化這些 bounded 值。JSON 刻意不保存 session-scoped `tab_id`；`from_json(raw, tab_id=...)` 要求 caller 以目前已核對的非負 tab ID 重新綁定。匯入與匯出均限 64 KiB UTF-8 JSON；`from_json()` 只建立並驗證定義，不建立 runner、不呼叫 transport、不做檔案 I/O；會拒絕重複／未知／缺少欄位、非有限常數、錯型、無效定義，錯誤訊息不回顯輸入。fake-only 測試覆蓋明確敏感文字 round trip、預設拒絕、tab ID 重新綁定、canonical JSON、惡意／錯型匯入、byte 上限與無 runner／檔案操作。runner 執行語意不變，也不增加自動儲存功能。
 
+**本次 bounded first slice（0.58.0／build 83）：**同步與 async browser workflow runner 的 `wait_for_text`／`readback_text` 可沿 `mac_browser_snapshot` 回傳的 `next_content_cursor`，以 `include_content:true` 和 `content_cursor` 在同一 browser/tab 繼續唯讀掃描。cursor 僅接受 `bcp-[0-9a-f]{48}`，逐頁檢查 `content_truncated`（若有），每次掃描最多 16 頁；重複／格式錯誤 cursor、`content_truncated` 錯型或明確為 false 但仍回傳 cursor、截斷但沒有 cursor，都 fail closed。第 16 頁若仍未找到預期文字且有下一 cursor，也會停止；若已在該頁找到預期文字則完成該步。cursor 不會作為 action/ref，頁面文字與 cursor 也不進入結果或本機 timeline；不自動捲動、不重試 mutation。fake-only 同步／async 測試涵蓋分頁讀回與等待、同分頁傳遞、格式／截斷／重複／頁數邊界、無 mutation dispatch 及隱私；未啟動真實瀏覽器或操作外部網站。此增量僅補齊第 15 項可見正文的有界 cursor 續讀，不代表第 15 項或第 16 項已完整驗收。
+
 ### 17．帶修飾鍵的點擊、拖曳路徑與限時按住
 
 目前支援快捷鍵、起終點拖曳、帶修飾鍵的截圖綁定左鍵／右鍵點擊與拖曳及捲動、經過多個中間路點的拖曳，以及左鍵 click 和鍵盤「修飾鍵＋單鍵或 2–4 普通鍵」的限時按住。`type` 是逐字 Unicode 輸入，使用成對文字事件，不代表可持續按住的實體單鍵；文字按住列為 known issue，需先定義接收端行為，目前維持逐字輸入。按住操作須在取消、失焦或工作階段結束時釋放代理已按下的鍵或按鈕。[現有視窗與路徑核對](../Sources/MacControl/ComputerUseScreen.swift) · [Claude API 的按住與修飾鍵](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool) · [Cua 拖曳事件](https://cua.ai/docs/cua-driver/reference/mcp-tools/pointer-cursor-and-browser)

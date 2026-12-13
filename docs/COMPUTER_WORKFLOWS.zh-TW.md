@@ -80,7 +80,7 @@ restored_definition = BrowserWorkflow.from_json(definition_json, tab_id=current_
 
 `locate` 與 `action` 的 `label` 會和最新 `mac_browser_snapshot` 項目的 `text` 完全相等比對，並同時比對 `role`。零個或多個命中都停止流程；只有唯一命中才會繼續。若控制項清單有 `truncated:true`、項目格式不完整，或 browser/tab 身分不符，runner 無法證明唯一性時會拒絕操作。每次 mutation 前 runner 都重新取得 snapshot，再以該次 snapshot 的 ref 呼叫一個 `mac_browser_action`。舊 ref 不會沿用。
 
-目前支援 `click`、`fill_text`、`check`、`uncheck`、`select_option`、`scroll_into_view`。`fill_text` 與 `select_option` 的文字必須由 caller 明確提供，最多 2,000 字。`wait_for_text` 在有界時間內只輪詢 `include_content:true` 的唯讀 snapshot；每次只檢查該 snapshot 回傳的 bounded visible content，不自動捲動或續讀 cursor。若正文超過既有內容上限，未出現在當頁回傳內容的字串會逾時而停止。`readback_text` 再做一次唯讀 snapshot。文字只在 runner 記憶體內比對，不會寫入結果。欄位值不會由 `mac_browser_snapshot` 提供，因此讀回只能確認可見正文中的預期文字，不能讀取或聲稱驗證輸入欄位的值。
+目前支援 `click`、`fill_text`、`check`、`uncheck`、`select_option`、`scroll_into_view`。`fill_text` 與 `select_option` 的文字必須由 caller 明確提供，最多 2,000 字。`wait_for_text` 與 `readback_text` 只使用 `include_content:true` 的唯讀 snapshot；若回應含 `next_content_cursor`，runner 會以 `content_cursor` 在同一 browser/tab 續讀，且 cursor 只用於 snapshot，不會傳給 action 或當作 ref。cursor 必須符合 `bcp-` 加 48 個小寫十六進位字元的格式；每次文字掃描最多讀 16 頁，不自動捲動。重複／格式錯誤的 cursor、錯型或與 cursor 不一致的 `content_truncated`、內容標示截斷卻沒有續讀 cursor，或第 16 頁仍未找到預期文字且有下一 cursor，都會 fail closed 並停止該步；已在第 16 頁找到預期文字時可完成該步。若舊回應提供 cursor 但沒有 `content_truncated`，仍會驗證 cursor 格式並續讀。過期 cursor、MCP error 或無效 snapshot 也會停止，不會重送 mutation。文字只在 runner 記憶體內比對；頁面文字和 cursor 都不會寫入結果或 timeline。欄位值不會由 `mac_browser_snapshot` 提供，因此讀回只能確認可見正文中的預期文字，不能讀取或聲稱驗證輸入欄位的值。
 
 ## 停止與輸出
 
