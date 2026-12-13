@@ -98,6 +98,13 @@ private struct MenuPathTests {
         testCancellationAndTimeoutFailClosed()
         testReaderFailuresRetainLocation()
         testInputValidationAndExactLabels()
+        try testOpensIntermediateSubmenusAndStopsBeforeLeaf()
+        try testDoesNotToggleAlreadyExposedMenus()
+        try testRevalidatesParentAndNextPrefixImmediatelyBeforePress()
+        testStopsAfterOneUnverifiedPress()
+        testRefusesAnUnprovenSubmenuParent()
+        testOnlyExplicitBooleanEnablesMutation()
+        testMutationFlagRequiresAnActualBoolean()
         print("Menu path tests passed")
     }
 
@@ -418,6 +425,224 @@ private struct MenuPathTests {
             issue: .invalidLimits
         )
         _ = requireFailure(MenuPathResolver().resolve([" Save "], from: root, using: FakeReader()), issue: .noMatch)
+    }
+
+    private static func testOpensIntermediateSubmenusAndStopsBeforeLeaf() throws {
+        let root = FakeNode("menubar", role: .value("AXMenuBar"))
+        let file = FakeNode("file", role: .value("AXMenuBarItem"), label: .value("File"))
+        let fileMenu = FakeNode("file-menu", role: .value("AXMenu"))
+        root.children = [file]
+        file.children = [fileMenu]
+        var nodes = ["file": file, "file-menu": fileMenu]
+        var presses: [String] = []
+
+        let result = try MenuPathSubmenuOpener().open(
+            ["File", "More", "Recent"],
+            resolvePrefix: { try prefixState(for: $0, from: root) },
+            canOpen: { identity in
+                guard let node = nodes[identity], node.children.count == 1,
+                      let menu = node.children.first, menu.children.isEmpty else { return false }
+                switch node.role {
+                case .value(let role): return role == "AXMenuBarItem" || role == "AXMenuItem"
+                case .unavailable, .fail: return false
+                }
+            },
+            press: { identity in
+                guard let node = nodes[identity] else { throw FakeReadError.failed }
+                presses.append(identity)
+                guard let container = node.children.first else { throw FakeReadError.failed }
+                if identity == "file" {
+                    let more = FakeNode("more", role: .value("AXMenuItem"), label: .value("More"))
+                    let moreMenu = FakeNode("more-menu", role: .value("AXMenu"))
+                    more.children = [moreMenu]
+                    nodes["more"] = more
+                    nodes["more-menu"] = moreMenu
+                    container.children = [more]
+                } else if identity == "more" {
+                    let recent = FakeNode("recent", role: .value("AXMenuItem"), label: .value("Recent"))
+                    nodes["recent"] = recent
+                    container.children = [recent]
+                } else {
+                    throw FakeReadError.failed
+                }
+            }
+        )
+
+        precondition(presses == ["file", "more"], "only submenu parents should receive AXPress")
+        precondition(result.pressAttempts == ["file", "more"])
+        precondition(result.finalIdentities == ["file", "more", "recent"])
+        precondition(!presses.contains("recent"), "the final leaf must never be pressed")
+    }
+
+    private static func testDoesNotToggleAlreadyExposedMenus() throws {
+        let root = FakeNode("menubar", role: .value("AXMenuBar"))
+        let file = FakeNode("file", role: .value("AXMenuBarItem"), label: .value("File"))
+        let fileMenu = FakeNode("file-menu", role: .value("AXMenu"))
+        let recent = FakeNode("recent", role: .value("AXMenuItem"), label: .value("Recent"))
+        root.children = [file]
+        file.children = [fileMenu]
+        fileMenu.children = [recent]
+        let result = try MenuPathSubmenuOpener().open(
+            ["File", "Recent"],
+            resolvePrefix: { try prefixState(for: $0, from: root) },
+            canOpen: { _ in preconditionFailure("an exposed menu must not be toggled") },
+            press: { _ in preconditionFailure("an exposed menu must not be toggled") }
+        )
+        precondition(result.pressAttempts.isEmpty)
+        precondition(result.finalIdentities == ["file", "recent"])
+    }
+
+    private static func testRevalidatesParentAndNextPrefixImmediatelyBeforePress() throws {
+        let originalParent = MenuPathResolvedPrefixComponent(component: "File", identity: "file",
+                                                             role: "AXMenuBarItem")
+
+        // A stable process/root can still expose a different parent node, path component,
+        // or role between the first resolution and the AXPress boundary.
+        let changedParents = [
+            MenuPathResolvedPrefixComponent(component: "File", identity: "replacement",
+                                            role: "AXMenuBarItem"),
+            MenuPathResolvedPrefixComponent(component: "File", identity: "file", role: "AXMenuItem"),
+            MenuPathResolvedPrefixComponent(component: "Other", identity: "file",
+                                            role: "AXMenuBarItem")
+        ]
+        for changedParent in changedParents {
+            var parentReads = 0
+            var presses = 0
+            do {
+                _ = try MenuPathSubmenuOpener().open(
+                    ["File", "Export"],
+                    resolvePrefix: { prefix in
+                        if prefix == ["File"] {
+                            parentReads += 1
+                            return .resolved([parentReads == 1 ? originalParent : changedParent])
+                        }
+                        return .missing(stepIndex: 1, resolvedPrefix: [originalParent])
+                    },
+                    canOpen: { $0 == "file" },
+                    press: { _ in presses += 1 }
+                )
+                preconditionFailure("a changed parent path must fail before AXPress")
+            } catch let failure as MenuPathSubmenuOpeningFailure {
+                precondition(failure.issue == .prefixIdentityChanged(stepIndex: 0))
+                precondition(failure.pressAttemptStepIndices.isEmpty)
+            }
+            precondition(presses == 0, "a stale parent element must never be pressed")
+        }
+
+        // If the requested next component appears during the pre-press re-read, do not
+        // press the parent: that could toggle the already-open submenu closed.
+        var nextPrefixReads = 0
+        var presses = 0
+        do {
+            _ = try MenuPathSubmenuOpener().open(
+                ["File", "Export"],
+                resolvePrefix: { prefix in
+                    if prefix == ["File"] { return .resolved([originalParent]) }
+                    nextPrefixReads += 1
+                    if nextPrefixReads == 1 {
+                        return .missing(stepIndex: 1, resolvedPrefix: [originalParent])
+                    }
+                    let export = MenuPathResolvedPrefixComponent(component: "Export", identity: "export",
+                                                                  role: "AXMenuItem")
+                    return .resolved([originalParent, export])
+                },
+                canOpen: { $0 == "file" },
+                press: { _ in presses += 1 }
+            )
+            preconditionFailure("a newly exposed next component must fail before AXPress")
+        } catch let failure as MenuPathSubmenuOpeningFailure {
+            precondition(failure.issue == .submenuBecameExposed(stepIndex: 1))
+            precondition(failure.pressAttemptStepIndices.isEmpty)
+        }
+        precondition(presses == 0, "the newly exposed submenu must not be toggled")
+    }
+
+    private static func testStopsAfterOneUnverifiedPress() {
+        let root = FakeNode("menubar", role: .value("AXMenuBar"))
+        let file = FakeNode("file", role: .value("AXMenuBarItem"), label: .value("File"))
+        let fileMenu = FakeNode("file-menu", role: .value("AXMenu"))
+        root.children = [file]
+        file.children = [fileMenu]
+        var pressCount = 0
+        do {
+            _ = try MenuPathSubmenuOpener().open(
+                ["File", "Missing"],
+                resolvePrefix: { try prefixState(for: $0, from: root) },
+                canOpen: { $0 == "file" && file.children.first?.children.isEmpty == true },
+                press: { _ in pressCount += 1 }
+            )
+            preconditionFailure("an unexposed submenu should stop the traversal")
+        } catch let failure as MenuPathSubmenuOpeningFailure {
+            precondition(failure.issue == .submenuNotExposed(stepIndex: 1))
+            precondition(failure.pressAttemptStepIndices == [0])
+        } catch {
+            preconditionFailure("unexpected error: \(error)")
+        }
+        precondition(pressCount == 1, "unknown press outcomes are never retried")
+    }
+
+    private static func testMutationFlagRequiresAnActualBoolean() {
+        precondition(MenuPathMutationPolicy.booleanValue(nil) == nil)
+        precondition(MenuPathMutationPolicy.booleanValue(NSNumber(value: false)) == false)
+        precondition(MenuPathMutationPolicy.booleanValue(NSNumber(value: true)) == true)
+        precondition(MenuPathMutationPolicy.booleanValue(NSNumber(value: 1)) == nil)
+        precondition(MenuPathMutationPolicy.booleanValue("true") == nil)
+    }
+
+    private static func testOnlyExplicitBooleanEnablesMutation() {
+        precondition(!MenuPathMutationPolicy.opensSubmenus(nil))
+        precondition(!MenuPathMutationPolicy.opensSubmenus(NSNumber(value: false)))
+        precondition(MenuPathMutationPolicy.opensSubmenus(NSNumber(value: true)))
+        precondition(!MenuPathMutationPolicy.opensSubmenus(NSNumber(value: 1)),
+                     "integer truthy values must not opt into a visible mutation")
+        precondition(!MenuPathMutationPolicy.opensSubmenus("true"))
+    }
+
+    private static func testRefusesAnUnprovenSubmenuParent() {
+        let root = FakeNode("menubar", role: .value("AXMenuBar"))
+        let file = FakeNode("file", role: .value("AXMenuBarItem"), label: .value("File"))
+        root.children = [file]
+        do {
+            _ = try MenuPathSubmenuOpener().open(
+                ["File", "Export"],
+                resolvePrefix: { try prefixState(for: $0, from: root) },
+                canOpen: { _ in false },
+                press: { _ in preconditionFailure("an unproven submenu must not be pressed") }
+            )
+            preconditionFailure("an unproven submenu must be refused")
+        } catch let failure as MenuPathSubmenuOpeningFailure {
+            precondition(failure.issue == .parentNotOpenable(stepIndex: 0))
+            precondition(failure.pressAttemptStepIndices.isEmpty)
+        } catch {
+            preconditionFailure("unexpected error: \(error)")
+        }
+    }
+
+    private static func prefixState(for path: [String], from root: FakeNode) throws -> MenuPathPrefixState<String> {
+        let resolver = MenuPathResolver()
+        switch resolver.resolve(path, from: root, using: FakeReader()) {
+        case .success(let resolved):
+            return .resolved(resolved.steps.map {
+                MenuPathResolvedPrefixComponent(component: $0.component, identity: $0.identity, role: $0.role)
+            })
+        case .failure(let failure)
+            where failure.issue == .noMatch && failure.stepIndex == path.count - 1 && path.count > 1:
+            switch resolver.resolve(Array(path.dropLast()), from: root, using: FakeReader()) {
+            case .success(let parent):
+                return .missing(
+                    stepIndex: failure.stepIndex,
+                    resolvedPrefix: parent.steps.map {
+                        MenuPathResolvedPrefixComponent(component: $0.component,
+                                                        identity: $0.identity,
+                                                        role: $0.role)
+                    }
+                )
+            case .failure:
+                throw FakeReadError.failed
+            }
+        case .failure:
+            throw FakeReadError.failed
+        }
     }
 
     private static func requireFailure(

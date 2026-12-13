@@ -179,6 +179,93 @@ private struct MenuPathAXReader: MenuPathNodeReader {
         return .complete(firstChildren)
     }
 
+    func focusedWindowElement(from appElement: AXUIElement) throws -> AXUIElement? {
+        var value: CFTypeRef?
+        let error = try checkedAXCall(appElement, context: nil) {
+            AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &value)
+        }
+        switch error {
+        case .success:
+            guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else {
+                throw MenuPathReadFailure(kind: .readError)
+            }
+            let window = value as! AXUIElement
+            try verifyOwner(window, context: nil)
+            return window
+        case .noValue, .attributeUnsupported:
+            return nil
+        default:
+            throw readFailure(error)
+        }
+    }
+
+    /// AXPress is allowed only for a resolved menu item with one complete AXMenu child
+    /// whose complete child list is empty. This rejects ordinary leaf actions and avoids
+    /// toggling an already-exposed submenu.
+    func canOpenSubmenu(_ node: AXUIElement) throws -> Bool {
+        var roleValue: CFTypeRef?
+        let roleError = try checkedAXCall(node, context: nil) {
+            AXUIElementCopyAttributeValue(node, kAXRoleAttribute as CFString, &roleValue)
+        }
+        guard roleError == .success, let nodeRole = roleValue as? String else {
+            if roleError != .success && roleError != .noValue && roleError != .attributeUnsupported {
+                throw readFailure(roleError)
+            }
+            return false
+        }
+        guard nodeRole == "AXMenuBarItem" || nodeRole == "AXMenuItem" else { return false }
+
+        let context = MenuPathReadContext(
+            check: { try self.check(context: nil) },
+            remaining: { try self.remainingNanoseconds(context: nil) })
+        let submenu: AXUIElement
+        switch try children(of: node, maximumCount: 128, context: context) {
+        case .complete(let exposedChildren) where exposedChildren.count == 1:
+            submenu = exposedChildren[0]
+        case .complete, .incomplete, .exceededLimit:
+            return false
+        }
+        guard case .value("AXMenu") = try role(of: submenu, context: context) else { return false }
+        switch try children(of: submenu, maximumCount: 128, context: context) {
+        case .complete(let items) where items.isEmpty:
+            break
+        case .complete, .incomplete, .exceededLimit:
+            return false
+        }
+
+        var rawActions: CFArray?
+        let actionError = try checkedAXCall(node, context: nil) {
+            AXUIElementCopyActionNames(node, &rawActions)
+        }
+        guard actionError == .success, let rawActions, let actions = rawActions as? [String] else {
+            if actionError != .success && actionError != .noValue && actionError != .attributeUnsupported {
+                throw readFailure(actionError)
+            }
+            return false
+        }
+        return actions.contains(kAXPressAction as String)
+    }
+
+    func pressSubmenu(_ node: AXUIElement,
+                      validateBeforeSend: () throws -> AXUIElement,
+                      willSend: () -> Void) throws {
+        guard try canOpenSubmenu(node) else { throw MenuPathReadFailure(kind: .staleElement) }
+        try verifyOwner(node, context: nil)
+        try setMessagingTimeout(node, context: nil)
+        try check(context: nil)
+        let dispatchNode = try validateBeforeSend()
+        guard CFEqual(node, dispatchNode) else { throw MenuPathReadFailure(kind: .staleElement) }
+        guard try canOpenSubmenu(dispatchNode) else { throw MenuPathReadFailure(kind: .staleElement) }
+        try verifyOwner(dispatchNode, context: nil)
+        try check(context: nil)
+        willSend()
+        let error = AXUIElementPerformAction(dispatchNode, kAXPressAction as CFString)
+        try check(context: nil)
+        try verifyProcessStart()
+        try verifyOwner(dispatchNode, context: nil)
+        guard error == .success else { throw readFailure(error) }
+    }
+
     private func copyChildren(of node: AXUIElement, count: CFIndex,
                               context: MenuPathReadContext) throws -> [AXUIElement]? {
         var rawChildren: CFArray?
@@ -1121,11 +1208,12 @@ private final class MacControlServer: MCPServer {
             ],
             [
                 "name": "mac_menu_resolve",
-                "description": "Resolve an exact menu path from a running app's AXMenuBar by reading complete direct children at every level. AXMenu is treated as a transparent submenu container, but mixed or ambiguous structures fail closed. This is read-only: it does not activate the app, open a menu, or click. A closed submenu may not be exposed by the app; a returned ref is bound to this snapshot and does not guarantee the menu structure stays unchanged.",
+                "description": "Resolve AXMenuBar paths with complete direct children; AXMenu wrappers are transparent, ambiguous/mixed structures fail closed. By default this is read-only and does not activate the app. With open_submenus=true, the app must already be frontmost. AXPress only an intermediate item with a unique empty AXMenu child and available AXPress; opening changes the desktop but does not activate the app. Re-read AXMenuBar and re-resolve after each press; stop if process, focused window, or foreground changes. The final path item is never pressed. Refuse if AX cannot prove a submenu. A press attempt or acknowledgment is not confirmation; inspect an unknown outcome before retrying. A closed submenu may not be exposed. Ref is snapshot-bound and does not guarantee the menu structure stays unchanged.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
                         "app": appProperty("Required. Reads only this running app and does not bring it forward."),
+                        "open_submenus": ["type": "boolean", "default": false, "description": "Optional, defaults to false. If true, open only uniquely resolved intermediate items that expose one empty AXMenu child and support AXPress; requires the named app to already be frontmost, changes the visible desktop, never activates the app, and never presses the final path item."],
                         "path": ["type": "array", "minItems": 1, "maxItems": 16,
                                  "description": "Exact, case-sensitive menu labels from AXMenuBarItem to the target menu item. Each component is matched only among its direct menu children.",
                                  "items": ["type": "string", "minLength": 1, "maxLength": 200,
@@ -1139,9 +1227,16 @@ private final class MacControlServer: MCPServer {
                     "path": ["type": "array", "items": strictObject([
                         "component": string, "role": string, "ref": string
                     ], required: ["component", "role", "ref"])],
-                    "target_ref": string, "target_role": string, "message": message
-                ], required: ["app", "bundle_id", "pid", "snapshot", "complete", "path", "target_ref", "target_role", "message"]),
-                "annotations": readsOnly
+                    "target_ref": string, "target_role": string,
+                    "open_submenus": ["type": "boolean", "description": "Whether the caller opted in to opening intermediate submenus."],
+                    "submenu_press_attempts": ["type": "array", "items": string,
+                                               "description": "Path components whose AXPress was attempted. An attempt does not prove the menu opened."],
+                    "submenu_press_acknowledged": ["type": "array", "items": string,
+                                                   "description": "Path components whose AXPress returned success; the path was re-resolved afterward, but this is not application-level confirmation."],
+                    "final_leaf_activated": ["type": "boolean", "description": "Always false; mac_menu_resolve never activates the final path item."],
+                    "message": message
+                ], required: ["app", "bundle_id", "pid", "snapshot", "complete", "path", "target_ref", "target_role", "open_submenus", "submenu_press_attempts", "submenu_press_acknowledged", "final_leaf_activated", "message"]),
+                "annotations": ["readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false]
             ],
             [
                 "name": "mac_ui_tree",
@@ -1616,9 +1711,12 @@ private final class MacControlServer: MCPServer {
                 throw ToolFailure("\(name) does not take \(unknown.sorted().joined(separator: ", ")). It accepts: \(accepted.isEmpty ? "no parameters" : accepted).")
             }
         }
+        let mutatingMenuOpen = name == "mac_menu_resolve"
+            && MenuPathMutationPolicy.opensSubmenus(args["open_submenus"])
         if name != "mac_computer_use",
            inputTools.contains(name) || name == "mac_screenshot_markup"
-            || (name == "mac_window" && args["action"] as? String != "list") {
+            || (name == "mac_window" && args["action"] as? String != "list")
+            || mutatingMenuOpen {
             computerUseSession = nil
             releaseComputerUseOcclusionKeepAlive()
         }
@@ -1662,7 +1760,8 @@ private final class MacControlServer: MCPServer {
         }
         // Input and the opt-in app mutation are serialized across server instances; every mac_window action but
         // list changes a window, and a call without a valid action is locked to be safe.
-        let requiresMutationLock = inputTools.contains(name) || (name == "mac_window" && args["action"] as? String != "list")
+        let requiresMutationLock = inputTools.contains(name) || mutatingMenuOpen
+            || (name == "mac_window" && args["action"] as? String != "list")
         if requiresMutationLock {
             if let regionWaitContext {
                 do {
@@ -8229,6 +8328,15 @@ private final class MacControlServer: MCPServer {
     }
 
     private func menuResolve(_ args: [String: Any]) throws -> [String: Any] {
+        let openSubmenus: Bool
+        if let rawOpen = args["open_submenus"] {
+            guard let value = MenuPathMutationPolicy.booleanValue(rawOpen) else {
+                throw ToolFailure("open_submenus must be a boolean; true opts into opening intermediate submenus.")
+            }
+            openSubmenus = value
+        } else {
+            openSubmenus = false
+        }
         guard let appQuery = (args["app"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !appQuery.isEmpty, appQuery.count <= 200 else {
             throw ToolFailure("app must be a running app name or bundle ID of 1 to 200 characters.")
@@ -8247,6 +8355,17 @@ private final class MacControlServer: MCPServer {
         guard menuPathProcessMatches(pid, owner.start) else {
             throw menuPathSnapshotFailure(snapshot: owner.snapshot, issue: "process_changed")
         }
+        if openSubmenus {
+            try requireUnlocked()
+            try requireCurtainOff("opening AX submenus")
+            guard let foreground = frontmostFromWorkspace(), !foreground.isTerminated,
+                  foreground.processIdentifier == pid,
+                  let foregroundStart = processStartTime(pid),
+                  foregroundStart.tv_sec == owner.start.tv_sec,
+                  foregroundStart.tv_usec == owner.start.tv_usec else {
+                throw ToolFailure("open_submenus requires the exact named app to already be frontmost; the app was not activated and no AXPress was sent.", .focusLost, delivered: false)
+            }
+        }
 
         let started = DispatchTime.now().uptimeNanoseconds
         let (deadline, overflow) = started.addingReportingOverflow(5_000_000_000)
@@ -8264,6 +8383,222 @@ private final class MacControlServer: MCPServer {
         let limits = MenuPathLimits(maximumDepth: 16, maximumChildrenPerNode: 128,
                                     maximumTotalNodes: 512, timeoutNanoseconds: 2_000_000_000)
         let resolver = MenuPathResolver(limits: limits)
+        var submenuPressAttempts: [String] = []
+        var submenuPressAcknowledged: [String] = []
+
+        if openSubmenus {
+            var componentIndexByIdentity: [MenuPathAXIdentity: Int] = [:]
+            var resolvedPrefixByCount: [Int: [MenuPathResolvedPrefixComponent<MenuPathAXIdentity>]] = [:]
+            let initialFocusedWindow: MenuPathAXIdentity?
+            do {
+                initialFocusedWindow = try reader.focusedWindowElement(from: appElement).map(MenuPathAXIdentity.init(element:))
+            } catch {
+                throw menuPathAXReadFailure(error, stage: "focused_window", snapshot: owner.snapshot)
+            }
+
+            func validateSubmenuState() throws {
+                try requireUnlocked()
+                try requireCurtainOff("opening AX submenus")
+                guard !cancellation.isCancelled else {
+                    throw ToolFailure("The submenu operation was cancelled; no further AXPress was sent.", .timeout,
+                                      delivered: submenuPressAttempts.isEmpty ? false : nil)
+                }
+                guard DispatchTime.now().uptimeNanoseconds < operationDeadline else {
+                    throw ToolFailure("The bounded submenu operation timed out before another AXPress.", .timeout,
+                                      delivered: submenuPressAttempts.isEmpty ? false : nil)
+                }
+                guard refs.snapshot(of: pid) == owner.snapshot,
+                      menuPathProcessMatches(pid, owner.start),
+                      let foreground = frontmostFromWorkspace(), !foreground.isTerminated,
+                      foreground.processIdentifier == pid,
+                      let currentStart = processStartTime(pid),
+                      currentStart.tv_sec == owner.start.tv_sec,
+                      currentStart.tv_usec == owner.start.tv_usec else {
+                    throw ToolFailure("The named app process or foreground identity changed; no further submenu AXPress was sent.", .staleRef,
+                                      delivered: submenuPressAttempts.isEmpty ? false : nil)
+                }
+                let focusedWindow = try reader.focusedWindowElement(from: appElement).map(MenuPathAXIdentity.init(element:))
+                guard focusedWindow == initialFocusedWindow else {
+                    throw ToolFailure("The target app's focused window changed; no further submenu AXPress was sent.", .focusLost,
+                                      delivered: submenuPressAttempts.isEmpty ? false : nil)
+                }
+            }
+
+            func freshSubmenuRoot(stage: String) throws -> AXUIElement {
+                do {
+                    try validateSubmenuState()
+                } catch let failure as ToolFailure {
+                    throw failure
+                } catch {
+                    throw menuPathAXReadFailure(error, stage: stage, snapshot: owner.snapshot)
+                }
+                let fresh: AXUIElement
+                do {
+                    fresh = try reader.menuBarElement(from: appElement)
+                } catch {
+                    throw menuPathAXReadFailure(error, stage: stage, snapshot: owner.snapshot)
+                }
+                guard CFEqual(root, fresh), refs.snapshot(of: pid) == owner.snapshot,
+                      menuPathProcessMatches(pid, owner.start) else {
+                    throw menuPathSnapshotFailure(snapshot: owner.snapshot, issue: "snapshot_changed")
+                }
+                return fresh
+            }
+
+            func staleSubmenuPathBeforePress(_ issue: String) -> ToolFailure {
+                var failure = ToolFailure("The exact submenu path changed immediately before AXPress; no additional AXPress was sent.",
+                                          .staleRef, delivered: false)
+                failure.details = ["issue": issue, "snapshot": owner.snapshot]
+                return failure
+            }
+
+            do {
+                _ = try MenuPathSubmenuOpener().open(
+                    path,
+                    resolvePrefix: { prefix in
+                        let currentRoot = try freshSubmenuRoot(stage: "submenu_resolve")
+                        let resolved = resolver.resolve(prefix, from: currentRoot, using: reader,
+                                                        isCancelled: { self.cancellation.isCancelled })
+                        switch resolved {
+                        case .success(let value):
+                            for (index, identity) in value.steps.map(\.identity).enumerated() {
+                                componentIndexByIdentity[identity] = index
+                            }
+                            let components = value.steps.map {
+                                MenuPathResolvedPrefixComponent(component: $0.component,
+                                                                identity: $0.identity,
+                                                                role: $0.role)
+                            }
+                            if resolvedPrefixByCount[prefix.count] == nil {
+                                resolvedPrefixByCount[prefix.count] = components
+                            }
+                            return .resolved(components)
+                        case .failure(let failure)
+                            where failure.issue == .noMatch && failure.stepIndex == prefix.count - 1:
+                            let parentPath = Array(prefix.dropLast())
+                            guard !parentPath.isEmpty else {
+                                throw menuPathToolFailure(failure, snapshot: owner.snapshot)
+                            }
+                            switch resolver.resolve(parentPath, from: currentRoot, using: reader,
+                                                    isCancelled: { self.cancellation.isCancelled }) {
+                            case .success(let parent):
+                                for (index, identity) in parent.steps.map(\.identity).enumerated() {
+                                    componentIndexByIdentity[identity] = index
+                                }
+                                let parentComponents = parent.steps.map {
+                                    MenuPathResolvedPrefixComponent(component: $0.component,
+                                                                    identity: $0.identity,
+                                                                    role: $0.role)
+                                }
+                                if resolvedPrefixByCount[parentPath.count] == nil {
+                                    resolvedPrefixByCount[parentPath.count] = parentComponents
+                                }
+                                return .missing(
+                                    stepIndex: failure.stepIndex,
+                                    resolvedPrefix: parentComponents
+                                )
+                            case .failure(let parentFailure):
+                                throw menuPathToolFailure(parentFailure, snapshot: owner.snapshot)
+                            }
+                        case .failure(let failure):
+                            throw menuPathToolFailure(failure, snapshot: owner.snapshot)
+                        }
+                    },
+                    canOpen: { identity in
+                        _ = try freshSubmenuRoot(stage: "submenu_preflight")
+                        do {
+                            return try reader.canOpenSubmenu(identity.element)
+                        } catch {
+                            throw menuPathAXReadFailure(error, stage: "submenu_preflight", snapshot: owner.snapshot)
+                        }
+                    },
+                    press: { identity in
+                        guard let index = componentIndexByIdentity[identity], path.indices.contains(index) else {
+                            throw menuPathSnapshotFailure(snapshot: owner.snapshot, issue: "identity_not_resolved")
+                        }
+                        guard let expectedParentPath = resolvedPrefixByCount[index + 1],
+                              expectedParentPath.count == index + 1,
+                              expectedParentPath.map(\.component) == Array(path.prefix(index + 1)),
+                              expectedParentPath[index].identity == identity else {
+                            throw staleSubmenuPathBeforePress("earlier_parent_path_unavailable")
+                        }
+                        try reader.pressSubmenu(identity.element,
+                                                validateBeforeSend: {
+                                                    let currentRoot = try freshSubmenuRoot(stage: "submenu_before_event")
+                                                    let parentPath = Array(path.prefix(index + 1))
+                                                    let parentResolution = resolver.resolve(
+                                                        parentPath,
+                                                        from: currentRoot,
+                                                        using: reader,
+                                                        isCancelled: { self.cancellation.isCancelled }
+                                                    )
+                                                    let freshParent: MenuPathResolvedPath<AXUIElement, MenuPathAXIdentity>
+                                                    switch parentResolution {
+                                                    case .success(let value):
+                                                        freshParent = value
+                                                    case .failure(let failure):
+                                                        throw menuPathToolFailure(failure, snapshot: owner.snapshot)
+                                                    }
+                                                    let freshParentComponents = freshParent.steps.map {
+                                                        MenuPathResolvedPrefixComponent(component: $0.component,
+                                                                                        identity: $0.identity,
+                                                                                        role: $0.role)
+                                                    }
+                                                    guard freshParentComponents == expectedParentPath,
+                                                          let freshParentTarget = freshParent.steps.last,
+                                                          freshParentTarget.identity == identity,
+                                                          freshParentTarget.component == path[index] else {
+                                                        throw staleSubmenuPathBeforePress("parent_identity_role_or_path_changed")
+                                                    }
+
+                                                    let nextPath = Array(path.prefix(index + 2))
+                                                    switch resolver.resolve(
+                                                        nextPath,
+                                                        from: currentRoot,
+                                                        using: reader,
+                                                        isCancelled: { self.cancellation.isCancelled }
+                                                    ) {
+                                                    case .success:
+                                                        throw staleSubmenuPathBeforePress("next_component_already_exposed")
+                                                    case .failure(let failure)
+                                                        where failure.issue == .noMatch && failure.stepIndex == index + 1:
+                                                        let expectedEntries = expectedParentPath.map {
+                                                            MenuPathPathEntry(component: $0.component,
+                                                                              identity: $0.identity)
+                                                        }
+                                                        guard failure.resolvedPrefix == expectedEntries else {
+                                                            throw staleSubmenuPathBeforePress("next_component_parent_path_changed")
+                                                        }
+                                                    case .failure(let failure):
+                                                        throw menuPathToolFailure(failure, snapshot: owner.snapshot)
+                                                    }
+
+                                                    return freshParentTarget.node
+                                                },
+                                                willSend: { submenuPressAttempts.append(path[index]) })
+                        submenuPressAcknowledged.append(path[index])
+                        _ = try freshSubmenuRoot(stage: "submenu_after_press")
+                    }
+                )
+            } catch {
+                if !submenuPressAttempts.isEmpty {
+                    throw menuPathSubmenuOutcomeUnknown(error, snapshot: owner.snapshot,
+                                                        attempts: submenuPressAttempts,
+                                                        acknowledged: submenuPressAcknowledged)
+                }
+                if let openFailure = error as? MenuPathSubmenuOpeningFailure {
+                    var failure = ToolFailure("Could not safely open the requested intermediate submenu; no AXPress was sent.", .unsupported, delivered: false)
+                    failure.details = ["issue": String(describing: openFailure.issue),
+                                       "press_attempt_step_indices": openFailure.pressAttemptStepIndices,
+                                       "final_leaf_activated": false]
+                    throw failure
+                }
+                if let failure = error as? ToolFailure { throw failure }
+                throw menuPathAXReadFailure(error, stage: "submenu_preflight", snapshot: owner.snapshot)
+            }
+        }
+
+        do {
         let first = resolver.resolve(path, from: root, using: reader,
                                      isCancelled: { self.cancellation.isCancelled })
         let firstResolved: MenuPathResolvedPath<AXUIElement, MenuPathAXIdentity>
@@ -8340,6 +8675,14 @@ private final class MacControlServer: MCPServer {
             throw menuPathAXReadFailure(MenuPathReadInterruption.timedOut,
                                         stage: "ref_issue", snapshot: owner.snapshot)
         }
+        let message: String
+        if !openSubmenus {
+            message = "Resolved the exact AX menu path in snapshot \(owner.snapshot). The target ref identifies this observed element; the app's menu structure may change later. No menu was opened or clicked."
+        } else if submenuPressAttempts.isEmpty {
+            message = "Resolved the exact AX menu path in snapshot \(owner.snapshot). Requested intermediate levels were already exposed, so no AXPress was sent. The final path item was not activated."
+        } else {
+            message = "Resolved the exact AX menu path after re-reading and re-resolving every intermediate AXPress. The final path item was not activated; AXPress acknowledgement is not application-level confirmation."
+        }
         return [
             "app": app.localizedName ?? appQuery,
             "bundle_id": app.bundleIdentifier ?? "",
@@ -8349,8 +8692,34 @@ private final class MacControlServer: MCPServer {
             "path": pathWithRefs,
             "target_ref": targetRef,
             "target_role": target.role,
-            "message": "Resolved the exact AX menu path in snapshot \(owner.snapshot). The target ref identifies this observed element; the app's menu structure may change later. No menu was opened or clicked."
+            "open_submenus": openSubmenus,
+            "submenu_press_attempts": submenuPressAttempts,
+            "submenu_press_acknowledged": submenuPressAcknowledged,
+            "final_leaf_activated": false,
+            "message": message
         ]
+        } catch {
+            if !submenuPressAttempts.isEmpty {
+                if let failure = error as? ToolFailure, failure.kind == .outcomeUnknown { throw failure }
+                throw menuPathSubmenuOutcomeUnknown(error, snapshot: owner.snapshot,
+                                                    attempts: submenuPressAttempts,
+                                                    acknowledged: submenuPressAcknowledged)
+            }
+            throw error
+        }
+    }
+
+    private func menuPathSubmenuOutcomeUnknown(_ error: Error, snapshot: String,
+                                               attempts: [String], acknowledged: [String]) -> ToolFailure {
+        var failure = ToolFailure("An intermediate submenu AXPress was attempted, but its result may be unknown. Inspect the app before calling again. The final path item was not activated.", .outcomeUnknown)
+        failure.details = ["issue": "submenu_outcome_unknown",
+                           "snapshot": snapshot,
+                           "open_submenus": true,
+                           "submenu_press_attempts": attempts,
+                           "submenu_press_acknowledged": acknowledged,
+                           "final_leaf_activated": false,
+                           "cause": String(describing: error)]
+        return failure
     }
 
     private func menuPathProcessMatches(_ pid: pid_t, _ expected: timeval) -> Bool {

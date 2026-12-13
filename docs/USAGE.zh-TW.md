@@ -336,13 +336,19 @@ App 停止回應時（例如忙碌或當掉），讀取會在那裡停止，不�
 | --- | --- | --- |
 | `app` | 字串，必填 | 要讀取的執行中 App 名稱或 bundle ID；不會切到前景。 |
 | `path` | 1 到 16 個字串，必填 | 從選單列項目到目標項目的精確、區分大小寫標籤；每段長度為 1 到 200 個字元。 |
+| `open_submenus` | 布林，選填；預設 `false` | 明確選擇逐層開啟中間子選單。指定 App 必須已在前景；這會改變可見桌面，但不會啟動 App，也不會按下最後的路徑項目。 |
 
-從 App 的 `AXMenuBar` 開始逐層解析，只比對完整且直接的子項清單。支援常見的 `AXMenuBar → AXMenuBarItem → AXMenu → AXMenuItem` 結構，並將唯一的 `AXMenu` 視為透明的子選單容器。同層重名、多個容器、容器與直屬項目混合、子項讀取不完整，或程序／樹快照改變時，都會 fail closed。工具不會開啟選單、啟動 App 或點擊。App 可能不會在選單關閉時公開子選單；遇到這種情況就不會宣稱路徑已解析。結果包含解析路徑、`target_ref` 和 registry 的 `snapshot`；ref 指向本次讀到的元素，不保證選單結構之後仍相同。
+省略或設為 `false` 時，工具只從 App 的 `AXMenuBar` 逐層解析，並比對完整的直接子項清單。支援常見的 `AXMenuBar → AXMenuBarItem → AXMenu → AXMenuItem` 結構，並將唯一的 `AXMenu` 視為透明的子選單容器。同層重名、多個容器、容器與直屬項目混合、子項讀取不完整，或程序／樹快照改變時，都會 fail closed。
 
-如要另外執行輔助使用動作，可將 `target_ref` 和同一個 `app` 傳給 `mac_ax_action`；該呼叫會獨立確認 ref 是否仍有效且支援指定動作。`mac_menu_resolve` 本身仍是唯讀工具。
+只有明確指定 `open_submenus:true` 才會嘗試開啟中間層：唯一解析出的中間選單項目必須正好公開一個 `AXMenu` 子容器，且該容器的完整子項清單為空，並支援 AXPress。每次按下後都會重新讀取選單列並重新解析下一段，同時確認程序、焦點視窗和前景身分不變；指定 App 必須原本就在前景，工具不會啟動它。若子選單已公開便不會再次按下，以免將其關閉。最後一個路徑項目永遠不會被按下。此選項會改變可見桌面；不支援在背景展開子選單。若 App 沒有公開足以證明該項目是子選單的 AX 結構，工具會拒絕展開；請使用新截圖和視覺操作路徑。
+
+結果包含解析路徑、`target_ref` 和 registry 的 `snapshot`；ref 指向本次讀到的元素，不保證選單結構之後仍相同。`submenu_press_attempts` 記錄已開始呼叫 AXPress 的路徑項目；`submenu_press_acknowledged` 記錄回傳成功的呼叫，兩者都不代表 App 已處理該動作。若按下後路徑或身分檢查失敗，結果會是 `OUTCOME_UNKNOWN`；重試前先檢查 App。若 UI 已改變或 AX 無法解析，請先觀察，再用新截圖搭配 `mac_computer_use` 視覺滑鼠／鍵盤路徑重新定位。不要沿用舊 ref 或座標，也不要把按下嘗試當成成功。`final_leaf_activated` 永遠是 `false`。
+
+如要另外執行輔助使用動作，可將 `target_ref` 和同一個 `app` 傳給 `mac_ax_action`；該呼叫會獨立確認 ref 是否仍有效且支援指定動作。省略 `open_submenus` 或設為 `false` 時，`mac_menu_resolve` 維持唯讀。
 
 ```json
 {"app": "com.apple.TextEdit", "path": ["File", "Export"]}
+{"app": "com.apple.TextEdit", "path": ["File", "Export", "PDF…"], "open_submenus": true}
 ```
 
 ### `mac_find`
