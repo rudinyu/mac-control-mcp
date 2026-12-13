@@ -191,6 +191,8 @@
 
 **本次 bounded first slice（0.52.0／build 77）：**新增 `NativeMCPTimelineTransport`，供 caller 選擇包裝既有同步 MCP tools/call transport。它原樣轉送工具名稱、arguments 物件和 timeout，並原樣回傳結果或重新拋出原例外；固定 allowlist 中 `mac_find`／`mac_menu_resolve` 記為 `snapshot` + `locate`，`mac_ui_tree`／`mac_screenshot`／`mac_screenshot_markup` 記為 `snapshot` + `readback`，其餘輸入工具記為 `action` + `action`。分類只依工具名，不檢查 arguments 或判斷效果。Timeline 加入 `native_mcp` 路徑和工具／kind 配對驗證，沿用 schema v1 並保留 browser／computer-use 路徑。事件只包含工具 enum、固定 kind、耗時和 transport 回傳／拋出狀態；不檢查或儲存 arguments、response、exception、截圖或文字。未知工具只透傳，記錄器滿載／失敗不影響呼叫；timeline 仍只在記憶體保存，`replay()` 不派送。這只新增 direct native MCP transport 記錄切片，未完成第 16 項的完整 GUI 時間軸、畫面遮蔽或其他驗收。
 
+**本次 bounded first slice（0.53.0／build 78）：**把 `OperationTimeline` 升為 schema v2，保留嚴格接受 v1／v2 的匯入；未修改的 browser-only v1 文件匯出仍 byte-stable，追加新事件時才升級到 v2。browser workflow、OpenAI／Anthropic visual adapter 與 allowlisted native MCP wrapper 的 transport 拋錯事件，可選擇記固定 `failure_kind`：`TimeoutError` → `timeout`、一般 `Exception` → `transport_error`、其他 `BaseException` → `interrupted`。正常回傳的事件（即使 MCP 結果帶 `isError`）不含此欄。絕不記錄例外類別名稱、訊息或物件；timeout／一般錯誤／中斷的處理、回傳或重新拋出、重試和 best-effort 記錄器行為維持原樣。仍只在記憶體記錄且離線 replay 不派送；本增量沒有完成畫面遮蔽或第 16 項完整驗收。
+
 ### 17．帶修飾鍵的點擊、拖曳路徑與限時按住
 
 目前支援快捷鍵、起終點拖曳、帶修飾鍵的截圖綁定左鍵／右鍵點擊與拖曳及捲動、經過多個中間路點的拖曳，以及左鍵 click 和鍵盤「修飾鍵＋單鍵或 2–4 普通鍵」的限時按住。`type` 是逐字 Unicode 輸入，使用成對文字事件，不代表可持續按住的實體單鍵；文字按住列為 known issue，需先定義接收端行為，目前維持逐字輸入。按住操作須在取消、失焦或工作階段結束時釋放代理已按下的鍵或按鈕。[現有視窗與路徑核對](../Sources/MacControl/ComputerUseScreen.swift) · [Claude API 的按住與修飾鍵](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool) · [Cua 拖曳事件](https://cua.ai/docs/cua-driver/reference/mcp-tools/pointer-cursor-and-browser)

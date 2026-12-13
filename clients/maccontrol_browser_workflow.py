@@ -13,7 +13,11 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from clients.maccontrol_operation_timeline import MAX_DURATION_MS, OperationTimeline
+from clients.maccontrol_operation_timeline import (
+    MAX_DURATION_MS,
+    OperationTimeline,
+    transport_failure_kind,
+)
 
 
 _SNAPSHOT_TOOL = "mac_browser_snapshot"
@@ -455,16 +459,22 @@ class BrowserWorkflowRunner:
         action: str | None = None,
     ) -> Mapping[str, Any]:
         call_kind = "snapshot" if name == _SNAPSHOT_TOOL else "action" if name == _ACTION_TOOL else None
-        started_ns = time.monotonic_ns() if self._timeline is not None and call_kind is not None else None
+        started_ns = None
+        if self._timeline is not None and call_kind is not None:
+            try:
+                started_ns = time.monotonic_ns()
+            except Exception:
+                pass
         try:
             response = self._transport(name, dict(arguments), timeout=timeout)
-        except Exception:
+        except BaseException as error:
             self._record_transport_event(
                 call_kind=call_kind,
                 step_kind=step_kind,
                 action=action,
                 started_ns=started_ns,
                 state="transport_raised",
+                failure_kind=transport_failure_kind(error),
             )
             raise
         self._record_transport_event(
@@ -490,11 +500,16 @@ class BrowserWorkflowRunner:
         action: str | None,
         started_ns: int | None,
         state: str,
+        failure_kind: str | None = None,
     ) -> None:
         if self._timeline is None or call_kind is None or started_ns is None:
             return
-        elapsed_ms = (time.monotonic_ns() - started_ns) // 1_000_000
-        duration_ms = min(MAX_DURATION_MS, max(0, elapsed_ms))
+        duration_ms = 0
+        try:
+            elapsed_ms = (time.monotonic_ns() - started_ns) // 1_000_000
+            duration_ms = min(MAX_DURATION_MS, max(0, elapsed_ms))
+        except Exception:
+            pass
         try:
             self._timeline.record_browser_call(
                 call_kind=call_kind,
@@ -502,8 +517,9 @@ class BrowserWorkflowRunner:
                 action=action,
                 duration_ms=duration_ms,
                 state=state,
+                failure_kind=failure_kind,
             )
-        except Exception:
+        except BaseException:
             # Optional local recording must not change runner dispatch or stop behavior.
             return
 

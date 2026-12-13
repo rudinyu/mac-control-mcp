@@ -61,7 +61,7 @@ class FakeMCPTransport:
         self.next_id = 1
         self.screenshot_id_prefix = "synthetic"
         self.keyboard_ready = False
-        self.raise_next: Exception | None = None
+        self.raise_next: BaseException | None = None
         self.error_next = False
         self.metadata_override: dict[str, Any] = {}
         self.metadata_extra: dict[str, Any] = {}
@@ -582,12 +582,48 @@ class OpenAIAdapterTests(unittest.TestCase):
             [event.state for event in events],
             ["transport_returned", "transport_raised", "transport_returned", "transport_raised"],
         )
+        self.assertEqual(
+            [event.failure_kind for event in events],
+            [None, "timeout", None, "transport_error"],
+        )
         serialized = timeline.to_json()
         replayed = json.dumps([event.as_dict() for event in events], sort_keys=True)
         for secret in ("TIMEOUT_RAW_SENTINEL", "RAW_EXCEPTION_SENTINEL"):
             self.assertNotIn(secret, serialized)
             self.assertNotIn(secret, replayed)
         self.assertEqual(len(fake.calls), 4)
+
+    def test_interrupted_transport_is_rethrown_and_recorded_without_raw_details(self) -> None:
+        fake = FakeMCPTransport()
+        raised = KeyboardInterrupt("INTERRUPTION_MESSAGE_SENTINEL")
+        fake.raise_next = raised
+        timeline = OperationTimeline()
+        adapter = OpenAIComputerAdapter(fake, app="APP_SENTINEL", timeline=timeline)
+
+        with self.assertRaises(KeyboardInterrupt) as caught:
+            adapter.handle_call(_openai_call("CALL_ID_SENTINEL", {"type": "screenshot"}))
+
+        self.assertIs(caught.exception, raised)
+        self.assertEqual(len(fake.calls), 1)
+        event = next(timeline.replay())
+        self.assertEqual(event.failure_kind, "interrupted")
+        self.assertEqual(event.state, "transport_raised")
+        serialized = timeline.to_json()
+        for secret in ("INTERRUPTION_MESSAGE_SENTINEL", "KeyboardInterrupt", "APP_SENTINEL", "CALL_ID_SENTINEL"):
+            self.assertNotIn(secret, serialized)
+
+    def test_returned_mcp_error_is_not_classified_as_transport_failure(self) -> None:
+        fake = FakeMCPTransport()
+        fake.error_next = True
+        timeline = OperationTimeline()
+        adapter = OpenAIComputerAdapter(fake, app="TestApp", timeline=timeline)
+
+        with self.assertRaises(MCPDispatchError):
+            adapter.handle_call(_openai_call("returned-error", {"type": "screenshot"}))
+
+        event = next(timeline.replay())
+        self.assertEqual(event.state, "transport_returned")
+        self.assertIsNone(event.failure_kind)
 
     def test_full_or_failing_recorder_does_not_change_transport_behavior(self) -> None:
         full_timeline = OperationTimeline()

@@ -39,6 +39,7 @@ class FakeBrowserMCP:
         self.snapshot_refs: list[str] = []
         self.action_calls: list[dict[str, Any]] = []
         self.snapshot_count = 0
+        self.error_next_snapshot = False
         self.filled_value: str | None = None
         self.duplicate_target = False
         self.snapshot_browser: str | None = None
@@ -47,7 +48,7 @@ class FakeBrowserMCP:
         self.truncated_snapshot = False
         self.visible = True
         self.action_result: dict[str, Any] | None = None
-        self.raise_action: Exception | None = None
+        self.raise_action: BaseException | None = None
         self.clock: FakeClock | None = None
         self.advance_on_action_seconds = 0.0
         self.target_role = "textbox"
@@ -72,6 +73,9 @@ class FakeBrowserMCP:
         self.calls.append((tool, arguments, timeout))
         if tool == "mac_browser_snapshot":
             self.snapshot_count += 1
+            if self.error_next_snapshot:
+                self.error_next_snapshot = False
+                return {"isError": True, "content": [{"text": "SYNTHETIC_MCP_ERROR"}]}
             ref = self.ref_value or f"mc-{self.snapshot_count:032x}"
             self.snapshot_refs.append(ref)
             items: list[dict[str, Any]] = [{"role": self.target_role, "text": self.target_text, "ref": ref}]
@@ -335,7 +339,9 @@ class BrowserWorkflowTests(unittest.TestCase):
     def test_action_transport_timeout_is_unknown_and_never_retried(self) -> None:
         fake = FakeBrowserMCP()
         fake.raise_action = TimeoutError("simulated response loss")
-        runner = self.make_runner(fake)
+        timeline = OperationTimeline()
+        clock = FakeClock()
+        runner = BrowserWorkflowRunner(fake, clock=clock, sleep=clock.sleep, timeline=timeline)
         runner.register(BrowserWorkflow(
             "action_timeout", "chrome", 17,
             (WorkflowStep.act("fill", role="textbox", label="Search", action="fill_text", text="x"),),
@@ -346,6 +352,7 @@ class BrowserWorkflowTests(unittest.TestCase):
         self.assertEqual(result["stop_reason"], "outcome_unknown")
         self.assertEqual(result["steps"][0]["state"], "outcome_unknown")
         self.assertEqual(len(fake.action_calls), 1)
+        self.assertEqual(tuple(timeline.replay())[-1].failure_kind, "timeout")
 
     def test_action_ack_after_deadline_is_retained_but_workflow_stops(self) -> None:
         fake = FakeBrowserMCP()
@@ -463,7 +470,7 @@ class BrowserWorkflowTests(unittest.TestCase):
 
     def test_transport_error_is_recorded_without_raw_error_or_delivery_claim(self) -> None:
         fake = FakeBrowserMCP()
-        fake.raise_action = TimeoutError("EXCEPTION_TEXT_SECRET with private URL_SECRET")
+        fake.raise_action = RuntimeError("EXCEPTION_TEXT_SECRET with private URL_SECRET")
         timeline = OperationTimeline()
         clock = FakeClock()
         runner = BrowserWorkflowRunner(fake, clock=clock, sleep=clock.sleep, timeline=timeline)
@@ -481,10 +488,57 @@ class BrowserWorkflowTests(unittest.TestCase):
 
         self.assertEqual(result.steps[0].state, "outcome_unknown")
         self.assertEqual([event.state for event in events], ["transport_returned", "transport_raised"])
+        self.assertEqual([event.failure_kind for event in events], [None, "transport_error"])
         self.assertNotIn("delivered", exported)
         self.assertNotIn("verified", exported)
         for sentinel in ("EXCEPTION_TEXT_SECRET", "URL_SECRET", "PASSWORD_SECRET"):
             self.assertNotIn(sentinel, exported)
+
+    def test_interrupted_action_is_rethrown_and_recorded_without_exception_details(self) -> None:
+        fake = FakeBrowserMCP()
+        raised = KeyboardInterrupt("INTERRUPTION_MESSAGE_SENTINEL")
+        fake.raise_action = raised
+        timeline = OperationTimeline()
+        clock = FakeClock()
+        runner = BrowserWorkflowRunner(fake, clock=clock, sleep=clock.sleep, timeline=timeline)
+        runner.register(BrowserWorkflow(
+            "interrupted",
+            "chrome",
+            17,
+            (WorkflowStep.act("step", role="textbox", label="Search", action="click"),),
+        ))
+
+        with self.assertRaises(KeyboardInterrupt) as caught:
+            runner.run("interrupted")
+
+        self.assertIs(caught.exception, raised)
+        self.assertEqual(len(fake.action_calls), 1)
+        events = tuple(timeline.replay())
+        self.assertEqual([event.state for event in events], ["transport_returned", "transport_raised"])
+        self.assertEqual(events[-1].failure_kind, "interrupted")
+        exported = timeline.to_json()
+        self.assertNotIn("INTERRUPTION_MESSAGE_SENTINEL", exported)
+        self.assertNotIn("KeyboardInterrupt", exported)
+
+    def test_returned_mcp_error_is_not_classified_as_transport_failure(self) -> None:
+        fake = FakeBrowserMCP()
+        fake.error_next_snapshot = True
+        timeline = OperationTimeline()
+        clock = FakeClock()
+        runner = BrowserWorkflowRunner(fake, clock=clock, sleep=clock.sleep, timeline=timeline)
+        runner.register(BrowserWorkflow(
+            "returned_error",
+            "chrome",
+            17,
+            (WorkflowStep.locate("step", role="textbox", label="Search"),),
+        ))
+
+        result = runner.run("returned_error")
+
+        self.assertEqual(result.stop_reason, "snapshot_unavailable")
+        event = next(timeline.replay())
+        self.assertEqual(event.state, "transport_returned")
+        self.assertIsNone(event.failure_kind)
 
     def test_full_timeline_does_not_change_workflow_dispatch_or_result(self) -> None:
         fake = FakeBrowserMCP()

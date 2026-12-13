@@ -1,8 +1,9 @@
 """Privacy-safe, in-memory events for offline browser, computer-use, and MCP review.
 
 This module intentionally has no browser, transport, input, filesystem, or network
-dependency. Events describe only fixed operation/action enums, duration, and whether
-the injected local transport returned or raised; they do not claim delivery or verification.
+dependency. Events describe only fixed operation/action enums, duration, whether the
+injected local transport returned or raised, and a fixed failure category when raised;
+they do not claim delivery or verification.
 """
 
 from __future__ import annotations
@@ -15,7 +16,9 @@ from typing import Any
 
 
 SCHEMA = "maccontrol.operation-timeline"
-SCHEMA_VERSION = 1
+LEGACY_SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+_SUPPORTED_SCHEMA_VERSIONS = frozenset({LEGACY_SCHEMA_VERSION, SCHEMA_VERSION})
 MAX_EVENTS = 256
 MAX_JSON_BYTES = 65_536
 MAX_DURATION_MS = 86_400_000
@@ -49,9 +52,11 @@ NATIVE_MCP_OPERATION_KINDS = MappingProxyType({
 })
 NATIVE_MCP_OPERATIONS = frozenset(NATIVE_MCP_OPERATION_KINDS)
 _STATES = frozenset({"transport_returned", "transport_raised"})
+_FAILURE_KINDS = frozenset({"timeout", "transport_error", "interrupted"})
 _BASE_FIELDS = frozenset({"sequence", "operation_path", "call_kind", "step_kind", "duration_ms", "state"})
-_OPTIONAL_FIELDS = frozenset({"action"})
+_OPTIONAL_FIELDS = frozenset({"action", "failure_kind"})
 _ENVELOPE_FIELDS = frozenset({"schema", "version", "events"})
+_LEGACY_V1_EVENT_COUNT_FIELD = "legacy_v1_event_count"
 
 
 @dataclass(frozen=True)
@@ -65,6 +70,7 @@ class TimelineEvent:
     state: str
     action: str | None = None
     operation_path: str = _BROWSER_OPERATION_PATH
+    failure_kind: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         """Return a fresh allowlisted representation suitable for offline display."""
@@ -79,16 +85,20 @@ class TimelineEvent:
         }
         if self.action is not None:
             result["action"] = self.action
+        if self.failure_kind is not None:
+            result["failure_kind"] = self.failure_kind
         return result
 
 
 class OperationTimeline:
     """A bounded, opt-in in-memory timeline with deterministic JSON export/import."""
 
-    __slots__ = ("_events",)
+    __slots__ = ("_events", "_version", "_legacy_v1_event_count")
 
     def __init__(self) -> None:
         self._events: list[TimelineEvent] = []
+        self._version = SCHEMA_VERSION
+        self._legacy_v1_event_count = 0
 
     def __len__(self) -> int:
         return len(self._events)
@@ -101,6 +111,7 @@ class OperationTimeline:
         duration_ms: int,
         state: str,
         action: str | None = None,
+        failure_kind: str | None = None,
     ) -> TimelineEvent:
         """Append one validated local transport event; no caller text is accepted."""
 
@@ -114,8 +125,10 @@ class OperationTimeline:
             duration_ms=duration_ms,
             state=state,
             action=action,
+            failure_kind=failure_kind,
+            require_failure_kind=True,
         )
-        self._events.append(event)
+        self._append_event(event)
         return event
 
     def record_computer_use_call(
@@ -124,6 +137,7 @@ class OperationTimeline:
         action: str,
         duration_ms: int,
         state: str,
+        failure_kind: str | None = None,
     ) -> TimelineEvent:
         """Append one fixed-enum visual computer-use transport outcome."""
 
@@ -137,8 +151,10 @@ class OperationTimeline:
             duration_ms=duration_ms,
             state=state,
             action=action,
+            failure_kind=failure_kind,
+            require_failure_kind=True,
         )
-        self._events.append(event)
+        self._append_event(event)
         return event
 
     def record_native_mcp_call(
@@ -147,6 +163,7 @@ class OperationTimeline:
         tool_name: str,
         duration_ms: int,
         state: str,
+        failure_kind: str | None = None,
     ) -> TimelineEvent:
         """Append one fixed-enum direct native MCP transport outcome."""
 
@@ -163,9 +180,17 @@ class OperationTimeline:
             duration_ms=duration_ms,
             state=state,
             action=tool_name,
+            failure_kind=failure_kind,
+            require_failure_kind=True,
         )
-        self._events.append(event)
+        self._append_event(event)
         return event
+
+    def _append_event(self, event: TimelineEvent) -> None:
+        if self._version == LEGACY_SCHEMA_VERSION:
+            self._legacy_v1_event_count = len(self._events)
+        self._events.append(event)
+        self._version = SCHEMA_VERSION
 
     def replay(self) -> Iterator[TimelineEvent]:
         """Iterate over an immutable snapshot of sanitized events, with no dispatch."""
@@ -176,15 +201,18 @@ class OperationTimeline:
         """Clear only this in-memory timeline."""
 
         self._events.clear()
+        self._legacy_v1_event_count = 0
 
     def to_json(self) -> str:
         """Export deterministic, versioned JSON after validating the bounded shape."""
 
         payload = {
             "schema": SCHEMA,
-            "version": SCHEMA_VERSION,
+            "version": self._version,
             "events": [event.as_dict() for event in self._events],
         }
+        if self._version == SCHEMA_VERSION and self._legacy_v1_event_count:
+            payload[_LEGACY_V1_EVENT_COUNT_FIELD] = self._legacy_v1_event_count
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
         if len(encoded.encode("utf-8")) > MAX_JSON_BYTES:
             raise ValueError("operation timeline export exceeds the JSON byte limit")
@@ -220,17 +248,38 @@ class OperationTimeline:
             )
         except (json.JSONDecodeError, RecursionError, ValueError) as exc:
             raise ValueError("operation timeline JSON is malformed") from exc
-        if not isinstance(payload, Mapping) or set(payload) != _ENVELOPE_FIELDS:
+        if not isinstance(payload, Mapping):
             raise ValueError("operation timeline JSON has an unsupported envelope")
-        if payload.get("schema") != SCHEMA or type(payload.get("version")) is not int or payload["version"] != SCHEMA_VERSION:
+        schema_version = payload.get("version")
+        allowed_envelopes = {_ENVELOPE_FIELDS}
+        if type(schema_version) is int and schema_version == SCHEMA_VERSION:
+            allowed_envelopes.add(_ENVELOPE_FIELDS | {_LEGACY_V1_EVENT_COUNT_FIELD})
+        if frozenset(payload) not in allowed_envelopes:
+            raise ValueError("operation timeline JSON has an unsupported envelope")
+        if (payload.get("schema") != SCHEMA or type(schema_version) is not int or
+                schema_version not in _SUPPORTED_SCHEMA_VERSIONS):
             raise ValueError("operation timeline schema or version is unsupported")
         raw_events = payload.get("events")
         if not isinstance(raw_events, list) or len(raw_events) > MAX_EVENTS:
             raise ValueError("operation timeline event list is invalid or too large")
+        legacy_v1_event_count = 0
+        if _LEGACY_V1_EVENT_COUNT_FIELD in payload:
+            legacy_v1_event_count = payload[_LEGACY_V1_EVENT_COUNT_FIELD]
+            if (type(legacy_v1_event_count) is not int or not 1 <= legacy_v1_event_count <= len(raw_events)):
+                raise ValueError("legacy v1 event prefix is invalid")
 
         timeline = cls()
+        timeline._version = schema_version
+        timeline._legacy_v1_event_count = (
+            len(raw_events) if schema_version == LEGACY_SCHEMA_VERSION else legacy_v1_event_count
+        )
         for expected_sequence, raw_event in enumerate(raw_events, start=1):
-            event = _event_from_mapping(raw_event, expected_sequence)
+            event = _event_from_mapping(
+                raw_event,
+                expected_sequence,
+                schema_version,
+                allow_legacy_unclassified=expected_sequence <= timeline._legacy_v1_event_count,
+            )
             timeline._events.append(event)
         return timeline
 
@@ -244,6 +293,8 @@ def _make_event(
     duration_ms: int,
     state: str,
     action: str | None,
+    failure_kind: str | None,
+    require_failure_kind: bool = False,
 ) -> TimelineEvent:
     if type(sequence) is not int or not 1 <= sequence <= MAX_EVENTS:
         raise ValueError("sequence is outside the supported range")
@@ -261,6 +312,13 @@ def _make_event(
         raise ValueError("duration_ms is outside the supported range")
     if state not in _STATES:
         raise ValueError("state is unsupported")
+    if failure_kind is not None:
+        if type(failure_kind) is not str or failure_kind not in _FAILURE_KINDS:
+            raise ValueError("failure_kind is unsupported")
+        if state != "transport_raised":
+            raise ValueError("failure_kind is only valid for raised transports")
+    elif require_failure_kind and state == "transport_raised":
+        raise ValueError("raised transports require a fixed failure_kind")
     if operation_path == _BROWSER_OPERATION_PATH:
         if call_kind == "action" and step_kind != "action":
             raise ValueError("action calls must belong to action steps")
@@ -284,14 +342,22 @@ def _make_event(
         state=state,
         action=action,
         operation_path=operation_path,
+        failure_kind=failure_kind,
     )
 
 
-def _event_from_mapping(raw_event: Any, expected_sequence: int) -> TimelineEvent:
+def _event_from_mapping(
+    raw_event: Any,
+    expected_sequence: int,
+    schema_version: int,
+    *,
+    allow_legacy_unclassified: bool = False,
+) -> TimelineEvent:
     if not isinstance(raw_event, Mapping):
         raise ValueError("timeline event must be an object")
     keys = set(raw_event)
-    if not _BASE_FIELDS <= keys or keys - (_BASE_FIELDS | _OPTIONAL_FIELDS):
+    optional_fields = _OPTIONAL_FIELDS if schema_version == SCHEMA_VERSION else frozenset({"action"})
+    if not _BASE_FIELDS <= keys or keys - (_BASE_FIELDS | optional_fields):
         raise ValueError("timeline event has an unsupported shape")
     for key in ("sequence", "duration_ms"):
         if type(raw_event.get(key)) is not int:
@@ -303,6 +369,10 @@ def _event_from_mapping(raw_event: Any, expected_sequence: int) -> TimelineEvent
         raise ValueError("timeline sequence must be contiguous and ordered")
     if "action" in raw_event and type(raw_event["action"]) is not str:
         raise ValueError("timeline action must be a string enum")
+    if "failure_kind" in raw_event and type(raw_event["failure_kind"]) is not str:
+        raise ValueError("timeline failure_kind must be a string enum")
+    if allow_legacy_unclassified and "failure_kind" in raw_event:
+        raise ValueError("legacy v1 events cannot contain failure_kind")
     return _make_event(
         sequence=raw_event["sequence"],
         operation_path=raw_event["operation_path"],
@@ -311,7 +381,19 @@ def _event_from_mapping(raw_event: Any, expected_sequence: int) -> TimelineEvent
         duration_ms=raw_event["duration_ms"],
         state=raw_event["state"],
         action=raw_event.get("action"),
+        failure_kind=raw_event.get("failure_kind"),
+        require_failure_kind=(schema_version == SCHEMA_VERSION and not allow_legacy_unclassified),
     )
+
+
+def transport_failure_kind(error: BaseException) -> str:
+    """Return a fixed category without inspecting or retaining exception details."""
+
+    if isinstance(error, TimeoutError):
+        return "timeout"
+    if isinstance(error, Exception):
+        return "transport_error"
+    return "interrupted"
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:

@@ -14,6 +14,7 @@ from clients.maccontrol_operation_timeline import (
     MAX_DURATION_MS,
     NATIVE_MCP_OPERATIONS,
     OperationTimeline,
+    transport_failure_kind,
 )
 
 
@@ -62,8 +63,13 @@ class NativeMCPTimelineTransport:
         started_ns = self._monotonic_ns()
         try:
             result = self._transport(tool_name, arguments, timeout=timeout)
-        except BaseException:
-            self._record(operation, started_ns, "transport_raised")
+        except BaseException as error:
+            self._record(
+                operation,
+                started_ns,
+                "transport_raised",
+                transport_failure_kind(error),
+            )
             raise
         self._record(operation, started_ns, "transport_returned")
         return result
@@ -75,7 +81,13 @@ class NativeMCPTimelineTransport:
         except Exception:
             return None
 
-    def _record(self, operation: str, started_ns: int | None, state: str) -> None:
+    def _record(
+        self,
+        operation: str,
+        started_ns: int | None,
+        state: str,
+        failure_kind: str | None = None,
+    ) -> None:
         duration_ms = 0
         if started_ns is not None:
             try:
@@ -89,8 +101,9 @@ class NativeMCPTimelineTransport:
                 tool_name=operation,
                 duration_ms=int(duration_ms),
                 state=state,
+                failure_kind=failure_kind,
             )
-        except Exception:
+        except BaseException:
             # Telemetry is optional and must not affect call, result, or exception semantics.
             pass
 
