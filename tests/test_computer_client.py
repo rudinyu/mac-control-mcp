@@ -2108,27 +2108,346 @@ class AnthropicAdapterTests(unittest.TestCase):
                 self.assertTrue(result.provider_output[0]["is_error"])
         self.assertEqual(len(self.fake.calls), calls_before)
 
-    def test_anthropic_batch_gets_error_for_every_call_and_no_mcp_call(self) -> None:
-        self._capture()
-        calls_before = len(self.fake.calls)
-        result = self.adapter.handle_response(
+    def test_anthropic_batch_click_then_type_returns_ordered_results_and_safe_aggregate(self) -> None:
+        fake = FakeMCPTransport()
+        fake.metadata_extra = {"ocr_text": "ANTHROPIC_BATCH_OCR_SENTINEL"}
+        fake.response_extra = {"response_body": "ANTHROPIC_BATCH_RESPONSE_SENTINEL"}
+        timeline = OperationTimeline()
+        adapter = AnthropicComputerAdapter(
+            fake, app="ANTHROPIC_BATCH_APP_SENTINEL", window_id=55, timeline=timeline
+        )
+        adapter.handle_response(
+            _anthropic_response(_anthropic_call("ANTHROPIC_BATCH_SCREEN", "screenshot", {}))
+        )
+        initial_token = adapter._screenshot.screenshot_id
+
+        result = adapter.handle_response(
             _anthropic_response(
-                _anthropic_call("tool-batch-a", "left_click", {"coordinate": [1, 2]}),
-                _anthropic_call("tool-batch-b", "type", {"text": "would depend on that click"}),
+                _anthropic_call("ANTHROPIC_BATCH_CLICK_ID", "left_click", {"coordinate": [10, 20]}),
+                _anthropic_call(
+                    "ANTHROPIC_BATCH_TYPE_ID", "type", {"text": "ANTHROPIC_BATCH_PRIVATE_TEXT_SENTINEL"}
+                ),
             )
         )
-        self.assertEqual(len(result.provider_output), 2)
-        self.assertTrue(all(block["is_error"] for block in result.provider_output))
+
+        self.assertEqual(
+            [call[1]["action"] for call in fake.calls],
+            ["screenshot", "click", "type"],
+        )
+        self.assertEqual(fake.calls[1][1]["screenshot_id"], initial_token)
+        self.assertNotEqual(fake.calls[2][1]["screenshot_id"], initial_token)
         self.assertEqual(
             [block["tool_use_id"] for block in result.provider_output],
-            ["tool-batch-a", "tool-batch-b"],
+            ["ANTHROPIC_BATCH_CLICK_ID", "ANTHROPIC_BATCH_TYPE_ID"],
         )
+        self.assertTrue(all(block["type"] == "tool_result" for block in result.provider_output))
+        self.assertTrue(all(block["toolset_name"] == "computer" for block in result.provider_output))
+        self.assertTrue(all("is_error" not in block for block in result.provider_output))
+        self.assertNotIn("image", [item["type"] for item in result.provider_output[0]["content"]])
+        self.assertIn("image", [item["type"] for item in result.provider_output[1]["content"]])
+        self.assertEqual(
+            result.mcp_evidence["batch"],
+            {
+                "action_count": 2,
+                "completed_actions": 2,
+                "failed_action_index": None,
+                "outcome_unknown": False,
+                "prevalidation_failed": False,
+            },
+        )
+        summaries = result.mcp_evidence["transport_evidence"]
+        self.assertEqual([item["action"] for item in summaries], ["click", "type"])
+        self.assertEqual([event.action for event in timeline.replay()], ["screenshot", "click", "type"])
+        privacy_payload = json.dumps({
+            "result": result.provider_output,
+            "evidence": result.mcp_evidence,
+            "timeline": timeline.to_json(),
+        })
+        for secret in (
+            "ANTHROPIC_BATCH_APP_SENTINEL", "ANTHROPIC_BATCH_SCREEN", "ANTHROPIC_BATCH_PRIVATE_TEXT_SENTINEL",
+            "ANTHROPIC_BATCH_OCR_SENTINEL", "ANTHROPIC_BATCH_RESPONSE_SENTINEL",
+            initial_token, "screenshot_id", "response_body", "ocr_text", '"pid"', '"window_id"',
+        ):
+            self.assertNotIn(secret, privacy_payload)
+        self.assertEqual(
+            [block["tool_use_id"] for block in result.provider_output],
+            ["ANTHROPIC_BATCH_CLICK_ID", "ANTHROPIC_BATCH_TYPE_ID"],
+        )
+        diagnostic_payload = json.dumps({"evidence": result.mcp_evidence, "timeline": timeline.to_json()})
+        self.assertNotIn("ANTHROPIC_BATCH_CLICK_ID", diagnostic_payload)
+        self.assertNotIn("ANTHROPIC_BATCH_TYPE_ID", diagnostic_payload)
+
+    def test_anthropic_batch_prevalidation_rejects_without_consuming_token(self) -> None:
+        self._capture()
+        current = self.adapter._screenshot
+        calls_before = len(self.fake.calls)
+        cases = (
+            (
+                "malformed-later",
+                (
+                    _anthropic_call("ANTHROPIC_BATCH_VALID_FIRST", "left_click", {"coordinate": [1, 2]}),
+                    _anthropic_call(
+                        "ANTHROPIC_BATCH_MALFORMED_LATER", "type",
+                        {"text": "ANTHROPIC_BATCH_PRIVATE_SENTINEL", "extra": "EXTRA_SENTINEL"},
+                    ),
+                ),
+            ),
+            (
+                "screenshot-mid-batch",
+                (
+                    _anthropic_call("ANTHROPIC_BATCH_SCREENSHOT_FIRST", "screenshot", {}),
+                    _anthropic_call("ANTHROPIC_BATCH_SCREENSHOT_LATER", "left_click", {"coordinate": [1, 2]}),
+                ),
+            ),
+            (
+                "zoom-mid-batch",
+                (
+                    _anthropic_call("ANTHROPIC_BATCH_ZOOM_FIRST", "zoom", {"region": [0, 0, 2, 2]}),
+                    _anthropic_call("ANTHROPIC_BATCH_ZOOM_LATER", "type", {"text": "safe"}),
+                ),
+            ),
+        )
+        for name, calls in cases:
+            with self.subTest(case=name):
+                result = self.adapter.handle_response(_anthropic_response(*calls))
+                self.assertEqual(len(result.provider_output), len(calls))
+                self.assertTrue(all(block["is_error"] for block in result.provider_output))
+                self.assertEqual(len(self.fake.calls), calls_before)
+                self.assertIs(self.adapter._screenshot, current)
+                self.assertTrue(result.mcp_evidence["batch"]["prevalidation_failed"])
+                self.assertEqual(result.mcp_evidence["transport_evidence"], [])
+                rendered = json.dumps(result.provider_output)
+                self.assertNotIn("ANTHROPIC_BATCH_PRIVATE_SENTINEL", rendered)
+                self.assertNotIn("EXTRA_SENTINEL", rendered)
+
+        duplicate_id = "ANTHROPIC_BATCH_DUPLICATE_ID"
+        duplicate = self.adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call(duplicate_id, "left_click", {"coordinate": [1, 2]}),
+                _anthropic_call(duplicate_id, "left_click", {"coordinate": [2, 3]}),
+            )
+        )
+        self.assertEqual([block["tool_use_id"] for block in duplicate.provider_output], [duplicate_id, duplicate_id])
+        self.assertTrue(all(block["is_error"] for block in duplicate.provider_output))
         self.assertEqual(len(self.fake.calls), calls_before)
-        stale = self.adapter.handle_response(
-            _anthropic_response(_anthropic_call("tool-after-batch", "left_click", {"coordinate": [1, 2]}))
+        self.assertIs(self.adapter._screenshot, current)
+
+        reused = self.adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call("tool-screen-0", "left_click", {"coordinate": [1, 2]}),
+                _anthropic_call("ANTHROPIC_BATCH_REUSED_SECOND", "left_click", {"coordinate": [2, 3]}),
+            )
+        )
+        self.assertEqual(len(reused.provider_output), 2)
+        self.assertTrue(all(block["is_error"] for block in reused.provider_output))
+        self.assertEqual(len(self.fake.calls), calls_before)
+        self.assertIs(self.adapter._screenshot, current)
+
+        missing_id = self.adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call("", "left_click", {"coordinate": [1, 2]}),
+                _anthropic_call("ANTHROPIC_BATCH_EMPTY_ID_SECOND", "left_click", {"coordinate": [2, 3]}),
+            )
+        )
+        # Only blocks with a usable ID can receive a protocol-matched result.
+        self.assertEqual(
+            [block["tool_use_id"] for block in missing_id.provider_output],
+            ["ANTHROPIC_BATCH_EMPTY_ID_SECOND"],
+        )
+        self.assertTrue(missing_id.provider_output[0]["is_error"])
+        self.assertEqual(len(self.fake.calls), calls_before)
+        self.assertIs(self.adapter._screenshot, current)
+
+        # A later independent call can still use the token retained after prevalidation.
+        success = self.adapter.handle_response(
+            _anthropic_response(_anthropic_call("ANTHROPIC_BATCH_AFTER_REJECTION", "left_click", {"coordinate": [1, 2]}))
+        )
+        self.assertNotIn("is_error", success.provider_output[0])
+        self.assertEqual(len(self.fake.calls), calls_before + 1)
+
+    def test_anthropic_batch_accepts_16_and_rejects_17_actions(self) -> None:
+        timeline = OperationTimeline()
+        fake = FakeMCPTransport()
+        adapter = AnthropicComputerAdapter(fake, app="TestApp", window_id=55, timeline=timeline)
+        adapter.handle_response(
+            _anthropic_response(_anthropic_call("ANTHROPIC_BATCH_LIMIT_SCREEN", "screenshot", {}))
+        )
+        calls = tuple(
+            _anthropic_call(f"ANTHROPIC_BATCH_LIMIT_{index}", "wait", {"duration": 0})
+            for index in range(16)
+        )
+        with patch("clients.maccontrol_computer.time.sleep") as sleep:
+            accepted = adapter.handle_response(_anthropic_response(*calls))
+        sleep.assert_has_calls([unittest.mock.call(0.0)] * 16)
+        self.assertEqual(len(accepted.provider_output), 16)
+        self.assertTrue(all("is_error" not in block for block in accepted.provider_output))
+        self.assertEqual(accepted.mcp_evidence["batch"]["completed_actions"], 16)
+        self.assertEqual(len(accepted.mcp_evidence["transport_evidence"]), 16)
+        self.assertEqual(len(fake.calls), 17)
+        self.assertEqual([call[1]["action"] for call in fake.calls], ["screenshot"] * 17)
+
+        over_limit_fake = FakeMCPTransport()
+        over_limit_adapter = AnthropicComputerAdapter(over_limit_fake, app="TestApp", window_id=55)
+        over_limit_adapter.handle_response(
+            _anthropic_response(_anthropic_call("ANTHROPIC_BATCH_17_SCREEN", "screenshot", {}))
+        )
+        current = over_limit_adapter._screenshot
+        over_limit = over_limit_adapter.handle_response(
+            _anthropic_response(*(
+                _anthropic_call(f"ANTHROPIC_BATCH_17_{index}", "left_click", {"coordinate": [1, 2]})
+                for index in range(17)
+            ))
+        )
+        self.assertEqual(len(over_limit.provider_output), 17)
+        self.assertTrue(all(block["is_error"] for block in over_limit.provider_output))
+        self.assertEqual(len(over_limit_fake.calls), 1)
+        self.assertIs(over_limit_adapter._screenshot, current)
+
+    def test_anthropic_batch_stops_after_timeout_without_retry_and_halts_later_calls(self) -> None:
+        fake = FakeMCPTransport()
+
+        class FailOnTypeTransport:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, dict[str, Any], float]] = []
+
+            def __call__(self, name: str, arguments: Mapping[str, Any], *, timeout: float) -> Mapping[str, Any]:
+                args = dict(arguments)
+                self.calls.append((name, args, timeout))
+                if args["action"] == "type":
+                    raise TimeoutError("ANTHROPIC_BATCH_TIMEOUT_EXCEPTION_SENTINEL")
+                return fake(name, args, timeout=timeout)
+
+        transport = FailOnTypeTransport()
+        timeline = OperationTimeline()
+        adapter = AnthropicComputerAdapter(
+            transport, app="ANTHROPIC_BATCH_FAILURE_APP_SENTINEL", window_id=55, timeline=timeline
+        )
+        adapter.handle_response(
+            _anthropic_response(_anthropic_call("ANTHROPIC_BATCH_FAILURE_SCREEN", "screenshot", {}))
+        )
+        result = adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call("ANTHROPIC_BATCH_FAILURE_CLICK", "left_click", {"coordinate": [1, 2]}),
+                _anthropic_call(
+                    "ANTHROPIC_BATCH_FAILURE_TYPE", "type", {"text": "ANTHROPIC_BATCH_FAILURE_TEXT_SENTINEL"}
+                ),
+                _anthropic_call("ANTHROPIC_BATCH_FAILURE_LATER", "left_click", {"coordinate": [3, 4]}),
+            )
+        )
+        self.assertEqual([call[1]["action"] for call in transport.calls], ["screenshot", "click", "type"])
+        self.assertEqual([block["tool_use_id"] for block in result.provider_output], [
+            "ANTHROPIC_BATCH_FAILURE_CLICK", "ANTHROPIC_BATCH_FAILURE_TYPE", "ANTHROPIC_BATCH_FAILURE_LATER",
+        ])
+        self.assertNotIn("is_error", result.provider_output[0])
+        self.assertIn("image", [item["type"] for item in result.provider_output[0]["content"]])
+        self.assertTrue(result.provider_output[1]["is_error"])
+        self.assertTrue(result.provider_output[2]["is_error"])
+        self.assertEqual(
+            result.provider_output[2]["content"][0]["text"],
+            "Not executed: an earlier computer action in this turn failed.",
+        )
+        failure_text = result.provider_output[1]["content"][0]["text"]
+        self.assertIn("outcome is unknown", failure_text)
+        self.assertIn("Do not retry", failure_text)
+        self.assertNotIn("ANTHROPIC_BATCH_TIMEOUT_EXCEPTION_SENTINEL", failure_text)
+        self.assertEqual(
+            result.mcp_evidence["batch"],
+            {
+                "action_count": 3,
+                "completed_actions": 1,
+                "failed_action_index": 2,
+                "outcome_unknown": True,
+                "prevalidation_failed": False,
+            },
+        )
+        self.assertEqual(result.mcp_evidence["transport_evidence"][0]["action"], "click")
+        self.assertEqual([event.action for event in timeline.replay()], ["screenshot", "click", "type"])
+        self.assertEqual(tuple(timeline.replay())[-1].failure_kind, "timeout")
+        private_payload = json.dumps({"result": result.provider_output, "evidence": result.mcp_evidence, "timeline": timeline.to_json()})
+        for secret in (
+            "ANTHROPIC_BATCH_FAILURE_APP_SENTINEL", "ANTHROPIC_BATCH_FAILURE_SCREEN",
+            "ANTHROPIC_BATCH_FAILURE_TEXT_SENTINEL",
+            "ANTHROPIC_BATCH_TIMEOUT_EXCEPTION_SENTINEL", "screenshot_id", '"app"', '"pid"',
+        ):
+            self.assertNotIn(secret, private_payload)
+        diagnostic_payload = json.dumps({"evidence": result.mcp_evidence, "timeline": timeline.to_json()})
+        for tool_id in (
+            "ANTHROPIC_BATCH_FAILURE_CLICK", "ANTHROPIC_BATCH_FAILURE_TYPE", "ANTHROPIC_BATCH_FAILURE_LATER",
+        ):
+            self.assertNotIn(tool_id, diagnostic_payload)
+        self.assertIsNone(adapter._screenshot)
+        calls_after_failure = len(transport.calls)
+        stale = adapter.handle_response(
+            _anthropic_response(_anthropic_call("ANTHROPIC_BATCH_NO_RETRY", "left_click", {"coordinate": [2, 3]}))
         )
         self.assertTrue(stale.provider_output[0]["is_error"])
-        self.assertEqual(len(self.fake.calls), calls_before)
+        self.assertEqual(len(transport.calls), calls_after_failure)
+
+    def test_anthropic_batch_applies_keyboard_readiness_between_actions(self) -> None:
+        fake = FakeMCPTransport()
+        adapter = AnthropicComputerAdapter(fake, app="TestApp", window_id=55)
+        adapter.handle_response(
+            _anthropic_response(_anthropic_call("ANTHROPIC_BATCH_KEYBOARD_SCREEN", "screenshot", {}))
+        )
+        result = adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call("ANTHROPIC_BATCH_KEYBOARD_CLICK", "left_click", {"coordinate": [1, 2]}),
+                _anthropic_call("ANTHROPIC_BATCH_KEYBOARD_RIGHT", "right_click", {"coordinate": [3, 4]}),
+                _anthropic_call("ANTHROPIC_BATCH_KEYBOARD_TYPE", "type", {"text": "KEYBOARD_GATE_PRIVATE"}),
+                _anthropic_call("ANTHROPIC_BATCH_KEYBOARD_LATER", "left_click", {"coordinate": [5, 6]}),
+            )
+        )
+        self.assertEqual([call[1]["action"] for call in fake.calls], ["screenshot", "click", "right_click"])
+        self.assertEqual(result.mcp_evidence["batch"]["failed_action_index"], 3)
+        self.assertEqual(result.mcp_evidence["batch"]["completed_actions"], 2)
+        self.assertFalse(result.mcp_evidence["batch"]["outcome_unknown"])
+        self.assertTrue(result.provider_output[2]["is_error"])
+        self.assertEqual(
+            result.provider_output[3]["content"][0]["text"],
+            "Not executed: an earlier computer action in this turn failed.",
+        )
+        self.assertIn("image", [item["type"] for item in result.provider_output[1]["content"]])
+        self.assertNotIn("KEYBOARD_GATE_PRIVATE", json.dumps(result.provider_output))
+
+    def test_anthropic_batch_stops_before_coordinates_in_changed_image_space(self) -> None:
+        fake = FakeMCPTransport()
+
+        class ResizeAfterFirstClickTransport:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, dict[str, Any], float]] = []
+                self.resized = False
+
+            def __call__(self, name: str, arguments: Mapping[str, Any], *, timeout: float) -> Mapping[str, Any]:
+                args = dict(arguments)
+                self.calls.append((name, args, timeout))
+                if args["action"] == "click" and not self.resized:
+                    fake.width = 800
+                    self.resized = True
+                return fake(name, args, timeout=timeout)
+
+        transport = ResizeAfterFirstClickTransport()
+        adapter = AnthropicComputerAdapter(transport, app="TestApp", window_id=55)
+        adapter.handle_response(
+            _anthropic_response(_anthropic_call("ANTHROPIC_BATCH_GEOMETRY_SCREEN", "screenshot", {}))
+        )
+        result = adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call("ANTHROPIC_BATCH_GEOMETRY_CLICK", "left_click", {"coordinate": [1, 2]}),
+                _anthropic_call("ANTHROPIC_BATCH_GEOMETRY_MOVE", "mouse_move", {"coordinate": [3, 4]}),
+                _anthropic_call("ANTHROPIC_BATCH_GEOMETRY_LATER", "type", {"text": "GEOMETRY_PRIVATE"}),
+            )
+        )
+        self.assertEqual([call[1]["action"] for call in transport.calls], ["screenshot", "click"])
+        self.assertEqual(result.mcp_evidence["batch"]["failed_action_index"], 2)
+        self.assertEqual(result.mcp_evidence["batch"]["completed_actions"], 1)
+        self.assertFalse(result.mcp_evidence["batch"]["outcome_unknown"])
+        self.assertIsNone(adapter._screenshot)
+        self.assertIn("fresh observation is required", result.provider_output[1]["content"][0]["text"])
+        self.assertEqual(
+            result.provider_output[2]["content"][0]["text"],
+            "Not executed: an earlier computer action in this turn failed.",
+        )
+        self.assertIn("image", [item["type"] for item in result.provider_output[0]["content"]])
 
     def test_anthropic_refuses_implicit_coordinates(self) -> None:
         self._capture()
@@ -2649,6 +2968,275 @@ class AsyncComputerAdapterTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(secret, replayed)
         self.assertNotIn("verified", exported)
         self.assertNotIn("delivered", exported)
+
+    async def test_async_anthropic_batch_click_then_type_returns_ordered_results(self) -> None:
+        fake = FakeMCPTransport()
+        fake.metadata_extra = {"ocr_text": "ASYNC_ANTHROPIC_BATCH_OCR_SENTINEL"}
+        transport = AsyncFakeMCPTransport(fake)
+        timeline = OperationTimeline()
+        adapter = AsyncAnthropicComputerAdapter(
+            transport, app="ASYNC_ANTHROPIC_BATCH_APP_SENTINEL", window_id=55, timeline=timeline
+        )
+        await adapter.handle_response(
+            _anthropic_response(_anthropic_call("ASYNC_ANTHROPIC_BATCH_SCREEN", "screenshot", {}))
+        )
+        initial_token = adapter._screenshot.screenshot_id
+
+        result = await adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call("ASYNC_ANTHROPIC_BATCH_CLICK_ID", "left_click", {"coordinate": [10, 20]}),
+                _anthropic_call(
+                    "ASYNC_ANTHROPIC_BATCH_TYPE_ID", "type",
+                    {"text": "ASYNC_ANTHROPIC_BATCH_PRIVATE_TEXT_SENTINEL"},
+                ),
+            )
+        )
+        self.assertEqual([call[1]["action"] for call in transport.calls], ["screenshot", "click", "type"])
+        self.assertEqual(transport.calls[1][1]["screenshot_id"], initial_token)
+        self.assertNotEqual(transport.calls[2][1]["screenshot_id"], initial_token)
+        self.assertEqual(
+            [block["tool_use_id"] for block in result.provider_output],
+            ["ASYNC_ANTHROPIC_BATCH_CLICK_ID", "ASYNC_ANTHROPIC_BATCH_TYPE_ID"],
+        )
+        self.assertNotIn("image", [item["type"] for item in result.provider_output[0]["content"]])
+        self.assertIn("image", [item["type"] for item in result.provider_output[1]["content"]])
+        self.assertEqual(result.mcp_evidence["batch"]["completed_actions"], 2)
+        self.assertEqual([item["action"] for item in result.mcp_evidence["transport_evidence"]], ["click", "type"])
+        self.assertEqual([event.action for event in timeline.replay()], ["screenshot", "click", "type"])
+        diagnostic_payload = json.dumps({"evidence": result.mcp_evidence, "timeline": timeline.to_json()})
+        for secret in (
+            "ASYNC_ANTHROPIC_BATCH_APP_SENTINEL", "ASYNC_ANTHROPIC_BATCH_SCREEN",
+            "ASYNC_ANTHROPIC_BATCH_CLICK_ID", "ASYNC_ANTHROPIC_BATCH_TYPE_ID",
+            "ASYNC_ANTHROPIC_BATCH_PRIVATE_TEXT_SENTINEL", "ASYNC_ANTHROPIC_BATCH_OCR_SENTINEL",
+            initial_token, "screenshot_id", "ocr_text", '"pid"',
+        ):
+            self.assertNotIn(secret, diagnostic_payload)
+        full_output = json.dumps(result.provider_output)
+        self.assertNotIn("ASYNC_ANTHROPIC_BATCH_PRIVATE_TEXT_SENTINEL", full_output)
+
+    async def test_async_anthropic_batch_prevalidation_preserves_token_and_rejects_over_limit(self) -> None:
+        for label, blocks in (
+            (
+                "malformed-later",
+                (
+                    _anthropic_call("ASYNC_BATCH_VALID_FIRST", "left_click", {"coordinate": [1, 2]}),
+                    _anthropic_call(
+                        "ASYNC_BATCH_INVALID_LATER", "type",
+                        {"text": "ASYNC_BATCH_PRIVATE_SENTINEL", "extra": "ASYNC_BATCH_EXTRA_SENTINEL"},
+                    ),
+                ),
+            ),
+            (
+                "screenshot-mid-batch",
+                (
+                    _anthropic_call("ASYNC_BATCH_SCREENSHOT_FIRST", "screenshot", {}),
+                    _anthropic_call("ASYNC_BATCH_SCREENSHOT_LATER", "left_click", {"coordinate": [1, 2]}),
+                ),
+            ),
+            (
+                "zoom-mid-batch",
+                (
+                    _anthropic_call("ASYNC_BATCH_ZOOM_FIRST", "zoom", {"region": [0, 0, 2, 2]}),
+                    _anthropic_call("ASYNC_BATCH_ZOOM_LATER", "type", {"text": "safe"}),
+                ),
+            ),
+        ):
+            with self.subTest(case=label):
+                fake = FakeMCPTransport()
+                transport = AsyncFakeMCPTransport(fake)
+                adapter = AsyncAnthropicComputerAdapter(transport, app="TestApp", window_id=55)
+                await adapter.handle_response(
+                    _anthropic_response(_anthropic_call(f"ASYNC_BATCH_{label}_SCREEN", "screenshot", {}))
+                )
+                current = adapter._screenshot
+                result = await adapter.handle_response(_anthropic_response(*blocks))
+                self.assertEqual(len(transport.calls), 1)
+                self.assertIs(adapter._screenshot, current)
+                self.assertEqual(len(result.provider_output), len(blocks))
+                self.assertTrue(all(block["is_error"] for block in result.provider_output))
+                self.assertTrue(result.mcp_evidence["batch"]["prevalidation_failed"])
+                rendered = json.dumps(result.provider_output)
+                self.assertNotIn("ASYNC_BATCH_PRIVATE_SENTINEL", rendered)
+                self.assertNotIn("ASYNC_BATCH_EXTRA_SENTINEL", rendered)
+
+        fake = FakeMCPTransport()
+        transport = AsyncFakeMCPTransport(fake)
+        adapter = AsyncAnthropicComputerAdapter(transport, app="TestApp", window_id=55)
+        await adapter.handle_response(
+            _anthropic_response(_anthropic_call("ASYNC_BATCH_LIMIT_SCREEN", "screenshot", {}))
+        )
+        current = adapter._screenshot
+        over_limit = await adapter.handle_response(
+            _anthropic_response(*(
+                _anthropic_call(f"ASYNC_BATCH_LIMIT_{index}", "left_click", {"coordinate": [1, 2]})
+                for index in range(17)
+            ))
+        )
+        self.assertEqual(len(over_limit.provider_output), 17)
+        self.assertTrue(all(block["is_error"] for block in over_limit.provider_output))
+        self.assertEqual(len(transport.calls), 1)
+        self.assertIs(adapter._screenshot, current)
+
+        # The inclusive upper bound is executable in the async path as well.
+        waits = tuple(
+            _anthropic_call(f"ASYNC_BATCH_ACCEPTED_{index}", "wait", {"duration": 0})
+            for index in range(16)
+        )
+        real_sleep = asyncio.sleep
+
+        async def mocked_sleep(seconds: float) -> None:
+            if seconds == 0:
+                await real_sleep(0)
+
+        with patch("clients.maccontrol_computer.asyncio.sleep", new=mocked_sleep):
+            accepted = await adapter.handle_response(_anthropic_response(*waits))
+        self.assertEqual(len(accepted.provider_output), 16)
+        self.assertTrue(all("is_error" not in block for block in accepted.provider_output))
+        self.assertEqual(accepted.mcp_evidence["batch"]["completed_actions"], 16)
+        self.assertEqual(len(transport.calls), 17)
+
+    async def test_async_anthropic_batch_stops_on_timeout_and_preserves_halt_order(self) -> None:
+        fake = FakeMCPTransport()
+
+        class AsyncFailOnTypeTransport:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, dict[str, Any], float]] = []
+                self.delegate = AsyncFakeMCPTransport(fake)
+
+            async def __call__(
+                self, name: str, arguments: Mapping[str, Any], *, timeout: float
+            ) -> Mapping[str, Any]:
+                args = dict(arguments)
+                self.calls.append((name, args, timeout))
+                if args["action"] == "type":
+                    raise TimeoutError("ASYNC_ANTHROPIC_BATCH_TIMEOUT_SENTINEL")
+                return await self.delegate(name, args, timeout=timeout)
+
+        transport = AsyncFailOnTypeTransport()
+        timeline = OperationTimeline()
+        adapter = AsyncAnthropicComputerAdapter(
+            transport, app="ASYNC_ANTHROPIC_BATCH_FAILURE_APP", window_id=55, timeline=timeline
+        )
+        await adapter.handle_response(
+            _anthropic_response(_anthropic_call("ASYNC_ANTHROPIC_BATCH_FAILURE_SCREEN", "screenshot", {}))
+        )
+        result = await adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call("ASYNC_ANTHROPIC_BATCH_FAILURE_CLICK", "left_click", {"coordinate": [1, 2]}),
+                _anthropic_call(
+                    "ASYNC_ANTHROPIC_BATCH_FAILURE_TYPE", "type",
+                    {"text": "ASYNC_ANTHROPIC_BATCH_FAILURE_TEXT"},
+                ),
+                _anthropic_call("ASYNC_ANTHROPIC_BATCH_FAILURE_LATER", "left_click", {"coordinate": [3, 4]}),
+            )
+        )
+        self.assertEqual([call[1]["action"] for call in transport.calls], ["screenshot", "click", "type"])
+        self.assertEqual(len(result.provider_output), 3)
+        self.assertNotIn("is_error", result.provider_output[0])
+        self.assertIn("image", [item["type"] for item in result.provider_output[0]["content"]])
+        self.assertTrue(result.provider_output[1]["is_error"])
+        self.assertTrue(result.provider_output[2]["is_error"])
+        self.assertEqual(
+            result.provider_output[2]["content"][0]["text"],
+            "Not executed: an earlier computer action in this turn failed.",
+        )
+        self.assertEqual(result.mcp_evidence["batch"]["failed_action_index"], 2)
+        self.assertEqual(result.mcp_evidence["batch"]["completed_actions"], 1)
+        self.assertTrue(result.mcp_evidence["batch"]["outcome_unknown"])
+        self.assertEqual([event.action for event in timeline.replay()], ["screenshot", "click", "type"])
+        self.assertEqual(tuple(timeline.replay())[-1].failure_kind, "timeout")
+        self.assertNotIn("ASYNC_ANTHROPIC_BATCH_TIMEOUT_SENTINEL", json.dumps(result.provider_output))
+        self.assertNotIn("ASYNC_ANTHROPIC_BATCH_FAILURE_TEXT", json.dumps(result.provider_output))
+        self.assertNotIn("ASYNC_ANTHROPIC_BATCH_FAILURE_CLICK", timeline.to_json())
+        self.assertIsNone(adapter._screenshot)
+        calls_after_failure = len(transport.calls)
+        stale = await adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call("ASYNC_ANTHROPIC_BATCH_NO_RETRY", "left_click", {"coordinate": [2, 3]})
+            )
+        )
+        self.assertTrue(stale.provider_output[0]["is_error"])
+        self.assertEqual(len(transport.calls), calls_after_failure)
+
+    async def test_async_anthropic_batch_stops_on_geometry_change_and_cancellation(self) -> None:
+        fake = FakeMCPTransport()
+
+        class AsyncResizeTransport:
+            def __init__(self) -> None:
+                self.delegate = AsyncFakeMCPTransport(fake)
+                self.calls: list[tuple[str, dict[str, Any], float]] = []
+                self.resized = False
+
+            async def __call__(self, name: str, arguments: Mapping[str, Any], *, timeout: float) -> Mapping[str, Any]:
+                args = dict(arguments)
+                self.calls.append((name, args, timeout))
+                if args["action"] == "click" and not self.resized:
+                    fake.width = 800
+                    self.resized = True
+                return await self.delegate(name, args, timeout=timeout)
+
+        transport = AsyncResizeTransport()
+        adapter = AsyncAnthropicComputerAdapter(transport, app="TestApp", window_id=55)
+        await adapter.handle_response(
+            _anthropic_response(_anthropic_call("ASYNC_ANTHROPIC_GEOMETRY_SCREEN", "screenshot", {}))
+        )
+        geometry = await adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call("ASYNC_ANTHROPIC_GEOMETRY_CLICK", "left_click", {"coordinate": [1, 2]}),
+                _anthropic_call("ASYNC_ANTHROPIC_GEOMETRY_MOVE", "mouse_move", {"coordinate": [3, 4]}),
+                _anthropic_call("ASYNC_ANTHROPIC_GEOMETRY_LATER", "type", {"text": "GEOMETRY_PRIVATE"}),
+            )
+        )
+        self.assertEqual([call[1]["action"] for call in transport.calls], ["screenshot", "click"])
+        self.assertEqual(geometry.mcp_evidence["batch"]["failed_action_index"], 2)
+        self.assertIsNone(adapter._screenshot)
+        self.assertEqual(
+            geometry.provider_output[2]["content"][0]["text"],
+            "Not executed: an earlier computer action in this turn failed.",
+        )
+
+        cancelled_fake = FakeMCPTransport()
+        started = asyncio.Event()
+
+        class AsyncCancelOnTypeTransport:
+            def __init__(self) -> None:
+                self.delegate = AsyncFakeMCPTransport(cancelled_fake)
+                self.calls: list[tuple[str, dict[str, Any], float]] = []
+
+            async def __call__(self, name: str, arguments: Mapping[str, Any], *, timeout: float) -> Mapping[str, Any]:
+                args = dict(arguments)
+                self.calls.append((name, args, timeout))
+                if args["action"] == "type":
+                    started.set()
+                    await asyncio.Future()
+                return await self.delegate(name, args, timeout=timeout)
+
+        cancel_transport = AsyncCancelOnTypeTransport()
+        cancel_timeline = OperationTimeline()
+        cancel_adapter = AsyncAnthropicComputerAdapter(
+            cancel_transport, app="TestApp", window_id=55, timeline=cancel_timeline
+        )
+        await cancel_adapter.handle_response(
+            _anthropic_response(_anthropic_call("ASYNC_ANTHROPIC_CANCEL_SCREEN", "screenshot", {}))
+        )
+        batch_task = asyncio.create_task(
+            cancel_adapter.handle_response(
+                _anthropic_response(
+                    _anthropic_call("ASYNC_ANTHROPIC_CANCEL_CLICK", "left_click", {"coordinate": [1, 2]}),
+                    _anthropic_call("ASYNC_ANTHROPIC_CANCEL_TYPE", "type", {"text": "CANCEL_PRIVATE"}),
+                    _anthropic_call("ASYNC_ANTHROPIC_CANCEL_LATER", "left_click", {"coordinate": [3, 4]}),
+                )
+            )
+        )
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+        batch_task.cancel("ASYNC_ANTHROPIC_BATCH_CANCEL_SENTINEL")
+        with self.assertRaises(asyncio.CancelledError) as caught:
+            await batch_task
+        self.assertIn("ASYNC_ANTHROPIC_BATCH_CANCEL_SENTINEL", str(caught.exception))
+        self.assertEqual([call[1]["action"] for call in cancel_transport.calls], ["screenshot", "click", "type"])
+        self.assertIsNone(cancel_adapter._screenshot)
+        self.assertEqual([event.action for event in cancel_timeline.replay()], ["screenshot", "click", "type"])
+        self.assertEqual(tuple(cancel_timeline.replay())[-1].failure_kind, "interrupted")
 
     async def test_timeout_and_ordinary_error_are_classified_without_retry_for_both_providers(self) -> None:
         scenarios = (
