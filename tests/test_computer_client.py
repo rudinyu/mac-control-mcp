@@ -1437,6 +1437,102 @@ class AnthropicAdapterTests(unittest.TestCase):
         self.assertEqual(self.fake.calls[-1][1]["key"], "left")
         self.assertEqual(self.fake.calls[-1][1]["modifiers"], ["cmd"])
 
+    def test_anthropic_scroll_maps_text_modifiers_and_preserves_empty_shape(self) -> None:
+        timeline = OperationTimeline()
+        fake = FakeMCPTransport()
+        adapter = AnthropicComputerAdapter(
+            fake, app="ANTHROPIC_SCROLL_APP_SENTINEL", window_id=55, timeline=timeline
+        )
+        adapter.handle_response(
+            _anthropic_response(_anthropic_call("ANTHROPIC_SCROLL_SCREEN", "screenshot", {}))
+        )
+        screenshot_id = fake.latest_screenshot_id
+
+        result = adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call(
+                    "ANTHROPIC_SCROLL_TOOL_SENTINEL",
+                    "scroll",
+                    {
+                        "coordinate": [31, 42],
+                        "scroll_direction": "right",
+                        "scroll_amount": 3,
+                        "text": "shift+ctrl+alt+super",
+                    },
+                )
+            )
+        )
+
+        self.assertEqual(len(fake.calls), 2)
+        name, arguments, _timeout = fake.calls[-1]
+        self.assertEqual(name, "mac_computer_use")
+        self.assertEqual(arguments["action"], "scroll")
+        self.assertEqual((arguments["x"], arguments["y"]), (31, 42))
+        self.assertEqual((arguments["horizontal"], arguments["vertical"]), (-3, 0))
+        self.assertEqual(arguments["modifiers"], ["shift", "ctrl", "alt", "cmd"])
+        self.assertEqual(arguments["screenshot_id"], screenshot_id)
+        self.assertNotIn("is_error", result.provider_output[0])
+        self.assertEqual(result.provider_output[0]["tool_use_id"], "ANTHROPIC_SCROLL_TOOL_SENTINEL")
+        self.assertTrue(result.mcp_evidence["event_posted"])
+        self.assertEqual(result.mcp_evidence["delivered"], "unknown")
+        self.assertFalse(result.mcp_evidence["verified"])
+        self.assertEqual([event.action for event in timeline.replay()], ["screenshot", "scroll"])
+        exported = timeline.to_json()
+        for secret in (
+            "ANTHROPIC_SCROLL_APP_SENTINEL", "ANTHROPIC_SCROLL_TOOL_SENTINEL", screenshot_id,
+            '"x":', '"y":', '"modifiers"', "shift+ctrl+alt+super",
+        ):
+            self.assertNotIn(secret, exported)
+
+        for index, optional_text in enumerate(("", None)):
+            input_data = {
+                "coordinate": [33, 44],
+                "scroll_direction": "down",
+                "scroll_amount": 2,
+            }
+            if optional_text is not None:
+                input_data["text"] = optional_text
+            empty_result = adapter.handle_response(
+                _anthropic_response(
+                    _anthropic_call(f"ANTHROPIC_SCROLL_EMPTY_{index}", "scroll", input_data)
+                )
+            )
+            self.assertNotIn("is_error", empty_result.provider_output[0])
+            self.assertNotIn("modifiers", fake.calls[-1][1])
+
+    def test_anthropic_scroll_rejects_invalid_modifier_chords_before_mcp(self) -> None:
+        self._capture()
+        calls_before = len(self.fake.calls)
+        rejected = (
+            "hyper",
+            "shift+shift",
+            "super+cmd",
+            "shift+enter",
+            "shift+",
+            ["shift"],
+            {"modifier": "shift"},
+            True,
+            7,
+        )
+        for index, text in enumerate(rejected):
+            with self.subTest(text=text):
+                result = self.adapter.handle_response(
+                    _anthropic_response(
+                        _anthropic_call(
+                            f"ANTHROPIC_SCROLL_BAD_MODIFIER_{index}",
+                            "scroll",
+                            {
+                                "coordinate": [31, 42],
+                                "scroll_direction": "down",
+                                "scroll_amount": 2,
+                                "text": text,
+                            },
+                        )
+                    )
+                )
+                self.assertTrue(result.provider_output[0]["is_error"])
+        self.assertEqual(len(self.fake.calls), calls_before)
+
     def test_anthropic_batch_gets_error_for_every_call_and_no_mcp_call(self) -> None:
         self._capture()
         calls_before = len(self.fake.calls)
@@ -1459,12 +1555,11 @@ class AnthropicAdapterTests(unittest.TestCase):
         self.assertTrue(stale.provider_output[0]["is_error"])
         self.assertEqual(len(self.fake.calls), calls_before)
 
-    def test_anthropic_refuses_implicit_coordinates_modifiers_and_zoom(self) -> None:
+    def test_anthropic_refuses_implicit_coordinates_and_zoom(self) -> None:
         self._capture()
         unsupported = (
             ("left_click", {}),
             ("scroll", {"scroll_direction": "up", "scroll_amount": 1}),
-            ("scroll", {"coordinate": [1, 2], "scroll_direction": "up", "scroll_amount": 1, "text": "shift"}),
             ("scroll", {"coordinate": [1, 2], "scroll_direction": "up", "scroll_amount": 1.5}),
             ("zoom", {"region": [1, 2, 3, 4]}),
         )
@@ -2575,6 +2670,114 @@ class AsyncComputerAdapterTests(unittest.IsolatedAsyncioTestCase):
                             f"ASYNC_BAD_DRAG_TOOL_{index}",
                             "left_click_drag",
                             tool_input,
+                        )
+                    )
+                )
+                self.assertTrue(result.provider_output[0]["is_error"])
+        self.assertEqual(len(transport.calls), calls_before)
+
+    async def test_anthropic_scroll_maps_text_modifiers_and_preserves_empty_shape(self) -> None:
+        fake = FakeMCPTransport()
+        transport = AsyncFakeMCPTransport(fake)
+        timeline = OperationTimeline()
+        adapter = AsyncAnthropicComputerAdapter(
+            transport,
+            app="ASYNC_ANTHROPIC_SCROLL_APP_SENTINEL",
+            window_id=55,
+            timeline=timeline,
+        )
+        await adapter.handle_response(
+            _anthropic_response(_anthropic_call("ASYNC_ANTHROPIC_SCROLL_SCREEN", "screenshot", {}))
+        )
+        screenshot_id = fake.latest_screenshot_id
+
+        result = await adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call(
+                    "ASYNC_ANTHROPIC_SCROLL_TOOL_SENTINEL",
+                    "scroll",
+                    {
+                        "coordinate": [31, 42],
+                        "scroll_direction": "right",
+                        "scroll_amount": 3,
+                        "text": "shift+ctrl+alt+super",
+                    },
+                )
+            )
+        )
+
+        self.assertEqual(len(transport.calls), 2)
+        name, arguments, timeout = transport.calls[-1]
+        self.assertEqual(name, "mac_computer_use")
+        self.assertEqual(arguments["action"], "scroll")
+        self.assertEqual((arguments["x"], arguments["y"]), (31, 42))
+        self.assertEqual((arguments["horizontal"], arguments["vertical"]), (-3, 0))
+        self.assertEqual(arguments["modifiers"], ["shift", "ctrl", "alt", "cmd"])
+        self.assertEqual(arguments["screenshot_id"], screenshot_id)
+        self.assertEqual(timeout, 60.0)
+        self.assertNotIn("is_error", result.provider_output[0])
+        self.assertEqual(
+            result.provider_output[0]["tool_use_id"], "ASYNC_ANTHROPIC_SCROLL_TOOL_SENTINEL"
+        )
+        self.assertTrue(result.mcp_evidence["event_posted"])
+        self.assertEqual(result.mcp_evidence["delivered"], "unknown")
+        self.assertFalse(result.mcp_evidence["verified"])
+        self.assertEqual([event.action for event in timeline.replay()], ["screenshot", "scroll"])
+        exported = timeline.to_json()
+        for secret in (
+            "ASYNC_ANTHROPIC_SCROLL_APP_SENTINEL", "ASYNC_ANTHROPIC_SCROLL_TOOL_SENTINEL",
+            screenshot_id, '"x":', '"y":', '"modifiers"', "shift+ctrl+alt+super",
+        ):
+            self.assertNotIn(secret, exported)
+
+        for index, optional_text in enumerate(("", None)):
+            input_data = {
+                "coordinate": [33, 44],
+                "scroll_direction": "down",
+                "scroll_amount": 2,
+            }
+            if optional_text is not None:
+                input_data["text"] = optional_text
+            empty_result = await adapter.handle_response(
+                _anthropic_response(
+                    _anthropic_call(f"ASYNC_ANTHROPIC_SCROLL_EMPTY_{index}", "scroll", input_data)
+                )
+            )
+            self.assertNotIn("is_error", empty_result.provider_output[0])
+            self.assertNotIn("modifiers", transport.calls[-1][1])
+
+    async def test_anthropic_scroll_rejects_invalid_modifier_chords_before_async_mcp(self) -> None:
+        fake = FakeMCPTransport()
+        transport = AsyncFakeMCPTransport(fake)
+        adapter = AsyncAnthropicComputerAdapter(transport, app="TestApp", window_id=55)
+        await adapter.handle_response(
+            _anthropic_response(_anthropic_call("ASYNC_ANTHROPIC_SCROLL_SCREEN", "screenshot", {}))
+        )
+        calls_before = len(transport.calls)
+        rejected = (
+            "hyper",
+            "shift+shift",
+            "super+cmd",
+            "shift+enter",
+            "shift+",
+            ["shift"],
+            {"modifier": "shift"},
+            True,
+            7,
+        )
+        for index, text in enumerate(rejected):
+            with self.subTest(text=text):
+                result = await adapter.handle_response(
+                    _anthropic_response(
+                        _anthropic_call(
+                            f"ASYNC_ANTHROPIC_SCROLL_BAD_MODIFIER_{index}",
+                            "scroll",
+                            {
+                                "coordinate": [31, 42],
+                                "scroll_direction": "down",
+                                "scroll_amount": 2,
+                                "text": text,
+                            },
                         )
                     )
                 )

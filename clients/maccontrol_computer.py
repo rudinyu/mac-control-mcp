@@ -1109,7 +1109,7 @@ class AnthropicComputerAdapter(_MacControlComputerAdapter):
             return "drag", parameters
         if name == "scroll":
             _reject_extra_keys(raw, {"scroll_direction", "scroll_amount", "coordinate", "text"}, name)
-            _empty_modifiers(raw.get("text"), name, shape="string")
+            modifiers = _parse_anthropic_mouse_modifiers(raw.get("text"), name)
             x, y = _point(raw.get("coordinate"))
             self._check_point(x, y)
             direction = raw.get("scroll_direction")
@@ -1130,7 +1130,10 @@ class AnthropicComputerAdapter(_MacControlComputerAdapter):
             lines = int(amount)
             vertical = lines if direction == "up" else -lines if direction == "down" else 0
             horizontal = lines if direction == "left" else -lines if direction == "right" else 0
-            return "scroll", {"x": x, "y": y, "vertical": vertical, "horizontal": horizontal}
+            parameters = {"x": x, "y": y, "vertical": vertical, "horizontal": horizontal}
+            if modifiers:
+                parameters["modifiers"] = modifiers
+            return "scroll", parameters
         if name == "type":
             _reject_extra_keys(raw, {"text"}, name)
             text = raw.get("text")
