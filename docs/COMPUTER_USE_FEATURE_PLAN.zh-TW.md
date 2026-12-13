@@ -117,7 +117,7 @@
 
 **驗收**讓搜尋結果先出舊列再換成新列，並在無關區域持續播放動畫。等待應在指定區域出現預期文字並穩定後完成。另測永久載入、A／B 兩畫面循環、清單捲到底與已關閉的視窗。全部有時間或次數上限，逾時後保留已知的動作結果。
 
-目前已提供 `mac_computer_use` 的 `wait_region` 像素穩定等待。新增的 `require_change: true` 要求目前像素仍異於被消耗的截圖，並在新狀態穩定後才成功；未變會等到使用者設定的 timeout，A→B→A 不會成功。既有合成視窗實機已驗證目標區變更並穩定、區域外持續動畫、新舊截圖 ID 及持續變動時的有界停止；本次也通過「舊列保持不變時逾時」與「舊列延遲換新並穩定」的背景 GUI opt-in 測試；測試未移動滑鼠或切換前景。此能力目前不辨識或等待預期文字，也不輸出新增、變更或移除的清單項目，第 9 項仍未完成全部驗收。[實測紀錄](APP_COMPATIBILITY_HARNESS.zh-TW.md)
+目前 `mac_computer_use` 的 `wait_region` 可等待區域像素穩定；`require_change: true` 仍要求像素異於被消耗的截圖，A→B→A 不會成功。此增量新增可選 `expected_text`：只對指定截圖像素 ROI 執行本機 Vision OCR，文字採 Unicode 相容正規化、空白合併、忽略大小寫與變音符號的子字串比對；需文字出現且像素穩定才成功，`require_change` 同時存在時仍必須像素改變。輸出最多含 `expected_text_observed` 布林值，不含辨識全文；空白或超過 256 個 Unicode scalar 的輸入拒絕，OCR 錯誤 fail closed，不發新截圖 token。省略文字條件時維持原本 pixel-only 行為。既有合成視窗實機曾驗證目標區變更並穩定、區域外持續動畫、新舊截圖 ID 及持續變動時的有界停止；背景 GUI opt-in 也曾測過舊列保持不變逾時與延遲換新後穩定，未移動滑鼠或切換前景。本增量只執行離線合成測試，沒有做新的 GUI 或真實 App 驗收；OCR ROI、繁中／英文匹配與穩定條件由單元測試覆蓋。第 9 項仍未完成快照差異／項目清單、更多循環與真實 App 驗收。[實測紀錄](APP_COMPATIBILITY_HARNESS.zh-TW.md)
 
 ### 10．匯出這台 Mac 實際可用的操作能力
 
@@ -137,7 +137,7 @@
 
 現版可搜尋選單列，也會回報 AX 動作開啟的 sheet。新增依「檔案 → 輸出 → PDF」逐層列出、比對及執行項目的操作，以及綁定發起視窗的開啟／儲存面板操作。可先查看面板類型、選取項目與目標檔名，再執行指定按鈕。若面板由獨立系統程序承載，須先證明其與原視窗的關係。需要可見桌面的面板操作回報所需模式，交由使用者接手或明確選用前景。[現有選單搜尋](USAGE.zh-TW.md#mac_find) · [Peekaboo 選單路徑](https://github.com/openclaw/Peekaboo/blob/v4.9.11/docs/commands/menu.md) · [Peekaboo 檔案面板](https://github.com/openclaw/Peekaboo/blob/v4.9.11/docs/commands/dialog.md)
 
-**本 PR 狀態：**只提供唯讀的精確選單路徑解析，尚未實作選單啟用或檔案對話框流程。AX 整合 fixture 已編譯，但此執行環境的 `AXIsProcessTrusted` 為 false，因此未執行，列為 known issue；需在已授權的 macOS 測試身分或裝置上驗收，不修改 TCC 或繞過權限。
+**本 PR 狀態：**只提供唯讀的精確選單路徑解析，尚未實作選單啟用或檔案對話框流程。`MenuPathAXIntegration` fixture 已編譯並啟動執行，但在啟動子 App 前停止：測試程序的獨立 `AXIsProcessTrusted` 回報 `false`，即使 MacControl 的 Accessibility 狀態回報為 `true`。因此尚未驗證子 App 的 AX menu 行為；需在已授權的 macOS 測試身分或裝置上驗收，不修改 TCC 或繞過權限。
 
 **驗收**用兩層同名選單、兩個同時開啟的面板及已存在的同名檔案測試。核對選到的完整路徑、正確面板和實際產生的測試檔。取消、出現覆寫提示或新檔沒有寫入時，分別回報其結果。
 

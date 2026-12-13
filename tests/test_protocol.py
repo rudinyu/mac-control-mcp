@@ -516,13 +516,14 @@ class MCPProtocolTests(unittest.TestCase):
         })
         self.assertEqual(forged["code"], "STALE_SCREENSHOT")
 
-    def test_29_computer_use_wait_region_is_opt_in_bounded_and_pixel_only(self):
+    def test_29_computer_use_wait_region_expected_text_is_optional_local_and_bounded(self):
         self.require_compatible_curtain_owner("computer-use region stability validation")
         tool = {item["name"]: item for item in self.request("tools/list")["result"]["tools"]}["mac_computer_use"]
         self.assertLessEqual(len(tool["description"]), 800)
         properties = tool["inputSchema"]["properties"]
         self.assertIn("wait_region", properties["action"]["enum"])
-        self.assertIn("no OCR/AX", tool["description"])
+        self.assertIn("local Vision", tool["description"])
+        self.assertIn("never OCR text", tool["description"])
         self.assertEqual(properties["region"]["type"], "object")
         self.assertEqual(properties["region"]["required"], ["x", "y", "width", "height"])
         self.assertEqual(properties["stable_for_ms"]["default"], 500)
@@ -532,6 +533,12 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertEqual(properties["require_change"]["default"], False)
         self.assertIn("differ from the consumed screenshot", properties["require_change"]["description"])
         self.assertIn("wait until timeout_ms", properties["require_change"]["description"])
+        expected_text = properties["expected_text"]
+        self.assertEqual(expected_text["type"], "string")
+        self.assertEqual(expected_text["minLength"], 1)
+        self.assertEqual(expected_text["maxLength"], 256)
+        self.assertIn("local Apple Vision", expected_text["description"])
+        self.assertIn("never returned", expected_text["description"])
         region_result = tool["outputSchema"]["properties"]["region_stability"]
         self.assertEqual(region_result["properties"]["status"]["enum"], ["stable"])
         self.assertEqual(region_result["properties"]["pixels_changed"]["type"], "boolean")
@@ -539,6 +546,10 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertEqual(set(region_result["properties"]), {
             "status", "pixels_changed", "stable_observation_count", "observation_count"
         })
+        expected_result = tool["outputSchema"]["properties"]["expected_text_observed"]
+        self.assertEqual(expected_result["type"], "boolean")
+        self.assertNotIn("expected_text_observed", tool["outputSchema"]["required"])
+        self.assertNotIn("recognized_text", tool["outputSchema"]["properties"])
 
         valid_region = {"x": 4, "y": 5, "width": 20, "height": 30}
         for arguments in [
@@ -549,6 +560,11 @@ class MCPProtocolTests(unittest.TestCase):
             {"app": "TextEdit", "action": "wait_region", "region": valid_region, "timeout_ms": 1000,
              "stable_for_ms": 1000},
             {"app": "TextEdit", "action": "wait_region", "region": valid_region, "require_change": "yes"},
+            {"app": "TextEdit", "action": "wait_region", "region": valid_region, "expected_text": ""},
+            {"app": "TextEdit", "action": "wait_region", "region": valid_region, "expected_text": " \t "},
+            {"app": "TextEdit", "action": "wait_region", "region": valid_region,
+             "expected_text": "x" * 257},
+            {"app": "TextEdit", "action": "wait_region", "region": valid_region, "expected_text": 42},
             {"app": "TextEdit", "action": "wait_region", "region": {**valid_region, "ocr": True}},
         ]:
             with self.subTest(arguments=arguments):
