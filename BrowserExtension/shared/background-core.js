@@ -59,6 +59,20 @@
     } catch { return null; }
   }
 
+  function navigationURL(rawURL) {
+    try {
+      if (typeof rawURL !== "string" || rawURL.length === 0 || [...rawURL].length > 4096 ||
+          rawURL !== rawURL.trim() || /[\u0000-\u0020\u007f]/.test(rawURL) ||
+          !/^https?:\/\//i.test(rawURL)) return null;
+      const authority = rawURL.slice(rawURL.indexOf("://") + 3).split(/[/?#]/, 1)[0];
+      if (authority.includes("@")) return null;
+      const url = new URL(rawURL);
+      if ((url.protocol !== "https:" && url.protocol !== "http:") || !url.hostname ||
+          url.username !== "" || url.password !== "") return null;
+      return url.href;
+    } catch { return null; }
+  }
+
   function redactURL(rawURL) {
     try {
       const url = new URL(rawURL);
@@ -219,8 +233,50 @@
       if (!Number.isInteger(request.tab_id) || request.tab_id < 0) throw new Error("tab_id is invalid.");
       const tab = await call(api.tabs, "get", request.tab_id);
       if (!tab || !await hasSitePermission(tab.url || "")) {
+        if (request.command === "navigate") {
+          return { ...base, tab_id: request.tab_id, url: "", delivered: false, outcome_unknown: false,
+            verified: false, user_action_required: true,
+            message: "The current page has not been granted to the extension. Grant its site access in the browser extension controls before navigating." };
+        }
         return { ...base, user_action_required: true,
           message: "This site has not been granted to the extension. Open its toolbar popup, grant this site's access, and connect MacControl." };
+      }
+      if (request.command === "navigate") {
+        const destination = navigationURL(request.url);
+        if (!destination) {
+          return { ...base, tab_id: request.tab_id, url: "", delivered: false, outcome_unknown: false,
+            verified: false, user_action_required: false,
+            message: "url must be an absolute HTTP(S) URL without credentials, whitespace, or control characters." };
+        }
+        const redactedDestination = redactURL(destination);
+        if (!await hasSitePermission(destination)) {
+          return { ...base, tab_id: request.tab_id, url: redactedDestination, delivered: false, outcome_unknown: false,
+            verified: false, user_action_required: true,
+            message: "The destination origin has not been granted to the extension. Grant its site access in browser extension controls before navigating." };
+        }
+
+        // Re-read the supplied tab and both permissions immediately before changing it. Never create a tab.
+        const currentTab = await call(api.tabs, "get", request.tab_id);
+        if (!currentTab || !pageURL(currentTab.url || "") || !await hasSitePermission(currentTab.url || "") ||
+            !await hasSitePermission(destination)) {
+          return { ...base, tab_id: request.tab_id, url: redactedDestination, delivered: false, outcome_unknown: false,
+            verified: false, user_action_required: true,
+            message: "The current tab or destination permission changed before navigation. Recheck site access and retry." };
+        }
+
+        try {
+          const updated = await call(api.tabs, "update", request.tab_id, { url: destination });
+          if (updated && Number.isInteger(updated.id) && updated.id !== request.tab_id) {
+            throw new Error("The browser acknowledged an unexpected tab ID.");
+          }
+          return { ...base, ok: true, tab_id: request.tab_id, url: redactedDestination,
+            delivered: true, outcome_unknown: false, verified: false, user_action_required: false,
+            message: "The browser acknowledged tabs.update for this tab. Page load is not verified; inspect the tab or take a fresh snapshot." };
+        } catch (error) {
+          return { ...base, tab_id: request.tab_id, url: redactedDestination, delivered: null,
+            outcome_unknown: true, verified: false, user_action_required: true,
+            message: `Navigation may have been dispatched but its response was lost. Inspect the current tab or take a fresh snapshot before deciding whether to retry; do not retry blindly. Details: ${String(error?.message || error)}` };
+        }
       }
       if (request.command === "snapshot") {
         const includeContent = request.include_content === true;

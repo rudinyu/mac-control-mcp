@@ -613,11 +613,16 @@ async function testSnapshotStopsBeforeUnrefableControl() {
   assert.equal(result.truncated, true);
 }
 
-function createBackgroundFixture({ authorized = true, navigateAt = null } = {}) {
+function createBackgroundFixture({ authorized = true, authorizedOrigins = null, navigateAt = null,
+  redirectURL = null, failNavigationUpdate = false } = {}) {
   let runtimeListener;
   let nativeMessageListener;
   let scriptRuns = 0;
+  let navigationUpdates = 0;
+  let createdTabs = 0;
+  const permissionChecks = new Map();
   const sitePattern = "https://example.test/*";
+  const grantedOrigins = new Set(authorizedOrigins || (authorized ? [sitePattern] : []));
   const tab = { id: 7, url: "https://example.test/page", title: "Example" };
   const otherTab = { id: 8, url: "https://example.test/other", title: "Other" };
   let pageIdentity = { token: "document-a-fixture-token", origin: "https://example.test",
@@ -626,7 +631,13 @@ function createBackgroundFixture({ authorized = true, navigateAt = null } = {}) 
   const permissions = {
     contains: async query => {
       if (query.permissions) return query.permissions.includes("nativeMessaging");
-      if (query.origins) return authorized && query.origins.includes(sitePattern);
+      if (query.origins) {
+        const pattern = query.origins[0];
+        const count = (permissionChecks.get(pattern) || 0) + 1;
+        permissionChecks.set(pattern, count);
+        if (navigateAt === "permission-revoked-before-dispatch" && pattern === sitePattern && count >= 2) return false;
+        return authorized && grantedOrigins.has(pattern);
+      }
       return false;
     }
   };
@@ -654,6 +665,21 @@ function createBackgroundFixture({ authorized = true, navigateAt = null } = {}) 
   };
   const tabs = {
     async get(tabID) { return tabID === 7 ? { ...tab } : tabID === 8 ? { ...otherTab } : null; },
+    async update(tabID, properties) {
+      navigationUpdates += 1;
+      assert.equal(tabID, 7, "navigation must update the existing requested tab");
+      assert.equal(typeof properties.url, "string");
+      if (redirectURL) {
+        tab.url = redirectURL;
+      } else {
+        tab.url = properties.url;
+      }
+      pageIdentity = { token: "document-after-navigation-fixture-token", origin: new URL(tab.url).origin,
+        href: tab.url, mutation_epoch: 0, mutation_tracking: true };
+      if (failNavigationUpdate) throw new Error("fixture lost update response");
+      return { ...tab };
+    },
+    async create() { createdTabs += 1; throw new Error("navigation must not create a tab"); },
     async sendMessage(tabID, message) {
       if (message.command === "snapshot") {
         const identityBeforeRead = tabID === 7 ? { ...pageIdentity } : {
@@ -711,7 +737,9 @@ function createBackgroundFixture({ authorized = true, navigateAt = null } = {}) 
         nativeMessageListener[0]({ request_id: "fixture-request", ...message });
       });
     },
-    get scriptRuns() { return scriptRuns; }
+    get scriptRuns() { return scriptRuns; },
+    get navigationUpdates() { return navigationUpdates; },
+    get createdTabs() { return createdTabs; }
   };
 }
 
@@ -769,6 +797,90 @@ async function testAuthorizationAndNavigation() {
   assert.equal(crossTab.user_action_required, true);
 }
 
+async function testAuthorizedExistingTabNavigation() {
+  const allowed = createBackgroundFixture({ authorizedOrigins: [
+    "https://example.test/*", "https://destination.test/*"
+  ] });
+  await allowed.connect();
+  const result = await allowed.request({ command: "navigate", tab_id: 7,
+    url: "https://destination.test/next?secret=value#section" });
+  assert.equal(result.delivered, true);
+  assert.equal(result.outcome_unknown, false);
+  assert.equal(result.verified, false);
+  assert.equal(result.tab_id, 7);
+  assert.equal(result.url, "https://destination.test/next");
+  assert.equal(Object.hasOwn(result, "content"), false);
+  assert.equal(Object.hasOwn(result, "items"), false);
+  assert.equal(allowed.navigationUpdates, 1);
+  assert.equal(allowed.createdTabs, 0);
+  assert.equal(allowed.scriptRuns, 0, "navigation must not inject or read page content");
+
+  const destinationDenied = createBackgroundFixture({ authorizedOrigins: ["https://example.test/*"] });
+  await destinationDenied.connect();
+  const denied = await destinationDenied.request({ command: "navigate", tab_id: 7,
+    url: "https://destination.test/next" });
+  assert.equal(denied.delivered, false);
+  assert.equal(denied.outcome_unknown, false);
+  assert.equal(denied.user_action_required, true);
+  assert.equal(destinationDenied.navigationUpdates, 0);
+  assert.equal(destinationDenied.createdTabs, 0);
+
+  const currentDenied = createBackgroundFixture({ authorized: false });
+  await currentDenied.connect();
+  const deniedCurrent = await currentDenied.request({ command: "navigate", tab_id: 7,
+    url: "https://destination.test/next" });
+  assert.equal(deniedCurrent.delivered, false);
+  assert.equal(deniedCurrent.user_action_required, true);
+  assert.equal(currentDenied.navigationUpdates, 0);
+
+  const permissionRace = createBackgroundFixture({ authorizedOrigins: [
+    "https://example.test/*", "https://destination.test/*"
+  ], navigateAt: "permission-revoked-before-dispatch" });
+  await permissionRace.connect();
+  const raceResult = await permissionRace.request({ command: "navigate", tab_id: 7,
+    url: "https://destination.test/next" });
+  assert.equal(raceResult.delivered, false);
+  assert.equal(raceResult.outcome_unknown, false);
+  assert.equal(permissionRace.navigationUpdates, 0);
+
+  for (const url of ["/relative", "javascript:alert(1)", "file:///tmp/test", "https://user:pass@destination.test/",
+    "https://@destination.test/", `https://destination.test/${"x".repeat(4096)}`]) {
+    const invalid = createBackgroundFixture({ authorizedOrigins: [
+      "https://example.test/*", "https://destination.test/*"
+    ] });
+    await invalid.connect();
+    const invalidResult = await invalid.request({ command: "navigate", tab_id: 7, url });
+    assert.equal(invalidResult.delivered, false, url);
+    assert.equal(invalidResult.outcome_unknown, false, url);
+    assert.equal(invalid.navigationUpdates, 0, url);
+    assert.equal(invalid.scriptRuns, 0, url);
+  }
+
+  const lost = createBackgroundFixture({ authorizedOrigins: [
+    "https://example.test/*", "https://destination.test/*"
+  ], failNavigationUpdate: true });
+  await lost.connect();
+  const lostResult = await lost.request({ command: "navigate", tab_id: 7,
+    url: "https://destination.test/next" });
+  assert.equal(lostResult.delivered, null);
+  assert.equal(lostResult.outcome_unknown, true);
+  assert.match(lostResult.message, /do not retry blindly/);
+  assert.equal(lost.navigationUpdates, 1);
+  assert.equal(lost.createdTabs, 0);
+
+  const redirected = createBackgroundFixture({ authorizedOrigins: [
+    "https://example.test/*", "https://destination.test/*"
+  ], redirectURL: "https://unapproved.test/login" });
+  await redirected.connect();
+  const redirectedResult = await redirected.request({ command: "navigate", tab_id: 7,
+    url: "https://destination.test/next" });
+  assert.equal(redirectedResult.delivered, true);
+  const redirectedSnapshot = await redirected.request({ command: "snapshot", tab_id: 7, include_content: true });
+  assert.equal(Object.hasOwn(redirectedSnapshot, "content"), false);
+  assert.equal(redirectedSnapshot.user_action_required, true);
+  assert.equal(redirected.scriptRuns, 0, "an unapproved redirect must be rejected before DOM access");
+}
+
 (async () => {
   await testDOMContentBoundaries();
   await testContentCursorPages();
@@ -776,6 +888,7 @@ async function testAuthorizationAndNavigation() {
   await testSnapshotRefsRemainStableAcrossScanBudget();
   await testSnapshotStopsBeforeUnrefableControl();
   await testAuthorizationAndNavigation();
+  await testAuthorizedExistingTabNavigation();
   process.stdout.write(process.argv.includes("--emit-json") ? `${unicodeJSON}\n` : "browser content fixture passed\n");
 })().catch(error => {
   process.stderr.write(`${error.stack || error}\n`);

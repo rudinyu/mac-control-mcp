@@ -3,6 +3,17 @@ import Darwin
 import Foundation
 import Security
 
+private func browserRequestMayChangeState(_ payload: [String: Any]) -> Bool {
+    ["action", "navigate"].contains(payload["command"] as? String ?? "")
+}
+
+private func browserUnknownOutcomeGuidance(_ command: String) -> String {
+    if command == "navigate" {
+        return "Inspect the current tab or take a fresh snapshot before deciding whether to retry; do not retry blindly."
+    }
+    return "Take a fresh DOM snapshot and inspect the page before retrying."
+}
+
 private let browserNames = ["chrome", "firefox", "safari"]
 
 func browserContentBooleanValue(_ raw: Any) -> Bool? {
@@ -150,14 +161,15 @@ private final class BrowserBridge {
             }
             catch let error as CancelledError { throw error }
             catch {
-                let isAction = payload["command"] as? String == "action"
-                let outcomeUnknown = isAction && requestStarted
+                let command = payload["command"] as? String ?? ""
+                let mayChangeState = browserRequestMayChangeState(payload)
+                let outcomeUnknown = mayChangeState && requestStarted
                 var result: [String: Any] = ["browser": browser, "source": "\(browser)-web-extension", "connected": false,
                                              "user_action_required": true, "busy": true, "owner_active": true,
                                              "message": outcomeUnknown
-                                                ? "The active browser bridge stopped replying after the action request may have been dispatched. Take a fresh DOM snapshot and inspect the page before retrying. Details: \(error.localizedDescription)"
+                                                ? "The active browser bridge stopped replying after the \(command) request may have been dispatched. \(browserUnknownOutcomeGuidance(command)) Details: \(error.localizedDescription)"
                                                 : "The active MacControl browser bridge could not answer this request. Details: \(error.localizedDescription)"]
-                if isAction {
+                if mayChangeState {
                     result["outcome_unknown"] = outcomeUnknown
                     result["delivered"] = outcomeUnknown ? NSNull() : false
                 }
@@ -189,7 +201,8 @@ private final class BrowserBridge {
                     "user_action_required": true,
                     "message": "The \(browser.capitalized) extension reconnected before this request could be sent. Retry the request."]
         }
-        let isAction = payload["command"] as? String == "action"
+        let command = payload["command"] as? String ?? ""
+        let mayChangeState = browserRequestMayChangeState(payload)
         var dispatched = false
         var sent = false
         do {
@@ -202,7 +215,7 @@ private final class BrowserBridge {
             try BrowserNativeWire.send(request, to: peer.descriptor, beforeWrite: {
                 try cancellation?.check()
                 sent = true
-                if isAction { dispatched = true }
+                if mayChangeState { dispatched = true }
             })
             let response = try BrowserNativeWire.receive(from: peer.descriptor, cancellation: cancellation)
             guard response["request_id"] as? String == requestID else {
@@ -213,20 +226,22 @@ private final class BrowserBridge {
             result["browser"] = browser
             result["source"] = "\(browser)-web-extension"
             result["connected"] = true
-            if isAction { result["outcome_unknown"] = false }
+            if mayChangeState { result["outcome_unknown"] = result["outcome_unknown"] as? Bool ?? false }
             return result
         } catch let error as CancelledError {
             if sent { retire(peer, browser: browser) }
+            // MCP intentionally suppresses a cancelled call's result. After navigation dispatch, callers must
+            // inspect the tab before retrying rather than treating cancellation as proof that nothing happened.
             throw error
         } catch {
             retire(peer, browser: browser)
-            let outcomeUnknown = isAction && dispatched
+            let outcomeUnknown = mayChangeState && dispatched
             var result: [String: Any] = ["browser": browser, "source": "\(browser)-web-extension", "connected": false,
                                          "user_action_required": true,
                                          "message": outcomeUnknown
-                                            ? "The \(browser.capitalized) extension disconnected after the action may have been dispatched. Take a fresh DOM snapshot and inspect the page before retrying. Details: \(error.localizedDescription)"
+                                            ? "The \(browser.capitalized) extension disconnected after the \(command) request may have been dispatched. \(browserUnknownOutcomeGuidance(command)) Details: \(error.localizedDescription)"
                                             : "The \(browser.capitalized) extension disconnected before replying. Reopen its popup, confirm site permission, and retry. Details: \(error.localizedDescription)"]
-            if isAction {
+            if mayChangeState {
                 result["outcome_unknown"] = outcomeUnknown
                 result["delivered"] = outcomeUnknown ? NSNull() : false
             }
@@ -295,19 +310,21 @@ private final class BrowserBridge {
             if !request.dispatched { safariRequests.removeAll { $0.id == id } }
             safariPending[id] = nil
             safariQueue.broadcast()
+            // A cancelled MCP call receives no tool result; a dispatched navigation must be inspected before retry.
             throw error
         }
         let response = request.response
         safariPending[id] = nil
         guard let response else {
-            let isAction = payload["command"] as? String == "action"
-            let outcomeUnknown = isAction && request.dispatched
+            let command = payload["command"] as? String ?? ""
+            let mayChangeState = browserRequestMayChangeState(payload)
+            let outcomeUnknown = mayChangeState && request.dispatched
             var result: [String: Any] = ["browser": "safari", "source": "safari-web-extension", "connected": false,
                                          "user_action_required": true,
                                          "message": outcomeUnknown
-                                            ? "Safari did not reply after the action may have been dispatched. Take a fresh DOM snapshot and inspect the page before retrying."
+                                            ? "Safari did not reply after the \(command) request may have been dispatched. \(browserUnknownOutcomeGuidance(command))"
                                             : "Safari did not answer before the action was dispatched. Check the Safari extension and site permission, then retry."]
-            if isAction {
+            if mayChangeState {
                 result["outcome_unknown"] = outcomeUnknown
                 result["delivered"] = outcomeUnknown ? NSNull() : false
             }
@@ -317,7 +334,9 @@ private final class BrowserBridge {
         result["browser"] = "safari"
         result["source"] = "safari-web-extension"
         result["connected"] = true
-        if payload["command"] as? String == "action" { result["outcome_unknown"] = false }
+        if browserRequestMayChangeState(payload) {
+            result["outcome_unknown"] = result["outcome_unknown"] as? Bool ?? false
+        }
         return result
     }
 
@@ -434,6 +453,31 @@ final class BrowserControl {
                     "verified": false, "message": message])
     }
 
+    private func invalidNavigation(browser: Any?, tabID: Any?, url: String?, message: String) -> [String: Any] {
+        toolResult(["browser": browser as? String ?? "unknown", "source": "mac-control", "connected": false,
+                    "user_action_required": false, "busy": false, "owner_active": false,
+                    "tab_id": tabID as? Int ?? 0, "url": url.map(redactURL) ?? "",
+                    "delivered": false, "outcome_unknown": false, "verified": false, "message": message])
+    }
+
+    private func normalizedNavigationURL(_ raw: Any?) -> String? {
+        guard let raw = raw as? String, !raw.isEmpty, raw.unicodeScalars.count <= 4_096,
+              raw == raw.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+        let disallowed = CharacterSet.whitespacesAndNewlines.union(.controlCharacters)
+        guard raw.unicodeScalars.allSatisfy({ !disallowed.contains($0) }),
+              let separator = raw.range(of: "://") else { return nil }
+        let authorityStart = separator.upperBound
+        let authorityEnd = raw[authorityStart...].firstIndex(where: { "/?#".contains($0) }) ?? raw.endIndex
+        guard !raw[authorityStart..<authorityEnd].contains("@"),
+              let components = URLComponents(string: raw),
+              let scheme = components.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = components.host, !host.isEmpty,
+              components.user == nil, components.password == nil,
+              let url = components.url, url.host?.isEmpty == false,
+              url.user == nil, url.password == nil else { return nil }
+        return url.absoluteString
+    }
+
     private func redactURL(_ raw: String) -> String {
         if var components = URLComponents(string: raw) {
             components.query = nil
@@ -504,6 +548,21 @@ final class BrowserControl {
                                       "user_action_required": ["type": "boolean"], "message": string],
                                      ["browser", "source", "connected", "user_action_required", "message"]),
              "annotations": ["readOnlyHint": true, "openWorldHint": false]],
+            ["name": "mac_browser_navigate",
+             "description": "Navigate one existing authorized tab to an absolute HTTP(S) URL without credentials. The current page and destination origin must already be granted in the browser extension; no permission is requested and no tab is created. Navigation can replace page state. The redacted URL removes query and fragment. delivered acknowledges tabs.update only; verified is always false because page load is not checked. If outcome_unknown is true, inspect the current tab or a fresh snapshot before retrying. Cancellation after dispatch returns no tool result; inspect before retrying.",
+             "inputSchema": ["type": "object", "properties": ["browser": browser, "tab_id": tab,
+                                                                     "url": ["type": "string", "minLength": 1, "maxLength": 4096,
+                                                                             "description": "Absolute HTTP(S) destination URL without username or password credentials; up to 4096 Unicode characters."]],
+                             "required": ["browser", "tab_id", "url"], "additionalProperties": false],
+             "outputSchema": output(["browser": string, "source": string, "connected": ["type": "boolean"],
+                                      "busy": ["type": "boolean"], "owner_active": ["type": "boolean"],
+                                      "tab_id": integer, "url": string,
+                                      "delivered": ["type": ["boolean", "null"], "description": "True acknowledges tabs.update; null means navigation may have been dispatched but its response was lost; false means it was not dispatched."],
+                                      "outcome_unknown": ["type": "boolean"], "verified": ["type": "boolean"],
+                                      "user_action_required": ["type": "boolean"], "message": string],
+                                     ["browser", "source", "connected", "user_action_required", "tab_id", "url",
+                                      "delivered", "outcome_unknown", "verified", "message"]),
+             "annotations": ["readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true]],
             ["name": "mac_browser_action",
              "description": "Perform one structured action on a current snapshot ref. fill_text refuses password fields. Clicks can submit forms or trigger page actions; ask the user before consequential actions. If outcome_unknown is true, inspect a fresh snapshot before retrying.",
              "inputSchema": ["type": "object", "properties": ["browser": browser, "tab_id": tab,
@@ -528,6 +587,10 @@ final class BrowserControl {
             if name == "mac_browser_action" {
                 return invalidAction(browser: arguments["browser"], tabID: arguments["tab_id"],
                                      action: arguments["action"], message: "Choose chrome, firefox, or safari.")
+            }
+            if name == "mac_browser_navigate" {
+                return invalidNavigation(browser: arguments["browser"], tabID: arguments["tab_id"], url: nil,
+                                         message: "Choose chrome, firefox, or safari.")
             }
             return invalid(browser: nil, message: "Choose chrome, firefox, or safari.")
         }
@@ -558,6 +621,16 @@ final class BrowserControl {
                 }
                 payload["content_cursor"] = contentCursor
             }
+        case "mac_browser_navigate":
+            guard let tabID = arguments["tab_id"] as? Int, tabID >= 0 else {
+                return invalidNavigation(browser: browser, tabID: arguments["tab_id"], url: nil,
+                                         message: "tab_id must be a non-negative integer.")
+            }
+            guard let destinationURL = normalizedNavigationURL(arguments["url"]) else {
+                return invalidNavigation(browser: browser, tabID: tabID, url: nil,
+                                         message: "url must be an absolute HTTP(S) URL without credentials, whitespace, or control characters.")
+            }
+            payload = ["command": "navigate", "tab_id": tabID, "url": destinationURL]
         case "mac_browser_action":
             guard let tabID = arguments["tab_id"] as? Int, tabID >= 0,
                   let ref = arguments["ref"] as? String, ref.range(of: "^mc-[A-Za-z0-9_-]{8,80}$", options: .regularExpression) != nil,
@@ -586,7 +659,7 @@ final class BrowserControl {
             return invalid(browser: browser, message: "Unknown browser tool.")
         }
         let requestCancellation = cancellation
-        if name == "mac_browser_action" { try cancellation.check() }
+        if name == "mac_browser_action" || name == "mac_browser_navigate" { try cancellation.check() }
         let result = redactBrowserURLs(try bridge.request(browser: browser, payload: payload, cancellation: requestCancellation))
         if name == "mac_browser_tabs" {
             return toolResult(["browser": result["browser"] ?? browser, "source": result["source"] ?? "mac-control",
@@ -631,6 +704,20 @@ final class BrowserControl {
                                "tab_id": result["tab_id"] ?? arguments["tab_id"] ?? 0, "action": result["action"] ?? action,
                                "delivered": delivered, "outcome_unknown": outcomeUnknown,
                                "verified": result["verified"] ?? false,
+                               "message": result["message"] ?? "Browser connection is unavailable."])
+        }
+        if name == "mac_browser_navigate" {
+            let destinationURL = redactURL(payload["url"] as? String ?? "")
+            let outcomeUnknown = result["outcome_unknown"] as? Bool ?? false
+            let delivered: Any = outcomeUnknown ? NSNull() : result["delivered"] ?? false
+            return toolResult(["browser": result["browser"] ?? browser, "source": result["source"] ?? "mac-control",
+                               "connected": result["connected"] ?? false,
+                               "user_action_required": result["user_action_required"] ?? outcomeUnknown,
+                               "busy": result["busy"] ?? false, "owner_active": result["owner_active"] ?? false,
+                               "tab_id": result["tab_id"] ?? arguments["tab_id"] ?? 0,
+                               "url": destinationURL,
+                               "delivered": delivered, "outcome_unknown": outcomeUnknown,
+                               "verified": false,
                                "message": result["message"] ?? "Browser connection is unavailable."])
         }
         return toolResult(result)

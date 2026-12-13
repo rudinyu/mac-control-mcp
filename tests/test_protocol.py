@@ -140,6 +140,7 @@ class MCPProtocolTests(unittest.TestCase):
                 "mac_record_status", "mac_record_stop", "mac_mouse", "mac_scroll", "mac_type_text", "mac_paste_file", "mac_paste_clipboard", "mac_key",
                 "mac_computer_use",
                 "mac_browser_tabs", "mac_browser_snapshot", "mac_browser_action",
+                "mac_browser_navigate",
             },
         )
         check_tool_descriptions(self, listed)
@@ -156,6 +157,19 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertIn("400 characters", browser_snapshot["description"])
         self.assertIn("no scrolling", browser_snapshot["description"])
         self.assertTrue(browser_snapshot["annotations"]["readOnlyHint"])
+        browser_navigation = listed_by_name["mac_browser_navigate"]
+        self.assertEqual(browser_navigation["inputSchema"]["required"], ["browser", "tab_id", "url"])
+        self.assertEqual(browser_navigation["inputSchema"]["properties"]["url"]["maxLength"], 4096)
+        self.assertIn("HTTP(S)", browser_navigation["inputSchema"]["properties"]["url"]["description"])
+        self.assertIn("current page and destination origin", browser_navigation["description"])
+        self.assertIn("no tab is created", browser_navigation["description"])
+        self.assertIn("Cancellation after dispatch returns no tool result", browser_navigation["description"])
+        self.assertFalse(browser_navigation["annotations"]["readOnlyHint"])
+        self.assertTrue(browser_navigation["annotations"]["destructiveHint"])
+        self.assertFalse(browser_navigation["annotations"]["idempotentHint"])
+        self.assertTrue(browser_navigation["annotations"]["openWorldHint"])
+        self.assertEqual(browser_navigation["outputSchema"]["properties"]["delivered"]["type"], ["boolean", "null"])
+        self.assertEqual(browser_navigation["outputSchema"]["properties"]["verified"]["type"], "boolean")
         curtain_enable = next(tool for tool in listed if tool["name"] == "mac_curtain_enable")
         self.assertEqual(curtain_enable["inputSchema"], {"type": "object", "properties": {}, "additionalProperties": False})
         self.assertEqual(curtain_enable["outputSchema"]["properties"]["state"]["enum"], ["active"])
@@ -361,6 +375,32 @@ class MCPProtocolTests(unittest.TestCase):
                 self.assertFalse(payload["user_action_required"])
                 self.assertFalse(payload["connected"])
                 self.assertNotIn("content", payload)
+
+    def test_browser_navigation_rejects_invalid_arguments_before_bridge(self):
+        listed = {tool["name"]: tool for tool in self.request("tools/list")["result"]["tools"]}
+        tool = listed["mac_browser_navigate"]
+        cases = [
+            ({"browser": "chrome", "tab_id": 7}, "url must be an absolute HTTP(S) URL"),
+            ({"browser": "chrome", "tab_id": 7, "url": "/relative"}, "url must be an absolute HTTP(S) URL"),
+            ({"browser": "chrome", "tab_id": 7, "url": "javascript:alert(1)"}, "url must be an absolute HTTP(S) URL"),
+            ({"browser": "chrome", "tab_id": 7, "url": "file:///tmp/page"}, "url must be an absolute HTTP(S) URL"),
+            ({"browser": "chrome", "tab_id": 7, "url": "https://user:pass@example.test/"}, "url must be an absolute HTTP(S) URL"),
+            ({"browser": "chrome", "tab_id": 7, "url": "https://@example.test/"}, "url must be an absolute HTTP(S) URL"),
+            ({"browser": "chrome", "tab_id": -1, "url": "https://example.test/"}, "tab_id must be a non-negative integer."),
+        ]
+        for arguments, expected_prefix in cases:
+            with self.subTest(arguments=arguments):
+                result = self.request("tools/call", {"name": "mac_browser_navigate", "arguments": arguments})["result"]
+                self.assertFalse(result.get("isError", False))
+                check_structured_result(self, tool, result)
+                payload = result["structuredContent"]
+                self.assertEqual(payload["source"], "mac-control", "invalid input must fail before bridge dispatch")
+                self.assertFalse(payload["connected"])
+                self.assertFalse(payload["delivered"])
+                self.assertFalse(payload["outcome_unknown"])
+                self.assertFalse(payload["verified"])
+                self.assertFalse(payload["user_action_required"])
+                self.assertTrue(payload["message"].startswith(expected_prefix))
 
     def test_07_compatible_owner_checks_target_before_anything_else(self):
         # These fail on the app alone, before the screenshot, permission, or coordinate checks.
