@@ -173,6 +173,8 @@
 
 **驗收**在合成清單核對 Shift 多選的範圍，在畫布核對經過三個標記點的一條連續筆畫。途中取消後，下一次正常點擊不得延續拖曳或 Shift。背景測試另核對實體游標及前景 App。
 
+**本次增量**只完成 `mac_computer_use` 的截圖綁定左鍵 `click`／`double_click` 修飾鍵：`cmd`、`shift`、`alt`、`ctrl` 會同時套用於每一組 down/up 事件；`method=sky_click` 遇到非空修飾鍵會在送出前拒絕。合成 AppKit fixture 已加入接收端 click 計數和 down/up modifier mask 核對。這不代表第 17 項完成；多點拖曳、限時按住、取消／失焦時釋放，以及背景與前景兩種路徑的完整手勢驗收仍未完成。此次 host preflight 通過，但 GUI acceptance 在送出輸入前中止：fixture 的 `--register`（`LSRegisterURL`）成功返回後，`mac_launch_app` 仍回 `APP_NOT_FOUND`，因 `NSWorkspace.urlsForApplications(withBundleIdentifier:)` 沒有查到該暫存 bundle。因此 click 計數和實際接收 modifier mask 尚未完成 GUI 驗收；fixture 維持 opt-in，沒有改登錄策略、TCC 或桌面設定。
+
 ### 18．跨 App 傳遞圖片和格式化文字
 
 現有前景文字貼上會保存與還原剪貼簿，截圖編輯器也能複製圖片。可增加由使用者指定來源和目的欄位的單次傳遞，第一版支援 PNG 與富文字。輸入可來自指定檔案或使用者明確選取的剪貼簿項目。貼上前核對格式、大小與目標，沿用 macOS 剪貼簿權限及內容變更檢查。需要前景貼上的 App 在能力結果中標示。[現有貼上方式](USAGE.zh-TW.md#mac_type_text) · [Peekaboo 的多格式剪貼簿](https://github.com/openclaw/Peekaboo/blob/v4.9.11/docs/commands/clipboard.md)

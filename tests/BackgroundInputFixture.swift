@@ -399,7 +399,8 @@ private enum FixtureFocusVisualScenario: String, CaseIterable {
                 && focusedBlinking.targetIsFirstResponder != unfocusedBlinking.targetIsFirstResponder,
             "receipt_ground_truth_fields": [
                 "first_responder_is_target", "window_is_key", "mouse_down_count",
-                "mouse_up_count", "click_count", "receiver_key_down_count",
+                "mouse_up_count", "click_count", "mouse_down_modifier_masks",
+                "mouse_up_modifier_masks", "receiver_key_down_count",
                 "text_input_event_count", "text", "initial_responder_set_request_succeeded"
             ]
         ]
@@ -418,6 +419,8 @@ private final class FixtureMouseTargetView: NSView {
     private var mouseDownCount = 0
     private var mouseUpCount = 0
     private var clickCount = 0
+    private var mouseDownModifierMasks: [Int] = []
+    private var mouseUpModifierMasks: [Int] = []
     private var scrollWheelCount = 0
     private var scrollWheelEvents: [[String: Any]] = []
     private var enterCount = 0
@@ -496,6 +499,7 @@ private final class FixtureMouseTargetView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         mouseDownCount += 1
+        mouseDownModifierMasks.append(Int(event.modifierFlags.rawValue))
         awaitingMouseUp = true
         _ = window?.makeFirstResponder(self)
         writeReceipt()
@@ -505,6 +509,7 @@ private final class FixtureMouseTargetView: NSView {
         guard awaitingMouseUp else { return }
         awaitingMouseUp = false
         mouseUpCount += 1
+        mouseUpModifierMasks.append(Int(event.modifierFlags.rawValue))
         clickCount += 1
         needsDisplay = true
         _ = window?.makeFirstResponder(self)
@@ -623,6 +628,8 @@ private final class FixtureMouseTargetView: NSView {
             "mouse_down_count": mouseDownCount,
             "mouse_up_count": mouseUpCount,
             "click_count": clickCount,
+            "mouse_down_modifier_masks": mouseDownModifierMasks,
+            "mouse_up_modifier_masks": mouseUpModifierMasks,
             "scroll_wheel_count": scrollWheelCount,
             "scroll_wheel_events": scrollWheelEvents,
             "text": enteredText,

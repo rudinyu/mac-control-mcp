@@ -67,6 +67,10 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/tests/ComputerUseSkyClickPolicyTests.swift" \
   -o "$project_dir/.build/computer-use-sky-click-policy-tests"
 swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/Sources/MacControl/ComputerUseMouseModifiers.swift" \
+  "$project_dir/tests/ComputerUseMouseModifiersTests.swift" \
+  -o "$project_dir/.build/computer-use-mouse-modifier-tests"
+swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/MacControl/Failure.swift" "$project_dir/Sources/Shared/JSON.swift" \
   "$project_dir/Sources/Shared/Cancellation.swift" \
   "$project_dir/Sources/MacControl/ComputerUsePostActionWait.swift" \
@@ -133,6 +137,7 @@ swiftc -module-cache-path "$cache" -parse-as-library \
 "$project_dir/.build/skylight-window-capture-tests"
 "$project_dir/.build/capability-diagnostics-tests"
 "$project_dir/.build/computer-use-sky-click-policy-tests"
+"$project_dir/.build/computer-use-mouse-modifier-tests"
 "$project_dir/.build/computer-use-post-action-wait-tests"
 "$project_dir/.build/visual-stability-tests"
 "$project_dir/.build/visual-region-pixel-adapter-tests"
@@ -167,4 +172,5 @@ MACCONTROL_RUN_DELAYED_ENTER_GUI= python3 -B "$project_dir/tests/test_delayed_en
 MACCONTROL_RUN_OCCLUSION_CRASH_RECOVERY= python3 -B "$project_dir/tests/test_occlusion_crash_recovery.py"
 # Region-wait contract tests are offline; explicitly clear both opt-in GUI flags.
 MACCONTROL_RUN_REGION_WAIT_GUI= MACCONTROL_REGION_WAIT_USER_IDLE= python3 -B "$project_dir/tests/test_region_wait_gui.py"
+python3 -B "$project_dir/tests/test_background_input_fixture.py" --focus-visual-contract
 python3 -B "$project_dir/tests/test_computer_client.py"

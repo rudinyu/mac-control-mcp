@@ -699,6 +699,8 @@ def run_computer_use_acceptance(mcp, *, fixture_executable, app, suffix, bundle_
                     "y": initial_target["y"], "background": True, "full_resolution": True}
     refuse({**initial_base, "screenshot_id": "wrong-" + initial["screenshot_id"]},
            "STALE_SCREENSHOT", "wrong screenshot ID")
+    refuse({**initial_base, "method": "sky_click", "modifiers": ["shift"]},
+           "ACTION_UNSUPPORTED", "SkyLight click with a mouse modifier")
     for change, expected, label in [
         ({"app": original_bundle}, "STALE_SCREENSHOT", "screenshot ID paired with another running app"),
         ({"x": -1}, "INVALID_ARGS", "unsuitable out-of-bounds target"),
@@ -799,7 +801,8 @@ def run_computer_use_acceptance(mcp, *, fixture_executable, app, suffix, bundle_
     pointer_before = cursor_sample(mcp)
     clicked, click_image, error = computer_use_request(
         mcp, bundle_id, "click", screenshot_id=capture["screenshot_id"],
-        x=target["x"], y=target["y"], background=True, full_resolution=True)
+        x=target["x"], y=target["y"], modifiers=["shift"],
+        background=True, full_resolution=True)
     pointer_after = cursor_sample(mcp)
     pointer_observations.append(cursor_motion_report(pointer_before, pointer_after))
     if error is not None:
@@ -816,6 +819,10 @@ def run_computer_use_acceptance(mcp, *, fixture_executable, app, suffix, bundle_
     if click_receipt.get("first_responder_is_target") is not True \
             or not isinstance(click_receipt.get("window_is_key"), bool):
         raise AssertionError("The click receipt did not report responder focus and key-window state separately")
+    shift_mask = 0x00020000
+    if click_receipt.get("mouse_down_modifier_masks") != [shift_mask] \
+            or click_receipt.get("mouse_up_modifier_masks") != [shift_mask]:
+        raise AssertionError("The single click did not deliver the same Shift mask on mouse down and mouse up")
     click_target = assert_computer_use_frame(
         fixture_executable, app, suffix, clicked, click_image, fixture_pid=fixture_pid)
     if clicked["screenshot_id"] == capture["screenshot_id"] or not click_target["clicked"] \
@@ -965,6 +972,38 @@ def run_computer_use_acceptance(mcp, *, fixture_executable, app, suffix, bundle_
             + json.dumps(diagnostic, sort_keys=True))
     assert_front_unchanged(mcp, original_bundle, original_name, bundle_id)
 
+    # Verify a real two-click sequence keeps the same modifiers on each down/up pair.
+    pointer_before = cursor_sample(mcp)
+    double_clicked, double_click_image, error = computer_use_request(
+        mcp, bundle_id, "double_click", screenshot_id=entered["screenshot_id"],
+        x=final_target["x"], y=final_target["y"], modifiers=["alt", "ctrl"],
+        background=True, full_resolution=True)
+    pointer_after = cursor_sample(mcp)
+    pointer_observations.append(cursor_motion_report(pointer_before, pointer_after))
+    if error is not None:
+        raise AssertionError(f"Modifier double-click failed: {error.get('code')}: {error.get('message')}")
+    if double_clicked.get("event_posted") is not True or double_clicked.get("delivered") != "unknown" \
+            or double_clicked.get("verified") is not False:
+        raise AssertionError("Modifier double-click did not preserve unverified event-post evidence")
+    assert_reported_foreground_unchanged(double_clicked, "Modifier double-click")
+    assert_front_unchanged(mcp, original_bundle, original_name, bundle_id)
+    double_click_receipt = wait_fixture_receipt(
+        receipt_path, mouse_down=3, mouse_up=3, clicks=3,
+        scroll_count=accepted_scroll_count, text=unicode_text, enters=1,
+        focused=True, mcp=mcp, bundle_id=bundle_id, expected_pid=fixture_pid)
+    alt_ctrl_mask = 0x000C0000
+    expected_masks = [shift_mask, alt_ctrl_mask, alt_ctrl_mask]
+    if double_click_receipt.get("mouse_down_modifier_masks") != expected_masks \
+            or double_click_receipt.get("mouse_up_modifier_masks") != expected_masks:
+        raise AssertionError("The double-click did not deliver identical Option+Control masks on all down/up events")
+    double_click_target = assert_computer_use_frame(
+        fixture_executable, app, suffix, double_clicked, double_click_image, fixture_pid=fixture_pid)
+    if double_clicked.get("screenshot_id") == entered.get("screenshot_id") \
+            or not double_click_target["clicked"] or not double_click_target["text_visible"] \
+            or not double_click_target["enter_visible"]:
+        raise AssertionError("Modifier double-click did not return a fresh frame with the fixture state intact")
+    progress("background single/double click reached the AppKit responder with the exact modifier masks")
+
     ax_calls = [name for name in mcp.tool_calls[calls_before:] if name in forbidden]
     if ax_calls:
         raise AssertionError(f"AX-opaque visual workflow called prohibited AX/window tools: {ax_calls!r}")
@@ -1028,6 +1067,7 @@ def fixture_input_ground_truth(receipt):
     fields = (
         "first_responder_is_target", "window_is_key",
         "mouse_down_count", "mouse_up_count", "click_count",
+        "mouse_down_modifier_masks", "mouse_up_modifier_masks",
         "receiver_key_down_count", "text_input_event_count", "text",
     )
     return {key: receipt.get(key) for key in fields}
@@ -1204,7 +1244,8 @@ def run_focus_visual_contract():
         raise AssertionError("The contract did not demonstrate that pixel changes alone cannot establish focus")
     required_receipt_fields = {
         "first_responder_is_target", "window_is_key", "mouse_down_count", "mouse_up_count",
-        "click_count", "receiver_key_down_count", "text_input_event_count", "text",
+        "click_count", "mouse_down_modifier_masks", "mouse_up_modifier_masks",
+        "receiver_key_down_count", "text_input_event_count", "text",
         "initial_responder_set_request_succeeded",
     }
     if not required_receipt_fields.issubset(set(report.get("receipt_ground_truth_fields", []))):
