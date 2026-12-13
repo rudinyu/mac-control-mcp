@@ -38,6 +38,7 @@ class Element {
     this.clientHeight = options.clientHeight ?? height;
     this.value = options.value || "";
     this.disabled = Boolean(options.disabled);
+    this.events = [];
   }
 
   append(child) {
@@ -50,13 +51,17 @@ class Element {
   getAttribute(name) { return this.attributes.has(name) ? this.attributes.get(name) : null; }
   hasAttribute(name) { return this.attributes.has(name); }
   getBoundingClientRect() { return this.rect; }
-  dispatchEvent() { return true; }
+  dispatchEvent(event) { this.events.push(event.type); return true; }
   click() { this.clicked = true; }
   scrollIntoView() { this.scrolledIntoView = true; }
 
   get isContentEditable() {
     const value = this.getAttribute("contenteditable");
-    if (value !== null) return value.toLowerCase() !== "false";
+    if (value !== null) {
+      const normalized = value.toLowerCase();
+      if (normalized === "" || normalized === "true" || normalized === "plaintext-only") return true;
+      if (normalized === "false") return false;
+    }
     return Boolean(this.parentElement?.isContentEditable);
   }
 
@@ -66,7 +71,10 @@ class Element {
       if (item === "[role]") return this.hasAttribute("role");
       if (item === "[contenteditable]") return this.hasAttribute("contenteditable");
       if (item.startsWith("[role=")) return this.getAttribute("role") === item.match(/\[role=["']?(.*?)["']?\]/)?.[1];
-      if (item === ":disabled") return this.disabled || this.hasAttribute("disabled");
+      if (item === ":disabled") {
+        return ["BUTTON", "FIELDSET", "INPUT", "OPTGROUP", "OPTION", "SELECT", "TEXTAREA"].includes(this.tagName) &&
+          (this.disabled || this.hasAttribute("disabled"));
+      }
       if (item === "input[type=button]") return this.tagName === "INPUT" && this.type === "button";
       if (item === "input[type=submit]") return this.tagName === "INPUT" && this.type === "submit";
       if (item === "input[type=reset]") return this.tagName === "INPUT" && this.type === "reset";
@@ -76,6 +84,16 @@ class Element {
 
   get innerText() {
     return this.children.map(child => child instanceof FakeText ? child.nodeValue : child.innerText).join("");
+  }
+
+  get textContent() {
+    return this.children.map(child => child instanceof FakeText ? child.nodeValue : child.textContent).join("");
+  }
+
+  set textContent(value) {
+    this.children = [];
+    const text = String(value ?? "");
+    if (text) this.append(text);
   }
 }
 
@@ -430,6 +448,141 @@ async function testDOMContentBoundaries() {
   const legacy = await dom.getListener()({ command: "snapshot", max_items: 10 });
   assert.equal(Object.hasOwn(legacy, "content"), false);
   assert.equal(Object.hasOwn(legacy, "document_identity"), false);
+}
+
+async function testContentEditableEditingHosts() {
+  const trueDraft = "CONTENTEDITABLE_TRUE_DRAFT_SENTINEL";
+  const plainDraft = "CONTENTEDITABLE_PLAINTEXT_DRAFT_SENTINEL";
+  const trueReplacement = "CONTENTEDITABLE_TRUE_REPLACEMENT_SENTINEL";
+  const plainReplacement = "CONTENTEDITABLE_PLAINTEXT_REPLACEMENT_SENTINEL";
+  const trueEditor = new Element("div", { attributes: {
+    contenteditable: "true", "aria-label": "External rich editor name"
+  } });
+  trueEditor.append(trueDraft);
+  const plainEditor = new Element("div", { attributes: {
+    contenteditable: "plaintext-only", title: "External plain editor name"
+  } });
+  plainEditor.append(plainDraft);
+  const unlabelledEditor = new Element("div", { attributes: { contenteditable: "true" } });
+  unlabelledEditor.append("UNLABELLED_EDITOR_DRAFT_SENTINEL");
+  const disabledEditor = new Element("div", { attributes: {
+    contenteditable: "true", "aria-label": "Disabled editor", disabled: ""
+  } });
+  disabledEditor.append("DISABLED_EDITOR_DRAFT_SENTINEL");
+  const ariaDisabledEditor = new Element("div", { attributes: {
+    contenteditable: "true", "aria-label": "ARIA disabled editor", "aria-disabled": "true"
+  } });
+  ariaDisabledEditor.append("ARIA_DISABLED_EDITOR_DRAFT_SENTINEL");
+  const readOnlyEditor = new Element("div", { attributes: {
+    contenteditable: "plaintext-only", "aria-label": "Read only editor", "aria-readonly": "true"
+  } });
+  readOnlyEditor.append("READONLY_EDITOR_DRAFT_SENTINEL");
+  const errorEditor = new Element("div", { attributes: {
+    contenteditable: "true", "aria-label": "Error editor"
+  } });
+  errorEditor.append("ERROR_EDITOR_DRAFT_SENTINEL");
+  Object.defineProperty(errorEditor, "textContent", {
+    configurable: true,
+    set() { throw new Error("ERROR_EDITOR_EXCEPTION_SENTINEL"); }
+  });
+  const unsupportedEditor = new Element("div", { attributes: {
+    contenteditable: "events", "aria-label": "Unsupported editor"
+  } });
+  unsupportedEditor.append("UNSUPPORTED_EDITOR_DRAFT_SENTINEL");
+  const falseContentEditableButton = new HTMLButtonElement({ attributes: {
+    contenteditable: "false", "aria-label": "Ordinary false-contenteditable button"
+  } });
+  const outerEditor = new Element("div", { attributes: {
+    contenteditable: "true", "aria-label": "Outer editor"
+  } });
+  outerEditor.append("OUTER_EDITOR_DRAFT_SENTINEL");
+  const inheritedDescendant = new Element("div", { attributes: {
+    role: "textbox", "aria-label": "Inherited descendant"
+  } });
+  inheritedDescendant.append("INHERITED_EDITOR_DRAFT_SENTINEL");
+  outerEditor.append(inheritedDescendant);
+  const nestedEditor = new Element("div", { attributes: {
+    contenteditable: "plaintext-only", "aria-label": "Nested editor"
+  } });
+  nestedEditor.append("NESTED_EDITOR_DRAFT_SENTINEL");
+  outerEditor.append(nestedEditor);
+
+  const dom = makeDOMAgent([
+    trueEditor, plainEditor, unlabelledEditor, disabledEditor, ariaDisabledEditor,
+    readOnlyEditor, errorEditor, unsupportedEditor, falseContentEditableButton, outerEditor
+  ]);
+  const snapshot = await dom.getListener()({ command: "snapshot", max_items: 100, include_content: true });
+  const serializedSnapshot = JSON.stringify(snapshot);
+  const itemFor = name => snapshot.items.find(item => item.text === name);
+  const trueItem = itemFor("External rich editor name");
+  const plainItem = itemFor("External plain editor name");
+
+  assert.equal(snapshot.content.length, 0);
+  assert.equal(trueItem?.role, "textbox");
+  assert.equal(plainItem?.role, "textbox");
+  assert.ok(trueItem?.ref);
+  assert.ok(plainItem?.ref);
+  assert.ok(itemFor("Disabled editor")?.ref);
+  assert.ok(itemFor("ARIA disabled editor")?.ref);
+  assert.ok(itemFor("Read only editor")?.ref);
+  assert.ok(itemFor("Error editor")?.ref);
+  assert.ok(itemFor("Outer editor")?.ref);
+  assert.ok(itemFor("Ordinary false-contenteditable button")?.ref,
+    "contenteditable=false must preserve ordinary control discovery");
+  for (const name of ["", "UNLABELLED_EDITOR_DRAFT_SENTINEL", "Unsupported editor", "Nested editor",
+    "Inherited descendant"]) assert.equal(Boolean(itemFor(name)), false, `unexpected item ${name}`);
+  for (const secret of [trueDraft, plainDraft, "UNLABELLED_EDITOR_DRAFT_SENTINEL",
+    "DISABLED_EDITOR_DRAFT_SENTINEL", "ARIA_DISABLED_EDITOR_DRAFT_SENTINEL",
+    "READONLY_EDITOR_DRAFT_SENTINEL", "ERROR_EDITOR_DRAFT_SENTINEL", "ERROR_EDITOR_EXCEPTION_SENTINEL",
+    "UNSUPPORTED_EDITOR_DRAFT_SENTINEL",
+    "OUTER_EDITOR_DRAFT_SENTINEL", "INHERITED_EDITOR_DRAFT_SENTINEL", "NESTED_EDITOR_DRAFT_SENTINEL"]) {
+    assert.equal(serializedSnapshot.includes(secret), false, `snapshot leaked ${secret}`);
+  }
+
+  // Changes to draft contents do not participate in the saved ref fingerprint.
+  trueEditor.textContent = "MUTATED_DRAFT_BEFORE_ACTION_SENTINEL";
+  const trueResponse = await dom.getListener()({ command: "action", ref: trueItem.ref,
+    action: "fill_text", text: trueReplacement });
+  assert.deepEqual({ delivered: trueResponse.delivered, verified: trueResponse.verified },
+    { delivered: true, verified: true });
+  assert.deepEqual(trueEditor.events, ["input", "change"]);
+  assert.equal(trueEditor.textContent, trueReplacement);
+  const plainResponse = await dom.getListener()({ command: "action", ref: plainItem.ref,
+    action: "fill_text", text: plainReplacement });
+  assert.deepEqual({ delivered: plainResponse.delivered, verified: plainResponse.verified },
+    { delivered: true, verified: true });
+  assert.deepEqual(plainEditor.events, ["input", "change"]);
+  assert.equal(plainEditor.textContent, plainReplacement);
+  const serializedResponses = JSON.stringify([trueResponse, plainResponse]);
+  for (const secret of [trueDraft, plainDraft, "MUTATED_DRAFT_BEFORE_ACTION_SENTINEL",
+    trueReplacement, plainReplacement]) {
+    assert.equal(serializedResponses.includes(secret), false, `action response leaked ${secret}`);
+  }
+
+  for (const item of [itemFor("Disabled editor"), itemFor("ARIA disabled editor"), itemFor("Read only editor")]) {
+    assert.ok(item?.ref);
+    const response = await dom.getListener()({ command: "action", ref: item.ref,
+      action: "fill_text", text: "REJECTED_EDITOR_INPUT_SENTINEL" });
+    assert.equal(response.delivered, false);
+    assert.equal(response.verified, false);
+    assert.equal(JSON.stringify(response).includes("REJECTED_EDITOR_INPUT_SENTINEL"), false);
+  }
+  const errorResponse = await dom.getListener()({ command: "action", ref: itemFor("Error editor").ref,
+    action: "fill_text", text: "ERROR_ACTION_INPUT_SENTINEL" });
+  assert.equal(errorResponse.delivered, null);
+  assert.equal(errorResponse.verified, false);
+  for (const secret of ["ERROR_EDITOR_DRAFT_SENTINEL", "ERROR_EDITOR_EXCEPTION_SENTINEL",
+    "ERROR_ACTION_INPUT_SENTINEL"]) {
+    assert.equal(JSON.stringify(errorResponse).includes(secret), false, `error response leaked ${secret}`);
+  }
+
+  await dom.getListener()({ command: "snapshot", max_items: 100 });
+  const stale = await dom.getListener()({ command: "action", ref: plainItem.ref,
+    action: "fill_text", text: "STALE_EDITOR_INPUT_SENTINEL" });
+  assert.equal(stale.delivered, false);
+  assert.equal(stale.verified, false);
+  assert.match(stale.message, /stale/);
+  assert.equal(JSON.stringify(stale).includes("STALE_EDITOR_INPUT_SENTINEL"), false);
 }
 
 async function testContentCursorPages() {
@@ -1110,6 +1263,7 @@ async function testAuthorizedDownloadTracking() {
 
 (async () => {
   await testDOMContentBoundaries();
+  await testContentEditableEditingHosts();
   await testContentCursorPages();
   const unicodeJSON = await testUnicodeTruncation();
   await testSnapshotRefsRemainStableAcrossScanBudget();

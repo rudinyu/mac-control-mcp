@@ -29,7 +29,7 @@
       mutationObserver = null;
     }
   }
-  const itemSelector = "a,button,input,textarea,select,[role],h1,h2,h3,h4";
+  const itemSelector = "a,button,input,textarea,select,[role],[contenteditable],h1,h2,h3,h4";
   const contentSelector = "h1,h2,h3,h4,h5,h6,p,li,td,th";
   const maxText = 240;
   const maxPageText = 12000;
@@ -71,6 +71,20 @@
     return false;
   }
 
+  function explicitContentEditableMode(element) {
+    const value = element.getAttribute("contenteditable");
+    if (value === null) return null;
+    const normalized = value.toLowerCase();
+    if (["true", "plaintext-only", "false"].includes(normalized)) return normalized;
+    return "unsupported";
+  }
+
+  function isContentEditableHost(element) {
+    const mode = explicitContentEditableMode(element);
+    if (mode !== "true" && mode !== "plaintext-only") return false;
+    return !(element.parentElement instanceof Element && element.parentElement.isContentEditable);
+  }
+
   function isSemanticEditor(element) {
     const roles = String(element.getAttribute("role") || "").toLowerCase().split(/\s+/);
     return roles.some(role => semanticEditorRoles.has(role));
@@ -80,9 +94,10 @@
     return element.matches("input,textarea,select");
   }
 
-  function hasSemanticEditorAncestor(element, preserveNativeSelf = false) {
+  function hasSemanticEditorAncestor(element, preserveNativeSelf = false, includeSelf = true) {
     const preserveNativeControl = preserveNativeSelf && isNativeFormControl(element);
-    for (let current = element; current instanceof Element; current = current.parentElement) {
+    for (let current = includeSelf ? element : element.parentElement;
+      current instanceof Element; current = current.parentElement) {
       if (!consumeAncestorCheck()) return true;
       if (isSemanticEditor(current) && !preserveNativeControl) return true;
     }
@@ -317,6 +332,7 @@
   }
 
   function roleOf(element) {
+    if (isContentEditableHost(element)) return "textbox";
     const explicit = element.getAttribute("role");
     if (explicit) return explicit;
     if (element instanceof HTMLButtonElement) return "button";
@@ -329,6 +345,13 @@
   }
 
   function readLabel(element) {
+    if (isContentEditableHost(element)) {
+      if (!visibleTextElement(element) || hasSemanticEditorAncestor(element, false, false)) {
+        return { text: "", budgetLimited: false, withheld: true };
+      }
+      const externalName = contentEditableExternalName(element);
+      return { ...externalName, withheld: !externalName.text };
+    }
     if (hasContentEditableAncestor(element) || hasSemanticEditorAncestor(element, true) ||
         element.matches("script,style,template")) return { text: "", budgetLimited: false, withheld: false };
     if (!visibleTextElement(element)) return { text: "", budgetLimited: false, withheld: true };
@@ -344,6 +367,12 @@
     return readLabel(element).text;
   }
 
+  function contentEditableExternalName(element) {
+    return normalizeTextNodeValue(
+      element.getAttribute("aria-label") || element.getAttribute("title") || "", maxText
+    );
+  }
+
   function typeOf(element) {
     if (element instanceof HTMLInputElement) return element.type.toLowerCase();
     if (element instanceof HTMLButtonElement) return element.type.toLowerCase();
@@ -351,17 +380,26 @@
   }
 
   function disabledOf(element) {
-    return Boolean(element.disabled || element.getAttribute("aria-disabled") === "true" || element.matches(":disabled"));
+    return Boolean(element.disabled || (isContentEditableHost(element) && element.hasAttribute("disabled")) ||
+      element.getAttribute("aria-disabled") === "true" || element.matches(":disabled"));
+  }
+
+  function readOnlyOf(element) {
+    return Boolean(element.readOnly ||
+      (isContentEditableHost(element) && element.getAttribute("aria-readonly") === "true"));
   }
 
   function fingerprint(element, label = labelOf(element)) {
+    const editingHost = isContentEditableHost(element);
     return {
       tag: element.tagName.toLowerCase(),
       role: roleOf(element),
       label,
       type: typeOf(element),
       disabled: disabledOf(element),
-      readOnly: Boolean(element.readOnly),
+      readOnly: readOnlyOf(element),
+      editingHost,
+      editingMode: editingHost ? explicitContentEditableMode(element) : null,
       href: element instanceof HTMLAnchorElement ? element.href : null
     };
   }
@@ -387,8 +425,16 @@
         if (textScanState.ancestorCheckLimitReached) { truncated = true; break; }
         continue;
       }
-      if (hasContentEditableAncestor(element) || hasSemanticEditorAncestor(element, true) ||
-          element.matches("script,style,template")) continue;
+      const hasContentEditableAttribute = element.hasAttribute("contenteditable");
+      const explicitEditMode = explicitContentEditableMode(element);
+      const editingHost = isContentEditableHost(element);
+      if (hasContentEditableAttribute && explicitEditMode !== "false" && !editingHost) continue;
+      if (hasContentEditableAttribute && explicitEditMode === "false" &&
+          !element.matches("a,button,input,textarea,select,[role],h1,h2,h3,h4")) continue;
+      if (editingHost) {
+        if (hasSemanticEditorAncestor(element, false, false) || element.matches("script,style,template")) continue;
+      } else if (hasContentEditableAncestor(element) || hasSemanticEditorAncestor(element, true) ||
+                 element.matches("script,style,template")) continue;
       if (element instanceof HTMLInputElement && element.type.toLowerCase() === "password") continue;
       const label = readLabel(element);
       if (textScanState.ancestorCheckLimitReached) { truncated = true; break; }
@@ -398,6 +444,7 @@
       }
       const text = label.text;
       const role = roleOf(element);
+      if (editingHost && (!text || label.withheld)) continue;
       const withheldControlRef = label.withheld && (role === "link" || isNativeFormControl(element));
       if (!text && !["checkbox", "radio", "button", "combobox", "textbox"].includes(role) &&
           !withheldControlRef) continue;
@@ -555,7 +602,10 @@
     if (!entry || !element || !element.isConnected || !visible(element)) {
       return { delivered: false, verified: false, message: "The snapshot ref is stale; take a new DOM snapshot." };
     }
-    const current = fingerprint(element);
+    const currentLabel = entry.fingerprint.editingHost
+      ? contentEditableExternalName(element).text
+      : labelOf(element);
+    const current = fingerprint(element, currentLabel);
     if (JSON.stringify(current) !== JSON.stringify(entry.fingerprint)) {
       return { delivered: false, verified: false, message: "The snapshot target changed; take a new DOM snapshot." };
     }
@@ -569,12 +619,25 @@
         element.click();
         return { delivered: true, verified: false, message: "Click was delivered; inspect the page to confirm its effect." };
       case "fill_text": {
-        if (!(element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) ||
+        const editingHost = isContentEditableHost(element);
+        if ((!editingHost && !(element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement)) ||
             (element instanceof HTMLInputElement && ["password", "hidden", "file", "checkbox", "radio", "button", "submit", "reset"].includes(element.type.toLowerCase()))) {
           return { delivered: false, verified: false, message: "The ref is not a supported non-password text field." };
         }
-        if (disabledOf(element) || element.readOnly) return { delivered: false, verified: false, message: "The text field is disabled or read-only." };
+        if (disabledOf(element) || readOnlyOf(element)) return { delivered: false, verified: false, message: "The text field is disabled or read-only." };
         const value = String(request.text || "");
+        if (editingHost) {
+          try {
+            element.textContent = value;
+            element.dispatchEvent(new Event("input", { bubbles: true }));
+            element.dispatchEvent(new Event("change", { bubbles: true }));
+            const verified = element.textContent === value;
+            return { delivered: true, verified,
+              message: verified ? "Text was set." : "Text input was delivered; read-back did not match." };
+          } catch {
+            return { delivered: null, verified: false, message: "The text editor update outcome is unknown." };
+          }
+        }
         const prototype = element instanceof HTMLInputElement ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
         Object.getOwnPropertyDescriptor(prototype, "value").set.call(element, value);
         element.dispatchEvent(new Event("input", { bubbles: true }));
