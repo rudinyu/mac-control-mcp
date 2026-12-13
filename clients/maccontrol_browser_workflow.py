@@ -35,7 +35,13 @@ _MAX_STEP_TIMEOUT_MS = 30_000
 _MAX_EXPECTED_TEXT = 400
 _MAX_ACTION_TEXT = 2_000
 _MAX_CALL_TIMEOUT_SECONDS = 10.0
-_MAX_CONTENT_PAGES = 16
+MAX_VISIBLE_CONTENT_PAGES = 16
+MAX_VISIBLE_CONTENT_TEXT_CHARS = 96_000
+_MAX_CONTENT_PAGES = MAX_VISIBLE_CONTENT_PAGES
+_MAX_VISIBLE_CONTENT_BLOCKS_PER_PAGE = 40
+_MAX_VISIBLE_CONTENT_PAGE_CHARS = 6_000
+_MAX_VISIBLE_CONTENT_BLOCK_CHARS = 400
+_VISIBLE_CONTENT_TYPES = {"heading", "paragraph", "list_item", "table_cell"}
 _WORKFLOW_JSON_SCHEMA = "maccontrol.browser-workflow"
 _WORKFLOW_JSON_VERSION = 1
 _MAX_WORKFLOW_JSON_BYTES = 65_536
@@ -1376,3 +1382,266 @@ class AsyncBrowserWorkflowRunner(BrowserWorkflowRunner):
         except BaseException:
             # Optional timeline writes must not affect transport semantics.
             return
+
+
+_VISIBLE_CONTENT_READ_ERROR_REASONS = {
+    "invalid_request",
+    "cancelled",
+    "timeout",
+    "transport_error",
+    "mcp_error",
+    "snapshot_unavailable",
+    "content_unavailable",
+    "content_schema_error",
+    "text_limit_exceeded",
+}
+
+
+class VisibleContentReadError(RuntimeError):
+    """Sanitized fail-closed error from an explicit visible-content read."""
+
+    def __init__(self, reason: str) -> None:
+        if type(reason) is not str or reason not in _VISIBLE_CONTENT_READ_ERROR_REASONS:
+            reason = "snapshot_unavailable"
+        self.reason = reason
+        super().__init__(f"visible content read failed: {reason}")
+
+
+@dataclass(frozen=True, slots=True)
+class VisibleContentBlock:
+    """One validated visible page text block; it contains no browser metadata."""
+
+    type: str
+    text: str
+
+
+class BrowserVisibleContentReader:
+    """Explicitly read bounded visible text through a caller-owned MCP transport."""
+
+    def __init__(
+        self,
+        transport: ToolsCallTransport,
+        *,
+        max_total_text_chars: int = MAX_VISIBLE_CONTENT_TEXT_CHARS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if not callable(transport):
+            raise TypeError("transport must be callable")
+        if type(max_total_text_chars) is not int or not 1 <= max_total_text_chars <= MAX_VISIBLE_CONTENT_TEXT_CHARS:
+            raise ValueError("max_total_text_chars is outside the supported range")
+        if not callable(clock):
+            raise TypeError("clock must be callable")
+        self._transport = transport
+        self._max_total_text_chars = max_total_text_chars
+        self._clock = clock
+
+    def read(
+        self,
+        browser: str,
+        tab_id: int,
+        *,
+        timeout_ms: int = 30_000,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> tuple[VisibleContentBlock, ...]:
+        """Read all available visible text, or raise without returning partial blocks."""
+
+        _validate_visible_content_request(browser, tab_id, timeout_ms, cancelled)
+        deadline = self._clock() + timeout_ms / 1000
+        blocks: list[VisibleContentBlock] = []
+        total_chars = 0
+        seen_cursors: set[str] = set()
+        content_cursor: str | None = None
+
+        for page_index in range(MAX_VISIBLE_CONTENT_PAGES):
+            if BrowserWorkflowRunner._is_cancelled(cancelled):
+                raise VisibleContentReadError("cancelled")
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                raise VisibleContentReadError("timeout")
+            arguments = _visible_content_snapshot_arguments(browser, tab_id, content_cursor)
+            try:
+                response = self._transport(
+                    _SNAPSHOT_TOOL,
+                    arguments,
+                    timeout=min(_MAX_CALL_TIMEOUT_SECONDS, remaining),
+                )
+            except TimeoutError:
+                raise VisibleContentReadError("timeout") from None
+            except Exception:
+                raise VisibleContentReadError("transport_error") from None
+            if deadline - self._clock() <= 0:
+                raise VisibleContentReadError("timeout")
+            if BrowserWorkflowRunner._is_cancelled(cancelled):
+                raise VisibleContentReadError("cancelled")
+
+            evidence = _visible_content_snapshot_evidence(response, browser, tab_id)
+            content_cursor = _visible_content_next_cursor(evidence, seen_cursors)
+            page_blocks, page_chars = _visible_content_blocks(evidence.get("content"))
+            if total_chars + page_chars > self._max_total_text_chars:
+                raise VisibleContentReadError("text_limit_exceeded")
+            blocks.extend(page_blocks)
+            total_chars += page_chars
+            if content_cursor is None:
+                return tuple(blocks)
+            if page_index + 1 == MAX_VISIBLE_CONTENT_PAGES:
+                raise VisibleContentReadError("content_unavailable")
+
+        raise VisibleContentReadError("content_unavailable")
+
+
+class AsyncBrowserVisibleContentReader(BrowserVisibleContentReader):
+    """Async counterpart for a caller-owned asynchronous MCP transport."""
+
+    def __init__(
+        self,
+        transport: AsyncToolsCallTransport,
+        *,
+        max_total_text_chars: int = MAX_VISIBLE_CONTENT_TEXT_CHARS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        super().__init__(transport, max_total_text_chars=max_total_text_chars, clock=clock)
+
+    async def read(
+        self,
+        browser: str,
+        tab_id: int,
+        *,
+        timeout_ms: int = 30_000,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> tuple[VisibleContentBlock, ...]:
+        """Read all available visible text, or raise without returning partial blocks."""
+
+        _validate_visible_content_request(browser, tab_id, timeout_ms, cancelled)
+        deadline = self._clock() + timeout_ms / 1000
+        blocks: list[VisibleContentBlock] = []
+        total_chars = 0
+        seen_cursors: set[str] = set()
+        content_cursor: str | None = None
+
+        for page_index in range(MAX_VISIBLE_CONTENT_PAGES):
+            if BrowserWorkflowRunner._is_cancelled(cancelled):
+                raise VisibleContentReadError("cancelled")
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                raise VisibleContentReadError("timeout")
+            arguments = _visible_content_snapshot_arguments(browser, tab_id, content_cursor)
+            try:
+                response = await asyncio.wait_for(
+                    self._transport(
+                        _SNAPSHOT_TOOL,
+                        arguments,
+                        timeout=min(_MAX_CALL_TIMEOUT_SECONDS, remaining),
+                    ),
+                    timeout=min(_MAX_CALL_TIMEOUT_SECONDS, remaining),
+                )
+            except TimeoutError:
+                raise VisibleContentReadError("timeout") from None
+            except Exception:
+                raise VisibleContentReadError("transport_error") from None
+            if deadline - self._clock() <= 0:
+                raise VisibleContentReadError("timeout")
+            if BrowserWorkflowRunner._is_cancelled(cancelled):
+                raise VisibleContentReadError("cancelled")
+
+            evidence = _visible_content_snapshot_evidence(response, browser, tab_id)
+            content_cursor = _visible_content_next_cursor(evidence, seen_cursors)
+            page_blocks, page_chars = _visible_content_blocks(evidence.get("content"))
+            if total_chars + page_chars > self._max_total_text_chars:
+                raise VisibleContentReadError("text_limit_exceeded")
+            blocks.extend(page_blocks)
+            total_chars += page_chars
+            if content_cursor is None:
+                return tuple(blocks)
+            if page_index + 1 == MAX_VISIBLE_CONTENT_PAGES:
+                raise VisibleContentReadError("content_unavailable")
+
+        raise VisibleContentReadError("content_unavailable")
+
+
+def _validate_visible_content_request(
+    browser: str,
+    tab_id: int,
+    timeout_ms: int,
+    cancelled: Callable[[], bool] | None,
+) -> None:
+    if (
+        type(browser) is not str or browser not in _BROWSERS or
+        type(tab_id) is not int or tab_id < 0 or
+        type(timeout_ms) is not int or not 1 <= timeout_ms <= _MAX_TOTAL_TIMEOUT_MS or
+        (cancelled is not None and not callable(cancelled))
+    ):
+        raise VisibleContentReadError("invalid_request")
+
+
+def _visible_content_snapshot_arguments(
+    browser: str, tab_id: int, content_cursor: str | None
+) -> dict[str, Any]:
+    arguments: dict[str, Any] = {
+        "browser": browser,
+        "tab_id": tab_id,
+        "max_items": 100,
+        "include_content": True,
+    }
+    if content_cursor is not None:
+        arguments["content_cursor"] = content_cursor
+    return arguments
+
+
+def _visible_content_snapshot_evidence(
+    response: Any, browser: str, tab_id: int
+) -> Mapping[str, Any]:
+    if not isinstance(response, Mapping):
+        raise VisibleContentReadError("snapshot_unavailable")
+    result = response.get("result")
+    if isinstance(result, Mapping):
+        response = result
+    if response.get("isError") is True:
+        raise VisibleContentReadError("mcp_error")
+    evidence = response.get("structuredContent")
+    if not isinstance(evidence, Mapping):
+        raise VisibleContentReadError("snapshot_unavailable")
+    if (
+        evidence.get("connected") is not True or
+        evidence.get("user_action_required") is not False or
+        ("busy" in evidence and type(evidence.get("busy")) is not bool) or
+        evidence.get("busy") is True or
+        type(evidence.get("browser")) is not str or evidence.get("browser") != browser or
+        type(evidence.get("tab_id")) is not int or evidence.get("tab_id") != tab_id
+    ):
+        raise VisibleContentReadError("snapshot_unavailable")
+    if "content" not in evidence:
+        raise VisibleContentReadError("content_schema_error")
+    return evidence
+
+
+def _visible_content_next_cursor(evidence: Mapping[str, Any], seen_cursors: set[str]) -> str | None:
+    try:
+        return BrowserWorkflowRunner._next_content_cursor(evidence, seen_cursors)
+    except _RunnerStop:
+        raise VisibleContentReadError("content_unavailable") from None
+
+
+def _visible_content_blocks(content: Any) -> tuple[list[VisibleContentBlock], int]:
+    if type(content) is not list or len(content) > _MAX_VISIBLE_CONTENT_BLOCKS_PER_PAGE:
+        raise VisibleContentReadError("content_schema_error")
+    blocks: list[VisibleContentBlock] = []
+    page_chars = 0
+    for raw_block in content:
+        if not isinstance(raw_block, Mapping) or set(raw_block.keys()) != {"type", "text"}:
+            raise VisibleContentReadError("content_schema_error")
+        block_type = raw_block.get("type")
+        text = raw_block.get("text")
+        if type(block_type) is not str or block_type not in _VISIBLE_CONTENT_TYPES or type(text) is not str:
+            raise VisibleContentReadError("content_schema_error")
+        try:
+            text.encode("utf-8", errors="strict")
+            utf16_units = len(text.encode("utf-16-le", errors="strict")) // 2
+        except UnicodeEncodeError:
+            raise VisibleContentReadError("content_schema_error") from None
+        if utf16_units > _MAX_VISIBLE_CONTENT_BLOCK_CHARS:
+            raise VisibleContentReadError("content_schema_error")
+        page_chars += len(text)
+        if page_chars > _MAX_VISIBLE_CONTENT_PAGE_CHARS:
+            raise VisibleContentReadError("content_schema_error")
+        blocks.append(VisibleContentBlock(type=block_type, text=text))
+    return blocks, page_chars

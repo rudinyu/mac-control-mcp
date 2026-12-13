@@ -63,6 +63,32 @@ result = await runner.run("synthetic_form", timeout_ms=30000)
 
 兩種 runner 都由呼叫端持有 MCP session 與 transport。async runner 每次只 await 一次已派送的工具呼叫；`wait_for_text` 會依輪詢間隔發出多次獨立的唯讀 snapshot。
 
+## 明確呼叫的可見正文 reader
+
+若程式要把目前分頁中可見的正文交給自己的後續邏輯，可明確呼叫獨立 reader。它接收同一個 caller-owned MCP transport，並在每次呼叫時指定 browser 和 tab：
+
+```python
+from clients.maccontrol_browser_workflow import BrowserVisibleContentReader
+
+reader = BrowserVisibleContentReader(existing_mcp_tools_call)
+blocks = reader.read(browser="chrome", tab_id=17)
+for block in blocks:
+    consume_visible_text(block.type, block.text)
+```
+
+async transport 可使用 `AsyncBrowserVisibleContentReader`，呼叫方式需 await：
+
+```python
+from clients.maccontrol_browser_workflow import AsyncBrowserVisibleContentReader
+
+reader = AsyncBrowserVisibleContentReader(existing_async_mcp_tools_call)
+blocks = await reader.read(browser="chrome", tab_id=17)
+```
+
+reader 只呼叫 `mac_browser_snapshot`，固定使用 `include_content:true`，不會 action、導覽、捲動或讀取頁面以外資料。最多掃描 16 頁（含第一頁），只接受 `heading`、`paragraph`、`list_item`、`table_cell` 文字 blocks；每頁最多 40 blocks／6,000 字元，每 block 最多 400 個 UTF-16 code units。可用 `max_total_text_chars` 設定更低的總文字上限，預設及硬上限為 96,000 個 Python 字元。cursor 只在同一 browser/tab 的下一個唯讀 snapshot 中續讀，完成後不回傳 cursor、ref、URL 或分頁識別。
+
+只有完整且通過 schema／身份驗證的讀取才回傳不可變 block tuple。MCP error、timeout、取消、身份不符、內容格式錯誤、無效／重複 cursor、超過頁數或總文字上限時，reader 會以 `VisibleContentReadError.reason` 回報固定原因並丟棄所有已讀部分，不會回傳部分文字。async reader 會傳遞 caller task cancellation；兩種 reader 都不建立 timeline、不寫檔，也不會在 workflow runner 中自動呼叫。sync transport 必須遵守收到的 `timeout`。async reader 也會傳入 per-call timeout，並用 `asyncio.wait_for` 在 deadline 到期時取消 in-flight transport；transport 必須配合取消並完成清理，因 `wait_for` 會等取消處理結束後才返回。若 async transport 壓下取消或忽略期限，reader 的返回可能延後。
+
 ## Workflow 定義 JSON
 
 呼叫端可用 `BrowserWorkflow.to_json()` 取得確定排序、緊湊的 schema v1 JSON，再自行決定是否及如何保存；`BrowserWorkflow.from_json(raw, tab_id=...)` 只解析並驗證定義，不建立 runner、不呼叫 transport，也不讀寫檔案。JSON 不包含 session-scoped `tab_id`；載入時必須由 caller 提供目前 session 中已核對的非負 tab ID，不能沿用保存時的 ID。匯出與匯入都限制在 64 KiB UTF-8 JSON；匯入會依現有 workflow 規則重新驗證，並 fail closed 拒絕重複鍵、未知或缺少欄位、非有限數值、錯誤型別及無效定義。
