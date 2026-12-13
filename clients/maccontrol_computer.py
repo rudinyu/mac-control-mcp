@@ -29,6 +29,7 @@ ANTHROPIC_TOOLSET = "computer_toolset_20260801"
 _SCROLL_LIMIT = 20
 _MAX_DRAG_WAYPOINTS = 32
 _OPENAI_WAIT_SECONDS = 2.0
+_OPENAI_MAX_BATCH_ACTIONS = 16
 _ANTHROPIC_WAIT_MAX_SECONDS = 300.0
 _TEXT_LIMIT = 2000
 _MAX_IMAGE_BYTES = 20 * 1024 * 1024
@@ -150,6 +151,50 @@ class MCPDispatchError(ComputerClientError):
         super().__init__(
             f"MacControl {action} {reason}; its outcome {state}. "
             "No retry was attempted. Capture a fresh screenshot before further input."
+        )
+
+
+class OpenAIComputerBatchError(ComputerClientError):
+    """Safe batch-stop details without echoing caller action contents."""
+
+    def __init__(
+        self,
+        *,
+        action_index: int,
+        action_count: int,
+        completed_actions: int,
+        outcome_unknown: bool = False,
+        timed_out: bool = False,
+        fresh_observation_required: bool = False,
+    ) -> None:
+        self.action_index = action_index
+        self.action_count = action_count
+        self.completed_actions = completed_actions
+        self.outcome_unknown = outcome_unknown
+        self.timed_out = timed_out
+        self.fresh_observation_required = fresh_observation_required
+        if completed_actions:
+            completed = (
+                f"{completed_actions} earlier action(s) completed at the transport level; "
+                "their UI effects remain unverified."
+            )
+        else:
+            completed = "No earlier action completed."
+        if fresh_observation_required:
+            state = "The next action was not dispatched."
+        elif outcome_unknown:
+            state = "The failing action outcome is unknown; do not resend it."
+        else:
+            state = "The failing action was not confirmed."
+        reason = (
+            "No later actions were dispatched; no retry was attempted. A fresh screenshot is "
+            "required because remaining coordinates would use a different image space."
+            if fresh_observation_required
+            else "No later actions were dispatched; no retry was attempted."
+        )
+        super().__init__(
+            f"OpenAI computer batch stopped at action {action_index} of {action_count}. "
+            f"{completed} {state} {reason}"
         )
 
 
@@ -728,7 +773,7 @@ class _MacControlComputerAdapter:
 
 
 class OpenAIComputerAdapter(_MacControlComputerAdapter):
-    """Translate one Responses API ``computer_call`` into one MacControl call."""
+    """Translate Responses API ``computer_call`` items into MacControl calls."""
 
     supported_actions = (
         "screenshot", "click", "double_click", "drag", "move", "wait", "scroll", "type", "keypress",
@@ -745,16 +790,22 @@ class OpenAIComputerAdapter(_MacControlComputerAdapter):
         if not isinstance(pending, list) or pending:
             raise UnsupportedActionError("OpenAI safety checks must be empty before dispatch.")
         actions = call.get("actions")
-        if not isinstance(actions, list) or len(actions) != 1:
-            if isinstance(actions, list) and len(actions) > 1:
+        if not isinstance(actions, list):
+            raise UnsupportedActionError("OpenAI computer actions must be an ordered array.")
+        if len(actions) == 1:
+            action, parameters = self._map_action(actions[0])
+            if action == "wait":
                 self.invalidate()
-            raise UnsupportedActionError("Exactly one OpenAI computer action is allowed per call.")
-        action, parameters = self._map_action(actions[0])
-        if action == "wait":
-            self.invalidate()
-            time.sleep(_OPENAI_WAIT_SECONDS)
-            action, parameters = "screenshot", {}
-        capture = self._perform_for_provider(action, parameters)
+                time.sleep(_OPENAI_WAIT_SECONDS)
+                action, parameters = "screenshot", {}
+            capture = self._perform_for_provider(action, parameters)
+            return self._openai_output(call_id, capture)
+        mapped = self._map_openai_batch(actions)
+        capture = self._perform_openai_batch(mapped)
+        return self._openai_output(call_id, capture)
+
+    @staticmethod
+    def _openai_output(call_id: str, capture: _Capture) -> DispatchResult:
         provider_output = {
             "type": "computer_call_output",
             "call_id": call_id,
@@ -763,7 +814,106 @@ class OpenAIComputerAdapter(_MacControlComputerAdapter):
                 "image_url": f"data:image/jpeg;base64,{capture.image_base64}",
             },
         }
-        return self._evidence_result(capture, provider_output)
+        return DispatchResult(provider_output=provider_output, mcp_evidence=dict(capture.metadata))
+
+    def _map_openai_batch(self, actions: list[Any]) -> list[tuple[str, dict[str, Any]]]:
+        if not actions:
+            raise UnsupportedActionError("OpenAI computer batch must contain at least one action.")
+        if len(actions) > _OPENAI_MAX_BATCH_ACTIONS:
+            raise UnsupportedActionError(
+                f"OpenAI computer batch exceeds the {_OPENAI_MAX_BATCH_ACTIONS}-action limit."
+            )
+        mapped: list[tuple[str, dict[str, Any]]] = []
+        for index, raw in enumerate(actions, start=1):
+            try:
+                mapped_action = self._map_action(raw)
+            except ComputerClientError:
+                raise UnsupportedActionError(
+                    f"OpenAI computer batch pre-validation rejected action {index}; no MCP call was made."
+                ) from None
+            mapped.append(mapped_action)
+        if any(action == "screenshot" for action, _ in mapped):
+            raise UnsupportedActionError(
+                "A screenshot action is only allowed as the sole OpenAI computer action; "
+                "the batch was rejected before dispatch."
+            )
+        return mapped
+
+    @staticmethod
+    def _is_coordinate_action(action: str) -> bool:
+        return action in {
+            "click", "right_click", "middle_click", "double_click", "triple_click",
+            "drag", "move", "scroll",
+        }
+
+    def _perform_openai_action(self, action: str, parameters: Mapping[str, Any]) -> _Capture:
+        if action == "wait":
+            self.invalidate()
+            time.sleep(_OPENAI_WAIT_SECONDS)
+            action, parameters = "screenshot", {}
+        return self._perform_for_provider(action, parameters)
+
+    def _batch_failure(
+        self,
+        error: Exception,
+        *,
+        action_index: int,
+        action_count: int,
+        completed_actions: int,
+        fresh_observation_required: bool = False,
+    ) -> OpenAIComputerBatchError:
+        if completed_actions:
+            self.invalidate()
+        return OpenAIComputerBatchError(
+            action_index=action_index,
+            action_count=action_count,
+            completed_actions=completed_actions,
+            outcome_unknown=bool(getattr(error, "outcome_unknown", False)),
+            timed_out=bool(getattr(error, "timed_out", False)),
+            fresh_observation_required=fresh_observation_required,
+        )
+
+    def _perform_openai_batch(self, mapped: list[tuple[str, dict[str, Any]]]) -> _Capture:
+        initial = self._screenshot
+        initial_dimensions = (initial.width, initial.height) if initial is not None else None
+        completed_actions = 0
+        last_capture: _Capture | None = None
+        for index, (action, parameters) in enumerate(mapped):
+            has_remaining_coordinates = any(
+                self._is_coordinate_action(remaining_action)
+                for remaining_action, _ in mapped[index:]
+            )
+            current = self._screenshot
+            if (
+                has_remaining_coordinates
+                and initial_dimensions is not None
+                and current is not None
+                and (current.width, current.height) != initial_dimensions
+            ):
+                self.invalidate()
+                raise OpenAIComputerBatchError(
+                    action_index=index + 1,
+                    action_count=len(mapped),
+                    completed_actions=completed_actions,
+                    fresh_observation_required=True,
+                )
+            try:
+                last_capture = self._perform_openai_action(action, parameters)
+            except Exception as error:
+                raise self._batch_failure(
+                    error,
+                    action_index=index + 1,
+                    action_count=len(mapped),
+                    completed_actions=completed_actions,
+                ) from None
+            except BaseException:
+                if completed_actions:
+                    self.invalidate()
+                raise
+            completed_actions += 1
+
+        assert last_capture is not None
+        return last_capture
 
     def _map_action(self, raw: Any) -> tuple[str, dict[str, Any]]:
         if not isinstance(raw, Mapping):
@@ -923,25 +1073,75 @@ class AsyncOpenAIComputerAdapter(OpenAIComputerAdapter):
         if not isinstance(pending, list) or pending:
             raise UnsupportedActionError("OpenAI safety checks must be empty before dispatch.")
         actions = call.get("actions")
-        if not isinstance(actions, list) or len(actions) != 1:
-            if isinstance(actions, list) and len(actions) > 1:
+        if not isinstance(actions, list):
+            raise UnsupportedActionError("OpenAI computer actions must be an ordered array.")
+        if len(actions) == 1:
+            action, parameters = self._map_action(actions[0])
+            if action == "wait":
                 self.invalidate()
-            raise UnsupportedActionError("Exactly one OpenAI computer action is allowed per call.")
-        action, parameters = self._map_action(actions[0])
+                await asyncio.sleep(_OPENAI_WAIT_SECONDS)
+                action, parameters = "screenshot", {}
+            capture = await self._perform_for_provider_async(action, parameters)
+            return self._openai_output(call_id, capture)
+        mapped = self._map_openai_batch(actions)
+        capture = await self._perform_openai_batch_async(mapped)
+        return self._openai_output(call_id, capture)
+
+    async def _perform_openai_action_async(
+        self,
+        action: str,
+        parameters: Mapping[str, Any],
+    ) -> _Capture:
         if action == "wait":
             self.invalidate()
             await asyncio.sleep(_OPENAI_WAIT_SECONDS)
             action, parameters = "screenshot", {}
-        capture = await self._perform_for_provider_async(action, parameters)
-        provider_output = {
-            "type": "computer_call_output",
-            "call_id": call_id,
-            "output": {
-                "type": "computer_screenshot",
-                "image_url": f"data:image/jpeg;base64,{capture.image_base64}",
-            },
-        }
-        return self._evidence_result(capture, provider_output)
+        return await self._perform_for_provider_async(action, parameters)
+
+    async def _perform_openai_batch_async(
+        self,
+        mapped: list[tuple[str, dict[str, Any]]],
+    ) -> _Capture:
+        initial = self._screenshot
+        initial_dimensions = (initial.width, initial.height) if initial is not None else None
+        completed_actions = 0
+        last_capture: _Capture | None = None
+        for index, (action, parameters) in enumerate(mapped):
+            has_remaining_coordinates = any(
+                self._is_coordinate_action(remaining_action)
+                for remaining_action, _ in mapped[index:]
+            )
+            current = self._screenshot
+            if (
+                has_remaining_coordinates
+                and initial_dimensions is not None
+                and current is not None
+                and (current.width, current.height) != initial_dimensions
+            ):
+                self.invalidate()
+                raise OpenAIComputerBatchError(
+                    action_index=index + 1,
+                    action_count=len(mapped),
+                    completed_actions=completed_actions,
+                    fresh_observation_required=True,
+                )
+            try:
+                last_capture = await self._perform_openai_action_async(action, parameters)
+            except Exception as error:
+                raise self._batch_failure(
+                    error,
+                    action_index=index + 1,
+                    action_count=len(mapped),
+                    completed_actions=completed_actions,
+                ) from None
+            except BaseException:
+                if completed_actions:
+                    self.invalidate()
+                raise
+            completed_actions += 1
+
+        assert last_capture is not None
+        return last_capture
 
 
 class AnthropicComputerAdapter(_MacControlComputerAdapter):
@@ -1369,6 +1569,7 @@ __all__ = [
     "MCPDispatchError",
     "MCPProtocolError",
     "OpenAIComputerAdapter",
+    "OpenAIComputerBatchError",
     "AnthropicComputerAdapter",
     "StaleScreenshotError",
     "ToolsCallTransport",

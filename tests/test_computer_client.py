@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import clients.maccontrol_computer as computer_adapter_module
 from clients.maccontrol_computer import (
     ANTHROPIC_TOOLSET,
     AsyncAnthropicComputerAdapter,
@@ -21,6 +22,7 @@ from clients.maccontrol_computer import (
     MCPDispatchError,
     MCPProtocolError,
     OpenAIComputerAdapter,
+    OpenAIComputerBatchError,
     StaleScreenshotError,
     UnsupportedActionError,
     _jpeg_dimensions,
@@ -213,6 +215,10 @@ class OpenAIAdapterTests(unittest.TestCase):
             call_id = f"call-screen-{len(self.fake.calls)}"
         result = self.adapter.handle_call(_openai_call(call_id, {"type": "screenshot"}))
         return result.provider_output
+
+    def test_openai_batch_error_is_publicly_exported(self) -> None:
+        self.assertIn("OpenAIComputerBatchError", computer_adapter_module.__all__)
+        self.assertIs(computer_adapter_module.OpenAIComputerBatchError, OpenAIComputerBatchError)
 
     def test_screenshot_click_and_type_use_fresh_single_use_tokens(self) -> None:
         screenshot = self._capture()
@@ -750,22 +756,199 @@ class OpenAIAdapterTests(unittest.TestCase):
                     self.adapter.handle_call(_openai_call(f"call-bad-mouse-mod-{index}", action))
         self.assertEqual(len(self.fake.calls), calls_before)
 
-    def test_openai_rejects_batch_and_consumes_old_token(self) -> None:
-        self._capture()
-        with self.assertRaises(UnsupportedActionError):
-            self.adapter.handle_call(
-                _openai_call(
-                    "call-batch",
+    def test_openai_click_then_type_batch_uses_fresh_tokens_and_returns_final_screenshot(self) -> None:
+        timeline = OperationTimeline()
+        fake = FakeMCPTransport()
+        adapter = OpenAIComputerAdapter(fake, app="TestApp", window_id=55, timeline=timeline)
+        adapter.handle_call(_openai_call("batch-initial-screenshot", {"type": "screenshot"}))
+
+        result = adapter.handle_call(
+            _openai_call(
+                "batch-click-type",
+                {"type": "click", "button": "left", "x": 20, "y": 30},
+                {"type": "type", "text": "BATCH_PRIVATE_TEXT_SENTINEL"},
+            )
+        )
+
+        self.assertEqual([call[1]["action"] for call in fake.calls], ["screenshot", "click", "type"])
+        self.assertEqual(fake.calls[1][1]["screenshot_id"], "synthetic-1")
+        self.assertEqual(fake.calls[2][1]["screenshot_id"], "synthetic-2")
+        self.assertEqual(fake.calls[2][1]["text"], "BATCH_PRIVATE_TEXT_SENTINEL")
+        self.assertEqual(result.provider_output["call_id"], "batch-click-type")
+        self.assertEqual(result.provider_output["output"]["type"], "computer_screenshot")
+        self.assertEqual(
+            result.provider_output["output"]["image_url"],
+            f"data:image/jpeg;base64,{fake.jpeg}",
+        )
+        self.assertEqual(result.mcp_evidence["action"], "type")
+        self.assertEqual(result.mcp_evidence["delivered"], "unknown")
+        self.assertEqual([event.action for event in timeline.replay()], ["screenshot", "click", "type"])
+        self.assertNotIn("BATCH_PRIVATE_TEXT_SENTINEL", timeline.to_json())
+        self.assertNotIn("batch-click-type", timeline.to_json())
+
+    def test_openai_batch_prevalidation_rejects_without_consuming_current_token(self) -> None:
+        cases = (
+            ("empty", []),
+            (
+                "over-limit",
+                [{"type": "click", "button": "left", "x": 1, "y": 1}]
+                * 17,
+            ),
+            (
+                "screenshot-mid-batch",
+                [
                     {"type": "click", "button": "left", "x": 1, "y": 1},
-                    {"type": "type", "text": "would depend on that click"},
+                    {"type": "screenshot"},
+                ],
+            ),
+            (
+                "malformed-later-action",
+                [
+                    {"type": "click", "button": "left", "x": 1, "y": 1},
+                    {"type": "type", "text": "ok"},
+                    {"type": "click", "button": "left", "x": 640, "y": 1},
+                ],
+            ),
+        )
+        for name, actions in cases:
+            with self.subTest(case=name):
+                fake = FakeMCPTransport()
+                adapter = OpenAIComputerAdapter(fake, app="TestApp", window_id=55)
+                adapter.handle_call(_openai_call(f"{name}-screenshot", {"type": "screenshot"}))
+                current = adapter._screenshot
+                with self.assertRaises(UnsupportedActionError):
+                    adapter.handle_call(_openai_call(f"{name}-batch", *actions))
+                self.assertEqual(len(fake.calls), 1)
+                self.assertIs(adapter._screenshot, current)
+
+        fake = FakeMCPTransport()
+        adapter = OpenAIComputerAdapter(fake, app="TestApp", window_id=55)
+        adapter.handle_call(_openai_call("prevalidation-reuse-screenshot", {"type": "screenshot"}))
+        with self.assertRaises(UnsupportedActionError):
+            adapter.handle_call(
+                _openai_call(
+                    "prevalidation-reuse-batch",
+                    {"type": "click", "button": "left", "x": 1, "y": 1},
+                    {"type": "type", "text": "ok"},
+                    {"type": "click", "button": "left", "x": 640, "y": 1},
                 )
             )
-        calls_after_rejection = len(self.fake.calls)
-        with self.assertRaises(StaleScreenshotError):
-            self.adapter.handle_call(
-                _openai_call("call-reuse", {"type": "click", "button": "left", "x": 1, "y": 1})
+        adapter.handle_call(
+            _openai_call("prevalidation-token-still-usable", {"type": "click", "button": "left", "x": 2, "y": 2})
+        )
+        self.assertEqual([call[1]["action"] for call in fake.calls], ["screenshot", "click"])
+
+    def test_openai_batch_accepts_exact_sixteen_action_limit(self) -> None:
+        fake = FakeMCPTransport()
+        adapter = OpenAIComputerAdapter(fake, app="TestApp", window_id=55)
+        adapter.handle_call(_openai_call("sixteen-initial-screenshot", {"type": "screenshot"}))
+        with patch("clients.maccontrol_computer.time.sleep") as sleep:
+            result = adapter.handle_call(
+                _openai_call("sixteen-waits", *([{"type": "wait"}] * 16))
             )
-        self.assertEqual(len(self.fake.calls), calls_after_rejection)
+        self.assertEqual(sleep.call_count, 16)
+        self.assertEqual([call[1]["action"] for call in fake.calls], ["screenshot"] * 17)
+        self.assertEqual(result.provider_output["call_id"], "sixteen-waits")
+        self.assertEqual(adapter._screenshot.screenshot_id, "synthetic-17")
+
+    def test_openai_batch_checks_keyboard_readiness_before_each_action(self) -> None:
+        fake = FakeMCPTransport()
+        adapter = OpenAIComputerAdapter(fake, app="TestApp", window_id=55)
+        adapter.handle_call(_openai_call("dynamic-ready-screenshot", {"type": "screenshot"}))
+        with self.assertRaises(OpenAIComputerBatchError) as caught:
+            adapter.handle_call(
+                _openai_call(
+                    "dynamic-ready-batch",
+                    {"type": "click", "button": "left", "x": 1, "y": 1},
+                    {"type": "click", "button": "right", "x": 2, "y": 2},
+                    {"type": "type", "text": "DYNAMIC_GATE_SENTINEL"},
+                )
+            )
+        self.assertEqual(caught.exception.action_index, 3)
+        self.assertEqual(caught.exception.completed_actions, 2)
+        self.assertFalse(caught.exception.outcome_unknown)
+        self.assertIsNone(adapter._screenshot)
+        self.assertEqual([call[1]["action"] for call in fake.calls], ["screenshot", "click", "right_click"])
+
+    def test_openai_partial_batch_failure_stops_invalidates_and_does_not_retry(self) -> None:
+        fake = FakeMCPTransport()
+
+        class FailOnTypeTransport:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, dict[str, Any], float]] = []
+
+            def __call__(self, name: str, arguments: Mapping[str, Any], *, timeout: float) -> Mapping[str, Any]:
+                args = dict(arguments)
+                self.calls.append((name, args, timeout))
+                if args["action"] == "type":
+                    raise TimeoutError("BATCH_PRIVATE_EXCEPTION_SENTINEL")
+                return fake(name, args, timeout=timeout)
+
+        transport = FailOnTypeTransport()
+        adapter = OpenAIComputerAdapter(transport, app="TestApp", window_id=55)
+        adapter.handle_call(_openai_call("partial-initial-screenshot", {"type": "screenshot"}))
+        with self.assertRaises(OpenAIComputerBatchError) as caught:
+            adapter.handle_call(
+                _openai_call(
+                    "partial-batch",
+                    {"type": "click", "button": "left", "x": 1, "y": 1},
+                    {"type": "type", "text": "BATCH_PRIVATE_TEXT_SENTINEL"},
+                    {"type": "click", "button": "left", "x": 2, "y": 2},
+                )
+            )
+        error = caught.exception
+        self.assertEqual(error.action_index, 2)
+        self.assertEqual(error.action_count, 3)
+        self.assertEqual(error.completed_actions, 1)
+        self.assertTrue(error.outcome_unknown)
+        self.assertTrue(error.timed_out)
+        self.assertIn("action 2 of 3", str(error))
+        self.assertIn("1 earlier action(s) completed", str(error))
+        self.assertIn("UI effects remain unverified", str(error))
+        self.assertNotIn("BATCH_PRIVATE_EXCEPTION_SENTINEL", str(error))
+        self.assertNotIn("BATCH_PRIVATE_TEXT_SENTINEL", str(error))
+        self.assertIsNone(adapter._screenshot)
+        self.assertEqual([call[1]["action"] for call in transport.calls], ["screenshot", "click", "type"])
+        calls_after_failure = len(transport.calls)
+        with self.assertRaises(StaleScreenshotError):
+            adapter.handle_call(
+                _openai_call("partial-batch-no-retry", {"type": "click", "button": "left", "x": 2, "y": 2})
+            )
+        self.assertEqual(len(transport.calls), calls_after_failure)
+
+    def test_openai_batch_stops_before_coordinates_when_image_space_changes(self) -> None:
+        fake = FakeMCPTransport()
+
+        class ResizeAfterScreenshotTransport:
+            def __init__(self) -> None:
+                self.calls: list[dict[str, Any]] = []
+
+            def __call__(self, name: str, arguments: Mapping[str, Any], *, timeout: float) -> Mapping[str, Any]:
+                args = dict(arguments)
+                self.calls.append(args)
+                if args["action"] == "click":
+                    fake.width = 800
+                    fake.jpeg = base64.b64encode(_synthetic_jpeg(800, 480)).decode("ascii")
+                return fake(name, args, timeout=timeout)
+
+        transport = ResizeAfterScreenshotTransport()
+        adapter = OpenAIComputerAdapter(transport, app="TestApp", window_id=55)
+        adapter.handle_call(_openai_call("resize-initial-screenshot", {"type": "screenshot"}))
+        with self.assertRaises(OpenAIComputerBatchError) as caught:
+            adapter.handle_call(
+                _openai_call(
+                    "resize-batch",
+                    {"type": "click", "button": "left", "x": 10, "y": 10},
+                    {"type": "move", "x": 20, "y": 20},
+                )
+            )
+        self.assertTrue(caught.exception.fresh_observation_required)
+        self.assertEqual(caught.exception.action_index, 2)
+        self.assertEqual(caught.exception.completed_actions, 1)
+        self.assertIn("No later actions were dispatched", str(caught.exception))
+        self.assertIn("no retry was attempted", str(caught.exception))
+        self.assertIsNone(adapter._screenshot)
+        self.assertEqual([call["action"] for call in transport.calls], ["screenshot", "click"])
 
     def test_openai_rejects_unsupported_and_malformed_actions_before_mcp(self) -> None:
         self._capture()
@@ -2173,6 +2356,145 @@ class AnthropicAdapterTests(unittest.TestCase):
 
 
 class AsyncComputerAdapterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_async_openai_click_then_type_batch_uses_fresh_tokens_and_final_screenshot(self) -> None:
+        fake = FakeMCPTransport()
+        transport = AsyncFakeMCPTransport(fake)
+        timeline = OperationTimeline()
+        adapter = AsyncOpenAIComputerAdapter(
+            transport, app="TestApp", window_id=55, timeline=timeline
+        )
+        await adapter.handle_call(
+            _openai_call("async-batch-initial-screenshot", {"type": "screenshot"})
+        )
+        result = await adapter.handle_call(
+            _openai_call(
+                "async-batch-click-type",
+                {"type": "click", "button": "left", "x": 20, "y": 30},
+                {"type": "type", "text": "ASYNC_BATCH_PRIVATE_TEXT_SENTINEL"},
+            )
+        )
+        self.assertEqual([call[1]["action"] for call in transport.calls], ["screenshot", "click", "type"])
+        self.assertEqual(transport.calls[1][1]["screenshot_id"], "synthetic-1")
+        self.assertEqual(transport.calls[2][1]["screenshot_id"], "synthetic-2")
+        self.assertEqual(transport.calls[2][1]["text"], "ASYNC_BATCH_PRIVATE_TEXT_SENTINEL")
+        self.assertEqual(result.provider_output["call_id"], "async-batch-click-type")
+        self.assertEqual(result.provider_output["output"]["type"], "computer_screenshot")
+        self.assertEqual(result.mcp_evidence["action"], "type")
+        self.assertEqual([event.action for event in timeline.replay()], ["screenshot", "click", "type"])
+        self.assertNotIn("ASYNC_BATCH_PRIVATE_TEXT_SENTINEL", timeline.to_json())
+        self.assertNotIn("async-batch-click-type", timeline.to_json())
+
+    async def test_async_openai_batch_prevalidation_rejects_without_consuming_token(self) -> None:
+        cases = (
+            ("empty", []),
+            ("over-limit", [{"type": "click", "button": "left", "x": 1, "y": 1}] * 17),
+            (
+                "screenshot-mid-batch",
+                [{"type": "click", "button": "left", "x": 1, "y": 1}, {"type": "screenshot"}],
+            ),
+            (
+                "malformed-later",
+                [
+                    {"type": "click", "button": "left", "x": 1, "y": 1},
+                    {"type": "type", "text": "ok"},
+                    {"type": "click", "button": "left", "x": 640, "y": 1},
+                ],
+            ),
+        )
+        for name, actions in cases:
+            with self.subTest(case=name):
+                fake = FakeMCPTransport()
+                transport = AsyncFakeMCPTransport(fake)
+                adapter = AsyncOpenAIComputerAdapter(transport, app="TestApp", window_id=55)
+                await adapter.handle_call(
+                    _openai_call(f"async-{name}-screenshot", {"type": "screenshot"})
+                )
+                current = adapter._screenshot
+                with self.assertRaises(UnsupportedActionError):
+                    await adapter.handle_call(_openai_call(f"async-{name}-batch", *actions))
+                self.assertEqual(len(transport.calls), 1)
+                self.assertIs(adapter._screenshot, current)
+
+    async def test_async_openai_batch_checks_keyboard_readiness_before_each_action(self) -> None:
+        fake = FakeMCPTransport()
+        transport = AsyncFakeMCPTransport(fake)
+        adapter = AsyncOpenAIComputerAdapter(transport, app="TestApp", window_id=55)
+        await adapter.handle_call(
+            _openai_call("async-dynamic-ready-screenshot", {"type": "screenshot"})
+        )
+        with self.assertRaises(OpenAIComputerBatchError) as caught:
+            await adapter.handle_call(
+                _openai_call(
+                    "async-dynamic-ready-batch",
+                    {"type": "click", "button": "left", "x": 1, "y": 1},
+                    {"type": "click", "button": "right", "x": 2, "y": 2},
+                    {"type": "type", "text": "ASYNC_DYNAMIC_GATE_SENTINEL"},
+                )
+            )
+        self.assertEqual(caught.exception.action_index, 3)
+        self.assertEqual(caught.exception.completed_actions, 2)
+        self.assertFalse(caught.exception.outcome_unknown)
+        self.assertIsNone(adapter._screenshot)
+        self.assertEqual([call[1]["action"] for call in transport.calls], ["screenshot", "click", "right_click"])
+
+    async def test_async_openai_partial_failure_stops_invalidates_and_does_not_retry(self) -> None:
+        fake = FakeMCPTransport()
+
+        class AsyncFailOnTypeTransport:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, dict[str, Any], float]] = []
+                self.delegate = AsyncFakeMCPTransport(fake)
+
+            async def __call__(
+                self,
+                name: str,
+                arguments: Mapping[str, Any],
+                *,
+                timeout: float,
+            ) -> Mapping[str, Any]:
+                args = dict(arguments)
+                self.calls.append((name, args, timeout))
+                if args["action"] == "type":
+                    raise TimeoutError("ASYNC_BATCH_PRIVATE_EXCEPTION_SENTINEL")
+                return await self.delegate(name, args, timeout=timeout)
+
+        transport = AsyncFailOnTypeTransport()
+        adapter = AsyncOpenAIComputerAdapter(transport, app="TestApp", window_id=55)
+        await adapter.handle_call(
+            _openai_call("async-partial-initial-screenshot", {"type": "screenshot"})
+        )
+        with self.assertRaises(OpenAIComputerBatchError) as caught:
+            await adapter.handle_call(
+                _openai_call(
+                    "async-partial-batch",
+                    {"type": "click", "button": "left", "x": 1, "y": 1},
+                    {"type": "type", "text": "ASYNC_BATCH_PRIVATE_TEXT_SENTINEL"},
+                    {"type": "click", "button": "left", "x": 2, "y": 2},
+                )
+            )
+        error = caught.exception
+        self.assertEqual(error.action_index, 2)
+        self.assertEqual(error.action_count, 3)
+        self.assertEqual(error.completed_actions, 1)
+        self.assertTrue(error.outcome_unknown)
+        self.assertTrue(error.timed_out)
+        self.assertIn("action 2 of 3", str(error))
+        self.assertIn("1 earlier action(s) completed", str(error))
+        self.assertIn("UI effects remain unverified", str(error))
+        self.assertNotIn("ASYNC_BATCH_PRIVATE_EXCEPTION_SENTINEL", str(error))
+        self.assertNotIn("ASYNC_BATCH_PRIVATE_TEXT_SENTINEL", str(error))
+        self.assertIsNone(adapter._screenshot)
+        self.assertEqual([call[1]["action"] for call in transport.calls], ["screenshot", "click", "type"])
+        calls_after_failure = len(transport.calls)
+        with self.assertRaises(StaleScreenshotError):
+            await adapter.handle_call(
+                _openai_call(
+                    "async-partial-no-retry",
+                    {"type": "click", "button": "left", "x": 2, "y": 2},
+                )
+            )
+        self.assertEqual(len(transport.calls), calls_after_failure)
+
     async def test_openai_screenshot_and_click_keep_provider_shape_and_redact_timeline(self) -> None:
         image_marker = b"ASYNC_OPENAI_IMAGE_BYTES_SENTINEL"
         fake = FakeMCPTransport(image_marker=image_marker)
