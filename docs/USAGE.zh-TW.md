@@ -80,6 +80,8 @@ Chrome、Firefox 和 Safari 的網頁操作方式，請參閱[瀏覽器 DOM 控�
 
 若背景點擊需要明確指定另一條路徑，請先取得新的截圖，再於 `click` 或 `double_click` 傳入 `method: "sky_click"`。此路徑使用 `mac_computer_use` 自己的一次性截圖 ID，並透過 SkyLight 指向截圖中的確切 PID 和視窗；它不會查詢點擊位置的 AX 元素，也不會移動實體游標。必須使用 `background: true`、已知且未變更的前景 App，並具備輔助使用、事件傳送權限及所需的執行時 SPI。系統驗證程序和目前已啟用的 Secure Event Input 會在送出前拒絕操作；點擊後也會再次檢查 Secure Event Input。如果點擊本身啟用了該功能，點擊可能已經送出，結果會標為未知。此路徑不查詢控制項的 AX 密碼屬性，因此無法辨識所有第三方密碼欄位；欄位若沒有啟用 Secure Event Input，可能與一般控制項無法區分。請勿把螢幕座標點擊當成密碼欄位辨識。對於你已確認類型的控制項，這條視覺路徑仍可作為不依賴 AX 的操作方式。這與 `mac_mouse` 的 `method: "sky_click"` 是不同路徑，兩者的截圖 ID 不能互換。事件送出不代表 App 已處理；請先查看回傳的新畫面。
 
+截圖綁定的 `click` 和 `double_click` 可傳入 `modifiers`，內容為 `cmd`、`shift`、`alt`、`ctrl` 中不重複的項目。背景視窗編號路徑和可見桌面路徑都會在事件序列的每個 mouse-down 與 mouse-up 上套用相同旗標。其他動作不接受滑鼠修飾鍵。`method: "sky_click"` 不支援修飾鍵；若 `modifiers` 非空，會在送出前拒絕。原有的一次性截圖 ID 與事件僅代表已送出的證據規則不變。
+
 ```json
 {"app":"TextEdit","action":"click","screenshot_id":"mac_computer_use回傳的新ID","x":120,"y":80,"method":"sky_click","background":true}
 ```

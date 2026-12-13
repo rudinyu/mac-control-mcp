@@ -1473,7 +1473,7 @@ private final class MacControlServer: MCPServer {
                         "horizontal": ["type": "integer", "minimum": -scrollLimit, "maximum": scrollLimit, "description": "For scroll, positive values scroll left. Requires x and y."],
                         "text": ["type": "string", "maxLength": textLimit, "description": "For type: Unicode text entered with direct key events; the system clipboard is not changed."],
                         "key": ["type": "string", "description": "For key: a character on the active keyboard layout or a named key such as enter, return, tab, escape, backspace, delete, arrows, or F1-F20."],
-                        "modifiers": ["type": "array", "items": ["type": "string", "enum": keyModifiers], "uniqueItems": true, "description": "For key: zero or more cmd, shift, alt, and ctrl modifiers."],
+                        "modifiers": ["type": "array", "items": ["type": "string", "enum": keyModifiers], "uniqueItems": true, "description": "For click or double_click, applies the same cmd, shift, alt, or ctrl flags to mouse down and mouse up. Nonempty modifiers are unsupported with method=sky_click. For key, applies key modifiers. Other actions do not accept this field."],
                         "background": ["type": "boolean", "description": "Must match the screenshot's mode. Default true; background actions do not activate the app or move the hardware pointer. Set false explicitly on the screenshot call to opt into visible desktop input."],
                         "window_id": ["type": "integer", "minimum": 1, "maximum": 4294967295, "description": "Optional exact window ID from mac_window list or a prior candidate list; the same ID is pinned for every action."],
                         "full_resolution": ["type": "boolean", "description": "Capture native pixels instead of one image pixel per point. Must match the screenshot mode. Default false."],
@@ -1993,7 +1993,7 @@ private final class MacControlServer: MCPServer {
         case "wait_region":
             return ["app", "action", "screenshot_id", "background", "window_id", "full_resolution", "pid",
                     "region", "stable_for_ms", "timeout_ms", "require_change"]
-        case "click", "double_click": return common.union(["x", "y", "method"])
+        case "click", "double_click": return common.union(["x", "y", "method", "modifiers"])
         case "right_click", "move": return common.union(["x", "y"])
         case "drag": return common.union(["x", "y", "to_x", "to_y"])
         case "scroll": return common.union(["x", "y", "vertical", "horizontal"])
@@ -2499,14 +2499,15 @@ private final class MacControlServer: MCPServer {
 
     private func computerUseWindowedMouseEvent(_ type: CGEventType, point: ComputerUsePoint,
                                                surface: ComputerUseScreen.Surface,
-                                               clickCount: Int64, eventNumber: Int64) throws -> CGEvent {
+                                               clickCount: Int64, eventNumber: Int64,
+                                               modifierFlags: CGEventFlags = []) throws -> CGEvent {
         let windowNumber = Int(surface.windowID)
         let lowerLeftLocation = CGPoint(x: point.window.x, y: surface.frame.height - point.window.y)
         guard lowerLeftLocation.x.isFinite, lowerLeftLocation.y.isFinite,
               lowerLeftLocation.x >= 0, lowerLeftLocation.y >= 0,
               let source = CGEventSource(stateID: .combinedSessionState),
               let appKitEvent = NSEvent.mouseEvent(with: try computerUseNSEventType(type),
-                                                   location: lowerLeftLocation, modifierFlags: [],
+                                                   location: lowerLeftLocation, modifierFlags: appKitModifiers(modifierFlags),
                                                    timestamp: ProcessInfo.processInfo.systemUptime,
                                                    windowNumber: windowNumber, context: nil,
                                                    eventNumber: Int(eventNumber), clickCount: Int(clickCount),
@@ -2516,7 +2517,7 @@ private final class MacControlServer: MCPServer {
             throw ToolFailure("Could not create a mouse event bound to the exact captured window; no input was sent.", .unsupported)
         }
         event.setSource(source)
-        event.flags = []
+        event.flags = modifierFlags
         event.location = point.global
         event.setIntegerValueField(.mouseEventClickState, value: clickCount)
         event.setIntegerValueField(.mouseEventNumber, value: eventNumber)
@@ -2533,10 +2534,12 @@ private final class MacControlServer: MCPServer {
 
     private func computerUseMouseEvent(_ type: CGEventType, point: ComputerUsePoint,
                                        surface: ComputerUseScreen.Surface, button: CGMouseButton,
-                                       clickCount: Int64 = 1, eventNumber: Int64) throws -> CGEvent {
+                                       clickCount: Int64 = 1, eventNumber: Int64,
+                                       modifierFlags: CGEventFlags = []) throws -> CGEvent {
         if surface.background {
             return try computerUseWindowedMouseEvent(type, point: point, surface: surface,
-                                                     clickCount: clickCount, eventNumber: eventNumber)
+                                                     clickCount: clickCount, eventNumber: eventNumber,
+                                                     modifierFlags: modifierFlags)
         }
         guard let source = CGEventSource(stateID: .combinedSessionState),
               let event = CGEvent(mouseEventSource: source, mouseType: type,
@@ -2544,7 +2547,7 @@ private final class MacControlServer: MCPServer {
             throw ToolFailure("Could not create a mouse event for the captured window; no input was sent.", .internalError)
         }
         event.setSource(source)
-        event.flags = []
+        event.flags = modifierFlags
         event.location = point.global
         event.setIntegerValueField(.mouseEventClickState, value: clickCount)
         event.setIntegerValueField(.mouseEventNumber, value: eventNumber)
@@ -3126,6 +3129,19 @@ private final class MacControlServer: MCPServer {
                                    session: ComputerUseSession, skyLightClick: Bool,
                                    waitAfterMilliseconds: Int) throws -> [String: Any] {
         let surface = session.frame.surface
+        var mouseModifiers: [String] = []
+        if let rawModifiers = args["modifiers"] {
+            guard let names = rawModifiers as? [String] else {
+                throw ToolFailure("modifiers must be an array of modifier names; no input was sent.")
+            }
+            mouseModifiers = names
+        }
+        guard let mouseModifierFlags = ComputerUseMouseModifiers.flags(for: mouseModifiers) else {
+            throw ToolFailure("modifiers must contain unique names from cmd, shift, alt, ctrl; no input was sent.")
+        }
+        if skyLightClick && !mouseModifiers.isEmpty {
+            throw ToolFailure("method=sky_click does not support mouse modifiers; no input was sent.", .unsupported)
+        }
         if skyLightClick {
             let requestedBackground = try markupBoolean(args["background"], name: "background", defaultValue: true)
             let requestedFullResolution = try markupBoolean(args["full_resolution"],
@@ -3178,9 +3194,11 @@ private final class MacControlServer: MCPServer {
                 case "click":
                     groups = [ComputerUseEventGroup(events: [
                         try computerUseMouseEvent(.leftMouseDown, point: point, surface: surface,
-                                                  button: .left, eventNumber: number),
+                                                  button: .left, eventNumber: number,
+                                                  modifierFlags: mouseModifierFlags),
                         try computerUseMouseEvent(.leftMouseUp, point: point, surface: surface,
-                                                  button: .left, eventNumber: number)
+                                                  button: .left, eventNumber: number,
+                                                  modifierFlags: mouseModifierFlags)
                     ], points: [point.global], keyboard: false,
                        beginsMouseDown: false, endsMouseDown: false, releaseIfAborted: nil)]
                     clickContextPoints = [point.global]
@@ -3189,9 +3207,11 @@ private final class MacControlServer: MCPServer {
                         let clickNumber = clickState == 1 ? number : Int64(mouseEventNumberCounter.next())
                         groups.append(ComputerUseEventGroup(events: [
                             try computerUseMouseEvent(.leftMouseDown, point: point, surface: surface,
-                                                      button: .left, clickCount: clickState, eventNumber: clickNumber),
+                                                      button: .left, clickCount: clickState, eventNumber: clickNumber,
+                                                      modifierFlags: mouseModifierFlags),
                             try computerUseMouseEvent(.leftMouseUp, point: point, surface: surface,
-                                                      button: .left, clickCount: clickState, eventNumber: clickNumber)
+                                                      button: .left, clickCount: clickState, eventNumber: clickNumber,
+                                                      modifierFlags: mouseModifierFlags)
                         ], points: [point.global], keyboard: false,
                            beginsMouseDown: false, endsMouseDown: false, releaseIfAborted: nil))
                     }
@@ -3212,7 +3232,8 @@ private final class MacControlServer: MCPServer {
                     ], points: [point.global], keyboard: false,
                        beginsMouseDown: false, endsMouseDown: false, releaseIfAborted: nil)]
                 }
-                actionDetail = "\(action) at image pixel (\(point.image.x), \(point.image.y))"
+                let modifierDetail = mouseModifiers.isEmpty ? "" : " with modifiers \(mouseModifiers.joined(separator: "+"))"
+                actionDetail = "\(action) at image pixel (\(point.image.x), \(point.image.y))\(modifierDetail)"
             }
 
         case "drag":
