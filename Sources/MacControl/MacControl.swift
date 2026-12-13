@@ -1609,7 +1609,7 @@ private final class MacControlServer: MCPServer {
                         "keys": ["type": "array", "minItems": 2, "maxItems": 4,
                                  "items": ["type": "string"], "uniqueItems": true,
                                  "description": "For action=key only: 2–4 unique ordinary key names, in key-down order. Requires hold_ms and is mutually exclusive with key. Modifiers belong in the modifiers field. Names that alias the same physical key are rejected."],
-                        "modifiers": ["type": "array", "items": ["type": "string", "enum": keyModifiers], "uniqueItems": true, "description": "For click, double_click, or right_click, applies the same cmd, shift, alt, or ctrl flags to mouse down and mouse up. For drag, applies the same flags to mouse-down, every interpolated drag event, mouse-up, and best-effort abort release. Nonempty modifiers are unsupported with method=sky_click, which only supports click or double_click. For key, applies key modifiers; with hold_ms, presses the unique modifiers before one key or a 2–4 ordinary-key chord, then releases all held keys on success or abort. Other actions do not accept this field."],
+                        "modifiers": ["type": "array", "items": ["type": "string", "enum": keyModifiers], "uniqueItems": true, "description": "For click, double_click, or right_click, applies the same cmd, shift, alt, or ctrl flags to mouse down and mouse up. For drag, applies the same flags to mouse-down, every interpolated drag event, mouse-up, and best-effort abort release. For scroll, applies the same flags to the single event in background window-numbered and visible desktop routing. Nonempty modifiers are unsupported with method=sky_click, which only supports click or double_click. For key, applies key modifiers; with hold_ms, presses the unique modifiers before one key or a 2–4 ordinary-key chord, then releases all held keys on success or abort. Other actions do not accept this field."],
                         "hold_ms": ["type": "integer", "minimum": 1, "maximum": ComputerUseInputHold.maximumMilliseconds,
                                     "description": "Optional for action=click or action=key. Holds the left mouse button or key chord down for 1–1000 ms before release, revalidating cancellation, window identity, foreground and input safety at intervals no longer than 25 ms. For action=key, use either key for one ordinary key or keys for a unique 2–4 ordinary-key chord; keys requires hold_ms. Optional modifiers form a modifier chord: they are pressed first and released last. Every posted key and modifier is released on success and best-effort on abort. Omitted preserves immediate click/key behavior. Unsupported with method=sky_click."],
                         "background": ["type": "boolean", "description": "Must match the screenshot's mode. Default true; background actions do not activate the app or move the hardware pointer. Set false explicitly on the screenshot call to opt into visible desktop input."],
@@ -1969,6 +1969,12 @@ private final class MacControlServer: MCPServer {
         let appQuery = rawApp.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !appQuery.isEmpty else { throw ToolFailure("app must be a non-empty app name or bundle ID.") }
         let requestedPID = try computerUsePID(args["pid"])
+        if action == "scroll", let rawModifiers = args["modifiers"] {
+            guard let modifiers = rawModifiers as? [String],
+                  ComputerUseMouseModifiers.flags(for: modifiers) != nil else {
+                throw ToolFailure("scroll modifiers must be a unique list from cmd, shift, alt, ctrl; no scroll event was sent.")
+            }
+        }
         let background = try markupBoolean(args["background"], name: "background", defaultValue: true)
         let fullResolution = try markupBoolean(args["full_resolution"], name: "full_resolution", defaultValue: false)
         let requestedWindowID = try computerUseWindowID(args["window_id"])
@@ -2188,7 +2194,7 @@ private final class MacControlServer: MCPServer {
         case "right_click": return common.union(["x", "y", "modifiers"])
         case "move": return common.union(["x", "y"])
         case "drag": return common.union(["x", "y", "to_x", "to_y", "path", "modifiers"])
-        case "scroll": return common.union(["x", "y", "vertical", "horizontal"])
+        case "scroll": return common.union(["x", "y", "vertical", "horizontal", "modifiers"])
         case "type": return common.union(["text"])
         case "key": return common.union(["key", "keys", "modifiers", "hold_ms"])
         default: return common
@@ -2765,13 +2771,18 @@ private final class MacControlServer: MCPServer {
     }
 
     private func computerUseScrollEvent(vertical: Int, horizontal: Int, point: ComputerUsePoint,
-                                        surface: ComputerUseScreen.Surface) throws -> CGEvent {
+                                        surface: ComputerUseScreen.Surface,
+                                        modifiers: [String]) throws -> CGEvent {
+        guard let plan = ComputerUseMouseModifiers.scrollEventPlan(background: surface.background,
+                                                                    modifiers: modifiers) else {
+            throw ToolFailure("scroll modifiers must be a unique list from cmd, shift, alt, ctrl; no scroll event was sent.")
+        }
         guard let source = CGEventSource(stateID: .combinedSessionState),
               let canonical = CGEvent(scrollWheelEvent2Source: source, units: .line, wheelCount: 2,
                                   wheel1: Int32(vertical), wheel2: Int32(horizontal), wheel3: 0) else {
             throw ToolFailure("Could not create a scroll event; no input was sent.", .internalError)
         }
-        if surface.background {
+        if plan.route == .backgroundWindow {
             let event = try computerUseWindowedMouseEvent(.mouseMoved, point: point, surface: surface,
                                                           clickCount: 1,
                                                           eventNumber: Int64(mouseEventNumberCounter.next()))
@@ -2791,7 +2802,7 @@ private final class MacControlServer: MCPServer {
                 event.setIntegerValueField(field, value: canonical.getIntegerValueField(field))
             }
             event.setSource(source)
-            event.flags = []
+            event.flags = plan.modifierFlags
             event.location = point.global
             event.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(surface.pid))
             event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(surface.windowID))
@@ -2804,7 +2815,7 @@ private final class MacControlServer: MCPServer {
             return event
         }
         let event = canonical
-        event.flags = []
+        event.flags = plan.modifierFlags
         event.location = point.global
         return event
     }
@@ -3671,10 +3682,12 @@ private final class MacControlServer: MCPServer {
             }
             groups = [ComputerUseEventGroup(events: [
                 try computerUseScrollEvent(vertical: vertical, horizontal: horizontal,
-                                           point: point, surface: surface)
+                                           point: point, surface: surface,
+                                           modifiers: mouseModifiers)
             ], points: [point.global], keyboard: false,
                beginsHeldInput: false, endsHeldInput: false, releaseHeldInputIfAborted: nil)]
-            actionDetail = "scroll at image pixel (\(point.image.x), \(point.image.y))"
+            let modifierDetail = mouseModifiers.isEmpty ? "" : " with modifiers \(mouseModifiers.joined(separator: "+"))"
+            actionDetail = "scroll at image pixel (\(point.image.x), \(point.image.y))\(modifierDetail)"
 
         case "type":
             guard let text = args["text"] as? String, !text.isEmpty, text.count <= textLimit else {

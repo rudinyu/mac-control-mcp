@@ -5,6 +5,16 @@ struct ComputerUseMouseEventPlan: Equatable {
     let modifierFlags: CGEventFlags
 }
 
+enum ComputerUseScrollEventRoute: Equatable {
+    case backgroundWindow
+    case visibleDesktop
+}
+
+struct ComputerUseScrollEventPlan: Equatable {
+    let route: ComputerUseScrollEventRoute
+    let modifierFlags: CGEventFlags
+}
+
 enum ComputerUseMouseModifiers {
     static let supportedNames = ["cmd", "shift", "alt", "ctrl"]
 
@@ -31,5 +41,13 @@ enum ComputerUseMouseModifiers {
             ComputerUseMouseEventPlan(type: .rightMouseDown, modifierFlags: modifierFlags),
             ComputerUseMouseEventPlan(type: .rightMouseUp, modifierFlags: modifierFlags),
         ]
+    }
+
+    static func scrollEventPlan(background: Bool, modifiers: [String]) -> ComputerUseScrollEventPlan? {
+        guard let modifierFlags = flags(for: modifiers) else { return nil }
+        return ComputerUseScrollEventPlan(
+            route: background ? .backgroundWindow : .visibleDesktop,
+            modifierFlags: modifierFlags
+        )
     }
 }

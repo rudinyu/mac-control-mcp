@@ -36,6 +36,31 @@ struct ComputerUseMouseModifiersTests {
         precondition(unmodifiedRightClick.allSatisfy { $0.modifierFlags == [] },
                      "omitted right-click modifiers must preserve empty event flags")
 
+        let backgroundScroll = ComputerUseMouseModifiers.scrollEventPlan(
+            background: true, modifiers: ["cmd", "shift", "alt", "ctrl"]
+        )
+        precondition(backgroundScroll == ComputerUseScrollEventPlan(
+            route: .backgroundWindow,
+            modifierFlags: [.maskCommand, .maskShift, .maskAlternate, .maskControl]
+        ), "background window-numbered scroll must preserve all modifier flags")
+        let visibleScroll = ComputerUseMouseModifiers.scrollEventPlan(
+            background: false, modifiers: ["cmd", "shift", "alt", "ctrl"]
+        )
+        precondition(visibleScroll == ComputerUseScrollEventPlan(
+            route: .visibleDesktop,
+            modifierFlags: [.maskCommand, .maskShift, .maskAlternate, .maskControl]
+        ), "visible desktop scroll must preserve the same modifier flags")
+        precondition(ComputerUseMouseModifiers.scrollEventPlan(background: true, modifiers: []) ==
+                     ComputerUseScrollEventPlan(route: .backgroundWindow, modifierFlags: []),
+                     "unmodified background scroll must preserve empty flags")
+        precondition(ComputerUseMouseModifiers.scrollEventPlan(background: false, modifiers: []) ==
+                     ComputerUseScrollEventPlan(route: .visibleDesktop, modifierFlags: []),
+                     "unmodified visible scroll must preserve empty flags")
+        precondition(ComputerUseMouseModifiers.scrollEventPlan(background: true, modifiers: ["shift", "shift"]) == nil,
+                     "scroll plan must reject duplicate modifiers")
+        precondition(ComputerUseMouseModifiers.scrollEventPlan(background: false, modifiers: ["capslock"]) == nil,
+                     "scroll plan must reject unknown modifiers")
+
         print("Computer-use mouse modifier flag tests passed")
     }
 }
