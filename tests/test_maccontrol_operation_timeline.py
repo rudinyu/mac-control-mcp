@@ -142,6 +142,34 @@ class OperationTimelineTests(unittest.TestCase):
                 state="transport_returned",
             )
 
+    def test_browser_navigation_event_uses_only_the_fixed_navigate_enum(self) -> None:
+        timeline = OperationTimeline()
+        event = timeline.record_browser_call(
+            call_kind="action",
+            step_kind="navigate",
+            action="navigate",
+            duration_ms=1,
+            state="transport_returned",
+        )
+        self.assertEqual(event.operation_path, "browser_dom")
+        self.assertEqual(event.as_dict()["action"], "navigate")
+        self.assertEqual(OperationTimeline.from_json(timeline.to_json()).to_json(), timeline.to_json())
+
+        for call_kind, step_kind, action in (
+            ("snapshot", "navigate", "navigate"),
+            ("action", "navigate", "click"),
+            ("action", "action", "navigate"),
+        ):
+            with self.subTest(call_kind=call_kind, step_kind=step_kind, action=action):
+                with self.assertRaises(ValueError):
+                    timeline.record_browser_call(
+                        call_kind=call_kind,
+                        step_kind=step_kind,
+                        action=action,
+                        duration_ms=1,
+                        state="transport_returned",
+                    )
+
     def test_native_mcp_events_use_only_the_fixed_direct_tool_allowlist(self) -> None:
         timeline = OperationTimeline()
         for index, tool_name in enumerate(sorted(NATIVE_MCP_OPERATIONS)):

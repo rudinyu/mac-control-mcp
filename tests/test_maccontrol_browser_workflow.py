@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 from pathlib import Path
 from typing import Any, Mapping
+from urllib.parse import urlsplit, urlunsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -26,6 +27,39 @@ from clients.maccontrol_browser_workflow import (
     WorkflowStep,
 )
 from clients.maccontrol_operation_timeline import MAX_EVENTS, OperationTimeline
+
+
+_NAVIGATION_URL_SECRET = (
+    "https://nav.example.test/path/NAVIGATION_PATH_SECRET?NAVIGATION_QUERY_SECRET=1"
+    "#NAVIGATION_FRAGMENT_SECRET"
+)
+
+
+def _navigation_response(
+    url: str = _NAVIGATION_URL_SECRET,
+    *,
+    browser: str = "chrome",
+    tab_id: int = 17,
+    **overrides: Any,
+) -> dict[str, Any]:
+    parsed_url = urlsplit(url)
+    redacted_url = urlunsplit((parsed_url.scheme, parsed_url.netloc, parsed_url.path, "", ""))
+    evidence: dict[str, Any] = {
+        "browser": browser,
+        "source": "synthetic",
+        "connected": True,
+        "busy": False,
+        "owner_active": False,
+        "tab_id": tab_id,
+        "url": redacted_url,
+        "delivered": True,
+        "outcome_unknown": False,
+        "verified": False,
+        "user_action_required": False,
+        "message": "SYNTHETIC_NAVIGATION_RESPONSE_SECRET",
+    }
+    evidence.update(overrides)
+    return {"isError": False, "structuredContent": evidence, "content": []}
 
 
 class FakeClock:
@@ -58,6 +92,10 @@ class FakeBrowserMCP:
         self.visible = True
         self.action_result: dict[str, Any] | None = None
         self.raise_action: BaseException | None = None
+        self.navigation_result: dict[str, Any] | None = None
+        self.navigation_is_error = False
+        self.raise_navigation: BaseException | None = None
+        self.navigation_calls: list[dict[str, Any]] = []
         self.clock: FakeClock | None = None
         self.advance_on_action_seconds = 0.0
         self.target_role = "textbox"
@@ -124,6 +162,20 @@ class FakeBrowserMCP:
                             evidence[field] = page[field]
             evidence.update(self.extra_snapshot_evidence)
             return {"isError": False, "structuredContent": evidence, "content": []}
+        if tool == "mac_browser_navigate":
+            self.navigation_calls.append(arguments)
+            if self.raise_navigation is not None:
+                error, self.raise_navigation = self.raise_navigation, None
+                raise error
+            if self.navigation_result is not None:
+                return {
+                    "isError": self.navigation_is_error,
+                    "structuredContent": dict(self.navigation_result),
+                    "content": [],
+                }
+            return _navigation_response(
+                arguments["url"], browser=arguments["browser"], tab_id=arguments["tab_id"]
+            )
         if tool != "mac_browser_action":
             raise AssertionError(f"unexpected tool: {tool}")
 
@@ -207,9 +259,15 @@ def _visible_reader_pages(cursor: str) -> dict[str | None, Mapping[str, Any]]:
 
 
 class BrowserWorkflowTests(unittest.TestCase):
-    def make_runner(self, fake: FakeBrowserMCP, clock: FakeClock | None = None) -> BrowserWorkflowRunner:
+    def make_runner(
+        self,
+        fake: FakeBrowserMCP,
+        clock: FakeClock | None = None,
+        *,
+        timeline: OperationTimeline | None = None,
+    ) -> BrowserWorkflowRunner:
         clock = clock or FakeClock()
-        return BrowserWorkflowRunner(fake, clock=clock, sleep=clock.sleep)
+        return BrowserWorkflowRunner(fake, clock=clock, sleep=clock.sleep, timeline=timeline)
 
     def test_synthetic_form_locate_fill_wait_readback_uses_fresh_refs_and_redacts(self) -> None:
         fake = FakeBrowserMCP()
@@ -625,6 +683,209 @@ class BrowserWorkflowTests(unittest.TestCase):
         self.assertEqual(len(timeline), MAX_EVENTS)
 
 
+    def test_navigation_is_one_unverified_dispatch_then_fresh_read(self) -> None:
+        fake = FakeBrowserMCP()
+        timeline = OperationTimeline()
+        runner = self.make_runner(fake, timeline=timeline)
+        runner.register(BrowserWorkflow(
+            "navigation_flow",
+            "firefox",
+            41,
+            (
+                WorkflowStep.navigate_to("navigate", _NAVIGATION_URL_SECRET),
+                WorkflowStep.locate("verify_page", role="textbox", label="Search"),
+            ),
+        ))
+
+        result = runner.run("navigation_flow")
+
+        self.assertEqual(result.state, "completed")
+        self.assertEqual([step.state for step in result.steps], ["dispatched_unverified", "observed"])
+        self.assertIs(result.steps[0].delivered, True)
+        self.assertIs(result.steps[0].verified, False)
+        self.assertEqual(len(fake.navigation_calls), 1)
+        self.assertEqual(fake.navigation_calls[0], {
+            "browser": "firefox", "tab_id": 41, "url": _NAVIGATION_URL_SECRET,
+        })
+        self.assertEqual([name for name, _, _ in fake.calls], [
+            "mac_browser_navigate", "mac_browser_snapshot",
+        ])
+        self.assertEqual(fake.action_calls, [])
+        events = tuple(timeline.replay())
+        self.assertEqual([(event.call_kind, event.step_kind, event.action) for event in events], [
+            ("action", "navigate", "navigate"), ("snapshot", "locate", None),
+        ])
+        exported = timeline.to_json()
+        report = json.dumps(result.as_dict(), sort_keys=True)
+        for sentinel in (
+            "NAVIGATION_PATH_SECRET", "NAVIGATION_QUERY_SECRET", "NAVIGATION_FRAGMENT_SECRET",
+            "SYNTHETIC_NAVIGATION_RESPONSE_SECRET", "https://nav.example.test",
+        ):
+            self.assertNotIn(sentinel, exported)
+            self.assertNotIn(sentinel, report)
+
+    def test_navigation_authorization_refusal_stops_without_next_step(self) -> None:
+        fake = FakeBrowserMCP()
+        fake.navigation_result = _navigation_response(
+            delivered=False, user_action_required=True,
+        )["structuredContent"]
+        runner = self.make_runner(fake)
+        runner.register(BrowserWorkflow(
+            "navigation_refusal", "chrome", 17,
+            (
+                WorkflowStep.navigate_to("navigate", _NAVIGATION_URL_SECRET),
+                WorkflowStep.locate("must_not_run", role="textbox", label="Search"),
+            ),
+        ))
+
+        result = runner.run("navigation_refusal")
+
+        self.assertEqual(result.stop_reason, "user_action_required")
+        self.assertEqual(result.steps[0].state, "user_action_required")
+        self.assertIs(result.steps[0].delivered, False)
+        self.assertIs(result.steps[0].verified, False)
+        self.assertEqual(len(fake.navigation_calls), 1)
+        self.assertEqual(fake.snapshot_count, 0)
+        self.assertEqual([name for name, _, _ in fake.calls], ["mac_browser_navigate"])
+
+    def test_full_timeline_does_not_suppress_navigation_dispatch(self) -> None:
+        fake = FakeBrowserMCP()
+        timeline = OperationTimeline()
+        for _ in range(MAX_EVENTS):
+            timeline.record_browser_call(
+                call_kind="snapshot",
+                step_kind="locate",
+                duration_ms=0,
+                state="transport_returned",
+            )
+        runner = self.make_runner(fake, timeline=timeline)
+        runner.register(BrowserWorkflow(
+            "navigation_timeline_full", "chrome", 17,
+            (WorkflowStep.navigate_to("navigate", _NAVIGATION_URL_SECRET),),
+        ))
+
+        result = runner.run("navigation_timeline_full")
+
+        self.assertEqual(result.state, "completed")
+        self.assertEqual(result.steps[0].state, "dispatched_unverified")
+        self.assertEqual(len(fake.navigation_calls), 1)
+        self.assertEqual([name for name, _, _ in fake.calls], ["mac_browser_navigate"])
+        self.assertEqual(len(timeline), MAX_EVENTS)
+
+    def test_navigation_explicit_not_delivered_stops_without_retry(self) -> None:
+        fake = FakeBrowserMCP()
+        fake.navigation_result = _navigation_response(
+            delivered=False, user_action_required=False,
+        )["structuredContent"]
+        runner = self.make_runner(fake)
+        runner.register(BrowserWorkflow(
+            "navigation_not_delivered", "chrome", 17,
+            (
+                WorkflowStep.navigate_to("navigate", _NAVIGATION_URL_SECRET),
+                WorkflowStep.locate("must_not_run", role="textbox", label="Search"),
+            ),
+        ))
+
+        result = runner.run("navigation_not_delivered")
+
+        self.assertEqual(result.stop_reason, "not_delivered")
+        self.assertEqual(result.steps[0].state, "not_delivered")
+        self.assertIs(result.steps[0].delivered, False)
+        self.assertEqual(len(fake.navigation_calls), 1)
+        self.assertEqual(fake.snapshot_count, 0)
+
+    def test_navigation_timeout_unknown_and_invalid_responses_never_retry(self) -> None:
+        missing_url = _navigation_response()["structuredContent"]
+        missing_url.pop("url")
+        unredacted_url = _navigation_response()["structuredContent"]
+        unredacted_url["url"] = _NAVIGATION_URL_SECRET
+        scenarios: dict[str, tuple[dict[str, Any] | None, BaseException | None, bool, str | None]] = {
+            "timeout": (None, TimeoutError("NAVIGATION_TIMEOUT_SECRET"), False, "timeout"),
+            "unknown": (
+                _navigation_response(delivered=None, outcome_unknown=True)["structuredContent"],
+                None, False, None,
+            ),
+            "browser_mismatch": (
+                _navigation_response(browser="safari")["structuredContent"], None, False, None,
+            ),
+            "tab_mismatch": (
+                _navigation_response(tab_id=18)["structuredContent"], None, False, None,
+            ),
+            "url_mismatch": (
+                _navigation_response("https://elsewhere.example.test/path")["structuredContent"],
+                None, False, None,
+            ),
+            "invalid_busy": (
+                _navigation_response(busy="not a boolean")["structuredContent"], None, False, None,
+            ),
+            "invalid_verified": (
+                _navigation_response(verified=True)["structuredContent"], None, False, None,
+            ),
+            "missing_url": (missing_url, None, False, None),
+            "unredacted_url": (unredacted_url, None, False, None),
+            "is_error": (
+                _navigation_response()["structuredContent"], None, True, None,
+            ),
+        }
+        for name, (response, error, is_error, failure_kind) in scenarios.items():
+            with self.subTest(scenario=name):
+                fake = FakeBrowserMCP()
+                fake.navigation_result = response
+                fake.raise_navigation = error
+                fake.navigation_is_error = is_error
+                timeline = OperationTimeline()
+                runner = self.make_runner(fake, timeline=timeline)
+                runner.register(BrowserWorkflow(
+                    f"navigation_{name}", "chrome", 17,
+                    (
+                        WorkflowStep.navigate_to("navigate", _NAVIGATION_URL_SECRET),
+                        WorkflowStep.locate("must_not_run", role="textbox", label="Search"),
+                    ),
+                ))
+
+                result = runner.run(f"navigation_{name}")
+
+                self.assertEqual(result.stop_reason, "outcome_unknown")
+                self.assertEqual(result.steps[0].state, "outcome_unknown")
+                self.assertIsNone(result.steps[0].delivered)
+                self.assertIsNone(result.steps[0].verified)
+                self.assertEqual(len(fake.navigation_calls), 1)
+                self.assertEqual([call[0] for call in fake.calls], ["mac_browser_navigate"])
+                event = next(timeline.replay())
+                self.assertEqual(event.action, "navigate")
+                self.assertEqual(event.state, "transport_raised" if error else "transport_returned")
+                self.assertEqual(event.failure_kind, failure_kind)
+                for sentinel in (
+                    "NAVIGATION_PATH_SECRET", "NAVIGATION_QUERY_SECRET", "NAVIGATION_TIMEOUT_SECRET",
+                ):
+                    self.assertNotIn(sentinel, timeline.to_json())
+
+    def test_navigation_urls_are_validated_before_transport_without_echo(self) -> None:
+        invalid_urls = (
+            "relative/path/NAVIGATION_INVALID_SENTINEL",
+            "file:///tmp/NAVIGATION_INVALID_SENTINEL",
+            "https:///path/NAVIGATION_INVALID_SENTINEL",
+            "https://user:pass@example.test/NAVIGATION_INVALID_SENTINEL",
+            "https://example.test/has space/NAVIGATION_INVALID_SENTINEL",
+            "https://example.test/bad\nNAVIGATION_INVALID_SENTINEL",
+            "https://example.test:99999/NAVIGATION_INVALID_SENTINEL",
+            "https://example.test:/NAVIGATION_INVALID_SENTINEL",
+            "https://example.test/" + "x" * 4_100,
+            "https://example.test/\ud800",
+        )
+        for url in invalid_urls:
+            with self.subTest(url_length=len(url)):
+                fake = FakeBrowserMCP()
+                runner = self.make_runner(fake)
+                with self.assertRaises(WorkflowDefinitionError) as caught:
+                    runner.register(BrowserWorkflow(
+                        "invalid_navigation", "chrome", 17,
+                        (WorkflowStep.navigate_to("navigate", url),),
+                    ))
+                self.assertNotIn("NAVIGATION_INVALID_SENTINEL", str(caught.exception))
+                self.assertEqual(fake.calls, [])
+
+
 class BrowserWorkflowSerializationTests(unittest.TestCase):
     @staticmethod
     def workflow() -> BrowserWorkflow:
@@ -813,6 +1074,33 @@ class BrowserWorkflowSerializationTests(unittest.TestCase):
             workflow.to_json(include_sensitive_text=True)
 
         self.assertNotIn("EXPORT_SECRET", str(caught.exception))
+
+    def test_navigation_url_serialization_requires_opt_in_and_rebinds_tab(self) -> None:
+        workflow = BrowserWorkflow(
+            "json_navigation", "chrome", 23,
+            (WorkflowStep.navigate_to("navigate", _NAVIGATION_URL_SECRET),),
+        )
+        with self.assertRaises(WorkflowDefinitionError) as caught:
+            workflow.to_json()
+        self.assertNotIn("NAVIGATION_PATH_SECRET", str(caught.exception))
+        self.assertNotIn("NAVIGATION_QUERY_SECRET", str(caught.exception))
+
+        encoded = workflow.to_json(include_sensitive_text=True)
+        payload = json.loads(encoded)
+        self.assertEqual(payload["version"], 1)
+        self.assertNotIn("tab_id", payload)
+        self.assertEqual(payload["steps"][0]["kind"], "navigate")
+        self.assertEqual(payload["steps"][0]["url"], _NAVIGATION_URL_SECRET)
+        restored = BrowserWorkflow.from_json(encoded, tab_id=98)
+        self.assertEqual(restored.tab_id, 98)
+        self.assertEqual(restored.steps, workflow.steps)
+        self.assertEqual(restored.to_json(include_sensitive_text=True), encoded)
+
+        invalid_payload = json.loads(encoded)
+        invalid_payload["steps"][0]["url"] = "https://example.test:99999/NAVIGATION_INVALID_SENTINEL"
+        with self.assertRaises(WorkflowDefinitionError) as invalid:
+            BrowserWorkflow.from_json(self.encode_payload(invalid_payload), tab_id=98)
+        self.assertNotIn("NAVIGATION_INVALID_SENTINEL", str(invalid.exception))
 
     @staticmethod
     def _content_step(kind: str) -> WorkflowStep:
@@ -1725,6 +2013,138 @@ class AsyncBrowserWorkflowTests(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(len(action_snapshots), 1)
         self.assertNotIn("content_cursor", action_snapshots[0])
+
+    async def test_navigation_is_one_unverified_dispatch_then_async_readback(self) -> None:
+        fake = FakeBrowserMCP()
+        fake.content_pages = {
+            None: {
+                "content": [{"type": "paragraph", "text": "AFTER_NAVIGATION_VISIBLE_SECRET"}],
+                "content_truncated": False,
+            },
+        }
+        timeline = OperationTimeline()
+        runner, transport, _ = self.make_runner(fake, timeline=timeline)
+        runner.register(BrowserWorkflow(
+            "async_navigation_flow", "safari", 52,
+            (
+                WorkflowStep.navigate_to("navigate", _NAVIGATION_URL_SECRET),
+                WorkflowStep.readback_text("readback", expected_text="AFTER_NAVIGATION_VISIBLE_SECRET"),
+            ),
+        ))
+
+        result = await runner.run("async_navigation_flow")
+
+        self.assertEqual(result.state, "completed")
+        self.assertEqual([step.state for step in result.steps], ["dispatched_unverified", "verified"])
+        self.assertIs(result.steps[0].verified, False)
+        self.assertEqual(len(fake.navigation_calls), 1)
+        self.assertEqual(fake.navigation_calls[0], {
+            "browser": "safari", "tab_id": 52, "url": _NAVIGATION_URL_SECRET,
+        })
+        self.assertEqual([name for name, _, _ in transport.calls], [
+            "mac_browser_navigate", "mac_browser_snapshot",
+        ])
+        self.assertTrue(transport.calls[1][1]["include_content"])
+        events = tuple(timeline.replay())
+        self.assertEqual([(event.call_kind, event.step_kind, event.action) for event in events], [
+            ("action", "navigate", "navigate"), ("snapshot", "readback", None),
+        ])
+        for sentinel in (
+            "NAVIGATION_PATH_SECRET", "NAVIGATION_QUERY_SECRET", "NAVIGATION_FRAGMENT_SECRET",
+            "AFTER_NAVIGATION_VISIBLE_SECRET", "SYNTHETIC_NAVIGATION_RESPONSE_SECRET",
+        ):
+            self.assertNotIn(sentinel, timeline.to_json())
+            self.assertNotIn(sentinel, json.dumps(result.as_dict(), sort_keys=True))
+
+    async def test_navigation_refusal_unknown_and_timeout_stop_without_retry(self) -> None:
+        scenarios: dict[str, tuple[dict[str, Any] | None, BaseException | None, str]] = {
+            "refusal": (
+                _navigation_response(delivered=False, user_action_required=True)["structuredContent"],
+                None, "user_action_required",
+            ),
+            "unknown": (
+                _navigation_response(delivered=None, outcome_unknown=True)["structuredContent"],
+                None, "outcome_unknown",
+            ),
+            "timeout": (None, TimeoutError("ASYNC_NAVIGATION_TIMEOUT_SECRET"), "outcome_unknown"),
+            "tab_mismatch": (
+                _navigation_response(tab_id=18)["structuredContent"], None, "outcome_unknown",
+            ),
+        }
+        for name, (response, error, expected_reason) in scenarios.items():
+            with self.subTest(scenario=name):
+                fake = FakeBrowserMCP()
+                fake.navigation_result = response
+                fake.raise_navigation = error
+                timeline = OperationTimeline()
+                runner, transport, _ = self.make_runner(fake, timeline=timeline)
+                runner.register(BrowserWorkflow(
+                    f"async_navigation_{name}", "chrome", 17,
+                    (
+                        WorkflowStep.navigate_to("navigate", _NAVIGATION_URL_SECRET),
+                        WorkflowStep.locate("must_not_run", role="textbox", label="Search"),
+                    ),
+                ))
+
+                result = await runner.run(f"async_navigation_{name}")
+
+                self.assertEqual(result.stop_reason, expected_reason)
+                self.assertEqual(result.steps[0].state, expected_reason)
+                self.assertEqual(len(fake.navigation_calls), 1)
+                self.assertEqual([call[0] for call in transport.calls], ["mac_browser_navigate"])
+                self.assertEqual(fake.snapshot_count, 0)
+                event = next(timeline.replay())
+                self.assertEqual(event.action, "navigate")
+                if error is not None:
+                    self.assertEqual(event.failure_kind, "timeout")
+                else:
+                    self.assertIsNone(event.failure_kind)
+                self.assertNotIn("ASYNC_NAVIGATION_TIMEOUT_SECRET", timeline.to_json())
+                self.assertNotIn("NAVIGATION_QUERY_SECRET", timeline.to_json())
+
+    async def test_task_cancellation_during_navigation_propagates_and_stops(self) -> None:
+        timeline = OperationTimeline()
+        started = asyncio.Event()
+        cancellations: list[asyncio.CancelledError] = []
+        calls: list[tuple[str, dict[str, Any], float]] = []
+
+        class PausingNavigationTransport:
+            async def __call__(
+                self, name: str, arguments: Mapping[str, Any], *, timeout: float
+            ) -> Mapping[str, Any]:
+                copied = dict(arguments)
+                calls.append((name, copied, timeout))
+                started.set()
+                try:
+                    await asyncio.Future()
+                except asyncio.CancelledError as error:
+                    cancellations.append(error)
+                    raise
+
+        runner = AsyncBrowserWorkflowRunner(PausingNavigationTransport(), timeline=timeline)
+        runner.register(BrowserWorkflow(
+            "async_navigation_cancel", "chrome", 17,
+            (
+                WorkflowStep.navigate_to("navigate", _NAVIGATION_URL_SECRET),
+                WorkflowStep.locate("must_not_run", role="textbox", label="Search"),
+            ),
+        ))
+        task = asyncio.create_task(runner.run("async_navigation_cancel"))
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+        task.cancel("ASYNC_NAVIGATION_CANCEL_SENTINEL")
+
+        with self.assertRaises(asyncio.CancelledError) as caught:
+            await task
+
+        self.assertTrue(task.cancelled())
+        self.assertIs(caught.exception, cancellations[0])
+        self.assertEqual([name for name, _, _ in calls], ["mac_browser_navigate"])
+        event = next(timeline.replay())
+        self.assertEqual((event.step_kind, event.action, event.state, event.failure_kind),
+                         ("navigate", "navigate", "transport_raised", "interrupted"))
+        exported = timeline.to_json()
+        self.assertNotIn("NAVIGATION_QUERY_SECRET", exported)
+        self.assertNotIn("ASYNC_NAVIGATION_CANCEL_SENTINEL", exported)
 
 
 class AsyncBrowserVisibleContentReaderTests(unittest.IsolatedAsyncioTestCase):
