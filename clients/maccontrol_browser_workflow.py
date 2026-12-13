@@ -7,9 +7,10 @@ browser connection, credential, or persistent workflow state.
 
 from __future__ import annotations
 
+import asyncio
 import re
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -38,6 +39,18 @@ class ToolsCallTransport(Protocol):
     """Synchronous caller-owned transport for one tool call in an existing MCP session."""
 
     def __call__(
+        self,
+        name: str,
+        arguments: Mapping[str, Any],
+        *,
+        timeout: float,
+    ) -> Mapping[str, Any]: ...
+
+
+class AsyncToolsCallTransport(Protocol):
+    """Asynchronous caller-owned transport for one existing MCP session."""
+
+    async def __call__(
         self,
         name: str,
         arguments: Mapping[str, Any],
@@ -689,3 +702,358 @@ class _RunnerStop(Exception):
         self.reason = reason
         self.step_state = step_state
         super().__init__(reason)
+
+
+class AsyncBrowserWorkflowRunner(BrowserWorkflowRunner):
+    """Async runner for the same registered workflows and caller-owned MCP session."""
+
+    def __init__(
+        self,
+        transport: AsyncToolsCallTransport,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        timeline: OperationTimeline | None = None,
+    ) -> None:
+        if not callable(transport):
+            raise TypeError("transport must be a callable bound to one initialized MCP session")
+        if timeline is not None and type(timeline) is not OperationTimeline:
+            raise TypeError("timeline must be an OperationTimeline or None")
+        self._transport = transport
+        self._clock = clock
+        self._sleep = sleep
+        self._timeline = timeline
+        self._workflows: dict[str, BrowserWorkflow] = {}
+
+    async def run(
+        self,
+        name: str,
+        *,
+        timeout_ms: int = 30_000,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> WorkflowResult:
+        if type(timeout_ms) is not int or not 1 <= timeout_ms <= _MAX_TOTAL_TIMEOUT_MS:
+            raise ValueError(f"timeout_ms must be between 1 and {_MAX_TOTAL_TIMEOUT_MS}")
+        if not isinstance(name, str):
+            raise KeyError("workflow is not registered")
+        try:
+            workflow = self._workflows[name]
+        except KeyError:
+            raise KeyError("workflow is not registered") from None
+
+        records = [StepEvidence(step_id=step.step_id) for step in workflow.steps]
+        deadline = self._clock() + timeout_ms / 1000
+        last_confirmed: str | None = None
+        stop_reason: str | None = None
+
+        for index, step in enumerate(workflow.steps):
+            record = records[index]
+            if self._is_cancelled(cancelled):
+                record.state = "cancelled"
+                stop_reason = "cancelled"
+                break
+            step_deadline = min(deadline, self._clock() + step.timeout_ms / 1000)
+            if self._remaining(step_deadline) <= 0:
+                record.state = "timed_out"
+                stop_reason = "timeout"
+                break
+
+            if step.kind == "locate":
+                try:
+                    snapshot = await self._snapshot(
+                        workflow,
+                        step_deadline,
+                        include_content=False,
+                        cancelled=cancelled,
+                        step_kind=step.kind,
+                    )
+                except _RunnerStop as stop:
+                    record.state = stop.step_state
+                    stop_reason = stop.reason
+                    break
+                count = self._match_count(snapshot["items"], step.locator)
+                record.match_count = count
+                if count == 1:
+                    record.state = "observed"
+                    last_confirmed = step.step_id
+                else:
+                    record.state = "ambiguous" if count > 1 else "not_found"
+                    stop_reason = record.state
+                    break
+                continue
+
+            if step.kind == "action":
+                # Refresh the ref immediately before every mutation.
+                try:
+                    snapshot = await self._snapshot(
+                        workflow,
+                        step_deadline,
+                        include_content=False,
+                        cancelled=cancelled,
+                        step_kind=step.kind,
+                        action=step.action,
+                    )
+                except _RunnerStop as stop:
+                    record.state = stop.step_state
+                    stop_reason = stop.reason
+                    break
+                matches = self._matching_items(snapshot["items"], step.locator)
+                record.match_count = len(matches)
+                if len(matches) != 1:
+                    record.state = "ambiguous" if len(matches) > 1 else "not_found"
+                    stop_reason = record.state
+                    break
+                target_ref = matches[0].get("ref")
+                if not self._valid_ref(target_ref):
+                    record.state = "invalid_snapshot"
+                    stop_reason = "invalid_snapshot"
+                    break
+                if self._is_cancelled(cancelled):
+                    record.state = "cancelled"
+                    stop_reason = "cancelled"
+                    break
+                remaining = self._remaining(step_deadline)
+                if remaining <= 0:
+                    record.state = "timed_out"
+                    stop_reason = "timeout"
+                    break
+                arguments: dict[str, Any] = {
+                    "browser": workflow.browser,
+                    "tab_id": workflow.tab_id,
+                    "ref": target_ref,
+                    "action": step.action,
+                }
+                if step.text is not None:
+                    arguments["text"] = step.text
+                try:
+                    response = await self._call_tool(
+                        _ACTION_TOOL,
+                        arguments,
+                        timeout=min(_MAX_CALL_TIMEOUT_SECONDS, remaining),
+                        step_kind=step.kind,
+                        action=step.action,
+                    )
+                except Exception:
+                    # The action may have been applied even though its reply was lost.
+                    record.state = "outcome_unknown"
+                    record.delivered = None
+                    record.verified = None
+                    stop_reason = "outcome_unknown"
+                    break
+                parsed = self._parse_action(response, workflow, step)
+                if parsed is None:
+                    record.state = "outcome_unknown"
+                    record.delivered = None
+                    record.verified = None
+                    stop_reason = "outcome_unknown"
+                    break
+                delivered, verified, outcome_unknown, stale = parsed
+                record.delivered = delivered
+                record.verified = verified
+                if outcome_unknown or delivered is None:
+                    record.state = "outcome_unknown"
+                    stop_reason = "outcome_unknown"
+                    break
+                if not delivered:
+                    record.state = "stale_ref" if stale else "not_delivered"
+                    stop_reason = record.state
+                    break
+                if verified:
+                    record.state = "verified"
+                    last_confirmed = step.step_id
+                else:
+                    record.state = "dispatched_unverified"
+                if self._remaining(step_deadline) <= 0:
+                    stop_reason = "timeout"
+                    break
+                if self._is_cancelled(cancelled):
+                    stop_reason = "cancelled"
+                    break
+                continue
+
+            if step.kind == "wait_visible_text":
+                observed = False
+                while self._remaining(step_deadline) > 0:
+                    if self._is_cancelled(cancelled):
+                        record.state = "cancelled"
+                        stop_reason = "cancelled"
+                        break
+                    try:
+                        snapshot = await self._snapshot(
+                            workflow,
+                            step_deadline,
+                            include_content=True,
+                            cancelled=cancelled,
+                            step_kind=step.kind,
+                        )
+                    except _RunnerStop as stop:
+                        record.state = stop.step_state
+                        stop_reason = stop.reason
+                        break
+                    observed = self._contains_text(snapshot.get("content"), step.expected_text or "")
+                    if observed:
+                        record.state = "observed"
+                        record.observed = True
+                        last_confirmed = step.step_id
+                        break
+                    remaining = self._remaining(step_deadline)
+                    if remaining > 0:
+                        await self._sleep(min(step.poll_interval_ms / 1000, remaining))
+                if stop_reason is not None:
+                    break
+                if not observed:
+                    record.state = "condition_timeout"
+                    record.observed = False
+                    stop_reason = "condition_timeout"
+                    break
+                continue
+
+            if step.kind == "readback":
+                try:
+                    snapshot = await self._snapshot(
+                        workflow,
+                        step_deadline,
+                        include_content=True,
+                        cancelled=cancelled,
+                        step_kind=step.kind,
+                    )
+                except _RunnerStop as stop:
+                    record.state = stop.step_state
+                    stop_reason = stop.reason
+                    break
+                observed = self._contains_text(snapshot.get("content"), step.expected_text or "")
+                record.observed = observed
+                if observed:
+                    record.state = "verified"
+                    last_confirmed = step.step_id
+                else:
+                    record.state = "readback_mismatch"
+                    stop_reason = "readback_mismatch"
+                    break
+
+        state = "completed" if stop_reason is None else "stopped"
+        return WorkflowResult(
+            workflow=workflow.name,
+            state=state,
+            stop_reason=stop_reason,
+            last_confirmed_step_id=last_confirmed,
+            steps=tuple(records),
+        )
+
+    async def _snapshot(
+        self,
+        workflow: BrowserWorkflow,
+        deadline: float,
+        *,
+        include_content: bool,
+        cancelled: Callable[[], bool] | None,
+        step_kind: str,
+        action: str | None = None,
+    ) -> Mapping[str, Any]:
+        if self._is_cancelled(cancelled):
+            raise _RunnerStop("cancelled", "cancelled")
+        remaining = self._remaining(deadline)
+        if remaining <= 0:
+            raise _RunnerStop("timeout", "timed_out")
+        arguments: dict[str, Any] = {
+            "browser": workflow.browser,
+            "tab_id": workflow.tab_id,
+            "max_items": 100,
+        }
+        if include_content:
+            arguments["include_content"] = True
+        try:
+            response = await self._call_tool(
+                _SNAPSHOT_TOOL,
+                arguments,
+                timeout=min(_MAX_CALL_TIMEOUT_SECONDS, remaining),
+                step_kind=step_kind,
+                action=action,
+            )
+        except TimeoutError:
+            raise _RunnerStop("timeout", "timed_out") from None
+        except Exception:
+            raise _RunnerStop("transport_error", "failed") from None
+        if self._remaining(deadline) <= 0:
+            raise _RunnerStop("timeout", "timed_out")
+        if self._is_cancelled(cancelled):
+            raise _RunnerStop("cancelled", "cancelled")
+        parsed = BrowserWorkflowRunner._parse_snapshot(
+            response, workflow, include_content=include_content
+        )
+        if parsed is None:
+            raise _RunnerStop("snapshot_unavailable", "failed")
+        return parsed
+
+    async def _call_tool(
+        self,
+        name: str,
+        arguments: Mapping[str, Any],
+        *,
+        timeout: float,
+        step_kind: str,
+        action: str | None = None,
+    ) -> Mapping[str, Any]:
+        call_kind = "snapshot" if name == _SNAPSHOT_TOOL else "action" if name == _ACTION_TOOL else None
+        started_ns = None
+        if self._timeline is not None and call_kind is not None:
+            try:
+                started_ns = time.monotonic_ns()
+            except Exception:
+                pass
+        try:
+            response = await self._transport(name, dict(arguments), timeout=timeout)
+        except BaseException as error:
+            self._record_transport_event(
+                call_kind=call_kind,
+                step_kind=step_kind,
+                action=action,
+                started_ns=started_ns,
+                state="transport_raised",
+                failure_kind=transport_failure_kind(error),
+            )
+            raise
+        self._record_transport_event(
+            call_kind=call_kind,
+            step_kind=step_kind,
+            action=action,
+            started_ns=started_ns,
+            state="transport_returned",
+        )
+        if not isinstance(response, Mapping):
+            raise TypeError("MCP transport returned a non-object result")
+        result = response.get("result")
+        if isinstance(result, Mapping):
+            response = result
+        return response
+
+    def _record_transport_event(
+        self,
+        *,
+        call_kind: str | None,
+        step_kind: str,
+        action: str | None,
+        started_ns: int | None,
+        state: str,
+        failure_kind: str | None = None,
+    ) -> None:
+        if self._timeline is None or call_kind is None or started_ns is None:
+            return
+        duration_ms = 0
+        try:
+            elapsed_ms = (time.monotonic_ns() - started_ns) // 1_000_000
+            duration_ms = min(MAX_DURATION_MS, max(0, elapsed_ms))
+        except Exception:
+            pass
+        try:
+            self._timeline.record_browser_call(
+                call_kind=call_kind,
+                step_kind=step_kind,
+                action=action,
+                duration_ms=duration_ms,
+                state=state,
+                failure_kind=failure_kind,
+            )
+        except BaseException:
+            # Optional timeline writes must not affect transport semantics.
+            return
