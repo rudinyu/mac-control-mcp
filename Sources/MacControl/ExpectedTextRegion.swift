@@ -21,6 +21,23 @@ enum ExpectedTextRegionError: Error, Equatable, LocalizedError {
 /// Local-only matching for `mac_computer_use action=wait_region`.
 /// Vision receives only a copied CGImage crop, never the complete screenshot.
 enum ExpectedTextRegion {
+    struct TextObservation {
+        private let normalizedText: String
+
+        init(recognizedLines: [String]) {
+            normalizedText = ExpectedTextRegion.normalize(recognizedLines.joined(separator: " "))
+        }
+
+        func matches(normalizedExpectedText: String) -> Bool {
+            let expected = ExpectedTextRegion.normalize(normalizedExpectedText)
+            return !expected.isEmpty && !normalizedText.isEmpty && normalizedText.contains(expected)
+        }
+
+        func differs(from other: TextObservation) -> Bool {
+            normalizedText != other.normalizedText
+        }
+    }
+
     static let maximumExpectedTextLength = 256
     static let observationPauseSliceNanoseconds: UInt64 = 10_000_000
     private static let maximumRecognitionCandidates = 256
@@ -44,10 +61,8 @@ enum ExpectedTextRegion {
     }
 
     static func matches(normalizedExpectedText: String, recognizedLines: [String]) -> Bool {
-        guard !normalizedExpectedText.isEmpty else { return false }
-        let expected = normalize(normalizedExpectedText)
-        let recognized = normalize(recognizedLines.joined(separator: " "))
-        return !recognized.isEmpty && recognized.contains(expected)
+        TextObservation(recognizedLines: recognizedLines)
+            .matches(normalizedExpectedText: normalizedExpectedText)
     }
 
     static func noProgressAfterNanoseconds(timeoutNanoseconds: UInt64,
@@ -71,6 +86,10 @@ enum ExpectedTextRegion {
             return "The expected text and region pixel stability conditions were not both met before the bounded wait stopped; no screenshot token was issued."
         }
         return "The region pixels did not reach a stable state before the bounded wait stopped; no screenshot token was issued."
+    }
+
+    static func recognitionFailure() -> ToolFailure {
+        ToolFailure("Local Vision recognition failed inside the requested region; no screenshot token was issued.", .unsupported)
     }
 
     static func failure(decision: VisualRegionStabilityDecision,
@@ -117,17 +136,29 @@ enum ExpectedTextRegion {
                              in image: CGImage,
                              x: Int, y: Int, width: Int, height: Int,
                              recognize: (CGImage) throws -> [String]) throws -> Bool {
-        let crop = try crop(image: image, x: x, y: y, width: width, height: height)
-        return matches(normalizedExpectedText: normalizedExpectedText,
-                       recognizedLines: try recognize(crop))
+        try textObservation(in: image, x: x, y: y, width: width, height: height,
+                            recognize: recognize)
+            .matches(normalizedExpectedText: normalizedExpectedText)
+    }
+
+    static func textObservation(in image: CGImage,
+                                x: Int, y: Int, width: Int, height: Int,
+                                recognize: (CGImage) throws -> [String]) throws -> TextObservation {
+        let region = try crop(image: image, x: x, y: y, width: width, height: height)
+        return TextObservation(recognizedLines: try recognize(region))
+    }
+
+    static func visionTextObservation(in image: CGImage,
+                                      x: Int, y: Int, width: Int, height: Int) throws -> TextObservation {
+        try textObservation(in: image, x: x, y: y, width: width, height: height,
+                            recognize: recognizeWithVision)
     }
 
     static func visionTextObserved(normalizedExpectedText: String,
                                    in image: CGImage,
                                    x: Int, y: Int, width: Int, height: Int) throws -> Bool {
-        try textObserved(normalizedExpectedText: normalizedExpectedText,
-                         in: image, x: x, y: y, width: width, height: height,
-                         recognize: recognizeWithVision)
+        try visionTextObservation(in: image, x: x, y: y, width: width, height: height)
+            .matches(normalizedExpectedText: normalizedExpectedText)
     }
 
     private static func recognizeWithVision(_ crop: CGImage) throws -> [String] {

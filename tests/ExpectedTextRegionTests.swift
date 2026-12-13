@@ -9,6 +9,8 @@ private enum ExpectedTextRegionTests {
         testValidationAndNormalization()
         testTraditionalChineseAndEnglishMatching()
         testCropIsTheOnlyImageSentToRecognition()
+        testTextDiffIsNormalizedBooleanEvidence()
+        testOCRFailureIsRedacted()
         testRecognitionFailurePropagates()
         testStopReasonFailureDetails()
         testTextAndPixelStabilityAreBothRequired()
@@ -95,6 +97,91 @@ private enum ExpectedTextRegionTests {
                   error == .recognitionFailed)
         } catch {
             check("Vision errors retain the fail-closed error type", false)
+        }
+    }
+
+    private static func testTextDiffIsNormalizedBooleanEvidence() {
+        let image = makeImage(width: 5, height: 5)
+        let secret = "PRIVATE_OCR_TEXT_SENTINEL"
+        var combinedPasses = 0
+        do {
+            let baseline = try ExpectedTextRegion.textObservation(
+                in: image, x: 1, y: 1, width: 3, height: 3) { _ in
+                    ["Payment", "CAFÉ"]
+                }
+            let finalSame = try ExpectedTextRegion.textObservation(
+                in: image, x: 1, y: 1, width: 3, height: 3) { _ in
+                    [" payment cafe\u{301} "]
+                }
+            let finalChanged = try ExpectedTextRegion.textObservation(
+                in: image, x: 1, y: 1, width: 3, height: 3) { _ in
+                    ["Payment pending"]
+                }
+            check("same local text after normalization reports no change",
+                  !finalSame.differs(from: baseline))
+            check("changed local text reports only a boolean change result",
+                  finalChanged.differs(from: baseline))
+
+            let combined = try ExpectedTextRegion.textObservation(
+                in: image, x: 1, y: 1, width: 3, height: 3) { _ in
+                    combinedPasses += 1
+                    return ["Payment complete"]
+                }
+            check("one OCR observation supports expected_text and text-diff comparison",
+                  combined.matches(normalizedExpectedText: "payment complete")
+                      && combined.differs(from: baseline))
+            check("combined expected_text and diff reuse one OCR pass per observation",
+                  combinedPasses == 1)
+
+            let secretObservation = try ExpectedTextRegion.textObservation(
+                in: image, x: 1, y: 1, width: 3, height: 3) { _ in
+                    [secret]
+                }
+            let differentObservation = try ExpectedTextRegion.textObservation(
+                in: image, x: 1, y: 1, width: 3, height: 3) { _ in
+                    ["different text"]
+                }
+
+            let output: [String: Any] = ["region_stability": [
+                "text_changed": differentObservation.differs(from: secretObservation)
+            ]]
+            let encoded = String(data: try JSONSerialization.data(withJSONObject: output), encoding: .utf8) ?? ""
+            check("serialized text-diff evidence contains no recognized text", !encoded.contains(secret))
+            check("serialized text-diff evidence contains only the boolean field",
+                  encoded.contains("text_changed") && !encoded.contains("Payment"))
+        } catch {
+            check("offline OCR observations are available for comparison", false)
+        }
+
+        do {
+            _ = try ExpectedTextRegion.textObservation(
+                in: image, x: 1, y: 1, width: 3, height: 3) { _ in
+                    throw NSError(domain: secret, code: 1)
+                }
+            check("OCR errors cannot produce a text-diff observation", false)
+        } catch {
+            check("OCR failure is caught without creating a text-diff result", true)
+        }
+    }
+
+    private static func testOCRFailureIsRedacted() {
+        let image = makeImage(width: 4, height: 4)
+        let rawError = "PRIVATE_OCR_ERROR_SENTINEL"
+        do {
+            _ = try ExpectedTextRegion.textObservation(
+                in: image, x: 1, y: 1, width: 2, height: 2) { _ in
+                    throw NSError(domain: rawError, code: 17)
+                }
+            check("OCR failure does not create a comparison", false)
+        } catch {
+            let result = failureResult(ExpectedTextRegion.recognitionFailure())
+            let content = result["content"] as? [[String: Any]] ?? []
+            let encoded = content.first?["text"] as? String ?? ""
+            check("OCR failure output omits the raw error", !encoded.contains(rawError))
+            check("OCR failure output does not expose screenshot or OCR data",
+                  !encoded.contains("screenshot_id") && !encoded.contains("recognized_text"))
+            check("OCR failure is a generic fail-closed tool error",
+                  encoded.contains("ACTION_UNSUPPORTED") && encoded.contains("no screenshot token was issued"))
         }
     }
 

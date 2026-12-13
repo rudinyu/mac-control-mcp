@@ -559,6 +559,7 @@ private struct ComputerUseRegionWaitRequest {
     let stableForMilliseconds: Int
     let timeoutMilliseconds: Int
     let requiresChange: Bool
+    let includeTextDiff: Bool
     let normalizedExpectedText: String?
 }
 
@@ -572,6 +573,7 @@ private struct ComputerUseRegionSample {
     let frame: ComputerUseScreen.Frame
     let fingerprint: String
     let expectedTextObserved: Bool?
+    let textObservation: ExpectedTextRegion.TextObservation?
     let capturedAtNanoseconds: UInt64
     let foregroundBefore: NSRunningApplication
 }
@@ -1684,7 +1686,7 @@ private final class MacControlServer: MCPServer {
             ],
             [
                 "name": "mac_computer_use",
-                "description": "Capture window. Input consumes latest one-use screenshot_id and returns a new image. wait_region may match expected_text using local Vision on the region crop; it returns a boolean, never OCR text. Failed waits issue no new ID. background:true preserves foreground/cursor; background:false sends visible input and must match each action. full_resolution uses native pixels. sky_click (click/double_click only) targets this token's window via SkyLight without AX hit-testing or cursor movement; requires background:true; its IDs are separate from mac_mouse. Auth apps and Secure Event Input are blocked; password fields may be unidentified. Requires Screen Recording, unlocked session and Screen Curtain off; input needs Accessibility/event access. Posting is unverified; inspect before retry.",
+                "description": "Capture window. Input consumes latest one-use screenshot_id and returns a new image. wait_region may match expected_text or compare local Vision OCR text between the consumed and final region; it returns booleans, never OCR text. background:true preserves foreground/cursor; background:false sends visible input and must match each action. full_resolution uses native pixels. sky_click (click/double_click only) targets this token's window via SkyLight without AX hit-testing or cursor movement; requires background:true; its IDs are separate from mac_mouse. Auth apps and Secure Event Input are blocked; password fields may be unidentified. Requires Screen Recording, unlocked session and Screen Curtain off; input needs Accessibility/event access. Posting is unverified; inspect before retry.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
@@ -1733,6 +1735,8 @@ private final class MacControlServer: MCPServer {
                                           "description": "For wait_region only: required duration of unchanged region pixels. Default 500."],
                         "require_change": ["type": "boolean", "default": false,
                                             "description": "For wait_region only: require pixels to differ from the consumed screenshot before waiting for stability. If unchanged, wait until timeout_ms. Default false."],
+                        "include_text_diff": ["type": "boolean", "default": false,
+                                               "description": "For wait_region only: compare local OCR of the consumed ROI and final stable ROI. Returns only region_stability.text_changed; recognized text is never returned. Default false."],
                         "timeout_ms": ["type": "integer", "minimum": 1000, "maximum": 10000, "default": 5000,
                                        "description": "For wait_region only: deadline starts before shared input-lock waiting and includes queue, capture, and stability checks. Synchronous WindowServer calls can return late; a late result has no screenshot ID. Must exceed stable_for_ms. Default 5000."],
                         "include_accessibility": ["type": "boolean", "description": "For action=screenshot only, also read a bounded Accessibility tree without activating the app. It is marked paired only if it matches the captured process, window ID, and position. If screenshot capture fails but AX succeeds, returns the tree and capture reason without a screenshot_id. Default false."],
@@ -1781,6 +1785,7 @@ private final class MacControlServer: MCPServer {
                                               "required": ["status", "reason"]],
                     "region_stability": ["type": "object", "properties": [
                         "status": ["type": "string", "enum": ["stable"]], "pixels_changed": boolean,
+                        "text_changed": ["type": "boolean", "description": "Present only when include_text_diff was true; local OCR text differed between the consumed screenshot ROI and final stable ROI. No recognized text is returned."],
                         "stable_observation_count": integer, "observation_count": integer
                     ], "required": ["status", "pixels_changed", "stable_observation_count", "observation_count"]],
                     "expected_text_observed": ["type": "boolean", "description": "Present only when expected_text was requested; true means local Vision matched text inside the requested region after the pixels were stable. OCR text is not returned."],
@@ -2311,7 +2316,7 @@ private final class MacControlServer: MCPServer {
             return ["app", "action", "screenshot_id", "background", "window_id", "full_resolution", "pid", "region"]
         case "wait_region":
             return ["app", "action", "screenshot_id", "background", "window_id", "full_resolution", "pid",
-                    "region", "stable_for_ms", "timeout_ms", "require_change", "expected_text"]
+                    "region", "stable_for_ms", "timeout_ms", "require_change", "expected_text", "include_text_diff"]
         case "click": return common.union(["x", "y", "method", "modifiers", "hold_ms"])
         case "double_click": return common.union(["x", "y", "method", "modifiers"])
         case "triple_click": return common.union(["x", "y", "modifiers"])
@@ -3491,10 +3496,23 @@ private final class MacControlServer: MCPServer {
                   let metadata = VisualRegionFingerprint.metadataItems([]) else {
                 throw ToolFailure("The requested region could not be fingerprinted within the pixel bound.", .unsupported)
             }
-            return (fingerprint, metadata)
+            let textObservation: ExpectedTextRegion.TextObservation?
+            if request.includeTextDiff {
+                do {
+                    textObservation = try ExpectedTextRegion.visionTextObservation(
+                        in: session.frame.image, x: request.x, y: request.y,
+                        width: request.width, height: request.height)
+                } catch {
+                    throw ExpectedTextRegion.recognitionFailure()
+                }
+            } else {
+                textObservation = nil
+            }
+            return (fingerprint, metadata, textObservation)
         }
         let baselineFingerprint = baseline.0
         let metadataFingerprint = baseline.1
+        let baselineTextObservation = baseline.2
 
         let stableForNanoseconds = UInt64(request.stableForMilliseconds) * 1_000_000
         let policy = VisualRegionStabilityPolicy(
@@ -3514,7 +3532,7 @@ private final class MacControlServer: MCPServer {
                                                  requiresPixelChange: request.requiresChange,
                                                  baselinePixelFingerprint: baselineFingerprint,
                                                  baselineMetadataFingerprint: metadataFingerprint)
-        var firstSample: ComputerUseRegionSample?
+        var firstForegroundBefore: NSRunningApplication?
         var finalSample: ComputerUseRegionSample?
         var finalDecision: VisualRegionStabilityDecision?
 
@@ -3540,25 +3558,32 @@ private final class MacControlServer: MCPServer {
                     width: request.width, height: request.height) else {
                     throw ToolFailure("The requested region could not be fingerprinted within the pixel bound.", .unsupported)
                 }
+                let textObservation: ExpectedTextRegion.TextObservation?
                 let expectedTextObserved: Bool?
-                if let expectedText = request.normalizedExpectedText {
+                if request.includeTextDiff || request.normalizedExpectedText != nil {
                     do {
-                        expectedTextObserved = try ExpectedTextRegion.visionTextObserved(
-                            normalizedExpectedText: expectedText, in: frame.image,
+                        let observed = try ExpectedTextRegion.visionTextObservation(
+                            in: frame.image,
                             x: request.x, y: request.y, width: request.width, height: request.height)
+                        textObservation = request.includeTextDiff ? observed : nil
+                        expectedTextObserved = request.normalizedExpectedText.map {
+                            observed.matches(normalizedExpectedText: $0)
+                        }
                     } catch {
-                        throw ToolFailure("Local Vision recognition failed inside the requested region; no screenshot token was issued.", .unsupported)
+                        throw ExpectedTextRegion.recognitionFailure()
                     }
                 } else {
+                    textObservation = nil
                     expectedTextObserved = nil
                 }
                 try deadline.check(message: "The bounded region wait expired; no screenshot token was issued.")
                 return ComputerUseRegionSample(frame: frame, fingerprint: fingerprint,
                                                expectedTextObserved: expectedTextObserved,
+                                               textObservation: textObservation,
                                                capturedAtNanoseconds: capturedAt,
                                                foregroundBefore: foregroundBefore)
             }
-            if case nil = firstSample { firstSample = sample }
+            if firstForegroundBefore == nil { firstForegroundBefore = sample.foregroundBefore }
             let observation = VisualRegionObservation(scope: scope,
                                                       pixelFingerprint: sample.fingerprint,
                                                       metadataFingerprint: metadataFingerprint,
@@ -3583,22 +3608,33 @@ private final class MacControlServer: MCPServer {
             break
         }
 
-        guard let firstSample, let finalSample, let finalDecision,
+        guard let firstForegroundBefore, let finalSample, let finalDecision,
               case .stable = finalDecision.status else {
             throw ToolFailure(ExpectedTextRegion.timeoutMessage(
                 expectedTextRequested: request.normalizedExpectedText != nil), .timeout)
         }
-        let stability: [String: Any] = [
+        var stability: [String: Any] = [
             "status": "stable",
             "pixels_changed": baselineFingerprint != finalSample.fingerprint,
             "stable_observation_count": finalDecision.stableObservationCount,
             "observation_count": finalDecision.observationCount
         ]
+        if request.includeTextDiff {
+            guard let baselineTextObservation, let finalTextObservation = finalSample.textObservation else {
+                throw ToolFailure("Local Vision could not complete the requested region comparison; no screenshot token was issued.", .unsupported)
+            }
+            stability["text_changed"] = finalTextObservation.differs(from: baselineTextObservation)
+        }
         let message: String
-        if request.normalizedExpectedText == nil {
+        if request.normalizedExpectedText == nil && !request.includeTextDiff {
             message = "The selected region's pixels stayed unchanged through \(finalDecision.observationCount) complete observations. This checks pixels only; it does not confirm text or the effect of an earlier action."
+        } else if request.normalizedExpectedText == nil {
+            message = "The selected region's pixels stayed unchanged through \(finalDecision.observationCount) complete observations. A local OCR comparison completed; only a boolean text-change indicator is returned. This does not confirm the effect of an earlier action."
         } else {
-            message = "Local Vision detected the requested text inside the selected region, and its pixels stayed unchanged through \(finalDecision.observationCount) complete observations. OCR text is not returned; this does not confirm the effect of an earlier action."
+            let comparisonNote = request.includeTextDiff
+                ? " A local OCR comparison also completed; only its boolean text-change indicator is returned."
+                : ""
+            message = "Local Vision detected the requested text inside the selected region, and its pixels stayed unchanged through \(finalDecision.observationCount) complete observations. OCR text is not returned.\(comparisonNote) This does not confirm the effect of an earlier action."
         }
         var additionalFields: [String: Any] = ["region_stability": stability]
         if request.normalizedExpectedText != nil {
@@ -3626,7 +3662,7 @@ private final class MacControlServer: MCPServer {
             let response = try self.computerUseResponse(
                 action: "wait_region", appQuery: appQuery, app: target,
                 frame: finalSample.frame, keyboardReady: false, eventPosted: false,
-                before: firstSample.foregroundBefore, after: foregroundAfter,
+                before: firstForegroundBefore, after: foregroundAfter,
                 message: message, preEncodedJPEG: jpeg,
                 additionalFields: additionalFields,
                 validateBeforeScreenshotToken: {
@@ -4259,6 +4295,8 @@ private final class MacControlServer: MCPServer {
                                                         name: "timeout_ms", defaultValue: 5_000)
         let requiresChange = try markupBoolean(args["require_change"],
                                                name: "require_change", defaultValue: false)
+        let includeTextDiff = try markupBoolean(args["include_text_diff"],
+                                                name: "include_text_diff", defaultValue: false)
         guard (100...5_000).contains(stableForMilliseconds) else {
             throw ToolFailure("stable_for_ms must be from 100 to 5000.")
         }
@@ -4270,6 +4308,7 @@ private final class MacControlServer: MCPServer {
                                             stableForMilliseconds: stableForMilliseconds,
                                             timeoutMilliseconds: timeoutMilliseconds,
                                             requiresChange: requiresChange,
+                                            includeTextDiff: includeTextDiff,
                                             normalizedExpectedText: normalizedExpectedText)
     }
 

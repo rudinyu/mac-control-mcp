@@ -1035,17 +1035,26 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertEqual(expected_text["maxLength"], 256)
         self.assertIn("local Apple Vision", expected_text["description"])
         self.assertIn("never returned", expected_text["description"])
+        include_text_diff = properties["include_text_diff"]
+        self.assertEqual(include_text_diff["type"], "boolean")
+        self.assertIs(include_text_diff["default"], False)
+        self.assertIn("local OCR", include_text_diff["description"])
+        self.assertIn("only region_stability.text_changed", include_text_diff["description"])
         region_result = tool["outputSchema"]["properties"]["region_stability"]
         self.assertEqual(region_result["properties"]["status"]["enum"], ["stable"])
         self.assertEqual(region_result["properties"]["pixels_changed"]["type"], "boolean")
         self.assertEqual(region_result["properties"]["observation_count"]["type"], "integer")
+        self.assertEqual(region_result["properties"]["text_changed"]["type"], "boolean")
+        self.assertNotIn("text_changed", region_result["required"])
         self.assertEqual(set(region_result["properties"]), {
-            "status", "pixels_changed", "stable_observation_count", "observation_count"
+            "status", "pixels_changed", "text_changed", "stable_observation_count", "observation_count"
         })
         expected_result = tool["outputSchema"]["properties"]["expected_text_observed"]
         self.assertEqual(expected_result["type"], "boolean")
         self.assertNotIn("expected_text_observed", tool["outputSchema"]["required"])
         self.assertNotIn("recognized_text", tool["outputSchema"]["properties"])
+        self.assertNotIn("ocr_text", str(tool["outputSchema"]))
+        self.assertNotIn("fingerprint", str(region_result))
         docs_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs")
         with open(os.path.join(docs_dir, "USAGE.md"), encoding="utf-8") as usage:
             english_usage = usage.read()
@@ -1066,6 +1075,8 @@ class MCPProtocolTests(unittest.TestCase):
             {"app": "TextEdit", "action": "wait_region", "region": valid_region, "timeout_ms": 1000,
              "stable_for_ms": 1000},
             {"app": "TextEdit", "action": "wait_region", "region": valid_region, "require_change": "yes"},
+            {"app": "TextEdit", "action": "wait_region", "region": valid_region, "include_text_diff": "yes"},
+            {"app": "TextEdit", "action": "wait_region", "region": valid_region, "include_text_diff": 1},
             {"app": "TextEdit", "action": "wait_region", "region": valid_region, "expected_text": ""},
             {"app": "TextEdit", "action": "wait_region", "region": valid_region, "expected_text": " \t "},
             {"app": "TextEdit", "action": "wait_region", "region": valid_region,
