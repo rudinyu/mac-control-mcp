@@ -95,6 +95,76 @@ struct ComputerUseInputHoldTests {
                      && heldChord[2].releaseHeldInputIfAborted == nil
                      && heldChord[2].events.last?.modifierFlags == 0,
                      "successful chord release must end with no active modifier flags")
+
+        let heldMultiKey = try ComputerUseInputHold.multiKeyChordEventPlan(
+            keyCodes: [0, 1, 6], modifiers: ["shift", "cmd"],
+            modifierFlagValues: testFlags, milliseconds: 300)
+        let multiKeyDowns = [
+            ComputerUsePlannedKeyEvent(keyCode: 0, isKeyDown: true, modifierFlags: chordFlags, isModifier: false),
+            ComputerUsePlannedKeyEvent(keyCode: 1, isKeyDown: true, modifierFlags: chordFlags, isModifier: false),
+            ComputerUsePlannedKeyEvent(keyCode: 6, isKeyDown: true, modifierFlags: chordFlags, isModifier: false)
+        ]
+        let multiKeyUps = [
+            ComputerUsePlannedKeyEvent(keyCode: 6, isKeyDown: false, modifierFlags: chordFlags, isModifier: false),
+            ComputerUsePlannedKeyEvent(keyCode: 1, isKeyDown: false, modifierFlags: chordFlags, isModifier: false),
+            ComputerUsePlannedKeyEvent(keyCode: 0, isKeyDown: false, modifierFlags: chordFlags, isModifier: false)
+        ]
+        precondition(heldMultiKey.count == 3
+                     && heldMultiKey[0].events.map(\.keyCode) == [55, 56]
+                     && heldMultiKey[0].events.allSatisfy(\.isKeyDown)
+                     && heldMultiKey[0].events.map(\.modifierFlags) == [commandFlag, chordFlags]
+                     && heldMultiKey[1].events == multiKeyDowns
+                     && heldMultiKey[1].holdMilliseconds == 300
+                     && heldMultiKey[2].events.map(\.keyCode) == [6, 1, 0, 56, 55],
+                     "multi-key chord downs preserve key order after canonical modifier downs")
+        let multiModifierUps = [
+            ComputerUsePlannedKeyEvent(keyCode: 56, isKeyDown: false, modifierFlags: commandFlag, isModifier: true),
+            ComputerUsePlannedKeyEvent(keyCode: 55, isKeyDown: false, modifierFlags: 0, isModifier: true)
+        ]
+        precondition(heldMultiKey[1].releaseHeldInputIfAborted == multiKeyUps + multiModifierUps
+                     && heldMultiKey[2].events == multiKeyUps + multiModifierUps
+                     && heldMultiKey[2].endsHeldInput
+                     && heldMultiKey[2].events.last?.modifierFlags == 0,
+                     "success and abort release ordinary keys in reverse order before modifiers in reverse order")
+        let heldMultiKeyWithoutModifiers = try ComputerUseInputHold.multiKeyChordEventPlan(
+            keyCodes: [0, 1], modifiers: [], modifierFlagValues: testFlags, milliseconds: 1_000)
+        precondition(heldMultiKeyWithoutModifiers.count == 2
+                     && heldMultiKeyWithoutModifiers[0].events.map(\.keyCode) == [0, 1]
+                     && heldMultiKeyWithoutModifiers[0].events.allSatisfy { $0.modifierFlags == 0 }
+                     && heldMultiKeyWithoutModifiers[0].releaseHeldInputIfAborted?.map(\.keyCode) == [1, 0]
+                     && heldMultiKeyWithoutModifiers[0].holdMilliseconds == 1_000,
+                     "multi-key holds without modifiers must still release every key in reverse order")
+        let invalidCodes: [[UInt16]] = [[], [0], [0, 0], [0, 1, 2, 3, 4], [0, 55]]
+        for invalidCodes in invalidCodes {
+            try rejected {
+                try ComputerUseInputHold.multiKeyChordEventPlan(
+                    keyCodes: invalidCodes, modifiers: [], modifierFlagValues: testFlags, milliseconds: 100)
+            }
+        }
+        try rejected {
+            try ComputerUseInputHold.multiKeyChordEventPlan(
+                keyCodes: [0, 1], modifiers: ["cmd", "cmd"],
+                modifierFlagValues: testFlags, milliseconds: 100)
+        }
+        try rejected {
+            try ComputerUseInputHold.multiKeyChordEventPlan(
+                keyCodes: [0, 1], modifiers: ["capslock"],
+                modifierFlagValues: testFlags, milliseconds: 100)
+        }
+        for name in ["enter", "return", "tab", "escape", "esc", " Enter "] {
+            precondition(!ComputerUseKeyboardReadiness.next(after: "key", current: true, keyNames: [name]),
+                         "a key that submits or moves field focus invalidates keyboard_ready")
+        }
+        precondition(!ComputerUseKeyboardReadiness.next(after: "key", current: true,
+                                                        keyNames: ["a", "return", "b"]),
+                     "a multi-key chord containing Return invalidates keyboard_ready")
+        precondition(ComputerUseKeyboardReadiness.next(after: "key", current: true,
+                                                       keyNames: ["a", "b"])
+                     && ComputerUseKeyboardReadiness.next(after: "scroll", current: true),
+                     "ordinary keys and non-invalidating actions preserve readiness")
+        precondition(ComputerUseKeyboardReadiness.next(after: "click", current: false)
+                     && !ComputerUseKeyboardReadiness.next(after: "drag", current: true),
+                     "click establishes readiness while a drag clears it")
         let allModifierFlags = [commandFlag, shiftFlag,
                                 CGEventFlags.maskAlternate.rawValue,
                                 CGEventFlags.maskControl.rawValue]

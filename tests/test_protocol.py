@@ -370,8 +370,15 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertEqual(properties["hold_ms"]["maximum"], 1000)
         self.assertIn("action=click or action=key", properties["hold_ms"]["description"])
         self.assertIn("modifier chord", properties["hold_ms"]["description"])
-        self.assertIn("every modifier", properties["hold_ms"]["description"])
+        self.assertIn("Every posted key and modifier", properties["hold_ms"]["description"])
         self.assertIn("method=sky_click", properties["hold_ms"]["description"])
+        self.assertEqual(properties["keys"]["type"], "array")
+        self.assertEqual(properties["keys"]["minItems"], 2)
+        self.assertEqual(properties["keys"]["maxItems"], 4)
+        self.assertEqual(properties["keys"]["items"]["type"], "string")
+        self.assertTrue(properties["keys"]["uniqueItems"])
+        self.assertIn("Requires hold_ms", properties["keys"]["description"])
+        self.assertIn("mutually exclusive with key", properties["keys"]["description"])
         self.assertEqual(properties["path"]["type"], "array")
         self.assertEqual(properties["path"]["minItems"], 1)
         self.assertEqual(properties["path"]["maxItems"], 32)
@@ -644,6 +651,49 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertIn("`right_click` 也接受這份清單", traditional_chinese)
         self.assertIn('"action":"right_click"', english)
         self.assertIn('"action":"right_click"', traditional_chinese)
+
+    def test_33_computer_use_multi_key_hold_validates_bounds_and_names(self):
+        self.require_compatible_curtain_owner("computer-use multi-key hold argument validation")
+        for keys in ([], ["a"], ["a", "b", "c", "d", "e"], "ab",
+                     ["a", 1], ["a", ""], ["a", "   "], ["a", "unknown-key"],
+                     ["a", "shift"], ["a", "cmd"], ["a", "A"],
+                     ["enter", "return"], ["escape", "esc"]):
+            with self.subTest(invalid_keys=keys):
+                error = self.error_details("mac_computer_use", {
+                    "app": "TextEdit", "action": "key", "keys": keys, "hold_ms": 200,
+                })
+                self.assertEqual(error["code"], "INVALID_ARGS")
+
+        for arguments in (
+            {"keys": ["a", "b"]},
+            {"keys": ["a", "b"], "hold_ms": 200, "key": "c"},
+            {"keys": ["a", "b"], "hold_ms": 0},
+            {"keys": ["a", "b"], "hold_ms": 200, "modifiers": ["cmd", "cmd"]},
+            {"keys": ["a", "b"], "hold_ms": 200, "modifiers": ["capslock"]},
+        ):
+            with self.subTest(invalid_key_chord=arguments):
+                error = self.error_details("mac_computer_use", {
+                    "app": "TextEdit", "action": "key", **arguments,
+                })
+                self.assertEqual(error["code"], "INVALID_ARGS")
+
+        valid_cases = (
+            {"keys": ["a", "b"], "hold_ms": 1},
+            {"keys": ["a", "enter", "f2", "/"], "hold_ms": 1_000},
+            {"keys": ["a", "b", "c"], "hold_ms": 250, "modifiers": ["cmd", "shift"]},
+        )
+        for valid in valid_cases:
+            with self.subTest(valid_key_chord=valid):
+                error = self.error_details("mac_computer_use", {
+                    "app": "TextEdit", "action": "key", **valid,
+                })
+                self.assertEqual(error["code"], "STALE_SCREENSHOT",
+                                 "valid multi-key holds must pass validation then require a fresh screenshot")
+
+        non_key_action = self.error_details("mac_computer_use", {
+            "app": "TextEdit", "action": "click", "keys": ["a", "b"], "hold_ms": 200,
+        })
+        self.assertEqual(non_key_action["code"], "INVALID_ARGS")
 
     def test_mac_paste_file_schema_and_offline_argument_guards(self):
         self.require_compatible_curtain_owner("local clipboard file transfer contract")
