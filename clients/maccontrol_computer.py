@@ -949,10 +949,10 @@ class AnthropicComputerAdapter(_MacControlComputerAdapter):
 
     supported_actions = (
         "screenshot", "zoom", "left_click", "right_click", "middle_click", "double_click", "triple_click", "mouse_move",
-        "left_click_drag", "scroll", "type", "key", "wait",
+        "left_click_drag", "scroll", "type", "key", "hold_key", "wait",
     )
     disabled_actions = (
-        "left_mouse_down", "left_mouse_up", "cursor_position", "hold_key",
+        "left_mouse_down", "left_mouse_up", "cursor_position",
     )
 
     @classmethod
@@ -1221,7 +1221,33 @@ class AnthropicComputerAdapter(_MacControlComputerAdapter):
             if repeat > 1:
                 parameters["repeat"] = repeat
             return "key", parameters
+        if name == "hold_key":
+            _reject_extra_keys(raw, {"text", "duration"}, name)
+            key, modifiers = _parse_key_chord(raw.get("text"))
+            hold_ms = self._hold_key_duration_ms(raw.get("duration"))
+            return "key", {"key": key, "modifiers": modifiers, "hold_ms": hold_ms}
         raise UnsupportedActionError(f"Anthropic computer member {name!r} is not supported.")
+
+    @staticmethod
+    def _hold_key_duration_ms(value: Any) -> int:
+        message = "Anthropic hold_key duration must be an exact whole-millisecond value from 0.001 to 1 second."
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise UnsupportedActionError(message)
+        try:
+            seconds = float(value)
+        except (OverflowError, ValueError):
+            raise UnsupportedActionError(message) from None
+        milliseconds = seconds * 1000.0
+        if (
+            not math.isfinite(seconds)
+            or seconds <= 0
+            or seconds > 1
+            or not math.isfinite(milliseconds)
+            or not milliseconds.is_integer()
+            or not 1 <= milliseconds <= 1000
+        ):
+            raise UnsupportedActionError(message)
+        return int(milliseconds)
 
 
 class AsyncAnthropicComputerAdapter(AnthropicComputerAdapter):
