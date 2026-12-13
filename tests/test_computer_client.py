@@ -1090,10 +1090,11 @@ class AnthropicAdapterTests(unittest.TestCase):
         self.assertIn("mouse_move", self.adapter.supported_actions)
         self.assertIn("zoom", self.adapter.supported_actions)
         self.assertIn("wait", self.adapter.supported_actions)
+        self.assertIn("hold_key", self.adapter.supported_actions)
         self.assertEqual(
             set(definition["configs"]),
             {
-                "left_mouse_down", "left_mouse_up", "cursor_position", "hold_key",
+                "left_mouse_down", "left_mouse_up", "cursor_position",
             },
         )
         self.assertNotIn("zoom", definition["configs"])
@@ -1102,6 +1103,7 @@ class AnthropicAdapterTests(unittest.TestCase):
         self.assertNotIn("triple_click", definition["configs"])
         self.assertNotIn("mouse_move", definition["configs"])
         self.assertNotIn("wait", definition["configs"])
+        self.assertNotIn("hold_key", definition["configs"])
         self.assertTrue(all(config == {"enabled": False} for config in definition["configs"].values()))
 
     def test_wait_invalidates_sleeps_and_dispatches_only_fresh_screenshots(self) -> None:
@@ -1733,6 +1735,99 @@ class AnthropicAdapterTests(unittest.TestCase):
         )
         self.assertTrue(extra.provider_output[0]["is_error"])
         self.assertEqual(len(self.fake.calls), calls_before)
+
+    def test_anthropic_hold_key_maps_supported_chords_and_millisecond_bounds(self) -> None:
+        fake = FakeMCPTransport()
+        timeline = OperationTimeline()
+        adapter = AnthropicComputerAdapter(
+            fake, app="ANTHROPIC_HOLD_KEY_APP_SENTINEL", window_id=55, timeline=timeline
+        )
+        adapter.handle_response(
+            _anthropic_response(_anthropic_call("ANTHROPIC_HOLD_KEY_SCREEN", "screenshot", {}))
+        )
+        adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call("ANTHROPIC_HOLD_KEY_CLICK", "left_click", {"coordinate": [10, 20]})
+            )
+        )
+
+        cases = (
+            ("super+ArrowLeft", 0.001, "left", ["cmd"], 1),
+            ("ctrl+shift+a", 0.125, "a", ["ctrl", "shift"], 125),
+            ("alt+Tab", 1.0, "tab", ["alt"], 1000),
+        )
+        for index, (text, duration, key, modifiers, hold_ms) in enumerate(cases):
+            previous = adapter._screenshot
+            result = adapter.handle_response(
+                _anthropic_response(
+                    _anthropic_call(
+                        f"ANTHROPIC_HOLD_KEY_TOOL_{index}", "hold_key",
+                        {"text": text, "duration": duration},
+                    )
+                )
+            )
+            self.assertNotIn("is_error", result.provider_output[0])
+            name, arguments, _timeout = fake.calls[-1]
+            self.assertEqual(name, "mac_computer_use")
+            self.assertEqual(arguments["action"], "key")
+            self.assertEqual(arguments["screenshot_id"], previous.screenshot_id)
+            self.assertEqual(arguments["key"], key)
+            self.assertEqual(arguments["modifiers"], modifiers)
+            self.assertEqual(arguments["hold_ms"], hold_ms)
+            self.assertNotIn("duration", arguments)
+            self.assertNotIn("repeat", arguments)
+            self.assertNotIn(text, json.dumps(result.mcp_evidence))
+            self.assertNotIn(text, json.dumps(result.provider_output))
+            self.assertNotEqual(adapter._screenshot.screenshot_id, previous.screenshot_id)
+
+        self.assertEqual(
+            [event.action for event in timeline.replay()],
+            ["screenshot", "click", "key", "key", "key"],
+        )
+        serialized = timeline.to_json()
+        for secret in (
+            "ANTHROPIC_HOLD_KEY_APP_SENTINEL", "ANTHROPIC_HOLD_KEY_TOOL_0",
+            "super+ArrowLeft", "ctrl+shift+a", "alt+Tab", "hold_ms", '"duration":', "modifiers",
+        ):
+            self.assertNotIn(secret, serialized)
+
+    def test_anthropic_hold_key_rejects_invalid_duration_text_and_fields_before_mcp(self) -> None:
+        self._capture()
+        self.adapter.handle_response(
+            _anthropic_response(_anthropic_call("ANTHROPIC_HOLD_KEY_CLICK", "left_click", {"coordinate": [1, 2]}))
+        )
+        current = self.adapter._screenshot
+        calls_before = len(self.fake.calls)
+        invalid_inputs = (
+            {},
+            {"text": "a"},
+            {"duration": 0.1},
+            {"text": "a", "duration": None},
+            {"text": "a", "duration": True},
+            {"text": "a", "duration": "0.1"},
+            {"text": "a", "duration": float("nan")},
+            {"text": "a", "duration": float("inf")},
+            {"text": "a", "duration": -0.001},
+            {"text": "a", "duration": 0},
+            {"text": "a", "duration": 1.001},
+            {"text": "a", "duration": 0.0005},
+            {"text": "a", "duration": 10**400},
+            {"text": "a", "duration": 0.1, "extra": "HOLD_KEY_EXTRA_SENTINEL"},
+            {"text": "ctrl+shift", "duration": 0.1},
+            {"text": "a+b", "duration": 0.1},
+            {"text": "ctrl+control+a", "duration": 0.1},
+            {"text": "HOLD_KEY_INVALID_TEXT_SENTINEL", "duration": 0.1},
+        )
+        for index, tool_input in enumerate(invalid_inputs):
+            with self.subTest(tool_input=tool_input):
+                result = self.adapter.handle_response(
+                    _anthropic_response(
+                        _anthropic_call(f"ANTHROPIC_HOLD_KEY_BAD_{index}", "hold_key", tool_input)
+                    )
+                )
+                self.assertTrue(result.provider_output[0]["is_error"])
+        self.assertEqual(len(self.fake.calls), calls_before)
+        self.assertIs(self.adapter._screenshot, current)
 
     def test_anthropic_scroll_maps_text_modifiers_and_preserves_empty_shape(self) -> None:
         timeline = OperationTimeline()
@@ -3433,6 +3528,107 @@ class AsyncComputerAdapterTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(extra.provider_output[0]["is_error"])
         self.assertEqual(len(transport.calls), calls_before)
+
+    async def test_async_anthropic_hold_key_maps_supported_chords_and_millisecond_bounds(self) -> None:
+        fake = FakeMCPTransport()
+        transport = AsyncFakeMCPTransport(fake)
+        timeline = OperationTimeline()
+        adapter = AsyncAnthropicComputerAdapter(
+            transport, app="ASYNC_ANTHROPIC_HOLD_KEY_APP_SENTINEL", window_id=55, timeline=timeline
+        )
+        await adapter.handle_response(
+            _anthropic_response(_anthropic_call("ASYNC_HOLD_KEY_SCREEN", "screenshot", {}))
+        )
+        await adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call("ASYNC_HOLD_KEY_CLICK", "left_click", {"coordinate": [10, 20]})
+            )
+        )
+
+        cases = (
+            ("super+ArrowLeft", 0.001, "left", ["cmd"], 1),
+            ("ctrl+shift+a", 0.125, "a", ["ctrl", "shift"], 125),
+            ("alt+Tab", 1.0, "tab", ["alt"], 1000),
+        )
+        for index, (text, duration, key, modifiers, hold_ms) in enumerate(cases):
+            previous = adapter._screenshot
+            result = await adapter.handle_response(
+                _anthropic_response(
+                    _anthropic_call(
+                        f"ASYNC_ANTHROPIC_HOLD_KEY_TOOL_{index}", "hold_key",
+                        {"text": text, "duration": duration},
+                    )
+                )
+            )
+            self.assertNotIn("is_error", result.provider_output[0])
+            name, arguments, _timeout = transport.calls[-1]
+            self.assertEqual(name, "mac_computer_use")
+            self.assertEqual(arguments["action"], "key")
+            self.assertEqual(arguments["screenshot_id"], previous.screenshot_id)
+            self.assertEqual(arguments["key"], key)
+            self.assertEqual(arguments["modifiers"], modifiers)
+            self.assertEqual(arguments["hold_ms"], hold_ms)
+            self.assertNotIn("duration", arguments)
+            self.assertNotIn("repeat", arguments)
+            self.assertNotIn(text, json.dumps(result.mcp_evidence))
+            self.assertNotIn(text, json.dumps(result.provider_output))
+            self.assertNotEqual(adapter._screenshot.screenshot_id, previous.screenshot_id)
+
+        self.assertEqual(
+            [event.action for event in timeline.replay()],
+            ["screenshot", "click", "key", "key", "key"],
+        )
+        serialized = timeline.to_json()
+        for secret in (
+            "ASYNC_ANTHROPIC_HOLD_KEY_APP_SENTINEL", "ASYNC_HOLD_KEY_TOOL_0",
+            "super+ArrowLeft", "ctrl+shift+a", "alt+Tab", "hold_ms", '"duration":', "modifiers",
+        ):
+            self.assertNotIn(secret, serialized)
+
+    async def test_async_anthropic_hold_key_rejects_invalid_duration_text_and_fields_before_mcp(self) -> None:
+        fake = FakeMCPTransport()
+        transport = AsyncFakeMCPTransport(fake)
+        adapter = AsyncAnthropicComputerAdapter(transport, app="TestApp", window_id=55)
+        await adapter.handle_response(
+            _anthropic_response(_anthropic_call("ASYNC_HOLD_KEY_SCREEN", "screenshot", {}))
+        )
+        await adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call("ASYNC_HOLD_KEY_CLICK", "left_click", {"coordinate": [1, 2]})
+            )
+        )
+        current = adapter._screenshot
+        calls_before = len(transport.calls)
+        invalid_inputs = (
+            {},
+            {"text": "a"},
+            {"duration": 0.1},
+            {"text": "a", "duration": None},
+            {"text": "a", "duration": True},
+            {"text": "a", "duration": "0.1"},
+            {"text": "a", "duration": float("nan")},
+            {"text": "a", "duration": float("inf")},
+            {"text": "a", "duration": -0.001},
+            {"text": "a", "duration": 0},
+            {"text": "a", "duration": 1.001},
+            {"text": "a", "duration": 0.0005},
+            {"text": "a", "duration": 10**400},
+            {"text": "a", "duration": 0.1, "extra": "ASYNC_HOLD_KEY_EXTRA_SENTINEL"},
+            {"text": "ctrl+shift", "duration": 0.1},
+            {"text": "a+b", "duration": 0.1},
+            {"text": "ctrl+control+a", "duration": 0.1},
+            {"text": "ASYNC_HOLD_KEY_INVALID_TEXT_SENTINEL", "duration": 0.1},
+        )
+        for index, tool_input in enumerate(invalid_inputs):
+            with self.subTest(tool_input=tool_input):
+                result = await adapter.handle_response(
+                    _anthropic_response(
+                        _anthropic_call(f"ASYNC_HOLD_KEY_BAD_{index}", "hold_key", tool_input)
+                    )
+                )
+                self.assertTrue(result.provider_output[0]["is_error"])
+        self.assertEqual(len(transport.calls), calls_before)
+        self.assertIs(adapter._screenshot, current)
 
     async def test_async_anthropic_zoom_refreshes_read_only_crop_and_preserves_token_coordinates(self) -> None:
         fake = FakeMCPTransport()
