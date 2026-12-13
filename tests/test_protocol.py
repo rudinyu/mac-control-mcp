@@ -368,7 +368,8 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertEqual(properties["hold_ms"]["type"], "integer")
         self.assertEqual(properties["hold_ms"]["minimum"], 1)
         self.assertEqual(properties["hold_ms"]["maximum"], 1000)
-        self.assertIn("action=click only", properties["hold_ms"]["description"])
+        self.assertIn("action=click or action=key", properties["hold_ms"]["description"])
+        self.assertIn("single-key only", properties["hold_ms"]["description"])
         self.assertIn("method=sky_click", properties["hold_ms"]["description"])
         self.assertEqual(properties["path"]["type"], "array")
         self.assertEqual(properties["path"]["minItems"], 1)
@@ -529,8 +530,8 @@ class MCPProtocolTests(unittest.TestCase):
         })
         self.assertEqual(forged["code"], "STALE_SCREENSHOT")
 
-    def test_30_computer_use_click_hold_ms_is_bounded_and_click_only(self):
-        self.require_compatible_curtain_owner("computer-use click hold argument validation")
+    def test_30_computer_use_click_and_key_hold_ms_are_bounded_and_scoped(self):
+        self.require_compatible_curtain_owner("computer-use click/key hold argument validation")
         for value in (True, None, 0, -1, 1_001, 1.5, "10"):
             with self.subTest(hold_ms=value):
                 error = self.error_details("mac_computer_use", {
@@ -539,7 +540,7 @@ class MCPProtocolTests(unittest.TestCase):
                 self.assertEqual(error["code"], "INVALID_ARGS")
 
         for action in ("screenshot", "wait_region", "double_click", "right_click", "move",
-                       "drag", "scroll", "type", "key"):
+                       "drag", "scroll", "type"):
             arguments = {"app": "TextEdit", "action": action, "hold_ms": 10}
             if action == "wait_region":
                 arguments["region"] = {"x": 0, "y": 0, "width": 1, "height": 1}
@@ -549,7 +550,7 @@ class MCPProtocolTests(unittest.TestCase):
                 raw = response["result"]["content"][0]["text"]
                 error = json.loads(raw)["error"]
                 self.assertEqual(error["code"], "INVALID_ARGS")
-                self.assertIn("hold_ms is only used with action=click", error["message"])
+                self.assertIn("hold_ms is only used with action=click or action=key", error["message"])
 
         response = self.request("tools/call", {"name": "mac_computer_use", "arguments": {
             "app": "TextEdit", "action": "click", "method": "sky_click", "hold_ms": 10,
@@ -559,6 +560,28 @@ class MCPProtocolTests(unittest.TestCase):
         sky_click = json.loads(raw)["error"]
         self.assertEqual(sky_click["code"], "INVALID_ARGS")
         self.assertIn("unsupported with method=sky_click", sky_click["message"])
+
+        for value in (True, None, 0, -1, 1_001, 1.5, "10"):
+            with self.subTest(key_hold_ms=value):
+                error = self.error_details("mac_computer_use", {
+                    "app": "TextEdit", "action": "key", "key": "enter", "hold_ms": value,
+                })
+                self.assertEqual(error["code"], "INVALID_ARGS")
+
+        chord_response = self.request("tools/call", {"name": "mac_computer_use", "arguments": {
+            "app": "TextEdit", "action": "key", "key": "s", "modifiers": ["cmd"], "hold_ms": 250,
+        }})
+        self.assertTrue(chord_response["result"]["isError"])
+        chord = json.loads(chord_response["result"]["content"][0]["text"])["error"]
+        self.assertEqual(chord["code"], "INVALID_ARGS")
+        self.assertIn("one key only", chord["message"])
+
+        for extra in ({}, {"hold_ms": 1}, {"hold_ms": 1_000}, {"hold_ms": 1, "modifiers": []}):
+            with self.subTest(key_extra=extra):
+                error = self.error_details("mac_computer_use", {
+                    "app": "TextEdit", "action": "key", "key": "enter", **extra,
+                })
+                self.assertEqual(error["code"], "STALE_SCREENSHOT")
 
         # Omitted and valid durations pass argument validation and fail only because no fresh image exists.
         for extra in ({}, {"hold_ms": 1}, {"hold_ms": 1_000}):

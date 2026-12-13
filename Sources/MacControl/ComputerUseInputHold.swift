@@ -3,7 +3,15 @@ import Darwin
 import Dispatch
 import Foundation
 
-enum ComputerUseClickHold {
+struct ComputerUseInputHoldEventGroupPlan<Event> {
+    let events: [Event]
+    let beginsHeldInput: Bool
+    let endsHeldInput: Bool
+    let releaseHeldInputIfAborted: Event?
+    let holdMilliseconds: Int?
+}
+
+enum ComputerUseInputHold {
     static let maximumMilliseconds = 1_000
     static let maximumValidationIntervalMilliseconds = 25
     private static let nanosecondsPerMillisecond: UInt64 = 1_000_000
@@ -35,6 +43,35 @@ enum ComputerUseClickHold {
             remaining -= interval
         }
         return intervals
+    }
+
+    /// Keeps the immediate event pair intact unless a bounded hold was requested.
+    /// A held input uses separate down and up groups so the dispatcher can validate
+    /// during the hold and release the matching event if validation fails.
+    static func eventPlan<Event>(milliseconds: Int, downEvent: Event, upEvent: Event) throws
+        -> [ComputerUseInputHoldEventGroupPlan<Event>] {
+        guard (0...maximumMilliseconds).contains(milliseconds) else {
+            throw ToolFailure("hold_ms must be omitted or an integer from 1 to \(maximumMilliseconds).")
+        }
+        guard milliseconds > 0 else {
+            return [ComputerUseInputHoldEventGroupPlan(events: [downEvent, upEvent],
+                                                       beginsHeldInput: false,
+                                                       endsHeldInput: false,
+                                                       releaseHeldInputIfAborted: nil,
+                                                       holdMilliseconds: nil)]
+        }
+        return [
+            ComputerUseInputHoldEventGroupPlan(events: [downEvent],
+                                               beginsHeldInput: true,
+                                               endsHeldInput: false,
+                                               releaseHeldInputIfAborted: upEvent,
+                                               holdMilliseconds: milliseconds),
+            ComputerUseInputHoldEventGroupPlan(events: [upEvent],
+                                               beginsHeldInput: false,
+                                               endsHeldInput: true,
+                                               releaseHeldInputIfAborted: nil,
+                                               holdMilliseconds: nil)
+        ]
     }
 
     /// Waits against a monotonic deadline, revalidating before every bounded sleep.
