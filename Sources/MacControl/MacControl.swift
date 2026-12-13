@@ -1481,7 +1481,7 @@ private final class MacControlServer: MCPServer {
                         "horizontal": ["type": "integer", "minimum": -scrollLimit, "maximum": scrollLimit, "description": "For scroll, positive values scroll left. Requires x and y."],
                         "text": ["type": "string", "maxLength": textLimit, "description": "For type: Unicode text entered with direct key events; the system clipboard is not changed."],
                         "key": ["type": "string", "description": "For key: a character on the active keyboard layout or a named key such as enter, return, tab, escape, backspace, delete, arrows, or F1-F20."],
-                        "modifiers": ["type": "array", "items": ["type": "string", "enum": keyModifiers], "uniqueItems": true, "description": "For click or double_click, applies the same cmd, shift, alt, or ctrl flags to mouse down and mouse up. Nonempty modifiers are unsupported with method=sky_click. For key, applies key modifiers. Other actions do not accept this field."],
+                        "modifiers": ["type": "array", "items": ["type": "string", "enum": keyModifiers], "uniqueItems": true, "description": "For click or double_click, applies the same cmd, shift, alt, or ctrl flags to mouse down and mouse up. For drag, applies the same flags to mouse-down, every interpolated drag event, mouse-up, and best-effort abort release. Nonempty modifiers are unsupported with method=sky_click. For key, applies key modifiers. Other actions do not accept this field."],
                         "hold_ms": ["type": "integer", "minimum": 1, "maximum": ComputerUseInputHold.maximumMilliseconds,
                                     "description": "Optional for action=click or action=key. Holds the left mouse button or one named key down for 1–1000 ms before release, revalidating cancellation, window identity, foreground and input safety at intervals no longer than 25 ms. Key holds are single-key only; modifiers/chords are not held. Omitted preserves immediate click/key behavior. Unsupported with method=sky_click."],
                         "background": ["type": "boolean", "description": "Must match the screenshot's mode. Default true; background actions do not activate the app or move the hardware pointer. Set false explicitly on the screenshot call to opt into visible desktop input."],
@@ -2023,7 +2023,7 @@ private final class MacControlServer: MCPServer {
         case "click": return common.union(["x", "y", "method", "modifiers", "hold_ms"])
         case "double_click": return common.union(["x", "y", "method", "modifiers"])
         case "right_click", "move": return common.union(["x", "y"])
-        case "drag": return common.union(["x", "y", "to_x", "to_y", "path"])
+        case "drag": return common.union(["x", "y", "to_x", "to_y", "path", "modifiers"])
         case "scroll": return common.union(["x", "y", "vertical", "horizontal"])
         case "type": return common.union(["text"])
         case "key": return common.union(["key", "modifiers", "hold_ms"])
@@ -3335,7 +3335,8 @@ private final class MacControlServer: MCPServer {
             let plannedSteps = ComputerUseDragPath.eventPlan(
                 from: ComputerUseDragWaypoint(x: Double(start.image.x), y: Double(start.image.y)),
                 through: waypoints,
-                to: ComputerUseDragWaypoint(x: Double(end.image.x), y: Double(end.image.y))
+                to: ComputerUseDragWaypoint(x: Double(end.image.x), y: Double(end.image.y)),
+                modifierFlags: mouseModifierFlags
             )
             for step in plannedSteps {
                 let point = try computerUsePoint(["x": step.point.x, "y": step.point.y], frame: session.frame)
@@ -3357,13 +3358,15 @@ private final class MacControlServer: MCPServer {
                     endsHeldInput = true
                 }
                 let event = try computerUseMouseEvent(eventType, point: point, surface: surface,
-                                                      button: .left, eventNumber: number)
+                                                      button: .left, eventNumber: number,
+                                                      modifierFlags: step.modifierFlags)
                 let releaseHeldInputIfAborted: CGEvent?
                 if endsHeldInput {
                     releaseHeldInputIfAborted = nil
                 } else {
                     releaseHeldInputIfAborted = try computerUseMouseEvent(.leftMouseUp, point: point, surface: surface,
-                                                                 button: .left, eventNumber: number)
+                                                                 button: .left, eventNumber: number,
+                                                                 modifierFlags: step.abortReleaseModifierFlags)
                 }
                 groups.append(ComputerUseEventGroup(events: [event], points: [point.global], keyboard: false,
                                                     beginsHeldInput: beginsHeldInput,

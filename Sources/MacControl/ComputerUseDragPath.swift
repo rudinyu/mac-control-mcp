@@ -1,4 +1,5 @@
 import CoreFoundation
+import CoreGraphics
 import Foundation
 
 struct ComputerUseDragWaypoint: Equatable {
@@ -15,6 +16,15 @@ enum ComputerUseDragStepKind: Equatable {
 struct ComputerUseDragStep: Equatable {
     let kind: ComputerUseDragStepKind
     let point: ComputerUseDragWaypoint
+    let modifierFlags: CGEventFlags
+
+    init(kind: ComputerUseDragStepKind, point: ComputerUseDragWaypoint, modifierFlags: CGEventFlags = []) {
+        self.kind = kind
+        self.point = point
+        self.modifierFlags = modifierFlags
+    }
+
+    var abortReleaseModifierFlags: CGEventFlags { modifierFlags }
 }
 
 enum ComputerUseDragPathError: Error, Equatable, LocalizedError {
@@ -74,8 +84,9 @@ enum ComputerUseDragPath {
     /// at each waypoint and the destination), and one final up.
     static func eventPlan(from start: ComputerUseDragWaypoint,
                           through waypoints: [ComputerUseDragWaypoint],
-                          to end: ComputerUseDragWaypoint) -> [ComputerUseDragStep] {
-        var steps = [ComputerUseDragStep(kind: .mouseDown, point: start)]
+                          to end: ComputerUseDragWaypoint,
+                          modifierFlags: CGEventFlags = []) -> [ComputerUseDragStep] {
+        var steps = [ComputerUseDragStep(kind: .mouseDown, point: start, modifierFlags: modifierFlags)]
         for target in waypoints + [end] {
             let origin = steps.last!.point
             for number in 1...dragStepsPerSegment {
@@ -89,10 +100,11 @@ enum ComputerUseDragPath {
                         y: origin.y + (target.y - origin.y) * fraction
                     )
                 }
-                steps.append(ComputerUseDragStep(kind: .mouseDragged, point: point))
+                steps.append(ComputerUseDragStep(kind: .mouseDragged, point: point,
+                                                 modifierFlags: modifierFlags))
             }
         }
-        steps.append(ComputerUseDragStep(kind: .mouseUp, point: end))
+        steps.append(ComputerUseDragStep(kind: .mouseUp, point: end, modifierFlags: modifierFlags))
         return steps
     }
 

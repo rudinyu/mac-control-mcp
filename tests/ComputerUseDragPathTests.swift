@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 @main
@@ -41,6 +42,20 @@ struct ComputerUseDragPathTests {
         let legacyPlan = ComputerUseDragPath.eventPlan(from: start, through: legacy, to: end)
         precondition(legacyPlan.count == 2 + ComputerUseDragPath.dragStepsPerSegment,
                      "the no-path plan must keep the prior twelve-step straight interpolation")
+        precondition(legacyPlan.allSatisfy { $0.modifierFlags == [] && $0.abortReleaseModifierFlags == [] },
+                     "omitted modifiers must preserve unmodified drag and abort-release events")
+
+        let combinedModifiers = ComputerUseMouseModifiers.flags(for: ["cmd", "shift", "alt", "ctrl"])!
+        let modifiedPlan = ComputerUseDragPath.eventPlan(from: start, through: [waypoint], to: end,
+                                                         modifierFlags: combinedModifiers)
+        precondition(modifiedPlan.count == plan.count)
+        for kind in [ComputerUseDragStepKind.mouseDown, .mouseDragged, .mouseUp] {
+            let steps = modifiedPlan.filter { $0.kind == kind }
+            precondition(!steps.isEmpty && steps.allSatisfy { $0.modifierFlags == combinedModifiers },
+                         "every down, interpolated drag, and up event must carry the requested flags")
+            precondition(steps.allSatisfy { $0.abortReleaseModifierFlags == combinedModifiers },
+                         "best-effort abort release must preserve the held drag flags")
+        }
 
         let invalidCases: [(Any?, ComputerUseDragPathError)] = [
             ("bad", .invalidPathType),
