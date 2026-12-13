@@ -10,10 +10,12 @@ from clients.maccontrol_browser_workflow import (
     BrowserWorkflowRunner,
     WorkflowStep,
 )
+from clients.maccontrol_operation_timeline import OperationTimeline
 
 # transport 必須綁定呼叫端已初始化的同一個 MCP session，
 # 並遵守 transport(tool_name, arguments, timeout=...) 慣例。
-runner = BrowserWorkflowRunner(existing_mcp_tools_call)
+timeline = OperationTimeline()  # 選用；預設不建立紀錄
+runner = BrowserWorkflowRunner(existing_mcp_tools_call, timeline=timeline)
 runner.register(BrowserWorkflow(
     name="synthetic_form",
     browser="chrome",
@@ -45,4 +47,15 @@ runner 回傳每個 step 的最後狀態，以及 `last_confirmed_step_id`。頂
 
 ## 範圍
 
-這是 caller-owned 的本機 Python helper；已註冊的定義只存於 runner 記憶體，沒有 MCP batch tool、背景工作、provider SDK、模型迴圈或跨 session 保存。fake transport 測試使用合成表單，未啟動真實瀏覽器、第三方頁面或 GUI。真實瀏覽器接收端與 provider/model loop acceptance 尚未完成。
+選用的 `OperationTimeline` 只記錄每次 browser transport 呼叫的固定 `browser_dom` 路徑、snapshot/action 類型、固定 step/action enum、耗時，以及 transport `transport_returned`／`transport_raised` 狀態。這些狀態只描述本機 transport 的呼叫結果，不代表 action 已送達或頁面效果已驗證；workflow 的 `outcome_unknown` 仍維持未知。紀錄不含 workflow 名稱、step ID、locator role/label、輸入或預期文字、頁面內容、URL/origin、browser/tab ID、ref、截圖、圖片、OCR 或錯誤字串。
+
+`OperationTimeline` 預設不建立；明確傳給 runner 才會在記憶體內記錄，最多 256 筆。`to_json()` 回傳 schema version 1 的 deterministic JSON 字串，輸出最多 64 KiB；它不寫檔。`from_json()` 對重複欄位、未知欄位、錯誤 enum/type、超量事件或超量 JSON fail closed。`replay()` 只逐筆讀取已消毒的不可變事件，不接受或呼叫 transport，也不連線瀏覽器或送出輸入；`clear()` 只清除此物件的記憶體內容。達到紀錄上限或紀錄器發生錯誤時，runner 仍照原有流程執行，不改變呼叫順序、停止條件或重試行為。
+
+```python
+exported = timeline.to_json()  # 呼叫端可自行決定是否保留這個字串
+offline_copy = OperationTimeline.from_json(exported)
+events = tuple(event.as_dict() for event in offline_copy.replay())  # 只檢視，不會重跑 workflow
+timeline.clear()
+```
+
+這是 caller-owned 的本機 Python helper；已註冊的定義與選用時間軸都只存於記憶體，沒有 MCP batch tool、背景工作、provider SDK、模型迴圈或自動檔案寫入。fake transport 測試使用合成表單，未啟動真實瀏覽器、第三方頁面或 GUI。真實瀏覽器接收端與 provider/model loop acceptance 尚未完成。

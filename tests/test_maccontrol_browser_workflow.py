@@ -17,6 +17,7 @@ from clients.maccontrol_browser_workflow import (
     WorkflowDefinitionError,
     WorkflowStep,
 )
+from clients.maccontrol_operation_timeline import MAX_EVENTS, OperationTimeline
 
 
 class FakeClock:
@@ -49,6 +50,15 @@ class FakeBrowserMCP:
         self.raise_action: Exception | None = None
         self.clock: FakeClock | None = None
         self.advance_on_action_seconds = 0.0
+        self.target_role = "textbox"
+        self.target_text = "Search"
+        self.page_url = "https://private.example.test/form?token=do-not-return"
+        self.page_title = "Private synthetic form"
+        self.page_content = "Saved: private synthetic value"
+        self.action_message = "Sensitive form value must not escape this fake response."
+        self.ref_value: str | None = None
+        self.extra_snapshot_evidence: dict[str, Any] = {}
+        self.extra_action_evidence: dict[str, Any] = {}
 
     def __call__(
         self,
@@ -62,30 +72,32 @@ class FakeBrowserMCP:
         self.calls.append((tool, arguments, timeout))
         if tool == "mac_browser_snapshot":
             self.snapshot_count += 1
-            ref = f"mc-{self.snapshot_count:032x}"
+            ref = self.ref_value or f"mc-{self.snapshot_count:032x}"
             self.snapshot_refs.append(ref)
-            items: list[dict[str, Any]] = [{"role": "textbox", "text": "Search", "ref": ref}]
+            items: list[dict[str, Any]] = [{"role": self.target_role, "text": self.target_text, "ref": ref}]
             if self.duplicate_target:
-                items.append({"role": "textbox", "text": "Search", "ref": f"mc-{self.snapshot_count + 100:032x}"})
+                items.append({"role": self.target_role, "text": self.target_text,
+                              "ref": f"mc-{self.snapshot_count + 100:032x}"})
             if self.malformed_item:
-                items.append({"text": "Search"})
+                items.append({"text": self.target_text})
             evidence: dict[str, Any] = {
                 "connected": True,
                 "user_action_required": False,
                 "busy": False,
                 "owner_active": False,
                 "tab_id": arguments["tab_id"],
-                "url": "https://private.example.test/form?token=do-not-return",
-                "title": "Private synthetic form",
+                "url": self.page_url,
+                "title": self.page_title,
                 "items": items,
                 "truncated": self.truncated_snapshot,
             }
             if not self.omit_snapshot_browser:
                 evidence["browser"] = self.snapshot_browser or arguments["browser"]
             if arguments.get("include_content") is True:
-                evidence["content"] = ([{"type": "paragraph", "text": "Saved: private synthetic value"}]
+                evidence["content"] = ([{"type": "paragraph", "text": self.page_content}]
                                         if self.visible and self.filled_value is not None else [])
                 evidence["content_truncated"] = False
+            evidence.update(self.extra_snapshot_evidence)
             return {"isError": False, "structuredContent": evidence, "content": []}
         if tool != "mac_browser_action":
             raise AssertionError(f"unexpected tool: {tool}")
@@ -114,7 +126,8 @@ class FakeBrowserMCP:
                 "delivered": True,
                 "outcome_unknown": False,
                 "verified": arguments["action"] == "fill_text",
-                "message": "Sensitive form value must not escape this fake response.",
+                "message": self.action_message,
+                **self.extra_action_evidence,
             },
             "content": [],
         }
@@ -300,7 +313,9 @@ class BrowserWorkflowTests(unittest.TestCase):
             "verified": False,
             "message": "Inspect the page before retrying.",
         }
-        runner = self.make_runner(fake)
+        timeline = OperationTimeline()
+        clock = FakeClock()
+        runner = BrowserWorkflowRunner(fake, clock=clock, sleep=clock.sleep, timeline=timeline)
         runner.register(BrowserWorkflow(
             "unknown", "chrome", 17,
             (WorkflowStep.act("fill", role="textbox", label="Search", action="fill_text", text="x"),),
@@ -312,6 +327,10 @@ class BrowserWorkflowTests(unittest.TestCase):
         self.assertEqual(result["steps"][0]["state"], "outcome_unknown")
         self.assertIsNone(result["steps"][0]["delivered"])
         self.assertEqual(len(fake.action_calls), 1)
+        events = tuple(timeline.replay())
+        self.assertEqual([event.state for event in events], ["transport_returned", "transport_returned"])
+        self.assertNotIn("delivered", timeline.to_json())
+        self.assertNotIn("verified", timeline.to_json())
 
     def test_action_transport_timeout_is_unknown_and_never_retried(self) -> None:
         fake = FakeBrowserMCP()
@@ -380,6 +399,121 @@ class BrowserWorkflowTests(unittest.TestCase):
                 (WorkflowStep.act("fill", role="textbox", label="Search", action="javascript", text="x"),),
             ))
         self.assertEqual(fake.calls, [])
+
+    def test_opt_in_timeline_omits_all_caller_and_page_secrets(self) -> None:
+        fake = FakeBrowserMCP()
+        fake.target_role = "ROLE_TEXT_SECRET"
+        fake.target_text = "LOCATOR_LABEL_SECRET"
+        fake.page_url = "https://ORIGIN_SECRET.invalid/path?URL_SECRET"
+        fake.page_title = "PAGE_TITLE_SECRET"
+        fake.page_content = "PAGE_BODY_SECRET EXPECTED_TEXT_SECRET READBACK_TEXT_SECRET"
+        fake.action_message = "ERROR_MESSAGE_SECRET"
+        fake.ref_value = "mc-REF_IDENTIFIER_SECRET"
+        fake.extra_snapshot_evidence = {
+            "screenshot": "SCREENSHOT_SECRET",
+            "image": "IMAGE_SECRET",
+            "ocr": "OCR_SECRET",
+            "password": "PASSWORD_SECRET",
+        }
+        fake.extra_action_evidence = {
+            "chat_text": "CHAT_SECRET",
+            "input_value": "INPUT_VALUE_SECRET",
+        }
+        timeline = OperationTimeline()
+        clock = FakeClock()
+        runner = BrowserWorkflowRunner(fake, clock=clock, sleep=clock.sleep, timeline=timeline)
+        runner.register(BrowserWorkflow(
+            name="WORKFLOW_NAME_SECRET",
+            browser="chrome",
+            tab_id=987654321,
+            steps=(
+                WorkflowStep.locate("LOCATE_STEP_ID_SECRET", role="ROLE_TEXT_SECRET",
+                                    label="LOCATOR_LABEL_SECRET"),
+                WorkflowStep.act("ACTION_STEP_ID_SECRET", role="ROLE_TEXT_SECRET",
+                                 label="LOCATOR_LABEL_SECRET", action="fill_text",
+                                 text="ACTION_INPUT_SECRET"),
+                WorkflowStep.wait_for_text("WAIT_STEP_ID_SECRET", expected_text="EXPECTED_TEXT_SECRET"),
+                WorkflowStep.readback_text("READBACK_STEP_ID_SECRET", expected_text="READBACK_TEXT_SECRET"),
+            ),
+        ))
+
+        result = runner.run("WORKFLOW_NAME_SECRET")
+        exported = timeline.to_json()
+        replayed = json.dumps([event.as_dict() for event in timeline.replay()], sort_keys=True)
+
+        self.assertEqual(result.state, "completed")
+        self.assertEqual(len(fake.calls), 5)
+        self.assertEqual([event.call_kind for event in timeline.replay()], [
+            "snapshot", "snapshot", "action", "snapshot", "snapshot",
+        ])
+        sentinels = (
+            "WORKFLOW_NAME_SECRET", "LOCATE_STEP_ID_SECRET", "ACTION_STEP_ID_SECRET",
+            "WAIT_STEP_ID_SECRET", "READBACK_STEP_ID_SECRET", "ROLE_TEXT_SECRET",
+            "LOCATOR_LABEL_SECRET", "ACTION_INPUT_SECRET", "INPUT_VALUE_SECRET",
+            "EXPECTED_TEXT_SECRET", "READBACK_TEXT_SECRET", "PAGE_BODY_SECRET",
+            "PAGE_TITLE_SECRET", "URL_SECRET", "ORIGIN_SECRET", "987654321",
+            "chrome", "REF_IDENTIFIER_SECRET", "SCREENSHOT_SECRET", "IMAGE_SECRET",
+            "OCR_SECRET", "ERROR_MESSAGE_SECRET", "PASSWORD_SECRET", "CHAT_SECRET",
+            "input_value",
+        )
+        for sentinel in sentinels:
+            self.assertNotIn(sentinel, exported)
+            self.assertNotIn(sentinel, replayed)
+        self.assertTrue(all(event.operation_path == "browser_dom" for event in timeline.replay()))
+
+    def test_transport_error_is_recorded_without_raw_error_or_delivery_claim(self) -> None:
+        fake = FakeBrowserMCP()
+        fake.raise_action = TimeoutError("EXCEPTION_TEXT_SECRET with private URL_SECRET")
+        timeline = OperationTimeline()
+        clock = FakeClock()
+        runner = BrowserWorkflowRunner(fake, clock=clock, sleep=clock.sleep, timeline=timeline)
+        runner.register(BrowserWorkflow(
+            "unknown_dispatch",
+            "chrome",
+            17,
+            (WorkflowStep.act("step", role="textbox", label="Search", action="fill_text",
+                              text="PASSWORD_SECRET"),),
+        ))
+
+        result = runner.run("unknown_dispatch")
+        events = tuple(timeline.replay())
+        exported = timeline.to_json()
+
+        self.assertEqual(result.steps[0].state, "outcome_unknown")
+        self.assertEqual([event.state for event in events], ["transport_returned", "transport_raised"])
+        self.assertNotIn("delivered", exported)
+        self.assertNotIn("verified", exported)
+        for sentinel in ("EXCEPTION_TEXT_SECRET", "URL_SECRET", "PASSWORD_SECRET"):
+            self.assertNotIn(sentinel, exported)
+
+    def test_full_timeline_does_not_change_workflow_dispatch_or_result(self) -> None:
+        fake = FakeBrowserMCP()
+        timeline = OperationTimeline()
+        for _ in range(MAX_EVENTS):
+            timeline.record_browser_call(
+                call_kind="snapshot",
+                step_kind="locate",
+                duration_ms=0,
+                state="transport_returned",
+            )
+        clock = FakeClock()
+        runner = BrowserWorkflowRunner(fake, clock=clock, sleep=clock.sleep, timeline=timeline)
+        runner.register(BrowserWorkflow(
+            "timeline_full",
+            "chrome",
+            17,
+            (WorkflowStep.act("click", role="textbox", label="Search", action="click"),),
+        ))
+
+        result = runner.run("timeline_full")
+
+        self.assertEqual(result.state, "completed")
+        self.assertEqual(result.steps[0].state, "dispatched_unverified")
+        self.assertEqual([name for name, _, _ in fake.calls], [
+            "mac_browser_snapshot", "mac_browser_action",
+        ])
+        self.assertEqual(len(fake.action_calls), 1)
+        self.assertEqual(len(timeline), MAX_EVENTS)
 
 
 if __name__ == "__main__":

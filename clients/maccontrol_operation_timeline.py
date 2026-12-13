@@ -1,0 +1,244 @@
+"""Privacy-safe, in-memory operation events for offline browser workflow review.
+
+This module intentionally has no browser, transport, input, filesystem, or network
+dependency. Events describe only whether the injected local transport returned or
+raised; they do not claim that a browser action was delivered or verified.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
+from typing import Any
+
+
+SCHEMA = "maccontrol.operation-timeline"
+SCHEMA_VERSION = 1
+MAX_EVENTS = 256
+MAX_JSON_BYTES = 65_536
+MAX_DURATION_MS = 86_400_000
+
+_OPERATION_PATH = "browser_dom"
+_CALL_KINDS = frozenset({"snapshot", "action"})
+_STEP_KINDS = frozenset({"locate", "action", "wait_visible_text", "readback"})
+_ACTIONS = frozenset({"click", "fill_text", "check", "uncheck", "select_option", "scroll_into_view"})
+_STATES = frozenset({"transport_returned", "transport_raised"})
+_BASE_FIELDS = frozenset({"sequence", "operation_path", "call_kind", "step_kind", "duration_ms", "state"})
+_OPTIONAL_FIELDS = frozenset({"action"})
+_ENVELOPE_FIELDS = frozenset({"schema", "version", "events"})
+
+
+@dataclass(frozen=True)
+class TimelineEvent:
+    """A validated event containing only fixed enums and bounded primitive evidence."""
+
+    sequence: int
+    call_kind: str
+    step_kind: str
+    duration_ms: int
+    state: str
+    action: str | None = None
+
+    @property
+    def operation_path(self) -> str:
+        return _OPERATION_PATH
+
+    def as_dict(self) -> dict[str, Any]:
+        """Return a fresh allowlisted representation suitable for offline display."""
+
+        result: dict[str, Any] = {
+            "sequence": self.sequence,
+            "operation_path": _OPERATION_PATH,
+            "call_kind": self.call_kind,
+            "step_kind": self.step_kind,
+            "duration_ms": self.duration_ms,
+            "state": self.state,
+        }
+        if self.action is not None:
+            result["action"] = self.action
+        return result
+
+
+class OperationTimeline:
+    """A bounded, opt-in in-memory timeline with deterministic JSON export/import."""
+
+    __slots__ = ("_events",)
+
+    def __init__(self) -> None:
+        self._events: list[TimelineEvent] = []
+
+    def __len__(self) -> int:
+        return len(self._events)
+
+    def record_browser_call(
+        self,
+        *,
+        call_kind: str,
+        step_kind: str,
+        duration_ms: int,
+        state: str,
+        action: str | None = None,
+    ) -> TimelineEvent:
+        """Append one validated local transport event; no caller text is accepted."""
+
+        if len(self._events) >= MAX_EVENTS:
+            raise OverflowError("operation timeline event limit reached")
+        event = _make_event(
+            sequence=len(self._events) + 1,
+            call_kind=call_kind,
+            step_kind=step_kind,
+            duration_ms=duration_ms,
+            state=state,
+            action=action,
+        )
+        self._events.append(event)
+        return event
+
+    def replay(self) -> Iterator[TimelineEvent]:
+        """Iterate over an immutable snapshot of sanitized events, with no dispatch."""
+
+        return iter(tuple(self._events))
+
+    def clear(self) -> None:
+        """Clear only this in-memory timeline."""
+
+        self._events.clear()
+
+    def to_json(self) -> str:
+        """Export deterministic, versioned JSON after validating the bounded shape."""
+
+        payload = {
+            "schema": SCHEMA,
+            "version": SCHEMA_VERSION,
+            "events": [event.as_dict() for event in self._events],
+        }
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        if len(encoded.encode("utf-8")) > MAX_JSON_BYTES:
+            raise ValueError("operation timeline export exceeds the JSON byte limit")
+        return encoded
+
+    @classmethod
+    def from_json(cls, data: str | bytes) -> "OperationTimeline":
+        """Load sanitized events from bounded JSON; reject any unknown shape or value."""
+
+        if isinstance(data, bytes):
+            if len(data) > MAX_JSON_BYTES:
+                raise ValueError("operation timeline JSON exceeds the byte limit")
+            try:
+                source = data.decode("utf-8", errors="strict")
+            except UnicodeDecodeError as exc:
+                raise ValueError("operation timeline JSON must be UTF-8") from exc
+        elif isinstance(data, str):
+            try:
+                encoded_data = data.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise ValueError("operation timeline JSON must be valid Unicode") from exc
+            if len(encoded_data) > MAX_JSON_BYTES:
+                raise ValueError("operation timeline JSON exceeds the byte limit")
+            source = data
+        else:
+            raise TypeError("operation timeline JSON must be str or bytes")
+
+        try:
+            payload = json.loads(
+                source,
+                object_pairs_hook=_reject_duplicate_keys,
+                parse_constant=_reject_json_constant,
+            )
+        except (json.JSONDecodeError, RecursionError, ValueError) as exc:
+            raise ValueError("operation timeline JSON is malformed") from exc
+        if not isinstance(payload, Mapping) or set(payload) != _ENVELOPE_FIELDS:
+            raise ValueError("operation timeline JSON has an unsupported envelope")
+        if payload.get("schema") != SCHEMA or type(payload.get("version")) is not int or payload["version"] != SCHEMA_VERSION:
+            raise ValueError("operation timeline schema or version is unsupported")
+        raw_events = payload.get("events")
+        if not isinstance(raw_events, list) or len(raw_events) > MAX_EVENTS:
+            raise ValueError("operation timeline event list is invalid or too large")
+
+        timeline = cls()
+        for expected_sequence, raw_event in enumerate(raw_events, start=1):
+            event = _event_from_mapping(raw_event, expected_sequence)
+            timeline._events.append(event)
+        return timeline
+
+
+def _make_event(
+    *,
+    sequence: int,
+    call_kind: str,
+    step_kind: str,
+    duration_ms: int,
+    state: str,
+    action: str | None,
+) -> TimelineEvent:
+    if type(sequence) is not int or not 1 <= sequence <= MAX_EVENTS:
+        raise ValueError("sequence is outside the supported range")
+    if type(call_kind) is not str or type(step_kind) is not str or type(state) is not str:
+        raise ValueError("enum fields must be strings")
+    if action is not None and type(action) is not str:
+        raise ValueError("action must be a string enum")
+    if call_kind not in _CALL_KINDS:
+        raise ValueError("call_kind is unsupported")
+    if step_kind not in _STEP_KINDS:
+        raise ValueError("step_kind is unsupported")
+    if type(duration_ms) is not int or not 0 <= duration_ms <= MAX_DURATION_MS:
+        raise ValueError("duration_ms is outside the supported range")
+    if state not in _STATES:
+        raise ValueError("state is unsupported")
+    if call_kind == "action" and step_kind != "action":
+        raise ValueError("action calls must belong to action steps")
+    if step_kind == "action":
+        if action not in _ACTIONS:
+            raise ValueError("action step requires a supported action enum")
+    elif action is not None:
+        raise ValueError("only action steps may include an action enum")
+    return TimelineEvent(
+        sequence=sequence,
+        call_kind=call_kind,
+        step_kind=step_kind,
+        duration_ms=duration_ms,
+        state=state,
+        action=action,
+    )
+
+
+def _event_from_mapping(raw_event: Any, expected_sequence: int) -> TimelineEvent:
+    if not isinstance(raw_event, Mapping):
+        raise ValueError("timeline event must be an object")
+    keys = set(raw_event)
+    if not _BASE_FIELDS <= keys or keys - (_BASE_FIELDS | _OPTIONAL_FIELDS):
+        raise ValueError("timeline event has an unsupported shape")
+    for key in ("sequence", "duration_ms"):
+        if type(raw_event.get(key)) is not int:
+            raise ValueError("timeline numeric fields must be integers")
+    for key in ("operation_path", "call_kind", "step_kind", "state"):
+        if type(raw_event.get(key)) is not str:
+            raise ValueError("timeline enum fields must be strings")
+    if raw_event["sequence"] != expected_sequence:
+        raise ValueError("timeline sequence must be contiguous and ordered")
+    if raw_event["operation_path"] != _OPERATION_PATH:
+        raise ValueError("timeline operation path is unsupported")
+    if "action" in raw_event and type(raw_event["action"]) is not str:
+        raise ValueError("timeline action must be a string enum")
+    return _make_event(
+        sequence=raw_event["sequence"],
+        call_kind=raw_event["call_kind"],
+        step_kind=raw_event["step_kind"],
+        duration_ms=raw_event["duration_ms"],
+        state=raw_event["state"],
+        action=raw_event.get("action"),
+    )
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON object key")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"unsupported JSON constant: {value}")
