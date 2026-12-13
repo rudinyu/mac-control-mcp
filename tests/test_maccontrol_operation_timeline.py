@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import inspect
 import json
 import sys
@@ -23,6 +24,7 @@ from clients.maccontrol_operation_timeline import (
 )
 from clients.maccontrol_timeline_transport import (
     NATIVE_MCP_TOOL_ALLOWLIST,
+    AsyncNativeMCPTimelineTransport,
     NativeMCPTimelineTransport,
 )
 
@@ -591,6 +593,189 @@ class OperationTimelineTests(unittest.TestCase):
             )
         timeline.clear()
         self.assertEqual(len(timeline), 0)
+
+
+class AsyncNativeMCPTimelineTransportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_allowlisted_transport_preserves_exact_call_and_result(self) -> None:
+        timeline = OperationTimeline()
+        response = {"isError": True, "body": "ASYNC_RESPONSE_SENTINEL"}
+        calls: list[tuple[object, object, object]] = []
+
+        async def transport(name: str, arguments: object, *, timeout: float) -> object:
+            calls.append((name, arguments, timeout))
+            return response
+
+        wrapped = AsyncNativeMCPTimelineTransport(transport, timeline)
+        tool_name = "mac_ax_action"
+        arguments = {
+            "app": "ASYNC_APP_SENTINEL",
+            "window_id": "ASYNC_WINDOW_SENTINEL",
+            "text": "ASYNC_TEXT_SENTINEL",
+            "x": "ASYNC_COORDINATE_SENTINEL",
+            "password": "ASYNC_PASSWORD_SENTINEL",
+        }
+        timeout = float("17.25")
+
+        actual = await wrapped(tool_name, arguments, timeout=timeout)
+
+        self.assertIs(actual, response)
+        self.assertEqual(len(calls), 1)
+        self.assertIs(calls[0][0], tool_name)
+        self.assertIs(calls[0][1], arguments)
+        self.assertIs(calls[0][2], timeout)
+        event = next(timeline.replay())
+        self.assertEqual(event.operation_path, "native_mcp")
+        self.assertEqual(event.action, tool_name)
+        self.assertEqual(event.state, "transport_returned")
+        self.assertIsNone(event.failure_kind)
+        exported = timeline.to_json()
+        for sentinel in (
+            "ASYNC_RESPONSE_SENTINEL", "ASYNC_APP_SENTINEL", "ASYNC_WINDOW_SENTINEL",
+            "ASYNC_TEXT_SENTINEL", "ASYNC_COORDINATE_SENTINEL", "ASYNC_PASSWORD_SENTINEL",
+        ):
+            self.assertNotIn(sentinel, exported)
+
+    async def test_unknown_tool_is_awaited_without_recording(self) -> None:
+        timeline = OperationTimeline()
+        result = {"response": "UNKNOWN_ASYNC_RESULT_SENTINEL"}
+        calls: list[tuple[object, object, object]] = []
+
+        async def transport(name: object, arguments: object, *, timeout: object) -> object:
+            calls.append((name, arguments, timeout))
+            return result
+
+        wrapped = AsyncNativeMCPTimelineTransport(transport, timeline)
+        tool_name = "mac_unknown_async_tool"
+        arguments = {"text": "UNKNOWN_ASYNC_ARGUMENT_SENTINEL"}
+        timeout = 4.5
+
+        actual = await wrapped(tool_name, arguments, timeout=timeout)
+
+        self.assertIs(actual, result)
+        self.assertEqual(len(calls), 1)
+        self.assertIs(calls[0][0], tool_name)
+        self.assertIs(calls[0][1], arguments)
+        self.assertIs(calls[0][2], timeout)
+        self.assertEqual(len(timeline), 0)
+
+    async def test_timeout_exception_and_other_base_exception_are_reraised_and_classified(self) -> None:
+        class SyntheticBaseException(BaseException):
+            pass
+
+        error_cases = (
+            (TimeoutError("ASYNC_TIMEOUT_MESSAGE_SENTINEL"), "timeout"),
+            (RuntimeError("ASYNC_EXCEPTION_MESSAGE_SENTINEL"), "transport_error"),
+            (SyntheticBaseException("ASYNC_BASE_EXCEPTION_MESSAGE_SENTINEL"), "interrupted"),
+        )
+        for raised, expected_kind in error_cases:
+            with self.subTest(expected_kind=expected_kind):
+                timeline = OperationTimeline()
+
+                async def transport(name: str, arguments: object, *, timeout: float) -> object:
+                    raise raised
+
+                wrapped = AsyncNativeMCPTimelineTransport(transport, timeline)
+                with self.assertRaises(type(raised)) as caught:
+                    await wrapped("mac_key", {"key": "ASYNC_PRIVATE_KEY_SENTINEL"}, timeout=2.0)
+                self.assertIs(caught.exception, raised)
+                event = next(timeline.replay())
+                self.assertEqual(event.state, "transport_raised")
+                self.assertEqual(event.failure_kind, expected_kind)
+                exported = timeline.to_json()
+                for secret in (
+                    type(raised).__name__, str(raised), "ASYNC_TIMEOUT_MESSAGE_SENTINEL",
+                    "ASYNC_EXCEPTION_MESSAGE_SENTINEL", "ASYNC_BASE_EXCEPTION_MESSAGE_SENTINEL",
+                    "ASYNC_PRIVATE_KEY_SENTINEL",
+                ):
+                    self.assertNotIn(secret, exported)
+
+    async def test_task_cancellation_propagates_and_records_only_interrupted(self) -> None:
+        timeline = OperationTimeline()
+        started = asyncio.Event()
+        calls: list[object] = []
+        cancellations: list[asyncio.CancelledError] = []
+
+        async def transport(name: str, arguments: object, *, timeout: float) -> object:
+            calls.append(name)
+            started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError as cancellation:
+                cancellations.append(cancellation)
+                raise
+
+        wrapped = AsyncNativeMCPTimelineTransport(transport, timeline)
+        task = asyncio.create_task(
+            wrapped("mac_ax_action", {"text": "CANCELLED_ASYNC_TEXT_SENTINEL"}, timeout=9.0)
+        )
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+        task.cancel("CANCELLED_ASYNC_MESSAGE_SENTINEL")
+
+        with self.assertRaises(asyncio.CancelledError) as caught:
+            await task
+
+        self.assertTrue(task.cancelled())
+        self.assertEqual(calls, ["mac_ax_action"])
+        self.assertIs(caught.exception, cancellations[0])
+        event = next(timeline.replay())
+        self.assertEqual(event.state, "transport_raised")
+        self.assertEqual(event.failure_kind, "interrupted")
+        exported = timeline.to_json()
+        self.assertNotIn("CancelledError", exported)
+        self.assertNotIn("CANCELLED_ASYNC_MESSAGE_SENTINEL", exported)
+        self.assertNotIn("CANCELLED_ASYNC_TEXT_SENTINEL", exported)
+        self.assertEqual(str(caught.exception), "CANCELLED_ASYNC_MESSAGE_SENTINEL")
+
+    async def test_full_and_failing_recorder_do_not_change_async_transport_behavior(self) -> None:
+        full_timeline = OperationTimeline()
+        for _ in range(MAX_EVENTS):
+            full_timeline.record_browser_call(
+                call_kind="snapshot",
+                step_kind="locate",
+                duration_ms=0,
+                state="transport_returned",
+            )
+        full_response = {"body": "ASYNC_FULL_TIMELINE_RESULT_SENTINEL"}
+        full_calls: list[int] = []
+
+        async def full_transport(name: str, arguments: object, *, timeout: float) -> object:
+            full_calls.append(1)
+            return full_response
+
+        full_wrapper = AsyncNativeMCPTimelineTransport(full_transport, full_timeline)
+        self.assertIs(await full_wrapper("mac_find", {}, timeout=1.0), full_response)
+        self.assertEqual(full_calls, [1])
+        self.assertEqual(len(full_timeline), MAX_EVENTS)
+
+        failing_timeline = OperationTimeline()
+        failure_response = {"body": "ASYNC_RECORDER_FAILURE_RESULT_SENTINEL"}
+
+        async def returning_transport(name: str, arguments: object, *, timeout: float) -> object:
+            return failure_response
+
+        wrapper = AsyncNativeMCPTimelineTransport(returning_transport, failing_timeline)
+        with patch.object(
+            OperationTimeline,
+            "record_native_mcp_call",
+            side_effect=RuntimeError("ASYNC_RECORDER_FAILURE_SENTINEL"),
+        ):
+            self.assertIs(await wrapper("mac_find", {}, timeout=1.0), failure_response)
+        self.assertEqual(len(failing_timeline), 0)
+
+        raised = RuntimeError("ASYNC_ORIGINAL_TRANSPORT_ERROR_SENTINEL")
+
+        async def raising_transport(name: str, arguments: object, *, timeout: float) -> object:
+            raise raised
+
+        raising_wrapper = AsyncNativeMCPTimelineTransport(raising_transport, OperationTimeline())
+        with patch.object(
+            OperationTimeline,
+            "record_native_mcp_call",
+            side_effect=RuntimeError("ASYNC_RECORDER_FAILURE_SENTINEL"),
+        ):
+            with self.assertRaises(RuntimeError) as caught:
+                await raising_wrapper("mac_key", {}, timeout=1.0)
+        self.assertIs(caught.exception, raised)
 
 
 if __name__ == "__main__":

@@ -193,6 +193,8 @@
 
 **本次 bounded first slice（0.53.0／build 78）：**把 `OperationTimeline` 升為 schema v2，保留嚴格接受 v1／v2 的匯入；未修改的 browser-only v1 文件匯出仍 byte-stable，追加新事件時才升級到 v2。browser workflow、OpenAI／Anthropic visual adapter 與 allowlisted native MCP wrapper 的 transport 拋錯事件，可選擇記固定 `failure_kind`：`TimeoutError` → `timeout`、一般 `Exception` → `transport_error`、其他 `BaseException` → `interrupted`。正常回傳的事件（即使 MCP 結果帶 `isError`）不含此欄。絕不記錄例外類別名稱、訊息或物件；timeout／一般錯誤／中斷的處理、回傳或重新拋出、重試和 best-effort 記錄器行為維持原樣。仍只在記憶體記錄且離線 replay 不派送；本增量沒有完成畫面遮蔽或第 16 項完整驗收。
 
+**本次 bounded first slice（0.54.0／build 79）：**新增 `AsyncNativeMCPTimelineTransport`，供 caller 選擇包裝既有 caller-owned async MCP tools/call transport。它以一次 `await` 原樣轉交工具名稱、arguments 物件與 timeout，並原樣回傳 result；與同步 wrapper 共用固定 native MCP allowlist，未知工具照常 await 透傳但不記錄。raised transport 的 `TimeoutError`、一般 `Exception`、`asyncio.CancelledError`／其他 `BaseException` 沿用 schema v2 的 `timeout`、`transport_error`、`interrupted` 分類，只記 enum 與耗時，然後原樣重拋原例外／取消；不檢查 arguments 或 response、不 shield cancellation、不重試。滿載或失敗的記錄器不影響 await、回傳或重拋。離線測試以 async fake transport 驗證精確轉送、結果身份、未知工具、三類錯誤、task cancellation 與 recorder failure；不呼叫真實 API、不操作 GUI。仍未完成第 16 項完整 GUI 時間軸、畫面遮蔽或其他驗收。
+
 ### 17．帶修飾鍵的點擊、拖曳路徑與限時按住
 
 目前支援快捷鍵、起終點拖曳、帶修飾鍵的截圖綁定左鍵／右鍵點擊與拖曳及捲動、經過多個中間路點的拖曳，以及左鍵 click 和鍵盤「修飾鍵＋單鍵或 2–4 普通鍵」的限時按住。`type` 是逐字 Unicode 輸入，使用成對文字事件，不代表可持續按住的實體單鍵；文字按住列為 known issue，需先定義接收端行為，目前維持逐字輸入。按住操作須在取消、失焦或工作階段結束時釋放代理已按下的鍵或按鈕。[現有視窗與路徑核對](../Sources/MacControl/ComputerUseScreen.swift) · [Claude API 的按住與修飾鍵](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool) · [Cua 拖曳事件](https://cua.ai/docs/cua-driver/reference/mcp-tools/pointer-cursor-and-browser)
