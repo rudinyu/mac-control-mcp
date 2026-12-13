@@ -102,6 +102,18 @@ class ToolsCallTransport(Protocol):
     ) -> Mapping[str, Any]: ...
 
 
+class AsyncToolsCallTransport(Protocol):
+    """An asynchronous caller-owned MCP tools/call transport for one session."""
+
+    async def __call__(
+        self,
+        name: str,
+        arguments: Mapping[str, Any],
+        *,
+        timeout: float,
+    ) -> Mapping[str, Any]: ...
+
+
 class ComputerClientError(Exception):
     """Base error for rejected provider calls or invalid MCP responses."""
 
@@ -424,7 +436,11 @@ class _MacControlComputerAdapter:
             # Optional diagnostics must never change dispatch or result handling.
             pass
 
-    def _perform(self, action: str, parameters: Mapping[str, Any]) -> _Capture:
+    def _prepare_transport_call(
+        self,
+        action: str,
+        parameters: Mapping[str, Any],
+    ) -> tuple[bool, _Screenshot | None, dict[str, Any], int | None]:
         screenshot_action = action == "screenshot"
         previous = self._screenshot
         if not screenshot_action:
@@ -445,27 +461,72 @@ class _MacControlComputerAdapter:
         # Consume locally before sending. A timeout or malformed result must never replay the action.
         self._screenshot = None
         started_ns = self._timeline_start()
+        return screenshot_action, previous, arguments, started_ns
+
+    def _record_transport_exception(
+        self,
+        action: str,
+        screenshot_action: bool,
+        started_ns: int | None,
+        error: BaseException,
+    ) -> None:
+        self._record_transport_outcome(
+            action,
+            started_ns,
+            "transport_raised",
+            transport_failure_kind(error),
+        )
+
+    @staticmethod
+    def _dispatch_error_for_transport(
+        action: str,
+        screenshot_action: bool,
+        error: BaseException,
+    ) -> MCPDispatchError | None:
+        if isinstance(error, TimeoutError):
+            return MCPDispatchError(
+                action,
+                outcome_unknown=not screenshot_action,
+                timed_out=True,
+            )
+        if isinstance(error, Exception):
+            return MCPDispatchError(action, outcome_unknown=not screenshot_action)
+        return None
+
+    def _perform(self, action: str, parameters: Mapping[str, Any]) -> _Capture:
+        screenshot_action, previous, arguments, started_ns = self._prepare_transport_call(action, parameters)
         try:
             result = self._transport(TOOL_NAME, arguments, timeout=self.timeout)
         except BaseException as error:
-            self._record_transport_outcome(
-                action,
-                started_ns,
-                "transport_raised",
-                transport_failure_kind(error),
-            )
-            if isinstance(error, TimeoutError):
-                raise MCPDispatchError(
-                    action,
-                    outcome_unknown=not screenshot_action,
-                    timed_out=True,
-                ) from None
-            if isinstance(error, Exception):
-                raise MCPDispatchError(action, outcome_unknown=not screenshot_action) from None
+            self._record_transport_exception(action, screenshot_action, started_ns, error)
+            dispatch_error = self._dispatch_error_for_transport(action, screenshot_action, error)
+            if dispatch_error is not None:
+                raise dispatch_error from None
             raise
-        else:
-            self._record_transport_outcome(action, started_ns, "transport_returned")
+        self._record_transport_outcome(action, started_ns, "transport_returned")
+        return self._process_transport_result(action, parameters, result, screenshot_action, previous)
 
+    async def _perform_async(self, action: str, parameters: Mapping[str, Any]) -> _Capture:
+        screenshot_action, previous, arguments, started_ns = self._prepare_transport_call(action, parameters)
+        try:
+            result = await self._transport(TOOL_NAME, arguments, timeout=self.timeout)
+        except BaseException as error:
+            self._record_transport_exception(action, screenshot_action, started_ns, error)
+            dispatch_error = self._dispatch_error_for_transport(action, screenshot_action, error)
+            if dispatch_error is not None:
+                raise dispatch_error from None
+            raise
+        self._record_transport_outcome(action, started_ns, "transport_returned")
+        return self._process_transport_result(action, parameters, result, screenshot_action, previous)
+
+    def _process_transport_result(
+        self,
+        action: str,
+        parameters: Mapping[str, Any],
+        result: Any,
+        screenshot_action: bool,
+        previous: _Screenshot | None,
+    ) -> _Capture:
         if not isinstance(result, Mapping):
             raise MCPProtocolError("The MCP transport returned a non-object result.")
         metadata = result.get("structuredContent")
@@ -574,6 +635,22 @@ class _MacControlComputerAdapter:
     def _perform_for_provider(self, action: str, parameters: Mapping[str, Any]) -> _Capture:
         try:
             return self._perform(action, parameters)
+        except MCPProtocolError as error:
+            if action == "screenshot":
+                raise
+            raise MCPProtocolError(
+                f"{error} The input may have been posted, but its outcome is unknown. "
+                "Do not resend it; request a fresh screenshot before further input.",
+                outcome_unknown=True,
+            ) from None
+
+    async def _perform_for_provider_async(
+        self,
+        action: str,
+        parameters: Mapping[str, Any],
+    ) -> _Capture:
+        try:
+            return await self._perform_async(action, parameters)
         except MCPProtocolError as error:
             if action == "screenshot":
                 raise
@@ -734,6 +811,56 @@ class OpenAIComputerAdapter(_MacControlComputerAdapter):
             raise UnsupportedActionError(
                 f"Mapped scroll values must fit MacControl's +/-{_SCROLL_LIMIT} line limit."
             )
+
+
+class AsyncOpenAIComputerAdapter(OpenAIComputerAdapter):
+    """Async counterpart to :class:`OpenAIComputerAdapter` for one MCP session."""
+
+    def __init__(
+        self,
+        transport: AsyncToolsCallTransport,
+        *,
+        app: str,
+        window_id: int | None = None,
+        full_resolution: bool = False,
+        timeout: float = 60.0,
+        timeline: OperationTimeline | None = None,
+    ) -> None:
+        super().__init__(
+            transport,  # type: ignore[arg-type]
+            app=app,
+            window_id=window_id,
+            full_resolution=full_resolution,
+            timeout=timeout,
+            timeline=timeline,
+        )
+
+    async def handle_call(self, call: Mapping[str, Any]) -> DispatchResult:
+        if not isinstance(call, Mapping) or call.get("type") != "computer_call":
+            raise UnsupportedActionError("Expected an OpenAI Responses computer_call object.")
+        call_id = _require_string(call.get("call_id"), "call_id")
+        self._claim_provider_id(call_id)
+        if call.get("status") != "completed":
+            raise UnsupportedActionError("Only completed OpenAI computer_call items can be dispatched.")
+        pending = call.get("pending_safety_checks")
+        if not isinstance(pending, list) or pending:
+            raise UnsupportedActionError("OpenAI safety checks must be empty before dispatch.")
+        actions = call.get("actions")
+        if not isinstance(actions, list) or len(actions) != 1:
+            if isinstance(actions, list) and len(actions) > 1:
+                self.invalidate()
+            raise UnsupportedActionError("Exactly one OpenAI computer action is allowed per call.")
+        action, parameters = self._map_action(actions[0])
+        capture = await self._perform_for_provider_async(action, parameters)
+        provider_output = {
+            "type": "computer_call_output",
+            "call_id": call_id,
+            "output": {
+                "type": "computer_screenshot",
+                "image_url": f"data:image/jpeg;base64,{capture.image_base64}",
+            },
+        }
+        return self._evidence_result(capture, provider_output)
 
 
 class AnthropicComputerAdapter(_MacControlComputerAdapter):
@@ -934,8 +1061,108 @@ class AnthropicComputerAdapter(_MacControlComputerAdapter):
         raise UnsupportedActionError(f"Anthropic computer member {name!r} is not supported.")
 
 
+class AsyncAnthropicComputerAdapter(AnthropicComputerAdapter):
+    """Async counterpart to :class:`AnthropicComputerAdapter` for one MCP session."""
+
+    def __init__(
+        self,
+        transport: AsyncToolsCallTransport,
+        *,
+        app: str,
+        window_id: int | None = None,
+        full_resolution: bool = False,
+        timeout: float = 60.0,
+        timeline: OperationTimeline | None = None,
+    ) -> None:
+        super().__init__(
+            transport,  # type: ignore[arg-type]
+            app=app,
+            window_id=window_id,
+            full_resolution=full_resolution,
+            timeout=timeout,
+            timeline=timeline,
+        )
+
+    async def handle_response(self, response: Mapping[str, Any]) -> DispatchResult:
+        if not isinstance(response, Mapping) or not isinstance(response.get("content"), list):
+            raise UnsupportedActionError("Expected an Anthropic Message response with content blocks.")
+        blocks = response["content"]
+        computer_calls = [
+            block for block in blocks
+            if isinstance(block, Mapping)
+            and block.get("type") == "tool_use"
+            and block.get("toolset_name") == "computer"
+        ]
+        if not computer_calls:
+            return DispatchResult(provider_output=[], mcp_evidence={})
+        if response.get("stop_reason") != "tool_use":
+            return self._error_results(computer_calls, "Anthropic response was not stopped for tool use.")
+        if len(computer_calls) != 1:
+            self.invalidate()
+            return self._error_results(
+                computer_calls,
+                "This adapter accepts one computer action per response; the batch was rejected before any MCP call. Capture a fresh screenshot before a new single action.",
+            )
+
+        block = computer_calls[0]
+        tool_id = _require_string(block.get("id"), "tool_use id")
+        action: str | None = None
+        action_dispatched = False
+        try:
+            self._claim_provider_id(tool_id)
+            action, parameters = self._map_action(block.get("name"), block.get("input"))
+            capture = await self._perform_for_provider_async(action, parameters)
+            action_dispatched = action != "screenshot"
+            self._validate_image_limits(capture)
+        except ComputerClientError as error:
+            message = str(error)
+            if action_dispatched or getattr(error, "outcome_unknown", False):
+                if "Do not resend it" not in message:
+                    message += (
+                        " The input may have been posted and its effect is unverified. "
+                        "Do not resend it; capture a fresh screenshot before any further input."
+                    )
+            return self._error_results(
+                [block],
+                message,
+                claim_ids=tool_id not in self._seen_provider_ids,
+            )
+
+        if action == "screenshot":
+            content: list[dict[str, Any]] = [
+                {
+                    "type": "text",
+                    "text": "This image is the selected app window only. Coordinates use its top-left image-pixel origin; the full desktop is not captured.",
+                },
+                self._anthropic_image(capture.image_base64),
+            ]
+        else:
+            content = [
+                {
+                    "type": "text",
+                    "text": (
+                        "MacControl reports event_posted=true, delivered=unknown, verified=false. "
+                        "The event receipt and UI effect are unverified; inspect this screenshot before deciding what to do next."
+                    ),
+                },
+                self._anthropic_image(capture.image_base64),
+            ]
+        provider_output = [
+            {
+                "type": "tool_result",
+                "tool_use_id": tool_id,
+                "toolset_name": "computer",
+                "content": content,
+            }
+        ]
+        return self._evidence_result(capture, provider_output)
+
+
 __all__ = [
     "ANTHROPIC_TOOLSET",
+    "AsyncAnthropicComputerAdapter",
+    "AsyncOpenAIComputerAdapter",
+    "AsyncToolsCallTransport",
     "ComputerClientError",
     "DispatchResult",
     "MCPDispatchError",

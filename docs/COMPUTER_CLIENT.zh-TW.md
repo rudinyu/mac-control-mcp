@@ -1,12 +1,12 @@
 # OpenAI／Claude Computer Use 配接器
 
-`clients/maccontrol_computer.py` 是一個使用 Python 標準函式庫的輸入配接核心。它接收呼叫端已取得的 provider tool call，透過呼叫端注入的同步 MCP `tools/call` transport 呼叫同一 session 中的 `mac_computer_use`，再把最新的 JPEG 視窗圖整理成該 provider 的 tool result。
+`clients/maccontrol_computer.py` 是一個使用 Python 標準函式庫的輸入配接核心。它接收呼叫端已取得的 provider tool call，透過呼叫端注入的同步或非同步 MCP `tools/call` transport 呼叫同一 session 中的 `mac_computer_use`，再把最新的 JPEG 視窗圖整理成該 provider 的 tool result。
 
 此模組不實作模型迴圈、不安裝或匯入 OpenAI／Anthropic SDK、不讀取 API key，也不呼叫外部模型 API。呼叫端負責建立 MCP session、管理模型憑證和 provider 對話，並把 `DispatchResult.provider_output` 送回同一個 provider 對話。
 
 ## 使用方式
 
-transport 必須已綁定一個初始化完成的 MCP session，接受 `(tool_name, arguments, timeout=seconds)`，並回傳 MCP tools/call 的 mapping 結果，其中包含 `structuredContent` 與 `content` 圖片區塊。此介面不建立 session，也不接管背景工作。
+transport 必須已綁定一個初始化完成的 MCP session，接受 `(tool_name, arguments, timeout=seconds)`，並回傳 MCP tools/call 的 mapping 結果，其中包含 `structuredContent` 與 `content` 圖片區塊。同步 adapter 使用一般 callable；async adapter 使用能 await 的 callable，介面都不建立 session，也不接管背景工作。
 
 ```python
 from clients.maccontrol_computer import OpenAIComputerAdapter
@@ -39,6 +39,18 @@ tool_definition = adapter.toolset_definition()
 result = adapter.handle_response(anthropic_message)
 send_to_same_provider_conversation(result.provider_output)
 ```
+
+Async transport 可使用 `AsyncOpenAIComputerAdapter` 或 `AsyncAnthropicComputerAdapter`。它們接受與同步 adapter 相同的 provider call/message shape，也回傳相同的 `DispatchResult` 格式；呼叫端需 await 每次處理：
+
+```python
+from clients.maccontrol_computer import AsyncOpenAIComputerAdapter
+
+adapter = AsyncOpenAIComputerAdapter(caller_async_tools_call, app="Safari")
+result = await adapter.handle_call(computer_call)
+send_to_same_provider_conversation(result.provider_output)
+```
+
+Anthropic 使用 `await adapter.handle_response(message)`。兩個 async adapter 都不引入 SDK、不建立 MCP session、不呼叫 provider API，也不處理 provider 對話 loop。
 
 如果其他程式碼透過同一 MCP session 呼叫 `mac_computer_use`，先呼叫 `adapter.invalidate()`。若 MCP transport timeout、回應無法驗證或 session 狀態不明，adapter 會丟棄本機 token；先取得新截圖、檢查畫面，再交下一個視覺輸入。它不會自動重試。`invalidate()` 只作廢截圖 token，不會解除已固定的 PID／window ID／bundle ID；要換 App 或視窗，請建立新的 adapter instance。
 
@@ -77,7 +89,7 @@ OpenAI action 的完整 schema 仍允許 `drag`、`move`、`wait`、其他 click
 
 ## 選用的本機操作時間軸
 
-`OpenAIComputerAdapter` 和 `AnthropicComputerAdapter` 都接受 `timeline=OperationTimeline()`；省略時不記錄。每次實際呼叫 transport 後，只記固定 `computer_use_visual` 路徑、`screenshot`／`click`／`double_click`／`right_click`／`drag`／`scroll`／`type`／`key` enum、耗時毫秒，以及 `transport_returned` 或 `transport_raised`。新時間軸使用 schema v2；只有 transport 拋錯時才記固定 `failure_kind`：`timeout`、`transport_error` 或 `interrupted`。回傳的 MCP 結果即使帶 `isError` 也沒有 `failure_kind`。目前 adapter 不支援的動作不會被派送，也不會產生事件。
+`OpenAIComputerAdapter`、`AnthropicComputerAdapter` 和兩個 async counterpart 都接受 `timeline=OperationTimeline()`；省略時不記錄。每次實際呼叫 transport 後，只記固定 `computer_use_visual` 路徑、`screenshot`／`click`／`double_click`／`right_click`／`drag`／`scroll`／`type`／`key` enum、耗時毫秒，以及 `transport_returned` 或 `transport_raised`。新時間軸使用 schema v2；只有 transport 拋錯時才記固定 `failure_kind`：`timeout`、`transport_error` 或 `interrupted`。回傳的 MCP 結果即使帶 `isError` 也沒有 `failure_kind`。目前 adapter 不支援的動作不會被派送，也不會產生事件。
 
 事件不包含 App／視窗識別、provider call/tool ID、座標、修飾鍵、鍵名、輸入文字、URL、截圖 ID、JPEG／OCR、回應本文、例外類別／文字／物件，也不回報 delivery 或 verification。時間軸只在記憶體保存；呼叫端可自行使用 `to_json()` 匯出，`replay()` 只檢視已消毒事件且不派送任何 transport。既有 browser-only v1 JSON 仍可匯入；未修改的 v1 輸入匯出仍保留 v1，新增記錄時升級至 v2。記錄器已滿或記錄過程拋錯時會略過該筆，adapter 的 dispatch、token 消耗、錯誤處理及回傳圖片維持原有行為。此選項不會額外呼叫 provider API 或增加桌面輸入。
 
@@ -111,7 +123,7 @@ Async wrapper 只 `await` 一次並原樣轉交工具名稱、arguments 物件�
 
 ## 驗證狀態與限制
 
-`python3 -B tests/test_computer_client.py` 使用合成 JPEG marker 與 fake MCP transport，離線檢查 provider 參數和 mouse modifier 映射、錯誤 chord 在 dispatch 前拒絕、token/keyboard 契約、失敗與 timeout、stale token、錯誤證據、target pinning、批次拒絕、provider result shape，以及兩 provider 的 timeline 隱私／回傳行為和記錄器滿載／例外行為；另驗證 OpenAI adapter 的 timeout／一般錯誤／中斷分類。`python3 -B tests/test_maccontrol_browser_workflow.py` 覆蓋 browser transport 的三種固定失敗分類與原有停止／中斷行為。`python3 -B tests/test_maccontrol_operation_timeline.py` 驗證未修改 browser-only v1 匯入仍 byte-stable、追加事件時升級 v2、computer-use 與 native MCP allowlist/path-kind 配對、sync／async native transport 精確轉送工具名／arguments／timeout 和回傳物件、timeout／一般錯誤／中斷分類與原例外身份保留、async task cancellation 傳播、returned event 不可含 `failure_kind`、隱私 sentinel 未進入匯出或 replay、未知工具透傳，以及記錄器滿載／失敗時的行為；replay 維持離線且不派送。這些不是 OpenAI／Anthropic API 呼叫，也不是 SDK 相容性測試。未做實機視窗驗收，未在真實 provider 端驗證 JPEG／限制回應；支援範圍限於表格中的單視窗、單 action 子集。真實 macOS MCP session 的 transport 由呼叫端供應。
+`python3 -B tests/test_computer_client.py` 使用合成 JPEG marker 與 fake MCP transport，離線檢查 provider 參數和 mouse modifier 映射、錯誤 chord 在 dispatch 前拒絕、token/keyboard 契約、失敗與 timeout、stale token、錯誤證據、target pinning、批次拒絕、provider result shape，以及 sync／async 兩 provider adapter 的 timeline 隱私／回傳行為和記錄器滿載／例外行為；另驗證 async OpenAI／Anthropic screenshot 與輸入流程、timeout／一般錯誤／取消分類、取消原樣傳播及輸入 token 作廢。`python3 -B tests/test_maccontrol_browser_workflow.py` 覆蓋 browser transport 的三種固定失敗分類與原有停止／中斷行為。`python3 -B tests/test_maccontrol_operation_timeline.py` 驗證未修改 browser-only v1 匯入仍 byte-stable、追加事件時升級 v2、computer-use 與 native MCP allowlist/path-kind 配對、sync／async native transport 精確轉送工具名／arguments／timeout 和回傳物件、timeout／一般錯誤／中斷分類與原例外身份保留、async task cancellation 傳播、returned event 不可含 `failure_kind`、隱私 sentinel 未進入匯出或 replay、未知工具透傳，以及記錄器滿載／失敗時的行為；replay 維持離線且不派送。這些不是 OpenAI／Anthropic API 呼叫，也不是 SDK 相容性測試。未做實機視窗驗收，未在真實 provider 端驗證 JPEG／限制回應；支援範圍限於表格中的單視窗、單 action 子集。真實 macOS MCP session 的 transport 由呼叫端供應。
 
 ## 官方 schema 來源
 

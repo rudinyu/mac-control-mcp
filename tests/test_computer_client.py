@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import sys
@@ -14,6 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from clients.maccontrol_computer import (
     ANTHROPIC_TOOLSET,
+    AsyncAnthropicComputerAdapter,
+    AsyncOpenAIComputerAdapter,
     AnthropicComputerAdapter,
     MCPDispatchError,
     MCPProtocolError,
@@ -136,6 +139,25 @@ class FakeMCPTransport:
         }
         result.update(self.response_extra)
         return result
+
+
+class AsyncFakeMCPTransport:
+    """Asynchronous shell around the same offline-only MCP response fixture."""
+
+    def __init__(self, fake: FakeMCPTransport) -> None:
+        self.fake = fake
+        self.calls: list[tuple[str, Mapping[str, Any], float]] = []
+
+    async def __call__(
+        self,
+        name: str,
+        arguments: Mapping[str, Any],
+        *,
+        timeout: float,
+    ) -> Mapping[str, Any]:
+        self.calls.append((name, arguments, timeout))
+        await asyncio.sleep(0)
+        return self.fake(name, arguments, timeout=timeout)
 
 
 def _openai_call(call_id: str, *actions: dict[str, Any]) -> dict[str, Any]:
@@ -946,6 +968,379 @@ class AnthropicAdapterTests(unittest.TestCase):
         )
         self.assertTrue(stale.provider_output[0]["is_error"])
         self.assertEqual(len(fake.calls), calls_after_rejection)
+
+
+class AsyncComputerAdapterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_openai_screenshot_and_click_keep_provider_shape_and_redact_timeline(self) -> None:
+        image_marker = b"ASYNC_OPENAI_IMAGE_BYTES_SENTINEL"
+        fake = FakeMCPTransport(image_marker=image_marker)
+        fake.screenshot_id_prefix = "ASYNC_OPENAI_SCREENSHOT_ID_SENTINEL"
+        fake.metadata_extra = {"ocr": "ASYNC_OPENAI_OCR_SENTINEL"}
+        fake.response_extra = {"response_body": "ASYNC_OPENAI_RESPONSE_SENTINEL"}
+        transport = AsyncFakeMCPTransport(fake)
+        timeline = OperationTimeline()
+        adapter = AsyncOpenAIComputerAdapter(
+            transport,
+            app="ASYNC_OPENAI_APP_SENTINEL",
+            window_id=55,
+            timeout=12.5,
+            timeline=timeline,
+        )
+
+        screenshot_call = _openai_call(
+            "ASYNC_OPENAI_CALL_SCREENSHOT_SENTINEL", {"type": "screenshot"}
+        )
+        click_call = _openai_call(
+            "ASYNC_OPENAI_CALL_CLICK_SENTINEL",
+            {"type": "click", "button": "left", "x": 613, "y": 479},
+        )
+        type_call = _openai_call(
+            "ASYNC_OPENAI_CALL_TYPE_SENTINEL",
+            {"type": "type", "text": "ASYNC_OPENAI_INPUT_TEXT_SENTINEL"},
+        )
+        screenshot = await adapter.handle_call(screenshot_call)
+        first_screenshot_id = fake.latest_screenshot_id
+        click = await adapter.handle_call(click_call)
+        typed = await adapter.handle_call(type_call)
+
+        sync_fake = FakeMCPTransport(image_marker=image_marker)
+        sync_fake.screenshot_id_prefix = "ASYNC_OPENAI_SCREENSHOT_ID_SENTINEL"
+        sync_fake.metadata_extra = {"ocr": "ASYNC_OPENAI_OCR_SENTINEL"}
+        sync_fake.response_extra = {"response_body": "ASYNC_OPENAI_RESPONSE_SENTINEL"}
+        sync_adapter = OpenAIComputerAdapter(
+            sync_fake,
+            app="ASYNC_OPENAI_APP_SENTINEL",
+            window_id=55,
+            timeout=12.5,
+        )
+        self.assertEqual(screenshot, sync_adapter.handle_call(screenshot_call))
+        self.assertEqual(click, sync_adapter.handle_call(click_call))
+        self.assertEqual(typed, sync_adapter.handle_call(type_call))
+
+        self.assertEqual(screenshot.provider_output["type"], "computer_call_output")
+        self.assertEqual(screenshot.provider_output["call_id"], "ASYNC_OPENAI_CALL_SCREENSHOT_SENTINEL")
+        self.assertTrue(screenshot.provider_output["output"]["image_url"].startswith("data:image/jpeg;base64,"))
+        self.assertEqual(click.provider_output["call_id"], "ASYNC_OPENAI_CALL_CLICK_SENTINEL")
+        self.assertEqual(len(transport.calls), 3)
+        self.assertEqual([call[0] for call in transport.calls], ["mac_computer_use"] * 3)
+        self.assertTrue(all(call[2] == 12.5 for call in transport.calls))
+        self.assertEqual([call[1]["action"] for call in transport.calls], ["screenshot", "click", "type"])
+        self.assertEqual(transport.calls[1][1]["screenshot_id"], first_screenshot_id)
+        events = tuple(timeline.replay())
+        self.assertEqual([event.action for event in events], ["screenshot", "click", "type"])
+        self.assertTrue(all(event.operation_path == "computer_use_visual" for event in events))
+        self.assertTrue(all(event.state == "transport_returned" for event in events))
+        self.assertTrue(all(event.failure_kind is None for event in events))
+        exported = timeline.to_json()
+        replayed = json.dumps([event.as_dict() for event in events], sort_keys=True)
+        secrets = (
+            "ASYNC_OPENAI_IMAGE_BYTES_SENTINEL", fake.jpeg,
+            "ASYNC_OPENAI_SCREENSHOT_ID_SENTINEL", "ASYNC_OPENAI_OCR_SENTINEL",
+            "ASYNC_OPENAI_RESPONSE_SENTINEL", "ASYNC_OPENAI_APP_SENTINEL",
+            "ASYNC_OPENAI_CALL_SCREENSHOT_SENTINEL", "ASYNC_OPENAI_CALL_CLICK_SENTINEL",
+            "ASYNC_OPENAI_CALL_TYPE_SENTINEL", "ASYNC_OPENAI_INPUT_TEXT_SENTINEL",
+            "613", "479", str(fake.window_id),
+        )
+        for secret in secrets:
+            self.assertNotIn(secret, exported)
+            self.assertNotIn(secret, replayed)
+        self.assertNotIn("verified", exported)
+        self.assertNotIn("delivered", exported)
+
+    async def test_anthropic_screenshot_and_click_keep_tool_result_shape_and_redact_timeline(self) -> None:
+        image_marker = b"ASYNC_ANTHROPIC_IMAGE_BYTES_SENTINEL"
+        fake = FakeMCPTransport(image_marker=image_marker)
+        fake.screenshot_id_prefix = "ASYNC_ANTHROPIC_SCREENSHOT_ID_SENTINEL"
+        fake.metadata_extra = {"ocr_text": "ASYNC_ANTHROPIC_OCR_SENTINEL"}
+        fake.response_extra = {"response_body": "ASYNC_ANTHROPIC_RESPONSE_SENTINEL"}
+        transport = AsyncFakeMCPTransport(fake)
+        timeline = OperationTimeline()
+        adapter = AsyncAnthropicComputerAdapter(
+            transport,
+            app="ASYNC_ANTHROPIC_APP_SENTINEL",
+            window_id=55,
+            timeout=15.0,
+            timeline=timeline,
+        )
+
+        screenshot_response = _anthropic_response(
+            _anthropic_call("ASYNC_ANTHROPIC_TOOL_SCREENSHOT_SENTINEL", "screenshot", {})
+        )
+        click_response = _anthropic_response(
+            _anthropic_call(
+                "ASYNC_ANTHROPIC_TOOL_CLICK_SENTINEL",
+                "left_click",
+                {"coordinate": [613, 479], "text": "shift"},
+            )
+        )
+        type_response = _anthropic_response(
+            _anthropic_call(
+                "ASYNC_ANTHROPIC_TOOL_TYPE_SENTINEL",
+                "type",
+                {"text": "ASYNC_ANTHROPIC_INPUT_TEXT_SENTINEL"},
+            )
+        )
+        screenshot = await adapter.handle_response(screenshot_response)
+        click = await adapter.handle_response(click_response)
+        typed = await adapter.handle_response(type_response)
+
+        sync_fake = FakeMCPTransport(image_marker=image_marker)
+        sync_fake.screenshot_id_prefix = "ASYNC_ANTHROPIC_SCREENSHOT_ID_SENTINEL"
+        sync_fake.metadata_extra = {"ocr_text": "ASYNC_ANTHROPIC_OCR_SENTINEL"}
+        sync_fake.response_extra = {"response_body": "ASYNC_ANTHROPIC_RESPONSE_SENTINEL"}
+        sync_adapter = AnthropicComputerAdapter(
+            sync_fake,
+            app="ASYNC_ANTHROPIC_APP_SENTINEL",
+            window_id=55,
+            timeout=15.0,
+        )
+        self.assertEqual(screenshot, sync_adapter.handle_response(screenshot_response))
+        self.assertEqual(click, sync_adapter.handle_response(click_response))
+        self.assertEqual(typed, sync_adapter.handle_response(type_response))
+
+        self.assertEqual(screenshot.provider_output[0]["type"], "tool_result")
+        self.assertEqual(screenshot.provider_output[0]["tool_use_id"], "ASYNC_ANTHROPIC_TOOL_SCREENSHOT_SENTINEL")
+        self.assertEqual(screenshot.provider_output[0]["toolset_name"], "computer")
+        self.assertIn("image", [part["type"] for part in screenshot.provider_output[0]["content"]])
+        self.assertEqual(click.provider_output[0]["tool_use_id"], "ASYNC_ANTHROPIC_TOOL_CLICK_SENTINEL")
+        self.assertEqual(len(transport.calls), 3)
+        self.assertEqual([call[1]["action"] for call in transport.calls], ["screenshot", "click", "type"])
+        self.assertTrue(all(call[2] == 15.0 for call in transport.calls))
+        events = tuple(timeline.replay())
+        self.assertEqual([event.action for event in events], ["screenshot", "click", "type"])
+        self.assertTrue(all(event.state == "transport_returned" for event in events))
+        self.assertTrue(all(event.failure_kind is None for event in events))
+        exported = timeline.to_json()
+        replayed = json.dumps([event.as_dict() for event in events], sort_keys=True)
+        secrets = (
+            "ASYNC_ANTHROPIC_IMAGE_BYTES_SENTINEL", fake.jpeg,
+            "ASYNC_ANTHROPIC_SCREENSHOT_ID_SENTINEL", "ASYNC_ANTHROPIC_OCR_SENTINEL",
+            "ASYNC_ANTHROPIC_RESPONSE_SENTINEL", "ASYNC_ANTHROPIC_APP_SENTINEL",
+            "ASYNC_ANTHROPIC_TOOL_SCREENSHOT_SENTINEL", "ASYNC_ANTHROPIC_TOOL_CLICK_SENTINEL",
+            "ASYNC_ANTHROPIC_TOOL_TYPE_SENTINEL", "ASYNC_ANTHROPIC_INPUT_TEXT_SENTINEL",
+            "613", "479", "shift", str(fake.window_id),
+        )
+        for secret in secrets:
+            self.assertNotIn(secret, exported)
+            self.assertNotIn(secret, replayed)
+        self.assertNotIn("verified", exported)
+        self.assertNotIn("delivered", exported)
+
+    async def test_timeout_and_ordinary_error_are_classified_without_retry_for_both_providers(self) -> None:
+        scenarios = (
+            ("openai", TimeoutError("ASYNC_TIMEOUT_SENTINEL"), "timeout"),
+            ("openai", RuntimeError("ASYNC_OPENAI_EXCEPTION_SENTINEL"), "transport_error"),
+            ("anthropic", TimeoutError("ASYNC_ANTHROPIC_TIMEOUT_SENTINEL"), "timeout"),
+            ("anthropic", RuntimeError("ASYNC_EXCEPTION_SENTINEL"), "transport_error"),
+        )
+        for provider, raised, expected_kind in scenarios:
+            with self.subTest(provider=provider, expected_kind=expected_kind):
+                fake = FakeMCPTransport()
+                transport = AsyncFakeMCPTransport(fake)
+                timeline = OperationTimeline()
+                if provider == "openai":
+                    adapter = AsyncOpenAIComputerAdapter(
+                        transport, app="TestApp", window_id=55, timeline=timeline
+                    )
+                    await adapter.handle_call(
+                        _openai_call("ASYNC_FAILURE_OPENAI_SCREENSHOT", {"type": "screenshot"})
+                    )
+                    fake.raise_next = raised
+                    with self.assertRaises(MCPDispatchError) as caught:
+                        await adapter.handle_call(_openai_call(
+                            "ASYNC_FAILURE_OPENAI_INPUT",
+                            {"type": "click", "button": "left", "x": 10, "y": 10},
+                        ))
+                    self.assertTrue(caught.exception.outcome_unknown)
+                    if isinstance(raised, TimeoutError):
+                        self.assertTrue(caught.exception.timed_out)
+                    calls_after_error = len(transport.calls)
+                    with self.assertRaises(StaleScreenshotError):
+                        await adapter.handle_call(_openai_call(
+                            "ASYNC_FAILURE_OPENAI_NO_RETRY",
+                            {"type": "click", "button": "left", "x": 10, "y": 10},
+                        ))
+                    self.assertEqual(len(transport.calls), calls_after_error)
+                else:
+                    adapter = AsyncAnthropicComputerAdapter(
+                        transport, app="TestApp", window_id=55, timeline=timeline
+                    )
+                    await adapter.handle_response(
+                        _anthropic_response(
+                            _anthropic_call("ASYNC_FAILURE_ANTHROPIC_SCREENSHOT", "screenshot", {})
+                        )
+                    )
+                    fake.raise_next = raised
+                    result = await adapter.handle_response(
+                        _anthropic_response(
+                            _anthropic_call(
+                                "ASYNC_FAILURE_ANTHROPIC_INPUT",
+                                "left_click",
+                                {"coordinate": [10, 10]},
+                            )
+                        )
+                    )
+                    self.assertTrue(result.provider_output[0]["is_error"])
+                    calls_after_error = len(transport.calls)
+                    stale = await adapter.handle_response(
+                        _anthropic_response(
+                            _anthropic_call(
+                                "ASYNC_FAILURE_ANTHROPIC_NO_RETRY",
+                                "left_click",
+                                {"coordinate": [10, 10]},
+                            )
+                        )
+                    )
+                    self.assertTrue(stale.provider_output[0]["is_error"])
+                    self.assertEqual(len(transport.calls), calls_after_error)
+                self.assertEqual(len(transport.calls), 2)
+                self.assertEqual(len(fake.calls), 2)
+                events = tuple(timeline.replay())
+                self.assertEqual([event.state for event in events], ["transport_returned", "transport_raised"])
+                self.assertEqual([event.failure_kind for event in events], [None, expected_kind])
+                exported = timeline.to_json()
+                self.assertNotIn(str(raised), exported)
+                self.assertNotIn(type(raised).__name__, exported)
+
+    async def test_cancellation_is_reraised_and_consumes_input_token_without_retry(self) -> None:
+        for provider in ("openai", "anthropic"):
+            with self.subTest(provider=provider):
+                fake = FakeMCPTransport()
+                timeline = OperationTimeline()
+                started = asyncio.Event()
+                cancellations: list[asyncio.CancelledError] = []
+                calls: list[tuple[str, Mapping[str, Any], float]] = []
+
+                async def transport(
+                    name: str,
+                    arguments: Mapping[str, Any],
+                    *,
+                    timeout: float,
+                ) -> Mapping[str, Any]:
+                    calls.append((name, arguments, timeout))
+                    if arguments["action"] == "screenshot":
+                        return fake(name, arguments, timeout=timeout)
+                    started.set()
+                    try:
+                        await asyncio.Future()
+                    except asyncio.CancelledError as cancellation:
+                        cancellations.append(cancellation)
+                        raise
+
+                if provider == "openai":
+                    adapter = AsyncOpenAIComputerAdapter(
+                        transport, app="TestApp", window_id=55, timeline=timeline
+                    )
+                    await adapter.handle_call(
+                        _openai_call("ASYNC_CANCEL_SCREENSHOT_CALL", {"type": "screenshot"})
+                    )
+
+                    async def dispatch_input() -> Any:
+                        return await adapter.handle_call(
+                            _openai_call(
+                                "ASYNC_CANCEL_INPUT_CALL",
+                                {"type": "click", "button": "left", "x": 10, "y": 10},
+                            )
+                        )
+
+                else:
+                    adapter = AsyncAnthropicComputerAdapter(
+                        transport, app="TestApp", window_id=55, timeline=timeline
+                    )
+                    await adapter.handle_response(
+                        _anthropic_response(
+                            _anthropic_call("ASYNC_CANCEL_SCREENSHOT_TOOL", "screenshot", {})
+                        )
+                    )
+
+                    async def dispatch_input() -> Any:
+                        return await adapter.handle_response(
+                            _anthropic_response(
+                                _anthropic_call(
+                                    "ASYNC_CANCEL_INPUT_TOOL",
+                                    "left_click",
+                                    {"coordinate": [10, 10]},
+                                )
+                            )
+                        )
+
+                task = asyncio.create_task(dispatch_input())
+                await asyncio.wait_for(started.wait(), timeout=1.0)
+                task.cancel("ASYNC_CANCEL_MESSAGE_SENTINEL")
+                with self.assertRaises(asyncio.CancelledError) as caught:
+                    await task
+
+                self.assertTrue(task.cancelled())
+                self.assertIs(caught.exception, cancellations[0])
+                self.assertEqual(len(calls), 2)
+                events = tuple(timeline.replay())
+                self.assertEqual([event.state for event in events], ["transport_returned", "transport_raised"])
+                self.assertEqual([event.failure_kind for event in events], [None, "interrupted"])
+                exported = timeline.to_json()
+                self.assertNotIn("ASYNC_CANCEL_MESSAGE_SENTINEL", exported)
+                self.assertNotIn("CancelledError", exported)
+
+                if provider == "openai":
+                    with self.assertRaises(StaleScreenshotError):
+                        await adapter.handle_call(
+                            _openai_call(
+                                "ASYNC_CANCEL_RETRY_CALL",
+                                {"type": "click", "button": "left", "x": 10, "y": 10},
+                            )
+                        )
+                else:
+                    stale = await adapter.handle_response(
+                        _anthropic_response(
+                            _anthropic_call(
+                                "ASYNC_CANCEL_RETRY_TOOL",
+                                "left_click",
+                                {"coordinate": [10, 10]},
+                            )
+                        )
+                    )
+                    self.assertTrue(stale.provider_output[0]["is_error"])
+                self.assertEqual(len(calls), 2)
+
+    async def test_full_or_failing_recorder_does_not_change_async_screenshot_result(self) -> None:
+        full_timeline = OperationTimeline()
+        for _ in range(MAX_EVENTS):
+            full_timeline.record_browser_call(
+                call_kind="snapshot",
+                step_kind="locate",
+                duration_ms=0,
+                state="transport_returned",
+            )
+        full_fake = FakeMCPTransport()
+        full_transport = AsyncFakeMCPTransport(full_fake)
+        full_adapter = AsyncOpenAIComputerAdapter(
+            full_transport, app="TestApp", window_id=55, timeline=full_timeline
+        )
+        result = await full_adapter.handle_call(
+            _openai_call("ASYNC_FULL_TIMELINE_CALL", {"type": "screenshot"})
+        )
+        self.assertEqual(result.provider_output["output"]["type"], "computer_screenshot")
+        self.assertEqual(len(full_transport.calls), 1)
+        self.assertEqual(len(full_timeline), MAX_EVENTS)
+
+        failing_timeline = OperationTimeline()
+        failing_fake = FakeMCPTransport()
+        failing_transport = AsyncFakeMCPTransport(failing_fake)
+        failing_adapter = AsyncAnthropicComputerAdapter(
+            failing_transport, app="TestApp", window_id=55, timeline=failing_timeline
+        )
+        with patch.object(
+            OperationTimeline,
+            "record_computer_use_call",
+            side_effect=RuntimeError("ASYNC_RECORDER_FAILURE_SENTINEL"),
+        ):
+            result = await failing_adapter.handle_response(
+                _anthropic_response(
+                    _anthropic_call("ASYNC_FAILING_RECORDER_TOOL", "screenshot", {})
+                )
+            )
+        self.assertEqual(result.provider_output[0]["type"], "tool_result")
+        self.assertEqual(len(failing_transport.calls), 1)
+        self.assertEqual(len(failing_timeline), 0)
 
 
 if __name__ == "__main__":
