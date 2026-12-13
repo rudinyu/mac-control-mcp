@@ -132,6 +132,7 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertIn("call mac_prepare_web_accessibility for that named app", instructions)
 
         listed = self.request("tools/list")["result"]["tools"]
+        listed_by_name = {tool["name"]: tool for tool in listed}
         self.assertEqual(
             {tool["name"] for tool in listed},
             {
@@ -143,6 +144,18 @@ class MCPProtocolTests(unittest.TestCase):
         )
         check_tool_descriptions(self, listed)
         check_output_schemas(self, listed)
+        browser_snapshot = listed_by_name["mac_browser_snapshot"]
+        browser_cursor = browser_snapshot["inputSchema"]["properties"]["content_cursor"]
+        self.assertEqual(browser_cursor["type"], "string")
+        self.assertEqual(browser_cursor["maxLength"], 52)
+        self.assertEqual(browser_cursor["pattern"], r"^bcp-[0-9a-f]{48}$")
+        self.assertIn("include_content:true", browser_cursor["description"])
+        self.assertIn("single-use", browser_cursor["description"])
+        self.assertEqual(browser_snapshot["outputSchema"]["properties"]["next_content_cursor"]["pattern"],
+                         r"^bcp-[0-9a-f]{48}$")
+        self.assertIn("400 characters", browser_snapshot["description"])
+        self.assertIn("no scrolling", browser_snapshot["description"])
+        self.assertTrue(browser_snapshot["annotations"]["readOnlyHint"])
         curtain_enable = next(tool for tool in listed if tool["name"] == "mac_curtain_enable")
         self.assertEqual(curtain_enable["inputSchema"], {"type": "object", "properties": {}, "additionalProperties": False})
         self.assertEqual(curtain_enable["outputSchema"]["properties"]["state"]["enum"], ["active"])
@@ -325,6 +338,29 @@ class MCPProtocolTests(unittest.TestCase):
             with self.subTest(name=name):
                 response = self.request("tools/call", {"name": name, "arguments": arguments})
                 self.assertTrue(response["result"]["isError"])
+
+    def test_browser_snapshot_cursor_arguments_are_rejected_before_bridge(self):
+        listed = {tool["name"]: tool for tool in self.request("tools/list")["result"]["tools"]}
+        tool = listed["mac_browser_snapshot"]
+        valid_shape = "bcp-" + "a" * 48
+        cases = [
+            ({"browser": "chrome", "tab_id": 7, "content_cursor": valid_shape},
+             "content_cursor requires include_content:true."),
+            ({"browser": "chrome", "tab_id": 7, "include_content": False, "content_cursor": valid_shape},
+             "content_cursor requires include_content:true."),
+            ({"browser": "chrome", "tab_id": 7, "include_content": True, "content_cursor": "forged"},
+             "content_cursor is not a valid continuation token."),
+        ]
+        for arguments, expected_message in cases:
+            with self.subTest(arguments=arguments):
+                result = self.request("tools/call", {"name": "mac_browser_snapshot", "arguments": arguments})["result"]
+                self.assertFalse(result.get("isError", False))
+                check_structured_result(self, tool, result)
+                payload = result["structuredContent"]
+                self.assertEqual(payload["message"], expected_message)
+                self.assertFalse(payload["user_action_required"])
+                self.assertFalse(payload["connected"])
+                self.assertNotIn("content", payload)
 
     def test_07_compatible_owner_checks_target_before_anything_else(self):
         # These fail on the app alone, before the screenshot, permission, or coordinate checks.

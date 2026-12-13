@@ -10,6 +10,12 @@ func browserContentBooleanValue(_ raw: Any) -> Bool? {
     return value.boolValue
 }
 
+func browserContentCursorValue(_ raw: Any) -> String? {
+    guard let value = raw as? String,
+          value.range(of: "^bcp-[0-9a-f]{48}$", options: .regularExpression) != nil else { return nil }
+    return value
+}
+
 private final class BrowserPeer {
     let browser: String
     let descriptor: Int32
@@ -479,18 +485,22 @@ final class BrowserControl {
                                      ["browser", "source", "connected", "user_action_required", "message"]),
              "annotations": ["readOnlyHint": true, "openWorldHint": false]],
             ["name": "mac_browser_snapshot",
-             "description": "Read a bounded semantic DOM snapshot from an authorized tab. URL query and fragment, password fields, and field values are never returned. Set include_content to true to also read a bounded set of visible headings, paragraphs, list items, and table cells. Content is omitted by default. Each new snapshot invalidates prior refs; changed or unsuitable targets are rejected. Snapshot refs can be used with mac_browser_action.",
+             "description": "Read a bounded semantic DOM snapshot from an authorized tab. URL query and fragment, password fields, and field values are never returned. Set include_content to true to read visible headings, paragraphs, list items, and table cells. When page limits cause truncation, pass the single-use next_content_cursor to another include_content snapshot on the same unchanged page; no scrolling occurs. Each text item remains capped at 400 characters and its omitted tail cannot be continued. Content is omitted by default. Each snapshot invalidates prior refs; changed or unsuitable targets are rejected.",
              "inputSchema": ["type": "object", "properties": ["browser": browser, "tab_id": tab,
                                                                      "max_items": ["type": "integer", "minimum": 1, "maximum": 100,
                                                                                    "description": "Maximum semantic elements to return; capped at 100."],
                                                                      "include_content": ["type": "boolean",
-                                                                                         "description": "Opt in to reading bounded visible body text. Defaults to false."]],
+                                                                                         "description": "Opt in to reading bounded visible body text. Defaults to false."],
+                                                                     "content_cursor": ["type": "string", "maxLength": 52,
+                                                                                        "pattern": "^bcp-[0-9a-f]{48}$",
+                                                                                        "description": "Single-use continuation from the same unchanged authorized document. Requires include_content:true; expired, reused, or stale cursors require a new snapshot."]],
                              "required": ["browser", "tab_id"], "additionalProperties": false],
              "outputSchema": output(["browser": string, "source": string, "connected": ["type": "boolean"],
                                       "busy": ["type": "boolean"], "owner_active": ["type": "boolean"],
                                       "tab_id": integer, "url": string, "title": string, "items": ["type": "array"],
                                       "truncated": ["type": "boolean"], "content": ["type": "array", "maxItems": 40, "items": contentItem],
-                                      "content_truncated": ["type": "boolean"],
+                                      "content_truncated": ["type": "boolean"], "next_content_cursor": ["type": "string", "maxLength": 52,
+                                                                                                      "pattern": "^bcp-[0-9a-f]{48}$"],
                                       "user_action_required": ["type": "boolean"], "message": string],
                                      ["browser", "source", "connected", "user_action_required", "message"]),
              "annotations": ["readOnlyHint": true, "openWorldHint": false]],
@@ -522,6 +532,7 @@ final class BrowserControl {
             return invalid(browser: nil, message: "Choose chrome, firefox, or safari.")
         }
         var payload: [String: Any] = [:]
+        var includeContent = false
         switch name {
         case "mac_browser_tabs":
             payload = ["command": "tabs"]
@@ -532,10 +543,20 @@ final class BrowserControl {
             let maxItems = min(max(arguments["max_items"] as? Int ?? 60, 1), 100)
             payload = ["command": "snapshot", "tab_id": tabID, "max_items": maxItems]
             if let rawIncludeContent = arguments["include_content"] {
-                guard let includeContent = browserContentBooleanValue(rawIncludeContent) else {
+                guard let includeContentValue = browserContentBooleanValue(rawIncludeContent) else {
                     return invalid(browser: browser, message: "include_content must be a boolean.")
                 }
+                includeContent = includeContentValue
                 if includeContent { payload["include_content"] = true }
+            }
+            if let rawContentCursor = arguments["content_cursor"] {
+                guard includeContent else {
+                    return invalid(browser: browser, message: "content_cursor requires include_content:true.")
+                }
+                guard let contentCursor = browserContentCursorValue(rawContentCursor) else {
+                    return invalid(browser: browser, message: "content_cursor is not a valid continuation token.")
+                }
+                payload["content_cursor"] = contentCursor
             }
         case "mac_browser_action":
             guard let tabID = arguments["tab_id"] as? Int, tabID >= 0,
@@ -583,8 +604,20 @@ final class BrowserControl {
                                            "title": result["title"] ?? "", "items": result["items"] ?? [],
                                            "truncated": result["truncated"] ?? false,
                                            "message": result["message"] ?? "Browser connection is unavailable."]
-            if let content = result["content"] { snapshot["content"] = content }
-            if let contentTruncated = result["content_truncated"] { snapshot["content_truncated"] = contentTruncated }
+            if includeContent {
+                if let content = result["content"] { snapshot["content"] = content }
+                if let contentTruncated = result["content_truncated"] { snapshot["content_truncated"] = contentTruncated }
+                if let rawNextContentCursor = result["next_content_cursor"] {
+                    guard let nextContentCursor = browserContentCursorValue(rawNextContentCursor) else {
+                        return toolResult(["browser": browser, "source": result["source"] ?? "mac-control",
+                                           "connected": result["connected"] ?? false,
+                                           "user_action_required": true, "tab_id": result["tab_id"] ?? arguments["tab_id"] ?? 0,
+                                           "items": [], "truncated": false,
+                                           "message": "The browser returned an invalid content cursor. Take a new snapshot."])
+                    }
+                    snapshot["next_content_cursor"] = nextContentCursor
+                }
+            }
             return toolResult(snapshot)
         }
         if name == "mac_browser_action" {

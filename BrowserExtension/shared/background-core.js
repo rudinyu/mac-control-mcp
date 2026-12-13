@@ -51,6 +51,14 @@
     } catch { return null; }
   }
 
+  function pageURL(rawURL) {
+    try {
+      const url = new URL(rawURL);
+      if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+      return url.href;
+    } catch { return null; }
+  }
+
   function redactURL(rawURL) {
     try {
       const url = new URL(rawURL);
@@ -216,31 +224,57 @@
       }
       if (request.command === "snapshot") {
         const includeContent = request.include_content === true;
+        const hasContentCursor = Object.prototype.hasOwnProperty.call(request, "content_cursor");
+        if (hasContentCursor && (!includeContent || typeof request.content_cursor !== "string" ||
+            !/^bcp-[0-9a-f]{48}$/.test(request.content_cursor))) {
+          return { ...base, tab_id: request.tab_id, user_action_required: true,
+            message: "A content cursor requires include_content:true and a valid cursor. Take a new snapshot." };
+        }
+        const authorizedURL = includeContent ? pageURL(tab.url || "") : null;
         const authorizedOrigin = includeContent ? pageOrigin(tab.url || "") : null;
         const result = await pageMessage(request.tab_id, { command: "snapshot", max_items: request.max_items,
-          ...(includeContent ? { include_content: true } : {}) });
+          ...(includeContent ? { include_content: true } : {}),
+          ...(hasContentCursor ? { content_cursor: request.content_cursor } : {}) });
         if (includeContent) {
           const documentIdentity = result?.document_identity;
-          if (!authorizedOrigin || typeof documentIdentity?.token !== "string" || documentIdentity.token.length < 16 ||
-              documentIdentity.origin !== authorizedOrigin) {
+          if (result?.content_cursor_error === true) {
+            return { ...base, tab_id: request.tab_id, user_action_required: true,
+              message: "The content cursor is stale, expired, already used, or belongs to a changed page. Take a new snapshot." };
+          }
+          if (!authorizedOrigin || !authorizedURL || typeof documentIdentity?.token !== "string" ||
+              documentIdentity.token.length < 16 || documentIdentity.origin !== authorizedOrigin ||
+              documentIdentity.href !== authorizedURL || !Number.isInteger(documentIdentity.mutation_epoch) ||
+              (hasContentCursor && documentIdentity.mutation_tracking !== true)) {
             return { ...base, tab_id: request.tab_id, user_action_required: true,
               message: "The tab changed while reading visible page content. Take a new snapshot and retry." };
           }
           let currentIdentity;
           let currentTab;
           try {
-            currentIdentity = await call(api.tabs, "sendMessage", request.tab_id, { command: "identity" });
             currentTab = await call(api.tabs, "get", request.tab_id);
           } catch {
             return { ...base, tab_id: request.tab_id, user_action_required: true,
               message: "The document identity changed or became unavailable while reading visible page content. Take a new snapshot and retry." };
           }
-          const currentOrigin = pageOrigin(currentTab?.url || "");
           let stillAuthorized = false;
           try { stillAuthorized = await hasSitePermission(currentTab?.url || ""); } catch { stillAuthorized = false; }
+          try {
+            currentIdentity = await call(api.tabs, "sendMessage", request.tab_id, { command: "identity" });
+          } catch {
+            return { ...base, tab_id: request.tab_id, user_action_required: true,
+              message: "The document identity changed or became unavailable while reading visible page content. Take a new snapshot and retry." };
+          }
+          if (result?.next_content_cursor !== undefined &&
+              (typeof result.next_content_cursor !== "string" || !/^bcp-[0-9a-f]{48}$/.test(result.next_content_cursor))) {
+            return { ...base, tab_id: request.tab_id, user_action_required: true,
+              message: "The page returned an invalid content cursor. Take a new snapshot and retry." };
+          }
+          const currentOrigin = pageOrigin(currentTab?.url || "");
+          const currentURL = pageURL(currentTab?.url || "");
           if (!currentIdentity || typeof currentIdentity.token !== "string" || currentIdentity.token.length < 16 ||
               currentIdentity.token !== documentIdentity.token || currentIdentity.origin !== authorizedOrigin ||
-              currentOrigin !== authorizedOrigin || !stillAuthorized) {
+              currentIdentity.href !== authorizedURL || currentIdentity.mutation_epoch !== documentIdentity.mutation_epoch ||
+              currentOrigin !== authorizedOrigin || currentURL !== authorizedURL || !stillAuthorized) {
             return { ...base, tab_id: request.tab_id, user_action_required: true,
               message: "The tab navigated or its authorization changed while reading visible page content. Take a new snapshot and retry." };
           }
