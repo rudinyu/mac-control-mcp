@@ -698,14 +698,83 @@ class AnthropicAdapterTests(unittest.TestCase):
     def test_toolset_disables_every_unsupported_member(self) -> None:
         definition = self.adapter.toolset_definition()
         self.assertEqual(definition["type"], ANTHROPIC_TOOLSET)
+        self.assertIn("left_click_drag", self.adapter.supported_actions)
         self.assertEqual(
             set(definition["configs"]),
             {
-                "zoom", "middle_click", "triple_click", "left_click_drag", "mouse_move",
+                "zoom", "middle_click", "triple_click", "mouse_move",
                 "left_mouse_down", "left_mouse_up", "cursor_position", "hold_key", "wait",
             },
         )
+        self.assertNotIn("left_click_drag", definition["configs"])
         self.assertTrue(all(config == {"enabled": False} for config in definition["configs"].values()))
+
+    def test_left_click_drag_maps_both_points_and_optional_modifiers(self) -> None:
+        self._capture()
+        result = self.adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call(
+                    "tool-drag-modified",
+                    "left_click_drag",
+                    {
+                        "start_coordinate": [7, 8],
+                        "coordinate": [630, 470],
+                        "text": "ctrl+alt+super",
+                    },
+                )
+            )
+        )
+        self.assertNotIn("is_error", result.provider_output[0])
+        tool_name, arguments, timeout = self.fake.calls[-1]
+        self.assertEqual(tool_name, "mac_computer_use")
+        self.assertEqual(arguments["action"], "drag")
+        self.assertEqual(
+            {key: arguments[key] for key in ("x", "y", "to_x", "to_y")},
+            {"x": 7, "y": 8, "to_x": 630, "to_y": 470},
+        )
+        self.assertEqual(arguments["modifiers"], ["ctrl", "alt", "cmd"])
+        self.assertEqual(arguments["screenshot_id"], "synthetic-1")
+        self.assertGreater(timeout, 0)
+
+        self._capture()
+        plain = self.adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call(
+                    "tool-drag-plain",
+                    "left_click_drag",
+                    {"start_coordinate": [1, 2], "coordinate": [3, 4]},
+                )
+            )
+        )
+        self.assertNotIn("is_error", plain.provider_output[0])
+        self.assertEqual(self.fake.calls[-1][1]["action"], "drag")
+        self.assertNotIn("modifiers", self.fake.calls[-1][1])
+
+    def test_left_click_drag_rejects_bad_fields_points_and_modifiers_before_mcp(self) -> None:
+        self._capture()
+        calls_before = len(self.fake.calls)
+        rejected = (
+            {"coordinate": [10, 10]},
+            {"start_coordinate": [10, 10]},
+            {"start_coordinate": [10, 10], "coordinate": [20, 20], "extra": True},
+            {"start_coordinate": [10], "coordinate": [20, 20]},
+            {"start_coordinate": [10, 10.0], "coordinate": [20, 20]},
+            {"start_coordinate": [True, 10], "coordinate": [20, 20]},
+            {"start_coordinate": [-1, 10], "coordinate": [20, 20]},
+            {"start_coordinate": [10, 10], "coordinate": [640, 20]},
+            {"start_coordinate": [10, 10], "coordinate": [20, 20], "text": "shift+shift"},
+            {"start_coordinate": [10, 10], "coordinate": [20, 20], "text": "shift+enter"},
+            {"start_coordinate": [10, 10], "coordinate": [20, 20], "text": ["shift"]},
+        )
+        for index, tool_input in enumerate(rejected):
+            with self.subTest(tool_input=tool_input):
+                result = self.adapter.handle_response(
+                    _anthropic_response(
+                        _anthropic_call(f"tool-bad-drag-{index}", "left_click_drag", tool_input)
+                    )
+                )
+                self.assertTrue(result.provider_output[0]["is_error"])
+        self.assertEqual(len(self.fake.calls), calls_before)
 
     def test_screenshot_click_type_and_tool_result_evidence(self) -> None:
         self._capture()
@@ -1300,6 +1369,85 @@ class AsyncComputerAdapterTests(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertTrue(stale.provider_output[0]["is_error"])
                 self.assertEqual(len(calls), 2)
+
+    async def test_anthropic_left_click_drag_maps_coordinates_and_modifiers(self) -> None:
+        fake = FakeMCPTransport()
+        transport = AsyncFakeMCPTransport(fake)
+        timeline = OperationTimeline()
+        adapter = AsyncAnthropicComputerAdapter(
+            transport,
+            app="ASYNC_DRAG_APP_SENTINEL",
+            window_id=55,
+            timeline=timeline,
+        )
+        await adapter.handle_response(
+            _anthropic_response(_anthropic_call("ASYNC_DRAG_SCREEN", "screenshot", {}))
+        )
+        screenshot_token = fake.latest_screenshot_id
+        result = await adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call(
+                    "ASYNC_DRAG_TOOL_SENTINEL",
+                    "left_click_drag",
+                    {
+                        "start_coordinate": [11, 12],
+                        "coordinate": [620, 460],
+                        "text": "shift+super",
+                    },
+                )
+            )
+        )
+        self.assertNotIn("is_error", result.provider_output[0])
+        self.assertEqual(len(transport.calls), 2)
+        name, arguments, timeout = transport.calls[-1]
+        self.assertEqual(name, "mac_computer_use")
+        self.assertEqual(arguments["action"], "drag")
+        self.assertEqual(
+            {key: arguments[key] for key in ("x", "y", "to_x", "to_y")},
+            {"x": 11, "y": 12, "to_x": 620, "to_y": 460},
+        )
+        self.assertEqual(arguments["modifiers"], ["shift", "cmd"])
+        self.assertEqual(arguments["screenshot_id"], screenshot_token)
+        self.assertEqual(timeout, 60.0)
+        events = tuple(timeline.replay())
+        self.assertEqual([event.action for event in events], ["screenshot", "drag"])
+        serialized = timeline.to_json()
+        self.assertNotIn("ASYNC_DRAG_APP_SENTINEL", serialized)
+        self.assertNotIn("ASYNC_DRAG_TOOL_SENTINEL", serialized)
+        self.assertNotIn("shift+super", serialized)
+        self.assertNotIn("screenshot_id", serialized)
+        self.assertNotIn("to_x", serialized)
+
+    async def test_anthropic_left_click_drag_rejects_invalid_input_before_async_mcp(self) -> None:
+        fake = FakeMCPTransport()
+        transport = AsyncFakeMCPTransport(fake)
+        adapter = AsyncAnthropicComputerAdapter(transport, app="TestApp", window_id=55)
+        await adapter.handle_response(
+            _anthropic_response(_anthropic_call("ASYNC_DRAG_SCREEN", "screenshot", {}))
+        )
+        calls_before = len(transport.calls)
+        rejected = (
+            {"coordinate": [10, 10]},
+            {"start_coordinate": [10, 10]},
+            {"start_coordinate": [10, 10], "coordinate": [20, 20], "extra": True},
+            {"start_coordinate": [10, 10.5], "coordinate": [20, 20]},
+            {"start_coordinate": [10, 10], "coordinate": [640, 20]},
+            {"start_coordinate": [10, 10], "coordinate": [20, 20], "text": "alt+alt"},
+            {"start_coordinate": [10, 10], "coordinate": [20, 20], "text": "alt+escape"},
+        )
+        for index, tool_input in enumerate(rejected):
+            with self.subTest(tool_input=tool_input):
+                result = await adapter.handle_response(
+                    _anthropic_response(
+                        _anthropic_call(
+                            f"ASYNC_BAD_DRAG_TOOL_{index}",
+                            "left_click_drag",
+                            tool_input,
+                        )
+                    )
+                )
+                self.assertTrue(result.provider_output[0]["is_error"])
+        self.assertEqual(len(transport.calls), calls_before)
 
     async def test_full_or_failing_recorder_does_not_change_async_screenshot_result(self) -> None:
         full_timeline = OperationTimeline()
