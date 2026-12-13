@@ -269,6 +269,8 @@
 
 **本次 OpenAI move 增量（0.69.0／build 94）：**同步與 async `OpenAIComputerAdapter` 新增 Responses API `move`，嚴格只接受 `type`、整數截圖像素 `x`／`y`，以及可選的 absent／null／空陣列 `keys`。任何非空 `keys`、多餘欄位、bool／浮點／缺漏／越界座標都在 MCP dispatch 前拒絕。映射為一次 MacControl `move`；保留一次性 screenshot token、既有 unknown outcome 和不重試語意。`OperationTimeline` 的 computer action enum 納入 `move`，因此選用時間軸可匯入、匯出與 replay 該固定 action enum，但不記座標或 caller 欄位。Fake transport 測試涵蓋 sync／async 派送與拒絕；timeline 測試涵蓋 schema 接受和 round trip，未呼叫 OpenAI API 或操作 GUI。此增量未完成完整 provider loop 或實機驗收。
 
+**本次 OpenAI wait 增量（0.70.0／build 95）：**sync／async `OpenAIComputerAdapter` 接受僅含 `type=wait` 的 action，固定本機等待 2 秒，然後只派送一次 MacControl `action=screenshot`，用同一 provider call ID 回傳新 `computer_call_output`；不派送任何輸入、不新增 MacControl wait 或 timeline wait enum。等待前先作廢舊 screenshot token，因此 async wait 取消時也不能重用舊 token。timeline 只記真實 screenshot transport event，不記本機延遲或 wait action；malformed wait 的 extra fields 在 sleep／dispatch 前拒絕。Fake transport 測試 mock 兩秒延遲，涵蓋 sync／async 單次 screenshot、provider output、token 更新、async cancellation、錯型和 timeline 隱私；未實際等待兩秒、未呼叫 OpenAI API 或操作 GUI。本增量仍未完成完整 provider loop／實機驗收。
+
 ## 如何判定可以交付
 
 - MCP 欄位、舊客戶端相容性、視窗幾何、錯誤語意及鎖定競態進入 [既有 CI](../scripts/ci.sh)。無 AX 的背景操作沿用 [AppKit fixture](../tests/BackgroundInputFixture.swift) 和 [桌面驗收入口](../tests/test_background_input_fixture.py)。原生桌面驗收由明確啟用的測試執行，並記錄所用的 macOS、App 版本與顯示器配置。

@@ -7,6 +7,7 @@ session. This module only translates one provider action into one
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import math
@@ -27,6 +28,7 @@ ANTHROPIC_TOOLSET = "computer_toolset_20260801"
 
 _SCROLL_LIMIT = 20
 _MAX_DRAG_WAYPOINTS = 32
+_OPENAI_WAIT_SECONDS = 2.0
 _TEXT_LIMIT = 2000
 _MAX_IMAGE_BYTES = 20 * 1024 * 1024
 _MAX_CALL_IDS = 4096
@@ -702,7 +704,7 @@ class OpenAIComputerAdapter(_MacControlComputerAdapter):
     """Translate one Responses API ``computer_call`` into one MacControl call."""
 
     supported_actions = (
-        "screenshot", "click", "double_click", "drag", "move", "scroll", "type", "keypress",
+        "screenshot", "click", "double_click", "drag", "move", "wait", "scroll", "type", "keypress",
     )
 
     def handle_call(self, call: Mapping[str, Any]) -> DispatchResult:
@@ -721,6 +723,10 @@ class OpenAIComputerAdapter(_MacControlComputerAdapter):
                 self.invalidate()
             raise UnsupportedActionError("Exactly one OpenAI computer action is allowed per call.")
         action, parameters = self._map_action(actions[0])
+        if action == "wait":
+            self.invalidate()
+            time.sleep(_OPENAI_WAIT_SECONDS)
+            action, parameters = "screenshot", {}
         capture = self._perform_for_provider(action, parameters)
         provider_output = {
             "type": "computer_call_output",
@@ -736,6 +742,9 @@ class OpenAIComputerAdapter(_MacControlComputerAdapter):
         if not isinstance(raw, Mapping):
             raise UnsupportedActionError("An OpenAI computer action must be an object.")
         action = raw.get("type")
+        if action == "wait":
+            _reject_extra_keys(raw, {"type"}, action)
+            return "wait", {}
         if action == "screenshot":
             _reject_extra_keys(raw, {"type"}, action)
             return "screenshot", {}
@@ -890,6 +899,10 @@ class AsyncOpenAIComputerAdapter(OpenAIComputerAdapter):
                 self.invalidate()
             raise UnsupportedActionError("Exactly one OpenAI computer action is allowed per call.")
         action, parameters = self._map_action(actions[0])
+        if action == "wait":
+            self.invalidate()
+            await asyncio.sleep(_OPENAI_WAIT_SECONDS)
+            action, parameters = "screenshot", {}
         capture = await self._perform_for_provider_async(action, parameters)
         provider_output = {
             "type": "computer_call_output",
