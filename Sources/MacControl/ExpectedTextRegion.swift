@@ -73,6 +73,35 @@ enum ExpectedTextRegion {
         return "The region pixels did not reach a stable state before the bounded wait stopped; no screenshot token was issued."
     }
 
+    static func failure(decision: VisualRegionStabilityDecision,
+                        expectedTextRequested: Bool) -> ToolFailure {
+        guard let reason = decision.stopReason else {
+            return ToolFailure("The region wait ended without a stop reason; no screenshot token was issued.", .internalError)
+        }
+
+        let failure: ToolFailure
+        switch reason {
+        case .timedOut, .noProgress, .cycleDetected, .observationLimit:
+            failure = ToolFailure(timeoutMessage(expectedTextRequested: expectedTextRequested), .timeout)
+        case .scopeChanged, .snapshotExpired:
+            failure = ToolFailure("The selected window or region scope changed during the wait; capture it again before another action.", .staleScreenshot)
+        case .invalidPolicy, .invalidScope, .incompleteObservation, .invalidFingerprint, .invalidTime:
+            failure = ToolFailure("The region stability observation could not be safely validated; capture a fresh screenshot and retry.", .unsupported)
+        }
+
+        let maximum = VisualRegionStabilityPolicy.maximumAllowedObservations
+        let observationCount = min(max(decision.observationCount, 0), maximum)
+        let stableObservationCount = min(max(decision.stableObservationCount, 0), observationCount)
+        var result = failure
+        result.details["region_wait"] = [
+            "stop_reason": reason.rawValue,
+            "observation_count": observationCount,
+            "stable_observation_count": stableObservationCount,
+            "needs_fresh_observation": reason.needsFreshObservation
+        ]
+        return result
+    }
+
     static func crop(image: CGImage, x: Int, y: Int, width: Int, height: Int) throws -> CGImage {
         guard x >= 0, y >= 0, width > 0, height > 0,
               x <= image.width, y <= image.height,

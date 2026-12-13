@@ -3174,8 +3174,8 @@ private final class MacControlServer: MCPServer {
             case .waiting:
                 try computerUseWaitRegionPause(deadline: deadline, cancellation: requestCancellation)
                 continue
-            case let .stopped(reason):
-                throw computerUseWaitRegionFailure(reason,
+            case .stopped:
+                throw computerUseWaitRegionFailure(decision,
                                                    expectedTextRequested: request.normalizedExpectedText != nil)
             }
             break
@@ -3362,17 +3362,9 @@ private final class MacControlServer: MCPServer {
         }
     }
 
-    private func computerUseWaitRegionFailure(_ reason: VisualRegionStopReason,
+    private func computerUseWaitRegionFailure(_ decision: VisualRegionStabilityDecision,
                                               expectedTextRequested: Bool) -> ToolFailure {
-        switch reason {
-        case .timedOut, .noProgress, .cycleDetected, .observationLimit:
-            return ToolFailure(ExpectedTextRegion.timeoutMessage(
-                expectedTextRequested: expectedTextRequested), .timeout)
-        case .scopeChanged, .snapshotExpired:
-            return ToolFailure("The selected window or region scope changed during the wait; capture it again before another action.", .staleScreenshot)
-        case .invalidPolicy, .invalidScope, .incompleteObservation, .invalidFingerprint, .invalidTime:
-            return ToolFailure("The region stability observation could not be safely validated; capture a fresh screenshot and retry.", .unsupported)
-        }
+        ExpectedTextRegion.failure(decision: decision, expectedTextRequested: expectedTextRequested)
     }
 
     private func computerUseAction(_ action: String, args: [String: Any], target: NSRunningApplication,

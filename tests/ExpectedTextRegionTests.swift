@@ -10,6 +10,7 @@ private enum ExpectedTextRegionTests {
         testTraditionalChineseAndEnglishMatching()
         testCropIsTheOnlyImageSentToRecognition()
         testRecognitionFailurePropagates()
+        testStopReasonFailureDetails()
         testTextAndPixelStabilityAreBothRequired()
 
         if failures.isEmpty {
@@ -95,6 +96,68 @@ private enum ExpectedTextRegionTests {
         } catch {
             check("Vision errors retain the fail-closed error type", false)
         }
+    }
+
+    private static func testStopReasonFailureDetails() {
+        let mappings: [(VisualRegionStopReason, FailureKind, String)] = [
+            (.timedOut, .timeout, "safe"),
+            (.noProgress, .timeout, "safe"),
+            (.cycleDetected, .timeout, "safe"),
+            (.observationLimit, .timeout, "safe"),
+            (.scopeChanged, .staleScreenshot, "refresh"),
+            (.snapshotExpired, .staleScreenshot, "refresh"),
+            (.invalidPolicy, .unsupported, "fix"),
+            (.invalidScope, .unsupported, "fix"),
+            (.incompleteObservation, .unsupported, "fix"),
+            (.invalidFingerprint, .unsupported, "fix"),
+            (.invalidTime, .unsupported, "fix")
+        ]
+
+        for (reason, expectedKind, expectedRetry) in mappings {
+            let decision = VisualRegionStabilityDecision(status: .stopped(reason), diff: nil,
+                                                        stableObservationCount: 4, observationCount: 7)
+            let failure = ExpectedTextRegion.failure(decision: decision, expectedTextRequested: true)
+            check("\(reason.rawValue) preserves its existing failure code", failure.kind.rawValue == expectedKind.rawValue)
+            check("\(reason.rawValue) preserves its retry classification", failure.kind.retry == expectedRetry)
+            guard let details = failure.details["region_wait"] as? [String: Any] else {
+                check("\(reason.rawValue) includes structured region_wait details", false)
+                continue
+            }
+            check("\(reason.rawValue) is exposed exactly", details["stop_reason"] as? String == reason.rawValue)
+            check("\(reason.rawValue) includes its observation count", details["observation_count"] as? Int == 7)
+            check("\(reason.rawValue) includes its stable count", details["stable_observation_count"] as? Int == 4)
+            check("\(reason.rawValue) exposes the fresh-observation contract",
+                  details["needs_fresh_observation"] as? Bool == reason.needsFreshObservation)
+            check("\(reason.rawValue) details contain no OCR, image, or screenshot data",
+                  Set(details.keys) == Set(["stop_reason", "observation_count",
+                                            "stable_observation_count", "needs_fresh_observation"]))
+            check("\(reason.rawValue) details do not issue a screenshot token",
+                  failure.details["screenshot_id"] == nil)
+
+            let content = failureResult(failure)["content"] as? [[String: Any]] ?? []
+            let errorJSON = (content.first?["text"] as? String).flatMap { $0.data(using: .utf8) }
+                .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            let encodedError = errorJSON?["error"] as? [String: Any]
+            let encodedRegionWait = encodedError?["region_wait"] as? [String: Any]
+            check("\(reason.rawValue) details survive MCP error encoding",
+                  encodedRegionWait?["stop_reason"] as? String == reason.rawValue)
+        }
+
+        let oversized = VisualRegionStabilityDecision(status: .stopped(.observationLimit), diff: nil,
+                                                      stableObservationCount: 5_000, observationCount: 5_000)
+        let oversizedFailure = ExpectedTextRegion.failure(decision: oversized, expectedTextRequested: false)
+        let oversizedDetails = oversizedFailure.details["region_wait"] as? [String: Any]
+        check("stop counts are capped at the engine observation limit",
+              oversizedDetails?["observation_count"] as? Int == VisualRegionStabilityPolicy.maximumAllowedObservations
+                  && oversizedDetails?["stable_observation_count"] as? Int == VisualRegionStabilityPolicy.maximumAllowedObservations)
+
+        let negative = VisualRegionStabilityDecision(status: .stopped(.timedOut), diff: nil,
+                                                     stableObservationCount: -2, observationCount: -1)
+        let negativeFailure = ExpectedTextRegion.failure(decision: negative, expectedTextRequested: false)
+        let negativeDetails = negativeFailure.details["region_wait"] as? [String: Any]
+        check("malformed negative stop counts are clamped to zero",
+              negativeDetails?["observation_count"] as? Int == 0
+                  && negativeDetails?["stable_observation_count"] as? Int == 0)
     }
 
     private static func testTextAndPixelStabilityAreBothRequired() {

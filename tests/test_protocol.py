@@ -721,6 +721,16 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertEqual(expected_result["type"], "boolean")
         self.assertNotIn("expected_text_observed", tool["outputSchema"]["required"])
         self.assertNotIn("recognized_text", tool["outputSchema"]["properties"])
+        docs_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs")
+        with open(os.path.join(docs_dir, "USAGE.md"), encoding="utf-8") as usage:
+            english_usage = usage.read()
+        with open(os.path.join(docs_dir, "USAGE.zh-TW.md"), encoding="utf-8") as usage:
+            traditional_chinese_usage = usage.read()
+        for usage in (english_usage, traditional_chinese_usage):
+            self.assertIn("error.region_wait", usage)
+            self.assertIn("needs_fresh_observation", usage)
+            for stop_reason in ("timed_out", "no_progress", "cycle_detected", "observation_limit"):
+                self.assertIn(stop_reason, usage)
 
         valid_region = {"x": 4, "y": 5, "width": 20, "height": 30}
         for arguments in [
