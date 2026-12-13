@@ -26,6 +26,7 @@ TOOL_NAME = "mac_computer_use"
 ANTHROPIC_TOOLSET = "computer_toolset_20260801"
 
 _SCROLL_LIMIT = 20
+_MAX_DRAG_WAYPOINTS = 32
 _TEXT_LIMIT = 2000
 _MAX_IMAGE_BYTES = 20 * 1024 * 1024
 _MAX_CALL_IDS = 4096
@@ -700,7 +701,7 @@ class _MacControlComputerAdapter:
 class OpenAIComputerAdapter(_MacControlComputerAdapter):
     """Translate one Responses API ``computer_call`` into one MacControl call."""
 
-    supported_actions = ("screenshot", "click", "double_click", "scroll", "type", "keypress")
+    supported_actions = ("screenshot", "click", "double_click", "drag", "scroll", "type", "keypress")
 
     def handle_call(self, call: Mapping[str, Any]) -> DispatchResult:
         if not isinstance(call, Mapping) or call.get("type") != "computer_call":
@@ -757,6 +758,37 @@ class OpenAIComputerAdapter(_MacControlComputerAdapter):
             if modifiers:
                 parameters["modifiers"] = modifiers
             return "double_click", parameters
+        if action == "drag":
+            _reject_extra_keys(raw, {"type", "path", "keys"}, action)
+            modifiers = _parse_modifier_array(raw.get("keys"), _OPENAI_MODIFIERS, action)
+            path = raw.get("path")
+            if (
+                not isinstance(path, list)
+                or len(path) < 2
+                or len(path) > _MAX_DRAG_WAYPOINTS + 2
+            ):
+                raise UnsupportedActionError(
+                    f"OpenAI drag path must contain 2 to {_MAX_DRAG_WAYPOINTS + 2} screenshot-pixel points."
+                )
+            points: list[tuple[int, int]] = []
+            for point in path:
+                if not isinstance(point, Mapping) or set(point) != {"x", "y"}:
+                    raise UnsupportedActionError("OpenAI drag points must contain only x and y coordinates.")
+                points.append(self._openai_point(point))
+            start_x, start_y = points[0]
+            end_x, end_y = points[-1]
+            parameters: dict[str, Any] = {
+                "x": start_x,
+                "y": start_y,
+                "to_x": end_x,
+                "to_y": end_y,
+            }
+            waypoints = points[1:-1]
+            if waypoints:
+                parameters["path"] = [{"x": x, "y": y} for x, y in waypoints]
+            if modifiers:
+                parameters["modifiers"] = modifiers
+            return "drag", parameters
         if action == "scroll":
             _reject_extra_keys(raw, {"type", "x", "y", "scroll_x", "scroll_y", "keys"}, action)
             _empty_modifiers(raw.get("keys"), action, shape="array")

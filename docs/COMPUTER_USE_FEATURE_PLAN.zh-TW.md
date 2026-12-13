@@ -265,6 +265,8 @@
 
 **本次 Anthropic drag 增量（0.67.0／build 92）：**SDK-free `AnthropicComputerAdapter` 與 async counterpart 新增 `left_click_drag`，並從 toolset 的 disabled config 移除；其餘複雜 member 維持停用。嚴格接受 `start_coordinate: [x,y]`、`coordinate: [x,y]` 兩個 exact integer 截圖像素點，拒絕缺漏／額外欄位、bool／浮點／錯形座標及超出最新截圖範圍的任一端點；可選 `text` 沿用既有 `shift`／`ctrl`／`alt`／`super` chord 驗證，`super` 映射 Mac `cmd`。每次仍只送一個 MacControl `drag`，使用最新 screenshot token，不重試且沿用既有 unknown outcome 與 timeline `drag` enum。OpenAI drag 的 path schema 不同，仍不支援。離線 fake transport sync／async 測試涵蓋參數映射、modifier、無效／重複輸入拒絕和零 MCP dispatch；沒有呼叫 provider API 或操作 GUI。完整顯示器與單一視窗座標差異及其他 provider loop／實機驗收仍未完成，本切片不代表第 19 項完整驗收。
 
+**本次 OpenAI drag 增量（0.68.0／build 93）：**SDK-free `OpenAIComputerAdapter` 與 async counterpart 新增 Responses API `drag`。只接受 `path` 中 2–34 個 exact integer `{x,y}` 點（起終點各一，中間最多 32 個）；每點都在目前 screenshot 像素範圍內，且拒絕錯形／額外欄位。首點映射 MacControl `x`／`y`，末點映射 `to_x`／`to_y`，中間點映射 `path`；兩點直線拖曳省略中間 `path`。可選 `keys` 沿用 OpenAI modifier alias／重複別名檢查並映射至 `modifiers`。一次 response 仍只 dispatch 一個 action；沿用一次性 screenshot token、拖曳 timeline enum、unknown outcome 和不重試行為。只以 fake transport 測 sync／async 映射、waypoint 上限、bounds、modifier 與預 dispatch 拒絕，未呼叫 OpenAI API 或操作 GUI；完整 provider loop 與實機驗收仍未完成，本切片不代表第 19 項完整驗收。
+
 ## 如何判定可以交付
 
 - MCP 欄位、舊客戶端相容性、視窗幾何、錯誤語意及鎖定競態進入 [既有 CI](../scripts/ci.sh)。無 AX 的背景操作沿用 [AppKit fixture](../tests/BackgroundInputFixture.swift) 和 [桌面驗收入口](../tests/test_background_input_fixture.py)。原生桌面驗收由明確啟用的測試執行，並記錄所用的 macOS、App 版本與顯示器配置。

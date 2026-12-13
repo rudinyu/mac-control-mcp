@@ -293,6 +293,94 @@ class OpenAIAdapterTests(unittest.TestCase):
         self.assertEqual(double_click_args["action"], "double_click")
         self.assertEqual(double_click_args["modifiers"], ["ctrl", "cmd"])
 
+    def test_openai_drag_maps_path_and_optional_modifiers(self) -> None:
+        timeline = OperationTimeline()
+        fake = FakeMCPTransport()
+        adapter = OpenAIComputerAdapter(fake, app="TestApp", window_id=55, timeline=timeline)
+        adapter.handle_call(_openai_call("drag-screen", {"type": "screenshot"}))
+
+        result = adapter.handle_call(
+            _openai_call(
+                "drag-call",
+                {
+                    "type": "drag",
+                    "path": [
+                        {"x": 10, "y": 12},
+                        {"x": 25, "y": 30},
+                        {"x": 40, "y": 50},
+                    ],
+                    "keys": ["CONTROL", "META"],
+                },
+            )
+        )
+        self.assertEqual(result.provider_output["call_id"], "drag-call")
+        name, arguments, timeout = fake.calls[-1]
+        self.assertEqual(name, "mac_computer_use")
+        self.assertEqual(arguments["action"], "drag")
+        self.assertEqual(
+            {key: arguments[key] for key in ("x", "y", "to_x", "to_y")},
+            {"x": 10, "y": 12, "to_x": 40, "to_y": 50},
+        )
+        self.assertEqual(arguments["path"], [{"x": 25, "y": 30}])
+        self.assertEqual(arguments["modifiers"], ["ctrl", "cmd"])
+        self.assertEqual(arguments["screenshot_id"], "synthetic-1")
+        self.assertGreater(timeout, 0)
+
+        adapter.handle_call(_openai_call("drag-screen-two", {"type": "screenshot"}))
+        adapter.handle_call(
+            _openai_call(
+                "drag-straight",
+                {"type": "drag", "path": [{"x": 1, "y": 2}, {"x": 3, "y": 4}]},
+            )
+        )
+        self.assertNotIn("path", fake.calls[-1][1])
+        self.assertNotIn("modifiers", fake.calls[-1][1])
+
+        adapter.handle_call(_openai_call("drag-screen-cap", {"type": "screenshot"}))
+        capped_path = [{"x": 5 + index, "y": 6 + index} for index in range(34)]
+        adapter.handle_call(
+            _openai_call("drag-cap", {"type": "drag", "path": capped_path})
+        )
+        self.assertEqual(len(fake.calls[-1][1]["path"]), 32)
+        events = tuple(timeline.replay())
+        self.assertEqual([event.action for event in events], ["screenshot", "drag", "screenshot", "drag", "screenshot", "drag"])
+        exported = timeline.to_json()
+        self.assertNotIn("drag-call", exported)
+        self.assertNotIn("CONTROL", exported)
+        self.assertNotIn("screenshot_id", exported)
+        self.assertNotIn('"path"', exported)
+        self.assertNotIn('"modifiers"', exported)
+        self.assertNotIn('"x":', exported)
+        self.assertNotIn('"y":', exported)
+
+    def test_openai_drag_rejects_invalid_path_points_and_keys_before_mcp(self) -> None:
+        self._capture()
+        calls_before = len(self.fake.calls)
+        path_too_long = [{"x": 10, "y": 10} for _ in range(35)]
+        rejected = (
+            {"type": "drag"},
+            {"type": "drag", "path": [{"x": 1, "y": 2}]},
+            {"type": "drag", "path": [{"x": 1, "y": 2}, {"x": 3, "y": 4}], "extra": 1},
+            {"type": "drag", "path": ({"x": 1, "y": 2}, {"x": 3, "y": 4})},
+            {"type": "drag", "path": [{"x": 1, "y": 2}, {"x": 3, "y": 4, "extra": 5}]},
+            {"type": "drag", "path": [{"x": 1, "y": 2}, {"x": 3}]},
+            {"type": "drag", "path": [{"x": 1.0, "y": 2}, {"x": 3, "y": 4}]},
+            {"type": "drag", "path": [{"x": True, "y": 2}, {"x": 3, "y": 4}]},
+            {"type": "drag", "path": [{"x": -1, "y": 2}, {"x": 3, "y": 4}]},
+            {"type": "drag", "path": [{"x": 1, "y": 2}, {"x": 640, "y": 4}]},
+            {"type": "drag", "path": path_too_long},
+            {"type": "drag", "path": [{"x": 1, "y": 2}, {"x": 3, "y": 4}], "keys": ["SHIFT", "SHIFT"]},
+            {"type": "drag", "path": [{"x": 1, "y": 2}, {"x": 3, "y": 4}], "keys": ["META", "COMMAND"]},
+            {"type": "drag", "path": [{"x": 1, "y": 2}, {"x": 3, "y": 4}], "keys": ["SHIFT", "A"]},
+            {"type": "drag", "path": [{"x": 1, "y": 2}, {"x": 3, "y": 4}], "keys": ["HYPER"]},
+            {"type": "drag", "path": [{"x": 1, "y": 2}, {"x": 3, "y": 4}], "keys": "SHIFT"},
+        )
+        for index, action in enumerate(rejected):
+            with self.subTest(action=action):
+                with self.assertRaises(UnsupportedActionError):
+                    self.adapter.handle_call(_openai_call(f"call-bad-drag-{index}", action))
+        self.assertEqual(len(self.fake.calls), calls_before)
+
     def test_openai_mouse_modifier_aliases_map_and_duplicate_aliases_refuse_dispatch(self) -> None:
         self._capture()
         aliases = (
@@ -1369,6 +1457,96 @@ class AsyncComputerAdapterTests(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertTrue(stale.provider_output[0]["is_error"])
                 self.assertEqual(len(calls), 2)
+
+    async def test_openai_drag_maps_path_and_modifiers_with_static_timeline(self) -> None:
+        fake = FakeMCPTransport()
+        transport = AsyncFakeMCPTransport(fake)
+        timeline = OperationTimeline()
+        adapter = AsyncOpenAIComputerAdapter(
+            transport,
+            app="ASYNC_OPENAI_DRAG_APP_SENTINEL",
+            window_id=55,
+            timeout=12.5,
+            timeline=timeline,
+        )
+        await adapter.handle_call(_openai_call("ASYNC_DRAG_SCREEN", {"type": "screenshot"}))
+        screenshot_token = fake.latest_screenshot_id
+        result = await adapter.handle_call(
+            _openai_call(
+                "ASYNC_DRAG_CALL_SENTINEL",
+                {
+                    "type": "drag",
+                    "path": [
+                        {"x": 10, "y": 11},
+                        {"x": 22, "y": 33},
+                        {"x": 44, "y": 55},
+                    ],
+                    "keys": ["OPTION", "COMMAND"],
+                },
+            )
+        )
+        self.assertEqual(result.provider_output["call_id"], "ASYNC_DRAG_CALL_SENTINEL")
+        self.assertEqual(len(transport.calls), 2)
+        name, arguments, timeout = transport.calls[-1]
+        self.assertEqual(name, "mac_computer_use")
+        self.assertEqual(arguments["action"], "drag")
+        self.assertEqual(
+            {key: arguments[key] for key in ("x", "y", "to_x", "to_y")},
+            {"x": 10, "y": 11, "to_x": 44, "to_y": 55},
+        )
+        self.assertEqual(arguments["path"], [{"x": 22, "y": 33}])
+        self.assertEqual(arguments["modifiers"], ["alt", "cmd"])
+        self.assertEqual(arguments["screenshot_id"], screenshot_token)
+        self.assertEqual(timeout, 12.5)
+        events = tuple(timeline.replay())
+        self.assertEqual([event.action for event in events], ["screenshot", "drag"])
+        exported = timeline.to_json()
+        for secret in (
+            "ASYNC_OPENAI_DRAG_APP_SENTINEL", "ASYNC_DRAG_CALL_SENTINEL",
+            "screenshot_id", '"path"', '"modifiers"', '"x"', '"y"',
+        ):
+            self.assertNotIn(secret, exported)
+
+        await adapter.handle_call(_openai_call("ASYNC_DRAG_SCREEN_TWO", {"type": "screenshot"}))
+        await adapter.handle_call(
+            _openai_call(
+                "ASYNC_DRAG_STRAIGHT",
+                {"type": "drag", "path": [{"x": 1, "y": 2}, {"x": 3, "y": 4}]},
+            )
+        )
+        self.assertNotIn("path", transport.calls[-1][1])
+        self.assertNotIn("modifiers", transport.calls[-1][1])
+
+        await adapter.handle_call(_openai_call("ASYNC_DRAG_SCREEN_CAP", {"type": "screenshot"}))
+        capped_path = [{"x": 5 + index, "y": 6 + index} for index in range(34)]
+        await adapter.handle_call(
+            _openai_call("ASYNC_DRAG_CAP", {"type": "drag", "path": capped_path})
+        )
+        self.assertEqual(len(transport.calls[-1][1]["path"]), 32)
+
+    async def test_openai_drag_rejects_bad_schema_and_path_before_async_mcp(self) -> None:
+        fake = FakeMCPTransport()
+        transport = AsyncFakeMCPTransport(fake)
+        adapter = AsyncOpenAIComputerAdapter(transport, app="TestApp", window_id=55)
+        await adapter.handle_call(_openai_call("ASYNC_DRAG_SCREEN", {"type": "screenshot"}))
+        calls_before = len(transport.calls)
+        path_too_long = [{"x": 10, "y": 10} for _ in range(35)]
+        rejected = (
+            {"type": "drag"},
+            {"type": "drag", "path": [{"x": 1, "y": 2}]},
+            {"type": "drag", "path": path_too_long},
+            {"type": "drag", "path": [{"x": 1, "y": 2}, {"x": 3, "y": 4, "extra": 0}]},
+            {"type": "drag", "path": [{"x": 1, "y": 2}, {"x": 3}]},
+            {"type": "drag", "path": [{"x": 1, "y": 2}, {"x": 640, "y": 4}]},
+            {"type": "drag", "path": [{"x": 1, "y": 2}, {"x": 3, "y": 4}], "keys": ["META", "COMMAND"]},
+            {"type": "drag", "path": [{"x": 1, "y": 2}, {"x": 3, "y": 4}], "keys": ["SHIFT", "A"]},
+            {"type": "drag", "path": [{"x": 1, "y": 2}, {"x": 3, "y": 4}], "keys": ["HYPER"]},
+        )
+        for index, action in enumerate(rejected):
+            with self.subTest(action=action):
+                with self.assertRaises(UnsupportedActionError):
+                    await adapter.handle_call(_openai_call(f"ASYNC_BAD_DRAG_{index}", action))
+        self.assertEqual(len(transport.calls), calls_before)
 
     async def test_anthropic_left_click_drag_maps_coordinates_and_modifiers(self) -> None:
         fake = FakeMCPTransport()
