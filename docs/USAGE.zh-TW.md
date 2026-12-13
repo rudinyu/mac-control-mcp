@@ -56,6 +56,8 @@ Chrome、Firefox 和 Safari 的網頁操作方式，請參閱[瀏覽器 DOM 控�
 
 若要將既有診斷報告離線匯出為隱私過濾後的 JSON，請見[離線診斷匯出說明](DIAGNOSTICS_EXPORT.zh-TW.md)。
 
+瀏覽器直接下載僅在來源頁面、目的地網站及使用者已選擇啟用的 `downloads` 權限都有效時才會開始。用 `mac_browser_download_status` 和不透明參照查看狀態；結果不含檔名或路徑。若開始結果不明，先查看瀏覽器下載管理員再重試。詳見[瀏覽器 DOM 控制](BROWSER_CONTROL.zh-TW.md)。
+
 ### `mac_list_apps` 和 `mac_launch_app`
 
 以 `{}` 呼叫 `mac_list_apps` 可列出執行中的圖形介面 App，包含目前沒有視窗的 App。每筆提供名稱、bundle ID、PID、啟用類型，以及是否位於前景或隱藏。一般控制工具支援有 Dock 圖示的 App。此清單也包含選單列工具等輔助型 App。

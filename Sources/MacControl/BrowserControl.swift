@@ -4,12 +4,15 @@ import Foundation
 import Security
 
 private func browserRequestMayChangeState(_ payload: [String: Any]) -> Bool {
-    ["action", "navigate"].contains(payload["command"] as? String ?? "")
+    ["action", "navigate", "download"].contains(payload["command"] as? String ?? "")
 }
 
 private func browserUnknownOutcomeGuidance(_ command: String) -> String {
     if command == "navigate" {
         return "Inspect the current tab or take a fresh snapshot before deciding whether to retry; do not retry blindly."
+    }
+    if command == "download" {
+        return "Check the browser download manager before deciding whether to retry."
     }
     return "Take a fresh DOM snapshot and inspect the page before retrying."
 }
@@ -460,6 +463,43 @@ final class BrowserControl {
                     "delivered": false, "outcome_unknown": false, "verified": false, "message": message])
     }
 
+    private func invalidDownload(browser: Any?, tabID: Any?, message: String) -> [String: Any] {
+        toolResult(["browser": browser as? String ?? "unknown", "source": "mac-control", "connected": false,
+                    "user_action_required": false, "busy": false, "owner_active": false,
+                    "tab_id": tabID as? Int ?? 0, "download_ref": NSNull(), "status": "invalid",
+                    "bytes_received": NSNull(), "file_size": NSNull(), "destination": "browser_default_downloads",
+                    "delivered": false, "outcome_unknown": false, "message": message])
+    }
+
+    private func invalidDownloadStatus(browser: Any?, tabID: Any?, message: String) -> [String: Any] {
+        toolResult(["browser": browser as? String ?? "unknown", "source": "mac-control", "connected": false,
+                    "user_action_required": false, "busy": false, "owner_active": false,
+                    "tab_id": tabID as? Int ?? 0, "download_ref": NSNull(),
+                    "status": "unknown", "bytes_received": NSNull(), "file_size": NSNull(),
+                    "destination": "browser_default_downloads", "message": message])
+    }
+
+    private func unsupportedDownload(browser: String, tabID: Int, downloadRef: String? = nil,
+                                     statusOnly: Bool) -> [String: Any] {
+        var result: [String: Any] = ["browser": browser, "source": "mac-control", "connected": false,
+                                     "user_action_required": false, "busy": false, "owner_active": false,
+                                     "tab_id": tabID, "download_ref": downloadRef.map { $0 as Any } ?? NSNull(),
+                                     "status": "unsupported", "bytes_received": NSNull(), "file_size": NSNull(),
+                                     "destination": "browser_default_downloads",
+                                     "message": "Safari download tracking is unsupported in this increment."]
+        if !statusOnly {
+            result["delivered"] = false
+            result["outcome_unknown"] = false
+        }
+        return toolResult(result)
+    }
+
+    private func validDownloadReference(_ raw: Any?) -> String? {
+        guard let value = raw as? String,
+              value.range(of: "^bcd-[0-9a-f]{48}$", options: .regularExpression) != nil else { return nil }
+        return value
+    }
+
     private func normalizedNavigationURL(_ raw: Any?) -> String? {
         guard let raw = raw as? String, !raw.isEmpty, raw.unicodeScalars.count <= 4_096,
               raw == raw.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
@@ -563,6 +603,42 @@ final class BrowserControl {
                                      ["browser", "source", "connected", "user_action_required", "tab_id", "url",
                                       "delivered", "outcome_unknown", "verified", "message"]),
              "annotations": ["readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true]],
+            ["name": "mac_browser_download",
+             "description": "Start one direct download in an existing authorized Chrome or Firefox tab; Safari is unsupported. The current site and destination origin must already be granted, and download tracking must already be enabled from the extension popup. Uses the browser profile's normal cookies, default downloads destination, filename handling, and save-dialog behavior; no filename, path, headers, or body can be supplied or returned. This changes browser state. If outcome_unknown is true or the call is cancelled after dispatch, inspect the browser download manager before retrying.",
+             "inputSchema": ["type": "object", "properties": ["browser": browser, "tab_id": tab,
+                                                                     "url": ["type": "string", "minLength": 1, "maxLength": 4096,
+                                                                             "description": "Absolute HTTP(S) download URL without username or password credentials; up to 4096 Unicode characters."]],
+                             "required": ["browser", "tab_id", "url"], "additionalProperties": false],
+             "outputSchema": output(["browser": string, "source": string, "connected": ["type": "boolean"],
+                                      "busy": ["type": "boolean"], "owner_active": ["type": "boolean"],
+                                      "tab_id": integer, "download_ref": ["type": ["string", "null"], "maxLength": 52,
+                                                                           "pattern": "^bcd-[0-9a-f]{48}$"],
+                                      "status": ["type": "string", "enum": ["started", "unknown", "permission_required", "unsupported", "unavailable", "limit_reached", "invalid"]],
+                                      "bytes_received": ["type": ["integer", "null"]], "file_size": ["type": ["integer", "null"]],
+                                      "destination": ["type": "string", "enum": ["browser_default_downloads"]],
+                                      "delivered": ["type": ["boolean", "null"]], "outcome_unknown": ["type": "boolean"],
+                                      "user_action_required": ["type": "boolean"], "message": string],
+                                     ["browser", "source", "connected", "user_action_required", "tab_id", "download_ref",
+                                      "status", "bytes_received", "file_size", "destination", "delivered", "outcome_unknown", "message"]),
+             "annotations": ["readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true]],
+            ["name": "mac_browser_download_status",
+             "description": "Read status for a download started by mac_browser_download, restricted to the same authorized browser tab and currently granted source/destination origins. This is read-only: it never opens, cancels, removes, or reads file contents. Returns status and byte counts only, never URL, filename, or local path. Safari download tracking is unsupported.",
+             "inputSchema": ["type": "object", "properties": ["browser": browser, "tab_id": tab,
+                                                                     "download_ref": ["type": "string", "minLength": 52, "maxLength": 52,
+                                                                                      "pattern": "^bcd-[0-9a-f]{48}$",
+                                                                                      "description": "Opaque session reference bound to this browser tab. It can be reused for status reads and expires after 30 minutes."]],
+                             "required": ["browser", "tab_id", "download_ref"], "additionalProperties": false],
+             "outputSchema": output(["browser": string, "source": string, "connected": ["type": "boolean"],
+                                      "busy": ["type": "boolean"], "owner_active": ["type": "boolean"],
+                                      "tab_id": integer, "download_ref": ["type": ["string", "null"], "maxLength": 52,
+                                                                           "pattern": "^bcd-[0-9a-f]{48}$"],
+                                      "status": ["type": "string", "enum": ["in_progress", "complete", "interrupted", "cancelled", "unknown", "permission_required", "unavailable", "unsupported"]],
+                                      "bytes_received": ["type": ["integer", "null"]], "file_size": ["type": ["integer", "null"]],
+                                      "destination": ["type": "string", "enum": ["browser_default_downloads"]],
+                                      "user_action_required": ["type": "boolean"], "message": string],
+                                     ["browser", "source", "connected", "user_action_required", "tab_id", "download_ref",
+                                      "status", "bytes_received", "file_size", "destination", "message"]),
+             "annotations": ["readOnlyHint": true, "destructiveHint": false, "openWorldHint": false]],
             ["name": "mac_browser_action",
              "description": "Perform one structured action on a current snapshot ref. fill_text refuses password fields. Clicks can submit forms or trigger page actions; ask the user before consequential actions. If outcome_unknown is true, inspect a fresh snapshot before retrying.",
              "inputSchema": ["type": "object", "properties": ["browser": browser, "tab_id": tab,
@@ -591,6 +667,14 @@ final class BrowserControl {
             if name == "mac_browser_navigate" {
                 return invalidNavigation(browser: arguments["browser"], tabID: arguments["tab_id"], url: nil,
                                          message: "Choose chrome, firefox, or safari.")
+            }
+            if name == "mac_browser_download" {
+                return invalidDownload(browser: arguments["browser"], tabID: arguments["tab_id"],
+                                       message: "Choose chrome, firefox, or safari.")
+            }
+            if name == "mac_browser_download_status" {
+                return invalidDownloadStatus(browser: arguments["browser"], tabID: arguments["tab_id"],
+                                             message: "Choose chrome, firefox, or safari.")
             }
             return invalid(browser: nil, message: "Choose chrome, firefox, or safari.")
         }
@@ -631,6 +715,35 @@ final class BrowserControl {
                                          message: "url must be an absolute HTTP(S) URL without credentials, whitespace, or control characters.")
             }
             payload = ["command": "navigate", "tab_id": tabID, "url": destinationURL]
+        case "mac_browser_download":
+            let allowedArguments: Set<String> = ["browser", "tab_id", "url"]
+            guard arguments.keys.allSatisfy({ allowedArguments.contains($0) }) else {
+                return invalidDownload(browser: browser, tabID: arguments["tab_id"],
+                                       message: "Only browser, tab_id, and url are accepted; filenames, paths, headers, and bodies are unsupported.")
+            }
+            guard let tabID = arguments["tab_id"] as? Int, tabID >= 0 else {
+                return invalidDownload(browser: browser, tabID: arguments["tab_id"],
+                                       message: "tab_id must be a non-negative integer.")
+            }
+            guard let destinationURL = normalizedNavigationURL(arguments["url"]) else {
+                return invalidDownload(browser: browser, tabID: tabID,
+                                       message: "url must be an absolute HTTP(S) URL without credentials, whitespace, or control characters.")
+            }
+            if browser == "safari" { return unsupportedDownload(browser: browser, tabID: tabID, statusOnly: false) }
+            payload = ["command": "download", "tab_id": tabID, "url": destinationURL]
+        case "mac_browser_download_status":
+            let allowedArguments: Set<String> = ["browser", "tab_id", "download_ref"]
+            guard arguments.keys.allSatisfy({ allowedArguments.contains($0) }) else {
+                return invalidDownloadStatus(browser: browser, tabID: arguments["tab_id"],
+                                             message: "Only browser, tab_id, and download_ref are accepted.")
+            }
+            guard let tabID = arguments["tab_id"] as? Int, tabID >= 0,
+                  let downloadRef = validDownloadReference(arguments["download_ref"]) else {
+                return invalidDownloadStatus(browser: browser, tabID: arguments["tab_id"],
+                                             message: "tab_id or download_ref is invalid.")
+            }
+            if browser == "safari" { return unsupportedDownload(browser: browser, tabID: tabID, downloadRef: downloadRef, statusOnly: true) }
+            payload = ["command": "download_status", "tab_id": tabID, "download_ref": downloadRef]
         case "mac_browser_action":
             guard let tabID = arguments["tab_id"] as? Int, tabID >= 0,
                   let ref = arguments["ref"] as? String, ref.range(of: "^mc-[A-Za-z0-9_-]{8,80}$", options: .regularExpression) != nil,
@@ -659,7 +772,7 @@ final class BrowserControl {
             return invalid(browser: browser, message: "Unknown browser tool.")
         }
         let requestCancellation = cancellation
-        if name == "mac_browser_action" || name == "mac_browser_navigate" { try cancellation.check() }
+        if name == "mac_browser_action" || name == "mac_browser_navigate" || name == "mac_browser_download" { try cancellation.check() }
         let result = redactBrowserURLs(try bridge.request(browser: browser, payload: payload, cancellation: requestCancellation))
         if name == "mac_browser_tabs" {
             return toolResult(["browser": result["browser"] ?? browser, "source": result["source"] ?? "mac-control",
@@ -718,6 +831,34 @@ final class BrowserControl {
                                "url": destinationURL,
                                "delivered": delivered, "outcome_unknown": outcomeUnknown,
                                "verified": false,
+                               "message": result["message"] ?? "Browser connection is unavailable."])
+        }
+        if name == "mac_browser_download" {
+            let outcomeUnknown = result["outcome_unknown"] as? Bool ?? false
+            let delivered: Any = outcomeUnknown ? NSNull() : result["delivered"] ?? false
+            return toolResult(["browser": result["browser"] ?? browser, "source": result["source"] ?? "mac-control",
+                               "connected": result["connected"] ?? false,
+                               "user_action_required": result["user_action_required"] ?? outcomeUnknown,
+                               "busy": result["busy"] ?? false, "owner_active": result["owner_active"] ?? false,
+                               "tab_id": result["tab_id"] ?? arguments["tab_id"] ?? 0,
+                               "download_ref": result["download_ref"] ?? NSNull(),
+                               "status": result["status"] ?? "unavailable",
+                               "bytes_received": result["bytes_received"] ?? NSNull(),
+                               "file_size": result["file_size"] ?? NSNull(),
+                               "destination": "browser_default_downloads", "delivered": delivered,
+                               "outcome_unknown": outcomeUnknown,
+                               "message": result["message"] ?? "Browser connection is unavailable."])
+        }
+        if name == "mac_browser_download_status" {
+            return toolResult(["browser": result["browser"] ?? browser, "source": result["source"] ?? "mac-control",
+                               "connected": result["connected"] ?? false,
+                               "user_action_required": result["user_action_required"] ?? false,
+                               "busy": result["busy"] ?? false, "owner_active": result["owner_active"] ?? false,
+                               "tab_id": result["tab_id"] ?? arguments["tab_id"] ?? 0,
+                               "download_ref": result["download_ref"] ?? arguments["download_ref"] ?? NSNull(),
+                               "status": result["status"] ?? "unavailable",
+                               "bytes_received": result["bytes_received"] ?? NSNull(),
+                               "file_size": result["file_size"] ?? NSNull(), "destination": "browser_default_downloads",
                                "message": result["message"] ?? "Browser connection is unavailable."])
         }
         return toolResult(result)

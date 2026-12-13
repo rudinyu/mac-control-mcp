@@ -140,7 +140,7 @@ class MCPProtocolTests(unittest.TestCase):
                 "mac_record_status", "mac_record_stop", "mac_mouse", "mac_scroll", "mac_type_text", "mac_paste_file", "mac_paste_clipboard", "mac_key",
                 "mac_computer_use",
                 "mac_browser_tabs", "mac_browser_snapshot", "mac_browser_action",
-                "mac_browser_navigate",
+                "mac_browser_navigate", "mac_browser_download", "mac_browser_download_status",
             },
         )
         check_tool_descriptions(self, listed)
@@ -170,6 +170,25 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertTrue(browser_navigation["annotations"]["openWorldHint"])
         self.assertEqual(browser_navigation["outputSchema"]["properties"]["delivered"]["type"], ["boolean", "null"])
         self.assertEqual(browser_navigation["outputSchema"]["properties"]["verified"]["type"], "boolean")
+        browser_download = listed_by_name["mac_browser_download"]
+        self.assertEqual(browser_download["inputSchema"]["required"], ["browser", "tab_id", "url"])
+        self.assertEqual(browser_download["outputSchema"]["properties"]["download_ref"]["type"], ["string", "null"])
+        self.assertEqual(browser_download["outputSchema"]["properties"]["download_ref"]["pattern"], r"^bcd-[0-9a-f]{48}$")
+        self.assertEqual(browser_download["outputSchema"]["properties"]["destination"]["enum"], ["browser_default_downloads"])
+        self.assertFalse(browser_download["annotations"]["readOnlyHint"])
+        self.assertTrue(browser_download["annotations"]["destructiveHint"])
+        self.assertFalse(browser_download["annotations"]["idempotentHint"])
+        self.assertTrue(browser_download["annotations"]["openWorldHint"])
+        self.assertIn("normal cookies", browser_download["description"])
+        self.assertIn("Chrome or Firefox", browser_download["description"])
+        self.assertIn("browser download manager", browser_download["description"])
+        browser_download_status = listed_by_name["mac_browser_download_status"]
+        self.assertEqual(browser_download_status["inputSchema"]["required"], ["browser", "tab_id", "download_ref"])
+        self.assertEqual(browser_download_status["inputSchema"]["properties"]["download_ref"]["pattern"], r"^bcd-[0-9a-f]{48}$")
+        self.assertTrue(browser_download_status["annotations"]["readOnlyHint"])
+        self.assertFalse(browser_download_status["annotations"]["destructiveHint"])
+        self.assertIn("never opens, cancels, removes", browser_download_status["description"])
+        self.assertIn("Safari", browser_download_status["description"])
         curtain_enable = next(tool for tool in listed if tool["name"] == "mac_curtain_enable")
         self.assertEqual(curtain_enable["inputSchema"], {"type": "object", "properties": {}, "additionalProperties": False})
         self.assertEqual(curtain_enable["outputSchema"]["properties"]["state"]["enum"], ["active"])
@@ -401,6 +420,60 @@ class MCPProtocolTests(unittest.TestCase):
                 self.assertFalse(payload["verified"])
                 self.assertFalse(payload["user_action_required"])
                 self.assertTrue(payload["message"].startswith(expected_prefix))
+
+    def test_browser_download_arguments_fail_closed_and_safari_is_explicitly_unsupported(self):
+        listed = {tool["name"]: tool for tool in self.request("tools/list")["result"]["tools"]}
+        start_tool = listed["mac_browser_download"]
+        status_tool = listed["mac_browser_download_status"]
+        cases = [
+            ({"browser": "chrome", "tab_id": 7}, "url must be an absolute HTTP(S) URL"),
+            ({"browser": "chrome", "tab_id": 7, "url": "/relative"}, "url must be an absolute HTTP(S) URL"),
+            ({"browser": "chrome", "tab_id": 7, "url": "file:///tmp/secret"}, "url must be an absolute HTTP(S) URL"),
+            ({"browser": "chrome", "tab_id": 7, "url": "https://user:pass@example.test/file"}, "url must be an absolute HTTP(S) URL"),
+            ({"browser": "chrome", "tab_id": -1, "url": "https://example.test/file"}, "tab_id must be a non-negative integer."),
+        ]
+        for arguments, expected_prefix in cases:
+            with self.subTest(arguments=arguments):
+                result = self.request("tools/call", {"name": "mac_browser_download", "arguments": arguments})["result"]
+                self.assertFalse(result.get("isError", False))
+                check_structured_result(self, start_tool, result)
+                payload = result["structuredContent"]
+                self.assertEqual(payload["source"], "mac-control", "invalid URL must fail before extension dispatch")
+                self.assertEqual(payload["status"], "invalid")
+                self.assertFalse(payload["connected"])
+                self.assertFalse(payload["delivered"])
+                self.assertFalse(payload["outcome_unknown"])
+                self.assertIsNone(payload["download_ref"])
+                self.assertTrue(payload["message"].startswith(expected_prefix))
+
+        invalid_ref = self.request("tools/call", {"name": "mac_browser_download_status", "arguments": {
+            "browser": "chrome", "tab_id": 7, "download_ref": "not-a-download-ref"}})["result"]
+        self.assertFalse(invalid_ref.get("isError", False))
+        check_structured_result(self, status_tool, invalid_ref)
+        self.assertEqual(invalid_ref["structuredContent"]["source"], "mac-control")
+        self.assertEqual(invalid_ref["structuredContent"]["status"], "unknown")
+        self.assertIsNone(invalid_ref["structuredContent"]["download_ref"])
+
+        for name, arguments, unknown, accepted in [
+            ("mac_browser_download", {"browser": "chrome", "tab_id": 7,
+                                      "url": "https://example.test/file", "filename": "chosen.pdf"},
+             "filename", "browser, tab_id, url"),
+            ("mac_browser_download_status", {"browser": "chrome", "tab_id": 7,
+                                             "download_ref": "bcd-" + "a" * 48, "path": "/tmp/file"},
+             "path", "browser, download_ref, tab_id"),
+        ]:
+            with self.subTest(name=name, unknown=unknown):
+                response = self.request("tools/call", {"name": name, "arguments": arguments})["result"]
+                self.assertTrue(response["isError"])
+                error_text = response["content"][0]["text"]
+                self.assertIn(f"{name} does not take {unknown}", error_text)
+                self.assertIn(f"It accepts: {accepted}.", error_text)
+
+        unsupported = self.request("tools/call", {"name": "mac_browser_download", "arguments": {
+            "browser": "safari", "tab_id": 7, "url": "https://example.test/file"}})["result"]
+        check_structured_result(self, start_tool, unsupported)
+        self.assertEqual(unsupported["structuredContent"]["status"], "unsupported")
+        self.assertIn("Safari download tracking is unsupported", unsupported["structuredContent"]["message"])
 
     def test_07_compatible_owner_checks_target_before_anything_else(self):
         # These fail on the app alone, before the screenshot, permission, or coordinate checks.
