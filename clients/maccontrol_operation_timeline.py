@@ -1,8 +1,8 @@
-"""Privacy-safe, in-memory operation events for offline browser workflow review.
+"""Privacy-safe, in-memory events for offline browser and computer-use review.
 
 This module intentionally has no browser, transport, input, filesystem, or network
-dependency. Events describe only whether the injected local transport returned or
-raised; they do not claim that a browser action was delivered or verified.
+dependency. Events describe only fixed operation/action enums, duration, and whether
+the injected local transport returned or raised; they do not claim delivery or verification.
 """
 
 from __future__ import annotations
@@ -19,10 +19,15 @@ MAX_EVENTS = 256
 MAX_JSON_BYTES = 65_536
 MAX_DURATION_MS = 86_400_000
 
-_OPERATION_PATH = "browser_dom"
+_BROWSER_OPERATION_PATH = "browser_dom"
+_COMPUTER_OPERATION_PATH = "computer_use_visual"
+_OPERATION_PATHS = frozenset({_BROWSER_OPERATION_PATH, _COMPUTER_OPERATION_PATH})
 _CALL_KINDS = frozenset({"snapshot", "action"})
 _STEP_KINDS = frozenset({"locate", "action", "wait_visible_text", "readback"})
-_ACTIONS = frozenset({"click", "fill_text", "check", "uncheck", "select_option", "scroll_into_view"})
+_BROWSER_ACTIONS = frozenset({"click", "fill_text", "check", "uncheck", "select_option", "scroll_into_view"})
+_COMPUTER_ACTIONS = frozenset({
+    "screenshot", "click", "double_click", "right_click", "drag", "scroll", "type", "key",
+})
 _STATES = frozenset({"transport_returned", "transport_raised"})
 _BASE_FIELDS = frozenset({"sequence", "operation_path", "call_kind", "step_kind", "duration_ms", "state"})
 _OPTIONAL_FIELDS = frozenset({"action"})
@@ -39,17 +44,14 @@ class TimelineEvent:
     duration_ms: int
     state: str
     action: str | None = None
-
-    @property
-    def operation_path(self) -> str:
-        return _OPERATION_PATH
+    operation_path: str = _BROWSER_OPERATION_PATH
 
     def as_dict(self) -> dict[str, Any]:
         """Return a fresh allowlisted representation suitable for offline display."""
 
         result: dict[str, Any] = {
             "sequence": self.sequence,
-            "operation_path": _OPERATION_PATH,
+            "operation_path": self.operation_path,
             "call_kind": self.call_kind,
             "step_kind": self.step_kind,
             "duration_ms": self.duration_ms,
@@ -86,8 +88,32 @@ class OperationTimeline:
             raise OverflowError("operation timeline event limit reached")
         event = _make_event(
             sequence=len(self._events) + 1,
+            operation_path=_BROWSER_OPERATION_PATH,
             call_kind=call_kind,
             step_kind=step_kind,
+            duration_ms=duration_ms,
+            state=state,
+            action=action,
+        )
+        self._events.append(event)
+        return event
+
+    def record_computer_use_call(
+        self,
+        *,
+        action: str,
+        duration_ms: int,
+        state: str,
+    ) -> TimelineEvent:
+        """Append one fixed-enum visual computer-use transport outcome."""
+
+        if len(self._events) >= MAX_EVENTS:
+            raise OverflowError("operation timeline event limit reached")
+        event = _make_event(
+            sequence=len(self._events) + 1,
+            operation_path=_COMPUTER_OPERATION_PATH,
+            call_kind="action",
+            step_kind="action",
             duration_ms=duration_ms,
             state=state,
             action=action,
@@ -166,6 +192,7 @@ class OperationTimeline:
 def _make_event(
     *,
     sequence: int,
+    operation_path: str,
     call_kind: str,
     step_kind: str,
     duration_ms: int,
@@ -174,6 +201,8 @@ def _make_event(
 ) -> TimelineEvent:
     if type(sequence) is not int or not 1 <= sequence <= MAX_EVENTS:
         raise ValueError("sequence is outside the supported range")
+    if type(operation_path) is not str or operation_path not in _OPERATION_PATHS:
+        raise ValueError("operation_path is unsupported")
     if type(call_kind) is not str or type(step_kind) is not str or type(state) is not str:
         raise ValueError("enum fields must be strings")
     if action is not None and type(action) is not str:
@@ -186,13 +215,17 @@ def _make_event(
         raise ValueError("duration_ms is outside the supported range")
     if state not in _STATES:
         raise ValueError("state is unsupported")
-    if call_kind == "action" and step_kind != "action":
-        raise ValueError("action calls must belong to action steps")
-    if step_kind == "action":
-        if action not in _ACTIONS:
-            raise ValueError("action step requires a supported action enum")
-    elif action is not None:
-        raise ValueError("only action steps may include an action enum")
+    if operation_path == _BROWSER_OPERATION_PATH:
+        if call_kind == "action" and step_kind != "action":
+            raise ValueError("action calls must belong to action steps")
+        if step_kind == "action":
+            if action not in _BROWSER_ACTIONS:
+                raise ValueError("action step requires a supported action enum")
+        elif action is not None:
+            raise ValueError("only action steps may include an action enum")
+    else:
+        if call_kind != "action" or step_kind != "action" or action not in _COMPUTER_ACTIONS:
+            raise ValueError("computer-use events require a supported action enum")
     return TimelineEvent(
         sequence=sequence,
         call_kind=call_kind,
@@ -200,6 +233,7 @@ def _make_event(
         duration_ms=duration_ms,
         state=state,
         action=action,
+        operation_path=operation_path,
     )
 
 
@@ -217,12 +251,11 @@ def _event_from_mapping(raw_event: Any, expected_sequence: int) -> TimelineEvent
             raise ValueError("timeline enum fields must be strings")
     if raw_event["sequence"] != expected_sequence:
         raise ValueError("timeline sequence must be contiguous and ordered")
-    if raw_event["operation_path"] != _OPERATION_PATH:
-        raise ValueError("timeline operation path is unsupported")
     if "action" in raw_event and type(raw_event["action"]) is not str:
         raise ValueError("timeline action must be a string enum")
     return _make_event(
         sequence=raw_event["sequence"],
+        operation_path=raw_event["operation_path"],
         call_kind=raw_event["call_kind"],
         step_kind=raw_event["step_kind"],
         duration_ms=raw_event["duration_ms"],

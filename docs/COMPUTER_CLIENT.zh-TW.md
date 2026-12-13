@@ -10,19 +10,23 @@ transport 必須已綁定一個初始化完成的 MCP session，接受 `(tool_na
 
 ```python
 from clients.maccontrol_computer import OpenAIComputerAdapter
+from clients.maccontrol_operation_timeline import OperationTimeline
 
+timeline = OperationTimeline()  # 選用；只保存在記憶體
 adapter = OpenAIComputerAdapter(
     caller_bound_tools_call,
     app="Safari",
     window_id=None,          # 可選；若已知目標視窗，請明確傳入 ID
     full_resolution=False,  # MacControl 的預設視窗像素模式
     timeout=60.0,
+    timeline=timeline,
 )
 
 # 每次只交一個完整的 Responses API computer_call。
 result = adapter.handle_call(computer_call)
 send_to_same_provider_conversation(result.provider_output)
 inspect_locally(result.mcp_evidence)
+print(timeline.to_json())  # 選擇性匯出消毒後的結構化事件
 ```
 
 Anthropic 使用 `AnthropicComputerAdapter`。把 `toolset_definition()` 放進 provider 的 `tools`，並在呼叫端設定單一 computer member per turn（例如 `tool_choice` 的 `disable_parallel_tool_use: true`）；adapter 仍會拒絕同一回應中的多個 computer `tool_use`，並為每個 block 回傳 `is_error: true`，不呼叫 MCP。
@@ -71,9 +75,15 @@ OpenAI action 的完整 schema 仍允許 `drag`、`move`、`wait`、其他 click
 - Anthropic tool call 以 `tool_result` 和 `is_error: true` 回報拒絕／失敗。若輸入已送出、回覆未知或圖片無法提供，錯誤文字會明示可能已張貼、效果未確認、禁止直接重送，且應先擷取新圖。
 - 單一動作錯誤不會自動重試。若 provider 回應內同時包含其他 computer calls，整批在送 MCP 前拒絕；每一個 `tool_use` 都收到 error result，舊 token 作廢。
 
+## 選用的本機操作時間軸
+
+`OpenAIComputerAdapter` 和 `AnthropicComputerAdapter` 都接受 `timeline=OperationTimeline()`；省略時不記錄。每次實際呼叫 transport 後，只記固定 `computer_use_visual` 路徑、`screenshot`／`click`／`double_click`／`right_click`／`drag`／`scroll`／`type`／`key` enum、耗時毫秒，以及 `transport_returned` 或 `transport_raised`。目前 adapter 不支援的動作不會被派送，也不會產生事件。
+
+事件不包含 App／視窗識別、provider call/tool ID、座標、修飾鍵、鍵名、輸入文字、URL、截圖 ID、JPEG／OCR、回應本文、例外文字，也不回報 delivery 或 verification。時間軸只在記憶體保存；呼叫端可自行使用 `to_json()` 匯出，`replay()` 只檢視已消毒事件且不派送任何 transport。既有 browser-only v1 JSON 仍可匯入。記錄器已滿或記錄過程拋錯時會略過該筆，adapter 的 dispatch、token 消耗、錯誤處理及回傳圖片維持原有行為。此選項不會額外呼叫 provider API 或增加桌面輸入。
+
 ## 驗證狀態與限制
 
-`python3 -B tests/test_computer_client.py` 使用合成 JPEG marker 與 fake MCP transport，離線檢查 provider 參數和 mouse modifier 映射、錯誤 chord 在 dispatch 前拒絕、token/keyboard 契約、失敗與 timeout、stale token、錯誤證據、target pinning、批次拒絕及 provider result shape。這不是 OpenAI／Anthropic API 呼叫，也不是 SDK 相容性測試。未做實機視窗驗收，未在真實 provider 端驗證 JPEG／限制回應；支援範圍限於表格中的單視窗、單 action 子集。真實 macOS MCP session 的 transport 由呼叫端供應。
+`python3 -B tests/test_computer_client.py` 使用合成 JPEG marker 與 fake MCP transport，離線檢查 provider 參數和 mouse modifier 映射、錯誤 chord 在 dispatch 前拒絕、token/keyboard 契約、失敗與 timeout、stale token、錯誤證據、target pinning、批次拒絕、provider result shape，以及兩 provider 的 timeline 隱私、transport 結果與記錄器滿載／例外行為。`python3 -B tests/test_maccontrol_operation_timeline.py` 也驗證 browser-only v1 匯入 round-trip、視覺路徑 allowlist 和離線 replay。這些不是 OpenAI／Anthropic API 呼叫，也不是 SDK 相容性測試。未做實機視窗驗收，未在真實 provider 端驗證 JPEG／限制回應；支援範圍限於表格中的單視窗、單 action 子集。真實 macOS MCP session 的 transport 由呼叫端供應。
 
 ## 官方 schema 來源
 

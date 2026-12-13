@@ -39,6 +39,65 @@ def _valid_payload() -> dict[str, object]:
 
 
 class OperationTimelineTests(unittest.TestCase):
+    def test_browser_only_v1_export_remains_importable_and_byte_stable(self) -> None:
+        legacy_export = (
+            '{"events":[{"action":"fill_text","call_kind":"action",'
+            '"duration_ms":12,"operation_path":"browser_dom","sequence":1,'
+            '"state":"transport_returned","step_kind":"action"}],'
+            '"schema":"maccontrol.operation-timeline","version":1}'
+        )
+        restored = OperationTimeline.from_json(legacy_export)
+        self.assertEqual(restored.to_json(), legacy_export)
+        self.assertEqual(next(restored.replay()).operation_path, "browser_dom")
+
+    def test_visual_computer_use_events_have_fixed_path_and_action_enums(self) -> None:
+        timeline = OperationTimeline()
+        actions = (
+            "screenshot", "click", "double_click", "right_click",
+            "drag", "scroll", "type", "key",
+        )
+        for index, action in enumerate(actions):
+            timeline.record_computer_use_call(
+                action=action,
+                duration_ms=index,
+                state="transport_returned" if index % 2 == 0 else "transport_raised",
+            )
+
+        serialized = timeline.to_json()
+        payload = json.loads(serialized)
+        replayed = tuple(timeline.replay())
+        self.assertEqual([event.operation_path for event in replayed], ["computer_use_visual"] * len(actions))
+        self.assertEqual([event.action for event in replayed], list(actions))
+        self.assertEqual([event.as_dict() for event in replayed], payload["events"])
+        self.assertEqual(OperationTimeline.from_json(serialized).to_json(), serialized)
+
+    def test_operation_path_and_action_enums_are_strict_and_path_specific(self) -> None:
+        timeline = OperationTimeline()
+        with self.assertRaises(ValueError):
+            timeline.record_computer_use_call(
+                action="caller supplied action text",
+                duration_ms=0,
+                state="transport_returned",
+            )
+        with self.assertRaises(ValueError):
+            timeline.record_browser_call(
+                call_kind="action",
+                step_kind="action",
+                action="screenshot",
+                duration_ms=0,
+                state="transport_returned",
+            )
+
+        payload = _valid_payload()
+        payload["events"][0]["operation_path"] = "unknown_path"
+        with self.assertRaises(ValueError):
+            OperationTimeline.from_json(json.dumps(payload))
+
+        payload = _valid_payload()
+        payload["events"][0]["operation_path"] = "computer_use_visual"
+        with self.assertRaises(ValueError):
+            OperationTimeline.from_json(json.dumps(payload))
+
     def test_export_is_deterministic_versioned_and_replay_is_read_only(self) -> None:
         timeline = OperationTimeline()
         timeline.record_browser_call(
