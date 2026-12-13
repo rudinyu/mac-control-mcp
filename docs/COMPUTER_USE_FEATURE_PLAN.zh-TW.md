@@ -279,6 +279,8 @@
 
 **本次 Anthropic triple-click 增量（0.74.0／build 99）：**`mac_computer_use` 新增截圖綁定的 `triple_click`，只接受明確整數像素 `x`／`y`、最新截圖範圍內座標和既有 modifiers；以三組左鍵 down/up 事件送出，click state 依序為 1、2、3。Anthropic `computer_toolset_20260801` 的 `triple_click` 從 disabled members 移至支援，沿用明確座標與 `shift`／`ctrl`／`alt`／`super` chord（`super` 映射 `cmd`）；sync／async 每次只派送一個 MacControl action，消耗一次 screenshot token，不重試，事件證據仍為未驗證。`method=sky_click` 與 `hold_ms` 不支援 triple-click。Timeline enum 和 protocol schema 納入此固定 action。離線 fake／event-plan 測試涵蓋 sync／async 映射、錯誤輸入拒絕、click states、modifier flags 和隱私；沒有呼叫 provider API 或操作 GUI，因此不代表指定 App 的真實三連點驗收或第 19 項完成。
 
+**本次 Anthropic scroll modifiers 增量（0.75.0／build 100）：**sync／async Anthropic adapter 的 `scroll` 現接受可選 `text` modifier chord，僅支援 `shift`、`ctrl`、`alt`、`super`，並把 `super` 映射為 Mac `cmd`。省略或空字串維持無 modifiers；未知、重複／同義重複、普通鍵、非字串及錯型 chord 在 MCP dispatch 前拒絕。座標仍須明確提供，scroll direction／amount 與像素 bounds 規則不變；每次只 dispatch 一次，沿用單次 screenshot token、unknown delivery、不重試和隱私安全 timeline。fake transport 測試覆蓋 sync／async 映射、空值相容、錯誤輸入零派送與時間軸隱私；未呼叫 provider API 或操作 GUI，此切片不代表第 19 項完整驗收。
+
 ## 如何判定可以交付
 
 - MCP 欄位、舊客戶端相容性、視窗幾何、錯誤語意及鎖定競態進入 [既有 CI](../scripts/ci.sh)。無 AX 的背景操作沿用 [AppKit fixture](../tests/BackgroundInputFixture.swift) 和 [桌面驗收入口](../tests/test_background_input_fixture.py)。原生桌面驗收由明確啟用的測試執行，並記錄所用的 macOS、App 版本與顯示器配置。
