@@ -111,6 +111,10 @@ class FakeBrowserMCP:
         self.extra_snapshot_evidence: dict[str, Any] = {}
         self.extra_action_evidence: dict[str, Any] = {}
         self.content_pages: dict[str | None, Mapping[str, Any]] | None = None
+        self.content_pages_by_scan: list[dict[str | None, Mapping[str, Any]]] | None = None
+        self.content_scan_count = 0
+        self.active_content_scan_index = 0
+        self.error_content_cursor: str | None = None
 
     def __call__(
         self,
@@ -130,6 +134,9 @@ class FakeBrowserMCP:
             if self.error_next_snapshot:
                 self.error_next_snapshot = False
                 return {"isError": True, "content": [{"text": "SYNTHETIC_MCP_ERROR"}]}
+            if (self.error_content_cursor is not None and
+                    arguments.get("content_cursor") == self.error_content_cursor):
+                return {"isError": True, "content": [{"text": "SYNTHETIC_EXPIRED_CURSOR_ERROR"}]}
             ref = self.ref_value or f"mc-{self.snapshot_count:032x}"
             self.snapshot_refs.append(ref)
             target_visible = (
@@ -164,12 +171,20 @@ class FakeBrowserMCP:
             if not self.omit_snapshot_browser:
                 evidence["browser"] = self.snapshot_browser or arguments["browser"]
             if arguments.get("include_content") is True:
-                if self.content_pages is None:
+                selected_content_pages = self.content_pages
+                if self.content_pages_by_scan is not None:
+                    if arguments.get("content_cursor") is None:
+                        self.active_content_scan_index = min(
+                            self.content_scan_count, len(self.content_pages_by_scan) - 1
+                        )
+                        self.content_scan_count += 1
+                    selected_content_pages = self.content_pages_by_scan[self.active_content_scan_index]
+                if selected_content_pages is None:
                     evidence["content"] = ([{"type": "paragraph", "text": self.page_content}]
                                             if self.visible and self.filled_value is not None else [])
                     evidence["content_truncated"] = False
                 else:
-                    page = self.content_pages.get(arguments.get("content_cursor"))
+                    page = selected_content_pages.get(arguments.get("content_cursor"))
                     if page is None:
                         raise AssertionError("unexpected content cursor in synthetic test")
                     evidence["content"] = page.get("content", [])
@@ -575,6 +590,119 @@ class BrowserWorkflowTests(unittest.TestCase):
         self.assertEqual(result["steps"][1]["state"], "condition_timeout")
         self.assertEqual(len(fake.action_calls), 1)
         self.assertEqual(fake.snapshot_count, 3)
+
+    def test_wait_for_text_absence_waits_for_complete_paginated_disappearance(self) -> None:
+        cursor = "bcp-" + "e" * 48
+        expected = "WAIT_TEXT_ABSENCE_EXPECTED_SENTINEL"
+        fake = FakeBrowserMCP()
+        fake.content_pages_by_scan = [
+            {
+                None: {
+                    "content": [{"type": "paragraph", "text": "first page only"}],
+                    "content_truncated": True,
+                    "next_content_cursor": cursor,
+                },
+                cursor: {
+                    "content": [{"type": "paragraph", "text": expected}],
+                    "content_truncated": False,
+                },
+            },
+            {
+                None: {
+                    "content": [{"type": "paragraph", "text": "text is gone"}],
+                    "content_truncated": True,
+                    "next_content_cursor": cursor,
+                },
+                cursor: {
+                    "content": [{"type": "paragraph", "text": "still absent"}],
+                    "content_truncated": False,
+                },
+            },
+        ]
+        clock = FakeClock()
+        timeline = OperationTimeline()
+        runner = self.make_runner(fake, clock, timeline=timeline)
+        runner.register(BrowserWorkflow(
+            "wait_for_text_absence", "chrome", 17,
+            (WorkflowStep.wait_for_text(
+                "wait", expected_text=expected, timeout_ms=200,
+                poll_interval_ms=25, present=False,
+            ),),
+        ))
+
+        result = runner.run("wait_for_text_absence")
+
+        self.assertEqual(result.state, "completed")
+        self.assertEqual(result.steps[0].state, "observed")
+        self.assertIs(result.steps[0].observed, False)
+        self.assertEqual(fake.content_scan_count, 2)
+        self.assertEqual(fake.snapshot_count, 4)
+        self.assertEqual(clock.now, 0.025)
+        self.assertEqual(fake.action_calls, [])
+        snapshot_calls = [arguments for name, arguments, _ in fake.calls if name == "mac_browser_snapshot"]
+        self.assertEqual(len(snapshot_calls), 4)
+        self.assertTrue(all(arguments["include_content"] is True for arguments in snapshot_calls))
+        self.assertEqual(
+            [arguments.get("content_cursor") for arguments in snapshot_calls],
+            [None, cursor, None, cursor],
+        )
+        self.assertTrue(all(event.call_kind == "snapshot" for event in timeline.replay()))
+        for secret in (expected, cursor, "still absent"):
+            self.assertNotIn(secret, timeline.to_json())
+            self.assertNotIn(secret, json.dumps(result.as_dict(), sort_keys=True))
+
+    def test_wait_for_text_default_presence_and_absence_wait_timeout_keep_last_observation(self) -> None:
+        expected = "WAIT_TEXT_PRESENCE_EXPECTED_SENTINEL"
+        fake = FakeBrowserMCP()
+        fake.content_pages_by_scan = [
+            {None: {"content": [], "content_truncated": False}},
+            {None: {
+                "content": [{"type": "paragraph", "text": expected}],
+                "content_truncated": False,
+            }},
+        ]
+        clock = FakeClock()
+        runner = self.make_runner(fake, clock)
+        runner.register(BrowserWorkflow(
+            "wait_for_text_default_presence", "chrome", 17,
+            (WorkflowStep.wait_for_text(
+                "wait", expected_text=expected, timeout_ms=200, poll_interval_ms=25,
+            ),),
+        ))
+
+        result = runner.run("wait_for_text_default_presence")
+
+        self.assertEqual(result.state, "completed")
+        self.assertEqual(result.steps[0].state, "observed")
+        self.assertIs(result.steps[0].observed, True)
+        self.assertEqual(fake.snapshot_count, 2)
+        self.assertEqual(clock.now, 0.025)
+        self.assertEqual(fake.action_calls, [])
+
+        still_present = FakeBrowserMCP()
+        still_present.content_pages = {
+            None: {
+                "content": [{"type": "paragraph", "text": expected}],
+                "content_truncated": False,
+            },
+        }
+        timeout_clock = FakeClock()
+        timeout_runner = self.make_runner(still_present, timeout_clock)
+        timeout_runner.register(BrowserWorkflow(
+            "wait_for_text_absence_timeout", "chrome", 17,
+            (WorkflowStep.wait_for_text(
+                "wait", expected_text=expected, timeout_ms=50,
+                poll_interval_ms=25, present=False,
+            ),),
+        ))
+
+        timeout_result = timeout_runner.run("wait_for_text_absence_timeout")
+
+        self.assertEqual(timeout_result.stop_reason, "condition_timeout")
+        self.assertEqual(timeout_result.steps[0].state, "condition_timeout")
+        self.assertIs(timeout_result.steps[0].observed, True)
+        self.assertEqual(still_present.snapshot_count, 2)
+        self.assertEqual(still_present.action_calls, [])
 
     def test_cancellation_after_acknowledged_action_stops_before_next_step(self) -> None:
         fake = FakeBrowserMCP()
@@ -1185,7 +1313,7 @@ class BrowserWorkflowTests(unittest.TestCase):
                 else:
                     self.assertEqual(fake.snapshot_count, 1)
 
-    def test_wait_for_locator_present_must_be_exact_bool_and_is_step_specific(self) -> None:
+    def test_wait_present_must_be_exact_bool_and_is_limited_to_wait_steps(self) -> None:
         fake = FakeBrowserMCP()
         runner = self.make_runner(fake)
         for present in (None, 0, 1, "true"):
@@ -1197,6 +1325,13 @@ class BrowserWorkflowTests(unittest.TestCase):
                             "wait", role="textbox", label="Search", present=present,
                         ),),
                     ))
+                with self.assertRaises(WorkflowDefinitionError):
+                    runner.register(BrowserWorkflow(
+                        f"invalid_text_present_{type(present).__name__}", "chrome", 17,
+                        (WorkflowStep.wait_for_text(
+                            "wait", expected_text="Saved", present=present,
+                        ),),
+                    ))
 
         with self.assertRaises(WorkflowDefinitionError):
             runner.register(BrowserWorkflow(
@@ -1204,6 +1339,13 @@ class BrowserWorkflowTests(unittest.TestCase):
                 (WorkflowStep(
                     step_id="action", kind="action", locator=Locator("button", "Search"),
                     action="click", present=False,
+                ),),
+            ))
+        with self.assertRaises(WorkflowDefinitionError):
+            runner.register(BrowserWorkflow(
+                "present_on_readback", "chrome", 17,
+                (WorkflowStep(
+                    step_id="readback", kind="readback", expected_text="Saved", present=False,
                 ),),
             ))
         self.assertEqual(fake.calls, [])
@@ -1537,6 +1679,58 @@ class BrowserWorkflowSerializationTests(unittest.TestCase):
         with self.assertRaises(WorkflowDefinitionError):
             BrowserWorkflow.from_json(self.encode_payload(malformed), tab_id=91)
 
+    def test_wait_for_text_present_json_is_strict_backward_compatible_and_private(self) -> None:
+        expected = "WAIT_TEXT_JSON_EXPECTED_SENTINEL"
+        default_workflow = BrowserWorkflow(
+            "json_wait_text_default", "chrome", 23,
+            (WorkflowStep.wait_for_text("wait", expected_text=expected),),
+        )
+        with self.assertRaises(WorkflowDefinitionError) as caught:
+            default_workflow.to_json()
+        self.assertNotIn(expected, str(caught.exception))
+
+        default_encoded = default_workflow.to_json(include_sensitive_text=True)
+        default_payload = json.loads(default_encoded)
+        self.assertNotIn("present", default_payload["steps"][0])
+        default_restored = BrowserWorkflow.from_json(default_encoded, tab_id=91)
+        self.assertIs(default_restored.steps[0].present, True)
+        self.assertEqual(default_restored.to_json(include_sensitive_text=True), default_encoded)
+
+        absent_workflow = BrowserWorkflow(
+            "json_wait_text_absent", "chrome", 23,
+            (WorkflowStep.wait_for_text("wait", expected_text=expected, present=False),),
+        )
+        absent_encoded = absent_workflow.to_json(include_sensitive_text=True)
+        absent_payload = json.loads(absent_encoded)
+        self.assertIs(absent_payload["steps"][0]["present"], False)
+        absent_restored = BrowserWorkflow.from_json(absent_encoded, tab_id=92)
+        self.assertIs(absent_restored.steps[0].present, False)
+        self.assertEqual(absent_restored.to_json(include_sensitive_text=True), absent_encoded)
+
+        for invalid in (None, 0, 1, "false"):
+            malformed = json.loads(absent_encoded)
+            malformed["steps"][0]["present"] = invalid
+            with self.subTest(present=invalid):
+                with self.assertRaises(WorkflowDefinitionError):
+                    BrowserWorkflow.from_json(self.encode_payload(malformed), tab_id=92)
+
+        for other_kind in (
+            {"step_id": "readback", "kind": "readback", "expected_text": expected, "timeout_ms": 500},
+            {
+                "step_id": "action", "kind": "action", "timeout_ms": 500,
+                "locator": {"role": "button", "label": "WAIT_TEXT_LABEL_SENTINEL"},
+                "action": "click",
+            },
+        ):
+            payload = {
+                "schema": "maccontrol.browser-workflow", "version": 1,
+                "name": "json_other_wait_kind", "browser": "chrome",
+                "steps": [dict(other_kind, present=False)],
+            }
+            with self.subTest(kind=other_kind["kind"]):
+                with self.assertRaises(WorkflowDefinitionError):
+                    BrowserWorkflow.from_json(self.encode_payload(payload), tab_id=91)
+
     def test_action_skip_if_missing_json_is_strict_backward_compatible_and_private(self) -> None:
         skip_workflow = BrowserWorkflow(
             "json_conditional_action", "chrome", 23,
@@ -1726,6 +1920,115 @@ class BrowserWorkflowSerializationTests(unittest.TestCase):
                 self.assertEqual(fake.action_calls, [])
                 self.assertEqual(fake.snapshot_count, 16 if name == "page_limit" else (2 if name == "repeated_cursor" else 1))
                 self._assert_cursor_privacy(self, result, timeline, cursor)
+
+    def test_absence_wait_fails_closed_for_incomplete_cursor_errors_and_cancellation(self) -> None:
+        expected = "WAIT_ABSENCE_FAIL_CLOSED_EXPECTED_SENTINEL"
+        cursor = "bcp-" + "f" * 48
+        scenarios = (
+            "truncated_without_cursor", "bad_cursor", "repeated_cursor", "expired_cursor",
+            "page_limit", "mcp_error", "timeout", "transport_error", "cancelled",
+        )
+        for scenario in scenarios:
+            with self.subTest(scenario=scenario):
+                fake = FakeBrowserMCP()
+                if scenario == "truncated_without_cursor":
+                    fake.content_pages = {
+                        None: {"content": [], "content_truncated": True},
+                    }
+                elif scenario == "bad_cursor":
+                    fake.content_pages = {
+                        None: {
+                            "content": [], "content_truncated": True,
+                            "next_content_cursor": "bcp-BAD",
+                        },
+                    }
+                elif scenario == "repeated_cursor":
+                    fake.content_pages = {
+                        None: {
+                            "content": [], "content_truncated": True,
+                            "next_content_cursor": cursor,
+                        },
+                        cursor: {
+                            "content": [], "content_truncated": True,
+                            "next_content_cursor": cursor,
+                        },
+                    }
+                elif scenario == "expired_cursor":
+                    fake.content_pages = {
+                        None: {
+                            "content": [], "content_truncated": True,
+                            "next_content_cursor": cursor,
+                        },
+                    }
+                    fake.error_content_cursor = cursor
+                elif scenario == "page_limit":
+                    pages: dict[str | None, Mapping[str, Any]] = {}
+                    cursors = [f"bcp-{index + 500:048x}" for index in range(MAX_VISIBLE_CONTENT_PAGES)]
+                    for page_index, next_cursor in enumerate(cursors):
+                        page_key = None if page_index == 0 else cursors[page_index - 1]
+                        pages[page_key] = {
+                            "content": [], "content_truncated": True,
+                            "next_content_cursor": next_cursor,
+                        }
+                    fake.content_pages = pages
+                elif scenario == "mcp_error":
+                    fake.error_next_snapshot = True
+                elif scenario == "timeout":
+                    fake.raise_next_snapshot = TimeoutError("WAIT_ABSENCE_TIMEOUT_SENTINEL")
+                elif scenario == "transport_error":
+                    fake.raise_next_snapshot = RuntimeError("WAIT_ABSENCE_TRANSPORT_ERROR_SENTINEL")
+
+                timeline = OperationTimeline()
+                clock = FakeClock()
+                runner = BrowserWorkflowRunner(fake, clock=clock, sleep=clock.sleep, timeline=timeline)
+                timeout_ms = 30_000 if scenario == "page_limit" else 100
+                runner.register(BrowserWorkflow(
+                    f"absence_failure_{scenario}", "chrome", 17,
+                    (WorkflowStep.wait_for_text(
+                        "wait", expected_text=expected, timeout_ms=timeout_ms,
+                        poll_interval_ms=25, present=False,
+                    ),),
+                ))
+                cancelled = (lambda: fake.snapshot_count >= 1) if scenario == "cancelled" else None
+
+                result = runner.run(f"absence_failure_{scenario}", cancelled=cancelled)
+
+                expected_reason = {
+                    "truncated_without_cursor": "content_unavailable",
+                    "bad_cursor": "content_unavailable",
+                    "repeated_cursor": "content_unavailable",
+                    "expired_cursor": "snapshot_unavailable",
+                    "page_limit": "content_unavailable",
+                    "mcp_error": "snapshot_unavailable",
+                    "timeout": "timeout",
+                    "transport_error": "transport_error",
+                    "cancelled": "cancelled",
+                }[scenario]
+                expected_state = {
+                    "truncated_without_cursor": "failed",
+                    "bad_cursor": "failed",
+                    "repeated_cursor": "failed",
+                    "expired_cursor": "failed",
+                    "page_limit": "failed",
+                    "mcp_error": "failed",
+                    "timeout": "timed_out",
+                    "transport_error": "failed",
+                    "cancelled": "cancelled",
+                }[scenario]
+                self.assertEqual(result.stop_reason, expected_reason)
+                self.assertEqual(result.steps[0].state, expected_state)
+                self.assertIsNone(result.steps[0].observed)
+                self.assertEqual(fake.action_calls, [])
+                self.assertNotIn(expected, timeline.to_json())
+                self.assertNotIn(cursor, timeline.to_json())
+                self.assertNotIn("WAIT_ABSENCE_TIMEOUT_SENTINEL", timeline.to_json())
+                self.assertNotIn("WAIT_ABSENCE_TRANSPORT_ERROR_SENTINEL", timeline.to_json())
+                self.assertNotIn(expected, json.dumps(result.as_dict(), sort_keys=True))
+                expected_calls = {
+                    "repeated_cursor": 2, "expired_cursor": 2,
+                    "page_limit": MAX_VISIBLE_CONTENT_PAGES,
+                }.get(scenario, 1)
+                self.assertEqual(fake.snapshot_count, expected_calls)
 
     def test_page_limit_preserves_match_on_last_page(self) -> None:
         cursors = [f"bcp-{index + 200:048x}" for index in range(16)]
@@ -2032,6 +2335,256 @@ class AsyncBrowserWorkflowTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(all(event.operation_path == "browser_dom" for event in events))
         self.assertTrue(all(event.failure_kind is None for event in events))
+
+    async def test_async_wait_for_text_absence_waits_for_complete_paginated_disappearance(self) -> None:
+        cursor = "bcp-" + "1" * 48
+        expected = "ASYNC_WAIT_TEXT_ABSENCE_EXPECTED_SENTINEL"
+        fake = FakeBrowserMCP()
+        fake.content_pages_by_scan = [
+            {
+                None: {
+                    "content": [{"type": "paragraph", "text": "first page only"}],
+                    "content_truncated": True,
+                    "next_content_cursor": cursor,
+                },
+                cursor: {
+                    "content": [{"type": "paragraph", "text": expected}],
+                    "content_truncated": False,
+                },
+            },
+            {
+                None: {
+                    "content": [{"type": "paragraph", "text": "text is gone"}],
+                    "content_truncated": True,
+                    "next_content_cursor": cursor,
+                },
+                cursor: {
+                    "content": [{"type": "paragraph", "text": "still absent"}],
+                    "content_truncated": False,
+                },
+            },
+        ]
+        timeline = OperationTimeline()
+        runner, transport, clock = self.make_runner(fake, timeline=timeline)
+        runner.register(BrowserWorkflow(
+            "async_wait_text_absence", "safari", 52,
+            (WorkflowStep.wait_for_text(
+                "wait", expected_text=expected, timeout_ms=200,
+                poll_interval_ms=25, present=False,
+            ),),
+        ))
+
+        result = await runner.run("async_wait_text_absence")
+
+        self.assertEqual(result.state, "completed")
+        self.assertEqual(result.steps[0].state, "observed")
+        self.assertIs(result.steps[0].observed, False)
+        self.assertEqual(fake.content_scan_count, 2)
+        self.assertEqual(fake.snapshot_count, 4)
+        self.assertEqual(clock.now, 0.025)
+        self.assertEqual(fake.action_calls, [])
+        snapshot_calls = [arguments for name, arguments, _ in transport.calls
+                          if name == "mac_browser_snapshot"]
+        self.assertEqual(len(snapshot_calls), 4)
+        self.assertTrue(all(arguments["include_content"] is True for arguments in snapshot_calls))
+        self.assertEqual(
+            [arguments.get("content_cursor") for arguments in snapshot_calls],
+            [None, cursor, None, cursor],
+        )
+        self.assertTrue(all(event.call_kind == "snapshot" for event in timeline.replay()))
+        for secret in (expected, cursor, "still absent"):
+            self.assertNotIn(secret, timeline.to_json())
+            self.assertNotIn(secret, json.dumps(result.as_dict(), sort_keys=True))
+
+    async def test_async_wait_for_text_default_presence_and_absence_timeout_keep_last_observation(self) -> None:
+        expected = "ASYNC_WAIT_TEXT_PRESENCE_EXPECTED_SENTINEL"
+        fake = FakeBrowserMCP()
+        fake.content_pages_by_scan = [
+            {None: {"content": [], "content_truncated": False}},
+            {None: {
+                "content": [{"type": "paragraph", "text": expected}],
+                "content_truncated": False,
+            }},
+        ]
+        runner, _, clock = self.make_runner(fake)
+        runner.register(BrowserWorkflow(
+            "async_wait_text_default_presence", "safari", 52,
+            (WorkflowStep.wait_for_text(
+                "wait", expected_text=expected, timeout_ms=200, poll_interval_ms=25,
+            ),),
+        ))
+
+        result = await runner.run("async_wait_text_default_presence")
+
+        self.assertEqual(result.state, "completed")
+        self.assertEqual(result.steps[0].state, "observed")
+        self.assertIs(result.steps[0].observed, True)
+        self.assertEqual(fake.snapshot_count, 2)
+        self.assertEqual(clock.now, 0.025)
+        self.assertEqual(fake.action_calls, [])
+
+        still_present = FakeBrowserMCP()
+        still_present.content_pages = {
+            None: {
+                "content": [{"type": "paragraph", "text": expected}],
+                "content_truncated": False,
+            },
+        }
+        timeout_runner, _, _ = self.make_runner(still_present)
+        timeout_runner.register(BrowserWorkflow(
+            "async_wait_text_absence_timeout", "safari", 52,
+            (WorkflowStep.wait_for_text(
+                "wait", expected_text=expected, timeout_ms=50,
+                poll_interval_ms=25, present=False,
+            ),),
+        ))
+
+        timeout_result = await timeout_runner.run("async_wait_text_absence_timeout")
+
+        self.assertEqual(timeout_result.stop_reason, "condition_timeout")
+        self.assertEqual(timeout_result.steps[0].state, "condition_timeout")
+        self.assertIs(timeout_result.steps[0].observed, True)
+        self.assertEqual(still_present.snapshot_count, 2)
+        self.assertEqual(still_present.action_calls, [])
+
+    async def test_async_absence_wait_fails_closed_for_incomplete_cursor_errors_and_cancel(self) -> None:
+        expected = "ASYNC_WAIT_ABSENCE_FAIL_CLOSED_EXPECTED_SENTINEL"
+        cursor = "bcp-" + "2" * 48
+        scenarios = (
+            "truncated_without_cursor", "bad_cursor", "repeated_cursor", "expired_cursor",
+            "page_limit", "mcp_error", "timeout", "transport_error", "cancelled",
+        )
+        for scenario in scenarios:
+            with self.subTest(scenario=scenario):
+                fake = FakeBrowserMCP()
+                if scenario == "truncated_without_cursor":
+                    fake.content_pages = {None: {"content": [], "content_truncated": True}}
+                elif scenario == "bad_cursor":
+                    fake.content_pages = {
+                        None: {"content": [], "content_truncated": True, "next_content_cursor": "bcp-BAD"},
+                    }
+                elif scenario == "repeated_cursor":
+                    fake.content_pages = {
+                        None: {"content": [], "content_truncated": True, "next_content_cursor": cursor},
+                        cursor: {"content": [], "content_truncated": True, "next_content_cursor": cursor},
+                    }
+                elif scenario == "expired_cursor":
+                    fake.content_pages = {
+                        None: {"content": [], "content_truncated": True, "next_content_cursor": cursor},
+                    }
+                    fake.error_content_cursor = cursor
+                elif scenario == "page_limit":
+                    pages: dict[str | None, Mapping[str, Any]] = {}
+                    cursors = [f"bcp-{index + 700:048x}" for index in range(MAX_VISIBLE_CONTENT_PAGES)]
+                    for page_index, next_cursor in enumerate(cursors):
+                        page_key = None if page_index == 0 else cursors[page_index - 1]
+                        pages[page_key] = {
+                            "content": [], "content_truncated": True,
+                            "next_content_cursor": next_cursor,
+                        }
+                    fake.content_pages = pages
+                elif scenario == "mcp_error":
+                    fake.error_next_snapshot = True
+                elif scenario == "timeout":
+                    fake.raise_next_snapshot = TimeoutError("ASYNC_WAIT_ABSENCE_TIMEOUT_SENTINEL")
+                elif scenario == "transport_error":
+                    fake.raise_next_snapshot = RuntimeError("ASYNC_WAIT_ABSENCE_TRANSPORT_ERROR_SENTINEL")
+
+                timeline = OperationTimeline()
+                runner, transport, _ = self.make_runner(fake, timeline=timeline)
+                timeout_ms = 30_000 if scenario == "page_limit" else 100
+                runner.register(BrowserWorkflow(
+                    f"async_absence_failure_{scenario}", "safari", 52,
+                    (WorkflowStep.wait_for_text(
+                        "wait", expected_text=expected, timeout_ms=timeout_ms,
+                        poll_interval_ms=25, present=False,
+                    ),),
+                ))
+                cancelled = (lambda: fake.snapshot_count >= 1) if scenario == "cancelled" else None
+
+                result = await runner.run(f"async_absence_failure_{scenario}", cancelled=cancelled)
+
+                expected_reason = {
+                    "truncated_without_cursor": "content_unavailable",
+                    "bad_cursor": "content_unavailable",
+                    "repeated_cursor": "content_unavailable",
+                    "expired_cursor": "snapshot_unavailable",
+                    "page_limit": "content_unavailable",
+                    "mcp_error": "snapshot_unavailable",
+                    "timeout": "timeout",
+                    "transport_error": "transport_error",
+                    "cancelled": "cancelled",
+                }[scenario]
+                expected_state = {
+                    "truncated_without_cursor": "failed",
+                    "bad_cursor": "failed",
+                    "repeated_cursor": "failed",
+                    "expired_cursor": "failed",
+                    "page_limit": "failed",
+                    "mcp_error": "failed",
+                    "timeout": "timed_out",
+                    "transport_error": "failed",
+                    "cancelled": "cancelled",
+                }[scenario]
+                self.assertEqual(result.stop_reason, expected_reason)
+                self.assertEqual(result.steps[0].state, expected_state)
+                self.assertIsNone(result.steps[0].observed)
+                self.assertEqual(fake.action_calls, [])
+                self.assertEqual([name for name, _, _ in transport.calls], ["mac_browser_snapshot"] * fake.snapshot_count)
+                for secret in (
+                    expected, cursor, "ASYNC_WAIT_ABSENCE_TIMEOUT_SENTINEL",
+                    "ASYNC_WAIT_ABSENCE_TRANSPORT_ERROR_SENTINEL",
+                ):
+                    self.assertNotIn(secret, timeline.to_json())
+                    self.assertNotIn(secret, json.dumps(result.as_dict(), sort_keys=True))
+                expected_calls = {
+                    "repeated_cursor": 2, "expired_cursor": 2,
+                    "page_limit": MAX_VISIBLE_CONTENT_PAGES,
+                }.get(scenario, 1)
+                self.assertEqual(fake.snapshot_count, expected_calls)
+
+    async def test_async_wait_for_text_task_cancellation_is_not_absence(self) -> None:
+        started = asyncio.Event()
+        timeline = OperationTimeline()
+        calls: list[str] = []
+
+        async def paused_transport(
+            name: str, arguments: Mapping[str, Any], *, timeout: float
+        ) -> Mapping[str, Any]:
+            calls.append(name)
+            if name == "mac_browser_snapshot":
+                started.set()
+                await asyncio.Event().wait()
+            return {"isError": True, "content": []}
+
+        clock = FakeClock()
+
+        async def sleep(seconds: float) -> None:
+            clock.sleep(seconds)
+            await asyncio.sleep(0)
+
+        runner = AsyncBrowserWorkflowRunner(paused_transport, clock=clock, sleep=sleep, timeline=timeline)
+        runner.register(BrowserWorkflow(
+            "async_wait_text_cancelled", "safari", 52,
+            (WorkflowStep.wait_for_text(
+                "wait", expected_text="ASYNC_WAIT_TEXT_CANCEL_SENTINEL", present=False,
+            ),),
+        ))
+        task = asyncio.create_task(runner.run("async_wait_text_cancelled"))
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+        task.cancel("ASYNC_WAIT_TEXT_TASK_CANCEL_SENTINEL")
+
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+        self.assertEqual(calls, ["mac_browser_snapshot"])
+        event = next(timeline.replay())
+        self.assertEqual(
+            (event.call_kind, event.step_kind, event.state, event.failure_kind),
+            ("snapshot", "wait_visible_text", "transport_raised", "interrupted"),
+        )
+        self.assertNotIn("ASYNC_WAIT_TEXT_CANCEL_SENTINEL", timeline.to_json())
+        self.assertNotIn("ASYNC_WAIT_TEXT_TASK_CANCEL_SENTINEL", timeline.to_json())
 
     async def test_async_action_skip_if_missing_skips_without_dispatch_and_continues(self) -> None:
         fake = FakeBrowserMCP()
