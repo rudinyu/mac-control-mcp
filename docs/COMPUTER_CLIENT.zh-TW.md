@@ -92,13 +92,26 @@ native_transport = NativeMCPTimelineTransport(caller_bound_tools_call, timeline)
 result = native_transport(tool_name, arguments, timeout=10.0)
 ```
 
+若 caller 的 MCP session 提供 async tools/call transport，使用 `AsyncNativeMCPTimelineTransport`：
+
+```python
+from clients.maccontrol_operation_timeline import OperationTimeline
+from clients.maccontrol_timeline_transport import AsyncNativeMCPTimelineTransport
+
+timeline = OperationTimeline()
+async_transport = AsyncNativeMCPTimelineTransport(caller_async_tools_call, timeline)
+result = await async_transport(tool_name, arguments, timeout=10.0)
+```
+
+Async wrapper 只 `await` 一次並原樣轉交工具名稱、arguments 物件及 timeout，原樣回傳結果；未知工具也會 await 並透傳，但不記錄事件。取消不會被 shield；收到取消後只做同步 best-effort 記錄，隨即原樣重新拋出。transport 拋出的原例外或取消物件會原樣重新拋出。`asyncio.CancelledError` 和其他非 `Exception` 的 `BaseException` 都只記 `interrupted`。同步 wrapper 維持同步呼叫方式。
+
 包裝器只為固定 allowlist 記錄 `native_mcp` 路徑和工具名稱 enum：`mac_find`／`mac_menu_resolve` 固定標成 `snapshot` + `locate`；`mac_ui_tree`／`mac_screenshot`／`mac_screenshot_markup` 固定標成 `snapshot` + `readback`；`mac_ax_action`、`mac_ax_select_text`、`mac_mouse`、`mac_scroll`、`mac_type_text`、`mac_key` 固定標成 `action` + `action`。其他工具名稱仍原樣轉送但不記錄。分類只依固定工具名，不檢查 arguments，也不判斷實際操作效果。它不檢查或保存 arguments、response 或 exception；原 transport 收到同一個工具名稱、arguments 物件和 timeout，回傳物件與拋出的例外也保持原樣。transport 拋錯時只記 `timeout`、`transport_error` 或 `interrupted` 固定分類；transport 正常回傳時（包含 MCP `isError` 結果）不記 `failure_kind`。這不會加重試或呼叫 provider API；使用時仍由呼叫端決定原工具的參數與操作。
 
 原生 MCP 事件不包含工具參數或回應中的任何值，包括 App／視窗、ID、URL、截圖、OCR、文字、座標、按鍵或修飾鍵。記錄器滿載或拋錯時會略過該筆，不改變 transport 呼叫、回傳或錯誤。此 wrapper 同樣只在記憶體記錄；`replay()` 仍是離線檢視，不會派送 MCP 呼叫。
 
 ## 驗證狀態與限制
 
-`python3 -B tests/test_computer_client.py` 使用合成 JPEG marker 與 fake MCP transport，離線檢查 provider 參數和 mouse modifier 映射、錯誤 chord 在 dispatch 前拒絕、token/keyboard 契約、失敗與 timeout、stale token、錯誤證據、target pinning、批次拒絕、provider result shape，以及兩 provider 的 timeline 隱私／回傳行為和記錄器滿載／例外行為；另驗證 OpenAI adapter 的 timeout／一般錯誤／中斷分類。`python3 -B tests/test_maccontrol_browser_workflow.py` 覆蓋 browser transport 的三種固定失敗分類與原有停止／中斷行為。`python3 -B tests/test_maccontrol_operation_timeline.py` 驗證未修改 browser-only v1 匯入仍 byte-stable、追加事件時升級 v2、computer-use 與 native MCP allowlist/path-kind 配對、native transport 精確轉送工具名／arguments／timeout 和回傳物件、timeout／一般錯誤／中斷分類與原例外身份保留、returned event 不可含 `failure_kind`、隱私 sentinel 未進入匯出或 replay、未知工具透傳，以及記錄器滿載／失敗時的行為；replay 維持離線且不派送。這些不是 OpenAI／Anthropic API 呼叫，也不是 SDK 相容性測試。未做實機視窗驗收，未在真實 provider 端驗證 JPEG／限制回應；支援範圍限於表格中的單視窗、單 action 子集。真實 macOS MCP session 的 transport 由呼叫端供應。
+`python3 -B tests/test_computer_client.py` 使用合成 JPEG marker 與 fake MCP transport，離線檢查 provider 參數和 mouse modifier 映射、錯誤 chord 在 dispatch 前拒絕、token/keyboard 契約、失敗與 timeout、stale token、錯誤證據、target pinning、批次拒絕、provider result shape，以及兩 provider 的 timeline 隱私／回傳行為和記錄器滿載／例外行為；另驗證 OpenAI adapter 的 timeout／一般錯誤／中斷分類。`python3 -B tests/test_maccontrol_browser_workflow.py` 覆蓋 browser transport 的三種固定失敗分類與原有停止／中斷行為。`python3 -B tests/test_maccontrol_operation_timeline.py` 驗證未修改 browser-only v1 匯入仍 byte-stable、追加事件時升級 v2、computer-use 與 native MCP allowlist/path-kind 配對、sync／async native transport 精確轉送工具名／arguments／timeout 和回傳物件、timeout／一般錯誤／中斷分類與原例外身份保留、async task cancellation 傳播、returned event 不可含 `failure_kind`、隱私 sentinel 未進入匯出或 replay、未知工具透傳，以及記錄器滿載／失敗時的行為；replay 維持離線且不派送。這些不是 OpenAI／Anthropic API 呼叫，也不是 SDK 相容性測試。未做實機視窗驗收，未在真實 provider 端驗證 JPEG／限制回應；支援範圍限於表格中的單視窗、單 action 子集。真實 macOS MCP session 的 transport 由呼叫端供應。
 
 ## 官方 schema 來源
 
