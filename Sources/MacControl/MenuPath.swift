@@ -1,4 +1,6 @@
 import Dispatch
+import CoreFoundation
+import Foundation
 
 /// A pure, AX-independent reader for walking a menu path. An identity must remain
 /// stable for the same node during one resolution so the resolver can detect repeated
@@ -64,8 +66,8 @@ struct MenuPathReadContext {
     private let check: () throws -> Void
     private let remaining: () throws -> UInt64
 
-    fileprivate init(check: @escaping () throws -> Void,
-                     remaining: @escaping () throws -> UInt64) {
+    init(check: @escaping () throws -> Void,
+         remaining: @escaping () throws -> UInt64) {
         self.check = check
         self.remaining = remaining
     }
@@ -571,5 +573,169 @@ struct MenuPathResolver {
         }
 
         return .success(Success(steps: resolvedSteps, inspectedNodeCount: inspectedNodeCount))
+    }
+}
+
+/// The state of resolving one exact path prefix while a caller opens intermediate menus.
+enum MenuPathPrefixState<Identity: Hashable> {
+    case resolved([MenuPathResolvedPrefixComponent<Identity>])
+    /// The resolver reached this prefix, but the final label is not currently exposed.
+    case missing(stepIndex: Int, resolvedPrefix: [MenuPathResolvedPrefixComponent<Identity>])
+}
+
+struct MenuPathResolvedPrefixComponent<Identity: Hashable>: Equatable {
+    let component: String
+    let identity: Identity
+    let role: String
+}
+
+enum MenuPathSubmenuOpeningIssue: Equatable {
+    case invalidPath
+    case parentNotResolved(stepIndex: Int)
+    case prefixIdentityChanged(stepIndex: Int)
+    case missingAtUnexpectedStep(stepIndex: Int)
+    case parentNotOpenable(stepIndex: Int)
+    case submenuBecameExposed(stepIndex: Int)
+    case submenuNotExposed(stepIndex: Int)
+    case finalPathNotResolved
+}
+
+struct MenuPathSubmenuOpeningFailure: Error, Equatable {
+    let issue: MenuPathSubmenuOpeningIssue
+    /// AXPress attempts made before the failure. An attempt is not proof the menu opened.
+    let pressAttemptStepIndices: [Int]
+}
+
+struct MenuPathSubmenuOpeningResult<Identity: Hashable> {
+    let finalIdentities: [Identity]
+    let pressAttempts: [Identity]
+}
+
+/// Opens only uniquely resolved intermediate parents. It never presses the final path item.
+/// Callers own process, foreground, cancellation, and snapshot checks around each callback.
+struct MenuPathSubmenuOpener {
+    func open<Identity: Hashable>(
+        _ path: [String],
+        resolvePrefix: ([String]) throws -> MenuPathPrefixState<Identity>,
+        canOpen: (Identity) throws -> Bool,
+        press: (Identity) throws -> Void
+    ) throws -> MenuPathSubmenuOpeningResult<Identity> {
+        guard !path.isEmpty, path.allSatisfy({ !$0.isEmpty }) else {
+            throw MenuPathSubmenuOpeningFailure(issue: .invalidPath, pressAttemptStepIndices: [])
+        }
+
+        var attempts: [Identity] = []
+        var attemptedStepIndices: [Int] = []
+        func resolve(_ count: Int) throws -> MenuPathPrefixState<Identity> {
+            try resolvePrefix(Array(path.prefix(count)))
+        }
+        func fail(_ issue: MenuPathSubmenuOpeningIssue) -> MenuPathSubmenuOpeningFailure {
+            MenuPathSubmenuOpeningFailure(issue: issue, pressAttemptStepIndices: attemptedStepIndices)
+        }
+
+        for parentIndex in 0..<(path.count - 1) {
+            let parentPrefix: [MenuPathResolvedPrefixComponent<Identity>]
+            switch try resolve(parentIndex + 1) {
+            case .resolved(let components)
+                where components.count == parentIndex + 1
+                    && components.map(\.component) == Array(path.prefix(parentIndex + 1)):
+                parentPrefix = components
+            default:
+                throw fail(.parentNotResolved(stepIndex: parentIndex))
+            }
+
+            switch try resolve(parentIndex + 2) {
+            case .resolved(let components):
+                guard components.count == parentIndex + 2,
+                      components.map(\.component) == Array(path.prefix(parentIndex + 2)),
+                      Array(components.prefix(parentPrefix.count)) == parentPrefix else {
+                    throw fail(.prefixIdentityChanged(stepIndex: parentIndex))
+                }
+                // Already exposed; pressing again could close the menu.
+                continue
+            case .missing(let stepIndex, let resolvedPrefix):
+                guard stepIndex == parentIndex + 1 else {
+                    throw fail(.missingAtUnexpectedStep(stepIndex: stepIndex))
+                }
+                guard resolvedPrefix == parentPrefix else {
+                    throw fail(.prefixIdentityChanged(stepIndex: parentIndex))
+                }
+
+                // The menu can change without changing its process or root AX element.
+                // Re-resolve both prefixes from the caller's fresh root immediately before
+                // pressing, and require the exact same component, identity, and role path.
+                let freshParentPrefix: [MenuPathResolvedPrefixComponent<Identity>]
+                switch try resolve(parentIndex + 1) {
+                case .resolved(let components)
+                    where components.count == parentIndex + 1
+                        && components.map(\.component) == Array(path.prefix(parentIndex + 1)):
+                    guard components == parentPrefix else {
+                        throw fail(.prefixIdentityChanged(stepIndex: parentIndex))
+                    }
+                    freshParentPrefix = components
+                default:
+                    throw fail(.prefixIdentityChanged(stepIndex: parentIndex))
+                }
+
+                switch try resolve(parentIndex + 2) {
+                case .resolved(let components):
+                    guard components.count == parentIndex + 2,
+                          components.map(\.component) == Array(path.prefix(parentIndex + 2)),
+                          Array(components.prefix(freshParentPrefix.count)) == freshParentPrefix else {
+                        throw fail(.prefixIdentityChanged(stepIndex: parentIndex))
+                    }
+                    throw fail(.submenuBecameExposed(stepIndex: parentIndex + 1))
+                case .missing(let freshStepIndex, let freshResolvedPrefix):
+                    guard freshStepIndex == parentIndex + 1 else {
+                        throw fail(.missingAtUnexpectedStep(stepIndex: freshStepIndex))
+                    }
+                    guard freshResolvedPrefix == freshParentPrefix else {
+                        throw fail(.prefixIdentityChanged(stepIndex: parentIndex))
+                    }
+                }
+
+                let freshParent = freshParentPrefix[parentIndex]
+                guard try canOpen(freshParent.identity) else {
+                    throw fail(.parentNotOpenable(stepIndex: parentIndex))
+                }
+                attempts.append(freshParent.identity)
+                attemptedStepIndices.append(parentIndex)
+                try press(freshParent.identity)
+
+                switch try resolve(parentIndex + 2) {
+                case .resolved(let components):
+                    guard components.count == parentIndex + 2,
+                          components.map(\.component) == Array(path.prefix(parentIndex + 2)),
+                          Array(components.prefix(parentPrefix.count)) == parentPrefix else {
+                        throw fail(.prefixIdentityChanged(stepIndex: parentIndex))
+                    }
+                case .missing(let afterPressStep, let afterPressPrefix):
+                    guard afterPressPrefix == parentPrefix else {
+                        throw fail(.prefixIdentityChanged(stepIndex: parentIndex))
+                    }
+                    throw fail(.submenuNotExposed(stepIndex: afterPressStep))
+                }
+            }
+        }
+
+        switch try resolve(path.count) {
+        case .resolved(let components)
+            where components.count == path.count && components.map(\.component) == path:
+            return MenuPathSubmenuOpeningResult(finalIdentities: components.map(\.identity), pressAttempts: attempts)
+        default:
+            throw fail(.finalPathNotResolved)
+        }
+    }
+}
+
+enum MenuPathMutationPolicy {
+    static func booleanValue(_ value: Any?) -> Bool? {
+        guard let number = value as? NSNumber,
+              CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
+        return number.boolValue
+    }
+
+    static func opensSubmenus(_ value: Any?) -> Bool {
+        booleanValue(value) == true
     }
 }

@@ -137,7 +137,9 @@
 
 現版可搜尋選單列，也會回報 AX 動作開啟的 sheet。新增依「檔案 → 輸出 → PDF」逐層列出、比對及執行項目的操作，以及綁定發起視窗的開啟／儲存面板操作。可先查看面板類型、選取項目與目標檔名，再執行指定按鈕。若面板由獨立系統程序承載，須先證明其與原視窗的關係。需要可見桌面的面板操作回報所需模式，交由使用者接手或明確選用前景。[現有選單搜尋](USAGE.zh-TW.md#mac_find) · [Peekaboo 選單路徑](https://github.com/openclaw/Peekaboo/blob/v4.9.11/docs/commands/menu.md) · [Peekaboo 檔案面板](https://github.com/openclaw/Peekaboo/blob/v4.9.11/docs/commands/dialog.md)
 
-**本 PR 狀態：**只提供唯讀的精確選單路徑解析，尚未實作選單啟用或檔案對話框流程。`MenuPathAXIntegration` fixture 已編譯並啟動執行，但在啟動子 App 前停止：測試程序的獨立 `AXIsProcessTrusted` 回報 `false`，即使 MacControl 的 Accessibility 狀態回報為 `true`。因此尚未驗證子 App 的 AX menu 行為；需在已授權的 macOS 測試身分或裝置上驗收，不修改 TCC 或繞過權限。
+**本次 PR 增量（0.39.0／build 64）：**`mac_menu_resolve` 預設仍是唯讀。呼叫端可選 `open_submenus:true`，但只能在指定 App 已是前景時，逐層 AXPress 唯一解析的中間項目；該項目必須公開唯一 `AXMenu` 子容器、完整空子項清單和可用 AXPress 動作。每次按下後重新讀取 AXMenuBar 並解析下一段，確認程序、前景與焦點視窗身分不變。最後的目標項目不會被按下。若 App 未公開足以證明 submenu 的結構，工具拒絕展開並要求改用新截圖視覺路徑。此增量不支援背景展開，也尚未實作檔案對話框流程。沒有執行 GUI 驗收；已知 `MenuPathAXIntegration` fixture 曾成功編譯並啟動，但在啟動子 App 前因測試程序獨立 `AXIsProcessTrusted=false` 而停止，即使 MacControl Accessibility 狀態為 true。未修改 TCC 或權限；真實 AX submenu 開啟仍待有授權的 macOS 測試身分／裝置驗收。
+
+若某次 AXPress 已開始但後續解析或身分檢查失敗，回報 `OUTCOME_UNKNOWN`，不可直接重送。先觀察目前 UI；若 AX 路徑不可讀或狀態已改變，使用新截圖及 `mac_computer_use` 的視覺滑鼠／鍵盤路徑重新定位，不沿用舊 ref 或座標，也不把 AXPress attempt 當成成功。視覺路徑仍需依其自身的新截圖與安全條件執行。
 
 **驗收**用兩層同名選單、兩個同時開啟的面板及已存在的同名檔案測試。核對選到的完整路徑、正確面板和實際產生的測試檔。取消、出現覆寫提示或新檔沒有寫入時，分別回報其結果。
 
