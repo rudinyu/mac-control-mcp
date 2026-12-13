@@ -53,17 +53,17 @@ send_to_same_provider_conversation(result.provider_output)
 | Provider | 支援的單次動作 | MacControl 對應與限制 |
 | --- | --- | --- |
 | OpenAI Responses | `screenshot` | 回傳 `computer_call_output`，含 `computer_screenshot` type 與 JPEG data URL；不附加未定義欄位。 |
-| OpenAI Responses | `click`、`double_click` | 僅支援明確整數像素座標；click 僅 left/right；不支援滑鼠修飾鍵。 |
+| OpenAI Responses | `click`、`double_click` | 僅支援明確整數像素座標。左鍵 click 與 double click 可選 `keys` 修飾鍵陣列；接受 `ctrl`/`control`、`shift`、`alt`/`option`、`meta`/`cmd`/`command`（不分大小寫），分別映射到 Mac `ctrl`、`shift`、`alt`、`cmd`。只接受修飾鍵，不接受普通按鍵或重複別名。右鍵 click 不接受非空 `keys`。 |
 | OpenAI Responses | `scroll` | 需要 x/y、`scroll_x` 和 `scroll_y`；採官方 integration recipe 的 `max(1, abs(round(delta / 100)))`，ties-to-even，並反轉水平／垂直符號以符合 MacControl 的 positive-left/up 線數。修飾鍵拒絕。 |
 | OpenAI Responses | `type`、`keypress` | `type` 為 1–2,000 字元；`keypress` 限一個 MacControl 支援的字元或命名鍵，可含唯一的 `cmd`、`shift`、`alt`、`ctrl` 對應修飾鍵。 |
 | Anthropic `computer_toolset_20260801` | `screenshot` | 回傳匹配 `tool_use_id`、`toolset_name: "computer"` 的 `tool_result`，附 JPEG image block。文字明示圖片只涵蓋所選 App 視窗，座標原點在圖片左上。 |
-| Anthropic `computer_toolset_20260801` | `left_click`、`right_click`、`double_click` | 必須提供明確整數 `coordinate`；拒絕省略座標和 `text` 修飾鍵。 |
+| Anthropic `computer_toolset_20260801` | `left_click`、`right_click`、`double_click` | 必須提供明確整數 `coordinate`。`left_click`、`double_click` 可選 `text` chord，僅支援 `shift`、`ctrl`、`alt`、`super`，其中 `super` 映射為 Mac `cmd`；右鍵 click 不接受非空 chord。 |
 | Anthropic `computer_toolset_20260801` | `scroll` | 必須提供座標、方向與 1–20 的整數 `scroll_amount`；不支援省略座標或修飾鍵。 |
 | Anthropic `computer_toolset_20260801` | `type`、`key` | `type` 為 1–2,000 字元；`key` 僅支援一個 key/chord、`repeat` 必須為 1。 |
 
-Claude toolset 的 10 個不支援 member（`zoom`、`middle_click`、`triple_click`、`left_click_drag`、`mouse_move`、`left_mouse_down`、`left_mouse_up`、`cursor_position`、`hold_key`、`wait`）會由 `toolset_definition()` 以每 member `{"enabled": false}` 明確停用。其餘未知成員、縮放圖、浮點／其他座標格式、未支援按鍵、滑鼠 modifiers、缺少／格式錯誤／非空的 OpenAI `pending_safety_checks`、不完整 provider call 和多 action 批次都拒絕。
+Claude toolset 的 10 個不支援 member（`zoom`、`middle_click`、`triple_click`、`left_click_drag`、`mouse_move`、`left_mouse_down`、`left_mouse_up`、`cursor_position`、`hold_key`、`wait`）會由 `toolset_definition()` 以每 member `{"enabled": false}` 明確停用。未知成員、縮放圖、浮點／其他座標格式、未知／重複／非修飾鍵 chord、右鍵或捲動 modifiers、缺少／格式錯誤／非空的 OpenAI `pending_safety_checks`、不完整 provider call 和多 action 批次都在 MCP dispatch 前拒絕。OpenAI `keys` 與 Anthropic `text` 若省略或為空，維持不加 modifier 的既有行為。
 
-OpenAI action 的完整 schema 仍允許 `drag`、`move`、`wait`、更多 click buttons 及滑鼠 modifiers；此 adapter 目前不實作這些動作。Anthropic 工具規格描述完整顯示器，而 MacControl adapter 僅能提供並操作一個指定 App 視窗，不能視為完整 Anthropic 桌面環境。
+OpenAI action 的完整 schema 仍允許 `drag`、`move`、`wait`、其他 click buttons，以及 click 以外動作的 modifier keys；此 adapter 不實作這些操作。Anthropic 工具規格描述完整顯示器，而 MacControl adapter 僅能提供並操作一個指定 App 視窗，不能視為完整 Anthropic 桌面環境。
 
 ## 錯誤處理
 
@@ -73,7 +73,7 @@ OpenAI action 的完整 schema 仍允許 `drag`、`move`、`wait`、更多 click
 
 ## 驗證狀態與限制
 
-`python3 -B tests/test_computer_client.py` 使用合成 JPEG marker 與 fake MCP transport，離線檢查 provider 參數映射、token/keyboard 契約、失敗與 timeout、stale token、錯誤證據、target pinning、批次拒絕及 provider result shape。這不是 OpenAI／Anthropic API 呼叫，也不是 SDK 相容性測試。未做實機視窗驗收，未在真實 provider 端驗證 JPEG／限制回應；支援範圍限於表格中的單視窗、單 action 子集。真實 macOS MCP session 的 transport 由呼叫端供應。
+`python3 -B tests/test_computer_client.py` 使用合成 JPEG marker 與 fake MCP transport，離線檢查 provider 參數和 mouse modifier 映射、錯誤 chord 在 dispatch 前拒絕、token/keyboard 契約、失敗與 timeout、stale token、錯誤證據、target pinning、批次拒絕及 provider result shape。這不是 OpenAI／Anthropic API 呼叫，也不是 SDK 相容性測試。未做實機視窗驗收，未在真實 provider 端驗證 JPEG／限制回應；支援範圍限於表格中的單視窗、單 action 子集。真實 macOS MCP session 的 transport 由呼叫端供應。
 
 ## 官方 schema 來源
 

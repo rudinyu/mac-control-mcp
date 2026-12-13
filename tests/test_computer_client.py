@@ -167,6 +167,7 @@ class OpenAIAdapterTests(unittest.TestCase):
         click_args = self.fake.calls[-1][1]
         self.assertEqual(click_args["action"], "click")
         self.assertEqual(click_args["screenshot_id"], "synthetic-1")
+        self.assertNotIn("modifiers", click_args)
         self.assertTrue(click_args["background"])
         self.assertEqual(click_args["pid"], 1234)
         self.assertEqual(click_args["window_id"], 55)
@@ -226,6 +227,95 @@ class OpenAIAdapterTests(unittest.TestCase):
         self.assertEqual(self.fake.calls[-1][1]["key"], "left")
         self.assertEqual(self.fake.calls[-1][1]["modifiers"], ["ctrl"])
 
+    def test_openai_click_and_double_click_map_modifier_keys(self) -> None:
+        self._capture()
+        self.adapter.handle_call(
+            _openai_call(
+                "call-shift-click",
+                {"type": "click", "button": "left", "x": 1, "y": 2, "keys": ["SHIFT"]},
+            )
+        )
+        click_args = self.fake.calls[-1][1]
+        self.assertEqual(click_args["action"], "click")
+        self.assertEqual(click_args["modifiers"], ["shift"])
+
+        self.adapter.handle_call(
+            _openai_call(
+                "call-chord-double",
+                {"type": "double_click", "x": 3, "y": 4, "keys": ["CTRL", "META"]},
+            )
+        )
+        double_click_args = self.fake.calls[-1][1]
+        self.assertEqual(double_click_args["action"], "double_click")
+        self.assertEqual(double_click_args["modifiers"], ["ctrl", "cmd"])
+
+    def test_openai_mouse_modifier_aliases_map_and_duplicate_aliases_refuse_dispatch(self) -> None:
+        self._capture()
+        aliases = (
+            ("CTRL", "ctrl"),
+            ("CONTROL", "ctrl"),
+            ("SHIFT", "shift"),
+            ("ALT", "alt"),
+            ("OPTION", "alt"),
+            ("META", "cmd"),
+            ("CMD", "cmd"),
+            ("COMMAND", "cmd"),
+            ("cOnTrOl", "ctrl"),
+        )
+        for index, (alias, canonical) in enumerate(aliases):
+            with self.subTest(alias=alias):
+                self.adapter.handle_call(
+                    _openai_call(
+                        f"call-mouse-alias-{index}",
+                        {"type": "click", "button": "left", "x": 1, "y": 2, "keys": [alias]},
+                    )
+                )
+                self.assertEqual(self.fake.calls[-1][1]["modifiers"], [canonical])
+
+        calls_before = len(self.fake.calls)
+        duplicate_aliases = (
+            ("CTRL", "CONTROL"),
+            ("ALT", "OPTION"),
+            ("META", "COMMAND"),
+            ("CMD", "command"),
+        )
+        for index, keys in enumerate(duplicate_aliases):
+            with self.subTest(duplicate_aliases=keys):
+                with self.assertRaises(UnsupportedActionError):
+                    self.adapter.handle_call(
+                        _openai_call(
+                            f"call-duplicate-mouse-alias-{index}",
+                            {"type": "double_click", "x": 1, "y": 2, "keys": list(keys)},
+                        )
+                    )
+        self.assertEqual(len(self.fake.calls), calls_before)
+
+    def test_openai_empty_click_modifier_array_is_compatible(self) -> None:
+        self._capture()
+        self.adapter.handle_call(
+            _openai_call(
+                "call-empty-keys",
+                {"type": "click", "button": "left", "x": 1, "y": 2, "keys": []},
+            )
+        )
+        self.assertNotIn("modifiers", self.fake.calls[-1][1])
+
+    def test_openai_mouse_modifiers_fail_closed_before_mcp(self) -> None:
+        self._capture()
+        calls_before = len(self.fake.calls)
+        rejected = (
+            {"type": "click", "button": "right", "x": 1, "y": 2, "keys": ["SHIFT"]},
+            {"type": "click", "button": "left", "x": 1, "y": 2, "keys": ["HYPER"]},
+            {"type": "double_click", "x": 1, "y": 2, "keys": ["CTRL", "CONTROL"]},
+            {"type": "click", "button": "left", "x": 1, "y": 2, "keys": ["SHIFT", "A"]},
+            {"type": "double_click", "x": 1, "y": 2, "keys": ["ENTER"]},
+        )
+        for index, action in enumerate(rejected):
+            with self.subTest(action=action):
+                with self.assertRaises(UnsupportedActionError):
+                    self.adapter.handle_call(_openai_call(f"call-bad-mouse-mod-{index}", action))
+        self.assertEqual(len(self.fake.calls), calls_before)
+
     def test_openai_rejects_batch_and_consumes_old_token(self) -> None:
         self._capture()
         with self.assertRaises(UnsupportedActionError):
@@ -252,6 +342,7 @@ class OpenAIAdapterTests(unittest.TestCase):
             {"type": "click", "button": "wheel", "x": 1, "y": 2},
             {"type": "click", "button": "left", "x": 640, "y": 1},
             {"type": "scroll", "x": 1, "y": 2, "scroll_y": 100},
+            {"type": "scroll", "x": 1, "y": 2, "scroll_x": 0, "scroll_y": 100, "keys": ["SHIFT"]},
         )
         for index, action in enumerate(unsupported):
             with self.subTest(action=action):
@@ -407,6 +498,59 @@ class AnthropicAdapterTests(unittest.TestCase):
         self.assertEqual(self.fake.calls[-1][1]["screenshot_id"], "synthetic-2")
         self.assertEqual(typed.provider_output[0]["toolset_name"], "computer")
 
+    def test_anthropic_click_modifier_chords_map_to_mac_modifiers(self) -> None:
+        self._capture()
+        shift_click = self.adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call("tool-shift-click", "left_click", {"coordinate": [7, 8], "text": "shift"})
+            )
+        )
+        self.assertNotIn("is_error", shift_click.provider_output[0])
+        shift_args = self.fake.calls[-1][1]
+        self.assertEqual(shift_args["action"], "click")
+        self.assertEqual(shift_args["modifiers"], ["shift"])
+
+        double_click = self.adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call(
+                    "tool-modified-double",
+                    "double_click",
+                    {"coordinate": [9, 10], "text": "ctrl+alt+super"},
+                )
+            )
+        )
+        self.assertNotIn("is_error", double_click.provider_output[0])
+        double_args = self.fake.calls[-1][1]
+        self.assertEqual(double_args["action"], "double_click")
+        self.assertEqual(double_args["modifiers"], ["ctrl", "alt", "cmd"])
+
+        empty_text = self.adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call("tool-empty-text", "left_click", {"coordinate": [11, 12], "text": ""})
+            )
+        )
+        self.assertNotIn("is_error", empty_text.provider_output[0])
+        self.assertNotIn("modifiers", self.fake.calls[-1][1])
+
+    def test_anthropic_mouse_modifier_chords_fail_closed_before_mcp(self) -> None:
+        self._capture()
+        calls_before = len(self.fake.calls)
+        rejected = (
+            ("right_click", {"coordinate": [1, 2], "text": "shift"}),
+            ("left_click", {"coordinate": [1, 2], "text": "hyper"}),
+            ("double_click", {"coordinate": [1, 2], "text": "shift+shift"}),
+            ("left_click", {"coordinate": [1, 2], "text": "shift+enter"}),
+            ("double_click", {"coordinate": [1, 2], "text": "ctrl+"}),
+            ("left_click", {"coordinate": [1, 2], "text": ["shift"]}),
+        )
+        for index, (name, tool_input) in enumerate(rejected):
+            with self.subTest(name=name, tool_input=tool_input):
+                result = self.adapter.handle_response(
+                    _anthropic_response(_anthropic_call(f"tool-bad-mouse-mod-{index}", name, tool_input))
+                )
+                self.assertTrue(result.provider_output[0]["is_error"])
+        self.assertEqual(len(self.fake.calls), calls_before)
+
     def test_scroll_and_key_chord_mapping(self) -> None:
         self._capture()
         self.adapter.handle_response(
@@ -455,7 +599,7 @@ class AnthropicAdapterTests(unittest.TestCase):
         unsupported = (
             ("left_click", {}),
             ("scroll", {"scroll_direction": "up", "scroll_amount": 1}),
-            ("left_click", {"coordinate": [1, 2], "text": "shift"}),
+            ("scroll", {"coordinate": [1, 2], "scroll_direction": "up", "scroll_amount": 1, "text": "shift"}),
             ("scroll", {"coordinate": [1, 2], "scroll_direction": "up", "scroll_amount": 1.5}),
             ("zoom", {"region": [1, 2, 3, 4]}),
         )
