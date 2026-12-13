@@ -247,6 +247,63 @@ class OpenAIAdapterTests(unittest.TestCase):
         self.assertEqual(result.provider_output["output"]["type"], "computer_screenshot")
         self.assertEqual(set(result.provider_output["output"]), {"type", "image_url"})
 
+    def test_openai_wait_invalidates_then_returns_one_fresh_screenshot(self) -> None:
+        fake = FakeMCPTransport()
+        timeline = OperationTimeline()
+        adapter = OpenAIComputerAdapter(fake, app="WAIT_APP_SENTINEL", window_id=55, timeline=timeline)
+        self.assertIn("wait", adapter.supported_actions)
+        adapter.handle_call(_openai_call("WAIT_SCREENSHOT_BEFORE", {"type": "screenshot"}))
+        old_token = adapter._screenshot.screenshot_id
+        sleep_calls: list[float] = []
+
+        def mock_sleep(seconds: float) -> None:
+            sleep_calls.append(seconds)
+            self.assertEqual(seconds, 2.0)
+            self.assertIsNone(adapter._screenshot)
+
+        with patch("clients.maccontrol_computer.time.sleep", side_effect=mock_sleep) as sleep:
+            result = adapter.handle_call(_openai_call("WAIT_CALL_SENTINEL", {"type": "wait"}))
+
+        sleep.assert_called_once_with(2.0)
+        self.assertEqual(sleep_calls, [2.0])
+        self.assertEqual([call[1]["action"] for call in fake.calls], ["screenshot", "screenshot"])
+        self.assertNotIn("screenshot_id", fake.calls[-1][1])
+        self.assertEqual(result.provider_output["call_id"], "WAIT_CALL_SENTINEL")
+        self.assertEqual(
+            set(result.provider_output),
+            {"type", "call_id", "output"},
+        )
+        self.assertEqual(result.provider_output["type"], "computer_call_output")
+        self.assertEqual(result.provider_output["output"]["type"], "computer_screenshot")
+        self.assertTrue(result.provider_output["output"]["image_url"].startswith("data:image/jpeg;base64,"))
+        self.assertNotIn("screenshot_id", result.mcp_evidence)
+        self.assertNotEqual(adapter._screenshot.screenshot_id, old_token)
+        self.assertEqual(adapter._screenshot.screenshot_id, "synthetic-2")
+        self.assertEqual([event.action for event in timeline.replay()], ["screenshot", "screenshot"])
+        timeline_json = timeline.to_json()
+        self.assertNotIn("WAIT_CALL_SENTINEL", timeline_json)
+        self.assertNotIn("WAIT_APP_SENTINEL", timeline_json)
+        self.assertNotIn('"wait"', timeline_json)
+        self.assertNotIn("screenshot_id", timeline_json)
+
+    def test_openai_wait_rejects_extra_fields_before_sleep_or_dispatch(self) -> None:
+        self._capture()
+        current = self.adapter._screenshot
+        calls_before = len(self.fake.calls)
+        with patch("clients.maccontrol_computer.time.sleep") as sleep:
+            for index, action in enumerate(
+                (
+                    {"type": "wait", "duration": 2000},
+                    {"type": "wait", "keys": []},
+                )
+            ):
+                with self.subTest(action=action):
+                    with self.assertRaises(UnsupportedActionError):
+                        self.adapter.handle_call(_openai_call(f"bad-wait-{index}", action))
+        sleep.assert_not_called()
+        self.assertEqual(len(self.fake.calls), calls_before)
+        self.assertIs(self.adapter._screenshot, current)
+
     def test_openai_scroll_rounds_deltas_and_inverts_maccontrol_signs(self) -> None:
         self._capture()
         result = self.adapter.handle_call(
@@ -514,7 +571,6 @@ class OpenAIAdapterTests(unittest.TestCase):
         self._capture()
         unsupported = (
             {"type": "drag", "path": [{"x": 1, "y": 2}]},
-            {"type": "wait"},
             {"type": "click", "button": "wheel", "x": 1, "y": 2},
             {"type": "click", "button": "left", "x": 640, "y": 1},
             {"type": "scroll", "x": 1, "y": 2, "scroll_y": 100},
@@ -1501,6 +1557,114 @@ class AsyncComputerAdapterTests(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertTrue(stale.provider_output[0]["is_error"])
                 self.assertEqual(len(calls), 2)
+
+    async def test_openai_wait_invalidates_then_returns_one_fresh_screenshot(self) -> None:
+        fake = FakeMCPTransport()
+        transport = AsyncFakeMCPTransport(fake)
+        timeline = OperationTimeline()
+        adapter = AsyncOpenAIComputerAdapter(
+            transport,
+            app="ASYNC_WAIT_APP_SENTINEL",
+            window_id=55,
+            timeline=timeline,
+        )
+        self.assertIn("wait", adapter.supported_actions)
+        await adapter.handle_call(_openai_call("ASYNC_WAIT_SCREEN_BEFORE", {"type": "screenshot"}))
+        old_token = adapter._screenshot.screenshot_id
+        sleep_calls: list[float] = []
+        real_asyncio_sleep = asyncio.sleep
+
+        async def mock_sleep(seconds: float) -> None:
+            if seconds == 0:
+                await real_asyncio_sleep(seconds)
+                return
+            sleep_calls.append(seconds)
+            self.assertEqual(seconds, 2.0)
+            self.assertIsNone(adapter._screenshot)
+
+        with patch("clients.maccontrol_computer.asyncio.sleep", new=mock_sleep):
+            result = await adapter.handle_call(
+                _openai_call("ASYNC_WAIT_CALL_SENTINEL", {"type": "wait"})
+            )
+
+        self.assertEqual(sleep_calls, [2.0])
+        self.assertEqual([call[1]["action"] for call in transport.calls], ["screenshot", "screenshot"])
+        self.assertNotIn("screenshot_id", transport.calls[-1][1])
+        self.assertEqual(result.provider_output["call_id"], "ASYNC_WAIT_CALL_SENTINEL")
+        self.assertEqual(set(result.provider_output), {"type", "call_id", "output"})
+        self.assertEqual(result.provider_output["type"], "computer_call_output")
+        self.assertEqual(result.provider_output["output"]["type"], "computer_screenshot")
+        self.assertTrue(result.provider_output["output"]["image_url"].startswith("data:image/jpeg;base64,"))
+        self.assertNotIn("screenshot_id", result.mcp_evidence)
+        self.assertNotEqual(adapter._screenshot.screenshot_id, old_token)
+        self.assertEqual(adapter._screenshot.screenshot_id, "synthetic-2")
+        self.assertEqual([event.action for event in timeline.replay()], ["screenshot", "screenshot"])
+        timeline_json = timeline.to_json()
+        self.assertNotIn("ASYNC_WAIT_CALL_SENTINEL", timeline_json)
+        self.assertNotIn("ASYNC_WAIT_APP_SENTINEL", timeline_json)
+        self.assertNotIn('"wait"', timeline_json)
+        self.assertNotIn("screenshot_id", timeline_json)
+
+    async def test_openai_wait_cancellation_keeps_old_screenshot_invalidated(self) -> None:
+        fake = FakeMCPTransport()
+        transport = AsyncFakeMCPTransport(fake)
+        adapter = AsyncOpenAIComputerAdapter(transport, app="TestApp", window_id=55)
+        await adapter.handle_call(_openai_call("ASYNC_WAIT_CANCEL_SCREEN", {"type": "screenshot"}))
+        start_token = adapter._screenshot.screenshot_id
+        started = asyncio.Event()
+
+        async def blocked_sleep(seconds: float) -> None:
+            self.assertEqual(seconds, 2.0)
+            self.assertIsNone(adapter._screenshot)
+            started.set()
+            await asyncio.Future()
+
+        with patch("clients.maccontrol_computer.asyncio.sleep", new=blocked_sleep):
+            task = asyncio.create_task(
+                adapter.handle_call(_openai_call("ASYNC_WAIT_CANCEL_CALL", {"type": "wait"}))
+            )
+            await asyncio.wait_for(started.wait(), timeout=1.0)
+            task.cancel("ASYNC_WAIT_CANCEL_SENTINEL")
+            with self.assertRaises(asyncio.CancelledError) as caught:
+                await task
+
+        self.assertTrue(task.cancelled())
+        self.assertIn("ASYNC_WAIT_CANCEL_SENTINEL", str(caught.exception))
+        self.assertIsNone(adapter._screenshot)
+        self.assertEqual([call[1]["action"] for call in transport.calls], ["screenshot"])
+        with self.assertRaises(StaleScreenshotError):
+            await adapter.handle_call(
+                _openai_call(
+                    "ASYNC_WAIT_CANCEL_NO_REUSE",
+                    {"type": "click", "button": "left", "x": 10, "y": 10},
+                )
+            )
+        self.assertEqual(len(transport.calls), 1)
+        self.assertEqual(start_token, fake.latest_screenshot_id)
+
+    async def test_openai_wait_rejects_extra_fields_before_async_sleep_or_dispatch(self) -> None:
+        fake = FakeMCPTransport()
+        transport = AsyncFakeMCPTransport(fake)
+        adapter = AsyncOpenAIComputerAdapter(transport, app="TestApp", window_id=55)
+        await adapter.handle_call(_openai_call("ASYNC_BAD_WAIT_SCREEN", {"type": "screenshot"}))
+        current = adapter._screenshot
+        calls_before = len(transport.calls)
+
+        async def forbidden_sleep(_seconds: float) -> None:
+            raise AssertionError("malformed wait must not sleep")
+
+        with patch("clients.maccontrol_computer.asyncio.sleep", new=forbidden_sleep):
+            for index, action in enumerate(
+                (
+                    {"type": "wait", "duration": 2000},
+                    {"type": "wait", "keys": []},
+                )
+            ):
+                with self.subTest(action=action):
+                    with self.assertRaises(UnsupportedActionError):
+                        await adapter.handle_call(_openai_call(f"ASYNC_BAD_WAIT_{index}", action))
+        self.assertEqual(len(transport.calls), calls_before)
+        self.assertIs(adapter._screenshot, current)
 
     async def test_openai_drag_maps_path_and_modifiers_with_static_timeline(self) -> None:
         fake = FakeMCPTransport()

@@ -69,6 +69,7 @@ Anthropic 使用 `await adapter.handle_response(message)`。兩個 async adapter
 | Provider | 支援的單次動作 | MacControl 對應與限制 |
 | --- | --- | --- |
 | OpenAI Responses | `screenshot` | 回傳 `computer_call_output`，含 `computer_screenshot` type 與 JPEG data URL；不附加未定義欄位。 |
+| OpenAI Responses | `wait` | 僅接受 `{type: "wait"}`。client 固定本機等待 2 秒，先作廢舊 screenshot token，再只呼叫一次 `mac_computer_use action=screenshot`；不送輸入。回傳新 `computer_call_output`，timeline 只記 transport 的 `screenshot`。 |
 | OpenAI Responses | `click`、`double_click` | 僅支援明確整數像素座標。左鍵 click 與 double click 可選 `keys` 修飾鍵陣列；接受 `ctrl`/`control`、`shift`、`alt`/`option`、`meta`/`cmd`/`command`（不分大小寫），分別映射到 Mac `ctrl`、`shift`、`alt`、`cmd`。只接受修飾鍵，不接受普通按鍵或重複別名。右鍵 click 不接受非空 `keys`。 |
 | OpenAI Responses | `drag` | `path` 必須含 2–34 個只有整數 `x`／`y` 的座標物件；第一點和最後一點作為起點／終點，中間最多 32 點映射 MacControl `path`，每點都需在最新截圖範圍內。可選 `keys` 只接受既有 OpenAI 修飾鍵 alias，並映射 MacControl `modifiers`。 |
 | OpenAI Responses | `move` | 必須提供截圖像素整數 `x`／`y` 並在最新截圖範圍內。`keys` 只接受省略、null 或空陣列；MacControl move 不支援修飾鍵。映射為一次背景 `mouseMoved` 動作。 |
@@ -82,7 +83,7 @@ Anthropic 使用 `await adapter.handle_response(message)`。兩個 async adapter
 
 Claude toolset 的 9 個不支援 member（`zoom`、`middle_click`、`triple_click`、`mouse_move`、`left_mouse_down`、`left_mouse_up`、`cursor_position`、`hold_key`、`wait`）會由 `toolset_definition()` 以每 member `{"enabled": false}` 明確停用。未知成員、縮放圖、浮點／其他座標格式、未知／重複／非修飾鍵 chord、右鍵或捲動 modifiers、缺少／格式錯誤／非空的 OpenAI `pending_safety_checks`、不完整 provider call 和多 action 批次都在 MCP dispatch 前拒絕。OpenAI `keys` 與 Anthropic `text` 若省略或為空，維持不加 modifier 的既有行為。
 
-OpenAI action 中的 `wait`、其他 click buttons，以及上表未明列支援 modifier 的動作仍不支援。OpenAI `drag` 使用 `path` 座標物件陣列；Anthropic `left_click_drag` 則使用 `start_coordinate`／`coordinate` pair，兩者分別嚴格映射到 MacControl 起點、終點和最多 32 個中間 waypoint。Anthropic 工具規格描述完整顯示器，而 MacControl adapter 僅能提供並操作一個指定 App 視窗，不能視為完整 Anthropic 桌面環境。
+OpenAI action 中其他 click buttons，以及上表未明列支援 modifier 的動作仍不支援。OpenAI `drag` 使用 `path` 座標物件陣列；Anthropic `left_click_drag` 則使用 `start_coordinate`／`coordinate` pair，兩者分別嚴格映射到 MacControl 起點、終點和最多 32 個中間 waypoint。Anthropic 工具規格描述完整顯示器，而 MacControl adapter 僅能提供並操作一個指定 App 視窗，不能視為完整 Anthropic 桌面環境。
 
 ## 錯誤處理
 
