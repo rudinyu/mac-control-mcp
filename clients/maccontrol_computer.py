@@ -10,9 +10,12 @@ from __future__ import annotations
 import base64
 import binascii
 import math
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Callable, Protocol
+
+from clients.maccontrol_operation_timeline import MAX_DURATION_MS, OperationTimeline
 
 
 TOOL_NAME = "mac_computer_use"
@@ -332,9 +335,12 @@ class _MacControlComputerAdapter:
         window_id: int | None = None,
         full_resolution: bool = False,
         timeout: float = 60.0,
+        timeline: OperationTimeline | None = None,
     ) -> None:
         if not callable(transport):
             raise TypeError("transport must be a callable bound to one initialized MCP session.")
+        if timeline is not None and type(timeline) is not OperationTimeline:
+            raise TypeError("timeline must be an OperationTimeline or None")
         self._transport = transport
         self.app = _require_string(app, "app").strip()
         if window_id is not None and (not _is_int(window_id) or window_id <= 0 or window_id > 0xFFFFFFFF):
@@ -346,6 +352,7 @@ class _MacControlComputerAdapter:
         self.window_id = window_id
         self.full_resolution = full_resolution
         self.timeout = float(timeout)
+        self._timeline = timeline
         self._target: _Target | None = None
         self._screenshot: _Screenshot | None = None
         self._seen_screenshot_ids: set[str] = set()
@@ -376,6 +383,36 @@ class _MacControlComputerAdapter:
             arguments["window_id"] = self.window_id
         return arguments
 
+    def _timeline_start(self) -> int | None:
+        if self._timeline is None:
+            return None
+        try:
+            return time.monotonic_ns()
+        except Exception:
+            return None
+
+    def _record_transport_outcome(self, action: str, started_ns: int | None, state: str) -> None:
+        timeline = self._timeline
+        if timeline is None:
+            return
+        duration_ms = 0
+        if started_ns is not None:
+            try:
+                elapsed_ns = time.monotonic_ns() - started_ns
+                if elapsed_ns > 0:
+                    duration_ms = min(elapsed_ns // 1_000_000, MAX_DURATION_MS)
+            except Exception:
+                pass
+        try:
+            timeline.record_computer_use_call(
+                action=action,
+                duration_ms=int(duration_ms),
+                state=state,
+            )
+        except Exception:
+            # Optional diagnostics must never change dispatch or result handling.
+            pass
+
     def _perform(self, action: str, parameters: Mapping[str, Any]) -> _Capture:
         screenshot_action = action == "screenshot"
         previous = self._screenshot
@@ -396,12 +433,22 @@ class _MacControlComputerAdapter:
 
         # Consume locally before sending. A timeout or malformed result must never replay the action.
         self._screenshot = None
+        started_ns = self._timeline_start()
         try:
             result = self._transport(TOOL_NAME, arguments, timeout=self.timeout)
-        except TimeoutError:
-            raise MCPDispatchError(action, outcome_unknown=not screenshot_action, timed_out=True) from None
-        except Exception:
-            raise MCPDispatchError(action, outcome_unknown=not screenshot_action) from None
+        except BaseException as error:
+            self._record_transport_outcome(action, started_ns, "transport_raised")
+            if isinstance(error, TimeoutError):
+                raise MCPDispatchError(
+                    action,
+                    outcome_unknown=not screenshot_action,
+                    timed_out=True,
+                ) from None
+            if isinstance(error, Exception):
+                raise MCPDispatchError(action, outcome_unknown=not screenshot_action) from None
+            raise
+        else:
+            self._record_transport_outcome(action, started_ns, "transport_returned")
 
         if not isinstance(result, Mapping):
             raise MCPProtocolError("The MCP transport returned a non-object result.")

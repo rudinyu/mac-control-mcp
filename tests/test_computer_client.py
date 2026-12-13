@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import base64
+import json
 import sys
 import unittest
 from pathlib import Path
 from typing import Any, Mapping
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -19,34 +21,51 @@ from clients.maccontrol_computer import (
     StaleScreenshotError,
     UnsupportedActionError,
 )
+from clients.maccontrol_operation_timeline import MAX_EVENTS, OperationTimeline
 
 
-def _synthetic_jpeg(width: int = 640, height: int = 480) -> bytes:
+def _synthetic_jpeg(width: int = 640, height: int = 480, *, image_marker: bytes = b"") -> bytes:
     """A tiny marker stream with a SOF header, sufficient for adapter validation."""
 
+    comment = b""
+    if image_marker:
+        comment = b"\xff\xfe" + (len(image_marker) + 2).to_bytes(2, "big") + image_marker
     frame = (
         b"\xff\xc0\x00\x11\x08"
         + height.to_bytes(2, "big")
         + width.to_bytes(2, "big")
         + b"\x03\x01\x11\x00\x02\x11\x00\x03\x11\x00"
     )
-    return b"\xff\xd8" + frame + b"\xff\xd9"
+    return b"\xff\xd8" + comment + frame + b"\xff\xd9"
 
 
 class FakeMCPTransport:
     """In-memory tools/call fake; never captures a real screen or sends input."""
 
-    def __init__(self, *, width: int = 640, height: int = 480) -> None:
+    def __init__(
+        self,
+        *,
+        width: int = 640,
+        height: int = 480,
+        window_id: int = 55,
+        image_marker: bytes = b"",
+    ) -> None:
         self.width = width
         self.height = height
-        self.jpeg = base64.b64encode(_synthetic_jpeg(width, height)).decode("ascii")
+        self.pid = 1234
+        self.window_id = window_id
+        self.image_marker = image_marker
+        self.jpeg = base64.b64encode(_synthetic_jpeg(width, height, image_marker=image_marker)).decode("ascii")
         self.calls: list[tuple[str, dict[str, Any], float]] = []
         self.latest_screenshot_id: str | None = None
         self.next_id = 1
+        self.screenshot_id_prefix = "synthetic"
         self.keyboard_ready = False
         self.raise_next: Exception | None = None
         self.error_next = False
         self.metadata_override: dict[str, Any] = {}
+        self.metadata_extra: dict[str, Any] = {}
+        self.response_extra: dict[str, Any] = {}
 
     def revoke_token(self) -> None:
         self.latest_screenshot_id = "server-revoked-token"
@@ -72,7 +91,7 @@ class FakeMCPTransport:
         if action != "screenshot" and args.get("screenshot_id") != self.latest_screenshot_id:
             return {"isError": True, "content": [{"type": "text", "text": "stale screenshot"}]}
         if action != "screenshot":
-            if args.get("pid") != 1234 or args.get("window_id") != 55:
+            if args.get("pid") != self.pid or args.get("window_id") != self.window_id:
                 return {"isError": True, "content": [{"type": "text", "text": "target changed"}]}
             if action in {"click", "double_click"}:
                 self.keyboard_ready = True
@@ -83,15 +102,15 @@ class FakeMCPTransport:
             }:
                 self.keyboard_ready = False
 
-        screenshot_id = f"synthetic-{self.next_id}"
+        screenshot_id = f"{self.screenshot_id_prefix}-{self.next_id}"
         self.next_id += 1
         self.latest_screenshot_id = screenshot_id
         metadata = {
             "action": action,
             "app": args["app"],
             "bundle_id": "com.example.TestApp",
-            "pid": 1234,
-            "window_id": 55,
+            "pid": self.pid,
+            "window_id": self.window_id,
             "background": True,
             "mode": "background_window",
             "full_resolution": args["full_resolution"],
@@ -107,13 +126,16 @@ class FakeMCPTransport:
             "foreground_app_before": "OtherApp",
             "foreground_app_after": "OtherApp",
         }
+        metadata.update(self.metadata_extra)
         metadata.update(self.metadata_override)
         self.metadata_override = {}
-        return {
+        result = {
             "structuredContent": metadata,
             "content": [{"type": "image", "mimeType": "image/jpeg", "data": self.jpeg}],
             "isError": False,
         }
+        result.update(self.response_extra)
+        return result
 
 
 def _openai_call(call_id: str, *actions: dict[str, Any]) -> dict[str, Any]:
@@ -448,6 +470,160 @@ class OpenAIAdapterTests(unittest.TestCase):
             )
         self.assertTrue(ready_error.exception.outcome_unknown)
 
+    def test_opt_in_timeline_records_static_events_without_provider_or_image_data(self) -> None:
+        image_marker = b"JPEG_IMAGE_BYTES_SENTINEL"
+        fake = FakeMCPTransport(
+            width=60000,
+            height=50000,
+            window_id=27182818,
+            image_marker=image_marker,
+        )
+        fake.screenshot_id_prefix = "SCREENSHOT_ID_SENTINEL"
+        fake.metadata_extra = {
+            "ocr_text": "OCR_TEXT_SENTINEL",
+            "provider_tool_id": "RESPONSE_TOOL_ID_SENTINEL",
+            "coordinate_hint": "COORDINATE_RESPONSE_SENTINEL",
+            "modifier_hint": "MODIFIER_RESPONSE_SENTINEL",
+            "key_name_hint": "KEY_NAME_SENTINEL",
+            "verification_claim": "VERIFICATION_CLAIM_SENTINEL",
+            "delivery_claim": "DELIVERY_CLAIM_SENTINEL",
+        }
+        fake.response_extra = {
+            "response_body": "RESPONSE_BODY_SENTINEL",
+            "url": "RESPONSE_URL_SENTINEL",
+        }
+        timeline = OperationTimeline()
+        adapter = OpenAIComputerAdapter(
+            fake,
+            app="APP_IDENTIFIER_SENTINEL",
+            window_id=fake.window_id,
+            timeline=timeline,
+        )
+
+        screenshot_call = _openai_call(
+            "PROVIDER_CALL_ID_SCREENSHOT_SENTINEL",
+            {"type": "screenshot"},
+        )
+        screenshot_call.update({"url": "URL_SENTINEL", "origin": "ORIGIN_SENTINEL"})
+        adapter.handle_call(screenshot_call)
+
+        click_call = _openai_call(
+            "PROVIDER_CALL_ID_CLICK_SENTINEL",
+            {"type": "click", "button": "left", "x": 54321, "y": 45678, "keys": ["SHIFT"]},
+        )
+        click_call["modifier_value"] = "MODIFIER_SENTINEL"
+        adapter.handle_call(click_call)
+        adapter.handle_call(
+            _openai_call(
+                "PROVIDER_CALL_ID_TYPE_SENTINEL",
+                {"type": "type", "text": "INPUT_TEXT_SENTINEL"},
+            )
+        )
+        adapter.handle_call(
+            _openai_call(
+                "PROVIDER_CALL_ID_KEY_SENTINEL",
+                {"type": "keypress", "keys": ["CTRL", "K"]},
+            )
+        )
+
+        events = tuple(timeline.replay())
+        serialized = timeline.to_json()
+        replayed = json.dumps([event.as_dict() for event in events], sort_keys=True)
+        self.assertEqual([event.action for event in events], ["screenshot", "click", "type", "key"])
+        self.assertTrue(all(event.operation_path == "computer_use_visual" for event in events))
+        self.assertTrue(all(event.state == "transport_returned" for event in events))
+        for event in events:
+            self.assertEqual(
+                set(event.as_dict()),
+                {"sequence", "operation_path", "call_kind", "step_kind", "action", "duration_ms", "state"},
+            )
+            self.assertIs(type(event.duration_ms), int)
+        secrets = (
+            "APP_IDENTIFIER_SENTINEL", str(fake.window_id),
+            "PROVIDER_CALL_ID_SCREENSHOT_SENTINEL", "PROVIDER_CALL_ID_CLICK_SENTINEL",
+            "PROVIDER_CALL_ID_TYPE_SENTINEL", "PROVIDER_CALL_ID_KEY_SENTINEL",
+            "RESPONSE_TOOL_ID_SENTINEL", "54321", "45678", "SHIFT", "shift", "CTRL", "K",
+            "INPUT_TEXT_SENTINEL", "MODIFIER_SENTINEL", "URL_SENTINEL", "ORIGIN_SENTINEL",
+            "RESPONSE_URL_SENTINEL", "SCREENSHOT_ID_SENTINEL", "JPEG_IMAGE_BYTES_SENTINEL",
+            base64.b64encode(image_marker).decode("ascii"), fake.jpeg,
+            "OCR_TEXT_SENTINEL", "COORDINATE_RESPONSE_SENTINEL", "MODIFIER_RESPONSE_SENTINEL",
+            "KEY_NAME_SENTINEL", "RESPONSE_BODY_SENTINEL", "VERIFICATION_CLAIM_SENTINEL",
+            "DELIVERY_CLAIM_SENTINEL",
+        )
+        for secret in secrets:
+            self.assertNotIn(secret, serialized)
+            self.assertNotIn(secret, replayed)
+        self.assertNotIn("verified", serialized)
+        self.assertNotIn("delivered", serialized)
+
+    def test_timeline_marks_raised_and_timeout_transports_without_raw_errors_or_retries(self) -> None:
+        fake = FakeMCPTransport()
+        timeline = OperationTimeline()
+        adapter = OpenAIComputerAdapter(fake, app="TestApp", window_id=55, timeline=timeline)
+        adapter.handle_call(_openai_call("screen-before-timeout", {"type": "screenshot"}))
+
+        fake.raise_next = TimeoutError("TIMEOUT_RAW_SENTINEL")
+        calls_before = len(fake.calls)
+        with self.assertRaises(MCPDispatchError) as timeout_error:
+            adapter.handle_call(
+                _openai_call("click-timeout", {"type": "click", "button": "left", "x": 3, "y": 4})
+            )
+        self.assertTrue(timeout_error.exception.timed_out)
+        self.assertTrue(timeout_error.exception.outcome_unknown)
+        self.assertEqual(len(fake.calls), calls_before + 1)
+
+        adapter.handle_call(_openai_call("screen-after-timeout", {"type": "screenshot"}))
+        fake.raise_next = RuntimeError("RAW_EXCEPTION_SENTINEL")
+        with self.assertRaises(MCPDispatchError):
+            adapter.handle_call(_openai_call("screenshot-error", {"type": "screenshot"}))
+
+        events = tuple(timeline.replay())
+        self.assertEqual(
+            [event.state for event in events],
+            ["transport_returned", "transport_raised", "transport_returned", "transport_raised"],
+        )
+        serialized = timeline.to_json()
+        replayed = json.dumps([event.as_dict() for event in events], sort_keys=True)
+        for secret in ("TIMEOUT_RAW_SENTINEL", "RAW_EXCEPTION_SENTINEL"):
+            self.assertNotIn(secret, serialized)
+            self.assertNotIn(secret, replayed)
+        self.assertEqual(len(fake.calls), 4)
+
+    def test_full_or_failing_recorder_does_not_change_transport_behavior(self) -> None:
+        full_timeline = OperationTimeline()
+        for _ in range(MAX_EVENTS):
+            full_timeline.record_browser_call(
+                call_kind="snapshot",
+                step_kind="locate",
+                duration_ms=0,
+                state="transport_returned",
+            )
+        full_fake = FakeMCPTransport()
+        full_adapter = OpenAIComputerAdapter(
+            full_fake, app="TestApp", window_id=55, timeline=full_timeline
+        )
+        result = full_adapter.handle_call(_openai_call("full-timeline", {"type": "screenshot"}))
+        self.assertEqual(len(full_fake.calls), 1)
+        self.assertEqual(result.provider_output["output"]["type"], "computer_screenshot")
+        self.assertEqual(len(full_timeline), MAX_EVENTS)
+
+        failing_timeline = OperationTimeline()
+        failing_fake = FakeMCPTransport()
+        failing_adapter = OpenAIComputerAdapter(
+            failing_fake, app="TestApp", window_id=55, timeline=failing_timeline
+        )
+        with patch.object(
+            OperationTimeline,
+            "record_computer_use_call",
+            side_effect=RuntimeError("RECORDER_FAILURE_SENTINEL"),
+        ):
+            result = failing_adapter.handle_call(
+                _openai_call("failing-recorder", {"type": "screenshot"})
+            )
+        self.assertEqual(len(failing_fake.calls), 1)
+        self.assertEqual(result.provider_output["output"]["type"], "computer_screenshot")
+        self.assertEqual(len(failing_timeline), 0)
+
 
 class AnthropicAdapterTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -497,6 +673,77 @@ class AnthropicAdapterTests(unittest.TestCase):
         self.assertEqual(self.fake.calls[-1][1]["action"], "type")
         self.assertEqual(self.fake.calls[-1][1]["screenshot_id"], "synthetic-2")
         self.assertEqual(typed.provider_output[0]["toolset_name"], "computer")
+
+    def test_anthropic_opt_in_timeline_records_only_static_transport_events(self) -> None:
+        image_marker = b"ANTHROPIC_IMAGE_BYTES_SENTINEL"
+        fake = FakeMCPTransport(
+            window_id=31415926,
+            image_marker=image_marker,
+        )
+        fake.screenshot_id_prefix = "ANTHROPIC_SCREENSHOT_ID_SENTINEL"
+        fake.metadata_extra = {
+            "ocr_text": "ANTHROPIC_OCR_SENTINEL",
+            "verification_claim": "ANTHROPIC_VERIFICATION_SENTINEL",
+            "delivery_claim": "ANTHROPIC_DELIVERY_SENTINEL",
+            "key_name": "ANTHROPIC_KEY_NAME_SENTINEL",
+            "modifier_value": "ANTHROPIC_MODIFIER_SENTINEL",
+        }
+        fake.response_extra = {"response_body": "ANTHROPIC_RESPONSE_BODY_SENTINEL"}
+        timeline = OperationTimeline()
+        adapter = AnthropicComputerAdapter(
+            fake,
+            app="ANTHROPIC_APP_IDENTIFIER_SENTINEL",
+            window_id=fake.window_id,
+            timeline=timeline,
+        )
+
+        screenshot = _anthropic_response(
+            _anthropic_call("ANTHROPIC_TOOL_ID_SCREENSHOT_SENTINEL", "screenshot", {})
+        )
+        screenshot["url"] = "ANTHROPIC_URL_SENTINEL"
+        screenshot["origin"] = "ANTHROPIC_ORIGIN_SENTINEL"
+        adapter.handle_response(screenshot)
+        adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call(
+                    "ANTHROPIC_TOOL_ID_CLICK_SENTINEL",
+                    "left_click",
+                    {"coordinate": [613, 479], "text": "shift"},
+                )
+            )
+        )
+        adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call(
+                    "ANTHROPIC_TOOL_ID_TYPE_SENTINEL",
+                    "type",
+                    {"text": "ANTHROPIC_INPUT_TEXT_SENTINEL"},
+                )
+            )
+        )
+
+        events = tuple(timeline.replay())
+        serialized = timeline.to_json()
+        replayed = json.dumps([event.as_dict() for event in events], sort_keys=True)
+        self.assertEqual([event.action for event in events], ["screenshot", "click", "type"])
+        self.assertTrue(all(event.operation_path == "computer_use_visual" for event in events))
+        self.assertTrue(all(event.state == "transport_returned" for event in events))
+        secrets = (
+            "ANTHROPIC_APP_IDENTIFIER_SENTINEL", str(fake.window_id),
+            "ANTHROPIC_TOOL_ID_SCREENSHOT_SENTINEL", "ANTHROPIC_TOOL_ID_CLICK_SENTINEL",
+            "ANTHROPIC_TOOL_ID_TYPE_SENTINEL", "613", "479", "shift",
+            "ANTHROPIC_INPUT_TEXT_SENTINEL", "ANTHROPIC_URL_SENTINEL", "ANTHROPIC_ORIGIN_SENTINEL",
+            "ANTHROPIC_SCREENSHOT_ID_SENTINEL", "ANTHROPIC_IMAGE_BYTES_SENTINEL",
+            base64.b64encode(image_marker).decode("ascii"), fake.jpeg,
+            "ANTHROPIC_OCR_SENTINEL", "ANTHROPIC_RESPONSE_BODY_SENTINEL",
+            "ANTHROPIC_VERIFICATION_SENTINEL", "ANTHROPIC_DELIVERY_SENTINEL",
+            "ANTHROPIC_KEY_NAME_SENTINEL", "ANTHROPIC_MODIFIER_SENTINEL",
+        )
+        for secret in secrets:
+            self.assertNotIn(secret, serialized)
+            self.assertNotIn(secret, replayed)
+        self.assertNotIn("verified", serialized)
+        self.assertNotIn("delivered", serialized)
 
     def test_anthropic_click_modifier_chords_map_to_mac_modifiers(self) -> None:
         self._capture()

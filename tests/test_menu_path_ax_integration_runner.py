@@ -128,15 +128,15 @@ class MenuPathAXIntegrationRunnerTests(unittest.TestCase):
             self.assertTrue(child_pid_file.is_file())
             self.assert_pid_stopped(int(child_pid_file.read_text(encoding="utf-8")))
 
-    def test_parent_exit_with_live_child_is_cleaned_up_and_fails(self) -> None:
+    def test_parent_exit_permission_denial_fails_closed_and_waits_for_bounded_child(self) -> None:
         with tempfile.TemporaryDirectory(prefix="menu-path-parent-exit-") as temporary:
             directory = Path(temporary)
             child_pid_file = directory / "child.pid"
             child_ready_marker = directory / "child-ready"
             child_exit_marker = directory / "child-exited"
             child_source = (
-                "import pathlib, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-                "pathlib.Path(sys.argv[1]).write_text('ready'); time.sleep(0.3); "
+                "import pathlib, sys, time; pathlib.Path(sys.argv[1]).write_text('ready'); "
+                "time.sleep(0.3); "
                 "pathlib.Path(sys.argv[2]).write_text('exited')"
             )
             binary = self.write_executable(
@@ -152,24 +152,19 @@ class MenuPathAXIntegrationRunnerTests(unittest.TestCase):
                 "    time.sleep(0.01)\n",
             )
 
-            try:
-                result = runner._run_fixture(binary)
-            except RuntimeError as error:
-                message = str(error)
-                if "cleanup unverified" in message:
-                    self.assertTrue(self.wait_for_marker(child_exit_marker))
-                    self.skipTest(
-                        "known host limitation: process-group cleanup cannot be verified after "
-                        "the fixture leader exits; the bounded child self-exit marker was observed"
-                    )
-                self.assertIn("leaving child process", message)
-                self.assertTrue(child_pid_file.is_file())
-                self.assert_pid_stopped(int(child_pid_file.read_text(encoding="utf-8")))
-            else:
-                self.assertTrue(child_pid_file.is_file())
-                self.assertEqual(result[0], 0)
-                self.assertTrue(self.wait_for_marker(child_exit_marker))
-                self.assert_pid_stopped(int(child_pid_file.read_text(encoding="utf-8")))
+            with patch.object(
+                runner.os,
+                "killpg",
+                side_effect=PermissionError("synthetic orphaned-group denial"),
+            ) as killpg, patch.object(runner, "_stop_fixture_group") as stop_group:
+                with self.assertRaisesRegex(RuntimeError, "cleanup unverified.*inspection"):
+                    runner._run_fixture(binary)
+
+            self.assertTrue(child_pid_file.is_file())
+            self.assertTrue(self.wait_for_marker(child_exit_marker))
+            self.assertTrue(killpg.called)
+            self.assertTrue(all(call.args[1] == 0 for call in killpg.call_args_list))
+            stop_group.assert_not_called()
 
 
 if __name__ == "__main__":

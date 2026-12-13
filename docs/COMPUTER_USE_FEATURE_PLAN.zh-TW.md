@@ -187,6 +187,8 @@
 
 **本次 bounded first slice（0.49.0／build 74）：**替第 15 項的本機 browser workflow runner 加入 opt-in、只在記憶體保存的結構化 transport timeline。每筆只保留固定 `browser_dom` 路徑、snapshot/action 類型、step/action enum、耗時及 transport 回傳／拋出狀態；不記流程名稱、step ID、locator、文字、頁面、URL、分頁身分、ref、畫面或原始錯誤，也不把本機事件推論成 delivered／verified。versioned deterministic JSON 匯出與嚴格限量匯入只處理消毒後 schema；`replay()` 僅逐筆檢視，不接受 transport 或執行輸入。無自動檔案寫入；整合測試以不同 sentinel 覆蓋 caller 欄位及假回應資料。這只完成 browser workflow 的本機記錄與離線檢視切片；尚未完成原生 AX／視覺路徑、遮蔽畫面、錯誤來源分類或第 16 項完整 GUI 驗收。
 
+**本次 bounded first slice（0.51.0／build 76）：**把現有 `OperationTimeline` 擴充為嚴格允許 `browser_dom` 和 `computer_use_visual` 兩條 operation path；維持 schema v1，舊 browser-only v1 JSON 可匯入並 round-trip。OpenAI／Anthropic `mac_computer_use` adapter 可選擇注入記憶體 `OperationTimeline`，每次實際 transport 呼叫只記固定 action enum、耗時和 `transport_returned`／`transport_raised`。不記 App／視窗、provider call/tool ID、座標、修飾鍵、鍵名、文字、URL、截圖 ID、JPEG／OCR、回應本文或原始例外；事件不聲稱 delivered／verified。timeline 滿載或記錄失敗不改變 dispatch、token、錯誤、重試或圖片回傳；`replay()` 不派送。使用及限制見[Computer Use adapter 說明](COMPUTER_CLIENT.zh-TW.md#選用的本機操作時間軸)。這仍是第 16 項的本機視覺 transport 記錄切片，沒有完成遮蔽畫面、錯誤來源分類或完整 GUI acceptance。
+
 ### 17．帶修飾鍵的點擊、拖曳路徑與限時按住
 
 目前支援快捷鍵、起終點拖曳、帶修飾鍵的截圖綁定左鍵／右鍵點擊與拖曳及捲動、經過多個中間路點的拖曳，以及左鍵 click 和鍵盤「修飾鍵＋單鍵或 2–4 普通鍵」的限時按住。`type` 是逐字 Unicode 輸入，使用成對文字事件，不代表可持續按住的實體單鍵；文字按住列為 known issue，需先定義接收端行為，目前維持逐字輸入。按住操作須在取消、失焦或工作階段結束時釋放代理已按下的鍵或按鈕。[現有視窗與路徑核對](../Sources/MacControl/ComputerUseScreen.swift) · [Claude API 的按住與修飾鍵](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool) · [Cua 拖曳事件](https://cua.ai/docs/cua-driver/reference/mcp-tools/pointer-cursor-and-browser)
