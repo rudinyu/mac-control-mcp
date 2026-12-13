@@ -275,6 +275,8 @@
 
 **本次 middle-click 增量（0.72.0／build 97）：**`mac_computer_use` 新增 `middle_click`，僅接受最新截圖內的整數像素 `x`／`y` 與既有唯一滑鼠 modifiers；在背景精確視窗與可見桌面路徑都建立中心按鈕 down/up 事件並沿用 screenshot token、unknown outcome 與不重試規則。`method=sky_click` 仍拒絕中鍵。OpenAI Responses `click` 的 `button: "wheel"` 映射此動作，可用既有 `keys` modifiers；Anthropic `computer_toolset_20260801` 的 `middle_click` 採明確座標，可選 `text` modifier chord 並將 `super` 映射 `cmd`。timeline action enum 接受 `middle_click`，事件不含座標、修飾鍵或 provider 欄位。離線 fake transport、protocol、timeline 與事件計畫測試涵蓋 sync／async mapping、modifier、輸入拒絕和 event flags；未呼叫真實 provider API，也未操作 GUI，因此不代表實機 App receiver 驗收或第 19 項完成。
 
+**本次 Anthropic mouse-move 增量（0.73.0／build 98）：**同步與 async `AnthropicComputerAdapter` 將 `computer_toolset_20260801` 的 `mouse_move` 從 disabled configs 移至 supported members，只接受必填 `coordinate: [x,y]` 兩個 exact integer，並以最新截圖 bounds 驗證後映射到一次 MacControl `move`。缺少／錯形／bool／浮點／越界座標及額外欄位（含 modifiers）在 MCP dispatch 前拒絕；沿用單一 action、一次性 screenshot token、既有 `move` timeline enum、unknown delivery evidence，且不重試。離線 fake tests 涵蓋 sync／async mapping、截圖 evidence、timeline 和零派送拒絕；沒有呼叫 provider API 或操作 GUI。Anthropic 使用完整顯示器座標，而此 adapter 仍只操作指定 App 視窗；此切片不代表實機 hover 接收驗收或第 19 項完成。
+
 ## 如何判定可以交付
 
 - MCP 欄位、舊客戶端相容性、視窗幾何、錯誤語意及鎖定競態進入 [既有 CI](../scripts/ci.sh)。無 AX 的背景操作沿用 [AppKit fixture](../tests/BackgroundInputFixture.swift) 和 [桌面驗收入口](../tests/test_background_input_fixture.py)。原生桌面驗收由明確啟用的測試執行，並記錄所用的 macOS、App 版本與顯示器配置。
