@@ -220,6 +220,26 @@ Chrome、Firefox 和 Safari 的網頁操作方式，請參閱[瀏覽器 DOM 控�
 
 結果會寫出目標 App 和當時的焦點視窗。前景輸入會送出 Command-V，需要確認欄位內容時可再讀回。
 
+### `mac_paste_file`
+
+| 參數 | 型別 | 說明 |
+| --- | --- | --- |
+| `file_path` | 字串，必填 | 使用者明確選取的一個本機 `.png` 或 `.rtf` 一般檔案之絕對路徑。拒絕符號連結和非本機磁碟區。 |
+| `app` | 字串，必填 | 擁有最新背景視窗截圖的執行中 App。 |
+| `background` | 必須為 `true` | 不會啟用目標 App，也不使用全域鍵盤輸入。 |
+| `screenshot_id` | 字串，必填 | 最新一次以 `app` 和 `background: true` 成功呼叫 `mac_screenshot` 或 `mac_screenshot_markup` 所得的 ID。不接受桌面截圖或 `mac_computer_use` 的 ID。 |
+| `field` | 字串 | 可選的目前 AX ref；必須是同一視窗中已取得焦點且非密碼的文字欄位。可以和 `screenshot_id` 一起使用。 |
+
+PNG 限制為 16 MiB、解碼後最多 16,777,216 像素；RTF 限制為 4 MiB、解析後最多 1,000,000 個字元。送出前會檢查截圖、視窗身分、前景、欄位或視覺鍵盤回應者、權限、螢幕簾幕及安全鍵盤輸入狀態。若 AX 無法辨識欄位，請先用截圖引導的背景輸入選取欄位，再擷取新截圖，並省略 `field` 呼叫此工具。
+
+```json
+{"file_path": "/absolute/path/diagram.png", "app": "TextEdit", "background": true, "screenshot_id": "latest-window-screenshot-id"}
+```
+
+工具會保存目前剪貼簿（最多 40 MB），將選取檔案放上剪貼簿並加上暫存／隱藏標記，再對精確的背景視窗送出 Command-V。只有剪貼簿變更計數仍相同時才會還原已保存內容；觀察到較新的剪貼簿內容時，較新的剪貼簿內容會保留，並以 `clipboard_change_preserved` 回報。macOS 沒有原子化的剪貼簿 compare-and-swap，因此無法完全排除系統剪貼簿寫入附近同時發生的剪貼簿變更。結果只回傳格式和位元組數，不回傳路徑、檔名或內容。`event_posted` 不代表 App 已收到或處理貼上：`delivered` 為 `unknown`、`verified` 為 `false`。結果不明時，先檢查目標再重試。
+
+本功能目前只有離線合成檔案與 protocol 測試；尚未執行真實接收視窗的 GUI 驗收。
+
 ### `mac_key`
 
 | 參數 | 型別 | 說明 |

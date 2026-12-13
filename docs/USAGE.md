@@ -218,6 +218,26 @@ The text is pasted: the server puts it on the clipboard, presses Command-V, and 
 
 The result reports the target app and its focused window. For foreground input, Command-V posts the paste. Read back the field when you need to confirm its contents.
 
+### `mac_paste_file`
+
+| Parameter | Type | Notes |
+| --- | --- | --- |
+| `file_path` | string, required | Absolute path to one explicitly selected local `.png` or `.rtf` regular file. Symlinks and non-local volumes are refused. |
+| `app` | string, required | Running app that owns the exact latest background window screenshot. |
+| `background` | `true`, required | The target is never activated and the tool does not use global keyboard input. |
+| `screenshot_id` | string, required | Fresh ID from the latest successful `mac_screenshot` or `mac_screenshot_markup` call with `app` and `background: true`. Display screenshots and `mac_computer_use` IDs are not accepted. |
+| `field` | string | Optional current AX ref for a focused, non-password text field in the same window. It can be used together with `screenshot_id`. |
+
+PNG files are limited to 16 MiB and 16,777,216 decoded pixels; RTF files are limited to 4 MiB and 1,000,000 parsed characters. The server checks the screenshot, window identity, foreground, field or visual keyboard responder, permissions, Screen Curtain and Secure Event Input before posting. If AX cannot identify the field, select it with screenshot-guided background input and take a new screenshot before calling this tool without `field`.
+
+```json
+{"file_path": "/absolute/path/diagram.png", "app": "TextEdit", "background": true, "screenshot_id": "latest-window-screenshot-id"}
+```
+
+The tool saves the current clipboard (up to 40 MB), places only the selected file on it with transient/concealed markers, and posts Command-V to the exact background window. It restores the saved clipboard only when the pasteboard change count is unchanged; newer clipboard contents are left untouched when a change is observed before paste or restoration, and this is reported as `clipboard_change_preserved`. macOS has no atomic clipboard compare-and-swap, so a simultaneous clipboard write in the narrow interval around the system pasteboard write cannot be excluded. The result includes the format and byte count, but not the file path, name, or contents. `event_posted` does not confirm that the app received or handled the paste: `delivered` is `unknown` and `verified` is `false`. Inspect the target before retrying an unknown result.
+
+This feature has only offline synthetic-file and protocol coverage; a real receiver-window GUI acceptance has not been run.
+
 ### `mac_key`
 
 | Parameter | Type | Notes |

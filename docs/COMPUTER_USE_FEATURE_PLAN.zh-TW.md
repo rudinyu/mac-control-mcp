@@ -187,7 +187,9 @@
 
 ### 18．跨 App 傳遞圖片和格式化文字
 
-現有前景文字貼上會保存與還原剪貼簿，截圖編輯器也能複製圖片。可增加由使用者指定來源和目的欄位的單次傳遞，第一版支援 PNG 與富文字。輸入可來自指定檔案或使用者明確選取的剪貼簿項目。貼上前核對格式、大小與目標，沿用 macOS 剪貼簿權限及內容變更檢查。需要前景貼上的 App 在能力結果中標示。[現有貼上方式](USAGE.zh-TW.md#mac_type_text) · [Peekaboo 的多格式剪貼簿](https://github.com/openclaw/Peekaboo/blob/v4.9.11/docs/commands/clipboard.md)
+本項目標是將使用者指定的 PNG 或富文字一次傳到指定 App 的欄位；完整流程可從本機檔案或使用者選取的剪貼簿項目開始，並在能力結果中標示需要前景的 App。[現有貼上方式](USAGE.zh-TW.md#mac_type_text) · [Peekaboo 的多格式剪貼簿](https://github.com/openclaw/Peekaboo/blob/v4.9.11/docs/commands/clipboard.md)
+
+**本次增量**新增 `mac_paste_file`，只接受使用者明確提供的本機絕對 `.png`／`.rtf` 路徑；拒絕符號連結、非本機磁碟區、其他副檔名、超限檔案及無效內容。PNG 上限為 16 MiB／16,777,216 解碼像素，RTF 上限為 4 MiB／1,000,000 解析字元。每次呼叫都需使用最新、未消耗的背景 `mac_screenshot` 或 `mac_screenshot_markup` ID，並再次核對精確 App、視窗、前景及焦點；只使用背景視窗輸入，不啟用目標。可提供同視窗中目前取得焦點的非密碼 AX 欄位 ref；若 AX 不可用，先經截圖選取欄位並擷取新圖，再以視覺鍵盤路徑貼上。剪貼簿最多保存 40 MB，僅在變更計數未改變時還原；觀察到更新時不覆蓋較新的內容。macOS 不提供剪貼簿 compare-and-swap，因此同時寫入的極窄競態無法完全排除。回應只含格式、位元組數及 `event_posted`／`delivered`／`verified` 證據，不回傳路徑、檔名或檔案內容。離線合成檔案和 protocol 測試已涵蓋；尚未實作剪貼簿來源選取，亦未完成真實 App／GUI receiver acceptance。若啟動合成 GUI 接收端，既有 Launch Services 問題仍可能阻擋：fixture 的 `LSRegisterURL` 成功，但 `mac_launch_app` 曾因 `NSWorkspace.urlsForApplications(withBundleIdentifier:)` 查不到暫存 bundle 而回 `APP_NOT_FOUND`。操作說明見[USAGE](USAGE.zh-TW.md#mac_paste_file)。
 
 **驗收**把測試 PNG 和有粗體的文字分別貼到本機測試編輯器，從接收端核對像素及格式。若貼上期間使用者複製了別的內容，應保留使用者最後一次複製的項目。另測讀取被拒、格式超限、焦點改變，確認錯誤時不會送往其他 App。
 

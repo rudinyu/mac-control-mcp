@@ -624,7 +624,7 @@ private let computerUseActions = ["screenshot", "wait_region", "click", "double_
 private let windowActions = ["list", "focus", "move", "resize", "minimize", "restore"]
 private let keyModifiers = ["cmd", "shift", "alt", "ctrl"]
 // Tools that send input or perform a bounded per-app mutation, and how long another server's operation is serialized.
-private let inputTools: Set<String> = ["mac_mouse", "mac_scroll", "mac_type_text", "mac_key", "mac_ax_action", "mac_ax_select_text", "mac_browser_action", "mac_screenshot", "mac_computer_use", "mac_record_start", "mac_request_screen_recording", "mac_launch_app", "mac_prepare_web_accessibility"]
+private let inputTools: Set<String> = ["mac_mouse", "mac_scroll", "mac_type_text", "mac_paste_file", "mac_key", "mac_ax_action", "mac_ax_select_text", "mac_browser_action", "mac_screenshot", "mac_computer_use", "mac_record_start", "mac_request_screen_recording", "mac_launch_app", "mac_prepare_web_accessibility"]
 private let appLaunchWaitSeconds: TimeInterval = 10
 private let inputLockSeconds: TimeInterval = 10
 // MacControl.app, whose screen-saver-level windows are the Screen Curtain's panels.
@@ -1402,6 +1402,36 @@ private final class MacControlServer: MCPServer {
                 "annotations": sendsInput
             ],
             [
+                "name": "mac_paste_file",
+                "description": "Paste one explicitly selected local PNG or RTF file into a focused, non-password field of the exact window in the latest background screenshot. Requires background:true and a fresh mac_screenshot or mac_screenshot_markup screenshot_id. Use field for a currently focused AX text-field ref from the same window, or omit it after visually selecting the target with the existing screenshot-guided input flow. The target is never activated. File contents, clipboard preservation, and Cmd+V are bounded; newer clipboard changes are left untouched. Posting is unverified; inspect before another effect.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "file_path": ["type": "string", "maxLength": 4096,
+                                      "description": "Absolute path to an explicitly selected local regular .png or .rtf file. PNG is limited to 16 MiB and 16,777,216 decoded pixels; RTF is limited to 4 MiB and 1,000,000 parsed characters. Symlinks and non-local volumes are refused."],
+                        "app": appProperty("Must match the process owning the exact latest background screenshot. The target is never activated."),
+                        "background": ["type": "boolean", "enum": [true],
+                                       "description": "Must be true. This tool never activates the target or posts to the global keyboard."],
+                        "screenshot_id": ["type": "string", "description": "Required opaque ID from the latest successful background mac_screenshot or mac_screenshot_markup of this exact window. Unlike the visual keyboard schema, this token may be paired with field; it still must be the latest unconsumed MacControl screenshot token."],
+                        "field": expectedField.merging(["description": "Optional currently focused AX text-field ref for a non-password field within the exact screenshot window. It may be paired with the required screenshot_id. If AX is unavailable, omit this after visually selecting the field and taking a fresh background screenshot."]) { $1 }
+                    ],
+                    "required": ["file_path", "app", "background", "screenshot_id"],
+                    "additionalProperties": false
+                ],
+                "outputSchema": output(["format": ["type": "string", "enum": ["png", "rtf"]],
+                                         "bytes": integer, "app": inputApp, "window": inputWindow,
+                                         "background": boolean, "event_posted": eventPosted,
+                                         "delivered": ["type": "string", "enum": ["unknown"]],
+                                         "verified": verified, "clipboard_restored": boolean,
+                                         "clipboard_change_preserved": boolean,
+                                         "foreground_app_before": foregroundApp, "foreground_app_after": foregroundApp,
+                                         "foreground_changed": foregroundChanged, "message": message],
+                                       required: ["format", "bytes", "app", "window", "background", "event_posted",
+                                                  "delivered", "verified", "clipboard_restored", "foreground_app_before",
+                                                  "foreground_app_after", "foreground_changed", "message"]),
+                "annotations": sendsInput
+            ],
+            [
                 "name": "mac_type_text",
                 "description": "Insert Unicode via clipboard paste, restoring prior contents when possible. Without screenshot_id, background input uses the focused AX field without clipboard or activation. With screenshot_id, auto keeps visual process routing and consumes on the first key post. sky_key targets only the captured window and consumes on focus setup; runtime support may be unavailable. A non-secure text field uses sky_key. For an AXGroup or AX-less editor with only sole-window proof, the existing window-numbered route is used and reported as key_method=windowed. Requires background:true, named app, and exact screenshot_id. Menu shortcuts are unsupported. Posting is unverified; inspect before another effect.",
                 "inputSchema": [
@@ -1688,6 +1718,7 @@ private final class MacControlServer: MCPServer {
         case "mac_mouse": return toolResult(try mouse(args))
         case "mac_scroll": return toolResult(try scroll(args))
         case "mac_type_text": return toolResult(try typeText(args))
+        case "mac_paste_file": return toolResult(try pasteFile(args))
         case "mac_key": return toolResult(try key(args))
         case "mac_computer_use":
             do { return try computerUse(args, regionWaitContext: regionWaitContext) }
@@ -6602,6 +6633,241 @@ private final class MacControlServer: MCPServer {
                 "background": false, "verified": false, "event_posted": true]
             .merging(foreground.fields) { $1 }
             .merging(["message": "Posted Command-V after placing \(value.count) characters on the clipboard for \(receiver.app). Core Graphics does not confirm that the app received or handled the paste; inspect the field before retrying."]) { $1 }
+    }
+
+    private func pasteFile(_ args: [String: Any]) throws -> [String: Any] {
+        let allowed = Set(["file_path", "app", "background", "screenshot_id", "field"])
+        let unexpected = Set(args.keys).subtracting(allowed)
+        guard unexpected.isEmpty else {
+            throw ToolFailure("\(unexpected.sorted().joined(separator: ", ")) is not used with mac_paste_file.")
+        }
+        guard let path = args["file_path"] as? String, !path.isEmpty, path.count <= 4096 else {
+            throw ToolFailure("file_path must be an absolute local .png or .rtf file path no longer than 4096 characters.")
+        }
+        guard let rawBackground = args["background"] as? NSNumber,
+              CFGetTypeID(rawBackground) == CFBooleanGetTypeID(), rawBackground.boolValue else {
+            throw ToolFailure("mac_paste_file requires background:true and never activates the target.")
+        }
+        guard let screenshotID = args["screenshot_id"] as? String, !screenshotID.isEmpty else {
+            throw ToolFailure("Pass the fresh screenshot_id from the latest background mac_screenshot or mac_screenshot_markup call.", .staleScreenshot)
+        }
+
+        try validateScreenshotID(args, required: true)
+        let (target, window) = try backgroundInputWindow(args, requireScreenshotID: true)
+        guard let capture = lastCapture, capture.screenshotID == screenshotID,
+              case .window(_, let topology) = capture.coordinates else {
+            throw ToolFailure("mac_paste_file requires the exact latest background window screenshot; no clipboard or input was changed.", .staleScreenshot)
+        }
+        guard !SkyLightInputPolicy.isProtectedAuthenticationTarget(bundleIdentifier: target.bundleIdentifier) else {
+            throw ToolFailure("Clipboard paste is disabled for a system authentication app.", .unsupported)
+        }
+        guard let foregroundBefore = frontmostFromWorkspace(), !foregroundBefore.isTerminated else {
+            throw ToolFailure("The foreground app could not be confirmed; no clipboard or input was changed.", .focusLost)
+        }
+        guard let capturedForegroundPID = capture.focusedPID,
+              let capturedForegroundStart = capture.focusedProcessStart,
+              foregroundBefore.processIdentifier == capturedForegroundPID,
+              let foregroundStart = processStartTime(capturedForegroundPID),
+              foregroundStart.tv_sec == capturedForegroundStart.tv_sec,
+              foregroundStart.tv_usec == capturedForegroundStart.tv_usec else {
+            throw ToolFailure("The foreground app changed since the screenshot; no clipboard or input was changed.", .staleScreenshot)
+        }
+
+        let field: BackgroundField?
+        let initialResponder: AXUIElement?
+        if args["field"] != nil {
+            let (fieldTarget, selectedField, observedForeground) = try backgroundTarget(args)
+            guard fieldTarget.processIdentifier == target.processIdentifier,
+                  observedForeground?.processIdentifier == foregroundBefore.processIdentifier,
+                  let captureWindow = window.element,
+                  elementIsWithinWindow(selectedField.element, captureWindow) else {
+                throw ToolFailure("The focused AX field is not proven to belong to the exact screenshot window; no clipboard or input was changed.", .staleRef)
+            }
+            field = selectedField
+            initialResponder = selectedField.element
+        } else {
+            let visual = try visualBackgroundTarget(args)
+            guard visual.target.processIdentifier == target.processIdentifier,
+                  visual.window.windowID == window.windowID,
+                  visual.window.processStart.tv_sec == window.processStart.tv_sec,
+                  visual.window.processStart.tv_usec == window.processStart.tv_usec,
+                  visual.foregroundBefore.processIdentifier == foregroundBefore.processIdentifier else {
+                throw ToolFailure("The visual target no longer matches the exact screenshot app, window, or foreground; no clipboard or input was changed.", .staleScreenshot)
+            }
+            field = nil
+            initialResponder = visual.focusedElement
+        }
+
+        let payload: ClipboardFilePayload
+        do {
+            payload = try ClipboardFilePayload.load(path: path)
+        } catch {
+            throw ToolFailure(error.localizedDescription)
+        }
+        let pasteboardItem: NSPasteboardItem
+        do {
+            pasteboardItem = try payload.makePasteboardItem()
+        } catch {
+            throw ToolFailure(error.localizedDescription, .internalError)
+        }
+
+        guard let pasteKeyCode = (layoutKeyCodes() ?? usKeyCodes)["v"] else {
+            throw ToolFailure("The current keyboard layout does not expose the Command-V key; no clipboard or input was changed.", .unsupported)
+        }
+        let down = try windowBoundVisualEvent(window: window, keyDown: true, characters: "v",
+                                              charactersIgnoringModifiers: "v", keyCode: pasteKeyCode,
+                                              flags: .maskCommand)
+        let up = try windowBoundVisualEvent(window: window, keyDown: false, characters: "v",
+                                            charactersIgnoringModifiers: "v", keyCode: pasteKeyCode,
+                                            flags: .maskCommand)
+
+        func validateTarget(requireScreenshotToken: Bool) throws {
+            try cancellation.check()
+            try requireAccessibility()
+            try requireUnlocked()
+            try requireCurtainOff("clipboard file paste")
+            guard !IsSecureEventInputEnabled() else {
+                throw ToolFailure("Secure Event Input is active; clipboard paste was stopped.", .unsupported)
+            }
+            guard !SkyLightInputPolicy.isProtectedAuthenticationTarget(bundleIdentifier: target.bundleIdentifier) else {
+                throw ToolFailure("Clipboard paste is disabled for a system authentication app.", .unsupported)
+            }
+            if requireScreenshotToken {
+                try validateScreenshotID(args, required: true)
+                let current = try backgroundInputWindow(args, requireScreenshotID: true)
+                guard current.target.processIdentifier == target.processIdentifier,
+                      current.window.windowID == window.windowID,
+                      current.window.processStart.tv_sec == window.processStart.tv_sec,
+                      current.window.processStart.tv_usec == window.processStart.tv_usec,
+                      screenshotFramesMatch(current.window.frame, window.frame) else {
+                    throw ToolFailure("The exact screenshot app window changed before paste; no key was sent.", .staleScreenshot)
+                }
+            } else {
+                _ = try validateBackgroundWindow(window, topology: topology)
+            }
+            guard let currentForeground = frontmostFromWorkspace(), !currentForeground.isTerminated,
+                  currentForeground.processIdentifier == capturedForegroundPID,
+                  let currentForegroundStart = processStartTime(currentForeground.processIdentifier),
+                  currentForegroundStart.tv_sec == capturedForegroundStart.tv_sec,
+                  currentForegroundStart.tv_usec == capturedForegroundStart.tv_usec else {
+                throw ToolFailure("The foreground app changed since the screenshot or focus check; no further input was sent.", .focusLost)
+            }
+            if let field {
+                try requireBackgroundFocus(target, field, sent: 0)
+                guard let captureWindow = window.element,
+                      elementIsWithinWindow(field.element, captureWindow) else {
+                    throw ToolFailure("The focused AX field no longer belongs to the screenshot window; no key was sent.", .staleRef)
+                }
+            } else {
+                let route = try visualKeyboardRoute(target, window,
+                                                    expectedForegroundPID: capturedForegroundPID)
+                guard sameVisualResponder(initialResponder, route.focusedElement) else {
+                    throw ToolFailure("The keyboard responder changed since the screenshot focus check; no key was sent.", .focusLost)
+                }
+            }
+        }
+
+        try validateTarget(requireScreenshotToken: true)
+        let pasteboard = NSPasteboard.general
+        let clipboardSnapshot: ClipboardSnapshot
+        do {
+            clipboardSnapshot = try ClipboardSnapshot.capture(from: pasteboard)
+        } catch {
+            throw ToolFailure(error.localizedDescription, .clipboardUnsafe)
+        }
+
+        guard pasteboard.changeCount == clipboardSnapshot.changeCount else {
+            throw ToolFailure("The clipboard changed while its contents were being saved; no clipboard write or paste was attempted.", .clipboardUnsafe)
+        }
+        guard pasteboard.writeObjects([pasteboardItem]) else {
+            throw ToolFailure("The selected file could not be placed on the clipboard; no paste was attempted.", .clipboardUnsafe)
+        }
+        let temporaryChangeCount = pasteboard.changeCount
+        let selectedFileStillOnClipboard = pasteboard.data(forType: payload.format.pasteboardType) == payload.data
+        let countAfterClipboardRead = pasteboard.changeCount
+        if !selectedFileStillOnClipboard || countAfterClipboardRead != temporaryChangeCount {
+            let newerClipboardChangeObserved = ClipboardRestorePolicy.newerClipboardChangeObserved(
+                temporaryChangeCount: temporaryChangeCount,
+                currentChangeCount: countAfterClipboardRead
+            )
+            let clipboardRestored = !newerClipboardChangeObserved && clipboardSnapshot.restore(to: pasteboard)
+            var failure = ToolFailure("The clipboard no longer contains the selected file payload; no paste event was sent. Inspect the clipboard before retrying.", .clipboardUnsafe)
+            failure.details["event_posted"] = false
+            failure.details["delivered"] = false
+            failure.details["verified"] = false
+            failure.details["clipboard_restored"] = clipboardRestored
+            failure.details["clipboard_change_preserved"] = newerClipboardChangeObserved
+            throw failure
+        }
+
+        var eventPosted = false
+        var result: [String: Any] = [:]
+        var operationFailure: Error?
+        do {
+            try validateTarget(requireScreenshotToken: true)
+            guard pasteboard.changeCount == temporaryChangeCount,
+                  pasteboard.data(forType: payload.format.pasteboardType) == payload.data,
+                  pasteboard.changeCount == temporaryChangeCount else {
+                throw ToolFailure("The clipboard changed before Command-V; its newer contents were preserved and no paste event was sent.", .clipboardUnsafe)
+            }
+            consumeVisualScreenshot(args)
+            down.event.postToPid(target.processIdentifier)
+            usleep(backgroundKeyMicroseconds)
+            up.event.postToPid(target.processIdentifier)
+            eventPosted = true
+            usleep(pasteSettleMicroseconds)
+            try validateTarget(requireScreenshotToken: false)
+            let foregroundAfter = frontmostFromWorkspace()
+            result = ["format": payload.format.rawValue, "bytes": payload.byteCount,
+                      "app": target.localizedName ?? window.appName,
+                      "window": window.title ?? NSNull(), "background": true,
+                      "event_posted": true, "delivered": "unknown", "verified": false]
+                .merging(ForegroundObservation(before: foregroundBefore, after: foregroundAfter).fields) { $1 }
+                .merging(["message": "Posted Command-V with the selected \(payload.format.rawValue.uppercased()) payload to the exact background window. App receipt and handling are unverified. The clipboard was restored only if its change count stayed unchanged; any newer clipboard content was left untouched. Inspect the target before retrying."]) { $1 }
+        } catch {
+            operationFailure = error
+        }
+
+        let mayRestoreClipboard = ClipboardRestorePolicy.shouldRestore(
+            temporaryChangeCount: temporaryChangeCount,
+            currentChangeCount: pasteboard.changeCount
+        )
+        var clipboardRestored = false
+        if mayRestoreClipboard {
+            clipboardRestored = clipboardSnapshot.restore(to: pasteboard)
+        }
+        if let operationFailure {
+            if eventPosted {
+                var failure = ToolFailure("The Command-V attempt may have reached the target, but its result is unknown. Inspect the exact window before retrying. \(operationFailure.localizedDescription)", .outcomeUnknown)
+                failure.details["event_posted"] = true
+                failure.details["delivered"] = "unknown"
+                failure.details["clipboard_restored"] = clipboardRestored
+                failure.details["clipboard_change_preserved"] = !mayRestoreClipboard
+                throw failure
+            }
+            if mayRestoreClipboard && !clipboardRestored {
+                throw ToolFailure("Paste was stopped before Command-V, but the original clipboard could not be restored safely. No application event was posted.", .clipboardUnsafe)
+            }
+            var failure = operationFailure as? ToolFailure
+                ?? ToolFailure(String(describing: operationFailure), .outcomeUnknown)
+            failure.details["event_posted"] = false
+            failure.details["delivered"] = false
+            failure.details["verified"] = false
+            failure.details["clipboard_restored"] = clipboardRestored
+            failure.details["clipboard_change_preserved"] = !mayRestoreClipboard
+            throw failure
+        }
+        guard mayRestoreClipboard == clipboardRestored else {
+            var failure = ToolFailure("Command-V was posted, but the original clipboard could not be restored. Inspect the target before retrying.", .outcomeUnknown)
+            failure.details["event_posted"] = eventPosted
+            failure.details["delivered"] = "unknown"
+            failure.details["clipboard_restored"] = false
+            failure.details["clipboard_change_preserved"] = !mayRestoreClipboard
+            throw failure
+        }
+        result["clipboard_restored"] = clipboardRestored
+        result["clipboard_change_preserved"] = !mayRestoreClipboard
+        return result
     }
 
 
