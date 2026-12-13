@@ -1482,6 +1482,8 @@ private final class MacControlServer: MCPServer {
                         "text": ["type": "string", "maxLength": textLimit, "description": "For type: Unicode text entered with direct key events; the system clipboard is not changed."],
                         "key": ["type": "string", "description": "For key: a character on the active keyboard layout or a named key such as enter, return, tab, escape, backspace, delete, arrows, or F1-F20."],
                         "modifiers": ["type": "array", "items": ["type": "string", "enum": keyModifiers], "uniqueItems": true, "description": "For click or double_click, applies the same cmd, shift, alt, or ctrl flags to mouse down and mouse up. Nonempty modifiers are unsupported with method=sky_click. For key, applies key modifiers. Other actions do not accept this field."],
+                        "hold_ms": ["type": "integer", "minimum": 1, "maximum": ComputerUseClickHold.maximumMilliseconds,
+                                    "description": "Optional action=click only. Holds the left mouse button down for 1–1000 ms before mouse-up, revalidating cancellation, window identity, foreground and input safety at intervals no longer than 25 ms. Omitted preserves the immediate click. Unsupported with method=sky_click."],
                         "background": ["type": "boolean", "description": "Must match the screenshot's mode. Default true; background actions do not activate the app or move the hardware pointer. Set false explicitly on the screenshot call to opt into visible desktop input."],
                         "window_id": ["type": "integer", "minimum": 1, "maximum": 4294967295, "description": "Optional exact window ID from mac_window list or a prior candidate list; the same ID is pinned for every action."],
                         "full_resolution": ["type": "boolean", "description": "Capture native pixels instead of one image pixel per point. Must match the screenshot mode. Default false."],
@@ -1840,6 +1842,13 @@ private final class MacControlServer: MCPServer {
         let skyLightClick = try ComputerUseSkyClickPolicy.isRequested(args["method"],
                                                                      action: action,
                                                                      background: background)
+        let holdMilliseconds = try ComputerUseClickHold.milliseconds(args["hold_ms"])
+        guard args["hold_ms"] == nil || action == "click" else {
+            throw ToolFailure("hold_ms is only used with action=click; no input was sent.")
+        }
+        guard holdMilliseconds == 0 || !skyLightClick else {
+            throw ToolFailure("hold_ms is unsupported with method=sky_click; no mouse event was sent.")
+        }
 
         if action == "screenshot" {
             let includeAccessibility = try markupBoolean(args["include_accessibility"],
@@ -1925,6 +1934,7 @@ private final class MacControlServer: MCPServer {
         }
         return try computerUseAction(action, args: args, target: target, session: session,
                                      skyLightClick: skyLightClick,
+                                     holdMilliseconds: holdMilliseconds,
                                      waitAfterMilliseconds: waitAfterMilliseconds)
     }
 
@@ -2005,7 +2015,8 @@ private final class MacControlServer: MCPServer {
         case "wait_region":
             return ["app", "action", "screenshot_id", "background", "window_id", "full_resolution", "pid",
                     "region", "stable_for_ms", "timeout_ms", "require_change", "expected_text"]
-        case "click", "double_click": return common.union(["x", "y", "method", "modifiers"])
+        case "click": return common.union(["x", "y", "method", "modifiers", "hold_ms"])
+        case "double_click": return common.union(["x", "y", "method", "modifiers"])
         case "right_click", "move": return common.union(["x", "y"])
         case "drag": return common.union(["x", "y", "to_x", "to_y", "path"])
         case "scroll": return common.union(["x", "y", "vertical", "horizontal"])
@@ -2473,6 +2484,19 @@ private final class MacControlServer: MCPServer {
         let beginsMouseDown: Bool
         let endsMouseDown: Bool
         let releaseIfAborted: CGEvent?
+        let holdAfterPostingMilliseconds: Int?
+
+        init(events: [CGEvent], points: [CGPoint], keyboard: Bool,
+             beginsMouseDown: Bool, endsMouseDown: Bool,
+             releaseIfAborted: CGEvent?, holdAfterPostingMilliseconds: Int? = nil) {
+            self.events = events
+            self.points = points
+            self.keyboard = keyboard
+            self.beginsMouseDown = beginsMouseDown
+            self.endsMouseDown = endsMouseDown
+            self.releaseIfAborted = releaseIfAborted
+            self.holdAfterPostingMilliseconds = holdAfterPostingMilliseconds
+        }
     }
 
     private func computerUsePoint(_ args: [String: Any], xKey: String = "x", yKey: String = "y",
@@ -3170,6 +3194,7 @@ private final class MacControlServer: MCPServer {
 
     private func computerUseAction(_ action: String, args: [String: Any], target: NSRunningApplication,
                                    session: ComputerUseSession, skyLightClick: Bool,
+                                   holdMilliseconds: Int,
                                    waitAfterMilliseconds: Int) throws -> [String: Any] {
         let surface = session.frame.surface
         var mouseModifiers: [String] = []
@@ -3235,15 +3260,27 @@ private final class MacControlServer: MCPServer {
                 let number = Int64(mouseEventNumberCounter.next())
                 switch action {
                 case "click":
-                    groups = [ComputerUseEventGroup(events: [
-                        try computerUseMouseEvent(.leftMouseDown, point: point, surface: surface,
-                                                  button: .left, eventNumber: number,
-                                                  modifierFlags: mouseModifierFlags),
-                        try computerUseMouseEvent(.leftMouseUp, point: point, surface: surface,
-                                                  button: .left, eventNumber: number,
-                                                  modifierFlags: mouseModifierFlags)
-                    ], points: [point.global], keyboard: false,
-                       beginsMouseDown: false, endsMouseDown: false, releaseIfAborted: nil)]
+                    let down = try computerUseMouseEvent(.leftMouseDown, point: point, surface: surface,
+                                                         button: .left, eventNumber: number,
+                                                         modifierFlags: mouseModifierFlags)
+                    let up = try computerUseMouseEvent(.leftMouseUp, point: point, surface: surface,
+                                                       button: .left, eventNumber: number,
+                                                       modifierFlags: mouseModifierFlags)
+                    if holdMilliseconds > 0 {
+                        groups = [
+                            ComputerUseEventGroup(events: [down], points: [point.global], keyboard: false,
+                                                  beginsMouseDown: true, endsMouseDown: false,
+                                                  releaseIfAborted: up,
+                                                  holdAfterPostingMilliseconds: holdMilliseconds),
+                            ComputerUseEventGroup(events: [up], points: [point.global], keyboard: false,
+                                                  beginsMouseDown: false, endsMouseDown: true,
+                                                  releaseIfAborted: nil)
+                        ]
+                    } else {
+                        groups = [ComputerUseEventGroup(events: [down, up], points: [point.global], keyboard: false,
+                                                        beginsMouseDown: false, endsMouseDown: false,
+                                                        releaseIfAborted: nil)]
+                    }
                     clickContextPoints = [point.global]
                 case "double_click":
                     for clickState: Int64 in 1...2 {
@@ -3276,7 +3313,8 @@ private final class MacControlServer: MCPServer {
                        beginsMouseDown: false, endsMouseDown: false, releaseIfAborted: nil)]
                 }
                 let modifierDetail = mouseModifiers.isEmpty ? "" : " with modifiers \(mouseModifiers.joined(separator: "+"))"
-                actionDetail = "\(action) at image pixel (\(point.image.x), \(point.image.y))\(modifierDetail)"
+                let holdDetail = action == "click" && holdMilliseconds > 0 ? " held for \(holdMilliseconds) ms" : ""
+                actionDetail = "\(action) at image pixel (\(point.image.x), \(point.image.y))\(modifierDetail)\(holdDetail)"
             }
 
         case "drag":
@@ -3392,9 +3430,31 @@ private final class MacControlServer: MCPServer {
         } else {
             var mouseDownIsActive = false
             var releaseIfAborted: CGEvent?
+            var holdRecentlyValidated = false
             for group in groups {
                 do {
-                    try computerUseValidate(group, target: target, session: session)
+                    if !holdRecentlyValidated {
+                        try computerUseValidate(group, target: target, session: session)
+                    }
+                    holdRecentlyValidated = false
+                    if posted == 0 { computerUseSession = nil }
+                    if group.beginsMouseDown { mouseDownIsActive = true }
+                    for event in group.events {
+                        if surface.background { event.postToPid(target.processIdentifier) }
+                        else { event.post(tap: .cghidEventTap) }
+                        posted += 1
+                    }
+                    if group.endsMouseDown { mouseDownIsActive = false }
+                    if mouseDownIsActive { releaseIfAborted = group.releaseIfAborted ?? releaseIfAborted }
+                    else { releaseIfAborted = nil }
+                    if let holdMilliseconds = group.holdAfterPostingMilliseconds {
+                        try ComputerUseClickHold.wait(holdMilliseconds, validate: {
+                            try computerUseValidate(group, target: target, session: session)
+                        })
+                        // The wait's final validation precedes at most one 25 ms sleep;
+                        // reuse it for the immediately following mouse-up group.
+                        holdRecentlyValidated = true
+                    }
                 } catch {
                     computerUseSession = nil
                     if mouseDownIsActive, let releaseIfAborted {
@@ -3409,17 +3469,6 @@ private final class MacControlServer: MCPServer {
                     }
                     throw error
                 }
-                if posted == 0 { computerUseSession = nil }
-                if group.beginsMouseDown { mouseDownIsActive = true }
-                for (index, event) in group.events.enumerated() {
-                    if surface.background { event.postToPid(target.processIdentifier) }
-                    else { event.post(tap: .cghidEventTap) }
-                    posted += 1
-                    if index < group.events.count - 1 { usleep(backgroundKeyMicroseconds) }
-                }
-                if group.endsMouseDown { mouseDownIsActive = false }
-                if mouseDownIsActive { releaseIfAborted = group.releaseIfAborted ?? releaseIfAborted }
-                else { releaseIfAborted = nil }
             }
         }
 

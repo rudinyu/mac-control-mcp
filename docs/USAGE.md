@@ -80,6 +80,12 @@ For a background `click` or `double_click` where you want to select the explicit
 
 For screenshot-bound `click` and `double_click`, you can pass `modifiers` as a unique list containing any of `cmd`, `shift`, `alt`, and `ctrl`. The same flags are applied to every mouse-down and mouse-up event in the sequence, for both background window-numbered and visible-desktop input. Other actions do not accept mouse modifiers. `method: "sky_click"` refuses a nonempty `modifiers` list before posting because that route does not support them. The usual one-use screenshot ID and unverified event-post evidence rules still apply.
 
+For a screenshot-bound left `click`, optional `hold_ms` holds the button down for 1–1000 ms; omitting it keeps the existing immediate down/up click. While held, MacControl repeats cancellation, screenshot-window identity, foreground, curtain, and input-safety checks at intervals no longer than 25 ms, using a monotonic deadline and bounded sleeps. If a check fails after mouse-down, it makes a best-effort mouse-up and reports an unknown outcome; the screenshot ID is consumed, so inspect a fresh screenshot before deciding what to do next. `hold_ms` is rejected for every other action and with `method: "sky_click"`, which does not support held clicks.
+
+```json
+{"app":"TextEdit","action":"click","screenshot_id":"fresh-id-from-mac_computer_use","x":120,"y":80,"hold_ms":450}
+```
+
 `drag` keeps its existing `x`, `y`, `to_x`, and `to_y` endpoints and may add `path` with 1–32 intermediate `{ "x": number, "y": number }` points, in order and in pixels from the exact latest screenshot. Every waypoint must be inside that image; malformed, empty, oversized, non-finite, or out-of-bounds paths are rejected before any event is posted. The server sends one mouse-down, interpolates through each waypoint and the destination while held, and sends one mouse-up. Omitting `path` preserves the existing straight drag. If a check fails after the down event was posted, MacControl makes a best-effort release and reports an unknown outcome; the consumed screenshot ID cannot be replayed. Take a fresh screenshot and inspect before deciding what to do next.
 
 ```json

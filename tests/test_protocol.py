@@ -365,6 +365,11 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertEqual(properties["screenshot_id"]["type"], "string")
         self.assertEqual(properties["method"]["enum"], ["sky_click"])
         self.assertIn("exact fresh mac_computer_use screenshot_id", properties["method"]["description"])
+        self.assertEqual(properties["hold_ms"]["type"], "integer")
+        self.assertEqual(properties["hold_ms"]["minimum"], 1)
+        self.assertEqual(properties["hold_ms"]["maximum"], 1000)
+        self.assertIn("action=click only", properties["hold_ms"]["description"])
+        self.assertIn("method=sky_click", properties["hold_ms"]["description"])
         self.assertEqual(properties["path"]["type"], "array")
         self.assertEqual(properties["path"]["minItems"], 1)
         self.assertEqual(properties["path"]["maxItems"], 32)
@@ -523,6 +528,45 @@ class MCPProtocolTests(unittest.TestCase):
             "screenshot_id": "not-a-computer-use-token", "x": 10, "y": 10,
         })
         self.assertEqual(forged["code"], "STALE_SCREENSHOT")
+
+    def test_30_computer_use_click_hold_ms_is_bounded_and_click_only(self):
+        self.require_compatible_curtain_owner("computer-use click hold argument validation")
+        for value in (True, None, 0, -1, 1_001, 1.5, "10"):
+            with self.subTest(hold_ms=value):
+                error = self.error_details("mac_computer_use", {
+                    "app": "TextEdit", "action": "click", "hold_ms": value,
+                })
+                self.assertEqual(error["code"], "INVALID_ARGS")
+
+        for action in ("screenshot", "wait_region", "double_click", "right_click", "move",
+                       "drag", "scroll", "type", "key"):
+            arguments = {"app": "TextEdit", "action": action, "hold_ms": 10}
+            if action == "wait_region":
+                arguments["region"] = {"x": 0, "y": 0, "width": 1, "height": 1}
+            with self.subTest(action=action):
+                response = self.request("tools/call", {"name": "mac_computer_use", "arguments": arguments})
+                self.assertTrue(response["result"]["isError"])
+                raw = response["result"]["content"][0]["text"]
+                error = json.loads(raw)["error"]
+                self.assertEqual(error["code"], "INVALID_ARGS")
+                self.assertIn("hold_ms is only used with action=click", error["message"])
+
+        response = self.request("tools/call", {"name": "mac_computer_use", "arguments": {
+            "app": "TextEdit", "action": "click", "method": "sky_click", "hold_ms": 10,
+        }})
+        self.assertTrue(response["result"]["isError"])
+        raw = response["result"]["content"][0]["text"]
+        sky_click = json.loads(raw)["error"]
+        self.assertEqual(sky_click["code"], "INVALID_ARGS")
+        self.assertIn("unsupported with method=sky_click", sky_click["message"])
+
+        # Omitted and valid durations pass argument validation and fail only because no fresh image exists.
+        for extra in ({}, {"hold_ms": 1}, {"hold_ms": 1_000}):
+            with self.subTest(extra=extra):
+                error = self.error_details("mac_computer_use", {
+                    "app": "TextEdit", "action": "click", **extra,
+                })
+                self.assertEqual(error["code"], "STALE_SCREENSHOT")
 
     def test_29_computer_use_wait_region_expected_text_is_optional_local_and_bounded(self):
         self.require_compatible_curtain_owner("computer-use region stability validation")
