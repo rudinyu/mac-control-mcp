@@ -119,6 +119,8 @@
 
 目前 `mac_computer_use` 的 `wait_region` 可等待區域像素穩定；`require_change: true` 仍要求像素異於被消耗的截圖，A→B→A 不會成功。此增量新增可選 `expected_text`：只對指定截圖像素 ROI 執行本機 Vision OCR，文字採 Unicode 相容正規化、空白合併、忽略大小寫與變音符號的子字串比對；需文字出現且像素穩定才成功，`require_change` 同時存在時仍必須像素改變。輸出最多含 `expected_text_observed` 布林值，不含辨識全文；空白或超過 256 個 Unicode scalar 的輸入拒絕，OCR 錯誤 fail closed，不發新截圖 token。省略文字條件時維持原本 pixel-only 行為。既有合成視窗實機曾驗證目標區變更並穩定、區域外持續動畫、新舊截圖 ID 及持續變動時的有界停止；背景 GUI opt-in 也曾測過舊列保持不變逾時與延遲換新後穩定，未移動滑鼠或切換前景。本增量只執行離線合成測試，沒有做新的 GUI 或真實 App 驗收；OCR ROI、繁中／英文匹配與穩定條件由單元測試覆蓋。第 9 項仍未完成快照差異／項目清單、更多循環與真實 App 驗收。[實測紀錄](APP_COMPATIBILITY_HARNESS.zh-TW.md)
 
+本增量（0.40.0/build 65）為 `wait_region` 停止錯誤加入 `error.region_wait`：包含引擎的精確 `stop_reason`、限制在 0–1024 的 `observation_count`／`stable_observation_count`，以及 `needs_fresh_observation`。因此呼叫端可分辨 hard timeout、no progress、state cycle 與 observation limit；資料不含 OCR 文字、像素或 fingerprint。既有 `TIMEOUT`、`STALE_SCREENSHOT`、`ACTION_UNSUPPORTED` 分類與 retry 語意不變，等待失敗不發新截圖 token。此增量只做離線 stop-reason mapping 測試，未做新的 GUI 或真實 App 驗收。
+
 ### 10．匯出這台 Mac 實際可用的操作能力
 
 `mac_status` 已有 TCC、顯示器和前景狀態，MacControl.app 也能檢查 Helper 的權限。增加可在另一台 Mac 本機產生的診斷摘要，列出正在回應的 Helper 版本、已連線的瀏覽器橋接、可載入的擷取方式，以及指定 App 最近驗證過的操作。每項分別記錄「元件存在」「在此環境通過」「被拒絕」「未測」與原因。客戶端未提供的審核資訊記為未知。使用者可選擇匯出只含版本、狀態、錯誤碼的報告。[現有設定檢查](../App/Sources/SetupModel.swift) · [open-computer-use 能力查詢](https://github.com/iFurySt/open-computer-use/blob/v1.1.7/skills/open-computer-use/references/usage.md#L103-L108)
