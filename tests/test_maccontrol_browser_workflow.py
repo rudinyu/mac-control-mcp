@@ -13,10 +13,15 @@ from typing import Any, Mapping
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from clients.maccontrol_browser_workflow import (
+    AsyncBrowserVisibleContentReader,
     AsyncBrowserWorkflowRunner,
+    BrowserVisibleContentReader,
     BrowserWorkflow,
     BrowserWorkflowRunner,
     Locator,
+    MAX_VISIBLE_CONTENT_PAGES,
+    MAX_VISIBLE_CONTENT_TEXT_CHARS,
+    VisibleContentReadError,
     WorkflowDefinitionError,
     WorkflowStep,
 )
@@ -47,6 +52,7 @@ class FakeBrowserMCP:
         self.duplicate_target = False
         self.snapshot_browser: str | None = None
         self.omit_snapshot_browser = False
+        self.omit_snapshot_busy = False
         self.malformed_item = False
         self.truncated_snapshot = False
         self.visible = True
@@ -99,6 +105,8 @@ class FakeBrowserMCP:
                 "items": items,
                 "truncated": self.truncated_snapshot,
             }
+            if self.omit_snapshot_busy:
+                evidence.pop("busy")
             if not self.omit_snapshot_browser:
                 evidence["browser"] = self.snapshot_browser or arguments["browser"]
             if arguments.get("include_content") is True:
@@ -182,6 +190,20 @@ def _form_workflow() -> BrowserWorkflow:
             WorkflowStep.readback_text("readback", expected_text="Saved"),
         ),
     )
+
+
+def _visible_reader_pages(cursor: str) -> dict[str | None, Mapping[str, Any]]:
+    return {
+        None: {
+            "content": [{"type": "heading", "text": "READER_FIRST_TEXT_SECRET"}],
+            "content_truncated": True,
+            "next_content_cursor": cursor,
+        },
+        cursor: {
+            "content": [{"type": "paragraph", "text": "READER_SECOND_TEXT_SECRET"}],
+            "content_truncated": False,
+        },
+    }
 
 
 class BrowserWorkflowTests(unittest.TestCase):
@@ -979,6 +1001,185 @@ class BrowserWorkflowSerializationTests(unittest.TestCase):
         self.assertNotIn("content_cursor", action_snapshots[0])
 
 
+class BrowserVisibleContentReaderTests(unittest.TestCase):
+    def test_explicit_reader_returns_only_complete_text_blocks(self) -> None:
+        cursor = "bcp-" + "1" * 48
+        fake = FakeBrowserMCP()
+        fake.content_pages = _visible_reader_pages(cursor)
+        fake.omit_snapshot_busy = True
+        fake.page_url = "READER_URL_SECRET"
+        fake.page_title = "READER_TITLE_SECRET"
+        fake.ref_value = "mc-READER_REF_SECRET"
+        reader = BrowserVisibleContentReader(fake)
+        timeline = OperationTimeline()
+
+        with patch.object(OperationTimeline, "record_browser_call", side_effect=AssertionError("timeline used")), \
+                patch("builtins.open", side_effect=AssertionError("file opened")):
+            blocks = reader.read("chrome", 17)
+
+        self.assertEqual(
+            [(block.type, block.text) for block in blocks],
+            [
+                ("heading", "READER_FIRST_TEXT_SECRET"),
+                ("paragraph", "READER_SECOND_TEXT_SECRET"),
+            ],
+        )
+        self.assertFalse(hasattr(reader, "_timeline"))
+        self.assertEqual([name for name, _, _ in fake.calls], [
+            "mac_browser_snapshot", "mac_browser_snapshot",
+        ])
+        self.assertTrue(all(args["include_content"] is True for _, args, _ in fake.calls))
+        self.assertTrue(all(args["browser"] == "chrome" and args["tab_id"] == 17
+                            for _, args, _ in fake.calls))
+        self.assertNotIn("content_cursor", fake.calls[0][1])
+        self.assertEqual(fake.calls[1][1]["content_cursor"], cursor)
+        output = json.dumps([{"type": block.type, "text": block.text} for block in blocks])
+        for private in ("READER_URL_SECRET", "READER_TITLE_SECRET", "READER_REF_SECRET", cursor, "17"):
+            self.assertNotIn(private, output)
+        self.assertIn("READER_FIRST_TEXT_SECRET", output)
+        self.assertIn("READER_SECOND_TEXT_SECRET", output)
+        self.assertEqual(len(timeline), 0)
+
+    def test_reader_rejects_request_identity_errors_and_mcp_error(self) -> None:
+        fake = FakeBrowserMCP()
+        reader = BrowserVisibleContentReader(fake)
+        for browser, tab_id in (("unsupported", 17), ("chrome", True), ("chrome", -1)):
+            with self.subTest(browser=browser, tab_id=tab_id):
+                with self.assertRaises(VisibleContentReadError) as caught:
+                    reader.read(browser, tab_id)  # type: ignore[arg-type]
+                self.assertEqual(caught.exception.reason, "invalid_request")
+        self.assertEqual(fake.calls, [])
+
+        fake.snapshot_browser = "safari"
+        with self.assertRaises(VisibleContentReadError) as identity_error:
+            reader.read("chrome", 17)
+        self.assertEqual(identity_error.exception.reason, "snapshot_unavailable")
+        self.assertEqual(fake.action_calls, [])
+
+        fake = FakeBrowserMCP()
+        fake.content_pages = {
+            None: {
+                "content": [{"type": "paragraph", "text": "PARTIAL_BUSY_SECRET"}],
+                "content_truncated": False,
+            },
+        }
+        fake.extra_snapshot_evidence["busy"] = "not-a-bool"
+        with self.assertRaises(VisibleContentReadError) as busy_error:
+            BrowserVisibleContentReader(fake).read("chrome", 17)
+        self.assertEqual(busy_error.exception.reason, "snapshot_unavailable")
+        self.assertNotIn("PARTIAL_BUSY_SECRET", str(busy_error.exception))
+        self.assertEqual(fake.action_calls, [])
+
+        fake = FakeBrowserMCP()
+        fake.error_next_snapshot = True
+        with self.assertRaises(VisibleContentReadError) as mcp_error:
+            BrowserVisibleContentReader(fake).read("chrome", 17)
+        self.assertEqual(mcp_error.exception.reason, "mcp_error")
+        self.assertNotIn("SYNTHETIC_MCP_ERROR", str(mcp_error.exception))
+        self.assertEqual(fake.action_calls, [])
+
+    def test_reader_rejects_bad_content_and_cursor_without_partial_output(self) -> None:
+        cursor = "bcp-" + "2" * 48
+        cases: dict[str, tuple[dict[str | None, Mapping[str, Any]], str]] = {
+            "unknown_block_type": (
+                {None: {"content": [{"type": "image", "text": "PARTIAL_CONTENT_SECRET"}]}},
+                "content_schema_error",
+            ),
+            "extra_block_field": (
+                {None: {"content": [{"type": "paragraph", "text": "PARTIAL_CONTENT_SECRET",
+                                    "ref": "BLOCK_REF_SECRET"}]}},
+                "content_schema_error",
+            ),
+            "oversize_block": (
+                {None: {"content": [{"type": "paragraph", "text": "x" * 401}]}},
+                "content_schema_error",
+            ),
+            "malformed_cursor": (
+                {None: {"content": [{"type": "paragraph", "text": "PARTIAL_CONTENT_SECRET"},
+                                    ], "content_truncated": True, "next_content_cursor": "bcp-BAD"}},
+                "content_unavailable",
+            ),
+            "truncated_without_cursor": (
+                {None: {"content": [{"type": "paragraph", "text": "PARTIAL_CONTENT_SECRET"}],
+                        "content_truncated": True}},
+                "content_unavailable",
+            ),
+            "repeated_cursor": (
+                {
+                    None: {"content": [{"type": "paragraph", "text": "PARTIAL_CONTENT_SECRET"}],
+                           "content_truncated": True, "next_content_cursor": cursor},
+                    cursor: {"content": [{"type": "paragraph", "text": "SECOND_PARTIAL_SECRET"}],
+                             "content_truncated": True, "next_content_cursor": cursor},
+                },
+                "content_unavailable",
+            ),
+        }
+        page_limit: dict[str | None, Mapping[str, Any]] = {}
+        cursors = [f"bcp-{index + 400:048x}" for index in range(MAX_VISIBLE_CONTENT_PAGES)]
+        for page_index in range(MAX_VISIBLE_CONTENT_PAGES):
+            page_key = None if page_index == 0 else cursors[page_index - 1]
+            page_limit[page_key] = {
+                "content": [{"type": "paragraph", "text": "PARTIAL_CONTENT_SECRET"}],
+                "content_truncated": True,
+                "next_content_cursor": cursors[page_index],
+            }
+        cases["page_limit"] = (page_limit, "content_unavailable")
+
+        for case, (pages, reason) in cases.items():
+            with self.subTest(case=case):
+                fake = FakeBrowserMCP()
+                fake.content_pages = pages
+                reader = BrowserVisibleContentReader(fake)
+                with self.assertRaises(VisibleContentReadError) as caught:
+                    reader.read("chrome", 17)
+                self.assertEqual(caught.exception.reason, reason)
+                self.assertNotIn("PARTIAL_CONTENT_SECRET", str(caught.exception))
+                self.assertEqual(fake.action_calls, [])
+                self.assertEqual(
+                    fake.snapshot_count,
+                    MAX_VISIBLE_CONTENT_PAGES if case == "page_limit" else
+                    (2 if case in {"repeated_cursor"} else 1),
+                )
+
+    def test_reader_enforces_total_text_timeout_and_callback_cancellation(self) -> None:
+        cursor = "bcp-" + "3" * 48
+        fake = FakeBrowserMCP()
+        fake.content_pages = {
+            None: {"content": [{"type": "paragraph", "text": "123456"}],
+                   "content_truncated": True, "next_content_cursor": cursor},
+            cursor: {"content": [{"type": "paragraph", "text": "78901"}],
+                     "content_truncated": False},
+        }
+        with self.assertRaises(VisibleContentReadError) as limit_error:
+            BrowserVisibleContentReader(fake, max_total_text_chars=10).read("chrome", 17)
+        self.assertEqual(limit_error.exception.reason, "text_limit_exceeded")
+        self.assertNotIn("123456", str(limit_error.exception))
+        self.assertEqual(fake.action_calls, [])
+
+        def timed_out_transport(name: str, arguments: Mapping[str, Any], *, timeout: float) -> Any:
+            raise TimeoutError("READER_TIMEOUT_SECRET")
+
+        with self.assertRaises(VisibleContentReadError) as timeout_error:
+            BrowserVisibleContentReader(timed_out_transport).read("chrome", 17)
+        self.assertEqual(timeout_error.exception.reason, "timeout")
+        self.assertNotIn("READER_TIMEOUT_SECRET", str(timeout_error.exception))
+
+        fake = FakeBrowserMCP()
+        fake.content_pages = _visible_reader_pages(cursor)
+        checks = 0
+
+        def cancel_after_first_page() -> bool:
+            nonlocal checks
+            checks += 1
+            return checks >= 3
+
+        with self.assertRaises(VisibleContentReadError) as cancelled_error:
+            BrowserVisibleContentReader(fake).read("chrome", 17, cancelled=cancel_after_first_page)
+        self.assertEqual(cancelled_error.exception.reason, "cancelled")
+        self.assertEqual(fake.snapshot_count, 1)
+        self.assertEqual(fake.action_calls, [])
+
+
 class AsyncBrowserWorkflowTests(unittest.IsolatedAsyncioTestCase):
     def make_runner(
         self,
@@ -1524,6 +1725,192 @@ class AsyncBrowserWorkflowTests(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(len(action_snapshots), 1)
         self.assertNotIn("content_cursor", action_snapshots[0])
+
+
+class AsyncBrowserVisibleContentReaderTests(unittest.IsolatedAsyncioTestCase):
+    async def test_async_reader_returns_only_complete_text_blocks(self) -> None:
+        cursor = "bcp-" + "4" * 48
+        fake = FakeBrowserMCP()
+        fake.content_pages = _visible_reader_pages(cursor)
+        fake.omit_snapshot_busy = True
+        fake.page_url = "ASYNC_READER_URL_SECRET"
+        fake.page_title = "ASYNC_READER_TITLE_SECRET"
+        fake.ref_value = "mc-ASYNC_READER_REF_SECRET"
+        transport = AsyncFakeBrowserMCP(fake)
+        reader = AsyncBrowserVisibleContentReader(transport)
+        timeline = OperationTimeline()
+
+        blocks = await reader.read("firefox", 29)
+
+        self.assertEqual(
+            [(block.type, block.text) for block in blocks],
+            [
+                ("heading", "READER_FIRST_TEXT_SECRET"),
+                ("paragraph", "READER_SECOND_TEXT_SECRET"),
+            ],
+        )
+        self.assertFalse(hasattr(reader, "_timeline"))
+        self.assertEqual([name for name, _, _ in transport.calls], [
+            "mac_browser_snapshot", "mac_browser_snapshot",
+        ])
+        self.assertTrue(all(args["include_content"] is True for _, args, _ in transport.calls))
+        self.assertTrue(all(args["browser"] == "firefox" and args["tab_id"] == 29
+                            for _, args, _ in transport.calls))
+        self.assertNotIn("content_cursor", transport.calls[0][1])
+        self.assertEqual(transport.calls[1][1]["content_cursor"], cursor)
+        output = json.dumps([{"type": block.type, "text": block.text} for block in blocks])
+        for private in ("ASYNC_READER_URL_SECRET", "ASYNC_READER_TITLE_SECRET",
+                        "ASYNC_READER_REF_SECRET", cursor, "29"):
+            self.assertNotIn(private, output)
+        self.assertEqual(len(timeline), 0)
+
+    async def test_async_reader_fails_closed_without_partial_content(self) -> None:
+        cursor = "bcp-" + "5" * 48
+        bad_cases: dict[str, tuple[dict[str | None, Mapping[str, Any]], str]] = {
+            "bad_content_schema": (
+                {None: {"content": [{"type": "image", "text": "PARTIAL_ASYNC_SECRET"}]}},
+                "content_schema_error",
+            ),
+            "malformed_cursor": (
+                {None: {"content": [{"type": "paragraph", "text": "PARTIAL_ASYNC_SECRET"}],
+                        "content_truncated": True, "next_content_cursor": "bad-cursor"}},
+                "content_unavailable",
+            ),
+            "repeated_cursor": (
+                {
+                    None: {"content": [], "content_truncated": True, "next_content_cursor": cursor},
+                    cursor: {"content": [{"type": "paragraph", "text": "PARTIAL_ASYNC_SECRET"}],
+                             "content_truncated": True, "next_content_cursor": cursor},
+                },
+                "content_unavailable",
+            ),
+        }
+        page_limit: dict[str | None, Mapping[str, Any]] = {}
+        cursors = [f"bcp-{index + 600:048x}" for index in range(MAX_VISIBLE_CONTENT_PAGES)]
+        for page_index in range(MAX_VISIBLE_CONTENT_PAGES):
+            page_key = None if page_index == 0 else cursors[page_index - 1]
+            page_limit[page_key] = {
+                "content": [{"type": "paragraph", "text": "PARTIAL_ASYNC_SECRET"}],
+                "content_truncated": True,
+                "next_content_cursor": cursors[page_index],
+            }
+        bad_cases["page_limit"] = (page_limit, "content_unavailable")
+
+        for case, (pages, reason) in bad_cases.items():
+            with self.subTest(case=case):
+                fake = FakeBrowserMCP()
+                fake.content_pages = pages
+                transport = AsyncFakeBrowserMCP(fake)
+                with self.assertRaises(VisibleContentReadError) as caught:
+                    await AsyncBrowserVisibleContentReader(transport).read("chrome", 17)
+                self.assertEqual(caught.exception.reason, reason)
+                self.assertNotIn("PARTIAL_ASYNC_SECRET", str(caught.exception))
+                self.assertEqual(fake.action_calls, [])
+                self.assertEqual(
+                    fake.snapshot_count,
+                    MAX_VISIBLE_CONTENT_PAGES if case == "page_limit" else
+                    (2 if case == "repeated_cursor" else 1),
+                )
+
+        fake = FakeBrowserMCP()
+        fake.snapshot_browser = "safari"
+        with self.assertRaises(VisibleContentReadError) as identity_error:
+            await AsyncBrowserVisibleContentReader(AsyncFakeBrowserMCP(fake)).read("chrome", 17)
+        self.assertEqual(identity_error.exception.reason, "snapshot_unavailable")
+
+        fake = FakeBrowserMCP()
+        fake.content_pages = {
+            None: {
+                "content": [{"type": "paragraph", "text": "PARTIAL_ASYNC_BUSY_SECRET"}],
+                "content_truncated": False,
+            },
+        }
+        fake.extra_snapshot_evidence["busy"] = "not-a-bool"
+        with self.assertRaises(VisibleContentReadError) as busy_error:
+            await AsyncBrowserVisibleContentReader(AsyncFakeBrowserMCP(fake)).read("chrome", 17)
+        self.assertEqual(busy_error.exception.reason, "snapshot_unavailable")
+        self.assertNotIn("PARTIAL_ASYNC_BUSY_SECRET", str(busy_error.exception))
+
+        fake = FakeBrowserMCP()
+        fake.error_next_snapshot = True
+        with self.assertRaises(VisibleContentReadError) as mcp_error:
+            await AsyncBrowserVisibleContentReader(AsyncFakeBrowserMCP(fake)).read("chrome", 17)
+        self.assertEqual(mcp_error.exception.reason, "mcp_error")
+        self.assertNotIn("SYNTHETIC_MCP_ERROR", str(mcp_error.exception))
+
+    async def test_async_reader_total_limit_timeout_and_callback_cancellation(self) -> None:
+        cursor = "bcp-" + "6" * 48
+        fake = FakeBrowserMCP()
+        fake.content_pages = {
+            None: {"content": [{"type": "paragraph", "text": "123456"}],
+                   "content_truncated": True, "next_content_cursor": cursor},
+            cursor: {"content": [{"type": "paragraph", "text": "78901"}],
+                     "content_truncated": False},
+        }
+        with self.assertRaises(VisibleContentReadError) as limit_error:
+            await AsyncBrowserVisibleContentReader(
+                AsyncFakeBrowserMCP(fake), max_total_text_chars=10
+            ).read("chrome", 17)
+        self.assertEqual(limit_error.exception.reason, "text_limit_exceeded")
+        self.assertNotIn("123456", str(limit_error.exception))
+
+        async def timed_out_transport(
+            name: str, arguments: Mapping[str, Any], *, timeout: float
+        ) -> Any:
+            raise TimeoutError("ASYNC_READER_TIMEOUT_SECRET")
+
+        with self.assertRaises(VisibleContentReadError) as timeout_error:
+            await AsyncBrowserVisibleContentReader(timed_out_transport).read("chrome", 17)
+        self.assertEqual(timeout_error.exception.reason, "timeout")
+        self.assertNotIn("ASYNC_READER_TIMEOUT_SECRET", str(timeout_error.exception))
+
+        fake = FakeBrowserMCP()
+        fake.content_pages = _visible_reader_pages(cursor)
+        checks = 0
+
+        def cancel_after_first_page() -> bool:
+            nonlocal checks
+            checks += 1
+            return checks >= 3
+
+        with self.assertRaises(VisibleContentReadError) as cancelled_error:
+            await AsyncBrowserVisibleContentReader(AsyncFakeBrowserMCP(fake)).read(
+                "chrome", 17, cancelled=cancel_after_first_page
+            )
+        self.assertEqual(cancelled_error.exception.reason, "cancelled")
+        self.assertEqual(fake.snapshot_count, 1)
+
+    async def test_task_cancellation_propagates_without_returning_partial_content(self) -> None:
+        cursor = "bcp-" + "7" * 48
+        fake = FakeBrowserMCP()
+        fake.content_pages = _visible_reader_pages(cursor)
+        started_continuation = asyncio.Event()
+
+        class PausingTransport:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, dict[str, Any], float]] = []
+
+            async def __call__(
+                self, name: str, arguments: Mapping[str, Any], *, timeout: float
+            ) -> Mapping[str, Any]:
+                copied = dict(arguments)
+                self.calls.append((name, copied, timeout))
+                if len(self.calls) == 2:
+                    started_continuation.set()
+                    await asyncio.Event().wait()
+                return fake(name, copied, timeout=timeout)
+
+        transport = PausingTransport()
+        reader = AsyncBrowserVisibleContentReader(transport)
+        task = asyncio.create_task(reader.read("chrome", 17))
+        await started_continuation.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual([name for name, _, _ in transport.calls], [
+            "mac_browser_snapshot", "mac_browser_snapshot",
+        ])
+        self.assertEqual(fake.action_calls, [])
 
 
 if __name__ == "__main__":
