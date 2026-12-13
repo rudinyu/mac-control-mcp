@@ -100,6 +100,7 @@ class FakeBrowserMCP:
         self.advance_on_action_seconds = 0.0
         self.target_role = "textbox"
         self.target_text = "Search"
+        self.target_appears_after_snapshot_count: int | None = None
         self.page_url = "https://private.example.test/form?token=do-not-return"
         self.page_title = "Private synthetic form"
         self.page_content = "Saved: private synthetic value"
@@ -126,8 +127,15 @@ class FakeBrowserMCP:
                 return {"isError": True, "content": [{"text": "SYNTHETIC_MCP_ERROR"}]}
             ref = self.ref_value or f"mc-{self.snapshot_count:032x}"
             self.snapshot_refs.append(ref)
-            items: list[dict[str, Any]] = [{"role": self.target_role, "text": self.target_text, "ref": ref}]
-            if self.duplicate_target:
+            target_visible = (
+                self.target_appears_after_snapshot_count is None or
+                self.snapshot_count >= self.target_appears_after_snapshot_count
+            )
+            items: list[dict[str, Any]] = (
+                [{"role": self.target_role, "text": self.target_text, "ref": ref}]
+                if target_visible else []
+            )
+            if self.duplicate_target and target_visible:
                 items.append({"role": self.target_role, "text": self.target_text,
                               "ref": f"mc-{self.snapshot_count + 100:032x}"})
             if self.malformed_item:
@@ -885,6 +893,104 @@ class BrowserWorkflowTests(unittest.TestCase):
                 self.assertNotIn("NAVIGATION_INVALID_SENTINEL", str(caught.exception))
                 self.assertEqual(fake.calls, [])
 
+    def test_wait_for_locator_polls_until_unique_match_then_allows_fresh_action(self) -> None:
+        fake = FakeBrowserMCP()
+        fake.target_text = "WAIT_LOCATOR_LABEL_SECRET"
+        fake.target_appears_after_snapshot_count = 3
+        timeline = OperationTimeline()
+        clock = FakeClock()
+        runner = self.make_runner(fake, clock, timeline=timeline)
+        runner.register(BrowserWorkflow(
+            "wait_for_locator_flow", "chrome", 17,
+            (
+                WorkflowStep.wait_for_locator(
+                    "wait", role="textbox", label="WAIT_LOCATOR_LABEL_SECRET",
+                    timeout_ms=200, poll_interval_ms=25,
+                ),
+                WorkflowStep.act(
+                    "click", role="textbox", label="WAIT_LOCATOR_LABEL_SECRET", action="click"
+                ),
+            ),
+        ))
+
+        result = runner.run("wait_for_locator_flow")
+
+        self.assertEqual(result.state, "completed")
+        self.assertEqual([step.state for step in result.steps], ["observed", "dispatched_unverified"])
+        self.assertEqual(result.steps[0].match_count, 1)
+        self.assertEqual(fake.snapshot_count, 4)
+        self.assertEqual(len(fake.action_calls), 1)
+        self.assertEqual(fake.action_calls[0]["ref"], fake.snapshot_refs[-1])
+        self.assertEqual([name for name, _, _ in fake.calls], [
+            "mac_browser_snapshot", "mac_browser_snapshot", "mac_browser_snapshot",
+            "mac_browser_snapshot", "mac_browser_action",
+        ])
+        events = tuple(timeline.replay())
+        self.assertEqual([event.step_kind for event in events], [
+            "wait_for_locator", "wait_for_locator", "wait_for_locator", "action", "action",
+        ])
+        self.assertEqual([event.call_kind for event in events], [
+            "snapshot", "snapshot", "snapshot", "snapshot", "action",
+        ])
+        exported = timeline.to_json()
+        report = json.dumps(result.as_dict(), sort_keys=True)
+        self.assertNotIn("WAIT_LOCATOR_LABEL_SECRET", exported)
+        self.assertNotIn("WAIT_LOCATOR_LABEL_SECRET", report)
+
+    def test_wait_for_locator_stops_on_timeout_ambiguity_invalid_snapshot_and_cancel(self) -> None:
+        scenarios = ("timeout", "ambiguous", "invalid_snapshot", "cancelled")
+        for scenario in scenarios:
+            with self.subTest(scenario=scenario):
+                fake = FakeBrowserMCP()
+                fake.target_text = "WAIT_LOCATOR_LABEL_SECRET"
+                if scenario == "timeout":
+                    fake.target_appears_after_snapshot_count = 999
+                elif scenario == "ambiguous":
+                    fake.duplicate_target = True
+                elif scenario == "invalid_snapshot":
+                    fake.truncated_snapshot = True
+                else:
+                    fake.target_appears_after_snapshot_count = 999
+                timeline = OperationTimeline()
+                clock = FakeClock()
+                runner = self.make_runner(fake, clock, timeline=timeline)
+                runner.register(BrowserWorkflow(
+                    f"wait_locator_{scenario}", "firefox", 22,
+                    (WorkflowStep.wait_for_locator(
+                        "wait", role="textbox", label="WAIT_LOCATOR_LABEL_SECRET",
+                        timeout_ms=50, poll_interval_ms=25,
+                    ),),
+                ))
+                cancelled = (lambda: fake.snapshot_count >= 1) if scenario == "cancelled" else None
+
+                result = runner.run(f"wait_locator_{scenario}", cancelled=cancelled)
+
+                expected_reason = {
+                    "timeout": "condition_timeout",
+                    "ambiguous": "ambiguous",
+                    "invalid_snapshot": "snapshot_unavailable",
+                    "cancelled": "cancelled",
+                }[scenario]
+                self.assertEqual(result.stop_reason, expected_reason)
+                self.assertEqual(result.steps[0].state, {
+                    "timeout": "condition_timeout",
+                    "ambiguous": "ambiguous",
+                    "invalid_snapshot": "failed",
+                    "cancelled": "cancelled",
+                }[scenario])
+                self.assertEqual(fake.action_calls, [])
+                self.assertNotIn("WAIT_LOCATOR_LABEL_SECRET", timeline.to_json())
+                self.assertNotIn("WAIT_LOCATOR_LABEL_SECRET", json.dumps(result.as_dict()))
+                self.assertTrue(all(
+                    event.call_kind == "snapshot" and event.step_kind == "wait_for_locator"
+                    for event in timeline.replay()
+                ))
+                if scenario == "timeout":
+                    self.assertEqual(fake.snapshot_count, 2)
+                    self.assertEqual(result.steps[0].match_count, 0)
+                elif scenario in {"ambiguous", "invalid_snapshot", "cancelled"}:
+                    self.assertEqual(fake.snapshot_count, 1)
+
 
 class BrowserWorkflowSerializationTests(unittest.TestCase):
     @staticmethod
@@ -1101,6 +1207,35 @@ class BrowserWorkflowSerializationTests(unittest.TestCase):
         with self.assertRaises(WorkflowDefinitionError) as invalid:
             BrowserWorkflow.from_json(self.encode_payload(invalid_payload), tab_id=98)
         self.assertNotIn("NAVIGATION_INVALID_SENTINEL", str(invalid.exception))
+
+    def test_wait_for_locator_json_is_strict_and_keeps_label_opt_in(self) -> None:
+        workflow = BrowserWorkflow(
+            "json_wait_locator", "chrome", 23,
+            (WorkflowStep.wait_for_locator(
+                "wait", role="textbox", label="WAIT_LOCATOR_JSON_LABEL_SECRET",
+                timeout_ms=1_500, poll_interval_ms=250,
+            ),),
+        )
+        with self.assertRaises(WorkflowDefinitionError) as caught:
+            workflow.to_json()
+        self.assertNotIn("WAIT_LOCATOR_JSON_LABEL_SECRET", str(caught.exception))
+
+        encoded = workflow.to_json(include_sensitive_text=True)
+        payload = json.loads(encoded)
+        self.assertNotIn("tab_id", payload)
+        self.assertEqual(payload["version"], 1)
+        self.assertEqual(payload["steps"][0]["kind"], "wait_for_locator")
+        self.assertEqual(payload["steps"][0]["poll_interval_ms"], 250)
+        self.assertEqual(payload["steps"][0]["locator"]["label"], "WAIT_LOCATOR_JSON_LABEL_SECRET")
+        restored = BrowserWorkflow.from_json(encoded, tab_id=91)
+        self.assertEqual(restored.tab_id, 91)
+        self.assertEqual(restored.steps, workflow.steps)
+        self.assertEqual(restored.to_json(include_sensitive_text=True), encoded)
+
+        malformed = json.loads(encoded)
+        malformed["steps"][0]["poll_interval_ms"] = 24
+        with self.assertRaises(WorkflowDefinitionError):
+            BrowserWorkflow.from_json(self.encode_payload(malformed), tab_id=91)
 
     @staticmethod
     def _content_step(kind: str) -> WorkflowStep:
@@ -2145,6 +2280,99 @@ class AsyncBrowserWorkflowTests(unittest.IsolatedAsyncioTestCase):
         exported = timeline.to_json()
         self.assertNotIn("NAVIGATION_QUERY_SECRET", exported)
         self.assertNotIn("ASYNC_NAVIGATION_CANCEL_SENTINEL", exported)
+
+    async def test_async_wait_for_locator_polls_until_unique_match_then_allows_fresh_action(self) -> None:
+        fake = FakeBrowserMCP()
+        fake.target_text = "ASYNC_WAIT_LOCATOR_LABEL_SECRET"
+        fake.target_appears_after_snapshot_count = 3
+        timeline = OperationTimeline()
+        runner, transport, clock = self.make_runner(fake, timeline=timeline)
+        runner.register(BrowserWorkflow(
+            "async_wait_for_locator_flow", "safari", 52,
+            (
+                WorkflowStep.wait_for_locator(
+                    "wait", role="textbox", label="ASYNC_WAIT_LOCATOR_LABEL_SECRET",
+                    timeout_ms=200, poll_interval_ms=25,
+                ),
+                WorkflowStep.act(
+                    "click", role="textbox", label="ASYNC_WAIT_LOCATOR_LABEL_SECRET", action="click"
+                ),
+            ),
+        ))
+
+        result = await runner.run("async_wait_for_locator_flow")
+
+        self.assertEqual(result.state, "completed")
+        self.assertEqual([step.state for step in result.steps], ["observed", "dispatched_unverified"])
+        self.assertEqual(result.steps[0].match_count, 1)
+        self.assertEqual(clock.now, 0.05)
+        self.assertEqual(fake.snapshot_count, 4)
+        self.assertEqual(len(fake.action_calls), 1)
+        self.assertEqual(fake.action_calls[0]["ref"], fake.snapshot_refs[-1])
+        self.assertEqual([name for name, _, _ in transport.calls], [
+            "mac_browser_snapshot", "mac_browser_snapshot", "mac_browser_snapshot",
+            "mac_browser_snapshot", "mac_browser_action",
+        ])
+        events = tuple(timeline.replay())
+        self.assertEqual([event.step_kind for event in events], [
+            "wait_for_locator", "wait_for_locator", "wait_for_locator", "action", "action",
+        ])
+        exported = timeline.to_json()
+        report = json.dumps(result.as_dict(), sort_keys=True)
+        self.assertNotIn("ASYNC_WAIT_LOCATOR_LABEL_SECRET", exported)
+        self.assertNotIn("ASYNC_WAIT_LOCATOR_LABEL_SECRET", report)
+
+    async def test_async_wait_for_locator_stops_on_timeout_ambiguity_invalid_snapshot_and_cancel(self) -> None:
+        for scenario in ("timeout", "ambiguous", "invalid_snapshot", "cancelled"):
+            with self.subTest(scenario=scenario):
+                fake = FakeBrowserMCP()
+                fake.target_text = "ASYNC_WAIT_LOCATOR_LABEL_SECRET"
+                if scenario == "timeout":
+                    fake.target_appears_after_snapshot_count = 999
+                elif scenario == "ambiguous":
+                    fake.duplicate_target = True
+                elif scenario == "invalid_snapshot":
+                    fake.truncated_snapshot = True
+                else:
+                    fake.target_appears_after_snapshot_count = 999
+                timeline = OperationTimeline()
+                runner, transport, _ = self.make_runner(fake, timeline=timeline)
+                runner.register(BrowserWorkflow(
+                    f"async_wait_locator_{scenario}", "firefox", 22,
+                    (WorkflowStep.wait_for_locator(
+                        "wait", role="textbox", label="ASYNC_WAIT_LOCATOR_LABEL_SECRET",
+                        timeout_ms=50, poll_interval_ms=25,
+                    ),),
+                ))
+                cancelled = (lambda: fake.snapshot_count >= 1) if scenario == "cancelled" else None
+
+                result = await runner.run(f"async_wait_locator_{scenario}", cancelled=cancelled)
+
+                expected_reason = {
+                    "timeout": "condition_timeout",
+                    "ambiguous": "ambiguous",
+                    "invalid_snapshot": "snapshot_unavailable",
+                    "cancelled": "cancelled",
+                }[scenario]
+                self.assertEqual(result.stop_reason, expected_reason)
+                self.assertEqual(result.steps[0].state, {
+                    "timeout": "condition_timeout",
+                    "ambiguous": "ambiguous",
+                    "invalid_snapshot": "failed",
+                    "cancelled": "cancelled",
+                }[scenario])
+                self.assertEqual(fake.action_calls, [])
+                self.assertNotIn("ASYNC_WAIT_LOCATOR_LABEL_SECRET", timeline.to_json())
+                self.assertNotIn("ASYNC_WAIT_LOCATOR_LABEL_SECRET", json.dumps(result.as_dict()))
+                self.assertTrue(all(
+                    event.call_kind == "snapshot" and event.step_kind == "wait_for_locator"
+                    for event in timeline.replay()
+                ))
+                if scenario == "timeout":
+                    self.assertEqual(fake.snapshot_count, 2)
+                    self.assertEqual(result.steps[0].match_count, 0)
+                elif scenario in {"ambiguous", "invalid_snapshot", "cancelled"}:
+                    self.assertEqual(fake.snapshot_count, 1)
 
 
 class AsyncBrowserVisibleContentReaderTests(unittest.IsolatedAsyncioTestCase):

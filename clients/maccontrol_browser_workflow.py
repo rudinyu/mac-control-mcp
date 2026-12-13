@@ -29,7 +29,7 @@ _ACTION_TOOL = "mac_browser_action"
 _NAVIGATE_TOOL = "mac_browser_navigate"
 _BROWSERS = {"chrome", "firefox", "safari"}
 _ACTIONS = {"click", "fill_text", "check", "uncheck", "select_option", "scroll_into_view"}
-_STEP_KINDS = {"locate", "action", "wait_visible_text", "readback", "navigate"}
+_STEP_KINDS = {"locate", "action", "wait_visible_text", "readback", "navigate", "wait_for_locator"}
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _CONTENT_CURSOR = re.compile(r"bcp-[0-9a-f]{48}")
 _MAX_STEPS = 32
@@ -132,6 +132,26 @@ class WorkflowStep:
     ) -> "WorkflowStep":
         return cls(step_id=step_id, kind="wait_visible_text", expected_text=expected_text,
                    timeout_ms=timeout_ms, poll_interval_ms=poll_interval_ms)
+
+    @classmethod
+    def wait_for_locator(
+        cls,
+        step_id: str,
+        *,
+        role: str,
+        label: str,
+        timeout_ms: int = 5_000,
+        poll_interval_ms: int = 100,
+    ) -> "WorkflowStep":
+        """Wait for one exact role/label match in read-only snapshots."""
+
+        return cls(
+            step_id=step_id,
+            kind="wait_for_locator",
+            locator=Locator(role, label),
+            timeout_ms=timeout_ms,
+            poll_interval_ms=poll_interval_ms,
+        )
 
     @classmethod
     def readback_text(
@@ -437,6 +457,48 @@ class BrowserWorkflowRunner:
                     break
                 if self._is_cancelled(cancelled):
                     stop_reason = "cancelled"
+                    break
+                continue
+
+            if step.kind == "wait_for_locator":
+                observed = False
+                while self._remaining(step_deadline) > 0:
+                    if self._is_cancelled(cancelled):
+                        record.state = "cancelled"
+                        stop_reason = "cancelled"
+                        break
+                    try:
+                        snapshot = self._snapshot(
+                            workflow,
+                            step_deadline,
+                            include_content=False,
+                            cancelled=cancelled,
+                            step_kind=step.kind,
+                        )
+                    except _RunnerStop as stop:
+                        record.state = stop.step_state
+                        stop_reason = stop.reason
+                        break
+                    count = self._match_count(snapshot["items"], step.locator)
+                    record.match_count = count
+                    if count == 1:
+                        record.state = "observed"
+                        last_confirmed = step.step_id
+                        observed = True
+                        break
+                    if count > 1:
+                        record.state = "ambiguous"
+                        stop_reason = "ambiguous"
+                        break
+                    remaining = self._remaining(step_deadline)
+                    if remaining > 0:
+                        self._sleep(min(step.poll_interval_ms / 1000, remaining))
+                if stop_reason is not None:
+                    break
+                if not observed:
+                    record.state = "condition_timeout"
+                    record.match_count = 0
+                    stop_reason = "condition_timeout"
                     break
                 continue
 
@@ -926,14 +988,14 @@ class BrowserWorkflowRunner:
                 raise WorkflowDefinitionError("unsupported workflow step kind")
             if type(step.timeout_ms) is not int or not 1 <= step.timeout_ms <= _MAX_STEP_TIMEOUT_MS:
                 raise WorkflowDefinitionError(f"step timeout_ms must be between 1 and {_MAX_STEP_TIMEOUT_MS}")
-            if step.kind in {"locate", "action"}:
+            if step.kind in {"locate", "action", "wait_for_locator"}:
                 locator = step.locator
                 if not isinstance(locator, Locator) or not isinstance(locator.role, str) or not isinstance(locator.label, str):
-                    raise WorkflowDefinitionError("locate and action steps require a role and label")
+                    raise WorkflowDefinitionError("locator steps require a role and label")
                 if not locator.role or len(locator.role) > 64 or not locator.label or len(locator.label) > 512:
                     raise WorkflowDefinitionError("role and label must be nonempty and bounded")
             elif step.locator is not None:
-                raise WorkflowDefinitionError("only locate and action steps accept a locator")
+                raise WorkflowDefinitionError("only locator steps accept a locator")
             if step.kind == "action":
                 if not isinstance(step.action, str) or step.action not in _ACTIONS:
                     raise WorkflowDefinitionError("action step must name one supported browser action")
@@ -949,7 +1011,7 @@ class BrowserWorkflowRunner:
                     raise WorkflowDefinitionError("expected_text must be nonempty and at most 400 characters")
             elif step.expected_text is not None:
                 raise WorkflowDefinitionError("only wait/readback steps accept expected_text")
-            if step.kind == "wait_visible_text":
+            if step.kind in {"wait_visible_text", "wait_for_locator"}:
                 if type(step.poll_interval_ms) is not int or not 25 <= step.poll_interval_ms <= 1_000:
                     raise WorkflowDefinitionError("poll_interval_ms must be between 25 and 1000")
             elif step.poll_interval_ms != 100:
@@ -996,7 +1058,7 @@ def _workflow_to_json(workflow: BrowserWorkflow, *, include_sensitive_text: bool
             item["text"] = step.text
         if step.expected_text is not None:
             item["expected_text"] = step.expected_text
-        if step.kind == "wait_visible_text":
+        if step.kind in {"wait_visible_text", "wait_for_locator"}:
             item["poll_interval_ms"] = step.poll_interval_ms
         if step.url is not None:
             item["url"] = step.url
@@ -1122,6 +1184,18 @@ def _workflow_step_from_json(value: Any) -> WorkflowStep:
             kind=kind,
             expected_text=_require_workflow_json_string(item["expected_text"]),
             timeout_ms=item["timeout_ms"],
+        )
+    if kind == "wait_for_locator":
+        item = _require_workflow_json_fields(
+            value, {"step_id", "kind", "timeout_ms", "poll_interval_ms", "locator"}
+        )
+        locator_data = _require_workflow_json_fields(item["locator"], {"role", "label"})
+        return WorkflowStep.wait_for_locator(
+            _require_workflow_json_string(item["step_id"]),
+            role=_require_workflow_json_string(locator_data["role"]),
+            label=_require_workflow_json_string(locator_data["label"]),
+            timeout_ms=item["timeout_ms"],
+            poll_interval_ms=item["poll_interval_ms"],
         )
     if kind == "navigate":
         item = _require_workflow_json_fields(value, {"step_id", "kind", "url", "timeout_ms"})
@@ -1297,6 +1371,48 @@ class AsyncBrowserWorkflowRunner(BrowserWorkflowRunner):
                     break
                 if self._is_cancelled(cancelled):
                     stop_reason = "cancelled"
+                    break
+                continue
+
+            if step.kind == "wait_for_locator":
+                observed = False
+                while self._remaining(step_deadline) > 0:
+                    if self._is_cancelled(cancelled):
+                        record.state = "cancelled"
+                        stop_reason = "cancelled"
+                        break
+                    try:
+                        snapshot = await self._snapshot(
+                            workflow,
+                            step_deadline,
+                            include_content=False,
+                            cancelled=cancelled,
+                            step_kind=step.kind,
+                        )
+                    except _RunnerStop as stop:
+                        record.state = stop.step_state
+                        stop_reason = stop.reason
+                        break
+                    count = self._match_count(snapshot["items"], step.locator)
+                    record.match_count = count
+                    if count == 1:
+                        record.state = "observed"
+                        last_confirmed = step.step_id
+                        observed = True
+                        break
+                    if count > 1:
+                        record.state = "ambiguous"
+                        stop_reason = "ambiguous"
+                        break
+                    remaining = self._remaining(step_deadline)
+                    if remaining > 0:
+                        await self._sleep(min(step.poll_interval_ms / 1000, remaining))
+                if stop_reason is not None:
+                    break
+                if not observed:
+                    record.state = "condition_timeout"
+                    record.match_count = 0
+                    stop_reason = "condition_timeout"
                     break
                 continue
 
