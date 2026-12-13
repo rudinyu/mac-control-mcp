@@ -695,6 +695,42 @@ class MCPProtocolTests(unittest.TestCase):
         })
         self.assertEqual(non_key_action["code"], "INVALID_ARGS")
 
+    def test_34_computer_use_scroll_modifiers_are_scoped_and_prevalidated(self):
+        self.require_compatible_curtain_owner("computer-use scroll modifier argument validation")
+        tool = {item["name"]: item for item in self.request("tools/list")["result"]["tools"]}["mac_computer_use"]
+        properties = tool["inputSchema"]["properties"]
+        modifiers = properties["modifiers"]
+        self.assertEqual(modifiers["type"], "array")
+        self.assertTrue(modifiers["uniqueItems"])
+        self.assertEqual(modifiers["items"]["enum"], ["cmd", "shift", "alt", "ctrl"])
+        self.assertIn("For scroll", modifiers["description"])
+        self.assertIn("background window-numbered and visible desktop routing", modifiers["description"])
+
+        docs_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs")
+        with open(os.path.join(docs_dir, "USAGE.md"), encoding="utf-8") as usage:
+            english = usage.read()
+        with open(os.path.join(docs_dir, "USAGE.zh-TW.md"), encoding="utf-8") as usage:
+            traditional_chinese = usage.read()
+        self.assertIn("`scroll` also accepts this list", english)
+        self.assertIn("`scroll` 也接受這份清單", traditional_chinese)
+        self.assertIn('"action":"scroll"', english)
+        self.assertIn('"action":"scroll"', traditional_chinese)
+
+        for valid in ([], ["cmd"], ["shift", "alt", "ctrl"]):
+            with self.subTest(valid_scroll_modifiers=valid):
+                error = self.error_details("mac_computer_use", {
+                    "app": "TextEdit", "action": "scroll", "modifiers": valid,
+                })
+                self.assertEqual(error["code"], "STALE_SCREENSHOT",
+                                 "valid modifier lists must pass argument validation before requiring a fresh screenshot")
+
+        for invalid in (["shift", "shift"], ["capslock"], "cmd", ["cmd", 1], None):
+            with self.subTest(invalid_scroll_modifiers=invalid):
+                error = self.error_details("mac_computer_use", {
+                    "app": "TextEdit", "action": "scroll", "modifiers": invalid,
+                })
+                self.assertEqual(error["code"], "INVALID_ARGS")
+
     def test_mac_paste_file_schema_and_offline_argument_guards(self):
         self.require_compatible_curtain_owner("local clipboard file transfer contract")
         listed = {item["name"]: item for item in self.request("tools/list")["result"]["tools"]}

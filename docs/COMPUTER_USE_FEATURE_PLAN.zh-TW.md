@@ -173,7 +173,7 @@
 
 ### 17．帶修飾鍵的點擊、拖曳路徑與限時按住
 
-目前支援快捷鍵、起終點拖曳、帶修飾鍵的截圖綁定左鍵／右鍵點擊與拖曳、經過多個中間路點的拖曳，以及左鍵 click 和鍵盤「修飾鍵＋單鍵或 2–4 普通鍵」的限時按住。接續增量仍可完成其他 modifier 手勢及文字按住；按住操作須在取消、失焦或工作階段結束時釋放代理已按下的鍵或按鈕。[現有視窗與路徑核對](../Sources/MacControl/ComputerUseScreen.swift) · [Claude API 的按住與修飾鍵](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool) · [Cua 拖曳事件](https://cua.ai/docs/cua-driver/reference/mcp-tools/pointer-cursor-and-browser)
+目前支援快捷鍵、起終點拖曳、帶修飾鍵的截圖綁定左鍵／右鍵點擊與拖曳及捲動、經過多個中間路點的拖曳，以及左鍵 click 和鍵盤「修飾鍵＋單鍵或 2–4 普通鍵」的限時按住。`type` 是逐字 Unicode 輸入，使用成對文字事件，不代表可持續按住的實體單鍵；文字按住列為 known issue，需先定義接收端行為，目前維持逐字輸入。按住操作須在取消、失焦或工作階段結束時釋放代理已按下的鍵或按鈕。[現有視窗與路徑核對](../Sources/MacControl/ComputerUseScreen.swift) · [Claude API 的按住與修飾鍵](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool) · [Cua 拖曳事件](https://cua.ai/docs/cua-driver/reference/mcp-tools/pointer-cursor-and-browser)
 
 **驗收**在合成清單核對 Shift 多選的範圍，在畫布核對經過三個標記點的一條連續筆畫。途中取消後，下一次正常點擊不得延續拖曳或 Shift。背景測試另核對實體游標及前景 App。
 
@@ -188,6 +188,8 @@
 **先前的 drag modifier 增量記錄**：為截圖綁定的 `mac_computer_use action=drag` 加入選填 `modifiers`，只接受不重複的 `cmd`、`shift`、`alt`、`ctrl`。省略時沿用原有空旗標事件；提供時，同一 `CGEventFlags` 會套用到 mouse-down、每個路點／終點插值 drag、mouse-up 和取消時的 best-effort mouse-up，背景與可見桌面路徑相同。沒有擴充其他 action 的修飾鍵語意或增加 hold/chord。離線 drag path/flag helper 與 protocol schema tests 已涵蓋。未做 GUI receiver acceptance；沿用已知 Launch Services 阻礙：fixture `--register` 的 `LSRegisterURL` 成功返回，但 `mac_launch_app` 仍因 `NSWorkspace.urlsForApplications(withBundleIdentifier:)` 找不到暫存 bundle 回 `APP_NOT_FOUND`。
 
 **先前的 right-click modifier 增量記錄**：為截圖綁定的 `mac_computer_use action=right_click` 加入選填唯一 `modifiers` 清單，允許 `cmd`、`shift`、`alt`、`ctrl`；同一 `CGEventFlags` 套用於 `rightMouseDown` 與 `rightMouseUp`，省略時維持空旗標。未改其他 action 的 allowlist；`method=sky_click` 仍只支援左鍵 `click`／`double_click`，不支援右鍵。離線 event-plan、protocol schema 和雙語文件檢查已涵蓋；未做 GUI receiver acceptance，沿用已知 Launch Services 原因：fixture 的 `LSRegisterURL` 成功返回，但 `mac_launch_app` 因 `NSWorkspace.urlsForApplications(withBundleIdentifier:)` 找不到暫存 bundle 回 `APP_NOT_FOUND`。當時第 17 項仍未完成其他 modifier 手勢、按住相關擴充及 GUI receiver acceptance。
+
+**本次 scroll modifier 增量**：`mac_computer_use action=scroll` 可選不重複的 `cmd`、`shift`、`alt`、`ctrl`；相同 `CGEventFlags` 套用到背景視窗編號路徑與可見桌面的單一 scroll event，省略時仍為空旗標。未知、重複或錯型參數在 screenshot token 檢查及事件建立前拒絕，其他 action allowlist 不變。已加入離線路由／旗標 helper tests 和 protocol schema／argument checks；未做 GUI receiver acceptance，沿用已知 Launch Services fixture `APP_NOT_FOUND` 阻礙。
 
 **先前的 modifier＋單一 key 按住增量記錄**：`hold_ms` 可搭配唯一 `modifiers` 清單與一個普通按鍵；modifier 依序按下、普通鍵按下，之後反向放開，取消或安全檢查失敗時 best-effort 釋放已按下輸入。這是多普通鍵增量前的範圍記錄；當時仍不支援多鍵 chord。
 
