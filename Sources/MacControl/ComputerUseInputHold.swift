@@ -238,7 +238,7 @@ enum ComputerUseKeyboardReadiness {
 
     static func next(after action: String, current: Bool, keyNames: [String] = []) -> Bool {
         switch action {
-        case "click", "double_click":
+        case "click", "double_click", "triple_click":
             return true
         case "right_click", "middle_click", "drag":
             return false

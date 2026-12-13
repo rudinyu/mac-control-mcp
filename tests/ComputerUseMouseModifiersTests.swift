@@ -45,6 +45,20 @@ struct ComputerUseMouseModifiersTests {
         precondition(unmodifiedMiddleClick.allSatisfy { $0.modifierFlags == [] },
                      "omitted middle-click modifiers must preserve empty event flags")
 
+        let tripleClickPlan = ComputerUseMouseModifiers.tripleClickEventPlan(modifierFlags: combined!)
+        precondition(tripleClickPlan.map(\.type) == [
+            .leftMouseDown, .leftMouseUp,
+            .leftMouseDown, .leftMouseUp,
+            .leftMouseDown, .leftMouseUp,
+        ], "triple click must preserve three ordered left-button down/up pairs")
+        precondition(tripleClickPlan.map(\.clickCount) == [1, 1, 2, 2, 3, 3],
+                     "triple click pairs must carry click states one, two, and three")
+        precondition(tripleClickPlan.allSatisfy { $0.modifierFlags == combined },
+                     "all three triple-click pairs must carry the same modifiers")
+        let unmodifiedTripleClick = ComputerUseMouseModifiers.tripleClickEventPlan(modifierFlags: [])
+        precondition(unmodifiedTripleClick.allSatisfy { $0.modifierFlags == [] },
+                     "omitted triple-click modifiers must preserve empty event flags")
+
         let backgroundScroll = ComputerUseMouseModifiers.scrollEventPlan(
             background: true, modifiers: ["cmd", "shift", "alt", "ctrl"]
         )

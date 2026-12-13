@@ -3,6 +3,13 @@ import CoreGraphics
 struct ComputerUseMouseEventPlan: Equatable {
     let type: CGEventType
     let modifierFlags: CGEventFlags
+    let clickCount: Int64
+
+    init(type: CGEventType, modifierFlags: CGEventFlags, clickCount: Int64 = 1) {
+        self.type = type
+        self.modifierFlags = modifierFlags
+        self.clickCount = clickCount
+    }
 }
 
 enum ComputerUseScrollEventRoute: Equatable {
@@ -48,6 +55,16 @@ enum ComputerUseMouseModifiers {
             ComputerUseMouseEventPlan(type: .otherMouseDown, modifierFlags: modifierFlags),
             ComputerUseMouseEventPlan(type: .otherMouseUp, modifierFlags: modifierFlags),
         ]
+    }
+
+    static func tripleClickEventPlan(modifierFlags: CGEventFlags) -> [ComputerUseMouseEventPlan] {
+        (1...3).flatMap { clickCount in
+            let clickState = Int64(clickCount)
+            return [
+                ComputerUseMouseEventPlan(type: .leftMouseDown, modifierFlags: modifierFlags, clickCount: clickState),
+                ComputerUseMouseEventPlan(type: .leftMouseUp, modifierFlags: modifierFlags, clickCount: clickState),
+            ]
+        }
     }
 
     static func scrollEventPlan(background: Bool, modifiers: [String]) -> ComputerUseScrollEventPlan? {

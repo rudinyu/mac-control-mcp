@@ -504,7 +504,7 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertEqual(schema["required"], ["app", "action"])
         self.assertFalse(schema["additionalProperties"])
         self.assertEqual(properties["action"]["enum"],
-                         ["screenshot", "wait_region", "click", "double_click", "right_click", "middle_click", "move", "drag", "scroll", "type", "key"])
+                         ["screenshot", "wait_region", "click", "double_click", "triple_click", "right_click", "middle_click", "move", "drag", "scroll", "type", "key"])
         self.assertEqual(properties["app"]["type"], "string")
         self.assertEqual(properties["pid"]["type"], "integer")
         self.assertEqual(properties["pid"]["minimum"], 1)
@@ -644,6 +644,7 @@ class MCPProtocolTests(unittest.TestCase):
             {"app": "TextEdit", "action": "click", "method": "mouse"},
             {"app": "TextEdit", "action": "right_click", "method": "sky_click"},
             {"app": "TextEdit", "action": "middle_click", "method": "sky_click"},
+            {"app": "TextEdit", "action": "triple_click", "method": "sky_click"},
             {"app": "TextEdit", "action": "click", "method": "sky_click", "background": False},
         ]:
             with self.subTest(arguments=arguments):
@@ -697,7 +698,7 @@ class MCPProtocolTests(unittest.TestCase):
                 })
                 self.assertEqual(error["code"], "INVALID_ARGS")
 
-        for action in ("screenshot", "wait_region", "double_click", "right_click", "middle_click", "move",
+        for action in ("screenshot", "wait_region", "double_click", "triple_click", "right_click", "middle_click", "move",
                        "drag", "scroll", "type"):
             arguments = {"app": "TextEdit", "action": action, "hold_ms": 10}
             if action == "wait_region":
@@ -787,7 +788,7 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertTrue(modifiers["uniqueItems"])
         self.assertEqual(modifiers["items"]["enum"], ["cmd", "shift", "alt", "ctrl"])
         description = modifiers["description"]
-        self.assertIn("For click, double_click, right_click, or middle_click", description)
+        self.assertIn("For click, double_click, triple_click, right_click, or middle_click", description)
         self.assertIn("mouse down and mouse up", description)
         self.assertIn("only supports click or double_click", description)
         self.assertNotIn("right_click", properties["method"]["description"])

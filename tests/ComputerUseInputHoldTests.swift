@@ -167,6 +167,8 @@ struct ComputerUseInputHoldTests {
         precondition(ComputerUseKeyboardReadiness.next(after: "click", current: false)
                      && !ComputerUseKeyboardReadiness.next(after: "drag", current: true),
                      "click establishes readiness while a drag clears it")
+        precondition(ComputerUseKeyboardReadiness.next(after: "triple_click", current: false),
+                     "triple click establishes keyboard readiness like a left click")
         let allModifierFlags = [commandFlag, shiftFlag,
                                 CGEventFlags.maskAlternate.rawValue,
                                 CGEventFlags.maskControl.rawValue]

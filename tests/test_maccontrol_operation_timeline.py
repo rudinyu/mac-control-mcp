@@ -89,7 +89,7 @@ class OperationTimelineTests(unittest.TestCase):
     def test_visual_computer_use_events_have_fixed_path_and_action_enums(self) -> None:
         timeline = OperationTimeline()
         actions = (
-            "screenshot", "click", "double_click", "right_click", "middle_click",
+            "screenshot", "click", "double_click", "triple_click", "right_click", "middle_click",
             "drag", "move", "scroll", "type", "key",
         )
         for index, action in enumerate(actions):
