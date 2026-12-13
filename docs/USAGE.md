@@ -389,6 +389,8 @@ To perform a separate Accessibility action, pass `target_ref` to `mac_ax_action`
 {"app": "com.apple.TextEdit", "path": ["File", "Export", "PDF…"], "open_submenus": true}
 ```
 
+The synthetic local menu fixture is opt-in; default CI does not launch a desktop app. After compiling `MenuPathAXIntegration`, run `MACCONTROL_RUN_MENU_PATH_AX_INTEGRATION=1 python3 -B tests/test_menu_path_ax_integration.py .build/menu-path-ax-integration`. When a sibling `mac-control-mcp` binary is present, the fixture also calls read-only `mac_menu_resolve` against its synthetic menu app and checks the exact PID and `File → Export` path without pressing the item. The server process and fixture runner have separate Accessibility trust checks. In MCP mode, the server must pass its Accessibility, unlocked-screen, and Screen Curtain preflight before any synthetic child starts; the fixture runner also needs trust for its direct AX checks, but server trust alone is sufficient for the MCP path. If the server is absent, the legacy direct resolver path instead requires trust in the fixture runner. The runner never prompts for or changes permissions. The fixture checks that the frontmost app remains unchanged and always reaps its child and server.
+
 ### `mac_find`
 
 | Parameter | Type | Notes |

@@ -396,7 +396,7 @@ App 停止回應時（例如忙碌或當掉），讀取會在那裡停止，不�
 MACCONTROL_RUN_MENU_PATH_AX_INTEGRATION=1 python3 -B tests/test_menu_path_ax_integration.py .build/menu-path-ax-integration
 ```
 
-fixture binary 必須已具備自己的 Accessibility trust（`AXIsProcessTrusted()` 為 true）。未授權時 runner 會報告 SKIP；不會跳出權限提示或修改任何設定。fixture 只啟動無視窗的合成 AppKit child，並驗證前景 App 未變。
+fixture binary 和同目錄的 `mac-control-mcp` server 是兩個獨立程序，各自需要 Accessibility trust。MCP 模式下，server 必須先通過 `mac_status` 的 Accessibility、解鎖和 Screen Curtain `off` preflight，否則會在啟動合成 AppKit child 前 SKIP；fixture runner 也必須有 trust 才會執行它自己的直接 AX resolver checks，但 server trust 足以單獨執行 MCP 路徑。server 通過 preflight 後，fixture 會以唯讀 MCP `mac_menu_resolve` 查詢無視窗合成 child 的 `File → Export` 路徑，核對精確 PID、角色與完整路徑，並確認沒有按下項目。若同目錄找不到 server，則沿用舊的直接 resolver 測試路徑，該路徑要求 fixture runner 自己有 trust。鎖定桌面或 Screen Curtain 非 `off` 也會在啟動 child 前 SKIP。runner 不會跳出權限提示或修改任何設定；前景 App 必須維持不變，並會回收 fixture child 和 server。
 
 已知限制：目前 host 在 fixture 主程序已退出而只剩子程序時，可能拒絕查詢或傳送訊號到該孤立 process group。runner 會回報 `cleanup unverified`，不會宣稱子程序已清理；測試子程序會在約 0.3 秒後自行退出。主程序仍存活時的逾時清理測試已通過。
 

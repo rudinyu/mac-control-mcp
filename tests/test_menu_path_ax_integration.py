@@ -14,6 +14,9 @@ RUN_ENVIRONMENT_VARIABLE = "MACCONTROL_RUN_MENU_PATH_AX_INTEGRATION"
 PREFLIGHT_FAILURE = (
     "Accessibility permission is not available; no permission prompt or setting change was requested."
 )
+DESKTOP_PREFLIGHT_FAILURE = (
+    "The local desktop is locked or the Screen Curtain is not off; no fixture child or menu action was started."
+)
 FIXTURE_TIMEOUT_SECONDS = 60
 TERMINATION_GRACE_SECONDS = 3
 
@@ -75,9 +78,12 @@ def _stop_fixture_group(process: subprocess.Popen[str]) -> str:
     return output or ""
 
 
-def _run_fixture(binary_path: Path) -> tuple[int, str]:
+def _run_fixture(binary_path: Path, server_binary_path: Path | None = None) -> tuple[int, str]:
+    command = [str(binary_path)]
+    if server_binary_path is not None:
+        command.extend(["--mac-control-server", str(server_binary_path)])
     process = subprocess.Popen(
-        [str(binary_path)],
+        command,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -119,8 +125,12 @@ def _run_fixture(binary_path: Path) -> tuple[int, str]:
                 )
 
 
-def _is_known_accessibility_preflight_failure(output: str) -> bool:
-    return any(line.rstrip().endswith(PREFLIGHT_FAILURE) for line in output.splitlines())
+def _is_known_safe_preflight_skip(output: str) -> bool:
+    return any(
+        line.rstrip().endswith(message)
+        for line in output.splitlines()
+        for message in (PREFLIGHT_FAILURE, DESKTOP_PREFLIGHT_FAILURE)
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -142,7 +152,13 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     try:
-        exit_code, output = _run_fixture(binary_path)
+        sibling_server = binary_path.with_name("mac-control-mcp")
+        server_binary_path = (
+            sibling_server
+            if sibling_server.is_file() and os.access(sibling_server, os.X_OK)
+            else None
+        )
+        exit_code, output = _run_fixture(binary_path, server_binary_path)
     except TimeoutError as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
         return 1
@@ -153,14 +169,23 @@ def main(argv: list[str] | None = None) -> int:
     if exit_code == 0:
         if output:
             print(output, end="" if output.endswith("\n") else "\n")
+        if any(line.startswith("MCP E2E skipped:") for line in output.splitlines()):
+            print("PASS: direct synthetic AX checks completed; the MCP E2E portion was skipped.")
+            return 0
+        if any(line.startswith("Direct AX resolver checks skipped:") for line in output.splitlines()):
+            print("PASS: the synthetic MCP integration completed; direct AX resolver checks were skipped by preflight.")
+            return 0
         print("PASS: MenuPathAXIntegration completed without changing the frontmost app.")
         return 0
 
-    if _is_known_accessibility_preflight_failure(output):
-        print(
-            "SKIP: the fixture's process-level Accessibility preflight is unavailable; "
-            "no permission prompt or setting change was requested."
-        )
+    if _is_known_safe_preflight_skip(output):
+        if any(line.rstrip().endswith(DESKTOP_PREFLIGHT_FAILURE) for line in output.splitlines()):
+            print("SKIP: the desktop state is not safe for the local fixture; no child was started or settings changed.")
+        else:
+            print(
+                "SKIP: the fixture's process-level Accessibility preflight is unavailable; "
+                "no permission prompt or setting change was requested."
+            )
         return 0
 
     print(f"FAIL: MenuPathAXIntegration exited with status {exit_code}.", file=sys.stderr)

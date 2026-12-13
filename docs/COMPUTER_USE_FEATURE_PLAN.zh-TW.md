@@ -147,6 +147,8 @@
 
 **已知 runner 限制：**目前 host 在 fixture leader 已退出、只剩 orphaned 子程序時，會拒絕查詢或傳送訊號到該 process group。runner 會 fail closed 並回報 `cleanup unverified`，不會宣稱子程序已清理；對應測試改用約 0.3 秒後自行退出並寫入結束標記的合成子程序。leader 仍存活時的逾時清理路徑已通過本機測試。
 
+**本次 local fixture 增量：**opt-in runner 可在同目錄找到 `mac-control-mcp` 時，啟動該 server 並對無視窗合成 AppKit 選單呼叫一次唯讀 `mac_menu_resolve`，核對 fixture PID、`File → Export` 的完整 component/role 路徑、refs 與不執行 AXPress 的回應欄位。server 的 Accessibility、解鎖和 Screen Curtain preflight 必須通過，否則在啟動 fixture child 前 SKIP；fixture runner 另需自己的 process-level Accessibility trust 才會執行直接 AX resolver checks，但 server trust 足以單獨執行 MCP E2E。子程序、server 都有清理驗證，default CI 仍不啟動桌面。本機已以 Xcode toolchain 編譯 fixture，並執行一次明確 opt-in runner；同目錄使用既有 `.build/mac-control-mcp`，server `mac_status` 回報桌面狀態不適合執行 fixture（鎖定或 Screen Curtain 非 `off`），因此在啟動 child 前 SKIP，沒有提示或修改設定。這次只加合成 fixture 的 E2E 覆蓋，不改產品程式或版本；實際 MCP menu resolve 仍待通過安全 preflight 的 macOS 測試環境驗收。
+
 若某次 AXPress 已開始但後續解析或身分檢查失敗，回報 `OUTCOME_UNKNOWN`，不可直接重送。先觀察目前 UI；若 AX 路徑不可讀或狀態已改變，使用新截圖及 `mac_computer_use` 的視覺滑鼠／鍵盤路徑重新定位，不沿用舊 ref 或座標，也不把 AXPress attempt 當成成功。視覺路徑仍需依其自身的新截圖與安全條件執行。
 
 **驗收**用兩層同名選單、兩個同時開啟的面板及已存在的同名檔案測試。核對選到的完整路徑、正確面板和實際產生的測試檔。取消、出現覆寫提示或新檔沒有寫入時，分別回報其結果。
