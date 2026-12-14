@@ -548,6 +548,145 @@ private enum AppAccessPolicyEnforcementTests {
                     action: "click", background: true, dispatchCount: &unavailableDispatches) &&
                 unavailableDispatches == 0)
 
+        let browserBundles = [
+            ("chrome", "com.google.Chrome"),
+            ("firefox", "org.mozilla.firefox"),
+            ("safari", "com.apple.Safari")
+        ]
+        check("browser kind maps only to its exact known bundle identifier",
+              browserBundles.allSatisfy {
+                  AppAccessPolicyEnforcement.browserBundleIdentifier(for: $0.0) == $0.1
+              } &&
+                AppAccessPolicyEnforcement.browserBundleIdentifier(for: "Google Chrome") == nil &&
+                AppAccessPolicyEnforcement.browserBundleIdentifier(for: "Chrome") == nil &&
+                AppAccessPolicyEnforcement.browserBundleIdentifier(for: "com.google.Chrome") == nil)
+        check("browser route mapping separates observation and background input grants",
+              AppAccessPolicyEnforcement.requiredBrowserOperations(tool: "mac_browser_tabs") == [.observation] &&
+                AppAccessPolicyEnforcement.requiredBrowserOperations(tool: "mac_browser_snapshot") == [.observation] &&
+                AppAccessPolicyEnforcement.requiredBrowserOperations(tool: "mac_browser_download_status") == [.observation] &&
+                AppAccessPolicyEnforcement.requiredBrowserOperations(tool: "mac_browser_action") == [.observation, .backgroundInput] &&
+                AppAccessPolicyEnforcement.requiredBrowserOperations(tool: "mac_browser_navigate") == [.backgroundInput] &&
+                AppAccessPolicyEnforcement.requiredBrowserOperations(tool: "mac_browser_download") == [.backgroundInput] &&
+                AppAccessPolicyEnforcement.requiredBrowserOperations(tool: "mac_browser_unknown") == nil)
+
+        let browserPolicy = try AppAccessPolicy(grantsByBundleIdentifier: [
+            "com.google.Chrome": AppAccessPolicyGrants(
+                observation: true, backgroundInput: true, foregroundInput: false),
+            "org.mozilla.firefox": AppAccessPolicyGrants(
+                observation: true, backgroundInput: true, foregroundInput: false),
+            "com.apple.Safari": AppAccessPolicyGrants(
+                observation: true, backgroundInput: true, foregroundInput: false)
+        ])
+        let browserManaged = AppAccessPolicyStoreState.managed(browserPolicy)
+        let browserRoutes = ["mac_browser_tabs", "mac_browser_snapshot", "mac_browser_action",
+                             "mac_browser_navigate", "mac_browser_download", "mac_browser_download_status"]
+        let liveChrome = BrowserProcessIdentityResolution.identified(
+            bundleIdentifier: "com.google.Chrome", isRunning: true)
+        var browserDispatches = 0
+        var allBrowserRoutesDispatched = true
+        for route in browserRoutes {
+            let result = AppAccessPolicyEnforcement.dispatchBrowserRequestIfAllowed(
+                state: browserManaged, browserKind: "chrome", tool: route,
+                processIdentity: liveChrome, dispatch: {
+                    browserDispatches += 1
+                    return "dispatched"
+                })
+            allBrowserRoutesDispatched = allBrowserRoutesDispatched && result == "dispatched"
+        }
+        check("managed policy dispatches every allowed browser route after its pre-bridge gate",
+              allBrowserRoutesDispatched && browserDispatches == browserRoutes.count)
+
+        let deniedBrowserIdentities: [BrowserProcessIdentityResolution?] = [
+            .missing, .unavailable, .ambiguous,
+            .identified(bundleIdentifier: "com.google.Chrome", isRunning: false),
+            .identified(bundleIdentifier: "org.mozilla.firefox", isRunning: true)
+        ]
+        var identityDenialDispatches = 0
+        var allIdentityDenialsPrecededDispatch = true
+        for identity in deniedBrowserIdentities {
+            let result = AppAccessPolicyEnforcement.dispatchBrowserRequestIfAllowed(
+                state: browserManaged, browserKind: "chrome", tool: "mac_browser_tabs",
+                processIdentity: identity, dispatch: {
+                    identityDenialDispatches += 1
+                    return "dispatched"
+                })
+            allIdentityDenialsPrecededDispatch = allIdentityDenialsPrecededDispatch && result == nil
+        }
+        check("missing, unavailable, ambiguous, inactive, and mismatched browser identities deny before bridge dispatch",
+              allIdentityDenialsPrecededDispatch && identityDenialDispatches == 0)
+
+        let missingBrowserGrant = AppAccessPolicyStoreState.managed(
+            try AppAccessPolicy(grantsByBundleIdentifier: [:]))
+        var missingGrantDispatches = 0
+        let missingGrantResult = AppAccessPolicyEnforcement.dispatchBrowserRequestIfAllowed(
+            state: missingBrowserGrant, browserKind: "chrome", tool: "mac_browser_tabs",
+            processIdentity: liveChrome, dispatch: {
+                missingGrantDispatches += 1
+                return "dispatched"
+            })
+        var unavailableGrantDispatches = 0
+        let unavailableGrantResult = AppAccessPolicyEnforcement.dispatchBrowserRequestIfAllowed(
+            state: .unavailable, browserKind: "chrome", tool: "mac_browser_tabs",
+            processIdentity: liveChrome, dispatch: {
+                unavailableGrantDispatches += 1
+                return "dispatched"
+            })
+        check("missing and unavailable browser grants deny before bridge dispatch",
+              missingGrantResult == nil && missingGrantDispatches == 0 &&
+                unavailableGrantResult == nil && unavailableGrantDispatches == 0)
+
+        let observationOnlyBrowserPolicy = AppAccessPolicyStoreState.managed(
+            try AppAccessPolicy(grantsByBundleIdentifier: [
+                "com.google.Chrome": AppAccessPolicyGrants(
+                    observation: true, backgroundInput: false, foregroundInput: false)
+            ]))
+        var routeDenialDispatches = 0
+        let observationAllowed = AppAccessPolicyEnforcement.dispatchBrowserRequestIfAllowed(
+            state: observationOnlyBrowserPolicy, browserKind: "chrome", tool: "mac_browser_tabs",
+            processIdentity: liveChrome, dispatch: {
+                routeDenialDispatches += 1
+                return true
+            })
+        let inputDenied = AppAccessPolicyEnforcement.dispatchBrowserRequestIfAllowed(
+            state: observationOnlyBrowserPolicy, browserKind: "chrome", tool: "mac_browser_action",
+            processIdentity: liveChrome, dispatch: {
+                routeDenialDispatches += 1
+                return true
+            })
+        check("observation-only browser grant allows reads and denies action before dispatch",
+              observationAllowed == true && inputDenied == nil && routeDenialDispatches == 1)
+
+        let inputOnlyBrowserPolicy = AppAccessPolicyStoreState.managed(
+            try AppAccessPolicy(grantsByBundleIdentifier: [
+                "com.google.Chrome": AppAccessPolicyGrants(
+                    observation: false, backgroundInput: true, foregroundInput: false)
+            ]))
+        let navigationAllowed = AppAccessPolicyEnforcement.dispatchBrowserRequestIfAllowed(
+            state: inputOnlyBrowserPolicy, browserKind: "chrome", tool: "mac_browser_navigate",
+            processIdentity: liveChrome, dispatch: { true })
+        let snapshotDenied = AppAccessPolicyEnforcement.dispatchBrowserRequestIfAllowed(
+            state: inputOnlyBrowserPolicy, browserKind: "chrome", tool: "mac_browser_snapshot",
+            processIdentity: liveChrome, dispatch: { true })
+        let actionDenied = AppAccessPolicyEnforcement.dispatchBrowserRequestIfAllowed(
+            state: inputOnlyBrowserPolicy, browserKind: "chrome", tool: "mac_browser_action",
+            processIdentity: liveChrome, dispatch: { true })
+        check("background-only browser grant permits navigation but denies observation and snapshot-based action",
+              navigationAllowed == true && snapshotDenied == nil && actionDenied == nil)
+
+        var legacyBrowserDispatches = 0
+        var legacyBrowserRoutesDispatched = true
+        for route in browserRoutes {
+            let result = AppAccessPolicyEnforcement.dispatchBrowserRequestIfAllowed(
+                state: .legacy, browserKind: "chrome", tool: route,
+                processIdentity: .ambiguous, dispatch: {
+                    legacyBrowserDispatches += 1
+                    return "dispatched"
+                })
+            legacyBrowserRoutesDispatched = legacyBrowserRoutesDispatched && result == "dispatched"
+        }
+        check("legacy mode preserves browser dispatch without requiring process identity lookup",
+              legacyBrowserRoutesDispatched && legacyBrowserDispatches == browserRoutes.count)
+
         if failures > 0 {
             fputs("\(failures) app access policy enforcement checks failed\n", stderr)
             exit(1)
