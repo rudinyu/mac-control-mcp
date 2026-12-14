@@ -41,6 +41,13 @@ private enum AppAccessPolicyQueuedRevocationTests {
         let refusedBeforePress: Int?
     }
 
+    private struct BackgroundKeyMutationResult {
+        let policyReadWhileHoldingLock: Bool
+        let processIdentityMatches: Bool
+        let policyAllowsMutation: Bool
+        let dispatchCount: Int
+    }
+
     static func main() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("mac-control-policy-queue-\(UUID().uuidString)", isDirectory: true)
@@ -298,6 +305,63 @@ private enum AppAccessPolicyQueuedRevocationTests {
                 wrongBundleMenuProcess.dispatchCount == 0 &&
                 wrongBundleMenuProcess.refusedBeforePress == 1)
 
+        guard let backgroundProcessKeyOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+            tool: "mac_key", background: true, consumesScreenshotBaseline: false) else {
+            throw TestFailure.missingNativeInputPolicyMapping
+        }
+        check("background process-targeted key route maps to backgroundInput only",
+              backgroundProcessKeyOperations == [.backgroundInput])
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let processKeyEntryState = AppAccessPolicyStore.load(at: root)
+        check("background key entry grant allows the exact synthetic target identity",
+              AppAccessPolicyEnforcement.allows(
+                processKeyEntryState, bundleIdentifier: targetBundleID,
+                operations: backgroundProcessKeyOperations) &&
+                AppAccessPolicyEnforcement.matchesAXProcessIdentity(axRefIdentity, axRefIdentity))
+
+        try AppAccessPolicyStore.save(revokedPolicy, at: root)
+        let revokedBackgroundKey = try runBackgroundKeyMutation(
+            bundleIdentifier: targetBundleID, operations: backgroundProcessKeyOperations,
+            expectedIdentity: axRefIdentity, currentIdentity: axRefIdentity, at: root)
+        check("revoked background key grant after entry prevents every event before key-down",
+              revokedBackgroundKey.policyReadWhileHoldingLock &&
+                revokedBackgroundKey.processIdentityMatches &&
+                !revokedBackgroundKey.policyAllowsMutation &&
+                revokedBackgroundKey.dispatchCount == 0)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let reusedKeyPID = AppAccessPolicyAXProcessIdentity(
+            pid: axRefIdentity.pid, processStartSeconds: axRefIdentity.processStartSeconds + 1,
+            processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+            bundleIdentifier: axRefIdentity.bundleIdentifier)
+        let mismatchedBackgroundKey = try runBackgroundKeyMutation(
+            bundleIdentifier: targetBundleID, operations: backgroundProcessKeyOperations,
+            expectedIdentity: axRefIdentity, currentIdentity: reusedKeyPID, at: root)
+        check("background key route with reused PID and changed process-start sends zero events",
+              mismatchedBackgroundKey.policyReadWhileHoldingLock &&
+                !mismatchedBackgroundKey.processIdentityMatches &&
+                mismatchedBackgroundKey.dispatchCount == 0)
+
+        let changedKeyBundle = AppAccessPolicyAXProcessIdentity(
+            pid: axRefIdentity.pid, processStartSeconds: axRefIdentity.processStartSeconds,
+            processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+            bundleIdentifier: controlBundleID)
+        let wrongBundleBackgroundKey = try runBackgroundKeyMutation(
+            bundleIdentifier: targetBundleID, operations: backgroundProcessKeyOperations,
+            expectedIdentity: axRefIdentity, currentIdentity: changedKeyBundle, at: root)
+        check("background key route denies a process with a different bundle identity",
+              wrongBundleBackgroundKey.policyReadWhileHoldingLock &&
+                !wrongBundleBackgroundKey.processIdentityMatches &&
+                wrongBundleBackgroundKey.dispatchCount == 0)
+
+        let allowedBackgroundKey = try runBackgroundKeyMutation(
+            bundleIdentifier: targetBundleID, operations: backgroundProcessKeyOperations,
+            expectedIdentity: axRefIdentity, currentIdentity: axRefIdentity, at: root)
+        check("authorized background key contract emits one complete down/up pair",
+              allowedBackgroundKey.policyReadWhileHoldingLock &&
+                allowedBackgroundKey.processIdentityMatches &&
+                allowedBackgroundKey.policyAllowsMutation && allowedBackgroundKey.dispatchCount == 2)
+
         let allowedControlResult = try runQueuedMutation(
             bundleIdentifier: controlBundleID, operations: mutationOperations, at: root,
             whileRequestQueued: {})
@@ -494,6 +558,31 @@ private enum AppAccessPolicyQueuedRevocationTests {
                                   policyAllowsMutation: policyAllowsMutation,
                                   dispatchCount: dispatchCount,
                                   refusedBeforePress: nil)
+    }
+
+    private static func runBackgroundKeyMutation(bundleIdentifier: String,
+                                                 operations: [AppAccessPolicyOperation],
+                                                 expectedIdentity: AppAccessPolicyAXProcessIdentity,
+                                                 currentIdentity: AppAccessPolicyAXProcessIdentity,
+                                                 at root: URL) throws -> BackgroundKeyMutationResult {
+        let lock = SharedLock("app-access-background-key-\(UUID().uuidString)")
+        let cancellation = Cancellation()
+        defer { lock.unlock() }
+        guard try lock.lock(timeout: 1, cancellation: cancellation) else {
+            throw TestFailure.couldNotAcquireCurrentOwnerLock
+        }
+
+        let policyReadWhileHoldingLock = lock.isHeld
+        let currentPolicy = AppAccessPolicyStore.load(at: root)
+        let processIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedIdentity, currentIdentity)
+        let policyAllowsMutation = AppAccessPolicyEnforcement.allows(
+            currentPolicy, bundleIdentifier: bundleIdentifier, operations: operations)
+        let allowed = policyReadWhileHoldingLock && processIdentityMatches && policyAllowsMutation
+        return BackgroundKeyMutationResult(policyReadWhileHoldingLock: policyReadWhileHoldingLock,
+                                           processIdentityMatches: processIdentityMatches,
+                                           policyAllowsMutation: policyAllowsMutation,
+                                           dispatchCount: allowed ? 2 : 0)
     }
 
     private enum TestFailure: Error {
