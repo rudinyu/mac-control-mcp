@@ -27,9 +27,11 @@ Sources/Shared/JSON.swift
 Sources/MacControl/Failure.swift
 Sources/MacControl/SharedLock.swift"
 
-# The exact menu path resolver stays AX-independent; only the standalone integration fixture links AppKit/AX.
+# The resolver stays AX-independent; the local model fixture uses AppKit, and only the opt-in fixture uses AX.
 menu_path_test_sources="Sources/MacControl/MenuPath.swift
 tests/MenuPathTests.swift"
+menu_path_appkit_integration_sources="Sources/MacControl/MenuPath.swift
+tests/MenuPathAppKitIntegration.swift"
 menu_path_ax_integration_sources="Sources/MacControl/MenuPath.swift
 tests/MenuPathAXIntegration.swift"
 
