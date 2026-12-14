@@ -298,6 +298,35 @@ enum AppAccessPolicyEnforcement {
             return nil
         }
     }
+
+    /// Returns the grants required by a native input route. Screenshot-bound background routes
+    /// need both an observation grant and background input; AX/process-targeted background routes
+    /// need only background input. Foreground routes need foreground input; screenshot-bound
+    /// foreground mouse also needs observation.
+    static func requiredNativeInputOperations(tool: String,
+                                              background: Bool,
+                                              consumesScreenshotBaseline: Bool) -> [AppAccessPolicyOperation]? {
+        switch tool {
+        case "mac_mouse":
+            if background {
+                return consumesScreenshotBaseline ? [.observation, .backgroundInput] : nil
+            }
+            return consumesScreenshotBaseline ? [.observation, .foregroundInput] : [.foregroundInput]
+        case "mac_scroll":
+            guard !background, !consumesScreenshotBaseline else { return nil }
+            return [.foregroundInput]
+        case "mac_type_text", "mac_key":
+            if background {
+                return consumesScreenshotBaseline ? [.observation, .backgroundInput] : [.backgroundInput]
+            }
+            return [.foregroundInput]
+        case "mac_paste_file", "mac_paste_clipboard":
+            guard background, consumesScreenshotBaseline else { return nil }
+            return [.observation, .backgroundInput]
+        default:
+            return nil
+        }
+    }
 }
 
 enum AppAccessPolicyStore {
