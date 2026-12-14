@@ -120,7 +120,9 @@ restored_definition = BrowserWorkflow.from_json(definition_json, tab_id=current_
 
 `WorkflowStep.wait_for_text(..., present=True)` 預設沿用既有語意：唯讀掃描看到預期文字就以 `state="observed"` 完成，否則繼續輪詢。指定 `present=False` 時，看到文字會繼續輪詢；只有一輪完整、有效、身分相符且（需要時）已走完 cursor 分頁的掃描確認文字不存在，才以 `state="observed"` 完成。逾時、取消、頁數上限、截斷／錯誤內容、格式錯誤／重複／過期 cursor、MCP error 或 transport error 都會停止，不能被當作文字不存在。`StepEvidence.observed` 保留最近一次有效的 presence observation：只要經驗證的內容頁找到文字就記 `true`；只有完整掃完必要 cursor 頁且沒有找到文字才記 `false`；失敗或不完整掃描不會把它改成 false。成功等待消失時為 `false`，若 timeout 時文字仍在則為 `true`。JSON schema v1 的 `present` 僅適用 `wait_for_text` 和 `wait_for_locator`；舊定義缺少欄位時都按 `true` 載入，匯出省略 `true`、只在 `false` 時序列化，其他 step kind 不接受此欄且值必須是 exact bool。`readback_text` 仍是一次性讀回驗證，不接受 `present`。文字只在 runner 記憶體內比對；頁面文字和 cursor 都不會寫入結果或 timeline。欄位值不會由 `mac_browser_snapshot` 提供，因此讀回只能確認可見正文中的預期文字，不能讀取或聲稱驗證輸入欄位的值。
 
-`WorkflowStep.wait_for_snapshot_change(step_id, timeout_ms=..., poll_interval_ms=...)` 以唯讀 snapshot 比較同一 browser/tab 的完整 DOM control list。第一份有效 snapshot 是 baseline；比較時只在記憶體內使用控制項的 `role`、`text`、`tag`、`type`、`disabled`、`checked`，每次更新的 `ref` 不參與比較。新狀態必須連續兩次相同才以 `state="observed"` 完成；若變化後回到 baseline，立即以固定 `state_cycle` 停止。最多觀察 64 次；未穩定、逾時或達上限會停止，不派送 mutation。截斷、身份不符、結構欄位錯誤、transport error 或取消也 fail closed。後續 action 仍獨立取得新 snapshot 和 ref。除既有 step ID 外，此 step 的輸出只含固定狀態、`observed` 布林值和 `observation_count`；count 僅計有效完整 snapshot，起始為 0。snapshot 本文、ref、hash、URL 與 tab ID 不進 result 或 timeline。JSON schema v1 嚴格接受此 kind 的 timeout 和 poll interval 欄位；輪詢範圍仍為 25–1000 毫秒。
+`WorkflowStep.wait_for_snapshot_change(step_id, timeout_ms=..., poll_interval_ms=..., include_diff=False)` 以唯讀 snapshot 比較同一 browser/tab 的完整 DOM control list。第一份有效 snapshot 是 baseline；比較時只在記憶體內使用控制項的 `role`、`text`、`tag`、`type`、`disabled`、`checked`，每次更新的 `ref` 不參與比較。新狀態必須連續兩次相同才以 `state="observed"` 完成；若變化後回到 baseline，立即以固定 `state_cycle` 停止。最多觀察 64 次；未穩定、逾時或達上限會停止，不派送 mutation。截斷、身份不符、結構欄位錯誤、transport error 或取消也 fail closed。後續 action 仍獨立取得新 snapshot 和 ref。預設輸出只含固定狀態、`observed` 布林值和 `observation_count`；count 僅計有效完整 snapshot，起始為 0。呼叫端設 `include_diff=True` 後，只有變更狀態穩定、兩份快照通過本機 diff helper 驗證且確有 added／removed 控制項時，result 才額外含 `snapshot_diff`，其清單只列安全控制項欄位；單純 ref 或順序變化不附空差異，cycle、錯誤或其他停止結果不附 diff。snapshot 本文、ref、hash、URL、title、browser/tab ID、未變項目與 diff 都不進 operation timeline。JSON schema v1 舊定義缺少 `include_diff` 時按 `False` 載入；匯出省略 `False`、只序列化 `True`，且此欄只接受此 step 的 exact bool。timeout、poll interval 與輪詢範圍維持原值（25–1000 毫秒）。
+
+隱私提醒：`snapshot_diff` 雖只回傳固定 allowlist 欄位且不會進 timeline，其中的 `text` 是頁面可見文字，可能包含敏感內容。`include_diff=True` 會把變動控制項文字提供給呼叫端；只有在這些文字適合提供給該呼叫端時才啟用。
 
 ## 本機完整快照差異 helper
 
@@ -136,7 +138,7 @@ runner 回傳每個 step 的最後狀態，以及 `last_confirmed_step_id`。頂
 
 ## 範圍
 
-`wait_for_snapshot_change` 的每次 snapshot transport outcome 只記固定 `step_kind=wait_for_snapshot_change` enum。Timeline 不保存 semantic signature、文字、ref 或 observation count。
+`wait_for_snapshot_change` 的每次 snapshot transport outcome 只記固定 `step_kind=wait_for_snapshot_change` enum。即使啟用 `include_diff`，Timeline 也不保存 semantic signature、diff、文字、ref 或 observation count。
 
 選用的 `OperationTimeline` 只記錄每次 browser transport 呼叫的固定 `browser_dom` 路徑、snapshot/action 類型、固定 step/action enum（導覽只記 `step_kind=navigate`／`action=navigate`；定位與 snapshot-change 等待只記各自固定 wait step enum 的 snapshot outcome）、耗時，以及 transport `transport_returned`／`transport_raised` 狀態。只有 transport 拋錯時才加上固定 `failure_kind`：`timeout`、`transport_error` 或 `interrupted`；MCP 回傳 `isError` 仍是 `transport_returned`。這些狀態只描述本機 transport 的呼叫結果，不代表 action 已送達或頁面效果已驗證；workflow 的 `outcome_unknown` 仍維持未知。紀錄不含 workflow 名稱、step ID、locator role/label、輸入或預期文字、頁面內容、URL/origin、browser/tab ID、ref、截圖、圖片、OCR 或錯誤字串。
 

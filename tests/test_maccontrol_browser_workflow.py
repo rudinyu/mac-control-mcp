@@ -84,11 +84,13 @@ class FakeBrowserMCP:
         self.snapshot_count = 0
         self.error_next_snapshot = False
         self.raise_next_snapshot: BaseException | None = None
+        self.raise_snapshot_at_count: int | None = None
         self.filled_value: str | None = None
         self.duplicate_target = False
         self.snapshot_browser: str | None = None
         self.omit_snapshot_browser = False
         self.omit_snapshot_busy = False
+        self.omit_snapshot_title = False
         self.malformed_item = False
         self.truncated_snapshot = False
         self.visible = True
@@ -133,6 +135,9 @@ class FakeBrowserMCP:
             if self.raise_next_snapshot is not None:
                 error, self.raise_next_snapshot = self.raise_next_snapshot, None
                 raise error
+            if self.raise_snapshot_at_count == self.snapshot_count:
+                self.raise_snapshot_at_count = None
+                raise RuntimeError("SYNTHETIC_SNAPSHOT_TRANSPORT_ERROR")
             if self.error_next_snapshot:
                 self.error_next_snapshot = False
                 return {"isError": True, "content": [{"text": "SYNTHETIC_MCP_ERROR"}]}
@@ -180,6 +185,8 @@ class FakeBrowserMCP:
                 "truncated": self.truncated_snapshot,
                 "message": "Synthetic snapshot response.",
             }
+            if self.omit_snapshot_title:
+                evidence.pop("title")
             if self.omit_snapshot_busy:
                 evidence.pop("busy")
             if not self.omit_snapshot_browser:
@@ -1507,10 +1514,134 @@ class BrowserWorkflowTests(unittest.TestCase):
             BrowserWorkflow.from_json(json.dumps(encoded), tab_id=17)
         self.assertEqual(fake.action_calls[0]["ref"], fake.snapshot_refs[-1])
 
+    def test_wait_for_snapshot_change_include_diff_returns_only_safe_added_removed_controls(self) -> None:
+        unchanged = {"role": "status", "text": "SYNC_DIFF_UNCHANGED_SECRET", "tag": "div"}
+        removed = {
+            "role": "button", "text": "SYNC_DIFF_REMOVED_SECRET", "tag": "button", "disabled": True,
+        }
+        added = {
+            "role": "checkbox", "text": "SYNC_DIFF_ADDED_SECRET", "tag": "input",
+            "type": "checkbox", "disabled": False, "checked": True,
+        }
+        fake = FakeBrowserMCP()
+        fake.snapshot_items_sequence = [
+            [unchanged, removed], [unchanged, added], [unchanged, added],
+        ]
+        fake.page_url = "https://SYNC_DIFF_URL_SECRET.invalid/path"
+        fake.page_title = "SYNC_DIFF_TITLE_SECRET"
+        fake.extra_snapshot_evidence["message"] = "SYNC_DIFF_HASH_SECRET"
+        timeline = OperationTimeline()
+        runner = self.make_runner(fake, timeline=timeline)
+        runner.register(BrowserWorkflow(
+            "sync_snapshot_diff", "chrome", 17,
+            (WorkflowStep.wait_for_snapshot_change(
+                "wait", timeout_ms=1_000, poll_interval_ms=25, include_diff=True,
+            ),),
+        ))
+
+        result = runner.run("sync_snapshot_diff")
+
+        expected_diff = {
+            "added": [{
+                "role": "checkbox", "text": "SYNC_DIFF_ADDED_SECRET", "tag": "input",
+                "type": "checkbox", "disabled": False, "checked": True,
+            }],
+            "removed": [{
+                "role": "button", "text": "SYNC_DIFF_REMOVED_SECRET", "tag": "button", "disabled": True,
+            }],
+        }
+        self.assertEqual(result.state, "completed")
+        self.assertEqual(result.steps[0].as_dict(), {
+            "step_id": "wait", "state": "observed", "observed": True,
+            "observation_count": 3, "snapshot_diff": expected_diff,
+        })
+        self.assertEqual(fake.snapshot_count, 3)
+        for group in expected_diff.values():
+            for item in group:
+                self.assertLessEqual(set(item), {"role", "text", "tag", "type", "disabled", "checked"})
+                self.assertNotIn("ref", item)
+        result_json = json.dumps(result.as_dict(), sort_keys=True)
+        timeline_json = timeline.to_json()
+        self.assertTrue({"browser", "tab_id", "url", "title", "hash"}.isdisjoint(result.as_dict()))
+        for event in timeline.replay():
+            self.assertTrue({
+                "browser", "tab_id", "url", "title", "hash", "ref", "snapshot_diff",
+            }.isdisjoint(event.as_dict()))
+        self.assertIn("SYNC_DIFF_ADDED_SECRET", result_json)
+        self.assertIn("SYNC_DIFF_REMOVED_SECRET", result_json)
+        for secret in (
+            "SYNC_DIFF_UNCHANGED_SECRET", "SYNC_DIFF_URL_SECRET", "SYNC_DIFF_TITLE_SECRET",
+            "SYNC_DIFF_HASH_SECRET",
+            *fake.snapshot_refs,
+        ):
+            self.assertNotIn(secret, result_json)
+            self.assertNotIn(secret, timeline_json)
+        self.assertNotIn("snapshot_diff", timeline_json)
+        self.assertNotIn("SYNC_DIFF_ADDED_SECRET", timeline_json)
+        self.assertNotIn("SYNC_DIFF_REMOVED_SECRET", timeline_json)
+
+    def test_wait_for_snapshot_change_default_and_explicit_false_preserve_legacy_result(self) -> None:
+        reports: list[dict[str, Any]] = []
+        definitions: list[str] = []
+        for pass_explicit_false in (False, True):
+            fake = FakeBrowserMCP()
+            fake.snapshot_items_sequence = [
+                [{"role": "status", "text": "SYNC_DEFAULT_BASELINE_SECRET", "tag": "div"}],
+                [{"role": "status", "text": "SYNC_DEFAULT_CHANGED_SECRET", "tag": "div"}],
+                [{"role": "status", "text": "SYNC_DEFAULT_CHANGED_SECRET", "tag": "div"}],
+            ]
+            step = WorkflowStep.wait_for_snapshot_change(
+                "wait", timeout_ms=1_000, poll_interval_ms=25,
+                **({"include_diff": False} if pass_explicit_false else {}),
+            )
+            workflow = BrowserWorkflow("snapshot_default_shape", "chrome", 18, (step,))
+            runner = self.make_runner(fake)
+            runner.register(workflow)
+
+            result = runner.run(workflow.name)
+
+            self.assertEqual(result.steps[0].as_dict(), {
+                "step_id": "wait", "state": "observed", "observed": True, "observation_count": 3,
+            })
+            self.assertNotIn("snapshot_diff", result.as_dict()["steps"][0])
+            reports.append(result.as_dict())
+            definitions.append(workflow.to_json())
+
+        self.assertEqual(reports[0], reports[1])
+        self.assertEqual(definitions[0], definitions[1])
+
+    def test_wait_for_snapshot_change_omits_diff_for_ref_only_and_order_only_changes(self) -> None:
+        first = {"role": "button", "text": "SYNC_ORDER_FIRST_SECRET", "tag": "button"}
+        second = {"role": "status", "text": "SYNC_ORDER_SECOND_SECRET", "tag": "div"}
+        for scenario, sequence, expected_state, expected_count in (
+            ("ref_only", [[first, second]], "condition_timeout", 2),
+            ("order_only", [[first, second], [second, first]], "observed", 3),
+        ):
+            with self.subTest(scenario=scenario):
+                fake = FakeBrowserMCP()
+                fake.snapshot_items_sequence = sequence
+                timeline = OperationTimeline()
+                runner = self.make_runner(fake, timeline=timeline)
+                runner.register(BrowserWorkflow(
+                    f"snapshot_no_diff_{scenario}", "chrome", 19,
+                    (WorkflowStep.wait_for_snapshot_change(
+                        "wait", timeout_ms=50 if scenario == "ref_only" else 1_000,
+                        poll_interval_ms=25, include_diff=True,
+                    ),),
+                ))
+
+                result = runner.run(f"snapshot_no_diff_{scenario}")
+
+                self.assertEqual(result.steps[0].state, expected_state)
+                self.assertEqual(result.steps[0].observation_count, expected_count)
+                self.assertNotIn("snapshot_diff", result.steps[0].as_dict())
+                self.assertNotIn("SYNC_ORDER_FIRST_SECRET", timeline.to_json())
+                self.assertNotIn("SYNC_ORDER_SECOND_SECRET", timeline.to_json())
+
     def test_wait_for_snapshot_change_stops_on_cycle_timeout_invalid_snapshot_and_limit(self) -> None:
         for scenario in (
             "cycle", "timeout", "truncated", "malformed", "schema", "identity",
-            "transport_error", "cancelled", "limit",
+            "transport_error", "helper_shape", "cancelled", "limit",
         ):
             with self.subTest(scenario=scenario):
                 fake = FakeBrowserMCP()
@@ -1534,7 +1665,11 @@ class BrowserWorkflowTests(unittest.TestCase):
                 elif scenario == "identity":
                     fake.snapshot_browser = "chrome"
                 elif scenario == "transport_error":
-                    fake.raise_next_snapshot = RuntimeError("SNAPSHOT_EXCEPTION_SECRET")
+                    fake.raise_snapshot_at_count = 2
+                elif scenario == "helper_shape":
+                    # The runner accepts this optional metadata as absent, but the diff helper
+                    # intentionally requires the exact complete snapshot shape.
+                    fake.omit_snapshot_title = True
                 elif scenario in {"limit", "timeout"}:
                     fake.snapshot_items_sequence = [fake.snapshot_items_sequence[0]]
                 clock = FakeClock()
@@ -1544,7 +1679,7 @@ class BrowserWorkflowTests(unittest.TestCase):
                 runner.register(BrowserWorkflow(
                     f"snapshot_stop_{scenario}", "firefox", 22,
                     (WorkflowStep.wait_for_snapshot_change(
-                        "wait", timeout_ms=timeout_ms, poll_interval_ms=25,
+                        "wait", timeout_ms=timeout_ms, poll_interval_ms=25, include_diff=True,
                     ),),
                 ))
                 cancelled = (lambda: fake.snapshot_count >= 1) if scenario == "cancelled" else None
@@ -1558,7 +1693,8 @@ class BrowserWorkflowTests(unittest.TestCase):
                     "malformed": ("snapshot_unavailable", "failed", 1, 0),
                     "schema": ("snapshot_unavailable", "failed", 1, 0),
                     "identity": ("snapshot_unavailable", "failed", 1, 0),
-                    "transport_error": ("transport_error", "failed", 1, 0),
+                    "transport_error": ("transport_error", "failed", 2, 1),
+                    "helper_shape": ("snapshot_unavailable", "failed", 3, 3),
                     "cancelled": ("cancelled", "cancelled", 1, 0),
                     "limit": ("observation_limit", "observation_limit", _MAX_SNAPSHOT_CHANGE_OBSERVATIONS,
                               _MAX_SNAPSHOT_CHANGE_OBSERVATIONS),
@@ -1567,12 +1703,13 @@ class BrowserWorkflowTests(unittest.TestCase):
                     (result.stop_reason, result.steps[0].state, fake.snapshot_count), expected[:3]
                 )
                 self.assertEqual(result.steps[0].observation_count or 0, expected[3])
+                self.assertNotIn("snapshot_diff", result.steps[0].as_dict())
                 self.assertEqual(fake.action_calls, [])
                 self.assertTrue(all(event.step_kind == "wait_for_snapshot_change" for event in timeline.replay()))
                 exported = timeline.to_json() + json.dumps(result.as_dict(), sort_keys=True)
                 for secret in (
                     "SNAPSHOT_STATE_A_SECRET", "SNAPSHOT_STATE_B_SECRET", "SNAPSHOT_MALFORMED_SECRET",
-                    "SNAPSHOT_EXCEPTION_SECRET",
+                    "SYNTHETIC_SNAPSHOT_TRANSPORT_ERROR",
                 ):
                     self.assertNotIn(secret, exported)
 
@@ -1850,6 +1987,60 @@ class BrowserWorkflowSerializationTests(unittest.TestCase):
         malformed["steps"][0]["poll_interval_ms"] = 24
         with self.assertRaises(WorkflowDefinitionError):
             BrowserWorkflow.from_json(self.encode_payload(malformed), tab_id=91)
+
+    def test_wait_for_snapshot_change_diff_json_is_strict_and_backward_compatible(self) -> None:
+        default_workflow = BrowserWorkflow(
+            "snapshot_diff_json", "chrome", 23,
+            (WorkflowStep.wait_for_snapshot_change("wait"),),
+        )
+        default_encoded = default_workflow.to_json()
+        self.assertEqual(default_encoded, (
+            '{"browser":"chrome","name":"snapshot_diff_json",'
+            '"schema":"maccontrol.browser-workflow","steps":[{"kind":"wait_for_snapshot_change",'
+            '"poll_interval_ms":100,"step_id":"wait","timeout_ms":5000}],"version":1}'
+        ))
+        default_payload = json.loads(default_encoded)
+        self.assertNotIn("include_diff", default_payload["steps"][0])
+        legacy_restored = BrowserWorkflow.from_json(default_encoded, tab_id=24)
+        self.assertIs(legacy_restored.steps[0].include_diff, False)
+        self.assertEqual(legacy_restored.to_json(), default_encoded)
+
+        explicit_false_payload = json.loads(default_encoded)
+        explicit_false_payload["steps"][0]["include_diff"] = False
+        explicit_false = BrowserWorkflow.from_json(self.encode_payload(explicit_false_payload), tab_id=25)
+        self.assertIs(explicit_false.steps[0].include_diff, False)
+        self.assertEqual(explicit_false.to_json(), default_encoded)
+        explicit_false_workflow = BrowserWorkflow(
+            "snapshot_diff_json", "chrome", 23,
+            (WorkflowStep.wait_for_snapshot_change("wait", include_diff=False),),
+        )
+        self.assertEqual(explicit_false_workflow.to_json(), default_encoded)
+
+        enabled_workflow = BrowserWorkflow(
+            "snapshot_diff_json_enabled", "chrome", 23,
+            (WorkflowStep.wait_for_snapshot_change("wait", include_diff=True),),
+        )
+        enabled_encoded = enabled_workflow.to_json()
+        enabled_payload = json.loads(enabled_encoded)
+        self.assertIs(enabled_payload["steps"][0]["include_diff"], True)
+        enabled_restored = BrowserWorkflow.from_json(enabled_encoded, tab_id=26)
+        self.assertEqual(enabled_restored, BrowserWorkflow(
+            "snapshot_diff_json_enabled", "chrome", 26,
+            (WorkflowStep.wait_for_snapshot_change("wait", include_diff=True),),
+        ))
+        self.assertEqual(enabled_restored.to_json(), enabled_encoded)
+
+        for invalid in (None, 0, 1, 1.0, "true", [], {}):
+            malformed = json.loads(enabled_encoded)
+            malformed["steps"][0]["include_diff"] = invalid
+            with self.subTest(invalid_type=type(invalid).__name__):
+                with self.assertRaises(WorkflowDefinitionError):
+                    BrowserWorkflow.from_json(self.encode_payload(malformed), tab_id=26)
+
+        other_kind_payload = json.loads(self.workflow().to_json(include_sensitive_text=True))
+        other_kind_payload["steps"][0]["include_diff"] = False
+        with self.assertRaises(WorkflowDefinitionError):
+            BrowserWorkflow.from_json(self.encode_payload(other_kind_payload), tab_id=23)
 
     def test_wait_for_text_present_json_is_strict_backward_compatible_and_private(self) -> None:
         expected = "WAIT_TEXT_JSON_EXPECTED_SENTINEL"
@@ -3789,8 +3980,110 @@ class AsyncBrowserWorkflowTests(unittest.IsolatedAsyncioTestCase):
             "action", "action",
         ])
 
+    async def test_async_wait_for_snapshot_change_include_diff_is_safe_and_timeline_private(self) -> None:
+        unchanged = {"role": "status", "text": "ASYNC_DIFF_UNCHANGED_SECRET", "tag": "div"}
+        removed = {
+            "role": "button", "text": "ASYNC_DIFF_REMOVED_SECRET", "tag": "button", "disabled": True,
+        }
+        added = {
+            "role": "checkbox", "text": "ASYNC_DIFF_ADDED_SECRET", "tag": "input",
+            "type": "checkbox", "disabled": False, "checked": True,
+        }
+        fake = FakeBrowserMCP()
+        fake.snapshot_items_sequence = [
+            [unchanged, removed], [unchanged, added], [unchanged, added],
+        ]
+        fake.page_url = "https://ASYNC_DIFF_URL_SECRET.invalid/path"
+        fake.page_title = "ASYNC_DIFF_TITLE_SECRET"
+        fake.extra_snapshot_evidence["message"] = "ASYNC_DIFF_HASH_SECRET"
+        timeline = OperationTimeline()
+        runner, transport, clock = self.make_runner(fake, timeline=timeline)
+        runner.register(BrowserWorkflow(
+            "async_snapshot_diff", "firefox", 52,
+            (WorkflowStep.wait_for_snapshot_change(
+                "wait", timeout_ms=1_000, poll_interval_ms=25, include_diff=True,
+            ),),
+        ))
+
+        result = await runner.run("async_snapshot_diff")
+
+        expected_diff = {
+            "added": [{
+                "role": "checkbox", "text": "ASYNC_DIFF_ADDED_SECRET", "tag": "input",
+                "type": "checkbox", "disabled": False, "checked": True,
+            }],
+            "removed": [{
+                "role": "button", "text": "ASYNC_DIFF_REMOVED_SECRET", "tag": "button", "disabled": True,
+            }],
+        }
+        self.assertEqual(result.state, "completed")
+        self.assertEqual(result.steps[0].as_dict(), {
+            "step_id": "wait", "state": "observed", "observed": True,
+            "observation_count": 3, "snapshot_diff": expected_diff,
+        })
+        self.assertEqual(fake.snapshot_count, 3)
+        self.assertEqual(len(fake.action_calls), 0)
+        self.assertEqual([name for name, _, _ in transport.calls], [
+            "mac_browser_snapshot", "mac_browser_snapshot", "mac_browser_snapshot",
+        ])
+        self.assertEqual(clock.now, 0.05)
+        for group in expected_diff.values():
+            for item in group:
+                self.assertLessEqual(set(item), {"role", "text", "tag", "type", "disabled", "checked"})
+                self.assertNotIn("ref", item)
+        result_json = json.dumps(result.as_dict(), sort_keys=True)
+        timeline_json = timeline.to_json()
+        self.assertTrue({"browser", "tab_id", "url", "title", "hash"}.isdisjoint(result.as_dict()))
+        for event in timeline.replay():
+            self.assertTrue({
+                "browser", "tab_id", "url", "title", "hash", "ref", "snapshot_diff",
+            }.isdisjoint(event.as_dict()))
+        self.assertIn("ASYNC_DIFF_ADDED_SECRET", result_json)
+        self.assertIn("ASYNC_DIFF_REMOVED_SECRET", result_json)
+        for secret in (
+            "ASYNC_DIFF_UNCHANGED_SECRET", "ASYNC_DIFF_URL_SECRET", "ASYNC_DIFF_TITLE_SECRET",
+            "ASYNC_DIFF_HASH_SECRET",
+            *fake.snapshot_refs,
+        ):
+            self.assertNotIn(secret, result_json)
+            self.assertNotIn(secret, timeline_json)
+        self.assertNotIn("snapshot_diff", timeline_json)
+        self.assertNotIn("ASYNC_DIFF_ADDED_SECRET", timeline_json)
+        self.assertNotIn("ASYNC_DIFF_REMOVED_SECRET", timeline_json)
+
+    async def test_async_wait_for_snapshot_change_omits_diff_for_ref_only_and_order_only_changes(self) -> None:
+        first = {"role": "button", "text": "ASYNC_ORDER_FIRST_SECRET", "tag": "button"}
+        second = {"role": "status", "text": "ASYNC_ORDER_SECOND_SECRET", "tag": "div"}
+        for scenario, sequence, expected_state, expected_count in (
+            ("ref_only", [[first, second]], "condition_timeout", 2),
+            ("order_only", [[first, second], [second, first]], "observed", 3),
+        ):
+            with self.subTest(scenario=scenario):
+                fake = FakeBrowserMCP()
+                fake.snapshot_items_sequence = sequence
+                timeline = OperationTimeline()
+                runner, _, _ = self.make_runner(fake, timeline=timeline)
+                runner.register(BrowserWorkflow(
+                    f"async_snapshot_no_diff_{scenario}", "chrome", 53,
+                    (WorkflowStep.wait_for_snapshot_change(
+                        "wait", timeout_ms=50 if scenario == "ref_only" else 1_000,
+                        poll_interval_ms=25, include_diff=True,
+                    ),),
+                ))
+
+                result = await runner.run(f"async_snapshot_no_diff_{scenario}")
+
+                self.assertEqual(result.steps[0].state, expected_state)
+                self.assertEqual(result.steps[0].observation_count, expected_count)
+                self.assertNotIn("snapshot_diff", result.steps[0].as_dict())
+                self.assertNotIn("ASYNC_ORDER_FIRST_SECRET", timeline.to_json())
+                self.assertNotIn("ASYNC_ORDER_SECOND_SECRET", timeline.to_json())
+
     async def test_async_wait_for_snapshot_change_fails_closed_and_propagates_task_cancellation(self) -> None:
-        for scenario in ("cycle", "timeout", "truncated", "malformed", "schema", "limit"):
+        for scenario in (
+            "cycle", "timeout", "truncated", "malformed", "schema", "transport_error",
+            "helper_shape", "cancelled", "limit",
+        ):
             with self.subTest(scenario=scenario):
                 fake = FakeBrowserMCP()
                 baseline = [{"role": "status", "text": "ASYNC_SNAPSHOT_A_SECRET", "tag": "div"}]
@@ -3809,17 +4102,22 @@ class AsyncBrowserWorkflowTests(unittest.IsolatedAsyncioTestCase):
                     ]
                 elif scenario == "schema":
                     fake.extra_snapshot_evidence["busy"] = "false"
+                elif scenario == "transport_error":
+                    fake.raise_snapshot_at_count = 2
+                elif scenario == "helper_shape":
+                    fake.omit_snapshot_title = True
                 timeline = OperationTimeline()
                 runner, transport, _ = self.make_runner(fake, timeline=timeline)
                 timeout_ms = 50 if scenario == "timeout" else 30_000
                 runner.register(BrowserWorkflow(
                     f"async_snapshot_stop_{scenario}", "firefox", 33,
                     (WorkflowStep.wait_for_snapshot_change(
-                        "wait", timeout_ms=timeout_ms, poll_interval_ms=25,
+                        "wait", timeout_ms=timeout_ms, poll_interval_ms=25, include_diff=True,
                     ),),
                 ))
 
-                result = await runner.run(f"async_snapshot_stop_{scenario}")
+                cancelled = (lambda: fake.snapshot_count >= 1) if scenario == "cancelled" else None
+                result = await runner.run(f"async_snapshot_stop_{scenario}", cancelled=cancelled)
 
                 expected = {
                     "cycle": ("state_cycle", 3, 3),
@@ -3827,16 +4125,21 @@ class AsyncBrowserWorkflowTests(unittest.IsolatedAsyncioTestCase):
                     "truncated": ("snapshot_unavailable", 1, 0),
                     "malformed": ("snapshot_unavailable", 1, 0),
                     "schema": ("snapshot_unavailable", 1, 0),
+                    "transport_error": ("transport_error", 2, 1),
+                    "helper_shape": ("snapshot_unavailable", 3, 3),
+                    "cancelled": ("cancelled", 1, 0),
                     "limit": ("observation_limit", _MAX_SNAPSHOT_CHANGE_OBSERVATIONS,
                               _MAX_SNAPSHOT_CHANGE_OBSERVATIONS),
                 }[scenario]
                 self.assertEqual((result.stop_reason, fake.snapshot_count), expected[:2])
                 self.assertEqual(result.steps[0].observation_count or 0, expected[2])
+                self.assertNotIn("snapshot_diff", result.steps[0].as_dict())
                 self.assertEqual(fake.action_calls, [])
                 self.assertTrue(all(event.step_kind == "wait_for_snapshot_change" for event in timeline.replay()))
                 safe_output = timeline.to_json() + json.dumps(result.as_dict(), sort_keys=True)
                 for secret in (
                     "ASYNC_SNAPSHOT_A_SECRET", "ASYNC_SNAPSHOT_B_SECRET", "ASYNC_SNAPSHOT_MALFORMED_SECRET",
+                    "SYNTHETIC_SNAPSHOT_TRANSPORT_ERROR",
                 ):
                     self.assertNotIn(secret, safe_output)
                 self.assertEqual(len(transport.calls), fake.snapshot_count)
@@ -3853,7 +4156,7 @@ class AsyncBrowserWorkflowTests(unittest.IsolatedAsyncioTestCase):
         runner = AsyncBrowserWorkflowRunner(blocking_snapshot, timeline=timeline)
         runner.register(BrowserWorkflow(
             "async_snapshot_cancel", "chrome", 17,
-            (WorkflowStep.wait_for_snapshot_change("wait"), WorkflowStep.act(
+            (WorkflowStep.wait_for_snapshot_change("wait", include_diff=True), WorkflowStep.act(
                 "must_not_run", role="button", label="Cancel", action="click",
             )),
         ))
