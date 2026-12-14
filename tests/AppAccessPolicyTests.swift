@@ -251,6 +251,55 @@ private enum AppAccessPolicyTests {
         check("non-private IPC directory fails closed", !unsafeDirectory.allows(
             bundleIdentifier: sameNameApps[0].bundleIdentifier, operation: .observation))
 
+        let runningApps = [
+            AppAccessPolicyRunningApp(displayName: "Shared Editor",
+                                      bundleIdentifier: sameNameApps[1].bundleIdentifier),
+            AppAccessPolicyRunningApp(displayName: "Shared Editor",
+                                      bundleIdentifier: "com.example.newapp"),
+            AppAccessPolicyRunningApp(displayName: "Invalid app", bundleIdentifier: "Shared Editor")
+        ]
+        let entries = AppAccessPolicyEditor.entries(runningApps: runningApps, policy: policy)
+        let entryByBundleIdentifier = Dictionary(uniqueKeysWithValues: entries.map { ($0.bundleIdentifier, $0) })
+        check("app list merges by exact bundle ID, keeps configured offline apps, and ignores invalid IDs",
+              entries.count == 3 &&
+                entryByBundleIdentifier[sameNameApps[0].bundleIdentifier]?.isRunning == false &&
+                entryByBundleIdentifier[sameNameApps[1].bundleIdentifier]?.isRunning == true &&
+                entryByBundleIdentifier["com.example.newapp"]?.isRunning == true)
+        check("running apps with the same display name remain separate bundle-ID entries",
+              entryByBundleIdentifier[sameNameApps[0].bundleIdentifier]?.displayName == sameNameApps[0].bundleIdentifier &&
+                entryByBundleIdentifier[sameNameApps[1].bundleIdentifier]?.displayName == "Shared Editor")
+        check("new running apps start with all grants denied",
+              entryByBundleIdentifier["com.example.newapp"]?.grants == AppAccessPolicyGrants(
+                observation: false, backgroundInput: false, foregroundInput: false))
+
+        let editedObservation = try AppAccessPolicyEditor.updating(
+            policy: policy, bundleIdentifier: sameNameApps[1].bundleIdentifier,
+            operation: .observation, allowed: true)
+        let editedForeground = try AppAccessPolicyEditor.updating(
+            policy: editedObservation, bundleIdentifier: "com.example.newapp",
+            operation: .foregroundInput, allowed: true)
+        check("editing one grant preserves other grants and existing apps",
+              editedForeground.allows(bundleIdentifier: sameNameApps[1].bundleIdentifier, operation: .observation) &&
+                editedForeground.allows(bundleIdentifier: sameNameApps[1].bundleIdentifier, operation: .backgroundInput) &&
+                !editedForeground.allows(bundleIdentifier: sameNameApps[1].bundleIdentifier, operation: .foregroundInput) &&
+                editedForeground.allows(bundleIdentifier: "com.example.newapp", operation: .foregroundInput) &&
+                !editedForeground.allows(bundleIdentifier: "com.example.newapp", operation: .observation) &&
+                policy.allows(bundleIdentifier: sameNameApps[1].bundleIdentifier, operation: .backgroundInput))
+
+        let unconfirmedLegacyTransition = AppAccessPolicyEditor.managedPolicyAfterLegacyConfirmation(
+            state: .legacy, confirmed: false)
+        let confirmedLegacyTransition = AppAccessPolicyEditor.managedPolicyAfterLegacyConfirmation(
+            state: .legacy, confirmed: true)
+        let managedTransition = AppAccessPolicyEditor.managedPolicyAfterLegacyConfirmation(
+            state: .managed(policy), confirmed: true)
+        let unavailableTransition = AppAccessPolicyEditor.managedPolicyAfterLegacyConfirmation(
+            state: .unavailable, confirmed: true)
+        check("legacy remains unchanged until explicit managed-mode confirmation",
+              unconfirmedLegacyTransition == nil && confirmedLegacyTransition?.grantsByBundleIdentifier.isEmpty == true &&
+                confirmedLegacyTransition?.allows(bundleIdentifier: "com.example.newapp", operation: .observation) == false)
+        check("managed and unavailable modes cannot use the legacy transition helper",
+              managedTransition == nil && unavailableTransition == nil)
+
         if failures > 0 {
             fputs("\(failures) app access policy checks failed\n", stderr)
             exit(1)

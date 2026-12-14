@@ -28,8 +28,13 @@ final class SetupModel: ObservableObject {
     @Published var stillConnected: Set<Client> = []
     @Published var openAtLogin = SMAppService.mainApp.status == .enabled
     @Published var hasChecked = false
+    @Published private(set) var appAccessPolicyState: AppAccessPolicyStoreState = AppAccessPolicyStore.load()
+    @Published private(set) var appAccessPolicyEntries: [AppAccessPolicyAppEntry] = []
+    @Published private(set) var appAccessPolicySaveError: String?
     // Called when Set Up finishes with everything ready, so the window can step aside.
     var onReady: (() -> Void)?
+
+    private var appAccessPolicyRunningApps: [AppAccessPolicyRunningApp] = []
 
     @Published var enableExec: Bool { didSet { defaults.set(enableExec, forKey: "enableExec"); clientsChanged() } }
     @Published var allowHost: Bool { didSet { defaults.set(allowHost, forKey: "allowHost"); clientsChanged() } }
@@ -40,6 +45,74 @@ final class SetupModel: ObservableObject {
         allowHost = defaults.bool(forKey: "allowHost")
         workspacePath = defaults.string(forKey: "workspace")
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("AgentWorkspace").path
+        reloadAppAccessPolicy()
+    }
+
+    private func reloadAppAccessPolicy() {
+        let state = AppAccessPolicyStore.load()
+        appAccessPolicyState = state
+        let policy: AppAccessPolicy?
+        if case .managed(let loadedPolicy) = state { policy = loadedPolicy }
+        else { policy = nil }
+        appAccessPolicyEntries = AppAccessPolicyEditor.entries(
+            runningApps: appAccessPolicyRunningApps, policy: policy)
+    }
+
+    func refreshAppAccessPolicyApps() {
+        appAccessPolicyRunningApps = NSWorkspace.shared.runningApplications.compactMap { application in
+            guard application.activationPolicy == .regular,
+                  let bundleIdentifier = application.bundleIdentifier,
+                  AppAccessPolicy.isValidBundleIdentifier(bundleIdentifier) else { return nil }
+            return AppAccessPolicyRunningApp(displayName: application.localizedName ?? bundleIdentifier,
+                                             bundleIdentifier: bundleIdentifier)
+        }
+        reloadAppAccessPolicy()
+    }
+
+    func setAppAccessGrant(_ operation: AppAccessPolicyOperation,
+                           for bundleIdentifier: String,
+                           allowed: Bool) {
+        appAccessPolicySaveError = nil
+        let state = AppAccessPolicyStore.load()
+        guard case .managed(let policy) = state else {
+            reloadAppAccessPolicy()
+            appAccessPolicySaveError = String(localized: "The access policy changed. Review its current state before editing grants.")
+            return
+        }
+        do {
+            let updatedPolicy = try AppAccessPolicyEditor.updating(
+                policy: policy, bundleIdentifier: bundleIdentifier,
+                operation: operation, allowed: allowed)
+            try AppAccessPolicyStore.save(updatedPolicy)
+            appAccessPolicyState = .managed(updatedPolicy)
+            appAccessPolicyEntries = AppAccessPolicyEditor.entries(
+                runningApps: appAccessPolicyRunningApps, policy: updatedPolicy)
+        } catch {
+            let message = String(localized: "Could not save the app access policy: \(error.localizedDescription)")
+            reloadAppAccessPolicy()
+            appAccessPolicySaveError = message
+        }
+    }
+
+    func enableManagedAppAccessPolicyAfterConfirmation() {
+        appAccessPolicySaveError = nil
+        let state = AppAccessPolicyStore.load()
+        guard let policy = AppAccessPolicyEditor.managedPolicyAfterLegacyConfirmation(
+            state: state, confirmed: true) else {
+            reloadAppAccessPolicy()
+            appAccessPolicySaveError = String(localized: "The access policy changed. Review its current state before switching modes.")
+            return
+        }
+        do {
+            try AppAccessPolicyStore.save(policy)
+            appAccessPolicyState = .managed(policy)
+            appAccessPolicyEntries = AppAccessPolicyEditor.entries(
+                runningApps: appAccessPolicyRunningApps, policy: policy)
+        } catch {
+            let message = String(localized: "Could not save the app access policy: \(error.localizedDescription)")
+            reloadAppAccessPolicy()
+            appAccessPolicySaveError = message
+        }
     }
 
     var workspace: URL { URL(fileURLWithPath: (workspacePath as NSString).expandingTildeInPath) }
