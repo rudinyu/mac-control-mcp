@@ -315,6 +315,8 @@
 
 **本次 browser workflow 穩定快照差異 opt-in 增量（0.91.0／build 116）：**`wait_for_snapshot_change` 新增 `include_diff=True`。只有偵測到的變更連續兩次相同，且原始 baseline／穩定快照通過既有本機 diff helper 驗證並確有 added／removed 控制項時，step result 才附上僅含安全控制項欄位的 `snapshot_diff`；單純 ref 或順序變化不附空差異，cycle、錯誤、逾時、取消及無效快照不回傳差異。選項預設為 false，省略時既有 result 與 schema-v1 JSON 形狀維持不變；JSON 僅為 wait step 接受 exact bool，舊定義仍載入，false 匯出時省略。diff 不進 operation timeline；不改變工具呼叫、穩定條件或 ref 使用方式。fake-only sync／async 測試涵蓋輸出、預設隱私、失敗路徑、JSON 相容性及錯型值，未操作 GUI、真實瀏覽器或網站。
 
+**本次 Anthropic right-click modifier 增量（0.92.0／build 117）：**同步與 async `AnthropicComputerAdapter` 現接受 `computer_toolset_20260801` `right_click` 的可選 `text` modifier chord，與左鍵／中鍵／雙擊／三擊及捲動沿用相同解析：只允許 `shift`、`ctrl`、`alt`、`super`，canonical MacControl 值依序映射為 `shift`、`ctrl`、`alt`、`cmd`。省略、`null` 或空字串仍不傳 `modifiers`，保留舊 arguments shape；未知／普通鍵、重複 chord、空 component、錯型、額外欄位或越界座標仍在 transport 前拒絕。每次只 dispatch 一個截圖綁定 `right_click`，沿用既有 unknown delivery evidence、timeline 隱私與不重試行為。離線 fake sync／async tests 覆蓋 canonical mapping、空值相容、非法 chord 零 dispatch、evidence／timeline 不暴露座標、修飾鍵或 provider IDs；未呼叫 Anthropic API 或操作 GUI，也未做真實 App receiver 驗收。
+
 隱私提醒：`snapshot_diff` 雖只含固定 allowlist 欄位且不會寫入 timeline，其中的 `text` 是頁面可見文字，可能包含敏感內容；啟用 `include_diff=True` 會把變動控制項文字回傳給呼叫端，只在這些文字適合提供給該呼叫端時啟用。
 
 ## 如何判定可以交付
