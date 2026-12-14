@@ -50,10 +50,21 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   swiftc -module-cache-path "$cache" -parse-as-library $(project_files "$menu_path_ax_integration_sources") \
     -o "$project_dir/.build/menu-path-ax-integration"
 )
+# Compile the narrow same-process dialog-inspect fixture. Its runner is gated by both
+# explicit live-GUI opt-in and a separate user-idle attestation; default CI launches nothing.
+swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/tests/DialogInspectIntegration.swift" \
+  -o "$project_dir/.build/dialog-inspect-integration"
 # The read-only AX fixture is opt-in; default CI never launches a desktop child.
 python3 -B "$project_dir/tests/test_menu_path_ax_integration.py" \
   "$project_dir/.build/menu-path-ax-integration"
 python3 -B "$project_dir/tests/test_menu_path_ax_integration_runner.py"
+# Exercise only the local runner contracts by default; its GUI/MCP path requires two explicit env attestations.
+MACCONTROL_RUN_DIALOG_INSPECT_GUI= MACCONTROL_DIALOG_INSPECT_USER_IDLE= \
+  python3 -B "$project_dir/tests/test_dialog_inspect_gui.py" --self-test
+MACCONTROL_RUN_DIALOG_INSPECT_GUI= MACCONTROL_DIALOG_INSPECT_USER_IDLE= \
+  python3 -B "$project_dir/tests/test_dialog_inspect_gui.py" \
+  "$project_dir/.build/dialog-inspect-integration" --server "$project_dir/.build/mac-control-mcp"
 # Compile only. Running the real AX fixture is separately gated by local UI preflight.
 swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/MacControl/WindowDiscovery.swift" "$project_dir/tests/WindowDiscoveryTests.swift" \
@@ -201,6 +212,7 @@ python3 "$project_dir/tests/test_mac_exec.py" "$project_dir/.build/mac-exec-mcp"
 # Harness contract and synthetic receiver tests are offline; the real-app gate stays opt-in.
 python3 -B "$project_dir/tests/test_app_compatibility_contract.py"
 python3 -B "$project_dir/tests/test_synthetic_chat_fixture.py"
+python3 -B "$project_dir/tests/test_synthetic_upload_receiver.py"
 python3 -B "$project_dir/tests/test_app_compatibility.py" --help >/dev/null
 MACCONTROL_RUN_APP_COMPATIBILITY= python3 -B "$project_dir/tests/test_app_compatibility.py" line --window-state visible
 # Same-Space Chrome acceptance contracts are offline; explicitly clear the live GUI opt-in.
@@ -213,6 +225,9 @@ MACCONTROL_RUN_OCCLUSION_CRASH_RECOVERY= python3 -B "$project_dir/tests/test_occ
 MACCONTROL_RUN_REGION_WAIT_GUI= MACCONTROL_REGION_WAIT_USER_IDLE= python3 -B "$project_dir/tests/test_region_wait_gui.py"
 python3 -B "$project_dir/tests/test_background_input_fixture.py" --focus-visual-contract
 python3 -B "$project_dir/tests/test_computer_client.py"
+# Adapter live GUI acceptance is opt-in; this deterministic default path checks syntax and skips before launch.
+MACCONTROL_RUN_ADAPTER_GUI= MACCONTROL_ADAPTER_GUI_USER_IDLE= \
+  python3 -B "$project_dir/tests/test_computer_client_gui.py"
 # AX text-selection contracts are hermetic; explicitly keep the live GUI fixture disabled in CI.
 MACCONTROL_RUN_AX_TEXT_SELECTION_GUI= MACCONTROL_AX_TEXT_SELECTION_USER_IDLE= \
   python3 -B "$project_dir/tests/test_ax_text_selection_gui.py"

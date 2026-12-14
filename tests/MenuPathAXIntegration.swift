@@ -180,6 +180,7 @@ private final class FixtureProcess {
 
         do {
             try Self.waitForReadiness(token, pid: launchedPID, from: launchedOutput)
+            print("Background AppKit menu fixture child became ready.")
             guard fixtureFrontmostPID() == originalFrontmostPID,
                   fixtureFrontmostPID() != launchedPID else {
                 throw FixtureFailure("Starting the fixture changed the foreground app; the fixture remains background-only.")
@@ -652,8 +653,9 @@ private struct MenuPathAXIntegration {
             exit(2)
         }
         let application = NSApplication.shared
-        guard application.setActivationPolicy(.regular) else {
-            fputs("Could not register the background AppKit fixture.\n", stderr)
+        guard application.activationPolicy() == .accessory ||
+              application.setActivationPolicy(.accessory) else {
+            fputs("Could not register the accessory AppKit fixture.\n", stderr)
             exit(2)
         }
         application.mainMenu = makeMenu(for: mode)

@@ -1110,7 +1110,7 @@ private final class MacControlServer: MCPServer {
             ],
             [
                 "name": "mac_diagnostics",
-                "description": "Return a privacy-bounded local capability report. This read-only check does not request TCC permissions, capture the screen, or contact browser extensions. Browser connection stays unknown; the report may include this process's in-memory Chrome or Firefox handshake registration and Safari poller-count registration as unverified evidence.",
+                "description": "Return a privacy-bounded local capability report. This read-only check does not request TCC permissions, capture the screen, construct a virtual display, or contact browser extensions. Browser connection stays unknown; the report may include this process's in-memory Chrome or Firefox handshake registration and Safari poller-count registration as unverified evidence. Virtual display diagnostics only check runtime class presence and do not establish that a display can be created or safely restored.",
                 "inputSchema": ["type": "object", "properties": [:], "additionalProperties": false],
                 "outputSchema": strictObject([
                     "schema_version": integer,
@@ -1159,6 +1159,16 @@ private final class MacControlServer: MCPServer {
                             "error_code": optionalString
                         ], required: ["component_status", "runtime_loadability", "test_status", "error_code"])
                     ], required: ["screen_capture_kit", "skylight_window"]),
+                    "virtual_display": strictObject([
+                        "runtime_class_presence": ["type": "string", "enum": ["all_present", "one_or_more_missing"],
+                                                  "description": "Aggregate Objective-C runtime class presence only; all_present does not mean that a virtual display can be created or restored."],
+                        "evidence_scope": ["type": "string", "enum": ["class_presence_only"]],
+                        "implementation_status": ["type": "string", "enum": ["not_implemented"],
+                                                  "description": "Virtual display creation, window movement, and restoration are not implemented."],
+                        "test_status": ["type": "string", "enum": ["not_tested"],
+                                       "description": "Virtual display creation, movement, and restoration have not been tested; this status does not describe the class lookup unit test."],
+                        "error_code": ["type": "string", "enum": ["none", "required_runtime_class_unavailable"]]
+                    ], required: ["runtime_class_presence", "evidence_scope", "implementation_status", "test_status", "error_code"]),
                     "client_approval": strictObject([
                         "status": ["type": "string", "enum": ["unknown"]],
                         "error_code": ["type": "string", "enum": ["client_approval_state_not_exposed"]]
@@ -1169,7 +1179,7 @@ private final class MacControlServer: MCPServer {
                         "error_code": ["type": "string", "enum": ["no_persisted_app_results"]]
                     ], required: ["status", "verified_count", "error_code"])
                 ], required: ["schema_version", "runtime", "installed_helper", "permissions", "browser_bridges",
-                              "capture_methods", "client_approval", "app_verifications"]),
+                              "capture_methods", "virtual_display", "client_approval", "app_verifications"]),
                 "annotations": readsOnly
             ],
             [
