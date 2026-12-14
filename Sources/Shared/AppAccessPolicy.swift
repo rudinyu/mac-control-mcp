@@ -1,0 +1,312 @@
+import Foundation
+import CoreFoundation
+
+/// JSONSerialization discards duplicate object keys. This bounded lexical pass rejects them first,
+/// including keys whose escape sequences decode to the same string.
+private struct AppAccessPolicyJSONScanner {
+    private static let maximumDepth = 64
+    private let bytes: [UInt8]
+    private var offset = 0
+
+    init(data: Data) {
+        bytes = Array(data)
+    }
+
+    mutating func hasUniqueObjectKeys() -> Bool {
+        skipWhitespace()
+        guard scanValue(depth: 0) else { return false }
+        skipWhitespace()
+        return offset == bytes.count
+    }
+
+    private mutating func scanValue(depth: Int) -> Bool {
+        skipWhitespace()
+        guard offset < bytes.count else { return false }
+        switch bytes[offset] {
+        case 0x7B: return scanObject(depth: depth)
+        case 0x5B: return scanArray(depth: depth)
+        case 0x22: return scanString() != nil
+        case 0x74: return scanLiteral("true")
+        case 0x66: return scanLiteral("false")
+        case 0x6E: return scanLiteral("null")
+        case 0x2D, 0x30...0x39: return scanNumber()
+        default: return false
+        }
+    }
+
+    private mutating func scanObject(depth: Int) -> Bool {
+        guard depth < Self.maximumDepth else { return false }
+        offset += 1
+        skipWhitespace()
+        if consume(0x7D) { return true }
+
+        var keys: Set<String> = []
+        while let key = scanString() {
+            guard keys.insert(key).inserted else { return false }
+            skipWhitespace()
+            guard consume(0x3A), scanValue(depth: depth + 1) else { return false }
+            skipWhitespace()
+            if consume(0x7D) { return true }
+            guard consume(0x2C) else { return false }
+            skipWhitespace()
+        }
+        return false
+    }
+
+    private mutating func scanArray(depth: Int) -> Bool {
+        guard depth < Self.maximumDepth else { return false }
+        offset += 1
+        skipWhitespace()
+        if consume(0x5D) { return true }
+        while scanValue(depth: depth + 1) {
+            skipWhitespace()
+            if consume(0x5D) { return true }
+            guard consume(0x2C) else { return false }
+            skipWhitespace()
+        }
+        return false
+    }
+
+    private mutating func scanString() -> String? {
+        guard consume(0x22) else { return nil }
+        let start = offset - 1
+        var escaped = false
+        while offset < bytes.count {
+            let byte = bytes[offset]
+            offset += 1
+            if escaped {
+                escaped = false
+            } else if byte == 0x5C {
+                escaped = true
+            } else if byte == 0x22 {
+                let encodedString = Data(bytes[start..<offset])
+                return try? JSONDecoder().decode(String.self, from: encodedString)
+            } else if byte < 0x20 {
+                return nil
+            }
+        }
+        return nil
+    }
+
+    private mutating func scanNumber() -> Bool {
+        let start = offset
+        while offset < bytes.count {
+            switch bytes[offset] {
+            case 0x2B, 0x2D, 0x2E, 0x30...0x39, 0x45, 0x65:
+                offset += 1
+            default:
+                return offset > start
+            }
+        }
+        return offset > start
+    }
+
+    private mutating func scanLiteral(_ value: String) -> Bool {
+        let literal = Array(value.utf8)
+        guard offset + literal.count <= bytes.count,
+              bytes[offset..<(offset + literal.count)].elementsEqual(literal) else { return false }
+        offset += literal.count
+        return true
+    }
+
+    private mutating func skipWhitespace() {
+        while offset < bytes.count {
+            switch bytes[offset] {
+            case 0x20, 0x09, 0x0A, 0x0D: offset += 1
+            default: return
+            }
+        }
+    }
+
+    private mutating func consume(_ byte: UInt8) -> Bool {
+        guard offset < bytes.count, bytes[offset] == byte else { return false }
+        offset += 1
+        return true
+    }
+}
+
+enum AppAccessPolicyOperation: String {
+    case observation
+    case backgroundInput
+    case foregroundInput
+}
+
+struct AppAccessPolicyGrants: Equatable {
+    let observation: Bool
+    let backgroundInput: Bool
+    let foregroundInput: Bool
+
+    func allows(_ operation: AppAccessPolicyOperation) -> Bool {
+        switch operation {
+        case .observation: observation
+        case .backgroundInput: backgroundInput
+        case .foregroundInput: foregroundInput
+        }
+    }
+}
+
+/// The managed per-app policy. Its only identity key is a stable bundle identifier; UI labels
+/// such as an app's display name are deliberately not accepted or persisted here.
+struct AppAccessPolicy: Equatable {
+    let grantsByBundleIdentifier: [String: AppAccessPolicyGrants]
+
+    init(grantsByBundleIdentifier: [String: AppAccessPolicyGrants]) throws {
+        var canonicalGrants: [String: AppAccessPolicyGrants] = [:]
+        for (bundleIdentifier, grants) in grantsByBundleIdentifier {
+            guard Self.isValidBundleIdentifier(bundleIdentifier) else {
+                throw CurtainPrivateFile.error(EINVAL, path: "app access policy bundle identifier")
+            }
+            let canonicalIdentifier = bundleIdentifier.lowercased()
+            guard canonicalGrants[canonicalIdentifier] == nil else {
+                throw CurtainPrivateFile.error(EINVAL, path: "duplicate canonical app access policy bundle identifier")
+            }
+            canonicalGrants[canonicalIdentifier] = grants
+        }
+        self.grantsByBundleIdentifier = canonicalGrants
+    }
+
+    func allows(bundleIdentifier: String?, operation: AppAccessPolicyOperation) -> Bool {
+        guard let bundleIdentifier,
+              Self.isValidBundleIdentifier(bundleIdentifier),
+              let grants = grantsByBundleIdentifier[bundleIdentifier.lowercased()] else { return false }
+        return grants.allows(operation)
+    }
+
+    static func isValidBundleIdentifier(_ value: String) -> Bool {
+        let components = value.split(separator: ".", omittingEmptySubsequences: false)
+        guard components.count >= 2 else { return false }
+        return components.allSatisfy { component in
+            !component.isEmpty && component.contains(where: isASCIIAlphaNumeric) &&
+                component.allSatisfy { isASCIIAlphaNumeric($0) || $0 == "-" }
+        }
+    }
+
+    private static func isASCIIAlphaNumeric(_ character: Character) -> Bool {
+        guard let value = character.asciiValue else { return false }
+        return (65...90).contains(value) || (97...122).contains(value) || (48...57).contains(value)
+    }
+
+    func encoded() throws -> Data {
+        let apps: [String: [String: Bool]] = grantsByBundleIdentifier.mapValues { grants in
+            [
+                "observation": grants.observation,
+                "backgroundInput": grants.backgroundInput,
+                "foregroundInput": grants.foregroundInput
+            ]
+        }
+        let document: [String: Any] = [
+            "schemaVersion": AppAccessPolicyStore.schemaVersion,
+            "mode": "managed",
+            "apps": apps
+        ]
+        guard JSONSerialization.isValidJSONObject(document) else {
+            throw CurtainPrivateFile.error(EINVAL, path: "app access policy")
+        }
+        let data = try JSONSerialization.data(withJSONObject: document, options: [.sortedKeys])
+        guard data.count <= AppAccessPolicyStore.maxFileBytes else {
+            throw CurtainPrivateFile.error(EFBIG, path: "app access policy")
+        }
+        return data
+    }
+
+    fileprivate static func decode(_ data: Data, path: String) throws -> AppAccessPolicy {
+        var scanner = AppAccessPolicyJSONScanner(data: data)
+        guard scanner.hasUniqueObjectKeys() else {
+            throw CurtainPrivateFile.error(EINVAL, path: path)
+        }
+        guard let document = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              Set(document.keys) == Set(["schemaVersion", "mode", "apps"]),
+              let version = document["schemaVersion"] as? NSNumber,
+              CFGetTypeID(version) != CFBooleanGetTypeID(),
+              version.doubleValue == Double(AppAccessPolicyStore.schemaVersion),
+              let mode = document["mode"] as? String, mode == "managed",
+              let apps = document["apps"] as? [String: Any] else {
+            throw CurtainPrivateFile.error(EINVAL, path: path)
+        }
+
+        var grantsByBundleIdentifier: [String: AppAccessPolicyGrants] = [:]
+        for (bundleIdentifier, rawGrants) in apps {
+            guard isValidBundleIdentifier(bundleIdentifier),
+                  let grants = rawGrants as? [String: Any],
+                  Set(grants.keys) == Set(["observation", "backgroundInput", "foregroundInput"]),
+                  let observation = strictBoolean(grants["observation"]),
+                  let backgroundInput = strictBoolean(grants["backgroundInput"]),
+                  let foregroundInput = strictBoolean(grants["foregroundInput"]) else {
+                throw CurtainPrivateFile.error(EINVAL, path: path)
+            }
+            grantsByBundleIdentifier[bundleIdentifier] = AppAccessPolicyGrants(
+                observation: observation,
+                backgroundInput: backgroundInput,
+                foregroundInput: foregroundInput
+            )
+        }
+        return try AppAccessPolicy(grantsByBundleIdentifier: grantsByBundleIdentifier)
+    }
+
+    private static func strictBoolean(_ value: Any?) -> Bool? {
+        guard let number = value as? NSNumber,
+              CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
+        return number.boolValue
+    }
+}
+
+enum AppAccessPolicyStoreState {
+    /// No managed-policy file exists. Callers retain the pre-policy behavior.
+    case legacy
+    case managed(AppAccessPolicy)
+    /// A present policy could not be read and validated. Callers must reject all policy-gated work.
+    case unavailable
+
+    func allows(bundleIdentifier: String?, operation: AppAccessPolicyOperation) -> Bool {
+        switch self {
+        case .legacy:
+            return true
+        case .managed(let policy):
+            return policy.allows(bundleIdentifier: bundleIdentifier, operation: operation)
+        case .unavailable:
+            return false
+        }
+    }
+}
+
+enum AppAccessPolicyStore {
+    static let schemaVersion = 1
+    static let maxFileBytes = 65_536
+    private static let fileName = "app-access-policy.json"
+    private static let managedMarkerFileName = "app-access-policy-managed"
+    private static let managedMarkerContents = Data("managed-v1\n".utf8)
+
+    /// Missing policy and marker is the legacy mode. Unsafe, malformed, duplicate-key, unsupported,
+    /// or oversized state becomes unavailable so authorization checks fail closed.
+    static func load(at baseDirectory: URL? = nil) -> AppAccessPolicyStoreState {
+        do {
+            guard let directory = try CurtainIPCStore.directoryURL(baseDirectory: baseDirectory,
+                                                                    create: false) else {
+                return .legacy
+            }
+            let file = directory.appendingPathComponent(fileName, isDirectory: false)
+            if let data = try CurtainPrivateFile.read(file, maxBytes: maxFileBytes) {
+                return .managed(try AppAccessPolicy.decode(data, path: file.path))
+            }
+            // The marker is published before the first managed policy. Its presence prevents a
+            // deleted or interrupted policy from silently restoring legacy allow behavior.
+            let marker = directory.appendingPathComponent(managedMarkerFileName, isDirectory: false)
+            if try CurtainPrivateFile.read(marker, maxBytes: 64) != nil { return .unavailable }
+            return .legacy
+        } catch {
+            return .unavailable
+        }
+    }
+
+    static func save(_ policy: AppAccessPolicy, at baseDirectory: URL? = nil) throws {
+        let data = try policy.encoded()
+        guard let directory = try CurtainIPCStore.directoryURL(baseDirectory: baseDirectory,
+                                                                create: true) else {
+            throw CurtainPrivateFile.error(ENOENT, path: "app access policy IPC directory")
+        }
+        let marker = directory.appendingPathComponent(managedMarkerFileName, isDirectory: false)
+        try CurtainPrivateFile.writeAtomically(managedMarkerContents, to: marker)
+        let file = directory.appendingPathComponent(fileName, isDirectory: false)
+        try CurtainPrivateFile.writeAtomically(data, to: file)
+    }
+}
