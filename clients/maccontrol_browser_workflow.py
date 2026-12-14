@@ -22,6 +22,7 @@ from clients.maccontrol_operation_timeline import (
     OperationTimeline,
     transport_failure_kind,
 )
+from clients.maccontrol_browser_snapshot_diff import diff_browser_snapshots
 
 
 _SNAPSHOT_TOOL = "mac_browser_snapshot"
@@ -106,6 +107,7 @@ class WorkflowStep:
     url: str | None = None
     present: bool = True
     skip_if_missing: bool = False
+    include_diff: bool = False
 
     @classmethod
     def locate(
@@ -172,14 +174,20 @@ class WorkflowStep:
         *,
         timeout_ms: int = 5_000,
         poll_interval_ms: int = 100,
+        include_diff: bool = False,
     ) -> "WorkflowStep":
-        """Wait for a complete control snapshot to change and stabilize."""
+        """Wait for a complete control snapshot to change and stabilize.
+
+        ``include_diff`` opts into returning only safe added/removed controls
+        after the changed snapshot has been observed twice.
+        """
 
         return cls(
             step_id=step_id,
             kind="wait_for_snapshot_change",
             timeout_ms=timeout_ms,
             poll_interval_ms=poll_interval_ms,
+            include_diff=include_diff,
         )
 
     @classmethod
@@ -229,6 +237,7 @@ class StepEvidence:
     verified: bool | None = None
     observed: bool | None = None
     observation_count: int | None = None
+    snapshot_diff: dict[str, list[dict[str, Any]]] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {"step_id": self.step_id, "state": self.state}
@@ -244,6 +253,8 @@ class StepEvidence:
             result["observed"] = self.observed
         if self.observation_count is not None:
             result["observation_count"] = self.observation_count
+        if self.snapshot_diff is not None:
+            result["snapshot_diff"] = self.snapshot_diff
         return result
 
 
@@ -546,6 +557,7 @@ class BrowserWorkflowRunner:
             if step.kind == "wait_for_snapshot_change":
                 tracker = _SnapshotChangeTracker()
                 completed = False
+                baseline_snapshot: dict[str, Any] | None = None
                 record.observed = False
                 record.observation_count = 0
                 while (self._remaining(step_deadline) > 0 and
@@ -568,6 +580,8 @@ class BrowserWorkflowRunner:
                         stop_reason = stop.reason
                         break
                     record.observation_count = (record.observation_count or 0) + 1
+                    if step.include_diff and baseline_snapshot is None:
+                        baseline_snapshot = _copy_control_snapshot(snapshot)
                     transition = tracker.observe(_control_snapshot_signature(snapshot["items"]))
                     record.observed = tracker.changed
                     if transition == "state_cycle":
@@ -575,6 +589,17 @@ class BrowserWorkflowRunner:
                         stop_reason = "state_cycle"
                         break
                     if transition == "stable_change":
+                        if step.include_diff:
+                            try:
+                                snapshot_diff = diff_browser_snapshots(
+                                    baseline_snapshot or {}, _copy_control_snapshot(snapshot)
+                                )
+                                if snapshot_diff["added"] or snapshot_diff["removed"]:
+                                    record.snapshot_diff = snapshot_diff
+                            except Exception:
+                                record.state = "failed"
+                                stop_reason = "snapshot_unavailable"
+                                break
                         record.state = "observed"
                         last_confirmed = step.step_id
                         completed = True
@@ -1180,6 +1205,13 @@ class BrowserWorkflowRunner:
                     raise WorkflowDefinitionError("skip_if_missing must be a boolean")
             elif step.skip_if_missing is not False:
                 raise WorkflowDefinitionError("skip_if_missing is only configurable for action steps")
+            if step.kind == "wait_for_snapshot_change":
+                if type(step.include_diff) is not bool:
+                    raise WorkflowDefinitionError("include_diff must be a boolean")
+            elif step.include_diff is not False:
+                raise WorkflowDefinitionError(
+                    "include_diff is only configurable for wait_for_snapshot_change steps"
+                )
             if step.kind == "navigate":
                 _validate_navigation_url(step.url)
             elif step.url is not None:
@@ -1228,6 +1260,8 @@ def _workflow_to_json(workflow: BrowserWorkflow, *, include_sensitive_text: bool
             item["present"] = False
         if step.kind == "action" and step.skip_if_missing is True:
             item["skip_if_missing"] = True
+        if step.kind == "wait_for_snapshot_change" and step.include_diff is True:
+            item["include_diff"] = True
         if step.url is not None:
             item["url"] = step.url
         steps.append(item)
@@ -1312,6 +1346,10 @@ def _workflow_step_from_json(value: Any) -> WorkflowStep:
         kind != "action" or type(value["skip_if_missing"]) is not bool
     ):
         raise WorkflowDefinitionError("workflow JSON skip_if_missing field is invalid")
+    if "include_diff" in value and (
+        kind != "wait_for_snapshot_change" or type(value["include_diff"]) is not bool
+    ):
+        raise WorkflowDefinitionError("workflow JSON include_diff field is invalid")
     if kind in {"locate", "action"}:
         base_fields = {"step_id", "kind", "timeout_ms", "locator"}
         if kind == "action":
@@ -1385,13 +1423,17 @@ def _workflow_step_from_json(value: Any) -> WorkflowStep:
             present=item.get("present", True),
         )
     if kind == "wait_for_snapshot_change":
+        fields = {"step_id", "kind", "timeout_ms", "poll_interval_ms"}
+        if "include_diff" in value:
+            fields.add("include_diff")
         item = _require_workflow_json_fields(
-            value, {"step_id", "kind", "timeout_ms", "poll_interval_ms"}
+            value, fields
         )
         return WorkflowStep.wait_for_snapshot_change(
             _require_workflow_json_string(item["step_id"]),
             timeout_ms=item["timeout_ms"],
             poll_interval_ms=item["poll_interval_ms"],
+            include_diff=item.get("include_diff", False),
         )
     if kind == "navigate":
         item = _require_workflow_json_fields(value, {"step_id", "kind", "url", "timeout_ms"})
@@ -1474,6 +1516,16 @@ def _control_snapshot_signature(items: Sequence[Mapping[str, Any]]) -> tuple[tup
         )
         for item in items
     )
+
+
+def _copy_control_snapshot(snapshot: Mapping[str, Any]) -> dict[str, Any]:
+    """Copy validated snapshot metadata before retaining an opt-in baseline."""
+
+    copied = dict(snapshot)
+    items = snapshot.get("items")
+    if isinstance(items, list):
+        copied["items"] = [dict(item) if isinstance(item, Mapping) else item for item in items]
+    return copied
 
 
 class _SnapshotChangeTracker:
@@ -1654,6 +1706,7 @@ class AsyncBrowserWorkflowRunner(BrowserWorkflowRunner):
             if step.kind == "wait_for_snapshot_change":
                 tracker = _SnapshotChangeTracker()
                 completed = False
+                baseline_snapshot: dict[str, Any] | None = None
                 record.observed = False
                 record.observation_count = 0
                 while (self._remaining(step_deadline) > 0 and
@@ -1676,6 +1729,8 @@ class AsyncBrowserWorkflowRunner(BrowserWorkflowRunner):
                         stop_reason = stop.reason
                         break
                     record.observation_count = (record.observation_count or 0) + 1
+                    if step.include_diff and baseline_snapshot is None:
+                        baseline_snapshot = _copy_control_snapshot(snapshot)
                     transition = tracker.observe(_control_snapshot_signature(snapshot["items"]))
                     record.observed = tracker.changed
                     if transition == "state_cycle":
@@ -1683,6 +1738,17 @@ class AsyncBrowserWorkflowRunner(BrowserWorkflowRunner):
                         stop_reason = "state_cycle"
                         break
                     if transition == "stable_change":
+                        if step.include_diff:
+                            try:
+                                snapshot_diff = diff_browser_snapshots(
+                                    baseline_snapshot or {}, _copy_control_snapshot(snapshot)
+                                )
+                                if snapshot_diff["added"] or snapshot_diff["removed"]:
+                                    record.snapshot_diff = snapshot_diff
+                            except Exception:
+                                record.state = "failed"
+                                stop_reason = "snapshot_unavailable"
+                                break
                         record.state = "observed"
                         last_confirmed = step.step_id
                         completed = True

@@ -313,6 +313,10 @@
 
 **本機瀏覽器完整快照差異 helper（0.90.0／build 115）：**新增純本機 `clients/maccontrol_browser_snapshot_diff.py`，接受兩份完整、未截斷且同 browser/tab 的 `mac_browser_snapshot` `structuredContent`。嚴格檢查 snapshot/item 欄位 allowlist、連線與 busy 狀態，限制每份最多 100 個控制項；以 role/text/tag/type/disabled/checked 多重集合比對，忽略並不回傳 refs，變動項目呈現為移除加新增。輸出只含安全控制項欄位，不含 page metadata、URL、hash、欄位值或 snapshot 原文；未知欄位、正文 content、格式錯誤及不完整快照會以固定錯誤拒絕。URL 身分只依 server 回傳的遮蔽後 URL 字串比對；因 server 遮蔽 query string 與 fragment，相同可用 URL 不證明完整 URL 相同。離線合約測試使用合成快照，未啟動瀏覽器或操作外部網站；此 caller-side Python helper 不改 app runtime 或 MCP protocol。
 
+**本次 browser workflow 穩定快照差異 opt-in 增量（0.91.0／build 116）：**`wait_for_snapshot_change` 新增 `include_diff=True`。只有偵測到的變更連續兩次相同，且原始 baseline／穩定快照通過既有本機 diff helper 驗證並確有 added／removed 控制項時，step result 才附上僅含安全控制項欄位的 `snapshot_diff`；單純 ref 或順序變化不附空差異，cycle、錯誤、逾時、取消及無效快照不回傳差異。選項預設為 false，省略時既有 result 與 schema-v1 JSON 形狀維持不變；JSON 僅為 wait step 接受 exact bool，舊定義仍載入，false 匯出時省略。diff 不進 operation timeline；不改變工具呼叫、穩定條件或 ref 使用方式。fake-only sync／async 測試涵蓋輸出、預設隱私、失敗路徑、JSON 相容性及錯型值，未操作 GUI、真實瀏覽器或網站。
+
+隱私提醒：`snapshot_diff` 雖只含固定 allowlist 欄位且不會寫入 timeline，其中的 `text` 是頁面可見文字，可能包含敏感內容；啟用 `include_diff=True` 會把變動控制項文字回傳給呼叫端，只在這些文字適合提供給該呼叫端時啟用。
+
 ## 如何判定可以交付
 
 - MCP 欄位、舊客戶端相容性、視窗幾何、錯誤語意及鎖定競態進入 [既有 CI](../scripts/ci.sh)。無 AX 的背景操作沿用 [AppKit fixture](../tests/BackgroundInputFixture.swift) 和 [桌面驗收入口](../tests/test_background_input_fixture.py)。原生桌面驗收由明確啟用的測試執行，並記錄所用的 macOS、App 版本與顯示器配置。
