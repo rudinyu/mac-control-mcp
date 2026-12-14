@@ -5084,6 +5084,82 @@ private final class MacControlServer: MCPServer {
         }
     }
 
+    private struct ManagedAXPolicyTarget {
+        let application: NSRunningApplication
+        let bundleIdentifier: String
+    }
+
+    /// In managed mode, the ref itself identifies the process. The supplied app label is only
+    /// checked against that process; authorization always uses its stable bundle ID and ref start time.
+    private func managedAXPolicyTarget(_ args: [String: Any],
+                                       state: AppAccessPolicyStoreState) throws -> ManagedAXPolicyTarget? {
+        switch state {
+        case .legacy:
+            return nil
+        case .unavailable:
+            throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+        case .managed:
+            break
+        }
+
+        func deny() -> ToolFailure {
+            ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+        }
+
+        guard let refName = args["ref"] as? String, !refName.isEmpty,
+              case .found(let ref) = refs.lookup(refName),
+              refs.confirmCurrentRun(ref),
+              let target = NSRunningApplication(processIdentifier: ref.pid),
+              !target.isTerminated,
+              let bundleIdentifier = target.bundleIdentifier,
+              AppAccessPolicy.isValidBundleIdentifier(bundleIdentifier),
+              let processStart = processStartTime(ref.pid),
+              processStart.tv_sec == ref.processStart.tv_sec,
+              processStart.tv_usec == ref.processStart.tv_usec else {
+            throw deny()
+        }
+
+        var elementPID: pid_t = 0
+        guard AXUIElementGetPid(ref.element, &elementPID) == .success, elementPID == ref.pid else {
+            throw deny()
+        }
+
+        if let rawApp = args["app"] {
+            guard target.activationPolicy == .regular,
+                  let query = rawApp as? String,
+                  !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  query.caseInsensitiveCompare(bundleIdentifier) == .orderedSame
+                    || query.caseInsensitiveCompare(target.localizedName ?? "") == .orderedSame else {
+                throw deny()
+            }
+        }
+
+        guard refs.confirmCurrentRun(ref),
+              let current = NSRunningApplication(processIdentifier: ref.pid),
+              !current.isTerminated,
+              current.bundleIdentifier == bundleIdentifier,
+              let currentStart = processStartTime(ref.pid),
+              currentStart.tv_sec == ref.processStart.tv_sec,
+              currentStart.tv_usec == ref.processStart.tv_usec else {
+            throw deny()
+        }
+        return ManagedAXPolicyTarget(application: current, bundleIdentifier: bundleIdentifier)
+    }
+
+    private func requireManagedAXPolicy(_ state: AppAccessPolicyStoreState,
+                                        target: ManagedAXPolicyTarget?,
+                                        tool: String,
+                                        background: Bool,
+                                        action: String? = nil) throws {
+        guard let target else { return }
+        guard let operations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+            tool: tool, background: background, consumesScreenshotBaseline: false, action: action),
+              AppAccessPolicyEnforcement.allows(state, bundleIdentifier: target.bundleIdentifier,
+                                                operations: operations) else {
+            throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+        }
+    }
+
     /// Resolves a stable process identity before applying a native-input policy. Legacy mode keeps
     /// the established resolver and behavior. Managed/unavailable mode never authorizes a display
     /// name by itself, and screenshot-bound paths bind the resolved process to the captured window
@@ -10946,7 +11022,8 @@ private final class MacControlServer: MCPServer {
 
     // Looks up the ref in args[key] and checks that it still names the same kind of element in the same
     // running app. outcome says what did not happen when it does not, such as "no action was sent".
-    private func resolveRef(_ args: [String: Any], key: String, outcome: String) throws -> AXRef {
+    private func resolveRef(_ args: [String: Any], key: String, outcome: String,
+                            exactTarget: NSRunningApplication? = nil) throws -> AXRef {
         guard let refName = args[key] as? String, !refName.isEmpty else {
             throw ToolFailure("\(key) must be a ref from mac_ui_tree.")
         }
@@ -10963,7 +11040,12 @@ private final class MacControlServer: MCPServer {
         case .unknownSnapshot(let snapshot):
             throw ToolFailure("Unknown or expired ref \(refName): snapshot \(snapshot) is unknown to this mac-control session, as when it is from before mac-control restarted or was replaced long ago; \(outcome). Call mac_ui_tree again and use a ref from it.", .staleRef)
         }
-        let target = try targetApp(args)
+        let target: NSRunningApplication?
+        if let exactTarget {
+            target = exactTarget
+        } else {
+            target = try targetApp(args)
+        }
         try requireAccessibility()
         let name = NSRunningApplication(processIdentifier: ref.pid)?.localizedName ?? "The app"
         if let target, target.processIdentifier != ref.pid {
@@ -11808,17 +11890,42 @@ private final class MacControlServer: MCPServer {
             throw ToolFailure("Could not create the Accessibility text range; selection was not changed.", .internalError)
         }
 
-        guard let target = try targetApp(args) else {
-            throw ToolFailure("app is required and must name the running app that owns ref.")
+        guard let appName = args["app"] as? String,
+              !appName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw ToolFailure("app must be a non-empty app name or bundle ID.")
         }
-        let ref = try resolveRef(args, key: "ref", outcome: "text selection was not changed")
-        guard target.processIdentifier == ref.pid else {
-            throw ToolFailure("The selected ref no longer belongs to the named app process; text selection was not changed. Refresh the Accessibility tree.", .staleRef)
-        }
-        try requireUnlocked()
+        let appAccessPolicy = AppAccessPolicyStore.load()
+        let policyTarget = try managedAXPolicyTarget(args, state: appAccessPolicy)
+        let target: NSRunningApplication
+        let ref: AXRef
+        let foregroundBefore: NSRunningApplication
+        if let policyTarget {
+            target = policyTarget.application
+            try requireUnlocked()
+            guard let foreground = focusedApp(), !foreground.isTerminated else {
+                throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+            }
+            let background = foreground.processIdentifier != target.processIdentifier
+            try requireManagedAXPolicy(appAccessPolicy, target: policyTarget,
+                                       tool: "mac_ax_select_text", background: background)
+            ref = try resolveRef(args, key: "ref", outcome: "text selection was not changed",
+                                 exactTarget: target)
+            foregroundBefore = foreground
+        } else {
+            guard let legacyTarget = try targetApp(args) else {
+                throw ToolFailure("app is required and must name the running app that owns ref.")
+            }
+            target = legacyTarget
+            ref = try resolveRef(args, key: "ref", outcome: "text selection was not changed")
+            guard target.processIdentifier == ref.pid else {
+                throw ToolFailure("The selected ref no longer belongs to the named app process; text selection was not changed. Refresh the Accessibility tree.", .staleRef)
+            }
+            try requireUnlocked()
 
-        guard let foregroundBefore = focusedApp(), !foregroundBefore.isTerminated else {
-            throw ToolFailure("Could not confirm the frontmost process, so the field's focus could not be guarded; text selection was not changed.", .focusLost)
+            guard let foreground = focusedApp(), !foreground.isTerminated else {
+                throw ToolFailure("Could not confirm the frontmost process, so the field's focus could not be guarded; text selection was not changed.", .focusLost)
+            }
+            foregroundBefore = foreground
         }
         let appElement = AXUIElementCreateApplication(target.processIdentifier)
         AXUIElementSetMessagingTimeout(appElement, axMessagingTimeout)
@@ -11990,9 +12097,17 @@ private final class MacControlServer: MCPServer {
         } else if args["value"] != nil {
             throw ToolFailure("value is only used with set_value.")
         }
+        let appAccessPolicy = AppAccessPolicyStore.load()
+        let policyTarget = try managedAXPolicyTarget(args, state: appAccessPolicy)
+        try requireManagedAXPolicy(appAccessPolicy, target: policyTarget,
+                                   tool: "mac_ax_action", background: background, action: action)
         let ref: AXRef
         let requestedApp: NSRunningApplication?
-        if requiresNamedApp && hasBackgroundArgument && explicitBackground {
+        if let policyTarget {
+            ref = try resolveRef(args, key: "ref", outcome: "no action was sent",
+                                 exactTarget: policyTarget.application)
+            requestedApp = requiresNamedApp ? policyTarget.application : nil
+        } else if requiresNamedApp && hasBackgroundArgument && explicitBackground {
             guard let target = try targetApp(args) else {
                 throw ToolFailure("With background, app is required and must name a running app; no action was sent.")
             }
