@@ -111,6 +111,8 @@
 
 **本機 `mac_ax_action` mutation-time grant recheck（0.108.7/build 140；2026-12-15）：**每個實際 AX setter／perform-action 前重新讀取 `AppAccessPolicyStore`，重新解析目前 ref owner，核對 PID、process-start 與 bundle ID 必須和傳入的 exact `AXRef` 相符，再用目前 action/background 重新計算 `mac_ax_action` grant。`focus`／`raise` 要 foregroundInput；其他 action 依目前背景／前景路徑要 backgroundInput／foregroundInput；managed grant 缺少、owner 不一致或 policy unavailable 均在 AX mutation 前拒絕。Legacy 維持原行為。已在目標狀態的 state action 於 mutation gate 前返回，不額外重查授權；這個 gate 不呼叫 activation/focus API。離線 component contract 使用正式 route mapping、policy store/enforcement 及 shared lock，驗證 entry grant 通過後再撤銷時零模擬 AX dispatch，以及 reused-PID/process-start mismatch 拒絕；不執行 MCP handler 或 AX API。policy read 到 AX call 間仍有窄 race，live GUI／第三方 App acceptance 未執行。
 
+**本機 `mac_ax_select_text` mutation-time grant recheck（0.108.8/build 141；2026-12-15）：**既有 `requireCurrentTextSelectionField` 通過後、`AXSelectedTextRange` setter 前重新載入目前 policy，重新解析 ref owner 並核對 exact ref 的 PID、process-start、bundle ID，再依 gate 當下 target/frontmost PID 選擇 backgroundInput 或 foregroundInput grant。managed 身分不符、grant 撤銷、foreground 無法確認或 policy unavailable 都在 setter 前以零 delivery 拒絕；legacy 保留原行為。此 gate 不 activation、不改焦點、不改欄位文字，也不額外讀取或變更選取範圍。離線 component contract 使用正式 route mapping、store/enforcement 與 shared lock，涵蓋 entry grant 通過後撤銷、reused-PID/process-start mismatch；測試不呼叫 MCP handler 或 AX API。policy read 到 AX setter 間仍有狹窄 race；live GUI／第三方 App acceptance 未執行。
+
 ### 7．多工作階段與可見操作提示
 
 先讓同一 MCP 連線能分別保留不同視窗的觀察，再讓不同連線在確定互不影響的目標程序上並行背景操作。現有跨程序輸入鎖仍用於全域鍵鼠、前景切換、顯示器配置與簾幕。共享同一個 App 鍵盤焦點的視窗以程序為單位排隊。新舊 Helper 同時執行時，使用雙方都能遵守的鎖定方式。[既有跨程序鎖](../Sources/MacControl/SharedLock.swift) · [Codex 背景並行操作](https://openai.com/index/codex-for-almost-everything/)

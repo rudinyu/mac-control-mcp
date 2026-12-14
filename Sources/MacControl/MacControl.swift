@@ -5370,6 +5370,33 @@ private final class MacControlServer: MCPServer {
                                   background: background, action: action)
     }
 
+    /// Re-reads the current grant immediately before setting a text selection. The current
+    /// foreground app chooses the route; the ref must still identify the exact granted process.
+    private func requireCurrentAXTextSelectionPolicy(_ args: [String: Any], ref: AXRef) throws {
+        let state = AppAccessPolicyStore.load()
+        if case .legacy = state { return }
+
+        func deny() -> ToolFailure {
+            ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+        }
+
+        guard let target = try managedAXPolicyTarget(args, state: state),
+              let refOwnerIdentity = target.refOwnerIdentity else { throw deny() }
+        let expectedRefIdentity = AppAccessPolicyAXProcessIdentity(
+            pid: Int32(ref.pid),
+            processStartSeconds: Int64(ref.processStart.tv_sec),
+            processStartMicroseconds: ref.processStart.tv_usec,
+            bundleIdentifier: ref.bundleIdentifier)
+        guard AppAccessPolicyEnforcement.matchesAXProcessIdentity(target.identity, expectedRefIdentity),
+              AppAccessPolicyEnforcement.matchesAXProcessIdentity(refOwnerIdentity, expectedRefIdentity) else {
+            throw deny()
+        }
+        try requireCurrentManagedAXPolicyTarget(target, owner: refs.owner(ref.pid), requireOwner: true)
+        guard let foreground = focusedApp(), !foreground.isTerminated else { throw deny() }
+        let background = foreground.processIdentifier != target.identity.pid
+        try requireManagedAXPolicy(state, target: target, tool: "mac_ax_select_text", background: background)
+    }
+
     /// Resolves a stable process identity before applying a native-input policy. Legacy mode keeps
     /// the established resolver and behavior. Managed/unavailable mode never authorizes a display
     /// name by itself, and screenshot-bound paths bind the resolved process to the captured window
@@ -12284,6 +12311,7 @@ private final class MacControlServer: MCPServer {
                                              expectedFullText: expectedFullText,
                                              foregroundPID: foregroundBefore.processIdentifier,
                                              delivered: false)
+        try requireCurrentAXTextSelectionPolicy(args, ref: ref)
         let setError = AXUIElementSetAttributeValue(ref.element, kAXSelectedTextRangeAttribute as CFString, axRange)
         guard setError == .success else {
             switch setError {
