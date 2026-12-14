@@ -1,7 +1,7 @@
 """Explicit local file export for privacy-safe operation timelines.
 
-The core OperationTimeline remains in-memory only. This helper writes only when a
-caller supplies a destination and uses its sanitized, size-bounded JSON export.
+The core OperationTimeline remains in-memory only. These helpers write only when a
+caller supplies a destination and use its sanitized, size-bounded JSON or HTML output.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ import secrets
 import stat
 from pathlib import Path
 
-from clients.maccontrol_operation_timeline import MAX_JSON_BYTES, OperationTimeline
+from clients.maccontrol_operation_timeline import MAX_HTML_BYTES, MAX_JSON_BYTES, OperationTimeline
 
 
 class OperationTimelineExportError(RuntimeError):
@@ -32,6 +32,35 @@ def export_operation_timeline_json(
 
     if type(timeline) is not OperationTimeline:
         raise TypeError("timeline must be an OperationTimeline")
+    absolute_target, target_name = _resolve_target(target)
+    encoded = timeline.to_json().encode("utf-8")
+    if len(encoded) > MAX_JSON_BYTES:
+        raise ValueError("operation timeline export exceeds the JSON byte limit")
+
+    return _publish_payload(encoded, absolute_target, target_name, "JSON")
+
+
+def export_operation_timeline_html(
+    timeline: OperationTimeline,
+    target: str | os.PathLike[str],
+) -> Path:
+    """Write allowlisted, escaped static HTML to a new local file.
+
+    The caller must explicitly provide the destination. This does not open a
+    browser or save automatically.
+    """
+
+    if type(timeline) is not OperationTimeline:
+        raise TypeError("timeline must be an OperationTimeline")
+    absolute_target, target_name = _resolve_target(target)
+    encoded = timeline.to_html().encode("utf-8")
+    if len(encoded) > MAX_HTML_BYTES:
+        raise ValueError("operation timeline export exceeds the HTML byte limit")
+
+    return _publish_payload(encoded, absolute_target, target_name, "HTML")
+
+
+def _resolve_target(target: str | os.PathLike[str]) -> tuple[Path, str]:
     try:
         raw_target = os.fspath(target)
     except TypeError as error:
@@ -41,14 +70,22 @@ def export_operation_timeline_json(
     if not raw_target or "\x00" in raw_target:
         raise ValueError("target must be a non-empty filesystem path")
 
-    encoded = timeline.to_json().encode("utf-8")
-    if len(encoded) > MAX_JSON_BYTES:
-        raise ValueError("operation timeline export exceeds the JSON byte limit")
-
     absolute_target = Path(os.path.abspath(raw_target))
     target_name = absolute_target.name
     if not target_name or target_name in {".", ".."}:
         raise ValueError("target must name a file")
+    return absolute_target, target_name
+
+
+def _publish_payload(
+    encoded: bytes,
+    absolute_target: Path,
+    target_name: str,
+    format_name: str,
+) -> Path:
+    byte_limit = MAX_JSON_BYTES if format_name == "JSON" else MAX_HTML_BYTES
+    if len(encoded) > byte_limit:
+        raise ValueError(f"operation timeline export exceeds the {format_name} byte limit")
 
     directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
@@ -113,7 +150,7 @@ def export_operation_timeline_json(
         except OSError as error:
             _cleanup_partial_or_raise(directory_fd, partial_name, partial_identity, absolute_target)
             raise OperationTimelineExportError(
-                "could not publish the operation timeline JSON without replacing an existing target"
+                f"could not publish the operation timeline {format_name} without replacing an existing target"
             ) from error
         published = True
         _verify_published_target(
@@ -124,7 +161,7 @@ def export_operation_timeline_json(
             os.unlink(partial_name, dir_fd=directory_fd)
         except OSError as error:
             raise OperationTimelineExportError(
-                f"timeline JSON was created at {absolute_target}, but its complete temporary link "
+                f"timeline {format_name} was created at {absolute_target}, but its complete temporary link "
                 f"could not be removed at {absolute_target.parent / partial_name}"
             ) from error
         return absolute_target
