@@ -311,6 +311,8 @@
 
 **本次瀏覽器 snapshot-change workflow 增量（0.89.0／build 114）：**同步與 async `BrowserWorkflowRunner` 新增唯讀 `wait_for_snapshot_change` step。以同一 browser/tab 的第一份完整 DOM control snapshot 為 baseline，只在記憶體比較 role/text/tag/type/disabled/checked；ref 不參與 signature。只有新狀態連續兩次相同才成功，若變化後回到 baseline 則以固定 `state_cycle` 停止；最多觀察 64 次並沿用既有 timeout／25–1000ms polling bounds。截斷、身份不符、snapshot 欄位格式錯誤、transport error、timeout 或取消均 fail closed，不派送 mutation；後續 action 仍重新 snapshot 取得 ref。step result 僅帶固定 state、observed 布林值與 observation_count，timeline 僅記固定 step enum 和 transport outcome，不存文字、ref、hash、URL、tab ID 或 snapshot 本文。schema v1 嚴格接受此 step 的 timeout/poll 欄位。fake-only sync／async 測試涵蓋 ref-independent stable change、state cycle、timeout、invalid snapshot、64 次上限、後續 action fresh ref、timeline/結果隱私與 async cancellation；未操作 GUI、真實 App 或瀏覽器。此切片只完成第 15 項的 snapshot-change wait，不代表第 15／16 項完整驗收。
 
+**本機瀏覽器完整快照差異 helper（0.90.0／build 115）：**新增純本機 `clients/maccontrol_browser_snapshot_diff.py`，接受兩份完整、未截斷且同 browser/tab 的 `mac_browser_snapshot` `structuredContent`。嚴格檢查 snapshot/item 欄位 allowlist、連線與 busy 狀態，限制每份最多 100 個控制項；以 role/text/tag/type/disabled/checked 多重集合比對，忽略並不回傳 refs，變動項目呈現為移除加新增。輸出只含安全控制項欄位，不含 page metadata、URL、hash、欄位值或 snapshot 原文；未知欄位、正文 content、格式錯誤及不完整快照會以固定錯誤拒絕。URL 身分只依 server 回傳的遮蔽後 URL 字串比對；因 server 遮蔽 query string 與 fragment，相同可用 URL 不證明完整 URL 相同。離線合約測試使用合成快照，未啟動瀏覽器或操作外部網站；此 caller-side Python helper 不改 app runtime 或 MCP protocol。
+
 ## 如何判定可以交付
 
 - MCP 欄位、舊客戶端相容性、視窗幾何、錯誤語意及鎖定競態進入 [既有 CI](../scripts/ci.sh)。無 AX 的背景操作沿用 [AppKit fixture](../tests/BackgroundInputFixture.swift) 和 [桌面驗收入口](../tests/test_background_input_fixture.py)。原生桌面驗收由明確啟用的測試執行，並記錄所用的 macOS、App 版本與顯示器配置。
