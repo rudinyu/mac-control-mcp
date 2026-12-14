@@ -38,6 +38,12 @@ enum BrowserBridgeRegistrationEvidence: String {
 enum CapabilityDiagnostics {
     private static let screenCaptureKitFramework =
         "/System/Library/Frameworks/ScreenCaptureKit.framework/ScreenCaptureKit"
+    private static let virtualDisplayRuntimeClassNames = [
+        "CGVirtualDisplayDescriptor",
+        "CGVirtualDisplay",
+        "CGVirtualDisplaySettings",
+        "CGVirtualDisplayMode"
+    ]
 
     static func currentReport(runtimeVersion: String,
                               skyLightCaptureLoadable: Bool,
@@ -58,8 +64,12 @@ enum CapabilityDiagnostics {
                            screenRecordingGranted: Bool,
                            screenCaptureKitLoadable: Bool,
                            skyLightCaptureLoadable: Bool,
-                           browserBridgeEvidence: [String: BrowserBridgeRegistrationEvidence] = [:]) -> [String: Any] {
+                           browserBridgeEvidence: [String: BrowserBridgeRegistrationEvidence] = [:],
+                           virtualDisplayClassExists: (String) -> Bool = { NSClassFromString($0) != nil }) -> [String: Any] {
         let safeRuntimeVersion = safeVersion(runtimeVersion)
+        let virtualDisplayClassesAvailable = virtualDisplayRuntimeClassNames
+            .map(virtualDisplayClassExists)
+            .allSatisfy { $0 }
 
         func bridgeReport(_ browser: String) -> [String: Any] {
             let registrationEvidence = browserBridgeEvidence[browser, default: .unknown]
@@ -102,6 +112,7 @@ enum CapabilityDiagnostics {
                     loadable: skyLightCaptureLoadable,
                     unavailableCode: "private_symbols_unavailable")
             ],
+            "virtual_display": virtualDisplayReport(classesAvailable: virtualDisplayClassesAvailable),
             "client_approval": [
                 "status": "unknown",
                 "error_code": "client_approval_state_not_exposed"
@@ -111,6 +122,16 @@ enum CapabilityDiagnostics {
                 "verified_count": NSNull(),
                 "error_code": "no_persisted_app_results"
             ]
+        ]
+    }
+
+    private static func virtualDisplayReport(classesAvailable: Bool) -> [String: Any] {
+        [
+            "runtime_class_presence": classesAvailable ? "all_present" : "one_or_more_missing",
+            "evidence_scope": "class_presence_only",
+            "implementation_status": "not_implemented",
+            "test_status": "not_tested",
+            "error_code": classesAvailable ? "none" : "required_runtime_class_unavailable"
         ]
     }
 
