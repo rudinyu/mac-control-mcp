@@ -1240,6 +1240,8 @@ def run_focus_visual_contract():
     if static.get("line_pixel_series") != [True, True, True, True] \
             or static.get("first_responder_is_target") is not False:
         raise AssertionError("The unfocused static-line control scenario is invalid")
+    if any(scenario.get("window_is_key") is not False for scenario in scenarios.values()):
+        raise AssertionError("The focus-line scenarios did not preserve their non-key-window ground truth")
     if report.get("same_pixel_changes_with_different_focus_truth") is not True:
         raise AssertionError("The contract did not demonstrate that pixel changes alone cannot establish focus")
     required_receipt_fields = {
@@ -1250,6 +1252,153 @@ def run_focus_visual_contract():
     }
     if not required_receipt_fields.issubset(set(report.get("receipt_ground_truth_fields", []))):
         raise AssertionError("The fixture contract omitted independent responder, key-window, or input receipt fields")
+
+    # Connect the fixture's controlled line-pixel series to the exact pure pixel
+    # classifiers used by the app-compatibility harness. These are deterministic
+    # one-channel crops; this contract does not capture or inspect a desktop image.
+    sys.path.insert(0, str(ROOT / "tests"))
+    from argparse import Namespace
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import test_app_compatibility as app_compatibility
+    import test_app_compatibility_contract as app_compatibility_contract
+
+    surface = {"width": 32, "height": 32}
+    field = {"region": {"x": 0.0, "y": 0.0, "width": 1.0, "height": 1.0}}
+    focus_point = (0.5, 0.5)
+
+    def synthetic_crop(line_visible, crop_field=field, crop_surface=surface,
+                       crop_focus_point=focus_point):
+        left, top, width, height = app_compatibility.crop_pixel_dimensions(crop_field, crop_surface)
+        pixels = bytearray([224] * (width * height))
+        if line_visible:
+            column = round(crop_focus_point[0] * crop_surface["width"]) - left
+            center_row = round(crop_focus_point[1] * crop_surface["height"]) - top
+            run_length = min(height, max(5, math.ceil(height * 0.36)))
+            row_start = max(0, min(height - run_length, center_row - run_length // 2))
+            for row in range(row_start, row_start + run_length):
+                pixels[row * width + column] = 24
+        return width, height, bytes(pixels)
+
+    route_stub_for_geometry = app_compatibility_contract.VisualRunStub(
+        "empty", caret_pixel_change_visible=False, app_name="wechat")
+    route_ocr_for_geometry = app_compatibility_contract.FakeVisualOCR(route_stub_for_geometry)
+    route_observations = route_ocr_for_geometry.recognize(b"visual-frame-1")[2]
+    route_surface = {"width": 1000, "height": 800}
+    route_field = app_compatibility.visual_field_region(
+        route_observations, app_compatibility.APPS["wechat"]["labels"])
+    _, _, route_focus_point = app_compatibility.visual_focus_click_point(
+        route_field["anchor"], route_field, route_surface)
+
+    class FixtureScenarioOCR(app_compatibility_contract.FakeVisualOCR):
+        def __init__(self, stub, scenario_crops):
+            super().__init__(stub)
+            self.scenario_crops = scenario_crops
+
+        def grayscale_crop(self, image_data, region, surface, *, timeout=25):
+            frame_number = int(image_data.decode().rsplit("-", 1)[1])
+            if frame_number <= len(self.scenario_crops):
+                return self.scenario_crops[frame_number - 1]
+            return super().grayscale_crop(image_data, region, surface, timeout=timeout)
+
+    def run_fake_app_compatibility_route(scenario_crops):
+        stub = app_compatibility_contract.VisualRunStub(
+            "empty", caret_pixel_change_visible=False, app_name="wechat")
+        stub.capture_method = "screen_capture_kit"
+        args = Namespace(
+            app="wechat", route="visual", window_state="visible", baseline_pixels=(1000, 800),
+            app_version=None, mcp_server=str(ROOT / ".build" / "mac-control-mcp"),
+            output=None, window_id=None, click_method=None, wait_after_ms=None,
+            diagnose_focus=False, diagnose_wechat_ocr=False,
+        )
+        with (patch.object(app_compatibility, "exact_app_version", return_value="4.2.1"),
+              patch.object(app_compatibility.subprocess, "run",
+                           return_value=SimpleNamespace(stdout="26.0")),
+              patch.object(app_compatibility, "MCPClient", return_value=stub),
+              patch.object(app_compatibility, "LocalVisionOCR",
+                           side_effect=lambda: FixtureScenarioOCR(stub, scenario_crops))):
+            result, exit_status = app_compatibility.run(args)
+        return result, exit_status, stub
+
+    classifier_evidence = {}
+    for scenario_name in ("focused_blinking", "unfocused_static", "unfocused_blinking"):
+        scenario = scenarios[scenario_name]
+        series = scenario.get("line_pixel_series")
+        if not isinstance(series, list) or not series or any(type(value) is not bool for value in series):
+            raise AssertionError(f"The fixture returned invalid line pixels for {scenario_name}")
+        frame_count = app_compatibility.FOCUS_BLINK_MAX_CAPTURE_COUNT
+        expanded_series = [series[index % len(series)] for index in range(frame_count)]
+        crops = [synthetic_crop(line_visible) for line_visible in expanded_series]
+        candidate_observations = [
+            app_compatibility.visual_focus_caret_candidate_visible(
+                crop, field, surface, focus_point)
+            for crop in crops
+        ]
+        if candidate_observations != expanded_series:
+            raise AssertionError(
+                f"The caret-pixel classifier did not reproduce fixture scenario {scenario_name}")
+
+        pixel_delta_candidate = app_compatibility.visual_focus_caret_pixel_delta_candidate(
+            crops[0], crops[1], field, surface, focus_point)
+        blink_summary = app_compatibility.visual_focus_blink_summary(
+            candidate_observations, complete=True)
+        visible_only_status = app_compatibility.classify_visual_focus_evidence(
+            any(candidate_observations), independent_indicator_verified=False)
+        delta_status = app_compatibility.classify_visual_focus_evidence(
+            pixel_delta_candidate, independent_indicator_verified=False)
+        if visible_only_status == "verified" or delta_status == "verified":
+            raise AssertionError(
+                f"Caret pixels alone incorrectly proved focus for {scenario_name}")
+        route_crops = [
+            synthetic_crop(line_visible, route_field, route_surface, route_focus_point)
+            for line_visible in series[:2]
+        ]
+        route_result, route_status, route_stub = run_fake_app_compatibility_route(route_crops)
+        if route_status != 1 or route_result.get("overall") != "failed":
+            raise AssertionError(
+                f"The app-compatibility route did not fail closed for {scenario_name}")
+        expected_route_status = ("caret_pixel_candidate_only" if pixel_delta_candidate
+                                 else "no_supported_signal")
+        if route_result.get("visual_evidence", {}).get("focus_proof_status") != expected_route_status \
+                or route_result.get("visual_evidence", {}).get("focus_proof_status") == "verified":
+            raise AssertionError(
+                f"The app-compatibility route misclassified candidate-only pixels for {scenario_name}")
+        route_input_counts = route_result.get("input_counts", {})
+        if any(route_input_counts.get(action) != 0 for action in ("type", "enter", "send")):
+            raise AssertionError(
+                f"The fail-closed app-compatibility route dispatched type/Enter/send for {scenario_name}")
+        route_actions = [arguments.get("action") for name, arguments in route_stub.calls
+                         if name == "mac_computer_use"]
+        if route_actions != ["screenshot", "click"]:
+            raise AssertionError(
+                f"The fake route made an unexpected action for {scenario_name}: {route_actions}")
+        classifier_evidence[scenario_name] = {
+            "candidate_observations": candidate_observations,
+            "pixel_delta_candidate": pixel_delta_candidate,
+            "blink_summary": blink_summary,
+            "visible_only_status": visible_only_status,
+            "delta_status": delta_status,
+            "route_focus_status": expected_route_status,
+            "route_type_count": route_input_counts.get("type"),
+            "route_enter_count": route_input_counts.get("enter"),
+            "route_send_count": route_input_counts.get("send"),
+        }
+
+    if classifier_evidence["focused_blinking"] != classifier_evidence["unfocused_blinking"]:
+        raise AssertionError(
+            "Focused and unfocused blinking scenarios did not yield identical classifier evidence")
+    if classifier_evidence["focused_blinking"]["blink_summary"] != "alternating_caret_like_pixels" \
+            or classifier_evidence["focused_blinking"]["pixel_delta_candidate"] is not True:
+        raise AssertionError("The blinking fixture controls did not produce the expected pixel candidate pattern")
+    if classifier_evidence["unfocused_static"]["blink_summary"] != "steady_caret_like_pixels" \
+            or classifier_evidence["unfocused_static"]["blink_summary"] == "alternating_caret_like_pixels" \
+            or classifier_evidence["unfocused_static"]["pixel_delta_candidate"] is not False:
+        raise AssertionError("The static unfocused control was misclassified as an alternating blink")
+    if any(evidence["visible_only_status"] != "caret_pixel_candidate_only"
+           for evidence in classifier_evidence.values()):
+        raise AssertionError("Visible caret-like pixels did not remain candidate-only evidence")
+
     run_focus_receipt_wait_contract()
     source = Path(__file__).read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(__file__))
@@ -1281,7 +1430,9 @@ def run_focus_visual_contract():
             "Initial focus receipt did not settle within the bounded wait:",
     )):
         raise AssertionError("The focus receipt waiter lost its bounded initialization convergence check")
-    print("PASS: identical blinking line pixels correspond to focused and unfocused ground truth; static control and receiver fields are present")
+    print("PASS: fixture ground truth connects to the app-compatibility pixel classifiers; "
+          "focused and unfocused blinking evidence matches, static control does not blink, "
+          "caret pixels remain unverified, and type/Enter/send=0")
     return 0
 
 
