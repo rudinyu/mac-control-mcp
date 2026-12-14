@@ -24,6 +24,9 @@ private enum VisualRegionPixelAdapterTests {
         precondition(VisualRegionPixelAdapter.fingerprint(image: first, x: 15, y: 15, width: 2, height: 2) == nil)
         testPixelDiffReturnsNullBoundsForUnchangedCrop()
         testPixelDiffCountsSeparatedPixelsInFullImageCoordinates()
+        testPixelDiffUsesEightConnectedDeterministicRegions()
+        testPixelDiffCapsRegionsInTopLeftOrder()
+        testPixelDiffMarksScratchBudgetExhaustionWithoutLosingAggregate()
         testPixelDiffRejectsInvalidAndOverBudgetInputs()
         testTopLeftPixelRows()
         testFractionalWindowEdgesRemainInScope()
@@ -56,6 +59,8 @@ private enum VisualRegionPixelAdapterTests {
         }
         precondition(diff.changedPixelCount == 0)
         precondition(diff.bounds == nil, "unchanged pixels must use null bounds")
+        precondition(diff.regions.isEmpty && !diff.regionsTruncated,
+                     "unchanged pixels must have an empty, complete region list")
     }
 
     private static func testPixelDiffCountsSeparatedPixelsInFullImageCoordinates() {
@@ -72,10 +77,85 @@ private enum VisualRegionPixelAdapterTests {
                      "the exact count must not count unchanged pixels inside the bounding rectangle")
         precondition(diff.bounds == VisualRegionPixelDiffBounds(x: 3, y: 3, width: 5, height: 4),
                      "the half-open bounds must include the crop offset in full screenshot pixels")
+        precondition(diff.regions == [
+            VisualRegionPixelDiffRegion(changedPixelCount: 1,
+                                        bounds: VisualRegionPixelDiffBounds(x: 3, y: 3, width: 1, height: 1)),
+            VisualRegionPixelDiffRegion(changedPixelCount: 1,
+                                        bounds: VisualRegionPixelDiffBounds(x: 7, y: 3, width: 1, height: 1)),
+            VisualRegionPixelDiffRegion(changedPixelCount: 1,
+                                        bounds: VisualRegionPixelDiffBounds(x: 5, y: 6, width: 1, height: 1))
+        ], "separate components must be in deterministic top-to-bottom then left-to-right order")
+        precondition(!diff.regionsTruncated)
         if let bounds = diff.bounds {
             precondition(bounds.x + bounds.width == 8 && bounds.y + bounds.height == 7,
                          "the rectangle's right and bottom edges are exclusive")
         }
+    }
+
+    private static func testPixelDiffUsesEightConnectedDeterministicRegions() {
+        let width = 6
+        let height = 4
+        let baseline = rgbaBuffer(width: width, height: height, changed: [])
+        let final = rgbaBuffer(width: width, height: height,
+                               changed: [1 + 1 * width, 2 + 2 * width, 4 + 1 * width])
+        guard let diff = VisualRegionPixelAdapter.rgba8Difference(
+            baseline: baseline, final: final, width: width, height: height,
+            originX: 10, originY: 20) else {
+            preconditionFailure("valid synthetic buffers must produce region details")
+        }
+        precondition(diff.regions == [
+            VisualRegionPixelDiffRegion(changedPixelCount: 2,
+                                        bounds: VisualRegionPixelDiffBounds(x: 11, y: 21, width: 2, height: 2)),
+            VisualRegionPixelDiffRegion(changedPixelCount: 1,
+                                        bounds: VisualRegionPixelDiffBounds(x: 14, y: 21, width: 1, height: 1))
+        ], "diagonally adjacent pixels share an 8-connected region; equal top rows sort by x")
+        precondition(!diff.regionsTruncated)
+    }
+
+    private static func testPixelDiffCapsRegionsInTopLeftOrder() {
+        let width = 260
+        let changed = Set(stride(from: 0, to: width, by: 2))
+        guard let diff = VisualRegionPixelAdapter.rgba8Difference(
+            baseline: rgbaBuffer(width: width, height: 1, changed: []),
+            final: rgbaBuffer(width: width, height: 1, changed: changed),
+            width: width, height: 1) else {
+            preconditionFailure("valid synthetic buffers must produce a capped region result")
+        }
+        precondition(diff.changedPixelCount == 130,
+                     "the aggregate count remains exact when the returned region list is capped")
+        precondition(diff.bounds == VisualRegionPixelDiffBounds(x: 0, y: 0, width: 259, height: 1))
+        precondition(diff.regions.count == 64 && diff.regionsTruncated,
+                     "the output must cap individual regions and signal omitted components")
+        precondition(diff.regions.first?.bounds.x == 0 && diff.regions.last?.bounds.x == 126,
+                     "the capped list must contain the first components in top-left order")
+    }
+
+    private static func testPixelDiffMarksScratchBudgetExhaustionWithoutLosingAggregate() {
+        let width = 40_000
+        let changed = Set(stride(from: 0, to: width, by: 2))
+        guard let diff = VisualRegionPixelAdapter.rgba8Difference(
+            baseline: rgbaBuffer(width: width, height: 1, changed: []),
+            final: rgbaBuffer(width: width, height: 1, changed: changed),
+            width: width, height: 1) else {
+            preconditionFailure("the bounded region-detail pass must not fail the aggregate diff")
+        }
+        precondition(diff.changedPixelCount == width / 2)
+        precondition(diff.bounds == VisualRegionPixelDiffBounds(x: 0, y: 0, width: width - 1, height: 1))
+        precondition(diff.regions.isEmpty && diff.regionsTruncated,
+                     "scratch exhaustion must omit incomplete details and mark them truncated")
+    }
+
+    private static func rgbaBuffer(width: Int, height: Int, changed: Set<Int>) -> Data {
+        var bytes = Data(count: width * height * 4)
+        for pixel in 0..<(width * height) {
+            let value: UInt8 = changed.contains(pixel) ? 255 : 0
+            let offset = pixel * 4
+            bytes[offset] = value
+            bytes[offset + 1] = value
+            bytes[offset + 2] = value
+            bytes[offset + 3] = 255
+        }
+        return bytes
     }
 
     private static func testPixelDiffRejectsInvalidAndOverBudgetInputs() {

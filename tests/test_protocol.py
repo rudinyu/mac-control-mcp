@@ -1051,6 +1051,8 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertIn("changed_pixel_count", include_pixel_diff["description"])
         self.assertIn("half-open screenshot-pixel bounds", include_pixel_diff["description"])
         self.assertIn("64 MiB", include_pixel_diff["description"])
+        self.assertIn("8-connected", include_pixel_diff["description"])
+        self.assertIn("regions_truncated", include_pixel_diff["description"])
         region_result = tool["outputSchema"]["properties"]["region_stability"]
         self.assertEqual(region_result["properties"]["status"]["enum"], ["stable"])
         self.assertEqual(region_result["properties"]["pixels_changed"]["type"], "boolean")
@@ -1063,7 +1065,9 @@ class MCPProtocolTests(unittest.TestCase):
             "stable_observation_count", "observation_count"
         })
         pixel_diff = region_result["properties"]["pixel_diff"]
-        self.assertEqual(set(pixel_diff["properties"]), {"changed_pixel_count", "bounds"})
+        self.assertEqual(set(pixel_diff["properties"]), {
+            "changed_pixel_count", "bounds", "regions", "regions_truncated"
+        })
         self.assertEqual(pixel_diff["properties"]["changed_pixel_count"]["type"], "integer")
         bounds = pixel_diff["properties"]["bounds"]
         self.assertEqual(bounds["type"], ["object", "null"])
@@ -1071,6 +1075,15 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertEqual(bounds["required"], ["x", "y", "width", "height"])
         self.assertIn("half-open", bounds["description"])
         self.assertIn("null when no RGBA8 pixel changed", bounds["description"])
+        regions = pixel_diff["properties"]["regions"]
+        self.assertEqual(regions["type"], "array")
+        self.assertEqual(set(regions["items"]["properties"]), {"changed_pixel_count", "bounds"})
+        region_bounds = regions["items"]["properties"]["bounds"]
+        self.assertEqual(region_bounds["type"], "object")
+        self.assertEqual(set(region_bounds["properties"]), {"x", "y", "width", "height"})
+        truncated = pixel_diff["properties"]["regions_truncated"]
+        self.assertEqual(truncated["type"], "boolean")
+        self.assertIn("scratch", truncated["description"])
         self.assertIn("never pixel data", pixel_diff["description"])
         expected_result = tool["outputSchema"]["properties"]["expected_text_observed"]
         self.assertEqual(expected_result["type"], "boolean")
@@ -1089,6 +1102,8 @@ class MCPProtocolTests(unittest.TestCase):
             self.assertIn("needs_fresh_observation", usage)
             self.assertIn("include_pixel_diff", usage)
             self.assertIn("changed_pixel_count", usage)
+            self.assertIn("regions_truncated", usage)
+            self.assertIn("64", usage)
             for stop_reason in ("timed_out", "no_progress", "cycle_detected", "observation_limit"):
                 self.assertIn(stop_reason, usage)
 
