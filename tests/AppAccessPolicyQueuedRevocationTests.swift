@@ -13,6 +13,12 @@ private enum AppAccessPolicyQueuedRevocationTests {
         let dispatchCount: Int
     }
 
+    private struct EventGroupRevocationResult {
+        let completedGroups: Int
+        let refusedBeforeGroup: Int?
+        let dispatchCount: Int
+    }
+
     static func main() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("mac-control-policy-queue-\(UUID().uuidString)", isDirectory: true)
@@ -50,6 +56,34 @@ private enum AppAccessPolicyQueuedRevocationTests {
               revokedResult.policyReadWhileHoldingLock)
         check("queued mutation reads the revoked grant and does not dispatch",
               !revokedResult.policyAllowsMutation && revokedResult.dispatchCount == 0)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let groupRevocationResult = try runGroupedMutation(
+            bundleIdentifier: targetBundleID, operations: mutationOperations,
+            groupCount: 3, at: root,
+            afterDispatchingGroup: { groupIndex in
+                if groupIndex == 1 { try AppAccessPolicyStore.save(revokedPolicy, at: root) }
+            })
+        check("current grant is re-read at each event-group boundary under the input lock",
+              groupRevocationResult.refusedBeforeGroup == 2)
+        check("revocation between event groups prevents every later dispatch",
+              groupRevocationResult.completedGroups == 1 && groupRevocationResult.dispatchCount == 1)
+
+        let refusedBeforeFirstGroup = try runGroupedMutation(
+            bundleIdentifier: targetBundleID, operations: mutationOperations,
+            groupCount: 3, at: root, afterDispatchingGroup: { _ in })
+        check("grant refusal before the first group has known zero delivery",
+              refusedBeforeFirstGroup.refusedBeforeGroup == 1 &&
+                refusedBeforeFirstGroup.completedGroups == 0 &&
+                refusedBeforeFirstGroup.dispatchCount == 0)
+
+        let groupedAllowedControl = try runGroupedMutation(
+            bundleIdentifier: controlBundleID, operations: mutationOperations,
+            groupCount: 3, at: root, afterDispatchingGroup: { _ in })
+        check("unchanged grant permits all bounded event groups",
+              groupedAllowedControl.refusedBeforeGroup == nil &&
+                groupedAllowedControl.completedGroups == 3 &&
+                groupedAllowedControl.dispatchCount == 3)
 
         let allowedControlResult = try runQueuedMutation(
             bundleIdentifier: controlBundleID, operations: mutationOperations, at: root,
@@ -123,10 +157,46 @@ private enum AppAccessPolicyQueuedRevocationTests {
                                    dispatchCount: dispatchCount)
     }
 
+    private static func runGroupedMutation(bundleIdentifier: String,
+                                           operations: [AppAccessPolicyOperation],
+                                           groupCount: Int,
+                                           at root: URL,
+                                           afterDispatchingGroup: (Int) throws -> Void) throws -> EventGroupRevocationResult {
+        guard groupCount > 0 else { throw TestFailure.noEventGroups }
+        let lock = SharedLock("app-access-event-groups-\(UUID().uuidString)")
+        let cancellation = Cancellation()
+        defer { lock.unlock() }
+        guard try lock.lock(timeout: 1, cancellation: cancellation) else {
+            throw TestFailure.couldNotAcquireCurrentOwnerLock
+        }
+
+        var completedGroups = 0
+        var dispatchCount = 0
+        for groupIndex in 1...groupCount {
+            let policyReadWhileHoldingLock = lock.isHeld
+            let currentPolicy = AppAccessPolicyStore.load(at: root)
+            guard policyReadWhileHoldingLock,
+                  allowsMutation(currentPolicy, bundleIdentifier: bundleIdentifier,
+                                 operations: operations) else {
+                return EventGroupRevocationResult(completedGroups: completedGroups,
+                                                 refusedBeforeGroup: groupIndex,
+                                                 dispatchCount: dispatchCount)
+            }
+            // This synthetic dispatch stands for one indivisible, already-validated event group.
+            dispatchCount += 1
+            completedGroups += 1
+            try afterDispatchingGroup(groupIndex)
+        }
+        return EventGroupRevocationResult(completedGroups: completedGroups,
+                                         refusedBeforeGroup: nil,
+                                         dispatchCount: dispatchCount)
+    }
+
     private enum TestFailure: Error {
         case couldNotAcquireCurrentOwnerLock
         case requestWasNotQueued
         case queuedRequestDidNotAcquireLock
+        case noEventGroups
     }
 
     private static func check(_ name: String, _ condition: Bool) {
