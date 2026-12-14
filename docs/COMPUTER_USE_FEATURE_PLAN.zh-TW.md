@@ -101,6 +101,8 @@
 
 **本機逐 App policy 設定 UI 切片（0.107.0/build 132；2026-12-15）：**MacControl setup window 可檢視 legacy、managed、unavailable 狀態，並手動刷新目前執行中的 regular apps；授權以精確 bundle ID 為 key，已設定但目前未執行的 bundle ID 仍會保留並顯示。managed 模式可分別編輯 observation、backgroundInput、foregroundInput，透過既有 policy store 原子儲存，錯誤會顯示在 UI。由 legacy 切換為 managed 前須明確確認：未列入／未勾選的 App 會 fail closed，且切換後所有 grant 初始全拒絕，直到操作者選取 grant。確認視窗和 managed 狀態都明確說明 managed 會持續生效、仍可編輯 grants，但此視窗沒有切回 legacy 的開關；沒有隱含重設或 reset。離線測試驗證 app-list 合併、同名不同 bundle ID、grant 編輯與確認轉換；本次沒有啟動 GUI 或真實 App，live GUI acceptance 仍為 NOT RUN。
 
+**本機 Stop queued input 切片（0.108.0/build 133；2026-12-15）：**選單列可明確執行「Stop Queued MacControl Input」，沿用既有 `UserHandoffCoordinator`、共享 input lock 與 epoch，不新增或改變鎖定安全語意。Stop 不會取消已開始的操作；目前持有鎖的操作必須先完成，暫停 acknowledgement 最多等待既有的 15 秒。逾時時 paused state 仍 fail closed，但選單不會宣稱 handoff 已確認。確認後，排隊及後續 mutations 在取得鎖後讀到 paused state 即拒絕，舊 screenshot／Accessibility refs 由 epoch 作廢；交還仍需原有重啟 client 確認及輸入路徑所需的新 observation，browser action 要新的同分頁 DOM snapshot。已核對 `MacControl.call` 先取得共享 input lock 並檢查 handoff，再呼叫工具 handler；逐 App `AppAccessPolicyStore.load()` 位於各工具 handler 內。因此排隊中的呼叫是在取得鎖後讀取 per-app grant，但這個來源順序不等於本地已驗證「排隊後撤銷 grant」情境。離線 regression 驗證 queued helper 在 pause 後取得鎖、讀到 paused state 並拒絕 dispatch，以及舊 screenshot／AX observations 經 epoch invalidation 後失效；未執行 GUI、TCC 或真實 App acceptance。
+
 ### 7．多工作階段與可見操作提示
 
 先讓同一 MCP 連線能分別保留不同視窗的觀察，再讓不同連線在確定互不影響的目標程序上並行背景操作。現有跨程序輸入鎖仍用於全域鍵鼠、前景切換、顯示器配置與簾幕。共享同一個 App 鍵盤焦點的視窗以程序為單位排隊。新舊 Helper 同時執行時，使用雙方都能遵守的鎖定方式。[既有跨程序鎖](../Sources/MacControl/SharedLock.swift) · [Codex 背景並行操作](https://openai.com/index/codex-for-almost-everything/)
