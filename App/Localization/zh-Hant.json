@@ -283,5 +283,20 @@
   "No screenshot": "沒有螢幕截圖",
   "%lld × %lld px": "%1$lld × %2$lld 像素",
   "OK": "好",
-  "Screenshot canvas": "螢幕截圖畫布"
+  "Screenshot canvas": "螢幕截圖畫布",
+  "Agent Display": "代理顯示器",
+  "Agent-display placement could not save its local setting, so it stays off.": "無法儲存代理顯示器的本機設定，因此維持關閉。",
+  "Allow Moving Windows to an Agent Display": "允許將視窗移到代理顯示器",
+  "Asking MacControlHelper to restore windows tracked by MacControl.app…": "正在要求 MacControlHelper 復原 MacControl.app 追蹤的視窗…",
+  "Could not save the local display recovery record.": "無法儲存本機顯示器復原紀錄。",
+  "MacControlHelper completed the local agent-display restore request. Check the saved status in the menu bar.": "MacControlHelper 已完成本機代理顯示器復原要求。請查看選單列中儲存的狀態。",
+  "Restore Parked Windows…": "復原移至代理顯示器的視窗…",
+  "Restore all tracked windows before quitting MacControl.": "結束 MacControl 前，請先復原所有追蹤中的視窗。",
+  "Saved agent-display recovery data could not be read. Moving windows is disabled until the local recovery data is repaired.": "無法讀取已儲存的代理顯示器復原資料。修復本機復原資料前，停用視窗搬移功能。",
+  "The private agent-display IPC directory could not be read.": "無法讀取代理顯示器的私人 IPC 目錄。",
+  "The private agent-display IPC response could not be saved.": "無法儲存代理顯示器的私人 IPC 回覆。",
+  "The saved recovery data could not be read, so agent-display placement stays off.": "無法讀取已儲存的復原資料，因此代理顯示器搬移功能維持關閉。",
+  "This experimental option can temporarily move a selected window off your desktop. MacControl.app keeps a local restore record; leave it enabled only when you intend to use the agent display.": "這項實驗功能會暫時將選定視窗移出目前桌面。MacControl.app 會在本機保留復原紀錄；只有準備使用代理顯示器時才開啟。",
+  "This macOS runtime does not expose the required virtual-display API. Window movement is unavailable.": "目前 macOS 執行環境未提供所需的虛擬顯示器 API，因此無法搬移視窗。",
+  "MacControlHelper could not complete local recovery. Check Accessibility permission, unlock the session, and turn Screen Curtain off. The restore record was kept.": "MacControlHelper 無法完成本機復原。請確認輔助使用權限、解除鎖定，並關閉螢幕簾幕。復原紀錄已保留。"
 }

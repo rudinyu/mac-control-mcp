@@ -7,6 +7,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var showWindow: (() -> Void)?
     private var refreshTimer: Timer?
     private var launchedAtLogin = false
+    private var shouldTerminateAsDuplicate = false
 
     // Only a launch by Open at Login starts quietly in the menu bar; a launch by the user shows the window.
     // If macOS does not mark the login launch, the window simply shows at login too.
@@ -30,6 +31,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .filter { $0.processIdentifier != me }
         if let running = others.first {
             running.activate()
+            shouldTerminateAsDuplicate = true
             NSApp.terminate(nil)
             return
         }
@@ -37,6 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // particular, this runs even when the menu bar menu has never been opened.
         MainActor.assumeIsolated {
             CurtainCoordinator.shared.start()
+            AgentDisplayCoordinator.shared.start()
         }
         Task { @MainActor in ScreenshotEditorModel.shared.installGlobalShortcut() }
         let center = NotificationCenter.default
@@ -91,6 +94,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
+    @MainActor func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !shouldTerminateAsDuplicate,
+              AgentDisplayCoordinator.shared.shouldPreventTermination() else { return .terminateNow }
+        return .terminateCancel
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     @MainActor func hideSetupWindow() {
@@ -121,6 +130,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 private struct MenuContent: View {
     @ObservedObject var model: SetupModel
     @ObservedObject private var curtain = CurtainCoordinator.shared
+    @ObservedObject private var agentDisplay = AgentDisplayCoordinator.shared
     @ObservedObject private var screenshot = ScreenshotEditorModel.shared
     @Environment(\.openWindow) private var openWindow
     let delegate: AppDelegate
@@ -155,11 +165,34 @@ private struct MenuContent: View {
         } header: {
             Text(verbatim: "Screen Curtain")
         }
+        Section {
+            Toggle("Allow Moving Windows to an Agent Display", isOn: Binding(
+                get: { agentDisplay.enabled }, set: { agentDisplay.setEnabled($0) }
+            ))
+            .disabled(!agentDisplay.isAvailable && !agentDisplay.enabled)
+            Text("This experimental option can temporarily move a selected window off your desktop. MacControl.app keeps a local restore record; leave it enabled only when you intend to use the agent display.")
+                .font(.caption)
+                .fixedSize(horizontal: false, vertical: true)
+            if !agentDisplay.isAvailable {
+                Text("This macOS runtime does not expose the required virtual-display API. Window movement is unavailable.")
+                    .font(.caption)
+            }
+            if let problem = agentDisplay.lastProblem {
+                Text(problem).font(.caption).foregroundStyle(.red)
+            }
+            if agentDisplay.hasPendingRestore {
+                Button("Restore Parked Windows…") {
+                    Task { await model.restoreAgentDisplayWindows() }
+                }
+            }
+        } header: {
+            Text("Agent Display")
+        }
         Toggle("Open at Login", isOn: Binding(get: { model.openAtLogin }, set: { model.setOpenAtLogin($0) }))
         Divider()
         Button("Quit MacControl") { NSApp.terminate(nil) }
             .keyboardShortcut("q")
-            .disabled(curtain.isActive)
+            .disabled(curtain.isActive || agentDisplay.hasPendingRestore)
 
     }
 

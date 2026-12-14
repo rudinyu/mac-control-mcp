@@ -17,8 +17,16 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/MacControl/SessionLock.swift" "$project_dir/tests/SessionLockTests.swift" \
   -o "$project_dir/.build/session-lock-tests"
 swiftc -module-cache-path "$cache" -parse-as-library \
-  "$project_dir/Sources/Shared/CurtainState.swift" "$project_dir/tests/CurtainStateTests.swift" \
+  "$project_dir/Sources/Shared/CurtainState.swift" "$project_dir/Sources/Shared/AgentDisplayPlacement.swift" \
+  "$project_dir/tests/CurtainStateTests.swift" \
   -o "$project_dir/.build/curtain-state-tests"
+swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/Sources/Shared/AgentDisplayPlacement.swift" "$project_dir/tests/AgentDisplayPlacementTests.swift" \
+  -o "$project_dir/.build/agent-display-placement-tests"
+swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/Sources/Shared/CurtainState.swift" "$project_dir/Sources/Shared/AgentDisplayPlacement.swift" \
+  "$project_dir/tests/AgentDisplayIPCAndArchiveTests.swift" \
+  -o "$project_dir/.build/agent-display-ipc-tests"
 swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/MacControl/VisualStability.swift" \
   "$project_dir/tests/VisualStabilityTests.swift" \
@@ -73,7 +81,8 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/MacControl/SkyLightWindowCapture.swift" "$project_dir/tests/SkyLightWindowCaptureTests.swift" \
   -o "$project_dir/.build/skylight-window-capture-tests"
 swiftc -module-cache-path "$cache" -parse-as-library \
-  "$project_dir/Sources/Shared/CurtainState.swift" "$project_dir/Sources/MacControl/CapabilityDiagnostics.swift" \
+  "$project_dir/Sources/Shared/CurtainState.swift" "$project_dir/Sources/Shared/AgentDisplayPlacement.swift" \
+  "$project_dir/Sources/MacControl/CapabilityDiagnostics.swift" \
   "$project_dir/tests/CapabilityDiagnosticsTests.swift" \
   -o "$project_dir/.build/capability-diagnostics-tests"
 swiftc -module-cache-path "$cache" -parse-as-library \
@@ -172,6 +181,8 @@ swiftc -module-cache-path "$cache" -parse-as-library \
 "$project_dir/.build/terminal-text-tests"
 "$project_dir/.build/session-lock-tests"
 "$project_dir/.build/curtain-state-tests"
+"$project_dir/.build/agent-display-placement-tests"
+"$project_dir/.build/agent-display-ipc-tests"
 "$project_dir/.build/failure-tests"
 "$project_dir/.build/screenshot-markup-tests"
 "$project_dir/.build/ref-registry-tests"

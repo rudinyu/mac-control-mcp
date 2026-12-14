@@ -138,10 +138,10 @@
 
 ### VDISP-01：代理顯示器搬移、復原與取消
 
-- **狀態：NOT IMPLEMENTED（沒有已交付的代理虛擬顯示器或正式搬移／復原入口）；本次結果：NOT RUN。**對應功能計畫第 4 項。
-- **環境與前置條件：**目前無可執行入口；不得以手動更改顯示器、拖曳視窗或第三方虛擬顯示器工具代替產品測試。功能交付後，使用解鎖且閒置的登入桌面、兩個合成 AppKit fixture 視窗及可記錄原始顯示器／位置／尺寸的測試環境；不使用 LINE、WeChat 或真實文件。
-- **操作步驟：**目前不執行。未來在有完整視窗身分和縮圖基準後，分別測：使用者取消搬移前的請求、搬移成功後正常復原、搬移中取消、MCP 斷線及 Helper 結束後復原；每次由產品入口操作，並以新截圖確認搬移後尺寸。取消情境核對是否未搬移或已安全復原。
-- **通過／失敗判準：**未實作期間記 `N/A: not_implemented`。未來只有同一 PID／程序啟動身分／window ID 的視窗成功搬移、產生完整新截圖、舊 token 失效，且復原後原顯示器、位置與尺寸均符合搬移前記錄，才通過；取消、斷線或 Helper 結束不得留下未說明的搬移狀態。身分不明或視窗已被使用者移動時不得自動復原。
+- **狀態：IMPLEMENTED LOCALLY（0.99.0/build 124 提供 opt-in、App-owned restore journal／display lifecycle、Helper IPC 與 `mac_agent_display` move/restore 路徑；本次結果：NOT RUN）。**離線 injected state／IPC 測試與 Swift/Objective-C 編譯檢查不會建立虛擬顯示器或移動視窗。私有 `CGVirtualDisplay` runtime 的實際 selector ABI、建立成功、搬移後截圖完整度和真實裝置 GUI acceptance 都尚未驗證，因此不得標示 VDISP-01 已通過。
+- **環境與前置條件：**後續由使用者在解鎖且閒置的登入桌面，使用兩個合成 AppKit fixture 視窗與可記錄原始顯示器／位置／尺寸的測試環境；先確認該 macOS runtime 可建立私有虛擬顯示器，再明確開啟選單列 opt-in。不使用 LINE、WeChat 或真實文件；不得以手動更改顯示器、拖曳視窗或第三方虛擬顯示器工具代替產品測試。
+- **操作步驟：**本次未執行 GUI acceptance、私有虛擬顯示器建立或視窗搬移。未來分別測：使用者取消搬移前的請求、搬移成功後正常復原、搬移中取消、MCP 斷線及 Helper 結束後復原；每次由產品入口操作，並以新截圖確認搬移後尺寸。取消情境核對是否未搬移或已安全復原。
+- **通過／失敗判準：**實機 acceptance 未完成。未來只有同一 PID／程序啟動身分／window ID 的視窗成功搬移、產生完整新截圖、舊 token 失效，且復原後原顯示器、位置與尺寸均符合搬移前記錄，才通過；取消、斷線或 Helper 結束不得留下未說明的搬移狀態。身分不明或視窗已被使用者移動時不得自動復原。
 - **停止／安全條件：**不得現在手動搬移視窗來模擬功能。功能交付後若目標身分改變、使用者接手或原顯示器消失，立即停止自動復原並保留本機取回路徑；不切換使用者 Space、不拔除實體顯示器、不改系統設定。
 - **證據欄位：**implementation status/build、synthetic fixture ID（匿名）、初始／結束 display-position-size 比對布林值、搬移／取消／復原狀態 enum、舊 token invalidated、完整截圖尺寸 bucket、MCP／Helper cleanup、使用者接手狀態。
 

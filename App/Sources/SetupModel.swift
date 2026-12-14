@@ -190,6 +190,14 @@ final class SetupModel: ObservableObject {
         helperPermissions = checked
     }
 
+    func restoreAgentDisplayWindows() async {
+        note(String(localized: "Asking MacControlHelper to restore windows tracked by MacControl.app…"))
+        let restored = await runHelper(["--restore-agent-displays"], timeout: 45)
+        note(restored
+             ? String(localized: "MacControlHelper completed the local agent-display restore request. Check the saved status in the menu bar.")
+             : String(localized: "MacControlHelper could not complete local recovery. Check Accessibility permission, unlock the session, and turn Screen Curtain off. The restore record was kept."))
+    }
+
     // macOS does not let an app turn these on. Ask the installed Helper to request each permission, then
     // take the user to the relevant settings section if either permission still needs their approval.
     func requestHelperPermissions() async {

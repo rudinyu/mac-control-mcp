@@ -65,6 +65,10 @@
 
 **唯讀能力診斷 first slice（0.97.0/build 122；2026-12-14）：**`mac_diagnostics` 只查四個虛擬顯示器 Objective-C runtime 類別是否存在，回報聚合的 `all_present`／`one_or_more_missing`；缺類時只給固定 error code，不列類別名稱或路徑。這只證明 class presence：不建構物件、不呼叫私有方法、不建立或移除顯示器、不移動視窗，也不變更 Space。`implementation_status` 維持 `not_implemented`、`test_status` 維持 `not_tested`；完整建立、移動與安全復原仍未實作或實測。類別全數存在也不代表可建立或復原虛擬顯示器。
 
+**安全狀態模型：**純資料 `AgentDisplayPlacementState` 把 opt-in 預設關閉、PID／程序啟動時間／window ID、原始位置尺寸、搬移目標驗證、取消與復原狀態，以及有界的復原紀錄序列化規則集中處理。注入 identity／geometry 的離線測試覆蓋身分重用、使用者已移窗、原螢幕消失、取消與復原驗證；此模型已接入下方的 App-owned journal 與 Helper 協調流程。
+
+**本次實作（0.99.0/build 124；2026-12-14）：**新增預設關閉的選單列 opt-in、由 MacControl.app 持有的私有復原 journal 與虛擬顯示器 handle，以及只連結至 MacControl.app 的 ARC Objective-C runtime shim。Helper 新增 `mac_agent_display` 的 list/move/restore 路徑，透過現有私人 IPC publication 發現每次 App 啟動的 coordinator ID；搬移前先由 App 持久化原始 PID／程序啟動時間／window ID、原顯示器 UUID、bounds 和 window geometry，Helper 只操作同一程序中以 native window ID 對應的可寫頂層 AX 視窗，並在送出後讀回位置再確認。復原 commit 會重新檢查原顯示器在線、UUID 與 saved bounds；本機明確復原允許 bounds 改變，但原視窗仍須完整位於該 UUID 對應的螢幕。取消／timeout 會原子撤回尚未 claim 的 request；已 claim 時以 cancellation marker 最佳努力通知 App、回報 outcome unknown，且不重送同一要求。App 正常終止會擋下仍有復原紀錄的退出；Helper 結束時會嘗試恢復自己追蹤的視窗。離線測試與 typecheck 不會建立虛擬顯示器或移動任何視窗；私有 runtime 方法簽章／實際建立、截圖完整度、GUI 與真實裝置 acceptance 均未驗證，VDISP-01 的實機狀態仍是 not run。
+
 ### 5．使用者操作時讓出控制
 
 現版會在視覺輸入前後核對原本的前景程序。新增的行為，是當使用者從無關的 App A 切到 B 時，代理能在背景重新取得目標視窗、回傳新圖，從新座標繼續。使用者切入目標 App 或正在操作目標視窗時，代理暫停輸入。僅使用判斷忙碌所需的狀態，不收集鍵入內容。明確選擇前景操作的任務可提供完成後返回原 App 的選項，使用者中途另選視窗時尊重最新選擇。[現有前景核對](../Sources/MacControl/ComputerUseScreen.swift) · [Claude 對使用者輸入的處理](https://support.claude.com/en/articles/14128542-let-claude-use-your-computer-in-cowork)
