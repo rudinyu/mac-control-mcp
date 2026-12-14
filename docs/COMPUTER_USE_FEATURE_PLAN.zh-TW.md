@@ -157,6 +157,8 @@
 
 **2026-12-14 fake-MCP follow-up:**另一個 opt-in fake server 順利完成 MCP initialize 與 `mac_status`，但 windowless AppKit child 在 readiness 前以 `Could not register the background AppKit fixture.` 結束。錯誤發生於 `NSApplication.setActivationPolicy(.regular)`；沒有呼叫 `mac_menu_resolve`、AX API 或選單動作，也沒有要求或變更 TCC。此結果不取代真實 server／登入桌面／process-level AX trust 驗收；詳細測試步驟與證據見[MENU-01 本機驗收紀錄](REAL_DEVICE_ACCEPTANCE_CASES.zh-TW.md)。
 
+**2026-12-14 fixture bootstrap retry:** opt-in runner 現為 executable 建立唯一的 `LSUIElement` app bundle，synthetic child 使用 `.accessory` policy；fixture 可編譯，runner hermetic tests 9 項通過。以本機 server 再試時，MCP initialize 與 `mac_status` 成功，但桌面 preflight 在 child 啟動前回安全 `SKIP`（鎖屏或 Screen Curtain 非 off），沒有 child readiness，也沒有呼叫 `mac_menu_resolve`。因此尚未驗證這次 bundle/policy 調整能否越過先前的 AppKit 註冊錯誤；MENU-01 仍待安全桌面 preflight 通過後驗收，沒有觸發權限提示或改變設定。
+
 若某次 AXPress 已開始但後續解析或身分檢查失敗，回報 `OUTCOME_UNKNOWN`，不可直接重送。先觀察目前 UI；若 AX 路徑不可讀或狀態已改變，使用新截圖及 `mac_computer_use` 的視覺滑鼠／鍵盤路徑重新定位，不沿用舊 ref 或座標，也不把 AXPress attempt 當成成功。視覺路徑仍需依其自身的新截圖與安全條件執行。
 
 **驗收**用兩層同名選單、兩個同時開啟的面板及已存在的同名檔案測試。核對選到的完整路徑、正確面板和實際產生的測試檔。取消、出現覆寫提示或新檔沒有寫入時，分別回報其結果。
