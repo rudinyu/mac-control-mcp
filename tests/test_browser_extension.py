@@ -176,6 +176,33 @@ class BrowserExtensionTests(unittest.TestCase):
         self.assertIn("outcome_unknown` 為 true", chinese)
         self.assertIn("新快照", chinese)
 
+    def test_browser_file_input_click_handoff_is_pre_dispatch_and_enum_only(self):
+        agent = (EXTENSION / "shared/dom-agent.js").read_text(encoding="utf-8")
+        browser_control = (ROOT / "Sources/MacControl/BrowserControl.swift").read_text(encoding="utf-8")
+        fixture = (ROOT / "tests/browser_content_fixture.js").read_text(encoding="utf-8")
+        click_case = agent[agent.index('case "click":'):agent.index('case "fill_text":')]
+        self.assertIn('element instanceof HTMLInputElement && element.type.toLowerCase() === "file"', click_case)
+        self.assertLess(click_case.index('fallback: "computer_use_visual"'), click_case.index("element.click()"))
+        self.assertIn("outcome_unknown: false", click_case)
+        self.assertNotIn("element.files", click_case)
+        self.assertNotIn("element.value", click_case)
+        self.assertIn('func browserActionFallbackValue(', browser_control)
+        self.assertIn('outcomeUnknown: Any?,', browser_control)
+        self.assertIn('value == "computer_use_visual"', browser_control)
+        self.assertIn('browserContentBooleanValue(delivered ?? NSNull()) == false', browser_control)
+        self.assertIn('browserContentBooleanValue(outcomeUnknown ?? NSNull()) == false', browser_control)
+        self.assertIn('browserContentBooleanValue(verified ?? NSNull()) == false', browser_control)
+        self.assertIn('response["fallback"] = fallback', browser_control)
+        self.assertIn('response["delivered"] = false', browser_control)
+        self.assertIn('response["verified"] = false', browser_control)
+        self.assertIn('response["user_action_required"] = false', browser_control)
+        self.assertIn('if action == "click",', browser_control)
+        self.assertIn('if arguments["text"] != nil && !["fill_text", "select_option"].contains(action)', browser_control)
+        self.assertIn('fileInput.clicked', fixture)
+        self.assertIn("BROWSER_FILE_PATH_SENTINEL", fixture)
+        self.assertIn("BROWSER_FILE_NAME_SENTINEL", fixture)
+        self.assertIn("BROWSER_FILE_BYTES_SENTINEL", fixture)
+
     def test_dom_agent_keeps_refs_isolated_and_omits_password_values(self):
         source = (EXTENSION / "shared/dom-agent.js").read_text(encoding="utf-8")
         self.assertIn("new Map()", source)

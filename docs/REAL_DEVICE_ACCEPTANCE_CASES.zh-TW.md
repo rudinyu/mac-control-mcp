@@ -214,8 +214,9 @@
 
 ### MENU-01：唯讀 `File → Export` 完整 menu path
 
-- **狀態：BLOCKED（真實 MCP server 無法看見登入桌面；fixture process 與 server 的 AX trust 仍未驗收，且不得變更 TCC）；本次結果：fake-MCP 嘗試在 fixture child ready 前 BLOCKED，真實 server/AX 驗收未執行。**入口：[`tests/test_menu_path_ax_integration.py`](../tests/test_menu_path_ax_integration.py)、[`tests/MenuPathAXIntegration.swift`](../tests/MenuPathAXIntegration.swift)。
+- **狀態：BLOCKED（本機 server 子程序無法看見安全的已解鎖桌面；fixture process 與 server 的 AX trust 仍未驗收，且不得變更 TCC）；本次結果：新 runner 在啟動 fixture child 前安全 SKIP，`mac_menu_resolve` 未執行。**入口：[`tests/test_menu_path_ax_integration.py`](../tests/test_menu_path_ax_integration.py)、[`tests/MenuPathAXIntegration.swift`](../tests/MenuPathAXIntegration.swift)。
 - **本機 fake-MCP 嘗試（2026-12-14）：**整合 binary 編譯成功；fake server 完成 initialize 與 `mac_status` 後，windowless AppKit child 回報 `Could not register the background AppKit fixture.`，未到 readiness。沒有呼叫 `mac_menu_resolve`、AX API 或啟動／點擊選單；沒有要求或變更權限。child 啟動失敗，因此 fake-MCP `File → Export` 路徑未驗證。
+- **fixture bootstrap retry（2026-12-14）：**runner 改為在 `.build` 附近建立唯一 `LSUIElement` app bundle，child 採 `.accessory` policy；Swift fixture compile 成功，runner tests 9/9 通過。opt-in 本機整合呼叫完成 MCP initialize 與 `mac_status`，但桌面 preflight 判定鎖屏或 Screen Curtain 非 off，回 `SKIP`，沒有啟動 child／取得 readiness／呼叫 `mac_menu_resolve`。因此不能宣稱 accessory bundle 已解決先前 `.regular` 註冊錯誤；沒有權限提示、TCC 或設定變更。
 - **環境與前置條件：**合成無視窗 AppKit menu fixture；同一登入 session 的 server；server 與 fixture process 的 Accessibility preflight 各自明確通過。`MACCONTROL_RUN_MENU_PATH_AX_INTEGRATION=1` 是明確 opt-in。
 - **操作步驟：**完成 fixture build 後以現有 runner 傳入 binary；確認 MCP `mac_status` 能證明解鎖、curtain off 及 Accessibility。呼叫唯讀 `mac_menu_resolve` 查 `File → Export`，不設 `open_submenus` 或 `press_target`。
 - **通過／失敗判準：**PID/path/roles/refs 完整且一致；`press_target=false`、`open_submenus=false`，所有 press attempts 為零；fixture 和 server 都正常收尾。
@@ -243,10 +244,12 @@
 
 ### DIALOG-02：合成 owner window 的唯讀 AXSheet 偵測
 
-- **本次結果：NOT RUN（待以合成 AX fixture 驗收；本切片沒有建立或啟動 GUI fixture）。**DIALOG-01 的開啟／儲存操作流程仍未實作。
-- **本機 CI 環境處理：**`MCPProtocolTests` 只會在以下五項同時完全相符時標為 skip：`mac_status.screen_locked=true`、`mac_status.display_available=false`、`mac_curtain_status.state=fault`、`mac_curtain_status.native_screen_locked=true`、`mac_curtain_status.display_count=0`。任何其他 Curtain fault 仍會讓測試失敗。`scripts/ci.sh` 另有不需 GUI/TCC 的真 server stdio smoke，檢查工具 schema、read-only 標記與 `title` 額外參數在派送前遭拒；它不代表即時 AX 驗收通過。
-- **環境與前置條件：**在已具 Accessibility trust 的隔離 macOS 驗收身分，使用專用合成 AppKit fixture；fixture 只建立 owner window、直接附掛的空白 `AXSheet`，以及可選的合成 child process sheet，不載入真實檔案、路徑或使用者資料。取得 owner window 的新 `owner_window_ref`。跨程序案例必須只使用明確合成程序。本次開發沒有啟動 GUI 或 fixture。
-- **操作步驟：**以精確 fixture app 與 owner ref 呼叫一次 `mac_dialog_inspect`。測同程序 sheet、跨程序直屬 sheet、跨程序非 sheet 直接子項、無 sheet 狀態；若 fixture 能安全提供缺少／錯誤 `AXParent`、process-start 不穩定、多個 sheet 或 AX 讀取失敗情境，只核對 fail-closed 結果，不嘗試修復或操作 panel。
+- **本次結果：本機整合 harness 已加入；live GUI 與實機驗收 NOT RUN。**本切片只驗同程序的空白直接 `AXSheet` 和無 sheet 狀態。DIALOG-01 的開啟／儲存操作流程仍未實作。
+- **本機 CI 環境處理：**`scripts/ci.sh` 會編譯 `DialogInspectIntegration.swift`、跑 Python gate contract，然後呼叫 runner 的預設路徑；未設定 live GUI opt-in 時 runner 在檢查任何執行檔前退出，不會啟動 MCP server、AppKit fixture 或變更 Launch Services／TCC。既有 stdio smoke 檢查 schema、read-only 標記及額外參數在派送前遭拒；這些檢查都不代表即時 AX 驗收通過。
+- **Live GUI opt-in：**僅在本機使用已編譯的 `.build/dialog-inspect-integration` 與 `.build/mac-control-mcp`，同時設定 `MACCONTROL_RUN_DIALOG_INSPECT_GUI=1` 及 `MACCONTROL_DIALOG_INSPECT_USER_IDLE=I_AM_IDLE` 才會進入 live path：`MACCONTROL_RUN_DIALOG_INSPECT_GUI=1 MACCONTROL_DIALOG_INSPECT_USER_IDLE=I_AM_IDLE python3 -B tests/test_dialog_inspect_gui.py .build/dialog-inspect-integration --server .build/mac-control-mcp`。Accessibility 必須已授予；runner 只讀取現有權限，不要求提示或修改 TCC。server 的 `mac_status` 需確認桌面解鎖、display 可用且 Curtain 為 off；不符合時在建立 fixture 前安全 skip。
+- **Fixture 與操作步驟：**fixture 以直接 `Process` 啟動單一合成 AppKit 程序；只建立有唯一合成標題的空白 owner window，再分別測無 sheet 與直接附掛空白同程序 `AXSheet`。確認 app 名稱只對應該 fixture PID，取得新 owner ref，以精確 app/ref 呼叫唯讀 `mac_dialog_inspect`。不建立跨程序 sheet，不按控制項、不選檔、不啟動或操作任何其他 app。前後比對 frontmost PID 與 cursor；只以啟動的 PID/process-start identity 清理子程序，身份不符就不送 signal。
+- **已知平台限制：**本機 live path 尚未執行，尚未證明未啟用的 AppKit 程序能穩定把 `beginSheet` 暴露為直接 AXSheet。若 AX 結構缺失，或建立／附掛 sheet 改變 foreground 或 cursor，該次必須 FAIL 並記為環境限制；不可用 app activation、mouse/key event 或 Launch Services fallback 讓案例通過。
+- **後續實機驗收步驟：**在已具 Accessibility trust 且使用者明確確認閒置的隔離 macOS 驗收身分，再測同程序 sheet、無 sheet。跨程序直屬 sheet、跨程序非 sheet、錯誤／缺少 `AXParent`、process-start 不穩定、多個 sheet 和 AX 讀取失敗仍屬後續獨立驗收案例；只接受明確合成程序，並核對 fail-closed 結果，不嘗試修復或操作 panel。
 - **通過／失敗判準：**唯一、穩定、同程序的直接 `AXSheet` 回 `status=found`、`surface_kind=sheet`、`owner_match=true`。跨程序 direct sheet 只有在 `AXParent` `CFEqual` 為該精確 owner，child PID 的 process-start 身分於 parent 讀取前後可讀且相同，且 owner/ref 程序、AXWindow role 與 direct-child list 維持穩定時才可回 `found`。完整穩定且沒有直接 sheet 回 `none`／`none`／`false`。parent 不符、process-start 身分改變、多個候選或跨程序非 sheet 子項回 `unknown`；parent／process-start 無法讀取、AX 讀取逾時／失敗或 direct-child list 變動回 `unavailable`；兩種失敗時 `owner_match` 都為 null。每次成功回應只含固定三個摘要欄位；不回傳 title、description、value、identifier、檔名、路徑、PID、window ID 或 sheet 子樹。Screen Curtain preparing/releasing/fault 階段仍應封鎖此工具。
 - **停止／安全條件：**若出現任何非合成視窗、真實 Open/Save panel、權限提示、跨程序歧義或需要按鈕／檔案操作，立即停止。不得選檔、按下、接受、取消或讀取檔案系統；不請求或修改 Accessibility/TCC 權限。
 - **允許證據：**fixture build/version、合成案例 enum、三個輸出欄位、ref 新鮮度布林值及工具是否被 Curtain policy 封鎖。不得留存畫面、AX 原始屬性、程序或視窗識別資訊、檔名與路徑。
@@ -282,10 +285,13 @@
 
 ### BROWSER-04：網頁檔案上傳
 
-- **狀態：NOT IMPLEMENTED（目前沒有已交付的瀏覽器 file-input upload 工具）；本次結果：NOT RUN。**
-- **環境與前置條件：**待有 upload API 和安全 fixture 後再定；不得用一般網站或使用者檔案試探 input 欄位。
-- **操作步驟：**目前不選檔、不注入 file input、不操作原生 file chooser。功能交付後只可對 local server 傳送專用 synthetic fixture，接收端核對 hash。
-- **通過／失敗判準：**未實作時為 `N/A: not_implemented`。未來必須證明取消選檔時接收端 bytes 為零。
+- **狀態：部分完成（安全視覺交接已交付；receiver-backed upload 尚未實作）。本次離線零派送／隱私合約 PASS（`tests/test_browser_extension.py` 21/21）；本機 synthetic upload receiver fixture 已建立。真實瀏覽器、原生選檔器與瀏覽器端到端 receiver/hash 驗收仍 NOT RUN。**
+- **視覺交接離線合約：**合成 DOM fixture 核對 `input[type=file]` 的 `click` 在 DOM click 前回 `delivered:false`、`outcome_unknown:false`、`verified:false`、`fallback:"computer_use_visual"`，且不讀取或回傳本機路徑、檔名或 bytes sentinel；Swift contract fixture 只接受 `action=click`、固定 fallback enum，且三個狀態值都是精確 JSON boolean false。MCP schema 僅列出固定 fallback enum。這不是選檔或上傳通過紀錄。
+- **本機 MCP probe：**`MCPProtocolTests.test_01_initialize_and_tools` 因 sandbox server 回報 `screen_locked=true`、`display_available=false`、Curtain fault 而安全 SKIP；沒有切換桌面或啟動 GUI。
+- **合成 receiver fixture：**只綁定 `127.0.0.1` 的 ephemeral port，使用每次新建的隨機 endpoint token；整個 multipart request body 上限為 64 KiB，且只接受一個 `file` part，只在記憶體中計數與計算 SHA-256，不寫入檔案。離線 receiver 測試直接送合成 multipart bytes，只證明單一 request 的 hash/count 合約及取消時零 request，不代表瀏覽器選檔／上傳整合或端到端 receiver/hash 驗收已通過。
+- **環境與前置條件：**完整 browser upload acceptance 尚待 upload API 可用；不得用一般網站或使用者檔案試探 input 欄位。
+- **操作步驟：**目前不啟動瀏覽器、不選檔、不注入 file input、不操作原生 file chooser。未來 API 可用時，先以 `mac_computer_use` 對瀏覽器取得新截圖，再以該截圖錨定的視覺 UI 開啟原生選檔器，只選使用者指定的合成 fixture，並在隔離 profile 對 local receiver 核對 hash。
+- **通過／失敗判準：**本切片只驗過離線 zero-dispatch／privacy contract 與 receiver 的單一合成 multipart hash/count 合約；完整 BROWSER-04 必須再證明瀏覽器實際送達指定合成檔且 receiver hash 相符，取消選檔時接收端 bytes 為零。
 - **停止／安全條件：**禁止讀取或上傳使用者路徑、cookie、真實文件；不可把 `mac_paste_file` 說成 browser upload。
 - **證據欄位：**implementation status、local receiver count/hash、cancelled-before-send、browser profile enum；不記檔名或路徑。
 
@@ -309,7 +315,7 @@
 
 ### TL-01：本機 transport timeline 與離線 replay 不派送
 
-- **狀態：READY（只驗 transport metadata 與離線檢視）；本次結果：NOT RUN。**
+- **狀態：PASS（離線 synthetic/fake transport 與 replay，35 項測試）；live MCP session、browser screenshot 與實機結果仍 NOT RUN。**本機執行 `python3 -B tests/test_maccontrol_operation_timeline.py` 35 項全數通過，覆蓋 versioned JSON export/import、allowlisted metadata、sanitized replay 與 replay 零派送；沒有呼叫 provider/API、真實 browser 或 GUI。
 - **環境與前置條件：**本機合成 MCP response，或 BROWSER-01 已授權的 read-only local snapshot；不使用 provider SDK/API。
 - **操作步驟：**啟用 `OperationTimeline`；做一次 snapshot/read-only read，再以合成 transport 做一次固定 action enum；匯出 JSON、清除 runtime timeline，再從 JSON 匯入並 `replay()`。
 - **通過／失敗判準：**匯出只有允許的固定路徑／tool/action enum、耗時、transport state 和固定 failure kind；重播只回傳 sanitized events，transport call count 不增加。
@@ -356,12 +362,12 @@
 
 ### ADAPTER-01：OpenAI／Claude 格式的本機合成 request mapping
 
-- **狀態：BLOCKED（SDK-free adapter 核心與 fake transport tests 存在，尚無接合真實 Mac fixture 的 local integration runner）；本次結果：NOT RUN。**
-- **環境與前置條件：**一個隔離合成 App 和本機 MCP session；使用手寫 provider-shaped JSON，不安裝 SDK、不設 API key、不連 provider 網路。
-- **操作步驟：**以本機合成 request 分別送 OpenAI 與 Claude adapter；測一次 screenshot→click→fresh screenshot 和一個 supported modifier/drag case。再測 malformed input、stale token、unsupported action 與 transport timeout。
-- **通過／失敗判準：**映射到單次 MacControl action、座標依指定 image space 校驗、token 一次性消耗；對照 receiver 狀態及 transport result。錯型在 dispatch 前拒絕；已 dispatch 結果未知時不重試；兩 adapter 對應同一合成任務的效果一致。
-- **停止／安全條件：**沒有 local integration runner 或 synthetic receiver 時只執行 offline contract tests，不得宣稱實機 adapter 通過；禁止真實 provider API、帳戶、憑證、遠端 endpoint。
-- **證據欄位：**adapter enum/version、request action enum、MacControl dispatch count、receiver event count、token invalidated、新圖 dimensions、malformed/timeout status；不記 provider call/tool IDs 或 payload。
+- **狀態：READY FOR OPT-IN（本機 OpenAI／Anthropic adapter 與 AppKit receiver runner 已接通）；本次結果：SKIP（缺少明確 idle 確認，未啟動 MCP server 或 fixture）。**入口：[本機 adapter runner](../tests/test_computer_client_gui.py)。
+- **環境與前置條件：**使用隔離的 UUID-scoped `BackgroundInputFixture` 和本機 MCP session，以手寫 provider-shaped JSON 驗證；不安裝 SDK、不設定 API key、不連 provider 網路。執行需設定 `MACCONTROL_RUN_ADAPTER_GUI=1`、`MACCONTROL_ADAPTER_GUI_USER_IDLE=1` 和 `MAC_CONTROL_SERVER`，並由該 server 確認桌面解鎖、display、既有 Screen Recording／Accessibility、Screen Curtain off、已知前景與穩定游標；缺少或無法確認任何條件時，fixture 不會登記或啟動。
+- **操作步驟：**OpenAI adapter 取得合成視窗 screenshot，以新 token 做一次 Shift-click 並檢查它回傳的新 screenshot；Anthropic adapter 再取得 screenshot，以新 token 做一次普通 click 並檢查回傳的新 screenshot。獨立 pixel inspector 與 receiver receipt 核對兩次操作。Malformed input、stale token、unsupported action 與 transport timeout 由既有離線 adapter tests 覆蓋。
+- **通過／失敗判準：**必須只有兩次 receiver click、mouse down/up 計數各為 2、modifier mask 依序為 Shift 與無修飾鍵；兩 adapter 都消耗各自最新 screenshot token 並回傳不同的新圖。全程前景與實體游標不變；MacControl 對輸入仍回報 posted/unverified，不將 transport return 當成 UI 已驗證。
+- **停止／安全條件：**沒有 idle 確認、MCP preflight 不安全或 Launch Services 無法解析唯一暫存 bundle 時立即 skip，並清理已登記／啟動的唯一 fixture；不請求或變更 TCC。若 MCP 在 fixture 啟動後失聯，只在 macOS 回報的 executable path 與 UUID 暫存 fixture 完全相符時才送終止訊號；無法確認時不送訊號並回報清理未驗證。macOS 的 PID path check 與 POSIX signal 之間仍有極短 TOCTOU 競態，沒有可用的原子 PID signal handle。禁止真實 provider API、帳戶、憑證、遠端 endpoint 或第三方 App。
+- **證據欄位：**guard／preflight 結果、是否啟動 fixture、adapter action enum、MacControl dispatch 數、receiver event count、Shift/plain modifier mask match、新圖尺寸、前景／游標變更與 cleanup；不記 screenshot、token、provider call/tool IDs 或 payload。離線 `tests/test_computer_client.py` 本次 124 tests 通過；live adapter-to-AppKit acceptance 因 idle 確認缺失未執行。
 
 ### ADAPTER-02：OpenAI／Claude 真實 SDK、模型迴圈與 API 相容性
 

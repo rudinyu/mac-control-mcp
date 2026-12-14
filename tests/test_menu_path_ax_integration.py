@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import os
+import plistlib
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
+from uuid import uuid4
 
 
 RUN_ENVIRONMENT_VARIABLE = "MACCONTROL_RUN_MENU_PATH_AX_INTEGRATION"
@@ -133,6 +137,44 @@ def _is_known_safe_preflight_skip(output: str) -> bool:
     )
 
 
+def _package_fixture_app(binary_path: Path) -> tuple[Path, Path]:
+    """Put the test executable in a unique LSUIElement app bundle for AppKit."""
+
+    bundle_root = Path(tempfile.mkdtemp(prefix=".menu-path-fixture-", dir=binary_path.parent))
+    try:
+        contents = bundle_root / "MenuPathAXIntegration.app" / "Contents"
+        executable_directory = contents / "MacOS"
+        executable_directory.mkdir(parents=True)
+        executable_path = executable_directory / "MenuPathAXIntegration"
+        shutil.copy2(binary_path, executable_path)
+
+        bundle_identifier = f"org.maccontrol.menu-path-fixture.{uuid4().hex}"
+        info = {
+            "CFBundleExecutable": executable_path.name,
+            "CFBundleIdentifier": bundle_identifier,
+            "CFBundleName": "MacControl Menu Path AX Fixture",
+            "CFBundleDisplayName": "MacControl Menu Path AX Fixture",
+            "CFBundlePackageType": "APPL",
+            "CFBundleShortVersionString": "1.0",
+            "CFBundleVersion": "1",
+            "LSMinimumSystemVersion": "14.0",
+            "LSUIElement": True,
+            "NSHighResolutionCapable": True,
+        }
+        with (contents / "Info.plist").open("wb") as stream:
+            plistlib.dump(info, stream)
+        return bundle_root, executable_path
+    except Exception as package_error:
+        try:
+            shutil.rmtree(bundle_root)
+        except OSError as cleanup_error:
+            raise OSError(
+                f"fixture app packaging failed ({package_error}); partial bundle at {bundle_root} "
+                f"could not be removed: {cleanup_error}"
+            ) from package_error
+        raise
+
+
 def main(argv: list[str] | None = None) -> int:
     arguments = sys.argv[1:] if argv is None else argv
     if os.environ.get(RUN_ENVIRONMENT_VARIABLE) != "1":
@@ -151,19 +193,42 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: fixture binary is missing or not executable: {binary_path}", file=sys.stderr)
         return 2
 
+    sibling_server = binary_path.with_name("mac-control-mcp")
+    server_binary_path = (
+        sibling_server
+        if sibling_server.is_file() and os.access(sibling_server, os.X_OK)
+        else None
+    )
     try:
-        sibling_server = binary_path.with_name("mac-control-mcp")
-        server_binary_path = (
-            sibling_server
-            if sibling_server.is_file() and os.access(sibling_server, os.X_OK)
-            else None
-        )
-        exit_code, output = _run_fixture(binary_path, server_binary_path)
+        bundle_root, fixture_binary_path = _package_fixture_app(binary_path)
+    except OSError as exc:
+        print(f"FAIL: could not package the local AppKit fixture: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        exit_code, output = _run_fixture(fixture_binary_path, server_binary_path)
     except TimeoutError as exc:
+        try:
+            shutil.rmtree(bundle_root)
+        except OSError as cleanup_error:
+            print(
+                f"FAIL: fixture process group was stopped, but its temporary app bundle could not be removed: {cleanup_error}",
+                file=sys.stderr,
+            )
+            return 1
         print(f"FAIL: {exc}", file=sys.stderr)
         return 1
     except (OSError, RuntimeError) as exc:
-        print(f"FAIL: could not run or clean up MenuPathAXIntegration: {exc}", file=sys.stderr)
+        print(
+            "FAIL: could not run or clean up MenuPathAXIntegration: "
+            f"{exc}\nFixture app bundle retained at {bundle_root} because this run did not return a verified cleanup result.",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        shutil.rmtree(bundle_root)
+    except OSError as exc:
+        print(f"FAIL: fixture completed but its temporary app bundle could not be removed: {exc}", file=sys.stderr)
         return 1
 
     if exit_code == 0:

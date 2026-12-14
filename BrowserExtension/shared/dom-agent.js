@@ -611,6 +611,11 @@
     }
     switch (request.action) {
       case "click":
+        if (element instanceof HTMLInputElement && element.type.toLowerCase() === "file") {
+          return { delivered: false, outcome_unknown: false, verified: false,
+            fallback: "computer_use_visual",
+            message: "Take a fresh mac_computer_use screenshot of the browser, then use its screenshot-anchored visual UI to open the native file chooser and select only the user-designated file. This action does not select or upload files." };
+        }
         if (!(element instanceof HTMLButtonElement || element instanceof HTMLAnchorElement ||
               element.matches("input[type=button],input[type=submit],input[type=reset],[role=button],[role=link]"))) {
           return { delivered: false, verified: false, message: "The ref is not a button or link." };

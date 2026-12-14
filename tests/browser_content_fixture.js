@@ -450,6 +450,40 @@ async function testDOMContentBoundaries() {
   assert.equal(Object.hasOwn(legacy, "document_identity"), false);
 }
 
+async function testFileInputClickUsesVisualHandoffWithoutReadingOrDispatchingFileData() {
+  const privatePath = "/Users/test/BROWSER_FILE_PATH_SENTINEL.txt";
+  const privateName = "BROWSER_FILE_NAME_SENTINEL.txt";
+  const privateBytes = "BROWSER_FILE_BYTES_SENTINEL";
+  const fileInput = new HTMLInputElement({ type: "file", value: privatePath,
+    attributes: { "aria-label": "Choose a test file" } });
+  fileInput.files = [{ name: privateName, size: privateBytes.length, bytes: privateBytes }];
+  const dom = makeDOMAgent([fileInput]);
+  const snapshot = await dom.getListener()({ command: "snapshot", max_items: 10 });
+  const item = snapshot.items[0];
+  assert.equal(item?.tag, "input");
+  assert.equal(item?.type, "file");
+  assert.ok(item?.ref);
+  for (const sentinel of [privatePath, privateName, privateBytes]) {
+    assert.equal(JSON.stringify(snapshot).includes(sentinel), false, `snapshot exposed ${sentinel}`);
+  }
+
+  const result = await dom.getListener()({ command: "action", ref: item.ref, action: "click" });
+  assert.equal(result.delivered, false);
+  assert.equal(result.outcome_unknown, false);
+  assert.equal(result.verified, false);
+  assert.equal(Object.hasOwn(result, "user_action_required"), false);
+  assert.equal(result.fallback, "computer_use_visual");
+  assert.match(result.message, /fresh mac_computer_use screenshot/);
+  assert.match(result.message, /native file chooser/);
+  assert.match(result.message, /user-designated file/);
+  assert.match(result.message, /does not select or upload files/);
+  assert.equal(Boolean(fileInput.clicked), false, "file input click must not dispatch");
+  assert.deepEqual(fileInput.events, [], "file input click must not dispatch DOM events");
+  for (const sentinel of [privatePath, privateName, privateBytes]) {
+    assert.equal(JSON.stringify(result).includes(sentinel), false, `action result exposed ${sentinel}`);
+  }
+}
+
 async function testContentEditableEditingHosts() {
   const trueDraft = "CONTENTEDITABLE_TRUE_DRAFT_SENTINEL";
   const plainDraft = "CONTENTEDITABLE_PLAINTEXT_DRAFT_SENTINEL";
@@ -1263,6 +1297,7 @@ async function testAuthorizedDownloadTracking() {
 
 (async () => {
   await testDOMContentBoundaries();
+  await testFileInputClickUsesVisualHandoffWithoutReadingOrDispatchingFileData();
   await testContentEditableEditingHosts();
   await testContentCursorPages();
   const unicodeJSON = await testUnicodeTruncation();

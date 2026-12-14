@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import plistlib
 import sys
 import tempfile
 import time
@@ -61,14 +62,44 @@ class MenuPathAXIntegrationRunnerTests(unittest.TestCase):
             binary = self.write_executable(directory, "menu-path-ax-integration", "pass\n")
             server = self.write_executable(directory, "mac-control-mcp", "pass\n")
             stdout = io.StringIO()
+            observed: list[tuple[Path, Path | None]] = []
+
+            def inspect_fixture_bundle(fixture_binary: Path,
+                                       server_binary: Path | None = None) -> tuple[int, str]:
+                self.assertTrue(fixture_binary.is_file())
+                self.assertEqual(fixture_binary.parent.name, "MacOS")
+                self.assertEqual(fixture_binary.parents[2].name, "MenuPathAXIntegration.app")
+                with (fixture_binary.parents[1] / "Info.plist").open("rb") as stream:
+                    info = plistlib.load(stream)
+                self.assertEqual(info["CFBundlePackageType"], "APPL")
+                self.assertEqual(info["CFBundleExecutable"], fixture_binary.name)
+                self.assertTrue(info["LSUIElement"])
+                self.assertEqual(fixture_binary.read_bytes(), binary.read_bytes())
+                observed.append((fixture_binary, server_binary))
+                return 0, "MenuPathAXIntegration passed"
+
             with patch.dict(os.environ, {runner.RUN_ENVIRONMENT_VARIABLE: "1"}), patch.object(
-                runner, "_run_fixture", return_value=(0, "MenuPathAXIntegration passed")
-            ) as run_fixture, contextlib.redirect_stdout(stdout):
+                runner, "_run_fixture", side_effect=inspect_fixture_bundle
+            ), contextlib.redirect_stdout(stdout):
                 result = runner.main([str(binary)])
+            self.assertTrue(binary.is_file())
 
         self.assertEqual(result, 0)
-        run_fixture.assert_called_once_with(binary.resolve(), server.resolve())
+        self.assertEqual(len(observed), 1)
+        fixture_binary, server_binary = observed[0]
+        self.assertEqual(server_binary, server.resolve())
+        self.assertFalse(fixture_binary.parents[3].exists())
         self.assertIn("PASS:", stdout.getvalue())
+
+    def test_fixture_app_packaging_failure_removes_partial_unique_bundle(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="menu-path-package-failure-") as temporary:
+            directory = Path(temporary)
+            binary = self.write_executable(directory, "menu-path-ax-integration", "pass\n")
+            with patch.object(runner.plistlib, "dump", side_effect=OSError("synthetic plist write failure")):
+                with self.assertRaisesRegex(OSError, "synthetic plist write failure"):
+                    runner._package_fixture_app(binary)
+
+            self.assertEqual(list(directory.glob(".menu-path-fixture-*")), [])
 
     def test_accessibility_preflight_failure_is_intentionally_skipped(self) -> None:
         with tempfile.TemporaryDirectory(prefix="menu-path-preflight-") as temporary:

@@ -176,6 +176,18 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertIn("400 characters", browser_snapshot["description"])
         self.assertIn("no scrolling", browser_snapshot["description"])
         self.assertTrue(browser_snapshot["annotations"]["readOnlyHint"])
+        browser_action = listed_by_name["mac_browser_action"]
+        action_input = browser_action["inputSchema"]
+        action_output = browser_action["outputSchema"]
+        self.assertFalse(action_input["additionalProperties"])
+        self.assertEqual(action_output["properties"]["fallback"]["enum"], ["computer_use_visual"])
+        self.assertNotIn("fallback", action_output["required"])
+        self.assertIn("fresh mac_computer_use screenshot", action_output["properties"]["fallback"]["description"])
+        self.assertIn("native file chooser", browser_action["description"])
+        self.assertIn("select_option only", action_input["properties"]["text"]["description"])
+        for name in ("path", "filename", "file_name", "file_bytes", "file_contents"):
+            self.assertNotIn(name, action_input["properties"])
+            self.assertNotIn(name, action_output["properties"])
         browser_navigation = listed_by_name["mac_browser_navigate"]
         self.assertEqual(browser_navigation["inputSchema"]["required"], ["browser", "tab_id", "url"])
         self.assertEqual(browser_navigation["inputSchema"]["properties"]["url"]["maxLength"], 4096)
@@ -282,12 +294,28 @@ class MCPProtocolTests(unittest.TestCase):
             "does not prove extension reachability",
             bridge_schemas["safari"]["properties"]["in_memory_registration_evidence"]["description"],
         )
+        virtual_display_schema = tool["outputSchema"]["properties"]["virtual_display"]["properties"]
+        self.assertEqual(
+            virtual_display_schema["runtime_class_presence"]["enum"],
+            ["all_present", "one_or_more_missing"],
+        )
+        self.assertEqual(virtual_display_schema["evidence_scope"]["enum"], ["class_presence_only"])
+        self.assertIn(
+            "does not mean that a virtual display can be created or restored",
+            virtual_display_schema["runtime_class_presence"]["description"],
+        )
+        self.assertEqual(virtual_display_schema["implementation_status"]["enum"], ["not_implemented"])
+        self.assertEqual(virtual_display_schema["test_status"]["enum"], ["not_tested"])
+        self.assertEqual(
+            virtual_display_schema["error_code"]["enum"],
+            ["none", "required_runtime_class_unavailable"],
+        )
         response = self.request("tools/call", {"name": "mac_diagnostics", "arguments": {}})["result"]
         check_structured_result(self, tool, response)
         report = json.loads(response["content"][0]["text"])
         self.assertEqual(set(report), {
             "schema_version", "runtime", "installed_helper", "permissions", "browser_bridges",
-            "capture_methods", "client_approval", "app_verifications",
+            "capture_methods", "virtual_display", "client_approval", "app_verifications",
         })
         self.assertEqual(report["schema_version"], 1)
         self.assertEqual(report["runtime"]["version"], APP_VERSION)
@@ -309,6 +337,15 @@ class MCPProtocolTests(unittest.TestCase):
         for capture in report["capture_methods"].values():
             self.assertIn(capture["runtime_loadability"], {"available", "unavailable"})
             self.assertEqual(capture["test_status"], "not_tested")
+        virtual_display = report["virtual_display"]
+        self.assertIn(virtual_display["runtime_class_presence"], {"all_present", "one_or_more_missing"})
+        self.assertEqual(virtual_display["evidence_scope"], "class_presence_only")
+        self.assertEqual(virtual_display["implementation_status"], "not_implemented")
+        self.assertEqual(virtual_display["test_status"], "not_tested")
+        self.assertIn(virtual_display["error_code"], {"none", "required_runtime_class_unavailable"})
+        report_text = json.dumps(virtual_display, sort_keys=True)
+        self.assertNotIn("CGVirtualDisplay", report_text)
+        self.assertNotIn("/System/Library", report_text)
         self.assertEqual(report["client_approval"]["status"], "unknown")
         self.assertEqual(report["app_verifications"]["status"], "unknown")
         self.assertIsNone(report["app_verifications"]["verified_count"])

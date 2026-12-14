@@ -61,6 +61,8 @@
 
 **驗收時**從原本只有縮圖的配置開始，確認搬移後的完整畫面能反映輸入，再核對原顯示器、視窗位置和尺寸。由 MacControl.app 持有虛擬顯示器和復原紀錄，Helper 透過本機 IPC 協調搬移。搬移前先存妥程序啟動身分、視窗 ID 與原配置，復位確認後才移除顯示器。測試取消、MCP 斷線、Helper 異常退出及外接顯示器拔除。只有能辨認為同一扇、仍由代理放置的視窗才自動復原。使用者已手動搬動或原螢幕消失時，提供本機取回入口。任何搬移及復原都使舊截圖失效。
 
+**唯讀能力診斷 first slice（0.97.0/build 122；2026-12-14）：**`mac_diagnostics` 只查四個虛擬顯示器 Objective-C runtime 類別是否存在，回報聚合的 `all_present`／`one_or_more_missing`；缺類時只給固定 error code，不列類別名稱或路徑。這只證明 class presence：不建構物件、不呼叫私有方法、不建立或移除顯示器、不移動視窗，也不變更 Space。`implementation_status` 維持 `not_implemented`、`test_status` 維持 `not_tested`；完整建立、移動與安全復原仍未實作或實測。類別全數存在也不代表可建立或復原虛擬顯示器。
+
 ### 5．使用者操作時讓出控制
 
 現版會在視覺輸入前後核對原本的前景程序。新增的行為，是當使用者從無關的 App A 切到 B 時，代理能在背景重新取得目標視窗、回傳新圖，從新座標繼續。使用者切入目標 App 或正在操作目標視窗時，代理暫停輸入。僅使用判斷忙碌所需的狀態，不收集鍵入內容。明確選擇前景操作的任務可提供完成後返回原 App 的選項，使用者中途另選視窗時尊重最新選擇。[現有前景核對](../Sources/MacControl/ComputerUseScreen.swift) · [Claude 對使用者輸入的處理](https://support.claude.com/en/articles/14128542-let-claude-use-your-computer-in-cowork)
@@ -129,7 +131,7 @@
 
 **驗收**分別使用缺少螢幕錄製權限、擴充功能未連線、執行中 Helper 與安裝版本不同，以及指定視窗僅有縮圖的配置。報告應能區分四種原因，唯讀檢查不會跳出權限提示。匯出檔只使用預定欄位，測試用的帳號名稱、聊天標頭、完整路徑和截圖都不會寫入。
 
-目前 MCP 診斷回報執行中伺服器版本、TCC preflight 和擷取元件載入狀態；為避免讀取 Helper 的 App Data 觸發權限提示，安裝版 Helper 版本也保留未知。Chrome／Firefox 另提供主 bridge owner 程序的記憶體 peer 登記快照；已登記不代表仍在線，沒有登記也不代表瀏覽器無法連線。次要代理程序、鎖忙碌與設定失敗都維持未知；Safari 因輪詢狀態沒有安全的非阻塞快照，也維持未知。診斷不測試實際擷取、不主動連線瀏覽器擴充功能，也沒有客戶端核准或逐 App 驗證的持久紀錄，尚未完成本項完整驗收。
+目前 MCP 診斷回報執行中伺服器版本、TCC preflight、擷取元件載入狀態，以及虛擬顯示器私有 runtime class presence。class lookup 不測試建立、移動或安全復原；這些功能仍為 `not_implemented`／`not_tested`。為避免讀取 Helper 的 App Data 觸發權限提示，安裝版 Helper 版本也保留未知。Chrome／Firefox 另提供主 bridge owner 程序的記憶體 peer 登記快照；已登記不代表仍在線，沒有登記也不代表瀏覽器無法連線。次要代理程序、鎖忙碌與設定失敗都維持未知；Safari 因輪詢狀態沒有安全的非阻塞快照，也維持未知。診斷不測試實際擷取、不主動連線瀏覽器擴充功能，也沒有客戶端核准或逐 App 驗證的持久紀錄，尚未完成本項完整驗收。
 
 **本機離線匯出增量：**`scripts/export-diagnostics.py` 將既有 `mac_diagnostics.structuredContent` 重建為固定 allowlist 的 schema-v1 JSON；可讀本機輸入檔或 stdin，輸入／輸出分別限制 256 KiB／16 KiB，拒絕重複欄位、未知 schema／enum、不安全 symlink 路徑與覆寫既有輸出，成功檔案使用 `0600` 權限。匯出不啟動 MCP、瀏覽器或 GUI，也不補出工具沒有取得的 Helper 版本、extension liveness、客戶端核准或 App 操作驗證。失敗注入與檔案邊界由離線測試覆蓋；使用方式見[離線診斷匯出說明](DIAGNOSTICS_EXPORT.zh-TW.md)。本切片完成安全的本機匯出，不代表第 10 項完整驗收。
 
@@ -159,6 +161,8 @@
 
 **2026-12-14 fake-MCP follow-up:**另一個 opt-in fake server 順利完成 MCP initialize 與 `mac_status`，但 windowless AppKit child 在 readiness 前以 `Could not register the background AppKit fixture.` 結束。錯誤發生於 `NSApplication.setActivationPolicy(.regular)`；沒有呼叫 `mac_menu_resolve`、AX API 或選單動作，也沒有要求或變更 TCC。此結果不取代真實 server／登入桌面／process-level AX trust 驗收；詳細測試步驟與證據見[MENU-01 本機驗收紀錄](REAL_DEVICE_ACCEPTANCE_CASES.zh-TW.md)。
 
+**2026-12-14 fixture bootstrap retry:** opt-in runner 現為 executable 建立唯一的 `LSUIElement` app bundle，synthetic child 使用 `.accessory` policy；fixture 可編譯，runner hermetic tests 9 項通過。以本機 server 再試時，MCP initialize 與 `mac_status` 成功，但桌面 preflight 在 child 啟動前回安全 `SKIP`（鎖屏或 Screen Curtain 非 off），沒有 child readiness，也沒有呼叫 `mac_menu_resolve`。因此尚未驗證這次 bundle/policy 調整能否越過先前的 AppKit 註冊錯誤；MENU-01 仍待安全桌面 preflight 通過後驗收，沒有觸發權限提示或改變設定。
+
 若某次 AXPress 已開始但後續解析或身分檢查失敗，回報 `OUTCOME_UNKNOWN`，不可直接重送。先觀察目前 UI；若 AX 路徑不可讀或狀態已改變，使用新截圖及 `mac_computer_use` 的視覺滑鼠／鍵盤路徑重新定位，不沿用舊 ref 或座標，也不把 AXPress attempt 當成成功。視覺路徑仍需依其自身的新截圖與安全條件執行。
 
 **驗收**用兩層同名選單、兩個同時開啟的面板及已存在的同名檔案測試。核對選到的完整路徑、正確面板和實際產生的測試檔。取消、出現覆寫提示或新檔沒有寫入時，分別回報其結果。
@@ -182,6 +186,8 @@
 **驗收**只對本機站點傳送指定的測試檔，以接收端核對內容雜湊。測取消選檔、轉址、同名下載、下載中斷及工作階段斷線。取消選檔時服務端收到的檔案數為零，下載成功必須能核對完成後的檔案，同名既有檔案需保留。
 
 **本次增量（0.47.0／build 72）：** 新增 Chrome／Firefox `mac_browser_download` 直接下載與唯讀 `mac_browser_download_status`。下載前確認指定分頁目前來源及目的地 origin 都已授權，且使用者已從 popup 的獨立按鈕授予選擇性 `downloads` 權限；MCP 呼叫不要求權限。只傳 URL 給瀏覽器下載 API，沿用該 profile 的 cookies、預設下載目的地、檔名衝突和存檔對話框行為；不接收檔名／路徑／headers／body，不讀檔案 bytes，也不回傳 URL、檔名、本機路徑或內容。狀態參照以隨機 token 綁定瀏覽器下載 ID、tab、來源／目的地 origin 與建立時間，限制每個工作階段最多 32 筆、30 分鐘到期；每次查詢重新檢查目前、原始來源與目的地網站權限及下載權限。未知開始或參照保存結果須先查看瀏覽器下載管理員再考慮重試；MCP 在 dispatch 後取消時 client 收不到結果，也須先檢查管理員。Safari 下載追蹤列為 known issue：Safari Web Extensions 目前不支援 `downloads.download()` 或 `downloads.onChanged`，因此現有 Chrome／Firefox API 路徑無法用於 Safari；目前沒有找到受支援的 Safari 擴充功能 API 可取代下載事件追蹤。[Apple 相容性指南](https://developer.apple.com/documentation/safariservices/assessing-your-safari-web-extension-s-browser-compatibility) · [MDN `downloads.download()` 相容性](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/downloads/download#browser_compatibility) · [MDN `downloads.onChanged` 相容性](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/downloads/onChanged#browser_compatibility)。透過 Safari 原生選檔器上傳仍是 known issue。只做 fake API／background 離線測試，沒有用真實瀏覽器、下載網站或使用者資料做 acceptance。
+
+**本次 BROWSER-04 部分切片（0.97.0／build 122）：**`mac_browser_action action=click` 遇到目前 snapshot 的 `input[type=file]` 時，擴充功能在派送前回 `delivered:false`、`outcome_unknown:false`、`verified:false` 與固定 `fallback:"computer_use_visual"`。呼叫端需取得新的 `mac_computer_use` 瀏覽器截圖，再以該圖錨定視覺 UI 開啟原生選檔器，只選使用者指定的檔案。擴充功能不讀取或傳回 file input 的 value／files，不接收檔案路徑、檔名、bytes 或內容，也不會自行選檔或上傳。這只建立安全視覺交接；沒有完成 receiver upload 或 hash 驗證，完整 BROWSER-04 仍待後續驗收。合成 DOM 測試核對 zero click dispatch 與路徑／檔名／bytes sentinel 不外洩，MCP schema 只允許該固定 fallback enum；沒有使用真實瀏覽器、網站、使用者檔案或原生對話框。
 
 ### 15．用同一連線執行有條件的多步流程
 
