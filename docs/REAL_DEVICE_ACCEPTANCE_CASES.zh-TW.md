@@ -238,13 +238,21 @@
 
 ### DIALOG-01：開啟／儲存 panel 綁定與檔名驗證
 
-- **狀態：KNOWN ISSUE（完整綁定 file-dialog 流程尚未交付）；本次結果：NOT RUN。**現有 `mac_dialog_inspect` 僅做唯讀 owner-sheet 偵測，不分辨 Open／Save、不核對目標項目，也不執行面板操作。
-- **已知阻擋：**目前沒有合成 receiver 證明原生 Open／Save panel 對應指定 owner、精確測試檔目標、取消零寫入及同名檔不覆寫。這些安全結果未被可重跑 harness 驗證前維持 unsupported。
-- **環境與前置條件：**待有 dialog API 和合成 panel receiver 後再定；不能用使用者的最近項目或真實文件。
-- **操作步驟：**目前不操作原生 Open/Save panel。功能交付後使用暫存目錄中的空白合成文件，核對 panel 發起視窗、選取項目及測試檔名，再只寫入新檔一次。
-- **通過／失敗判準：**尚未實作時記 `N/A: not_implemented`。未來須確認新檔實際內容、取消不寫檔、同名既有檔不覆寫。
-- **停止／安全條件：**禁止選取任意使用者文件、覆寫既有檔、批准 OS 權限對話框或跨程序猜測 panel 所屬視窗。
-- **證據欄位：**implementation status、panel owner matched、cancel/write result、synthetic output hash、existing-file-preserved、cleanup verified；不記絕對路徑或檔名。
+- **狀態：KNOWN ISSUE（完整綁定 file-dialog 流程尚未交付；驗收程序已具體化）；本次結果：NOT RUN。**現有 `mac_dialog_inspect` 僅做唯讀 owner-sheet 偵測，不分辨 Open／Save、不核對目標項目，也不執行面板操作。沒有實作前只能記 `N/A: not_implemented`，不可把下列程序的準備完成寫成通過。
+- **已知阻擋：**尚無合成 receiver 能以可重跑方式證明原生 Open／Save panel 的 owner、面板類型、選取目標、接收結果、取消零寫入及同名檔不覆寫。證據缺口補齊前維持 unsupported。
+- **環境與前置條件：**使用本次新建、唯一且可清理的測試根目錄，以及專案自有的合成 receiver App；只建立內容為固定測試 bytes 的合成輸入檔與輸出 sentinel，不使用最近項目或使用者文件。MacControl server、receiver 和 GUI fixture 必須位於同一個已解鎖登入 desktop；依序確認 server 的 display、Screen Recording、Accessibility 與 Screen Curtain 狀態，以及 fixture 所需的 process-level Accessibility trust。若任何狀態無法確認，或需要變更 TCC／權限，於啟動 fixture 或面板前 `SKIP`。執行時由操作者明確確認閒置。
+- **Open panel 操作步驟：**
+  1. Receiver 從唯一合成 owner window 開啟原生 Open panel；只在這個測試根目錄放置一個合成輸入檔，並以 receiver 端預先設定的隨機內容摘要作為目標識別，不把路徑或檔名寫入測試 log。
+  2. 以新取得的 owner window ref 觀察 panel。必須證明 ref 仍屬於原 owner，panel 類型確實為 Open，且唯一選取項目的 identity 與合成目標完全相符；缺少任一項或出現多個候選時，輸入／確認次數必須為零。
+  3. 在獨立取消子案例中取消 panel，核對 receiver 的 open count 為零、來源 bytes 未變。成功子案例只確認一次，核對 receiver 收到的合成內容摘要與預期相符，且沒有讀取其他檔案。
+- **Save panel 操作步驟：**
+  1. Receiver 從另一個唯一 owner window 開啟原生 Save panel，使用測試專用的新 basename；先驗證新目標不存在，並在獨立碰撞子案例建立同名 sentinel，其內容含固定、不可覆寫的測試 bytes。
+  2. 必須證明 panel 類型為 Save、owner 仍是原 window，且 filename 欄位與本次預期 basename 完全相符。新檔子案例只確認一次，之後由 receiver 核對輸出內容摘要；不以 AXPress acknowledgement 代替實際寫入證據。
+  3. 取消子案例核對 receiver write count 為零。碰撞子案例必須在任何「Replace／Overwrite」確認之前停止或拒絕，確認既有 sentinel bytes／摘要不變且沒有新寫入；不得按下覆寫確認。
+- **負向與變動案例：**逐項注入 stale owner ref、owner PID／啟動身分變更、跨程序 parent 缺失或不符、Open／Save 類型不明、零個／多個選取候選、filename 不符、panel tree 在讀取期間變動、AX 讀取失敗與操作結果未知。每一種情況都必須 fail closed；可能已派送的操作只准重新觀察，不得重送確認、另選候選或嘗試替代路徑。這些案例使用合成 receiver，不建立真實 Open／Save panel 以外的 App 狀態。
+- **通過／失敗判準：**Open 成功子案例只收到一次且內容摘要相符；Open cancel 的 receiver count 為零。Save 新檔子案例只建立預期合成輸出；Save cancel 零寫入；同名碰撞時 sentinel 保持逐 byte 相同且不發出 overwrite confirm。owner、面板種類、選取或 filename 證據任一不足時 mutation count 必須為零。否則 `FAIL`；所需登入桌面／TCC 前置條件不成立時 `SKIP`，不得以手動操作替代。
+- **停止／安全條件：**只可碰觸本次新建的唯一測試根目錄和合成 receiver。遇到任何使用者文件、非測試 App、OS／TCC 權限提示、非預期路徑、跨程序歧義、既有 sentinel 內容變更或清理失敗時立即停止；不允許批准權限提示、猜測 owner、覆寫檔案或在未知結果後重送。只清理已確認由本次 case 建立且位於唯一測試根目錄中的項目。
+- **證據欄位：**implementation status、case enum（open/cancel/save-new/save-cancel/save-collision/negative）、owner/type/target match 布林值、dispatch／receiver count、固定 outcome enum、合成內容摘要比對結果、sentinel unchanged、cleanup verified；不記絕對路徑、檔名、原始 AX 屬性、panel 子樹或截圖。
 
 ### DIALOG-02：合成 owner window 的唯讀 AXSheet 偵測
 
