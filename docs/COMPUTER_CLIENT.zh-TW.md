@@ -72,6 +72,23 @@ Loop 逐一讀取 Responses `output`。只有一個 `computer_call` 時才交給
 
 離線 `tests/test_maccontrol_anthropic_loop.py` 使用 fake Messages callback 和 fake MCP transport，涵蓋同步／非同步批次續接、ID/type/toolset 配對、格式錯誤、混合工具、跨回合 ID 重複、有界停止、callback／adapter 失敗及取消。測試不匯入 provider SDK、不連 API／網路、不操作 GUI。真實 SDK、API 相容性與實機驗收仍為 **NOT RUN／KNOWN ISSUE**。
 
+## 本機 MCP stdio session
+
+`clients/maccontrol_mcp_session.py` 提供標準函式庫的 `MacControlMCPSession` 與 `AsyncMacControlMCPSession`。它們接收本機 server 的 argv，以 `shell=False` 建立自己管理的子程序，完成 MCP `initialize`／`notifications/initialized`，並將 session 本身作為序列化的 `tools/call` transport；可直接交給上述 sync／async adapter 或 loop。它不接受 remote endpoint、不載入 SDK、不取得憑證，也不另外建立 MCP client。
+
+```python
+from clients.maccontrol_computer import OpenAIComputerAdapter
+from clients.maccontrol_mcp_session import MacControlMCPSession
+
+with MacControlMCPSession(["/absolute/path/to/local-mcp-server", "--stdio"]) as transport:
+    adapter = OpenAIComputerAdapter(transport, app="Safari")
+    result = adapter.handle_call(computer_call)
+```
+
+Async 版本以 `async with AsyncMacControlMCPSession(argv) as transport` 管理生命週期，並傳給 `AsyncOpenAIComputerAdapter` 或 `AsyncAnthropicComputerAdapter`。兩種 session 都只允許單一 in-flight request，檢查 JSON-RPC response ID、UTF-8、JSON object/result 與 newline frame；預設 frame 上限 32 MiB（最大可設 64 MiB），足以承載 adapter 目前最多 20 MiB 圖片的 base64 回應。Startup 與每次操作都有期限；timeout、取消、子程序提前退出或協定錯誤都不重試，會盡力送出取消通知並 poison session，後續呼叫 fail closed。錯誤訊息不包含 argv、stderr、stdout、prompt 或 tool arguments；stderr 直接導向 `/dev/null`。結束 context 時先關閉 stdin 傳送 EOF，再於有限時間內 terminate／kill 由該 session 建立的程序。
+
+離線 `tests/test_maccontrol_mcp_session.py` 只啟動 repository 內的合成 stdio 子程序，測試 sync／async handshake、連續呼叫、結果與錯誤映射、correlation、frame 上限、timeout／取消、提前退出及 cleanup。這只驗證本機 session manager contract；實際 MacControl server 子程序、GUI 與 provider SDK/API 相容性仍為 **NOT RUN／KNOWN ISSUE**，不可視為第 19 項完整驗收。
+
 如果其他程式碼透過同一 MCP session 呼叫 `mac_computer_use`，先呼叫 `adapter.invalidate()`。若 MCP transport timeout、回應無法驗證或 session 狀態不明，adapter 會丟棄本機 token；先取得新截圖、檢查畫面，再交下一個視覺輸入。它不會自動重試。`invalidate()` 只作廢截圖 token，不會解除已固定的 PID／window ID／bundle ID；要換 App 或視窗，請建立新的 adapter instance。
 
 ## 證據與截圖 token
