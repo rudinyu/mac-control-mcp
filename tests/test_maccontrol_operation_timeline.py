@@ -16,12 +16,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from clients.maccontrol_operation_timeline import (
     MAX_EVENTS,
+    MAX_HTML_BYTES,
     MAX_JSON_BYTES,
     NATIVE_MCP_OPERATIONS,
     NATIVE_MCP_OPERATION_KINDS,
     OperationTimeline,
     SCHEMA,
     SCHEMA_VERSION,
+    TimelineEvent,
 )
 from clients.maccontrol_timeline_transport import (
     NATIVE_MCP_TOOL_ALLOWLIST,
@@ -66,6 +68,128 @@ class _ActionLookupCancelledMapping(Mapping[str, object]):
 
 
 class OperationTimelineTests(unittest.TestCase):
+    def test_to_html_renders_ordered_visual_rows_without_changing_json_or_replay(self) -> None:
+        timeline = OperationTimeline()
+        timeline.record_browser_call(
+            call_kind="action",
+            step_kind="action",
+            action="fill_text",
+            duration_ms=12,
+            state="transport_returned",
+        )
+        timeline.record_computer_use_call(
+            action="click",
+            duration_ms=28,
+            state="transport_raised",
+            failure_kind="timeout",
+        )
+        timeline.record_native_mcp_call(
+            tool_name="mac_find",
+            duration_ms=4,
+            state="transport_returned",
+        )
+        original_json = timeline.to_json()
+        original_events = tuple(event.as_dict() for event in timeline.replay())
+
+        rendered = timeline.to_html()
+
+        self.assertEqual(rendered.count('<li class="event state-'), 3)
+        self.assertLess(rendered.index("Event 1"), rendered.index("Event 2"))
+        self.assertLess(rendered.index("Event 2"), rendered.index("Event 3"))
+        for value in (
+            "browser_dom", "computer_use_visual", "native_mcp", "fill_text", "click",
+            "mac_find", "transport_returned", "transport_raised", "timeout", "12 ms", "28 ms",
+        ):
+            with self.subTest(value=value):
+                self.assertIn(value, rendered)
+        self.assertEqual(timeline.to_json(), original_json)
+        self.assertEqual(tuple(event.as_dict() for event in timeline.replay()), original_events)
+
+    def test_to_html_escapes_event_text_and_rejects_unvalidated_markup(self) -> None:
+        payload = '<script>alert("x")</script>&'
+        timeline = OperationTimeline()
+        with patch(
+            "clients.maccontrol_operation_timeline._BROWSER_ACTIONS",
+            frozenset({"click", "fill_text", payload}),
+        ):
+            timeline.record_browser_call(
+                call_kind="action",
+                step_kind="action",
+                action=payload,
+                duration_ms=0,
+                state="transport_returned",
+            )
+            rendered = timeline.to_html()
+        self.assertIn("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;&amp;", rendered)
+        self.assertNotIn(payload, rendered)
+
+        malformed_timeline = OperationTimeline()
+        malformed_timeline._events.append(TimelineEvent(
+            sequence=1,
+            operation_path='<img src=x onerror="alert(1)">',
+            call_kind="action",
+            step_kind="action",
+            action="click",
+            duration_ms=0,
+            state="transport_returned",
+        ))
+        with self.assertRaises(ValueError):
+            malformed_timeline.to_html()
+
+    def test_to_html_exposes_only_allowlisted_event_fields(self) -> None:
+        timeline = OperationTimeline()
+        event = timeline.record_browser_call(
+            call_kind="snapshot",
+            step_kind="readback",
+            duration_ms=7,
+            state="transport_returned",
+        )
+        object.__setattr__(event, "caller_secret", "HTML_PRIVATE_METADATA_SENTINEL")
+
+        rendered = timeline.to_html()
+
+        self.assertNotIn("HTML_PRIVATE_METADATA_SENTINEL", rendered)
+        self.assertNotIn("caller_secret", rendered)
+        self.assertIn("browser_dom", rendered)
+        self.assertIn("readback", rendered)
+
+    def test_to_html_is_self_contained_and_contains_no_script_or_external_resources(self) -> None:
+        timeline = OperationTimeline()
+        timeline.record_computer_use_call(action="screenshot", duration_ms=1, state="transport_returned")
+        rendered = timeline.to_html().lower()
+
+        self.assertNotRegex(rendered, r"<\s*script\b")
+        self.assertNotRegex(rendered, r"<\s*img\b")
+        self.assertNotRegex(rendered, r"\s(?:src|href)\s*=")
+        self.assertNotIn("http://", rendered)
+        self.assertNotIn("https://", rendered)
+        self.assertNotIn("javascript:", rendered)
+        self.assertIn("<style>", rendered)
+        self.assertIn("</html>", rendered)
+
+    def test_to_html_enforces_output_byte_bound_at_maximum_event_count(self) -> None:
+        timeline = OperationTimeline()
+        for index in range(MAX_EVENTS):
+            timeline.record_browser_call(
+                call_kind="snapshot",
+                step_kind="readback",
+                duration_ms=index,
+                state="transport_returned",
+            )
+
+        rendered = timeline.to_html()
+
+        self.assertLessEqual(len(rendered.encode("utf-8")), MAX_HTML_BYTES)
+        with patch("clients.maccontrol_operation_timeline.MAX_HTML_BYTES", 16):
+            with self.assertRaisesRegex(ValueError, "HTML byte limit"):
+                timeline.to_html()
+
+    def test_to_html_renders_an_explicit_empty_state(self) -> None:
+        rendered = OperationTimeline().to_html()
+
+        self.assertIn('<p class="empty" role="status">No events recorded.</p>', rendered)
+        self.assertNotIn('<li class="event ', rendered)
+
     def test_browser_only_v1_export_remains_importable_and_byte_stable(self) -> None:
         legacy_export = (
             '{"events":[{"action":"fill_text","call_kind":"action",'
@@ -798,7 +922,7 @@ class OperationTimelineTests(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom) and node.module:
                 imported_roots.add(node.module.split(".", 1)[0])
         self.assertTrue(
-            imported_roots <= {"__future__", "json", "collections", "dataclasses", "types", "typing"}
+            imported_roots <= {"__future__", "html", "json", "collections", "dataclasses", "types", "typing"}
         )
 
     def test_import_rejects_invalid_envelopes_events_and_duplicate_keys(self) -> None:
