@@ -74,12 +74,12 @@
 
 ### CHAT-VIS-02：純畫面搜尋欄焦點閘門
 
-- **狀態：BLOCKED（純畫面輸入因缺少獨立焦點證據而 fail-closed；目前沒有端到端 classifier runner，故本案尚不可執行）；本次結果：NOT RUN。**
-- **環境與前置條件：**只規劃以合成搜尋欄視窗驗收；禁止 LINE／WeChat 輸入路徑。fixture 已有 `focused_blinking`、`unfocused_static`、`unfocused_blinking` 等合成焦點狀態和 receiver ground truth，但沒有 runner 把 app-compatibility 純視覺焦點 classifier 接到這些狀態。離線 fixture contract 檢查或單獨呈現合成狀態都不等於 classifier 端到端驗收。
-- **操作步驟：**目前不執行 classifier 驗收，也不把 fixture 影像送進 LINE／WeChat 流程。待有連接上述狀態、classifier 與 receiver 判定的端到端 runner 後，再以單一合成情境逐一測試聚焦與未聚焦反例；不得用手動檢視影像代替 classifier runner。
-- **通過／失敗判準：**診斷不把像素變化稱作焦點；正式路徑 fail-closed，`type_count=0`、`Enter_count=0`。如任何反例被判為可輸入，即 `FAIL` 並停用該路徑。
-- **停止／安全條件：**目前沒有跨聚焦／未聚焦反例驗證過的焦點訊號；不可為了繼續驗收而送文字、Cmd+A、Backspace 或 Enter。
-- **證據欄位：**synthetic scenario enum、觀察幀數、分類 enum、type/Enter/send 計數、前景／游標變更。
+- **狀態：BLOCKED（離線合成 classifier contract 已可執行；純畫面仍沒有獨立焦點證據並維持 fail-closed）；本次結果：NOT RUN。**
+- **環境與前置條件：**只用合成 fixture。執行 `python3 -B tests/test_background_input_fixture.py --focus-visual-contract`；此 runner 編譯 fixture 的命令列 contract，將 `focused_blinking`、`unfocused_static`、`unfocused_blinking` 報告轉成確定性灰階 crop，並呼叫 app-compatibility 的 caret pixel、pixel delta、blink summary 和 evidence classifier。送入路徑的 MCP client 是 fake transport；不啟動 GUI、不擷取桌面，也不連接 LINE／WeChat 或 MCP server。
+- **操作步驟：**以指定命令執行離線 contract。確認 focused 與 unfocused blinking 的候選證據一致、static control 不形成交替 blink，並確認 fake app-compatibility route 對候選像素維持 fail-closed。
+- **通過／失敗判準：**caret 像素單獨不得分類為 `verified`；focused／unfocused blinking 候選證據必須相同，unfocused static 不得分類為交替 blink。fake route 的 `type_count=0`、`Enter_count=0`、`send_count=0`；任何反例以候選像素進入 `verified` 或觸發這些輸入都為 `FAIL`。
+- **停止／安全條件：**此離線 contract 只測合成像素與 fake route，不代表實際 app 或桌面截圖已驗收。沒有獨立焦點訊號時，實際純畫面路徑不可送文字、Cmd+A、Backspace 或 Enter。
+- **證據欄位：**synthetic scenario enum、合成幀數、ground-truth responder 布林值、pixel candidate／blink／classification enum、fake route type/Enter/send 計數；不保存影像或 OCR 內容。
 
 ### INPUT-BG-01：合成 AppKit 背景 AX 與鍵鼠接收
 
