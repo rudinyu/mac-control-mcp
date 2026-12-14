@@ -149,6 +149,8 @@
 
 **本次 local fixture 增量：**opt-in runner 可在同目錄找到 `mac-control-mcp` 時，啟動該 server 並對無視窗合成 AppKit 選單呼叫一次唯讀 `mac_menu_resolve`，核對 fixture PID、`File → Export` 的完整 component/role 路徑、refs 與不執行 AXPress 的回應欄位。server 的 Accessibility、解鎖和 Screen Curtain preflight 必須通過，否則在啟動 fixture child 前 SKIP；fixture runner 另需自己的 process-level Accessibility trust 才會執行直接 AX resolver checks，但 server trust 足以單獨執行 MCP E2E。子程序、server 都有清理驗證，default CI 仍不啟動桌面。本機曾以 Xcode toolchain 編譯 fixture，並用既有 `.build/mac-control-mcp` 明確 opt-in；server `mac_status` 回報桌面狀態不適合執行 fixture，因此在啟動 child 前 SKIP，沒有提示或修改設定。2026-12-14 再以目前 source 編譯獨立 server 和 fixture 後重試，結果相同；直接查新編譯 server 的 `mac_status`／`mac_curtain_status` 發現此 sandbox 啟動的 server 看不到 macOS login session（`screen_locked=true`、`display_available=false`、`curtain_state=fault`），而 host MCP 工具所見的已登入桌面不會傳給這個 subprocess。fixture child 與選單動作均未啟動，沒有變更 TCC 或權限；runner hermetic tests 8 項全數通過。這是本機執行環境的 known issue，實際 MCP menu resolve 仍待 server 可見登入桌面的 macOS 測試環境驗收。
 
+**2026-12-14 fake-MCP follow-up:**另一個 opt-in fake server 順利完成 MCP initialize 與 `mac_status`，但 windowless AppKit child 在 readiness 前以 `Could not register the background AppKit fixture.` 結束。錯誤發生於 `NSApplication.setActivationPolicy(.regular)`；沒有呼叫 `mac_menu_resolve`、AX API 或選單動作，也沒有要求或變更 TCC。此結果不取代真實 server／登入桌面／process-level AX trust 驗收；詳細測試步驟與證據見[MENU-01 本機驗收紀錄](REAL_DEVICE_ACCEPTANCE_CASES.zh-TW.md)。
+
 若某次 AXPress 已開始但後續解析或身分檢查失敗，回報 `OUTCOME_UNKNOWN`，不可直接重送。先觀察目前 UI；若 AX 路徑不可讀或狀態已改變，使用新截圖及 `mac_computer_use` 的視覺滑鼠／鍵盤路徑重新定位，不沿用舊 ref 或座標，也不把 AXPress attempt 當成成功。視覺路徑仍需依其自身的新截圖與安全條件執行。
 
 **驗收**用兩層同名選單、兩個同時開啟的面板及已存在的同名檔案測試。核對選到的完整路徑、正確面板和實際產生的測試檔。取消、出現覆寫提示或新檔沒有寫入時，分別回報其結果。
