@@ -11,6 +11,10 @@ private enum RegionWaitFixtureGeometry {
     static let windowSize = NSSize(width: 360, height: 240)
     static let target = CGRect(x: 72, y: 68, width: 92, height: 68) // image pixels, top-left origin
     static let animation = CGRect(x: 222, y: 68, width: 92, height: 68)
+    static let regionPatchOne = CGRect(x: target.minX + 12, y: target.minY + 10,
+                                      width: 18, height: 18)
+    static let regionPatchTwo = CGRect(x: target.minX + 62, y: target.minY + 42,
+                                      width: 18, height: 18)
 
     static func appKitRect(fromTopLeft rect: CGRect, in bounds: CGRect) -> NSRect {
         NSRect(x: rect.minX, y: bounds.maxY - rect.maxY,
@@ -23,6 +27,8 @@ private final class RegionWaitFixtureView: NSView {
         case initial
         case stable
         case animated
+        case regionsInitial
+        case regionsChanged
     }
 
     private let controlURL: URL
@@ -56,10 +62,21 @@ private final class RegionWaitFixtureView: NSView {
             targetColor = NSColor(srgbRed: 0.08, green: 0.82, blue: 0.18, alpha: 1)
         case .animated:
             targetColor = Self.animationColors[animationTick % Self.animationColors.count]
+        case .regionsInitial, .regionsChanged:
+            targetColor = NSColor(srgbRed: 0.20, green: 0.24, blue: 0.30, alpha: 1)
         }
         targetColor.setFill()
         NSBezierPath(rect: RegionWaitFixtureGeometry.appKitRect(fromTopLeft: RegionWaitFixtureGeometry.target,
                                                                 in: bounds)).fill()
+
+        if case .regionsChanged = targetState {
+            NSColor(srgbRed: 0.10, green: 0.55, blue: 0.92, alpha: 1).setFill()
+            NSBezierPath(rect: RegionWaitFixtureGeometry.appKitRect(
+                fromTopLeft: RegionWaitFixtureGeometry.regionPatchOne, in: bounds)).fill()
+            NSColor(srgbRed: 0.92, green: 0.72, blue: 0.12, alpha: 1).setFill()
+            NSBezierPath(rect: RegionWaitFixtureGeometry.appKitRect(
+                fromTopLeft: RegionWaitFixtureGeometry.regionPatchTwo, in: bounds)).fill()
+        }
 
         Self.animationColors[animationTick % Self.animationColors.count].setFill()
         NSBezierPath(rect: RegionWaitFixtureGeometry.appKitRect(fromTopLeft: RegionWaitFixtureGeometry.animation,
@@ -76,6 +93,8 @@ private final class RegionWaitFixtureView: NSView {
             switch command {
             case "stabilize": targetState = .stable
             case "animate": targetState = .animated
+            case "regions-baseline": targetState = .regionsInitial
+            case "regions-changed": targetState = .regionsChanged
             case "stop": return false
             default: break
             }
@@ -90,6 +109,8 @@ private final class RegionWaitFixtureView: NSView {
         case .initial: state = "initial"
         case .stable: state = "stable"
         case .animated: state = "animated"
+        case .regionsInitial: state = "regions_initial"
+        case .regionsChanged: state = "regions_changed"
         }
         let payload: [String: Any] = [
             "target_state": state,

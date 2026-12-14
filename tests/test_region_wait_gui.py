@@ -61,6 +61,65 @@ INPUT_TOOLS = {
 }
 
 
+def assert_two_changed_regions(stability: Any) -> dict[str, Any]:
+    if not isinstance(stability, dict) or stability.get("status") != "stable" \
+            or stability.get("pixels_changed") is not True:
+        raise AssertionError("Changed-region wait did not report stable changed pixels")
+    pixel_diff = stability.get("pixel_diff")
+    if not isinstance(pixel_diff, dict):
+        raise AssertionError("Changed-region wait omitted its requested pixel diff")
+    regions = pixel_diff.get("regions")
+    if not isinstance(regions, list) or len(regions) != 2 \
+            or pixel_diff.get("regions_truncated") is not False:
+        raise AssertionError("Changed-region wait did not return two complete components")
+    aggregate_count = pixel_diff.get("changed_pixel_count")
+    if type(aggregate_count) is not int or aggregate_count <= 0:
+        raise AssertionError("Aggregate changed-pixel count was not positive")
+    roi_left, roi_top = TARGET_REGION["x"], TARGET_REGION["y"]
+    roi_right = roi_left + TARGET_REGION["width"]
+    roi_bottom = roi_top + TARGET_REGION["height"]
+
+    def bounds_for(value: Any) -> tuple[int, int, int, int]:
+        if not isinstance(value, dict) or any(type(value.get(key)) is not int
+                                               for key in ("x", "y", "width", "height")):
+            raise AssertionError("Changed-region result contained invalid bounds")
+        left, top, width, height = (value[key] for key in ("x", "y", "width", "height"))
+        right = left + width
+        bottom = top + height
+        if width <= 0 or height <= 0 or left < roi_left or top < roi_top \
+                or right > roi_right or bottom > roi_bottom:
+            raise AssertionError("Changed-region bounds were empty or outside the requested ROI")
+        return left, top, right, bottom
+
+    aggregate_bounds = bounds_for(pixel_diff.get("bounds"))
+    parts: list[tuple[int, int, int, int]] = []
+    counts: list[int] = []
+    for region in regions:
+        if not isinstance(region, dict) or type(region.get("changed_pixel_count")) is not int \
+                or region["changed_pixel_count"] <= 0:
+            raise AssertionError("Changed-region pixel counts must be positive integers")
+        counts.append(region["changed_pixel_count"])
+        parts.append(bounds_for(region.get("bounds")))
+    if sum(counts) != aggregate_count:
+        raise AssertionError("Component counts did not sum to the aggregate")
+    if [(bounds[1], bounds[0]) for bounds in parts] != sorted((bounds[1], bounds[0]) for bounds in parts):
+        raise AssertionError("Changed regions were not ordered top-to-bottom then left-to-right")
+    first, second = parts
+    if first[0] < second[2] and second[0] < first[2] \
+            and first[1] < second[3] and second[1] < first[3]:
+        raise AssertionError("Changed-region half-open bounds overlapped")
+    x_gap = max(first[0] - second[2], second[0] - first[2])
+    y_gap = max(first[1] - second[3], second[1] - first[3])
+    if x_gap <= 1 or y_gap <= 1:
+        raise AssertionError("Fixture patches were not separated from 8-neighbor contact")
+    union = (min(item[0] for item in parts), min(item[1] for item in parts),
+             max(item[2] for item in parts), max(item[3] for item in parts))
+    if aggregate_bounds != union:
+        raise AssertionError("Aggregate bounds did not equal the component union")
+    return {"changed_pixel_count": aggregate_count, "region_pixel_counts": counts,
+            "region_bounds": [list(bounds) for bounds in parts]}
+
+
 class MCPStdio:
     def __init__(self, executable: Path):
         self.process = subprocess.Popen(
@@ -582,7 +641,8 @@ def read_fixture_receipt(path: Path) -> dict[str, Any]:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise AssertionError(f"Synthetic fixture tick receipt is unavailable: {error}") from None
-    if not isinstance(payload, dict) or payload.get("target_state") not in {"initial", "stable", "animated"} \
+    if not isinstance(payload, dict) or payload.get("target_state") not in {
+            "initial", "stable", "animated", "regions_initial", "regions_changed"} \
             or type(payload.get("frame_count")) is not int or payload["frame_count"] < 0 \
             or not isinstance(payload.get("uptime_seconds"), (int, float)) \
             or isinstance(payload.get("uptime_seconds"), bool) \
@@ -770,6 +830,29 @@ class RegionWaitGeometryContractTests(unittest.TestCase):
         self.assertFalse(has_visible_animation_advance([(0, first), (21, coincident)]))
         self.assertFalse(has_visible_animation_advance([(4, first), (4, visibly_different)]))
         self.assertTrue(has_visible_animation_advance([(0, first), (21, coincident), (22, visibly_different)]))
+
+    def test_changed_region_fixture_mode_and_result_contract(self) -> None:
+        source = FIXTURE_SOURCE.read_text(encoding="utf-8")
+        self.assertIn('case "regions-baseline": targetState = .regionsInitial', source)
+        self.assertIn('case "regions-changed": targetState = .regionsChanged', source)
+        self.assertIn("RegionWaitFixtureGeometry.regionPatchOne", source)
+        self.assertIn("RegionWaitFixtureGeometry.regionPatchTwo", source)
+        self.assertIn("outside-region patch always animates", source)
+        valid = {"status": "stable", "pixels_changed": True, "pixel_diff": {
+            "changed_pixel_count": 10,
+            "bounds": {"x": 84, "y": 78, "width": 68, "height": 50},
+            "regions": [
+                {"changed_pixel_count": 4, "bounds": {"x": 84, "y": 78, "width": 18, "height": 18}},
+                {"changed_pixel_count": 6, "bounds": {"x": 134, "y": 110, "width": 18, "height": 18}},
+            ],
+            "regions_truncated": False,
+        }}
+        summary = assert_two_changed_regions(valid)
+        self.assertEqual(summary["changed_pixel_count"], 10)
+        self.assertEqual(summary["region_pixel_counts"], [4, 6])
+        invalid = {**valid, "pixel_diff": {**valid["pixel_diff"], "regions_truncated": True}}
+        with self.assertRaises(AssertionError):
+            assert_two_changed_regions(invalid)
 
 
 class RegionWaitGUIAcceptance(unittest.TestCase):
@@ -1101,6 +1184,85 @@ class RegionWaitGUIAcceptance(unittest.TestCase):
                 self.fail("Fixture ticks advanced but the geometry-derived outside pixel did not visibly change: "
                           f"fixture_tick_delta={tick_delta}, samples={animation_sample_count}, "
                           f"max_rgb_distance={max_visible_distance:.4f}")
+
+            # Compare a fixture-owned two-patch transition while the outside patch
+            # continues animating. One failed wait is recorded as a failure; never retry it.
+            write_fixture_command(control_path, "regions-baseline")
+            fixture_state_deadline = time.monotonic() + 2
+            regions_baseline_receipt = read_fixture_receipt(receipt_path)
+            while regions_baseline_receipt["target_state"] != "regions_initial" \
+                    and time.monotonic() < fixture_state_deadline:
+                time.sleep(0.03)
+                regions_baseline_receipt = read_fixture_receipt(receipt_path)
+            if regions_baseline_receipt["target_state"] != "regions_initial":
+                self.fail("Fixture did not reach the patch-free region baseline before capture")
+            assert_live_safety(self, mcp, executable, app, original_bundle=original_bundle,
+                               original_name=original_name, original_pid=original_pid,
+                               original_cursor=original_cursor, fixture_pid=fixture_pid,
+                               anchor_id=anchor_id, anchor_frame=anchor_frame,
+                               fixture_frame=fixture_frame)
+            regions_baseline, regions_baseline_error, regions_baseline_content = computer_use_call(
+                mcp, bundle_id, "screenshot", pid=fixture_pid, window_id=window_id,
+                background=True, full_resolution=False, timeout=20)
+            if regions_baseline_error is not None or regions_baseline is None:
+                self.fail("Could not capture the changed-region baseline; no wait was attempted")
+            regions_baseline_image = parse_image(regions_baseline_content,
+                                                 "Changed-region baseline screenshot")
+            assert_screenshot(regions_baseline, regions_baseline_image,
+                              fixture_pid=fixture_pid, window_id=window_id,
+                              expected_frame=fixture_frame)
+
+            region_transition_seconds = 0.9
+            trigger = threading.Timer(region_transition_seconds,
+                                      lambda: write_fixture_command(control_path, "regions-changed"))
+            trigger.start()
+            started = time.monotonic()
+            changed_regions, changed_regions_error, changed_regions_content = computer_use_call(
+                mcp, bundle_id, "wait_region", pid=fixture_pid, window_id=window_id,
+                background=True, full_resolution=False,
+                screenshot_id=regions_baseline["screenshot_id"], region=TARGET_REGION,
+                stable_for_ms=450, timeout_ms=3_000, require_change=True,
+                include_pixel_diff=True, timeout=8)
+            trigger.join(timeout=2)
+            changed_regions_elapsed = time.monotonic() - started
+            if changed_regions_error is not None or changed_regions is None:
+                if changed_regions_error is not None \
+                        and ("screenshot_id" in changed_regions_error or any(
+                            isinstance(item, dict) and item.get("type") == "image"
+                            for item in changed_regions_content)):
+                    self.fail("Failed changed-region wait unexpectedly returned a token or image")
+                self.fail("Single changed-region wait failed; no retry was issued")
+            changed_regions_image = parse_image(changed_regions_content,
+                                                "Changed-region wait result")
+            assert_screenshot(changed_regions, changed_regions_image, fixture_pid=fixture_pid,
+                              window_id=window_id, expected_frame=fixture_frame)
+            if changed_regions.get("screenshot_id") == regions_baseline.get("screenshot_id"):
+                self.fail("Successful changed-region wait did not return a fresh token for the same fixture window")
+            region_summary = assert_two_changed_regions(changed_regions.get("region_stability"))
+            changed_regions_receipt = read_fixture_receipt(receipt_path)
+            fixture_tick_delta = changed_regions_receipt["frame_count"] \
+                - regions_baseline_receipt["frame_count"]
+            if changed_regions_receipt["target_state"] != "regions_changed" or fixture_tick_delta < 1:
+                self.fail("Fixture patch transition or outside animation did not advance during changed-region wait")
+            if changed_regions_elapsed < region_transition_seconds + 0.45 - 0.2 \
+                    or changed_regions_elapsed > 4.5:
+                self.fail("Changed-region wait did not honor the delayed stable transition bound")
+            assert_live_safety(self, mcp, executable, app, original_bundle=original_bundle,
+                               original_name=original_name, original_pid=original_pid,
+                               original_cursor=original_cursor, fixture_pid=fixture_pid,
+                               anchor_id=anchor_id, anchor_frame=anchor_frame,
+                               fixture_frame=fixture_frame)
+            print("REGION_WAIT_CHANGED_REGIONS " + json.dumps({
+                "region_count": len(region_summary["region_pixel_counts"]),
+                "regions_truncated": False,
+                "aggregate_changed_pixel_count": region_summary["changed_pixel_count"],
+                "region_pixel_counts": region_summary["region_pixel_counts"],
+                "region_bounds": region_summary["region_bounds"],
+                "fixture_tick_delta": fixture_tick_delta,
+                "call_elapsed_ms": round(changed_regions_elapsed * 1_000, 1),
+                "token_fresh": True,
+                "attempts": 1
+            }, sort_keys=True), flush=True)
 
             # Establish a new baseline and keep the selected rectangle animated for a bounded-stop check.
             write_fixture_command(control_path, "animate")
