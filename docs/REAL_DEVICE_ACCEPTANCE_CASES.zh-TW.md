@@ -149,12 +149,12 @@
 
 ### AUTH-01：逐 App 觀察／輸入授權撤銷與本機停止
 
-- **狀態：NOT IMPLEMENTED（目前沒有產品提供的逐 App 觀察／輸入政策、撤銷控制或本機停止入口）；本次結果：NOT RUN。**對應功能計畫第 6 項。
-- **環境與前置條件：**目前沒有可測的本機逐 App 控制面；macOS TCC、MCP client approval 與本功能所需的 App 級政策是不同層次。功能交付後，使用兩個內容全為合成資料的 fixture App、同一 MCP server 和可觀察 receiver；不改 TCC。
-- **操作步驟：**目前不執行。未來在 MacControl 本機政策介面分別設定一個 fixture 為僅可觀察、另一個允許背景輸入；核對各自 observe/input 路徑的准許與拒絕。輸入工作排隊後撤銷該 App 的輸入授權，再按本機 Stop；觀察後續事件、已送出動作狀態與舊截圖 token，最後重新啟動 Helper 核對政策狀態。
-- **通過／失敗判準：**未實作期間記 `N/A: not_implemented`。未來未授權路徑必須在 dispatch 前拒絕且 receiver 計數不變；撤銷後佇列不得再送出動作，Stop 使舊 token 失效並停止後續工作；已送出動作如結果未知須明確保留未知狀態，不自動重試。政策須綁定正確 App 身分，不以同名 App 混淆。
-- **停止／安全條件：**不得要求或開啟 TCC 提示、切換系統權限或藉更改全域設定製造拒絕狀態。若產品入口不存在就保持 `NOT IMPLEMENTED`；未授權事件若到達任何非合成 receiver，立即停止並判 `FAIL`。
-- **證據欄位：**implementation status/build、fixture app 身分比對布林值、observe/input policy enum、撤銷與 Stop 時間序列、dispatch／receiver 計數、舊 token invalidated、未知動作狀態、Helper 重啟後政策比對、cleanup。
+- **狀態：PARTIAL LOCAL IMPLEMENTATION（0.101.0/build 126；共用政策 model 與 private IPC store；沒有 UI、Helper enforcement、撤銷控制或本機停止入口）；本次結果：NOT RUN。**對應功能計畫第 6 項。
+- **環境與前置條件：**目前沒有可測的本機逐 App 控制面；本切片僅以離線測試驗證資料模型、policy 與 marker 都不存在時的 legacy 狀態、grant 決策、bundle ID 身分、序列化及安全檔案邊界。完整實機驗收需等 MacControl UI 與 Helper enforcement 完成，再使用兩個內容全為合成資料的 fixture App、同一 MCP server 和可觀察 receiver；不改 TCC。
+- **操作步驟：**目前不執行桌面操作。功能完成後在 MacControl 本機政策介面分別設定一個 fixture 為僅可觀察、另一個允許背景輸入；核對 observation、background input、foreground input 各路徑准許與拒絕。輸入工作排隊後撤銷該 App 的輸入授權，再按本機 Stop；觀察後續事件、已送出動作狀態與舊截圖 token，最後重新啟動 Helper 核對政策狀態。
+- **通過／失敗判準：**目前切片只以離線測試驗證資料層，不能據此宣稱 App 級動作 enforcement 已完成。第一次 managed save 後刪除 policy 時，marker 必須使載入結果 unavailable 並拒絕；marker 與 policy 都不存在時才保留 legacy。後續未授權路徑必須在 dispatch 前拒絕且 receiver 計數不變；撤銷後佇列不得再送出動作，Stop 使舊 token 失效並停止後續工作；已送出動作如結果未知須明確保留未知狀態，不自動重試。政策須以正規化 bundle ID 綁定 App 身分，不以同名或大小寫差異混淆；重複 JSON object keys 必須在解碼前拒絕。
+- **停止／安全條件：**不得要求或開啟 TCC 提示、切換系統權限或藉更改全域設定製造拒絕狀態。UI 與 Helper enforcement 尚未實作時不得執行桌面驗收；未授權事件若到達任何非合成 receiver，立即停止並判 `FAIL`。
+- **證據欄位：**implementation status/build、離線 store 測試結果、fixture app bundle ID 比對、observe/background-input/foreground-input grants、撤銷與 Stop 時間序列、dispatch／receiver 計數、舊 token invalidated、未知動作狀態、Helper 重啟後政策比對、cleanup。
 
 ### SESSION-01：獨立工作階段、並行控制與可見提示
 

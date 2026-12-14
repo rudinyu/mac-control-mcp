@@ -254,7 +254,7 @@ enum CurtainIPCStore {
     }
 }
 
-private enum CurtainPrivateFile {
+enum CurtainPrivateFile {
     private static let owner = geteuid()
 
     static func error(_ code: Int32, path: String) -> NSError {

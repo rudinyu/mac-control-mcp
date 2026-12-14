@@ -87,6 +87,8 @@
 
 **驗收時**使用兩個測試 App，分別設為僅觀察和允許背景輸入。從新舊工具嘗試切換模式、在排隊時撤銷、重啟 Helper。按下停止後取消後續動作並作廢舊圖。已送出的動作回報已知進度。持久授權要能區分同名稱的不同 App，授權紀錄與程序間通訊沿用 App、Helper 各自的資料存取邊界。
 
+**本機模型與儲存切片（0.101.0/build 126；2026-12-14）：**新增共用的逐 App managed policy model，以 bundle ID 作為唯一 App 身分，分別記錄 observation、background input 與 foreground input grants；比對和持久化 key 統一轉為小寫，大小寫不同但正規化後相同的記錄會拒絕。只有政策和 managed marker 都不存在時才回傳 legacy 狀態，保留升級前的行為。第一次儲存 managed policy 會先原子寫入持久 marker；marker 存在但 policy 遺失／損毀時會成為 unavailable，政策判斷一律拒絕。損毀或含重複 key 的 JSON、未知版本／欄位、超大或權限不安全的政策也會 fail closed。policy 與 marker 使用既有的 private per-user IPC directory 和原子 0600 檔案 helper，沒有寫入 Application Support。**此切片僅提供共用資料模型與儲存；尚未加入設定介面、Helper 政策執行、撤銷工作佇列或本機停止控制，也未涵蓋實機驗收。**
+
 ### 7．多工作階段與可見操作提示
 
 先讓同一 MCP 連線能分別保留不同視窗的觀察，再讓不同連線在確定互不影響的目標程序上並行背景操作。現有跨程序輸入鎖仍用於全域鍵鼠、前景切換、顯示器配置與簾幕。共享同一個 App 鍵盤焦點的視窗以程序為單位排隊。新舊 Helper 同時執行時，使用雙方都能遵守的鎖定方式。[既有跨程序鎖](../Sources/MacControl/SharedLock.swift) · [Codex 背景並行操作](https://openai.com/index/codex-for-almost-everything/)
