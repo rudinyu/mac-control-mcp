@@ -5084,6 +5084,81 @@ private final class MacControlServer: MCPServer {
         }
     }
 
+    /// Resolves a stable process identity before applying a native-input policy. Legacy mode keeps
+    /// the established resolver and behavior. Managed/unavailable mode never authorizes a display
+    /// name by itself, and screenshot-bound paths bind the resolved process to the captured window
+    /// or display focus baseline.
+    private func nativeInputTarget(_ args: [String: Any],
+                                  tool: String,
+                                  background: Bool,
+                                  consumesScreenshotBaseline: Bool,
+                                  policyState: AppAccessPolicyStoreState? = nil,
+                                  capturedWindow: ScreenshotWindowTarget? = nil,
+                                  capturedCapture: CaptureSize? = nil,
+                                  fallbackTarget: NSRunningApplication? = nil) throws -> NSRunningApplication? {
+        let state = policyState ?? AppAccessPolicyStore.load()
+        if case .legacy = state {
+            return try targetApp(args) ?? fallbackTarget
+        }
+
+        do {
+            guard let operations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                tool: tool, background: background,
+                consumesScreenshotBaseline: consumesScreenshotBaseline) else {
+                throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+            }
+            let target: NSRunningApplication
+            if let rawApp = args["app"] {
+                guard let query = rawApp as? String,
+                      !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+                }
+                if let capturedWindow {
+                    target = try computerUseTargetApp(query, pid: capturedWindow.pid)
+                } else {
+                    target = try computerUseTargetApp(query)
+                }
+            } else if let fallbackTarget {
+                target = fallbackTarget
+            } else {
+                throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+            }
+
+            guard !target.isTerminated,
+                  let bundleIdentifier = target.bundleIdentifier,
+                  AppAccessPolicy.isValidBundleIdentifier(bundleIdentifier) else {
+                throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+            }
+            if let capturedWindow {
+                guard target.processIdentifier == capturedWindow.pid,
+                      let current = NSRunningApplication(processIdentifier: capturedWindow.pid),
+                      !current.isTerminated,
+                      current.bundleIdentifier == bundleIdentifier,
+                      let started = processStartTime(capturedWindow.pid),
+                      started.tv_sec == capturedWindow.processStart.tv_sec,
+                      started.tv_usec == capturedWindow.processStart.tv_usec else {
+                    throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+                }
+            } else if consumesScreenshotBaseline {
+                guard let capturedCapture,
+                      case .display = capturedCapture.coordinates,
+                      let capturedPID = capturedCapture.focusedPID,
+                      target.processIdentifier == capturedPID,
+                      let capturedStart = capturedCapture.focusedProcessStart,
+                      let currentStart = processStartTime(capturedPID),
+                      currentStart.tv_sec == capturedStart.tv_sec,
+                      currentStart.tv_usec == capturedStart.tv_usec else {
+                    throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+                }
+            }
+            try requireAppAccessPolicy(state, bundleIdentifier: bundleIdentifier, operations: operations)
+            return target
+        } catch {
+            // Do not disclose the user-supplied label, process list, window, clipboard, or policy contents.
+            throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+        }
+    }
+
     private func requireScreenshotPolicy(_ state: AppAccessPolicyStoreState,
                                          bundleIdentifier: String?,
                                          isDisplayWide: Bool) throws {
@@ -6062,7 +6137,8 @@ private final class MacControlServer: MCPServer {
     }
 
     private func backgroundInputWindow(_ args: [String: Any], requireScreenshotID: Bool,
-                                       forSkyLightInput: Bool = false)
+                                       forSkyLightInput: Bool = false,
+                                       policyTool: String)
         throws -> (target: NSRunningApplication, window: ScreenshotWindowTarget) {
         guard try backgroundFlag(args) else {
             throw ToolFailure("Background window input requires background:true.")
@@ -6077,14 +6153,26 @@ private final class MacControlServer: MCPServer {
                 throw ToolFailure("SkyLight background input requires the exact latest window screenshot; no input was sent.", .staleScreenshot)
             }
         }
+        let policyState = AppAccessPolicyStore.load()
         let target: NSRunningApplication
-        do {
-            guard let resolved = try targetApp(args) else {
-                throw ToolFailure("background:true requires app to name one running app.", .appNotFound)
+        if case .legacy = policyState {
+            do {
+                guard let resolved = try targetApp(args) else {
+                    throw ToolFailure("background:true requires app to name one running app.", .appNotFound)
+                }
+                target = resolved
+            } catch let failure as ToolFailure where forSkyLightInput && failure.kind == .appNotFound {
+                throw ToolFailure("The named app does not match a running owner for the exact latest window screenshot; capture that app again before input.", .staleScreenshot)
+            }
+        } else {
+            if !forSkyLightInput { try validateScreenshotID(args, required: requireScreenshotID) }
+            guard let capture = lastCapture, case .window(let capturedWindow, _) = capture.coordinates,
+                  let resolved = try nativeInputTarget(
+                    args, tool: policyTool, background: true, consumesScreenshotBaseline: true,
+                    policyState: policyState, capturedWindow: capturedWindow) else {
+                throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
             }
             target = resolved
-        } catch let failure as ToolFailure where forSkyLightInput && failure.kind == .appNotFound {
-            throw ToolFailure("The named app does not match a running owner for the exact latest window screenshot; capture that app again before input.", .staleScreenshot)
         }
         if !forSkyLightInput { try validateScreenshotID(args, required: requireScreenshotID) }
         guard let capture = lastCapture, case .window(let window, let topology) = capture.coordinates else {
@@ -6102,16 +6190,19 @@ private final class MacControlServer: MCPServer {
 
     // Shared with background keyboard tools. It validates a named app and the exact screenshot before a
     // caller targets the captured window, without activating the app or posting any event itself.
-    private func visualInputWindow(_ args: [String: Any], forSkyLightInput: Bool = false) throws
+    private func visualInputWindow(_ args: [String: Any], forSkyLightInput: Bool = false,
+                                   policyTool: String) throws
         -> (target: NSRunningApplication, window: ScreenshotWindowTarget) {
-        try backgroundInputWindow(args, requireScreenshotID: true, forSkyLightInput: forSkyLightInput)
+        try backgroundInputWindow(args, requireScreenshotID: true, forSkyLightInput: forSkyLightInput,
+                                  policyTool: policyTool)
     }
 
-    private func skyLightInputTarget(_ args: [String: Any], requireKeyboardRoute: Bool) throws ->
+    private func skyLightInputTarget(_ args: [String: Any], requireKeyboardRoute: Bool,
+                                     policyTool: String) throws ->
         (target: NSRunningApplication, window: ScreenshotWindowTarget, capture: CaptureSize,
          foreground: NSRunningApplication, focusedWindow: AXUIElement?, responder: AXUIElement?,
          keyWindowConfirmed: Bool) {
-        let (target, window) = try visualInputWindow(args, forSkyLightInput: true)
+        let (target, window) = try visualInputWindow(args, forSkyLightInput: true, policyTool: policyTool)
         let route = requireKeyboardRoute ? try visualKeyboardRoute(target, window) : nil
         guard let capture = lastCapture, capture.screenshotID == (args["screenshot_id"] as? String),
               case .window = capture.coordinates else {
@@ -7658,7 +7749,8 @@ private final class MacControlServer: MCPServer {
         for key in ["to_x", "to_y"] where args[key] != nil {
             throw ToolFailure("\(key) is not used with method=sky_click; no input was sent.")
         }
-        let (checkedTarget, checkedWindow, capture, foregroundBefore, _, _, _) = try skyLightInputTarget(args, requireKeyboardRoute: false)
+        let (checkedTarget, checkedWindow, capture, foregroundBefore, _, _, _) =
+            try skyLightInputTarget(args, requireKeyboardRoute: false, policyTool: "mac_mouse")
         guard checkedTarget.processIdentifier == target.processIdentifier,
               checkedWindow.windowID == window.windowID,
               case .window = capture.coordinates else {
@@ -7806,16 +7898,18 @@ private final class MacControlServer: MCPServer {
         let background = try backgroundFlag(args)
         if method == "sky_click" {
             guard background else { throw ToolFailure("method=sky_click requires background:true.") }
-            let (visualTarget, window) = try visualInputWindow(args, forSkyLightInput: true)
+            let (visualTarget, window) = try visualInputWindow(args, forSkyLightInput: true,
+                                                               policyTool: "mac_mouse")
             return try skyLightBackgroundMouse(args, action: action, target: visualTarget, window: window)
         }
         if method == "mouse" {
             guard background else { throw ToolFailure("method=mouse is only available with background:true.") }
-            let (visualTarget, window) = try visualInputWindow(args)
+            let (visualTarget, window) = try visualInputWindow(args, policyTool: "mac_mouse")
             return try backgroundVisualMouse(args, action: action, target: visualTarget, window: window)
         }
         if background {
-            let (visualTarget, window) = try backgroundInputWindow(args, requireScreenshotID: false)
+            let (visualTarget, window) = try backgroundInputWindow(
+                args, requireScreenshotID: false, policyTool: "mac_mouse")
             do {
                 return try backgroundMouse(args, action: action, target: visualTarget)
             } catch is AXMouseUnavailable {
@@ -7824,8 +7918,10 @@ private final class MacControlServer: MCPServer {
                 return try backgroundVisualMouse(args, action: action, target: visualTarget, window: window)
             }
         }
-        let target = try targetApp(args)
-        guard let capture = lastCapture else { throw ToolFailure("Call mac_screenshot before mac_mouse.", .staleScreenshot) }
+        let capture = lastCapture
+        let target = try nativeInputTarget(args, tool: "mac_mouse", background: false,
+                                           consumesScreenshotBaseline: true, capturedCapture: capture)
+        guard let capture else { throw ToolFailure("Call mac_screenshot before mac_mouse.", .staleScreenshot) }
         try validateScreenshotID(args, required: false)
         try validateDisplayCapture(capture)
         let startImage = try imagePoint(args)
@@ -7836,6 +7932,14 @@ private final class MacControlServer: MCPServer {
         try requireAccessibility()
         try requireUnlocked()
         let foregroundBefore = focusedApp()
+        if let target {
+            switch AppAccessPolicyStore.load() {
+            case .legacy:
+                break
+            case .managed, .unavailable:
+                try requireUnchangedSinceScreenshot(target)
+            }
+        }
         if let target { try bringToFront(target) }
         let focused = try confirmFocus(target)
         let receiver = focused.app
@@ -7898,7 +8002,8 @@ private final class MacControlServer: MCPServer {
               vertical != 0 || horizontal != 0 else {
             throw ToolFailure("Scroll values must be nonzero integers from -\(scrollLimit) to \(scrollLimit).")
         }
-        let target = try targetApp(args)
+        let target = try nativeInputTarget(args, tool: "mac_scroll", background: false,
+                                           consumesScreenshotBaseline: false)
         try requireAccessibility()
         try requireUnlocked()
         if let target { try bringToFront(target) }
@@ -7940,7 +8045,7 @@ private final class MacControlServer: MCPServer {
         let visual = try visualInputRequested(args)
         if visual { return try visualTypeText(value, args: args) }
         if background {
-            let (target, field, foregroundBefore) = try backgroundTarget(args)
+            let (target, field, foregroundBefore) = try backgroundTarget(args, policyTool: "mac_type_text")
             // Up to backgroundUnitsPerEvent UTF-16 units go in one key event, split only between characters.
             var chunks: [String] = [], chunk = ""
             for character in value {
@@ -8016,7 +8121,8 @@ private final class MacControlServer: MCPServer {
                 .merging(["message": "Posted text events to \(name)'s focused \(field.role) in the background. \(verification) Core Graphics posting does not confirm event receipt; inspect the field before retrying."]) { $1 }
         }
         let window = try inputWindow(args)
-        let target = try targetApp(args) ?? window?.app
+        let target = try nativeInputTarget(args, tool: "mac_type_text", background: false,
+                                           consumesScreenshotBaseline: false, fallbackTarget: window?.app)
         try requireAccessibility()
         try requireUnlocked()
         if let target { try bringToFront(target) }
@@ -8117,7 +8223,8 @@ private final class MacControlServer: MCPServer {
         }
 
         try validateScreenshotID(args, required: true)
-        let (target, window) = try backgroundInputWindow(args, requireScreenshotID: true)
+        let (target, window) = try backgroundInputWindow(args, requireScreenshotID: true,
+                                                         policyTool: toolName)
         guard let capture = lastCapture, capture.screenshotID == screenshotID,
               case .window(_, let topology) = capture.coordinates else {
             throw ToolFailure("\(toolName) requires the exact latest background window screenshot; no clipboard or input was changed.", .staleScreenshot)
@@ -8140,7 +8247,8 @@ private final class MacControlServer: MCPServer {
         let field: BackgroundField?
         let initialResponder: AXUIElement?
         if args["field"] != nil {
-            let (fieldTarget, selectedField, observedForeground) = try backgroundTarget(args)
+            let (fieldTarget, selectedField, observedForeground) =
+                try backgroundTarget(args, policyTool: toolName, preauthorizedTarget: target)
             guard fieldTarget.processIdentifier == target.processIdentifier,
                   observedForeground?.processIdentifier == foregroundBefore.processIdentifier,
                   let captureWindow = window.element,
@@ -8150,7 +8258,7 @@ private final class MacControlServer: MCPServer {
             field = selectedField
             initialResponder = selectedField.element
         } else {
-            let visual = try visualBackgroundTarget(args)
+            let visual = try visualBackgroundTarget(args, policyTool: toolName)
             guard visual.target.processIdentifier == target.processIdentifier,
                   visual.window.windowID == window.windowID,
                   visual.window.processStart.tv_sec == window.processStart.tv_sec,
@@ -8201,7 +8309,8 @@ private final class MacControlServer: MCPServer {
             }
             if requireScreenshotToken {
                 try validateScreenshotID(args, required: true)
-                let current = try backgroundInputWindow(args, requireScreenshotID: true)
+                let current = try backgroundInputWindow(args, requireScreenshotID: true,
+                                                        policyTool: toolName)
                 guard current.target.processIdentifier == target.processIdentifier,
                       current.window.windowID == window.windowID,
                       current.window.processStart.tv_sec == window.processStart.tv_sec,
@@ -8420,7 +8529,7 @@ private final class MacControlServer: MCPServer {
                     .merging(foreground.evidence.fields) { $1 }
                     .merging(["message": "Posted a process-targeted attempt for \(keys) to \(name). Core Graphics does not confirm event receipt or app handling; inspect the app before retrying.\(foreground.note)"]) { $1 }
             }
-            let (target, field, foregroundBefore) = try backgroundTarget(args)
+            let (target, field, foregroundBefore) = try backgroundTarget(args, policyTool: "mac_key")
             guard let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
                   let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) else {
                 throw ToolFailure("Could not create a keyboard event.", .internalError)
@@ -8461,7 +8570,8 @@ private final class MacControlServer: MCPServer {
         }
         try requireCurtainOff("keyboard input")
         let window = try inputWindow(args)
-        let target = try targetApp(args) ?? window?.app
+        let target = try nativeInputTarget(args, tool: "mac_key", background: false,
+                                           consumesScreenshotBaseline: false, fallbackTarget: window?.app)
         try requireAccessibility()
         try requireUnlocked()
         if let target { try bringToFront(target) }
@@ -8546,10 +8656,11 @@ private final class MacControlServer: MCPServer {
     }
 
     private func visualBackgroundTarget(_ args: [String: Any],
+                                        policyTool: String,
                                         expectedRoute: VisualKeyboardExpectation? = nil) throws ->
         (target: NSRunningApplication, window: ScreenshotWindowTarget,
          foregroundBefore: NSRunningApplication, focusedElement: AXUIElement?) {
-        let (target, window) = try visualInputWindow(args)
+        let (target, window) = try visualInputWindow(args, policyTool: policyTool)
         if let expectedRoute,
            (target.processIdentifier != expectedRoute.targetPID || window.windowID != expectedRoute.windowID) {
             throw visualKeyboardFailure("The screenshot no longer identifies the exact app window selected for the visual key attempt; no key was sent.", .staleScreenshot, appName: target.localizedName ?? window.appName)
@@ -8796,7 +8907,8 @@ private final class MacControlServer: MCPServer {
     }
 
     private func skyLightTypeText(_ value: String, args: [String: Any]) throws -> [String: Any] {
-        let (target, window, capture, foreground, focusedWindow, responder, keyWindowConfirmed) = try skyLightInputTarget(args, requireKeyboardRoute: true)
+        let (target, window, capture, foreground, focusedWindow, responder, keyWindowConfirmed) =
+            try skyLightInputTarget(args, requireKeyboardRoute: true, policyTool: "mac_type_text")
         _ = try requireSkyLightEditingResponder(responder, routeWindow: focusedWindow,
                                                appName: target.localizedName ?? window.appName)
         let expectedRoute: VisualKeyboardExpectation = (
@@ -8837,7 +8949,8 @@ private final class MacControlServer: MCPServer {
 
     private func skyLightKey(_ keyName: String, code: CGKeyCode, modifiers: [String], flags: CGEventFlags,
                              args: [String: Any]) throws -> [String: Any] {
-        let (target, window, capture, foreground, focusedWindow, responder, keyWindowConfirmed) = try skyLightInputTarget(args, requireKeyboardRoute: true)
+        let (target, window, capture, foreground, focusedWindow, responder, keyWindowConfirmed) =
+            try skyLightInputTarget(args, requireKeyboardRoute: true, policyTool: "mac_key")
         _ = try requireSkyLightEditingResponder(responder, routeWindow: focusedWindow,
                                                appName: target.localizedName ?? window.appName)
         let expectedRoute: VisualKeyboardExpectation = (
@@ -9131,7 +9244,7 @@ private final class MacControlServer: MCPServer {
         if !chunk.isEmpty { chunks.append(chunk) }
 
         let (target, window, foregroundBefore, initialResponder) = try visualBackgroundTarget(
-            args, expectedRoute: expectedRoute)
+            args, policyTool: "mac_type_text", expectedRoute: expectedRoute)
         var events: [(downSource: NSEvent, down: CGEvent, upSource: NSEvent, up: CGEvent)] = []
         for piece in chunks {
             let down = try windowBoundVisualEvent(window: window, keyDown: true, characters: piece,
@@ -9188,7 +9301,7 @@ private final class MacControlServer: MCPServer {
                            args: [String: Any],
                            expectedRoute: VisualKeyboardExpectation? = nil) throws -> [String: Any] {
         let (target, window, foregroundBefore, initialResponder) = try visualBackgroundTarget(
-            args, expectedRoute: expectedRoute)
+            args, policyTool: "mac_key", expectedRoute: expectedRoute)
         guard let characters = visualKeyCharacters(keyName, code: code, flags: flags) else {
             throw visualKeyboardFailure("Could not translate the key for the current keyboard layout; no key was sent.", .unsupported, appName: target.localizedName ?? window.appName)
         }
@@ -9232,7 +9345,8 @@ private final class MacControlServer: MCPServer {
         guard args["app"] != nil else {
             throw ToolFailure("With background shortcut combinations, app is required to name the target process; no input was sent.")
         }
-        guard let target = try targetApp(args) else {
+        guard let target = try nativeInputTarget(args, tool: "mac_key", background: true,
+                                                 consumesScreenshotBaseline: false) else {
             throw ToolFailure("With background shortcut combinations, app is required to name the target process; no input was sent.")
         }
         try requireAccessibility()
@@ -9259,11 +9373,20 @@ private final class MacControlServer: MCPServer {
 
     // The app and its focused text field for background input, checked before anything is sent: the app is named,
     // the Mac is unlocked, and the field takes text and is not a password field.
-    private func backgroundTarget(_ args: [String: Any]) throws -> (NSRunningApplication, BackgroundField, NSRunningApplication?) {
+    private func backgroundTarget(_ args: [String: Any], policyTool: String,
+                                  preauthorizedTarget: NSRunningApplication? = nil) throws ->
+        (NSRunningApplication, BackgroundField, NSRunningApplication?) {
         guard args["window"] == nil else {
             throw ToolFailure("With background, pass app instead of window; the input goes to app's focused field.")
         }
-        guard let target = try targetApp(args) else {
+        let resolvedTarget: NSRunningApplication?
+        if let preauthorizedTarget {
+            resolvedTarget = preauthorizedTarget
+        } else {
+            resolvedTarget = try nativeInputTarget(args, tool: policyTool, background: true,
+                                                   consumesScreenshotBaseline: false)
+        }
+        guard let target = resolvedTarget else {
             throw ToolFailure("With background, app is required: it names the app whose focused field gets the input.")
         }
         try requireAccessibility()

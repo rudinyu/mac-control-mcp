@@ -27,6 +27,46 @@ private enum FakeVisualAppAccessGate {
     }
 }
 
+private enum FakeNativeInputGate {
+    enum IdentityResolution: Equatable {
+        case resolved
+        case missing
+        case ambiguous
+    }
+
+    static func dispatch(tool: String,
+                         state: AppAccessPolicyStoreState,
+                         bundleIdentifier: String?,
+                         background: Bool,
+                         consumesScreenshotBaseline: Bool,
+                         identity: IdentityResolution = .resolved,
+                         capturedProcessMatches: Bool = true,
+                         activationCount: inout Int,
+                         clipboardMutationCount: inout Int,
+                         dispatchCount: inout Int) -> Bool {
+        guard let operations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+            tool: tool, background: background,
+            consumesScreenshotBaseline: consumesScreenshotBaseline) else { return false }
+
+        if case .legacy = state {
+            // Legacy deliberately retains the existing caller's target resolution and routing behavior.
+        } else {
+            guard identity == .resolved, let bundleIdentifier,
+                  (!consumesScreenshotBaseline || capturedProcessMatches),
+                  AppAccessPolicyEnforcement.allows(state, bundleIdentifier: bundleIdentifier,
+                                                    operations: operations) else { return false }
+        }
+
+        if !background { activationCount += 1 }
+        if tool == "mac_type_text" && !background ||
+            tool == "mac_paste_file" || tool == "mac_paste_clipboard" {
+            clipboardMutationCount += 1
+        }
+        dispatchCount += 1
+        return true
+    }
+}
+
 @main
 private enum AppAccessPolicyEnforcementTests {
     private static var failures = 0
@@ -52,6 +92,30 @@ private enum AppAccessPolicyEnforcementTests {
         check("unknown computer-use action has no policy mapping",
               AppAccessPolicyEnforcement.requiredComputerUseOperations(action: "not_an_action",
                                                                         background: true) == nil)
+        check("native input mapping separates foreground, background AX, and screenshot-bound grants",
+              AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                tool: "mac_mouse", background: false, consumesScreenshotBaseline: true) == [.observation, .foregroundInput] &&
+                AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                    tool: "mac_scroll", background: false, consumesScreenshotBaseline: false) == [.foregroundInput] &&
+                AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                    tool: "mac_type_text", background: true, consumesScreenshotBaseline: false) == [.backgroundInput] &&
+                AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                    tool: "mac_mouse", background: true, consumesScreenshotBaseline: true) == [.observation, .backgroundInput] &&
+                AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                    tool: "mac_type_text", background: true, consumesScreenshotBaseline: true) == [.observation, .backgroundInput] &&
+                AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                    tool: "mac_key", background: true, consumesScreenshotBaseline: true) == [.observation, .backgroundInput] &&
+                AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                    tool: "mac_paste_file", background: true, consumesScreenshotBaseline: true) == [.observation, .backgroundInput] &&
+                AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                    tool: "mac_paste_clipboard", background: true, consumesScreenshotBaseline: true) == [.observation, .backgroundInput])
+        check("native input mapping rejects unsupported tools and paste routes without a screenshot baseline",
+              AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                tool: "mac_not_input", background: false, consumesScreenshotBaseline: false) == nil &&
+                AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                    tool: "mac_scroll", background: true, consumesScreenshotBaseline: false) == nil &&
+                AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                    tool: "mac_paste_clipboard", background: true, consumesScreenshotBaseline: false) == nil)
 
         let legacy = AppAccessPolicyStoreState.legacy
         var legacyDispatches = 0
@@ -84,6 +148,134 @@ private enum AppAccessPolicyEnforcementTests {
                 observation: false, backgroundInput: true, foregroundInput: true)
         ])
         let managed = AppAccessPolicyStoreState.managed(policy)
+
+        var nativeActivations = 0
+        var nativeClipboardMutations = 0
+        var nativeDispatches = 0
+        check("foreground mouse passes with observation and foreground grants",
+              FakeNativeInputGate.dispatch(
+                tool: "mac_mouse", state: managed, bundleIdentifier: sameNameApps[0].bundleIdentifier,
+                background: false, consumesScreenshotBaseline: true,
+                activationCount: &nativeActivations, clipboardMutationCount: &nativeClipboardMutations,
+                dispatchCount: &nativeDispatches) && nativeActivations == 1 && nativeDispatches == 1)
+        var foregroundMouseWithoutObservationActivations = 0
+        var foregroundMouseWithoutObservationClipboardMutations = 0
+        var foregroundMouseWithoutObservationDispatches = 0
+        check("foreground mouse with only foreground grant is denied before activation",
+              !FakeNativeInputGate.dispatch(
+                tool: "mac_mouse", state: managed, bundleIdentifier: sameNameApps[2].bundleIdentifier,
+                background: false, consumesScreenshotBaseline: true,
+                activationCount: &foregroundMouseWithoutObservationActivations,
+                clipboardMutationCount: &foregroundMouseWithoutObservationClipboardMutations,
+                dispatchCount: &foregroundMouseWithoutObservationDispatches) &&
+                foregroundMouseWithoutObservationActivations == 0 &&
+                foregroundMouseWithoutObservationDispatches == 0)
+        check("foreground screenshot-bound mouse rejects a mismatched capture process before activation",
+              !FakeNativeInputGate.dispatch(
+                tool: "mac_mouse", state: managed, bundleIdentifier: sameNameApps[0].bundleIdentifier,
+                background: false, consumesScreenshotBaseline: true, capturedProcessMatches: false,
+                activationCount: &foregroundMouseWithoutObservationActivations,
+                clipboardMutationCount: &foregroundMouseWithoutObservationClipboardMutations,
+                dispatchCount: &foregroundMouseWithoutObservationDispatches) &&
+                foregroundMouseWithoutObservationActivations == 0 &&
+                foregroundMouseWithoutObservationDispatches == 0)
+        var foregroundWithoutObservationActivations = 0
+        var foregroundWithoutObservationClipboardMutations = 0
+        var foregroundWithoutObservationDispatches = 0
+        check("foreground scroll does not require observation grant",
+              FakeNativeInputGate.dispatch(
+                tool: "mac_scroll", state: managed, bundleIdentifier: sameNameApps[2].bundleIdentifier,
+                background: false, consumesScreenshotBaseline: false,
+                activationCount: &foregroundWithoutObservationActivations,
+                clipboardMutationCount: &foregroundWithoutObservationClipboardMutations,
+                dispatchCount: &foregroundWithoutObservationDispatches) &&
+                foregroundWithoutObservationActivations == 1 && foregroundWithoutObservationDispatches == 1)
+        check("background AX input needs background grant without observation grant",
+              FakeNativeInputGate.dispatch(
+                tool: "mac_type_text", state: managed, bundleIdentifier: sameNameApps[2].bundleIdentifier,
+                background: true, consumesScreenshotBaseline: false,
+                activationCount: &nativeActivations, clipboardMutationCount: &nativeClipboardMutations,
+                dispatchCount: &nativeDispatches) && nativeDispatches == 2)
+        let beforeDeniedScreenshotPaste = nativeDispatches
+        check("screenshot-bound paste denied before clipboard mutation without observation grant",
+              !FakeNativeInputGate.dispatch(
+                tool: "mac_paste_file", state: managed, bundleIdentifier: sameNameApps[2].bundleIdentifier,
+                background: true, consumesScreenshotBaseline: true,
+                activationCount: &nativeActivations, clipboardMutationCount: &nativeClipboardMutations,
+                dispatchCount: &nativeDispatches) &&
+                nativeClipboardMutations == 0 && nativeDispatches == beforeDeniedScreenshotPaste)
+        var allowedPasteClipboardMutations = 0
+        var allowedPasteDispatches = 0
+        var allowedPasteActivations = 0
+        check("screenshot-bound clipboard paste requires and accepts both grants",
+              FakeNativeInputGate.dispatch(
+                tool: "mac_paste_clipboard", state: managed,
+                bundleIdentifier: sameNameApps[1].bundleIdentifier,
+                background: true, consumesScreenshotBaseline: true,
+                activationCount: &allowedPasteActivations,
+                clipboardMutationCount: &allowedPasteClipboardMutations,
+                dispatchCount: &allowedPasteDispatches) &&
+                allowedPasteActivations == 0 && allowedPasteClipboardMutations == 1 &&
+                allowedPasteDispatches == 1)
+        check("screenshot-bound mouse denies a capture from another process before dispatch",
+              !FakeNativeInputGate.dispatch(
+                tool: "mac_mouse", state: managed, bundleIdentifier: sameNameApps[1].bundleIdentifier,
+                background: true, consumesScreenshotBaseline: true, capturedProcessMatches: false,
+                activationCount: &nativeActivations, clipboardMutationCount: &nativeClipboardMutations,
+                dispatchCount: &nativeDispatches) && nativeDispatches == beforeDeniedScreenshotPaste)
+        check("missing or ambiguous app identity blocks activation, clipboard mutation, and dispatch",
+              !FakeNativeInputGate.dispatch(
+                tool: "mac_type_text", state: managed, bundleIdentifier: nil,
+                background: false, consumesScreenshotBaseline: false, identity: .missing,
+                activationCount: &nativeActivations, clipboardMutationCount: &nativeClipboardMutations,
+                dispatchCount: &nativeDispatches) &&
+                !FakeNativeInputGate.dispatch(
+                    tool: "mac_type_text", state: managed, bundleIdentifier: sameNameApps[0].bundleIdentifier,
+                    background: false, consumesScreenshotBaseline: false, identity: .ambiguous,
+                    activationCount: &nativeActivations, clipboardMutationCount: &nativeClipboardMutations,
+                    dispatchCount: &nativeDispatches) &&
+                nativeActivations == 1 && nativeClipboardMutations == 0 &&
+                nativeDispatches == beforeDeniedScreenshotPaste)
+        var unavailableNativeActivations = 0
+        var unavailableNativeClipboardMutations = 0
+        var unavailableNativeDispatches = 0
+        check("unavailable native-input policy blocks valid targets before any side effect",
+              !FakeNativeInputGate.dispatch(
+                tool: "mac_paste_clipboard", state: .unavailable,
+                bundleIdentifier: sameNameApps[1].bundleIdentifier,
+                background: true, consumesScreenshotBaseline: true,
+                activationCount: &unavailableNativeActivations,
+                clipboardMutationCount: &unavailableNativeClipboardMutations,
+                dispatchCount: &unavailableNativeDispatches) &&
+                unavailableNativeActivations == 0 && unavailableNativeClipboardMutations == 0 &&
+                unavailableNativeDispatches == 0)
+        check("unavailable native-input policy also rejects missing identity",
+              !FakeNativeInputGate.dispatch(
+                tool: "mac_mouse", state: .unavailable, bundleIdentifier: nil,
+                background: false, consumesScreenshotBaseline: false, identity: .missing,
+                activationCount: &unavailableNativeActivations,
+                clipboardMutationCount: &unavailableNativeClipboardMutations,
+                dispatchCount: &unavailableNativeDispatches) &&
+                unavailableNativeActivations == 0 && unavailableNativeDispatches == 0)
+        check("unavailable native-input policy rejects ambiguous identity before clipboard mutation",
+              !FakeNativeInputGate.dispatch(
+                tool: "mac_paste_file", state: .unavailable,
+                bundleIdentifier: sameNameApps[0].bundleIdentifier,
+                background: true, consumesScreenshotBaseline: true, identity: .ambiguous,
+                activationCount: &unavailableNativeActivations,
+                clipboardMutationCount: &unavailableNativeClipboardMutations,
+                dispatchCount: &unavailableNativeDispatches) &&
+                unavailableNativeActivations == 0 && unavailableNativeClipboardMutations == 0 &&
+                unavailableNativeDispatches == 0)
+        check("legacy native-input route accepts unresolved app identity",
+              FakeNativeInputGate.dispatch(
+                tool: "mac_type_text", state: .legacy, bundleIdentifier: nil,
+                background: false, consumesScreenshotBaseline: false, identity: .missing,
+                activationCount: &unavailableNativeActivations,
+                clipboardMutationCount: &unavailableNativeClipboardMutations,
+                dispatchCount: &unavailableNativeDispatches) &&
+                unavailableNativeActivations == 1 && unavailableNativeClipboardMutations == 1 &&
+                unavailableNativeDispatches == 1)
 
         var screenshotDispatches = 0
         for tool in ["mac_screenshot", "mac_screenshot_markup"] {
