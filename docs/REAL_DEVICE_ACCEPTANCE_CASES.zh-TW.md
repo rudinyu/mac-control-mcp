@@ -233,7 +233,8 @@
 
 ### DIALOG-01：開啟／儲存 panel 綁定與檔名驗證
 
-- **狀態：NOT IMPLEMENTED（計畫中的綁定 file-dialog 流程尚未交付）；本次結果：NOT RUN。**
+- **狀態：KNOWN ISSUE（完整綁定 file-dialog 流程尚未交付）；本次結果：NOT RUN。**現有 `mac_dialog_inspect` 僅做唯讀 owner-sheet 偵測，不分辨 Open／Save、不核對目標項目，也不執行面板操作。
+- **已知阻擋：**目前沒有合成 receiver 證明原生 Open／Save panel 對應指定 owner、精確測試檔目標、取消零寫入及同名檔不覆寫。這些安全結果未被可重跑 harness 驗證前維持 unsupported。
 - **環境與前置條件：**待有 dialog API 和合成 panel receiver 後再定；不能用使用者的最近項目或真實文件。
 - **操作步驟：**目前不操作原生 Open/Save panel。功能交付後使用暫存目錄中的空白合成文件，核對 panel 發起視窗、選取項目及測試檔名，再只寫入新檔一次。
 - **通過／失敗判準：**尚未實作時記 `N/A: not_implemented`。未來須確認新檔實際內容、取消不寫檔、同名既有檔不覆寫。
