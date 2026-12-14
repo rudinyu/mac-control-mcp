@@ -367,6 +367,8 @@
 
 **本次 Anthropic right-click modifier 增量（0.92.0／build 117）：**同步與 async `AnthropicComputerAdapter` 現接受 `computer_toolset_20260801` `right_click` 的可選 `text` modifier chord，與左鍵／中鍵／雙擊／三擊及捲動沿用相同解析：只允許 `shift`、`ctrl`、`alt`、`super`，canonical MacControl 值依序映射為 `shift`、`ctrl`、`alt`、`cmd`。省略、`null` 或空字串仍不傳 `modifiers`，保留舊 arguments shape；未知／普通鍵、重複 chord、空 component、錯型、額外欄位或越界座標仍在 transport 前拒絕。每次只 dispatch 一個截圖綁定 `right_click`，沿用既有 unknown delivery evidence、timeline 隱私與不重試行為。離線 fake sync／async tests 覆蓋 canonical mapping、空值相容、非法 chord 零 dispatch、evidence／timeline 不暴露座標、修飾鍵或 provider IDs；未呼叫 Anthropic API 或操作 GUI，也未做真實 App receiver 驗收。
 
+**本機時間軸 JSON 檔案匯出 helper（0.108.2/build 135）：**新增明確呼叫的 `clients/maccontrol_operation_timeline_io.py`；只有 caller 傳入目標路徑時才輸出 `OperationTimeline.to_json()` 的消毒內容，並遵守既有 JSON byte limit。先以 `0600`、排他建立的 sibling partial 寫完，再以不覆寫的原子硬連結發布；既有目標（包含 symlink）會拒絕，時間軸本身仍只在記憶體中、不會自動寫檔。發布後會再以 no-follow/stat 驗證目標是預期 regular file、inode 與 mode；若發現競態替換則不回報成功，錯誤指出目標與 partial 路徑供檢查。寫入失敗會清理 partial；若無法確認身分或安全清理失敗，也會明確報出 partial 路徑。這不保證抵禦同 UID 程序在驗證後持續競態更換目錄項目的 hostile filesystem race。標準函式庫離線測試涵蓋精確 JSON、權限、byte limit、既有檔／symlink 拒絕、寫入失敗清理、清理錯誤與發布競態 fail-closed；此切片只新增本機檔案匯出 helper，不代表第 16 項完整 GUI 驗收。
+
 隱私提醒：`snapshot_diff` 雖只含固定 allowlist 欄位且不會寫入 timeline，其中的 `text` 是頁面可見文字，可能包含敏感內容；啟用 `include_diff=True` 會把變動控制項文字回傳給呼叫端，只在這些文字適合提供給該呼叫端時啟用。
 
 ## 如何判定可以交付
