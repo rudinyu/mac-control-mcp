@@ -129,12 +129,12 @@
 
 ### HANDOFF-01：使用者接手、交還與停止佇列
 
-- **狀態：NOT IMPLEMENTED；本次結果：NOT RUN。**
-- **環境與前置條件：**功能實作及可控合成 receiver 尚未交付。
-- **操作步驟：**未有正式入口前不執行。功能完成後，才在合成表單定位後觸發接手、把焦點移到另一欄、交還並確認舊 screenshot/token 與佇列作廢，再從新觀察繼續。
-- **通過／失敗判準：**未實作期間記 `N/A: not_implemented`，不得用手動切 App 模擬產品支援。未來通過條件為接手期間輸入數零、舊 token 不可用、交還後先 fresh observe。
-- **停止／安全條件：**不得在人使用的桌面排隊測試；不得注入全域停止快捷鍵或改系統快捷鍵。
-- **證據欄位：**case/status、feature build、佇列長度 bucket、舊 token invalidated、接手／交還狀態、輸入計數。
+- **狀態：IMPLEMENTED LOCALLY（0.100.0/build 125；選單列 handoff、跨程序輸入鎖 acknowledgement、epoch invalidation）；本次結果：NOT RUN。**
+- **環境與前置條件：**使用已解鎖、閒置的登入桌面；只啟動本專案的 `BackgroundInputFixture.app`、MacControl.app 與本機 Helper。所需權限必須已存在；不要求或變更 TCC。任何桌面狀態不明、fixture 不唯一或輸入鎖未確認時停止並記 `SKIP`。
+- **操作步驟：**在 fixture 的合成表單取得新 `mac_screenshot`／`mac_computer_use` 截圖，並取得一組 AX refs。從選單列按「暫停 MacControl 輸入」；若顯示等待，等到選單確認已交接後才碰 fixture。確認另一個 Helper 無法取得共享輸入鎖。先嘗試一次使用暫停前的 screenshot ID 執行 click，再嘗試舊 AX ref；兩次都不得到達 receiver。將焦點移至 fixture 的另一個合成欄位。按「交還控制權」，確認對話框明確要求重啟所有連線 agent/MCP clients，先按取消並確認仍暫停、共享鎖仍由 App 持有。停止並重新啟動本案例使用的所有 agent/MCP clients，再次按「交還控制權」，確認已重啟的聲明後才繼續。返回已確認狀態後，新 Helper 必須重新取得 screenshot／AX tree，才可對新指定欄位輸入一次固定合成標記。不要以舊版 Helper 測交還後的舊 ref；舊版流程無法由 App 偵測，另由離線 regression 測試驗證目前版本 Helper 的 epoch invalidation。另用兩個本機 Helper 形成已持有輸入鎖與排隊輸入的情境，再按暫停，確認排隊呼叫在鎖釋出後被拒絕且選單只在取得鎖 acknowledgement 後報告交接完成。
+- **通過／失敗判準：**暫停 acknowledgement 前不要求使用者接手；確認暫停後 App 持有共享輸入鎖，所有遵守共享鎖的 mutating input 在 dispatch 前拒絕，receiver click／文字計數不增加。取消交還確認不釋放鎖；只有使用者聲明已重啟所有 agent/MCP clients 並再次確認後才可交還。paused 或 handoff transition 時的一般 orderly termination 必須被取消；強制終止、crash 及 OS 終止仍屬已知限制。重啟後必須成功取得新 observation 才接受新的合成動作；新欄位僅收到一次標記。任何未經確認即交還、pause 狀態未確認卻宣稱交接完成、計數不符或排隊輸入送達均為 `FAIL`。App crash 釋放鎖、舊版 Helper 忽略 epoch 並可在交還後重用 refs，列為已知限制；本案例不得宣稱驗證了這兩種情況的保護。
+- **停止／安全條件：**僅限合成 fixture；不得操作 LINE、WeChat、登入／安全視窗或使用者正在工作的 App。不得注入全域停止快捷鍵、改系統快捷鍵、改權限／sandbox，或將截圖、標記文字、token/ref、識別碼或原始錯誤寫入報告。若使用者開始操作桌面、前景／fixture 身分改變、Helper 無法讀取 handoff 狀態或 input lock acknowledgement 逾時，立即停止，不重送任何輸入。不要強制結束 App 來測 crash 邊界，也不要用舊版 Helper 測交還後輸入；只記錄 known limitation。
+- **證據欄位：**case/status、feature build、pause/resume acknowledgement 布林值、使用者確認重啟 client 布林值、取消時仍 paused／鎖仍持有布林值、orderly termination blocked 布林值、排隊呼叫數量 bucket、epoch fresh observation 布林值、fixture click／文字計數、foreground changed、fixture/server cleanup、skip/failure enum；不得保存 screenshot ID、ref、fixture 標記文字、影像或頁面內容。
 
 ### VDISP-01：代理顯示器搬移、復原與取消
 

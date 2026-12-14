@@ -52,12 +52,14 @@ enum RetireReason: Equatable, CustomStringConvertible {
     // This snapshot gave out its limit of refs, so the app's next read started the snapshot named.
     case replaced(by: String, app: String)
     case earlierRun(app: String)
+    case userHandoff
     case quit
 
     var description: String {
         switch self {
         case .replaced(let snapshot, let app): return "was replaced by snapshot \(snapshot) of \(app) after giving out its limit of refs; read mac_ui_tree again"
         case .earlierRun(let app): return "belongs to an earlier run of \(app), which has since quit or relaunched"
+        case .userHandoff: return "was invalidated when the user took control; read mac_ui_tree again"
         case .quit: return "belongs to an app that has quit"
         }
     }
@@ -182,6 +184,15 @@ final class RefRegistry {
         let hash = CFHash(ref.element)
         byHash[hash]?.removeAll { $0 == name }
         if byHash[hash]?.isEmpty == true { byHash[hash] = nil }
+    }
+
+    /// Drops every app snapshot so refs observed before a local user handoff cannot dispatch input later.
+    func invalidateAllForUserHandoff() {
+        for owner in apps.values { retire(owner.snapshot, .userHandoff) }
+        refs.removeAll()
+        byHash.removeAll()
+        apps.removeAll()
+        counts.removeAll()
     }
 
     private func drop(where gone: (AXRef) -> Bool) {

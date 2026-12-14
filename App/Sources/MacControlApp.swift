@@ -39,6 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // particular, this runs even when the menu bar menu has never been opened.
         MainActor.assumeIsolated {
             CurtainCoordinator.shared.start()
+            UserHandoffCoordinator.shared.start()
             AgentDisplayCoordinator.shared.start()
         }
         Task { @MainActor in ScreenshotEditorModel.shared.installGlobalShortcut() }
@@ -95,9 +96,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @MainActor func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard !shouldTerminateAsDuplicate,
-              AgentDisplayCoordinator.shared.shouldPreventTermination() else { return .terminateNow }
-        return .terminateCancel
+        if shouldTerminateAsDuplicate { return .terminateNow }
+        switch AppTerminationPolicy.decision(
+            agentDisplayBlocks: AgentDisplayCoordinator.shared.shouldPreventTermination(),
+            userHandoffBlocks: UserHandoffCoordinator.shared.shouldPreventTermination) {
+        case .allow: return .terminateNow
+        case .cancel: return .terminateCancel
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -128,8 +133,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 private struct MenuContent: View {
+    @State private var showingReturnControlConfirmation = false
     @ObservedObject var model: SetupModel
     @ObservedObject private var curtain = CurtainCoordinator.shared
+    @ObservedObject private var handoff = UserHandoffCoordinator.shared
     @ObservedObject private var agentDisplay = AgentDisplayCoordinator.shared
     @ObservedObject private var screenshot = ScreenshotEditorModel.shared
     @Environment(\.openWindow) private var openWindow
@@ -152,6 +159,42 @@ private struct MenuContent: View {
             .disabled(model.busy)
         if let update = model.availableUpdate {
             Button("Download Version \(update.version)…") { NSWorkspace.shared.open(update.page) }
+        }
+        Section {
+            Label {
+                Text(handoff.isChanging
+                     ? (handoff.isReturningControl ? "Returning control…" : "Pausing MacControl Input…")
+                     : (handoff.isPaused
+                        ? (handoff.isAcknowledged ? "Control handed to you" : "Waiting for MacControl Input…")
+                        : "MacControl input is available"))
+            } icon: {
+                Image(systemName: handoff.isPaused ? "hand.raised.fill" : "cursorarrow.rays")
+            }
+            if handoff.isChanging {
+                Button(handoff.isReturningControl ? "Waiting to Return Control…" : "Waiting for MacControl Input…") {}.disabled(true)
+            } else if handoff.isPaused {
+                if !handoff.isAcknowledged {
+                    Button("Confirm Pause") { handoff.retryPauseConfirmation() }
+                }
+                Button("Return Control to MacControl…") { showingReturnControlConfirmation = true }
+            } else {
+                Button("Pause MacControl Input") { handoff.toggle() }
+            }
+            Text("Pausing waits for the current MacControl action to finish. While paused, input is blocked. Returning control requires a fresh screenshot or Accessibility observation. Browser actions require a fresh DOM snapshot from the same browser and tab.")
+                .font(.caption)
+                .fixedSize(horizontal: false, vertical: true)
+            if let problem = handoff.problem {
+                Text(problem).font(.caption).foregroundStyle(.red)
+            }
+        } header: {
+            Text("Control Handoff")
+        }
+        .alert("Restart All Agent and MCP Clients Before Returning Control?",
+               isPresented: $showingReturnControlConfirmation) {
+            Button("Cancel", role: .cancel) {}
+            Button("I Restarted All Agent and MCP Clients; Return Control") { handoff.returnControl() }
+        } message: {
+            Text("Stop and restart every agent and MCP client connected to MacControl before returning control. MacControl cannot detect older Helper processes or clear their screenshot and Accessibility references. If an older Helper remains running, it may use a stale reference after the input lock is released.")
         }
         Section {
             Label {
@@ -192,7 +235,7 @@ private struct MenuContent: View {
         Divider()
         Button("Quit MacControl") { NSApp.terminate(nil) }
             .keyboardShortcut("q")
-            .disabled(curtain.isActive || agentDisplay.hasPendingRestore)
+            .disabled(curtain.isActive || handoff.isPaused || handoff.isChanging || agentDisplay.hasPendingRestore)
 
     }
 

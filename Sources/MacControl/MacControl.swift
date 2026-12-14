@@ -888,6 +888,7 @@ private final class MacControlServer: MCPServer {
 
     private var lastCapture: CaptureSize?
     private var computerUseSession: ComputerUseSession?
+    private var userHandoffObservationHistory = UserHandoffObservationHistory()
     private lazy var lastCurtainPhase = curtainCheck().phase
     private var recordings: [String: Recording] = [:]
     private var parkedAgentDisplayRecordIDs: Set<UUID> = []
@@ -1916,6 +1917,82 @@ private final class MacControlServer: MCPServer {
         }
     }
 
+    private func invalidateUserHandoffObservations() {
+        lastCapture = nil
+        computerUseSession = nil
+        refs.invalidateAllForUserHandoff()
+    }
+
+    private func isUserHandoffMutation(_ name: String, args: [String: Any],
+                                       mutatingMenuOperation: Bool) -> Bool {
+        if mutatingMenuOperation { return true }
+        switch name {
+        case "mac_mouse", "mac_scroll", "mac_type_text", "mac_paste_file", "mac_paste_clipboard",
+             "mac_key", "mac_ax_action", "mac_ax_select_text", "mac_browser_action",
+             "mac_browser_navigate", "mac_browser_download", "mac_launch_app",
+             "mac_request_screen_recording":
+            return true
+        case "mac_computer_use":
+            return ["click", "double_click", "triple_click", "right_click", "middle_click",
+                    "move", "drag", "scroll", "type", "key"].contains(args["action"] as? String ?? "")
+        case "mac_agent_display":
+            return ["move", "restore"].contains(args["action"] as? String ?? "")
+        case "mac_window":
+            return args["action"] as? String != "list"
+        default:
+            return false
+        }
+    }
+
+    private func userHandoffObservationScope(_ name: String, args: [String: Any],
+                                             mutatingMenuOperation: Bool)
+        -> UserHandoffObservationScope? {
+        switch name {
+        case "mac_screenshot", "mac_screenshot_markup": return .screenshot
+        case "mac_ui_tree", "mac_find", "mac_dialog_inspect": return .accessibility
+        case "mac_browser_snapshot": return .browserSnapshot
+        case "mac_browser_tabs": return .browserTabs
+        case "mac_menu_resolve":
+            return mutatingMenuOperation ? nil : .menu
+        case "mac_window":
+            return args["action"] as? String == "list" ? .windowList : nil
+        case "mac_agent_display":
+            return args["action"] as? String == "list" ? .agentDisplayList : nil
+        case "mac_computer_use":
+            return args["action"] as? String == "screenshot" ? .computerUseScreenshot : nil
+        default:
+            return nil
+        }
+    }
+
+    private func userHandoffRequiredObservationScopes(_ name: String, args: [String: Any],
+                                                      mutatingMenuOperation: Bool)
+        -> Set<UserHandoffObservationScope> {
+        if mutatingMenuOperation { return [.menu] }
+        switch name {
+        case "mac_mouse", "mac_scroll", "mac_type_text", "mac_paste_file", "mac_paste_clipboard", "mac_key":
+            return [.screenshot, .accessibility]
+        case "mac_ax_action", "mac_ax_select_text":
+            return [.accessibility, .menu]
+        case "mac_browser_action", "mac_browser_navigate", "mac_browser_download":
+            return [.browserSnapshot]
+        case "mac_computer_use":
+            return ["click", "double_click", "triple_click", "right_click", "middle_click",
+                    "move", "drag", "scroll", "type", "key"].contains(args["action"] as? String ?? "")
+                ? [.computerUseScreenshot] : []
+        case "mac_agent_display":
+            switch args["action"] as? String {
+            case "move": return [.windowList, .screenshot, .computerUseScreenshot]
+            case "restore": return [.agentDisplayList]
+            default: return []
+            }
+        case "mac_window":
+            return args["action"] as? String == "list" ? [] : [.windowList]
+        default:
+            return []
+        }
+    }
+
     private func callTool(_ name: String, _ args: [String: Any]) throws -> [String: Any] {
         // Every schema sets additionalProperties to false. Saying so, with the accepted names, keeps a
         // misspelled parameter from being ignored or reported as a bad value.
@@ -1930,6 +2007,8 @@ private final class MacControlServer: MCPServer {
         let mutatingMenuOperation = name == "mac_menu_resolve"
             && MenuPathMutationPolicy.mutatesMenu(openSubmenus: args["open_submenus"],
                                                   pressTarget: args["press_target"])
+        let handoffObservationScope = userHandoffObservationScope(name, args: args,
+                                                                 mutatingMenuOperation: mutatingMenuOperation)
         if name != "mac_computer_use",
            inputTools.contains(name) || name == "mac_screenshot_markup"
             || (name == "mac_window" && args["action"] as? String != "list")
@@ -1981,7 +2060,7 @@ private final class MacControlServer: MCPServer {
         }
         // Input and the opt-in app mutation are serialized across server instances; every mac_window action but
         // list changes a window, and a call without a valid action is locked to be safe.
-        let requiresMutationLock = inputTools.contains(name) || mutatingMenuOperation
+        let requiresMutationLock = inputTools.contains(name) || handoffObservationScope != nil || mutatingMenuOperation
             || (name == "mac_window" && args["action"] as? String != "list")
         if requiresMutationLock {
             if let regionWaitContext {
@@ -2003,6 +2082,33 @@ private final class MacControlServer: MCPServer {
             }
         }
         defer { if requiresMutationLock { inputLock.unlock() } }
+        if requiresMutationLock {
+            let handoff: UserHandoffState
+            do {
+                handoff = try UserHandoffStateStore.read()
+            } catch {
+                invalidateUserHandoffObservations()
+                throw ToolFailure("The local user-control handoff state could not be verified. MacControl input is paused until the state is repaired.", .setup)
+            }
+            if userHandoffObservationHistory.synchronize(to: handoff.epoch) {
+                invalidateUserHandoffObservations()
+            }
+            if isUserHandoffMutation(name, args: args, mutatingMenuOperation: mutatingMenuOperation) {
+                if UserHandoffInputGate.blocksMutation(state: handoff) {
+                    invalidateUserHandoffObservations()
+                    throw ToolFailure("MacControl input is paused because the user has taken control. Return control from the MacControl menu bar before sending input; capture a fresh screenshot or Accessibility observation afterward.", .setup)
+                }
+                let requiredScopes = userHandoffRequiredObservationScopes(
+                    name, args: args, mutatingMenuOperation: mutatingMenuOperation)
+                guard userHandoffObservationHistory.allowsMutation(state: handoff,
+                                                                   requiringAnyOf: requiredScopes,
+                                                                   browser: args["browser"] as? String,
+                                                                   tabID: args["tab_id"] as? Int) else {
+                    throw ToolFailure("The local user-control handoff changed the target baseline. Request a fresh observation for this input path before sending input.", .staleScreenshot)
+                }
+            }
+        }
+        let result = try { () throws -> [String: Any] in
         switch name {
         case "mac_list_apps": return toolResult(listApps())
         case "mac_launch_app": return toolResult(try launchApp(args))
@@ -2048,6 +2154,20 @@ private final class MacControlServer: MCPServer {
             catch { throw computerUseFailure(error) }
         default: throw ToolFailure("Unknown tool: \(name)")
         }
+        }()
+        if let handoffObservationScope {
+            if handoffObservationScope == .browserSnapshot {
+                let browser = args["browser"] as? String ?? ""
+                let requestedTabID = args["tab_id"] as? Int ?? -1
+                _ = userHandoffObservationHistory.recordBrowserSnapshotResult(
+                    result, browser: browser, requestedTabID: requestedTabID,
+                    at: userHandoffObservationHistory.currentEpoch)
+            } else {
+                userHandoffObservationHistory.record(
+                    handoffObservationScope, at: userHandoffObservationHistory.currentEpoch)
+            }
+        }
+        return result
     }
 
     private struct AgentDisplayAXWindow {

@@ -185,6 +185,16 @@ private enum RefRegistryTests {
         }
         check("a newer replaced snapshot is still remembered", retiredReason(refs.lookup("\(next).1")) != nil)
 
+        let handoffRefs = processes.registry()
+        guard let beforeHandoff = handoffRefs.owner(100) else { exit(1) }
+        let oldHandoffRef = handoffRefs.ref(for: element(20), role: "AXButton", owner: beforeHandoff)
+        handoffRefs.invalidateAllForUserHandoff()
+        check("a user handoff retires old Accessibility refs",
+              retiredReason(handoffRefs.lookup(oldHandoffRef)) == .userHandoff,
+              "\(handoffRefs.lookup(oldHandoffRef))")
+        guard let afterHandoff = handoffRefs.owner(100) else { exit(1) }
+        check("a fresh Accessibility read starts a new snapshot", afterHandoff.snapshot != beforeHandoff.snapshot)
+
         if failures > 0 {
             print("\(failures) ref registry test(s) failed")
             exit(1)
