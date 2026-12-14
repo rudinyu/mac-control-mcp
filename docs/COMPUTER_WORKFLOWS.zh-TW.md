@@ -122,6 +122,12 @@ restored_definition = BrowserWorkflow.from_json(definition_json, tab_id=current_
 
 `WorkflowStep.wait_for_snapshot_change(step_id, timeout_ms=..., poll_interval_ms=...)` 以唯讀 snapshot 比較同一 browser/tab 的完整 DOM control list。第一份有效 snapshot 是 baseline；比較時只在記憶體內使用控制項的 `role`、`text`、`tag`、`type`、`disabled`、`checked`，每次更新的 `ref` 不參與比較。新狀態必須連續兩次相同才以 `state="observed"` 完成；若變化後回到 baseline，立即以固定 `state_cycle` 停止。最多觀察 64 次；未穩定、逾時或達上限會停止，不派送 mutation。截斷、身份不符、結構欄位錯誤、transport error 或取消也 fail closed。後續 action 仍獨立取得新 snapshot 和 ref。除既有 step ID 外，此 step 的輸出只含固定狀態、`observed` 布林值和 `observation_count`；count 僅計有效完整 snapshot，起始為 0。snapshot 本文、ref、hash、URL 與 tab ID 不進 result 或 timeline。JSON schema v1 嚴格接受此 kind 的 timeout 和 poll interval 欄位；輪詢範圍仍為 25–1000 毫秒。
 
+## 本機完整快照差異 helper
+
+`clients/maccontrol_browser_snapshot_diff.py` 提供純本機函式 `diff_browser_snapshots(before, after)`。傳入兩份 `mac_browser_snapshot` 的 `structuredContent`，且呼叫時省略 `include_content` 或設為 `false`。兩份輸入都必須符合完整欄位及項目 allowlist、已連線、未忙碌、沒有作用中的 bridge owner 或使用者接手要求，且控制項清單未截斷、每份最多 100 項；其他欄位（包括正文 `content`）、未知欄位、錯型及格式不完整的項目都會以固定錯誤拒絕，不回顯輸入資料。
+
+兩份快照必須具有相同 browser、tab ID，以及完全相同的 server 回傳 `url` 字串。server 會遮蔽 URL 的 query string 與 fragment，因此 helper 只比對可取得的遮蔽後 URL；兩個完整 URL 若只在 query 或 fragment 不同，從此欄位無法辨別。不得把這項比較視為完整 URL 身分證明。比較時只使用控制項的 `role`、`text`、`tag`、`type`、`disabled`、`checked` 多重集合；`ref` 只做輸入格式驗證，不參與比較，也不會輸出。結果僅列新增和移除的上述安全欄位；語意欄位改變會表示為移除舊項並新增新項，未變項目、排序差異和 refs 變更不會列入結果。函式不呼叫瀏覽器、不派送動作、不修改輸入，亦不輸出 title、message、browser、tab ID、URL、hash 或欄位值。
+
 ## 停止與輸出
 
 runner 回傳每個 step 的最後狀態，以及 `last_confirmed_step_id`。頂層 `state: "completed"` 只表示定義中的步驟都已執行完；若最後一步是 mutation，step 仍可能是 `dispatched_unverified`，且不會更新 `last_confirmed_step_id`。這不代表頁面效果已確認。結果只保留流程／step 識別字、狀態、命中數、可用時的 `delivered`／`verified` 布林值和 `observed`，以及 snapshot-change wait 的 `observation_count`；不包含 locator label、填入值、頁面文字、網址或原始錯誤訊息。`dispatched_unverified` 表示工具確認已送出，但沒有確認頁面效果。
