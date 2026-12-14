@@ -309,7 +309,7 @@
 
 ### TL-01：本機 transport timeline 與離線 replay 不派送
 
-- **狀態：READY（只驗 transport metadata 與離線檢視）；本次結果：NOT RUN。**
+- **狀態：PASS（離線 synthetic/fake transport 與 replay，35 項測試）；live MCP session、browser screenshot 與實機結果仍 NOT RUN。**本機執行 `python3 -B tests/test_maccontrol_operation_timeline.py` 35 項全數通過，覆蓋 versioned JSON export/import、allowlisted metadata、sanitized replay 與 replay 零派送；沒有呼叫 provider/API、真實 browser 或 GUI。
 - **環境與前置條件：**本機合成 MCP response，或 BROWSER-01 已授權的 read-only local snapshot；不使用 provider SDK/API。
 - **操作步驟：**啟用 `OperationTimeline`；做一次 snapshot/read-only read，再以合成 transport 做一次固定 action enum；匯出 JSON、清除 runtime timeline，再從 JSON 匯入並 `replay()`。
 - **通過／失敗判準：**匯出只有允許的固定路徑／tool/action enum、耗時、transport state 和固定 failure kind；重播只回傳 sanitized events，transport call count 不增加。
