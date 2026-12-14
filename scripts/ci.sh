@@ -34,6 +34,13 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/Shared/CurtainState.swift" "$project_dir/Sources/Shared/AgentDisplayPlacement.swift" \
   "$project_dir/Sources/Shared/Cancellation.swift" "$project_dir/Sources/Shared/JSON.swift" \
   "$project_dir/Sources/MacControl/Failure.swift" "$project_dir/Sources/MacControl/SharedLock.swift" \
+  "$project_dir/Sources/Shared/AppAccessPolicy.swift" \
+  "$project_dir/tests/AppAccessPolicyQueuedRevocationTests.swift" \
+  -o "$project_dir/.build/app-access-policy-queued-revocation-tests"
+swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/Sources/Shared/CurtainState.swift" "$project_dir/Sources/Shared/AgentDisplayPlacement.swift" \
+  "$project_dir/Sources/Shared/Cancellation.swift" "$project_dir/Sources/Shared/JSON.swift" \
+  "$project_dir/Sources/MacControl/Failure.swift" "$project_dir/Sources/MacControl/SharedLock.swift" \
   "$project_dir/tests/UserHandoffStateTests.swift" \
   -o "$project_dir/.build/user-handoff-state-tests"
 swiftc -module-cache-path "$cache" -parse-as-library \
@@ -199,6 +206,7 @@ swiftc -module-cache-path "$cache" -parse-as-library \
 "$project_dir/.build/curtain-state-tests"
 "$project_dir/.build/app-access-policy-tests"
 "$project_dir/.build/app-access-policy-enforcement-tests"
+"$project_dir/.build/app-access-policy-queued-revocation-tests"
 "$project_dir/.build/user-handoff-state-tests"
 "$project_dir/.build/agent-display-placement-tests"
 "$project_dir/.build/agent-display-ipc-tests"
