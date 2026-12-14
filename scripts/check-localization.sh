@@ -15,6 +15,7 @@ swiftc -parse-as-library -module-cache-path "$project_dir/.build/module-cache" -
   "$project_dir/Sources/MacExec/ProcessRunner.swift" \
   "$project_dir/Sources/Shared/Cancellation.swift" \
   "$project_dir/Sources/Shared/CurtainState.swift" \
+  "$project_dir/Sources/Shared/AgentDisplayPlacement.swift" \
   "$project_dir/Sources/Shared/JSON.swift" \
   "$project_dir/Sources/MacControl/Failure.swift" \
   "$project_dir/Sources/MacControl/ScreenshotMarkup.swift" \

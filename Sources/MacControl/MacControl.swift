@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
+import ColorSync
 import CoreGraphics
 import Darwin
 import Foundation
@@ -784,7 +785,7 @@ private let computerUseActions = ["screenshot", "zoom", "wait_region", "click", 
 private let windowActions = ["list", "focus", "move", "resize", "minimize", "restore"]
 private let keyModifiers = ["cmd", "shift", "alt", "ctrl"]
 // Tools that send input or perform a bounded per-app mutation, and how long another server's operation is serialized.
-private let inputTools: Set<String> = ["mac_mouse", "mac_scroll", "mac_type_text", "mac_paste_file", "mac_paste_clipboard", "mac_key", "mac_ax_action", "mac_ax_select_text", "mac_browser_action", "mac_browser_navigate", "mac_browser_download", "mac_screenshot", "mac_computer_use", "mac_record_start", "mac_request_screen_recording", "mac_launch_app", "mac_prepare_web_accessibility"]
+private let inputTools: Set<String> = ["mac_mouse", "mac_scroll", "mac_type_text", "mac_paste_file", "mac_paste_clipboard", "mac_key", "mac_ax_action", "mac_ax_select_text", "mac_browser_action", "mac_browser_navigate", "mac_browser_download", "mac_screenshot", "mac_computer_use", "mac_agent_display", "mac_record_start", "mac_request_screen_recording", "mac_launch_app", "mac_prepare_web_accessibility"]
 private let appLaunchWaitSeconds: TimeInterval = 10
 private let inputLockSeconds: TimeInterval = 10
 // MacControl.app, whose screen-saver-level windows are the Screen Curtain's panels.
@@ -889,6 +890,8 @@ private final class MacControlServer: MCPServer {
     private var computerUseSession: ComputerUseSession?
     private lazy var lastCurtainPhase = curtainCheck().phase
     private var recordings: [String: Recording] = [:]
+    private var parkedAgentDisplayRecordIDs: Set<UUID> = []
+    private let parkedAgentDisplayLock = NSLock()
     // A new version could not stop a recording this one started, so a running one is waited for. Ended ones are
     // handed over, so they can still be found; the newest are enough, and keep the handoff small.
     var canUpdate: Bool {
@@ -1046,8 +1049,14 @@ private final class MacControlServer: MCPServer {
         let closedSurface: [String: Any] = ["type": "object", "properties": ["kind": kind, "title": optionalString], "required": ["kind", "title"]]
         let number: [String: Any] = ["type": "number"]
         let point: [String: Any] = ["type": "object", "properties": ["x": number, "y": number]]
-        let rectangle: [String: Any] = ["type": "object", "properties": ["x": number, "y": number, "width": number, "height": number],
-                                        "required": ["x", "y", "width", "height"]]
+        let rectangleProperties: [String: Any] = ["x": number, "y": number, "width": number, "height": number]
+        let rectangleFields = ["x", "y", "width", "height"]
+        let rectangle: [String: Any] = ["type": "object", "properties": rectangleProperties,
+                                        "required": rectangleFields]
+        let nullableRectangle: [String: Any] = ["type": ["object", "null"],
+                                                "properties": rectangleProperties,
+                                                "required": rectangleFields,
+                                                "additionalProperties": false]
         let window: [String: Any] = [
             "type": "object",
             "properties": ["app": string, "bundle_id": string, "title": string, "frame": ["type": ["object", "null"], "description": "x, y, width, and height in screen points."],
@@ -1065,6 +1074,18 @@ private final class MacControlServer: MCPServer {
             "duration_seconds": integer, "elapsed_seconds": integer,
             "path": ["type": "string", "description": "The MOV file, once state is ready."], "bytes": integer
         ], required: ["recording_id", "state", "duration_seconds", "elapsed_seconds", "path", "bytes"])
+        let agentDisplayRecord = output([
+            "record_id": string,
+            "pid": integer,
+            "window_id": integer,
+            "phase": ["type": "string", "enum": ["preparing", "parked", "restoring", "recovery_required"]],
+            "source_display_id": integer,
+            "original_frame": rectangle,
+            "agent_display_id": ["type": ["integer", "null"]],
+            "agent_display_frame": nullableRectangle,
+            "placed_frame": nullableRectangle
+        ], required: ["record_id", "pid", "window_id", "phase", "source_display_id", "original_frame",
+                     "agent_display_id", "agent_display_frame", "placed_frame"])
         return BrowserControl.tools + [
             [
                 "name": "mac_list_apps",
@@ -1470,6 +1491,30 @@ private final class MacControlServer: MCPServer {
                     "message": message
                 ]) { $1 }, required: []),
                 "annotations": ["readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false]
+            ],
+            [
+                "name": "mac_agent_display",
+                "description": "Explicitly park or restore one exact top-level AX window using the opt-in MacControl.app-owned agent display. The app setting defaults off. Moving a window temporarily removes it from its original desktop; inspect a fresh screenshot after moving because every move or restore invalidates old screenshot IDs. Requires the exact bundle_id, PID, and window_id from a recent observation. The window must expose a writable AXPosition. Private macOS runtime support is checked at use time and unsupported systems fail closed. Use action=list to inspect local restore records; action=restore only restores a record whose same process, window ID, and agent-placed geometry still match. Recovery after user movement requires the local MacControl.app restore control.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "action": ["type": "string", "enum": ["list", "move", "restore"],
+                                   "description": "List restore records, move a window to the agent display, or restore a saved window."],
+                        "bundle_id": ["type": "string", "description": "Exact bundle ID returned by mac_list_apps for the target process. Required for move."],
+                        "pid": ["type": "integer", "minimum": 1, "maximum": Int32.max, "description": "Exact process ID from the same fresh observation. Required for move."],
+                        "window_id": ["type": "integer", "minimum": 1, "maximum": 4294967295, "description": "Exact top-level window ID from mac_computer_use screenshot. Required for move."],
+                        "record_id": ["type": "string", "description": "Restore record ID returned by action=move or action=list. Required for restore."]
+                    ],
+                    "required": ["action"], "additionalProperties": false
+                ],
+                "outputSchema": output([
+                    "action": string, "enabled": boolean,
+                    "records": ["type": "array", "items": agentDisplayRecord],
+                    "record": agentDisplayRecord,
+                    "message": message
+                ], required: ["action", "enabled", "records", "message"]),
+                "annotations": ["readOnlyHint": false, "destructiveHint": false,
+                                "idempotentHint": false, "openWorldHint": false]
             ],
             [
                 "name": "mac_ax_action",
@@ -1895,6 +1940,10 @@ private final class MacControlServer: MCPServer {
         if name == "mac_computer_use", args["action"] as? String == "screenshot" {
             computerUseSession = nil
         }
+        if name == "mac_agent_display", ["move", "restore"].contains(args["action"] as? String ?? "") {
+            lastCapture = nil
+            computerUseSession = nil
+        }
         let curtainState = curtainCheck()
         let curtainPhase = curtainState.phase
         if curtainPhase != lastCurtainPhase {
@@ -1983,6 +2032,7 @@ private final class MacControlServer: MCPServer {
         case "mac_ax_select_text": return toolResult(try axSelectText(args))
         case "mac_find": return toolResult(try find(args))
         case "mac_window": return toolResult(try window(args))
+        case "mac_agent_display": return toolResult(try agentDisplay(args))
         case "mac_wait": return toolResult(try wait(args))
         case "mac_record_start": return toolResult(try recordStart(args))
         case "mac_record_status": return toolResult(try recordStatus(args))
@@ -1997,6 +2047,457 @@ private final class MacControlServer: MCPServer {
             do { return try computerUse(args, regionWaitContext: regionWaitContext) }
             catch { throw computerUseFailure(error) }
         default: throw ToolFailure("Unknown tool: \(name)")
+        }
+    }
+
+    private struct AgentDisplayAXWindow {
+        let element: AXUIElement
+        let identity: AgentDisplayWindowIdentity
+        let frame: AgentDisplayRect
+    }
+
+    private func agentDisplay(_ args: [String: Any]) throws -> [String: Any] {
+        guard let action = args["action"] as? String, ["list", "move", "restore"].contains(action) else {
+            throw ToolFailure("action must be list, move, or restore.")
+        }
+        if action == "list" {
+            let response = try agentDisplayRequest(action: .list)
+            return ["action": action, "enabled": response.enabled,
+                    "records": response.records.map(agentDisplayRecordSummary),
+                    "message": response.records.isEmpty
+                        ? "MacControl.app has no agent-display restore records."
+                        : "MacControl.app retains \(response.records.count) local agent-display restore record(s)."]
+        }
+
+        try requireAccessibility()
+        try requireUnlocked()
+        try requireCurtainOff("Agent Display window placement")
+        if action == "move" {
+            guard let bundleID = args["bundle_id"] as? String,
+                  let rawPID = args["pid"] as? NSNumber,
+                  let rawWindowID = args["window_id"] as? NSNumber else {
+                throw ToolFailure("move requires bundle_id, pid, and window_id from a fresh observation.")
+            }
+            let pidValue = rawPID.doubleValue
+            let windowValue = rawWindowID.doubleValue
+            guard pidValue.rounded() == pidValue, pidValue > 0, pidValue <= Double(Int32.max),
+                  windowValue.rounded() == windowValue, windowValue > 0,
+                  windowValue <= Double(UInt32.max) else {
+                throw ToolFailure("pid and window_id must be valid positive integers.")
+            }
+            return try moveAgentDisplayWindow(bundleID: bundleID, pid: pid_t(pidValue),
+                                              windowID: CGWindowID(windowValue))
+        }
+        guard let rawRecordID = args["record_id"] as? String,
+              let recordID = UUID(uuidString: rawRecordID) else {
+            throw ToolFailure("restore requires a record_id returned by mac_agent_display.")
+        }
+        _ = try restoreAgentDisplayRecord(recordID, localRecoveryConfirmed: false)
+        let current = try agentDisplayRequest(action: .list)
+        return ["action": action, "enabled": current.enabled,
+                "records": current.records.map(agentDisplayRecordSummary),
+                "message": "The same process and window were restored to the saved display position and size. Capture a fresh screenshot before any next action."]
+    }
+
+    private func moveAgentDisplayWindow(bundleID: String, pid: pid_t,
+                                        windowID: CGWindowID) throws -> [String: Any] {
+        let initial = try agentDisplayAXWindow(bundleID: bundleID, pid: pid, windowID: windowID)
+        guard isSettable(initial.element, kAXPositionAttribute as CFString) else {
+            throw ToolFailure("The exact top-level AX window does not expose a writable position; nothing was moved.", .unsupported)
+        }
+        let centerX = initial.frame.x + initial.frame.width / 2
+        let centerY = initial.frame.y + initial.frame.height / 2
+        let sourceDisplays = displayList().filter {
+            AgentDisplayRect(CGDisplayBounds($0)).contains(centerX: centerX, centerY: centerY)
+        }
+        guard sourceDisplays.count == 1, let sourceDisplayID = sourceDisplays.first else {
+            throw ToolFailure("The window's original display could not be identified unambiguously; nothing was moved.", .unsupported)
+        }
+        let sourceDisplayBounds = AgentDisplayRect(CGDisplayBounds(sourceDisplayID))
+        guard initial.frame.isContained(in: sourceDisplayBounds),
+              let sourceDisplayUUID = agentDisplayDisplayUUID(sourceDisplayID) else {
+            throw ToolFailure("The original display identity or full window geometry could not be saved; nothing was moved.", .unsupported)
+        }
+
+        let prepared = try agentDisplayRequest(action: .movePrepare, identity: initial.identity,
+                                               sourceDisplayID: sourceDisplayID,
+                                               sourceDisplayUUID: sourceDisplayUUID,
+                                               sourceDisplayBounds: sourceDisplayBounds,
+                                               originalFrame: initial.frame)
+        guard let record = prepared.record, let displayID = prepared.displayID,
+              let displayBounds = prepared.displayBounds, let target = prepared.targetFrame,
+              record.identity == initial.identity, record.originalFrame.approximatelyEquals(initial.frame),
+              record.sourceDisplayID == sourceDisplayID, record.sourceDisplayUUID == sourceDisplayUUID,
+              record.sourceDisplayBounds.approximatelyEquals(sourceDisplayBounds),
+              record.agentDisplayID == displayID,
+              target.isContained(in: displayBounds), displayID != sourceDisplayID else {
+            throw ToolFailure("MacControl.app did not return a verified agent-display placement record.", .setup)
+        }
+        do {
+            let current = try agentDisplayAXWindow(bundleID: bundleID, pid: pid, windowID: windowID)
+            guard current.identity == initial.identity,
+                  current.frame.approximatelyEquals(initial.frame) else {
+                throw ToolFailure("The target process, window, or geometry changed before movement; nothing was sent.", .staleRef)
+            }
+            try cancellation.check()
+            try setAgentDisplayPosition(current.element, target)
+            let placed = try waitForAgentDisplayFrame(bundleID: bundleID, pid: pid, windowID: windowID,
+                                                      identity: initial.identity, target: target)
+            let confirmation = try agentDisplayRequest(action: .moveConfirm, recordID: record.recordID,
+                                                       identity: initial.identity, observedFrame: placed)
+            guard confirmation.succeeded, let parked = confirmation.record,
+                  parked.phase == .parked else {
+                throw ToolFailure("MacControl.app could not confirm the parked window. Use its local Restore Parked Windows control before continuing.", .outcomeUnknown, delivered: true)
+            }
+            parkedAgentDisplayLock.lock()
+            parkedAgentDisplayRecordIDs.insert(record.recordID)
+            parkedAgentDisplayLock.unlock()
+            lastCapture = nil
+            computerUseSession = nil
+            return ["action": "move", "enabled": true, "records": [],
+                    "record": agentDisplayRecordSummary(parked),
+                    "message": "The exact AX window was moved without resizing and its new position was verified. Capture a fresh screenshot before any next action; the old screenshot IDs are invalid."]
+        } catch {
+            if let failure = error as? ToolFailure, failure.kind == .outcomeUnknown {
+                throw failure
+            }
+            let observed = try? agentDisplayAXWindow(bundleID: bundleID, pid: pid, windowID: windowID)
+            if let observed, observed.identity == initial.identity,
+               observed.frame.approximatelyEquals(target) {
+                let parked = try? agentDisplayRequest(action: .moveConfirm, recordID: record.recordID,
+                                                      identity: initial.identity, observedFrame: observed.frame,
+                                                      checkCancellation: false)
+                if parked?.succeeded == true {
+                    _ = try? restoreAgentDisplayRecord(record.recordID, localRecoveryConfirmed: false,
+                                                       checkCancellation: false)
+                } else {
+                    _ = try? agentDisplayRequest(action: .moveAbort, recordID: record.recordID,
+                                                 identity: observed.identity, observedFrame: observed.frame,
+                                                 checkCancellation: false)
+                }
+            } else {
+                _ = try? agentDisplayRequest(action: .moveAbort, recordID: record.recordID,
+                                             identity: observed?.identity, observedFrame: observed?.frame,
+                                             checkCancellation: false)
+            }
+            if let failure = error as? ToolFailure { throw failure }
+            if error is CancelledError { throw CancelledError() }
+            throw ToolFailure("Window movement did not complete with a verified result. MacControl.app kept the restore record; inspect mac_agent_display action=list and use the local recovery control if needed.", .outcomeUnknown, delivered: true)
+        }
+    }
+
+    private func restoreAgentDisplayRecord(_ recordID: UUID,
+                                           localRecoveryConfirmed: Bool,
+                                           checkCancellation: Bool = true) throws {
+        let listed = try agentDisplayRequest(action: .list, checkCancellation: checkCancellation)
+        guard let record = listed.records.first(where: { $0.recordID == recordID }) else {
+            throw ToolFailure("MacControl.app has no restore record with that ID.", .staleRef)
+        }
+        let target = try agentDisplayAXWindow(bundleID: nil, pid: pid_t(record.identity.process.pid),
+                                              windowID: CGWindowID(record.identity.windowID),
+                                              expectedIdentity: record.identity)
+        guard localRecoveryConfirmed || (record.phase == .parked
+                && record.placedFrame?.approximatelyEquals(target.frame) == true) else {
+            throw ToolFailure("The exact window is no longer at its verified agent-display position. Automatic restoration stopped; use the local MacControl.app recovery control.", .staleRef)
+        }
+        let prepared = try agentDisplayRequest(action: .restorePrepare, recordID: recordID,
+                                               identity: target.identity, currentFrame: target.frame,
+                                               localRecoveryConfirmed: localRecoveryConfirmed,
+                                               checkCancellation: checkCancellation)
+        guard prepared.succeeded, let restoring = prepared.record,
+              restoring.phase == .restoring,
+              let destination = prepared.targetFrame,
+              destination.approximatelyEquals(record.originalFrame) else {
+            throw ToolFailure("MacControl.app refused automatic restoration because the saved identity, display, or geometry could not be confirmed.", .unsupported)
+        }
+        var positionAttempted = false
+        do {
+            let current = try agentDisplayAXWindow(bundleID: nil, pid: pid_t(record.identity.process.pid),
+                                                   windowID: CGWindowID(record.identity.windowID),
+                                                   expectedIdentity: record.identity)
+            guard current.identity == record.identity,
+                  localRecoveryConfirmed || current.frame.approximatelyEquals(record.placedFrame!) else {
+                throw ToolFailure("The target window changed before restore; no automatic movement was sent.", .staleRef)
+            }
+            if checkCancellation { try cancellation.check() }
+            guard isSettable(current.element, kAXPositionAttribute as CFString) else {
+                throw ToolFailure("The exact AX window no longer exposes a writable position; its restore record was kept.", .unsupported)
+            }
+            positionAttempted = true
+            try setAgentDisplayPosition(current.element, destination)
+            let restoredFrame = try waitForAgentDisplayFrame(bundleID: nil,
+                                                              pid: pid_t(record.identity.process.pid),
+                                                              windowID: CGWindowID(record.identity.windowID),
+                                                              identity: record.identity, target: destination,
+                                                              checkCancellation: checkCancellation)
+            let confirmation = try agentDisplayRequest(action: .restoreConfirm, recordID: recordID,
+                                                       identity: record.identity, observedFrame: restoredFrame,
+                                                       localRecoveryConfirmed: localRecoveryConfirmed,
+                                                       checkCancellation: checkCancellation)
+            guard confirmation.succeeded else {
+                throw ToolFailure("The restored geometry could not be committed by MacControl.app; its local recovery record was retained.", .outcomeUnknown, delivered: true)
+            }
+            parkedAgentDisplayLock.lock()
+            parkedAgentDisplayRecordIDs.remove(recordID)
+            parkedAgentDisplayLock.unlock()
+            lastCapture = nil
+            computerUseSession = nil
+            return
+        } catch {
+            if let failure = error as? ToolFailure, failure.kind == .outcomeUnknown {
+                throw failure
+            }
+            let observed = try? agentDisplayAXWindow(bundleID: nil, pid: pid_t(record.identity.process.pid),
+                                                     windowID: CGWindowID(record.identity.windowID),
+                                                     expectedIdentity: record.identity)
+            if positionAttempted, let observed, observed.identity == record.identity,
+               observed.frame.approximatelyEquals(destination) {
+                _ = try? agentDisplayRequest(action: .restoreConfirm, recordID: recordID,
+                                             identity: record.identity, observedFrame: observed.frame,
+                                             localRecoveryConfirmed: localRecoveryConfirmed,
+                                             checkCancellation: false)
+                parkedAgentDisplayLock.lock()
+                parkedAgentDisplayRecordIDs.remove(recordID)
+                parkedAgentDisplayLock.unlock()
+            } else {
+                _ = try? agentDisplayRequest(action: positionAttempted ? .restoreAbort : .restoreCancel,
+                                             recordID: recordID,
+                                             localRecoveryConfirmed: !positionAttempted && localRecoveryConfirmed,
+                                             checkCancellation: false)
+            }
+            if let failure = error as? ToolFailure { throw failure }
+            if error is CancelledError { throw CancelledError() }
+            throw ToolFailure("The window restore could not be verified. The app-owned record remains available for local recovery.", .outcomeUnknown, delivered: true)
+        }
+    }
+
+    private func agentDisplayAXWindow(bundleID: String?, pid: pid_t, windowID: CGWindowID,
+                                      expectedIdentity: AgentDisplayWindowIdentity? = nil) throws -> AgentDisplayAXWindow {
+        guard let application = NSRunningApplication(processIdentifier: pid), !application.isTerminated,
+              application.activationPolicy == .regular,
+              bundleID == nil || application.bundleIdentifier == bundleID,
+              let start = processStartTime(pid) else {
+            throw ToolFailure("The exact target process is unavailable or has changed; nothing was moved.", .staleRef)
+        }
+        let identity = AgentDisplayWindowIdentity(
+            process: AgentDisplayProcessIdentity(pid: pid, startSeconds: Int64(start.tv_sec),
+                                                 startMicroseconds: start.tv_usec),
+            windowID: windowID
+        )
+        guard identity.isValid, expectedIdentity == nil || expectedIdentity == identity else {
+            throw ToolFailure("The target PID was reused or the saved process start identity changed.", .staleRef)
+        }
+        let appElement = AXUIElementCreateApplication(pid)
+        let (windows, status) = readWindowElements(appElement, kAXWindowsAttribute)
+        guard status == .success else {
+            throw ToolFailure("The target app does not provide a complete top-level AX window list.", .unsupported)
+        }
+        let matches = windows.filter { SkyLightWindowCapture.nativeWindowID(for: $0) == windowID }
+        guard matches.count == 1, let element = matches.first,
+              readWindowRole(element).0 == kAXWindowRole else {
+            throw ToolFailure("The exact window ID does not map to one top-level AXWindow; nothing was moved.", .staleRef)
+        }
+        var ownerPID: pid_t = 0
+        guard AXUIElementGetPid(element, &ownerPID) == .success, ownerPID == pid,
+              let cgFrame = frame(of: element) else {
+            throw ToolFailure("The exact AX window owner or geometry could not be verified.", .staleRef)
+        }
+        let currentStart = processStartTime(pid)
+        guard currentStart?.tv_sec == start.tv_sec, currentStart?.tv_usec == start.tv_usec else {
+            throw ToolFailure("The target process exited or relaunched while its window was inspected.", .staleRef)
+        }
+        let geometry = AgentDisplayRect(cgFrame)
+        guard geometry.isValid, geometry.width >= 1, geometry.height >= 1 else {
+            throw ToolFailure("The exact AX window has invalid or empty geometry.", .unsupported)
+        }
+        return AgentDisplayAXWindow(element: element, identity: identity, frame: geometry)
+    }
+
+    private func setAgentDisplayPosition(_ element: AXUIElement, _ frame: AgentDisplayRect) throws {
+        guard frame.isValid else { throw ToolFailure("The requested window position is invalid.") }
+        var point = CGPoint(x: frame.x, y: frame.y)
+        guard let value = AXValueCreate(.cgPoint, &point) else {
+            throw ToolFailure("Could not encode the requested AX window position.", .internalError)
+        }
+        let result = AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, value)
+        guard result == .success else {
+            throw ToolFailure("The target AX window rejected its position change (AX error \(result.rawValue)).", .outcomeUnknown, delivered: true)
+        }
+    }
+
+    private func waitForAgentDisplayFrame(bundleID: String?, pid: pid_t, windowID: CGWindowID,
+                                          identity: AgentDisplayWindowIdentity,
+                                          target: AgentDisplayRect,
+                                          checkCancellation: Bool = true) throws -> AgentDisplayRect {
+        let deadline = Date().addingTimeInterval(2)
+        repeat {
+            if checkCancellation { try cancellation.check() }
+            let current = try agentDisplayAXWindow(bundleID: bundleID, pid: pid, windowID: windowID,
+                                                   expectedIdentity: identity)
+            if current.frame.approximatelyEquals(target) { return current.frame }
+            RunLoop.current.run(until: min(deadline, Date().addingTimeInterval(0.05)))
+        } while Date() < deadline
+        throw ToolFailure("The window did not report the requested geometry within two seconds; its outcome is unknown.", .outcomeUnknown, delivered: true)
+    }
+
+    private func agentDisplayRecordSummary(_ record: AgentDisplayRestoreRecord) -> [String: Any] {
+        ["record_id": record.recordID.uuidString,
+         "pid": Int(record.identity.process.pid), "window_id": Int(record.identity.windowID),
+         "phase": record.phase.rawValue, "source_display_id": Int(record.sourceDisplayID),
+         "original_frame": agentDisplayRectJSON(record.originalFrame),
+         "agent_display_id": record.agentDisplayID.map { Int($0) } as Any? ?? NSNull(),
+         "agent_display_frame": record.agentDisplayBounds.map(agentDisplayRectJSON) as Any? ?? NSNull(),
+         "placed_frame": record.placedFrame.map(agentDisplayRectJSON) as Any? ?? NSNull()]
+    }
+
+    private func agentDisplayRectJSON(_ rect: AgentDisplayRect) -> [String: Double] {
+        ["x": rect.x, "y": rect.y, "width": rect.width, "height": rect.height]
+    }
+
+    private func agentDisplayRequest(action: AgentDisplayIPCAction,
+                                     recordID: UUID? = nil,
+                                     identity: AgentDisplayWindowIdentity? = nil,
+                                     sourceDisplayID: UInt32? = nil,
+                                     sourceDisplayUUID: String? = nil,
+                                     sourceDisplayBounds: AgentDisplayRect? = nil,
+                                     originalFrame: AgentDisplayRect? = nil,
+                                     currentFrame: AgentDisplayRect? = nil,
+                                     observedFrame: AgentDisplayRect? = nil,
+                                     localRecoveryConfirmed: Bool = false,
+                                     checkCancellation: Bool = true) throws -> AgentDisplayIPCResponse {
+        let check = curtainCheck()
+        guard check.phase == .off else {
+            throw ToolFailure("Agent-display placement requires the local Screen Curtain to be off.", .setup)
+        }
+        let publication: CurtainPublication?
+        do { publication = try CurtainIPCStore.readPublication() }
+        catch { throw ToolFailure("MacControl.app's private coordinator state could not be verified.", .setup) }
+        guard let publication, publication.phase == .off,
+              CurtainPublicationOwnerDecision.evaluate(publication, running: curtainProcessIdentities()) == .currentCoordinator else {
+            throw ToolFailure("MacControl.app must be running as the current owner before using its agent display.", .setup)
+        }
+        let request = AgentDisplayIPCRequest(coordinatorID: publication.coordinatorID, action: action,
+                                             recordID: recordID, identity: identity,
+                                             sourceDisplayID: sourceDisplayID,
+                                             sourceDisplayUUID: sourceDisplayUUID,
+                                             sourceDisplayBounds: sourceDisplayBounds,
+                                             originalFrame: originalFrame,
+                                             currentFrame: currentFrame, observedFrame: observedFrame,
+                                             localRecoveryConfirmed: localRecoveryConfirmed)
+        do {
+            let token = checkCancellation ? cancellation : nil
+            let response = try AgentDisplayIPCStore.send(request, cancellationCheck: {
+                if let token { try token.check() }
+            })
+            guard response.succeeded else {
+                if action != .list, response.errorCode == "owner_operation_failed" {
+                    throw ToolFailure("MacControl.app claimed the agent-display request but could not confirm its saved state. Inspect mac_agent_display action=list or use the local recovery control before retrying.", .outcomeUnknown, delivered: true)
+                }
+                throw ToolFailure("MacControl.app refused the agent-display request (\(response.errorCode ?? "owner_operation_failed")). The restore journal remains app-owned.", .unsupported)
+            }
+            return response
+        } catch let interrupted as AgentDisplayIPCStore.Interrupted {
+            var rollbackConfirmed = true
+            if let response = interrupted.response, response.succeeded {
+                if action == .movePrepare, let record = response.record {
+                    do {
+                        let rollback = try agentDisplayRequest(action: .moveAbort, recordID: record.recordID,
+                                                              identity: record.identity,
+                                                              observedFrame: record.originalFrame,
+                                                              checkCancellation: false)
+                        rollbackConfirmed = rollback.succeeded
+                    } catch { rollbackConfirmed = false }
+                } else if action == .restorePrepare, let record = response.record {
+                    do {
+                        let rollback = try agentDisplayRequest(action: .restoreCancel, recordID: record.recordID,
+                                                              localRecoveryConfirmed: localRecoveryConfirmed,
+                                                              checkCancellation: false)
+                        rollbackConfirmed = rollback.succeeded
+                    } catch { rollbackConfirmed = false }
+                }
+            }
+            if interrupted.cancelled {
+                guard interrupted.requestWasClaimed || interrupted.response != nil else {
+                    throw CancelledError()
+                }
+                let message = rollbackConfirmed
+                    ? "Cancellation raced with an app-owned agent-display request that had already been claimed. Its state is unknown; inspect mac_agent_display action=list before taking another action. No retry was issued."
+                    : "Cancellation raced with a claimed app-owned agent-display request and its best-effort rollback was not confirmed. Its state is unknown; use MacControl.app's local recovery control. No retry was issued."
+                throw ToolFailure(message, .outcomeUnknown, delivered: true)
+            }
+            let unknown = interrupted.requestWasClaimed || interrupted.response != nil
+            throw ToolFailure(unknown
+                              ? "The app-owned agent-display request was claimed but its final state was not confirmed. Inspect mac_agent_display action=list before retrying."
+                              : "The request expired before MacControl.app claimed it and was withdrawn; no window movement was started.",
+                              unknown ? .outcomeUnknown : .timeout,
+                              delivered: unknown ? true : false)
+        } catch let failure as ToolFailure {
+            throw failure
+        } catch is CancelledError {
+            throw CancelledError()
+        } catch {
+            throw ToolFailure("MacControl.app did not complete the private agent-display request; no unverified result was accepted.", .timeout)
+        }
+    }
+
+    func restoreParkedAgentWindowsOnSessionEnd() {
+        parkedAgentDisplayLock.lock()
+        let recordIDs = parkedAgentDisplayRecordIDs
+        parkedAgentDisplayRecordIDs.removeAll()
+        parkedAgentDisplayLock.unlock()
+        let cleanupCancellation = Cancellation()
+        guard (try? inputLock.lock(timeout: 8, cancellation: cleanupCancellation)) == true else { return }
+        defer { inputLock.unlock() }
+        for recordID in recordIDs {
+            do { _ = try restoreAgentDisplayRecord(recordID, localRecoveryConfirmed: false,
+                                                   checkCancellation: false) }
+            catch { continue }
+        }
+    }
+
+    func restoreAgentDisplayWindows(localRecoveryConfirmed: Bool) -> Bool {
+        let preflight = AgentDisplayLocalRestorePreflight.evaluate(
+            accessibilityTrusted: AXIsProcessTrusted(),
+            sessionAvailable: inputBlockReason() == nil,
+            curtainIsOff: curtainCheck().phase == .off
+        )
+        guard preflight == .ready else {
+            let message: String
+            switch preflight {
+            case .accessibilityRequired:
+                message = "Local agent-display recovery skipped: Accessibility permission is missing. No window movement was attempted; the restore record remains in MacControl.app.\n"
+            case .sessionUnavailable:
+                message = "Local agent-display recovery skipped: the user session is locked or unavailable. No window movement was attempted; the restore record remains in MacControl.app.\n"
+            case .curtainUnavailable:
+                message = "Local agent-display recovery skipped: Screen Curtain is not off. No window movement was attempted; the restore record remains in MacControl.app.\n"
+            case .ready:
+                message = ""
+            }
+            FileHandle.standardError.write(Data(message.utf8))
+            return false
+        }
+        let cleanupCancellation = Cancellation()
+        guard (try? inputLock.lock(timeout: 10, cancellation: cleanupCancellation)) == true else {
+            FileHandle.standardError.write(Data("Local agent-display recovery skipped: another input task holds the shared lock. No window movement was attempted.\n".utf8))
+            return false
+        }
+        defer { inputLock.unlock() }
+        do {
+            let response = try agentDisplayRequest(action: .list, checkCancellation: false)
+            var succeeded = true
+            for record in response.records {
+                do { _ = try restoreAgentDisplayRecord(record.recordID,
+                                                       localRecoveryConfirmed: localRecoveryConfirmed,
+                                                       checkCancellation: false) }
+                catch {
+                    succeeded = false
+                    FileHandle.standardError.write(Data("A local agent-display restore could not be verified; its MacControl.app recovery record was kept.\n".utf8))
+                }
+            }
+            return succeeded
+        } catch {
+            FileHandle.standardError.write(Data("Local agent-display recovery did not complete; the MacControl.app restore journal remains available.\n".utf8))
+            return false
         }
     }
 
@@ -11523,6 +12024,9 @@ private enum Main {
             let result = ["accessibility": AXIsProcessTrusted(), "screen_recording": CGPreflightScreenCaptureAccess()]
             guard let data = try? JSONSerialization.data(withJSONObject: result),
                   (try? data.write(to: URL(fileURLWithPath: arguments[1]), options: .atomic)) != nil else { exit(1) }
+        case "--restore-agent-displays":
+            let restored = MacControlServer().restoreAgentDisplayWindows(localRecoveryConfirmed: true)
+            exit(restored ? 0 : 1)
         default:
             // Recover an interrupted keep-alive before any screenshot request can fail on an occluded window.
             _ = WindowOcclusionKeepAlive.shared.recoverAbandonedState()
@@ -11535,19 +12039,22 @@ private enum Main {
             // recording is stopped rather than left to run on.
             // A write to a client that has gone fails instead of ending the server before it can stop it.
             signal(SIGPIPE, SIG_IGN)
+            let server = MacControlServer()
             for number in [SIGTERM, SIGINT, SIGHUP] {
                 signal(number, SIG_IGN)
                 let source = DispatchSource.makeSignalSource(signal: number, queue: .global(qos: .userInitiated))
                 source.setEventHandler {
                     stopRunningRecording()
                     WindowOcclusionKeepAlive.shared.releaseAll()
+                    server.restoreParkedAgentWindowsOnSessionEnd()
                     signal(number, SIG_DFL)
                     raise(number)
                 }
                 shutdownSignalSources.append(source)
                 source.resume()
             }
-            MacControlServer().serve()
+            server.serve()
+            server.restoreParkedAgentWindowsOnSessionEnd()
             let pid = runningRecordingPID
             stopRunningRecording()
             // Gives screencapture a moment to finish the file, which it keeps.
@@ -11555,4 +12062,16 @@ private enum Main {
             while pid > 0, kill(pid, 0) == 0, Date() < deadline { usleep(50_000) }
         }
     }
+}
+
+private extension AgentDisplayRect {
+    init(_ rect: CGRect) {
+        self.init(x: Double(rect.origin.x), y: Double(rect.origin.y),
+                  width: Double(rect.size.width), height: Double(rect.size.height))
+    }
+}
+
+private func agentDisplayDisplayUUID(_ displayID: CGDirectDisplayID) -> String? {
+    guard let uuid = CGDisplayCreateUUIDFromDisplayID(displayID) else { return nil }
+    return CFUUIDCreateString(kCFAllocatorDefault, uuid.takeRetainedValue()) as String
 }

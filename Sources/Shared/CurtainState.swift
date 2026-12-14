@@ -373,6 +373,355 @@ private enum CurtainPrivateFile {
     }
 }
 
+enum AgentDisplayIPCAction: String, Codable {
+    case list
+    case movePrepare = "move_prepare"
+    case moveConfirm = "move_confirm"
+    case moveAbort = "move_abort"
+    case restorePrepare = "restore_prepare"
+    case restoreConfirm = "restore_confirm"
+    case restoreAbort = "restore_abort"
+    case restoreCancel = "restore_cancel"
+}
+
+struct AgentDisplayIPCRequest: Codable {
+    let requestID: UUID
+    let coordinatorID: String
+    let issuedAt: Double
+    let action: AgentDisplayIPCAction
+    var recordID: UUID?
+    var identity: AgentDisplayWindowIdentity?
+    var sourceDisplayID: UInt32?
+    var sourceDisplayUUID: String?
+    var sourceDisplayBounds: AgentDisplayRect?
+    var originalFrame: AgentDisplayRect?
+    var currentFrame: AgentDisplayRect?
+    var observedFrame: AgentDisplayRect?
+    var localRecoveryConfirmed: Bool
+
+    init(requestID: UUID = UUID(), coordinatorID: String, issuedAt: Double = Date().timeIntervalSince1970,
+         action: AgentDisplayIPCAction, recordID: UUID? = nil,
+         identity: AgentDisplayWindowIdentity? = nil, sourceDisplayID: UInt32? = nil,
+         sourceDisplayUUID: String? = nil, sourceDisplayBounds: AgentDisplayRect? = nil,
+         originalFrame: AgentDisplayRect? = nil, currentFrame: AgentDisplayRect? = nil,
+         observedFrame: AgentDisplayRect? = nil, localRecoveryConfirmed: Bool = false) {
+        self.requestID = requestID
+        self.coordinatorID = coordinatorID
+        self.issuedAt = issuedAt
+        self.action = action
+        self.recordID = recordID
+        self.identity = identity
+        self.sourceDisplayID = sourceDisplayID
+        self.sourceDisplayUUID = sourceDisplayUUID
+        self.sourceDisplayBounds = sourceDisplayBounds
+        self.originalFrame = originalFrame
+        self.currentFrame = currentFrame
+        self.observedFrame = observedFrame
+        self.localRecoveryConfirmed = localRecoveryConfirmed
+    }
+
+    var isWellFormed: Bool {
+        guard UUID(uuidString: coordinatorID) != nil, issuedAt.isFinite else { return false }
+        switch action {
+        case .list:
+            return recordID == nil && identity == nil && sourceDisplayID == nil
+                && sourceDisplayUUID == nil && sourceDisplayBounds == nil
+                && originalFrame == nil && currentFrame == nil && observedFrame == nil
+                && !localRecoveryConfirmed
+        case .movePrepare:
+            guard let sourceDisplayID, sourceDisplayID != 0,
+                  let sourceDisplayUUID, UUID(uuidString: sourceDisplayUUID) != nil,
+                  let sourceDisplayBounds, sourceDisplayBounds.isValid,
+                  let originalFrame, originalFrame.isValid else { return false }
+            return recordID == nil && identity?.isValid == true
+                && originalFrame.isContained(in: sourceDisplayBounds) && currentFrame == nil
+                && observedFrame == nil && !localRecoveryConfirmed
+        case .moveConfirm:
+            return recordID != nil && identity?.isValid == true && observedFrame?.isValid == true
+                && sourceDisplayID == nil && sourceDisplayUUID == nil && sourceDisplayBounds == nil
+                && originalFrame == nil && currentFrame == nil
+                && !localRecoveryConfirmed
+        case .moveAbort:
+            return recordID != nil && (identity == nil || identity?.isValid == true)
+                && (observedFrame == nil || observedFrame?.isValid == true)
+                && sourceDisplayID == nil && sourceDisplayUUID == nil && sourceDisplayBounds == nil
+                && originalFrame == nil && currentFrame == nil
+                && !localRecoveryConfirmed
+        case .restorePrepare:
+            return recordID != nil && identity?.isValid == true && currentFrame?.isValid == true
+                && sourceDisplayID == nil && sourceDisplayUUID == nil && sourceDisplayBounds == nil
+                && originalFrame == nil && observedFrame == nil
+        case .restoreConfirm:
+            return recordID != nil && identity?.isValid == true && observedFrame?.isValid == true
+                && sourceDisplayID == nil && sourceDisplayUUID == nil && sourceDisplayBounds == nil
+                && originalFrame == nil && currentFrame == nil
+        case .restoreAbort:
+            return recordID != nil && identity == nil && sourceDisplayID == nil
+                && sourceDisplayUUID == nil && sourceDisplayBounds == nil && originalFrame == nil
+                && currentFrame == nil && observedFrame == nil && !localRecoveryConfirmed
+        case .restoreCancel:
+            return recordID != nil && identity == nil && sourceDisplayID == nil
+                && sourceDisplayUUID == nil && sourceDisplayBounds == nil && originalFrame == nil
+                && currentFrame == nil && observedFrame == nil
+        }
+    }
+}
+
+struct AgentDisplayIPCResponse: Codable {
+    let requestID: UUID
+    let coordinatorID: String
+    let issuedAt: Double
+    let succeeded: Bool
+    let errorCode: String?
+    var enabled: Bool
+    var record: AgentDisplayRestoreRecord?
+    var records: [AgentDisplayRestoreRecord]
+    var displayID: UInt32?
+    var displayBounds: AgentDisplayRect?
+    var targetFrame: AgentDisplayRect?
+
+    init(requestID: UUID, coordinatorID: String, issuedAt: Double = Date().timeIntervalSince1970,
+         succeeded: Bool, errorCode: String? = nil, enabled: Bool = false,
+         record: AgentDisplayRestoreRecord? = nil, records: [AgentDisplayRestoreRecord] = [],
+         displayID: UInt32? = nil, displayBounds: AgentDisplayRect? = nil,
+         targetFrame: AgentDisplayRect? = nil) {
+        self.requestID = requestID
+        self.coordinatorID = coordinatorID
+        self.issuedAt = issuedAt
+        self.succeeded = succeeded
+        self.errorCode = errorCode
+        self.enabled = enabled
+        self.record = record
+        self.records = records
+        self.displayID = displayID
+        self.displayBounds = displayBounds
+        self.targetFrame = targetFrame
+    }
+
+    var isWellFormed: Bool {
+        guard UUID(uuidString: coordinatorID) != nil, issuedAt.isFinite,
+              errorCode.map({ $0.count <= 64 && $0.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_") } }) ?? true,
+              records.count <= AgentDisplayPlacementState.maximumOutstandingRecords,
+              records.allSatisfy(\.isWellFormed),
+              record.map(\.isWellFormed) ?? true,
+              displayID.map({ $0 != 0 }) ?? true,
+              displayBounds.map(\.isValid) ?? true,
+              targetFrame.map(\.isValid) ?? true else { return false }
+        guard succeeded else {
+            return errorCode != nil && record == nil && displayID == nil && targetFrame == nil
+        }
+        return errorCode == nil
+    }
+}
+
+/// App-neutral, one-shot request/reply transport. Its private directory is also used by the Screen Curtain
+/// coordinator; durable placement records live separately in MacControl.app's Application Support folder.
+enum AgentDisplayIPCStore {
+    static let requestLifetimeSeconds: TimeInterval = 30
+    static let responseTimeoutSeconds: TimeInterval = 12
+    static let maximumFileBytes = 32 * 1024
+    private static let requestPrefix = "agent-display-request-"
+    private static let responsePrefix = "agent-display-response-"
+    private static let cancellationPrefix = "agent-display-cancel-"
+
+    private struct CancellationMarker: Codable {
+        let requestID: UUID
+        let coordinatorID: String
+        let issuedAt: Double
+    }
+
+    struct Interrupted: Error {
+        let cancelled: Bool
+        let requestWasClaimed: Bool
+        let response: AgentDisplayIPCResponse?
+    }
+
+    static func writeRequest(_ request: AgentDisplayIPCRequest, at baseDirectory: URL? = nil) throws {
+        guard request.isWellFormed else { throw CurtainPrivateFile.error(EINVAL, path: "agent display request") }
+        let data = try JSONEncoder().encode(request)
+        guard data.count <= maximumFileBytes else { throw CurtainPrivateFile.error(EFBIG, path: "agent display request") }
+        guard let directory = try CurtainIPCStore.directoryURL(baseDirectory: baseDirectory, create: true) else {
+            throw CurtainPrivateFile.error(ENOENT, path: "agent display IPC directory")
+        }
+        let file = directory.appendingPathComponent(requestPrefix + request.requestID.uuidString.lowercased(),
+                                                    isDirectory: false)
+        try CurtainPrivateFile.writeAtomically(data, to: file)
+    }
+
+    /// Atomically claims each request before parsing it, so two app timer ticks cannot process the same move.
+    static func consumeRequests(coordinatorID: String, at baseDirectory: URL? = nil,
+                                now: Date = Date()) throws -> [AgentDisplayIPCRequest] {
+        guard UUID(uuidString: coordinatorID) != nil else {
+            throw CurtainPrivateFile.error(EINVAL, path: "agent display coordinator ID")
+        }
+        guard let directory = try CurtainIPCStore.directoryURL(baseDirectory: baseDirectory, create: false) else { return [] }
+        let names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+            .filter { $0.hasPrefix(requestPrefix) }.sorted()
+        var requests: [AgentDisplayIPCRequest] = []
+        for name in names.prefix(32) {
+            let suffix = String(name.dropFirst(requestPrefix.count))
+            guard let requestID = UUID(uuidString: suffix), requestID.uuidString.lowercased() == suffix else { continue }
+            let source = directory.appendingPathComponent(name, isDirectory: false)
+            let consumed = directory.appendingPathComponent(".consumed-agent-display-\(UUID().uuidString)",
+                                                             isDirectory: false)
+            guard rename(source.path, consumed.path) == 0 else {
+                if errno == ENOENT { continue }
+                throw CurtainPrivateFile.error(errno, path: source.path)
+            }
+            defer { _ = unlink(consumed.path) }
+            guard let data = try CurtainPrivateFile.read(consumed, maxBytes: maximumFileBytes),
+                  let request = try? JSONDecoder().decode(AgentDisplayIPCRequest.self, from: data),
+                  request.requestID == requestID, request.coordinatorID == coordinatorID,
+                  request.isWellFormed else { continue }
+            let age = now.timeIntervalSince1970 - request.issuedAt
+            guard age.isFinite, age >= 0, age <= requestLifetimeSeconds else { continue }
+            requests.append(request)
+        }
+        return requests
+    }
+
+    static func writeResponse(_ response: AgentDisplayIPCResponse, at baseDirectory: URL? = nil) throws {
+        guard response.isWellFormed else { throw CurtainPrivateFile.error(EINVAL, path: "agent display response") }
+        let data = try JSONEncoder().encode(response)
+        guard data.count <= maximumFileBytes else { throw CurtainPrivateFile.error(EFBIG, path: "agent display response") }
+        guard let directory = try CurtainIPCStore.directoryURL(baseDirectory: baseDirectory, create: true) else {
+            throw CurtainPrivateFile.error(ENOENT, path: "agent display IPC directory")
+        }
+        let file = directory.appendingPathComponent(responsePrefix + response.requestID.uuidString.lowercased(),
+                                                    isDirectory: false)
+        try CurtainPrivateFile.writeAtomically(data, to: file)
+    }
+
+    static func readResponse(requestID: UUID, coordinatorID: String,
+                             at baseDirectory: URL? = nil) throws -> AgentDisplayIPCResponse? {
+        guard let directory = try CurtainIPCStore.directoryURL(baseDirectory: baseDirectory, create: false) else { return nil }
+        let file = directory.appendingPathComponent(responsePrefix + requestID.uuidString.lowercased(),
+                                                    isDirectory: false)
+        guard let data = try CurtainPrivateFile.read(file, maxBytes: maximumFileBytes) else { return nil }
+        defer { _ = unlink(file.path) }
+        guard let response = try? JSONDecoder().decode(AgentDisplayIPCResponse.self, from: data),
+              response.requestID == requestID, response.coordinatorID == coordinatorID,
+              response.isWellFormed else {
+            throw CurtainPrivateFile.error(EINVAL, path: file.path)
+        }
+        return response
+    }
+
+    /// Withdraw a request if the app has not atomically claimed it, then leave a short-lived marker for the
+    /// owner to check immediately before and after side-effecting request handling.
+    @discardableResult
+    static func withdraw(_ request: AgentDisplayIPCRequest, at baseDirectory: URL? = nil) throws -> Bool {
+        guard let directory = try CurtainIPCStore.directoryURL(baseDirectory: baseDirectory, create: true) else {
+            throw CurtainPrivateFile.error(ENOENT, path: "agent display IPC directory")
+        }
+        let marker = CancellationMarker(requestID: request.requestID,
+                                       coordinatorID: request.coordinatorID,
+                                       issuedAt: Date().timeIntervalSince1970)
+        let markerData = try JSONEncoder().encode(marker)
+        let markerURL = directory.appendingPathComponent(cancellationPrefix + request.requestID.uuidString.lowercased(),
+                                                         isDirectory: false)
+        var markerWriteFailure: Error?
+        do { try CurtainPrivateFile.writeAtomically(markerData, to: markerURL) }
+        catch { markerWriteFailure = error }
+        let source = directory.appendingPathComponent(requestPrefix + request.requestID.uuidString.lowercased(),
+                                                      isDirectory: false)
+        let withdrawn = directory.appendingPathComponent(".withdrawn-agent-display-\(UUID().uuidString)",
+                                                         isDirectory: false)
+        guard rename(source.path, withdrawn.path) == 0 else {
+            if errno == ENOENT { return true }
+            if let markerWriteFailure { throw markerWriteFailure }
+            throw CurtainPrivateFile.error(errno, path: source.path)
+        }
+        defer { _ = unlink(withdrawn.path) }
+        guard let data = try CurtainPrivateFile.read(withdrawn, maxBytes: maximumFileBytes),
+              let saved = try? JSONDecoder().decode(AgentDisplayIPCRequest.self, from: data),
+              saved.requestID == request.requestID, saved.coordinatorID == request.coordinatorID else {
+            try? clearCancellation(request.requestID, at: baseDirectory)
+            return false
+        }
+        if markerWriteFailure == nil { try clearCancellation(request.requestID, at: baseDirectory) }
+        return false
+    }
+
+    static func isCancelled(_ requestID: UUID, coordinatorID: String,
+                            at baseDirectory: URL? = nil) throws -> Bool {
+        guard let directory = try CurtainIPCStore.directoryURL(baseDirectory: baseDirectory, create: false) else { return false }
+        let file = directory.appendingPathComponent(cancellationPrefix + requestID.uuidString.lowercased(),
+                                                    isDirectory: false)
+        guard let data = try CurtainPrivateFile.read(file, maxBytes: 1024) else { return false }
+        guard let marker = try? JSONDecoder().decode(CancellationMarker.self, from: data),
+              marker.requestID == requestID, marker.coordinatorID == coordinatorID,
+              marker.issuedAt.isFinite else { return false }
+        return true
+    }
+
+    static func clearCancellation(_ requestID: UUID, at baseDirectory: URL? = nil) throws {
+        guard let directory = try CurtainIPCStore.directoryURL(baseDirectory: baseDirectory, create: false) else { return }
+        let file = directory.appendingPathComponent(cancellationPrefix + requestID.uuidString.lowercased(),
+                                                    isDirectory: false)
+        guard unlink(file.path) == 0 || errno == ENOENT else {
+            throw CurtainPrivateFile.error(errno, path: file.path)
+        }
+    }
+
+    static func send(_ request: AgentDisplayIPCRequest, at baseDirectory: URL? = nil,
+                     timeout: TimeInterval = responseTimeoutSeconds,
+                     cancellationCheck: () throws -> Void = {}) throws -> AgentDisplayIPCResponse {
+        guard timeout.isFinite, timeout > 0, timeout <= responseTimeoutSeconds else {
+            throw CurtainPrivateFile.error(EINVAL, path: "agent display IPC timeout")
+        }
+        try writeRequest(request, at: baseDirectory)
+        let deadline = DispatchTime.now().uptimeNanoseconds &+ UInt64(timeout * 1_000_000_000)
+        while DispatchTime.now().uptimeNanoseconds < deadline {
+            do {
+                try cancellationCheck()
+            } catch {
+                let claimed = (try? withdraw(request, at: baseDirectory)) ?? true
+                let response = waitForResponse(request, at: baseDirectory, grace: 0.5)
+                if response != nil { try? clearCancellation(request.requestID, at: baseDirectory) }
+                throw Interrupted(cancelled: true, requestWasClaimed: claimed, response: response)
+            }
+            if let response = try readResponse(requestID: request.requestID,
+                                               coordinatorID: request.coordinatorID,
+                                               at: baseDirectory) { return response }
+            usleep(50_000)
+        }
+        let claimed = (try? withdraw(request, at: baseDirectory)) ?? true
+        let response = waitForResponse(request, at: baseDirectory, grace: 0.5)
+        if response != nil { try? clearCancellation(request.requestID, at: baseDirectory) }
+        throw Interrupted(cancelled: false, requestWasClaimed: claimed, response: response)
+    }
+
+    private static func waitForResponse(_ request: AgentDisplayIPCRequest,
+                                        at baseDirectory: URL?, grace: TimeInterval) -> AgentDisplayIPCResponse? {
+        let deadline = DispatchTime.now().uptimeNanoseconds &+ UInt64(grace * 1_000_000_000)
+        while DispatchTime.now().uptimeNanoseconds < deadline {
+            if let response = try? readResponse(requestID: request.requestID,
+                                                coordinatorID: request.coordinatorID,
+                                                at: baseDirectory) { return response }
+            usleep(25_000)
+        }
+        return nil
+    }
+}
+
+enum AgentDisplayPlacementArchive {
+    static let maximumFileBytes = AgentDisplayIPCStore.maximumFileBytes
+
+    static func load(from file: URL) throws -> AgentDisplayPlacementState? {
+        guard let data = try CurtainPrivateFile.read(file, maxBytes: maximumFileBytes) else { return nil }
+        return try JSONDecoder().decode(AgentDisplayPlacementState.self, from: data)
+    }
+
+    static func save(_ state: AgentDisplayPlacementState, to file: URL) throws {
+        let directory = file.deletingLastPathComponent()
+        try CurtainPrivateFile.ensurePrivateDirectory(directory)
+        let data = try JSONEncoder().encode(state)
+        guard data.count <= maximumFileBytes else { throw CurtainPrivateFile.error(EFBIG, path: file.path) }
+        try CurtainPrivateFile.writeAtomically(data, to: file)
+    }
+}
+
 // What the window server shows of MacControl.app's curtain panels on the displays in use.
 enum CurtainCoverage: Equatable {
     case unknown

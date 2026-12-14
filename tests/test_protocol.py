@@ -155,7 +155,7 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertEqual(
             {tool["name"] for tool in listed},
             {
-                "mac_status", "mac_diagnostics", "mac_curtain_status", "mac_curtain_enable", "mac_list_apps", "mac_launch_app", "mac_screenshot", "mac_screenshot_markup", "mac_request_screen_recording", "mac_ui_tree", "mac_dialog_inspect", "mac_menu_resolve", "mac_prepare_web_accessibility", "mac_ax_action", "mac_ax_select_text", "mac_find", "mac_wait", "mac_window", "mac_record_start",
+                "mac_status", "mac_diagnostics", "mac_curtain_status", "mac_curtain_enable", "mac_list_apps", "mac_launch_app", "mac_screenshot", "mac_screenshot_markup", "mac_request_screen_recording", "mac_ui_tree", "mac_dialog_inspect", "mac_menu_resolve", "mac_prepare_web_accessibility", "mac_ax_action", "mac_ax_select_text", "mac_find", "mac_wait", "mac_window", "mac_agent_display", "mac_record_start",
                 "mac_record_status", "mac_record_stop", "mac_mouse", "mac_scroll", "mac_type_text", "mac_paste_file", "mac_paste_clipboard", "mac_key",
                 "mac_computer_use",
                 "mac_browser_tabs", "mac_browser_snapshot", "mac_browser_action",
@@ -240,6 +240,36 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertFalse(launch_app["annotations"]["destructiveHint"])
         self.assertFalse(launch_app["annotations"]["openWorldHint"])
         self.assertFalse(launch_app["annotations"]["idempotentHint"])
+        agent_display = listed_by_name["mac_agent_display"]
+        self.assertEqual(agent_display["inputSchema"]["properties"]["action"]["enum"],
+                         ["list", "move", "restore"])
+        self.assertEqual(agent_display["inputSchema"]["properties"]["action"]["description"],
+                         "List restore records, move a window to the agent display, or restore a saved window.")
+        self.assertFalse(agent_display["inputSchema"]["additionalProperties"])
+        self.assertEqual(agent_display["outputSchema"]["required"],
+                         ["action", "enabled", "records", "message"])
+        record_schema = agent_display["outputSchema"]["properties"]["records"]["items"]
+        self.assertEqual(record_schema["required"], [
+            "record_id", "pid", "window_id", "phase", "source_display_id", "original_frame",
+            "agent_display_id", "agent_display_frame", "placed_frame",
+        ])
+        for rectangle_name in ("agent_display_frame", "placed_frame"):
+            rectangle_schema = record_schema["properties"][rectangle_name]
+            self.assertEqual(rectangle_schema["type"], ["object", "null"])
+            self.assertEqual(rectangle_schema["properties"], {
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "width": {"type": "number"},
+                "height": {"type": "number"},
+            })
+            self.assertEqual(rectangle_schema["required"], ["x", "y", "width", "height"])
+            self.assertIs(rectangle_schema["additionalProperties"], False)
+        self.assertIn("record", agent_display["outputSchema"]["properties"])
+        self.assertFalse(agent_display["annotations"]["readOnlyHint"],
+                         "the mixed-action tool must not advertise list as read-only for move/restore")
+        self.assertFalse(agent_display["annotations"]["destructiveHint"])
+        self.assertFalse(agent_display["annotations"]["idempotentHint"])
+        self.assertFalse(agent_display["annotations"]["openWorldHint"])
 
     def test_02_status_reports_permissions_without_requesting_them(self):
         response = self.__class__.initial_status_response

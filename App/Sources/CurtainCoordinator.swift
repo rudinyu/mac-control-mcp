@@ -52,6 +52,7 @@ final class CurtainCoordinator: ObservableObject {
     private var lockedForLocalUse = false
 
     var isActive: Bool { phase == .active }
+    var ipcCoordinatorID: String { coordinatorID }
 
     func setLockOnLocalUse(_ on: Bool) {
         if on && lockScreenFunction == nil {

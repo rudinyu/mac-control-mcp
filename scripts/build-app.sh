@@ -40,6 +40,20 @@ universal() {
   lipo -create "$out/obj/$name-arm64" "$out/obj/$name-x86_64" -output "$out/obj/$name"
 }
 
+# MacControl.app alone owns the private CGVirtualDisplay object. Keep the Objective-C ARC shim out of
+# MacControlHelper so only the menu app can create or release the virtual display lifecycle.
+universal_app() {
+  name=$1; shift
+  sdk=$(xcrun --sdk macosx --show-sdk-path)
+  for arch in arm64 x86_64; do
+    xcrun --sdk macosx clang -fobjc-arc -target "$arch-apple-macos14" -isysroot "$sdk" \
+      -c "$project_dir/App/Sources/AgentDisplayPrivateAPI.m" -o "$out/obj/AgentDisplayPrivateAPI-$arch.o"
+    swiftc -O -parse-as-library -module-cache-path "$cache" -target "$arch-apple-macos14" \
+      "$@" "$out/obj/AgentDisplayPrivateAPI-$arch.o" -o "$out/obj/$name-$arch"
+  done
+  lipo -create "$out/obj/$name-arm64" "$out/obj/$name-x86_64" -output "$out/obj/$name"
+}
+
 version_source=$(sh "$project_dir/scripts/write-version.sh" "$out/obj")
 universal mac-control-mcp "$project_dir"/Sources/MacControl/*.swift "$project_dir"/Sources/Shared/*.swift "$version_source"
 universal mac-exec-mcp "$project_dir"/Sources/MacExec/*.swift "$project_dir"/Sources/Shared/*.swift "$version_source"
@@ -48,7 +62,7 @@ universal mac-control-browser-host "$project_dir"/Sources/BrowserHost/*.swift "$
 (
   set -- "$project_dir"/App/Sources/*.swift
   set -f; IFS=$line_break
-  universal MacControl "$@" $(project_files "$app_sandbox_sources")
+  universal_app MacControl "$@" $(project_files "$app_sandbox_sources")
 )
 
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers" "$app/Contents/Resources/sandbox"

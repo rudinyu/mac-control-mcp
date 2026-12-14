@@ -303,6 +303,7 @@ class BrowserExtensionTests(unittest.TestCase):
             ROOT / "Sources/Shared/BrowserNativeWire.swift",
             ROOT / "Sources/Shared/Cancellation.swift",
             ROOT / "Sources/Shared/CurtainState.swift",
+            ROOT / "Sources/Shared/AgentDisplayPlacement.swift",
             ROOT / "Sources/Shared/JSON.swift",
             ROOT / "tests/browser_content_boolean_fixture.swift",
         ]
