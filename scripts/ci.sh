@@ -76,6 +76,12 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   swiftc -module-cache-path "$cache" -parse-as-library $(project_files "$menu_path_test_sources") \
     -o "$project_dir/.build/menu-path-tests"
 )
+# Exercise the resolver with a local in-memory AppKit menu tree; no AX/TCC or desktop preflight is used.
+(
+  set -f; IFS=$line_break
+  swiftc -module-cache-path "$cache" -parse-as-library $(project_files "$menu_path_appkit_integration_sources") \
+    -o "$project_dir/.build/menu-path-appkit-integration"
+)
 (
   set -f; IFS=$line_break
   swiftc -module-cache-path "$cache" -parse-as-library $(project_files "$menu_path_ax_integration_sources") \
@@ -218,6 +224,7 @@ swiftc -module-cache-path "$cache" -parse-as-library \
 "$project_dir/.build/screenshot-markup-tests"
 "$project_dir/.build/ref-registry-tests"
 "$project_dir/.build/menu-path-tests"
+"$project_dir/.build/menu-path-appkit-integration"
 "$project_dir/.build/window-discovery-tests"
 "$project_dir/.build/skylight-window-capture-tests"
 "$project_dir/.build/capability-diagnostics-tests"
