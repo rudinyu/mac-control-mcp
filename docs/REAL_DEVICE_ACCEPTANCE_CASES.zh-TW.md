@@ -373,14 +373,14 @@
 - **停止／安全條件：**沒有 idle 確認、MCP preflight 不安全或 Launch Services 無法解析唯一暫存 bundle 時立即 skip，並清理已登記／啟動的唯一 fixture；不請求或變更 TCC。若 MCP 在 fixture 啟動後失聯，只在 macOS 回報的 executable path 與 UUID 暫存 fixture 完全相符時才送終止訊號；無法確認時不送訊號並回報清理未驗證。macOS 的 PID path check 與 POSIX signal 之間仍有極短 TOCTOU 競態，沒有可用的原子 PID signal handle。禁止真實 provider API、帳戶、憑證、遠端 endpoint 或第三方 App。
 - **證據欄位：**guard／preflight 結果、是否啟動 fixture、adapter action enum、MacControl dispatch 數、receiver event count、Shift/plain modifier mask match、新圖尺寸、前景／游標變更與 cleanup；不記 screenshot、token、provider call/tool IDs 或 payload。離線 `tests/test_computer_client.py` 本次 124 tests 通過；live adapter-to-AppKit acceptance 因 idle 確認缺失未執行。
 
-### ADAPTER-02：OpenAI／Claude 真實 SDK、模型迴圈與 API 相容性
+### ADAPTER-02：OpenAI／Claude 真實 SDK、MCP session、模型迴圈與 API 相容性
 
-- **狀態：KNOWN ISSUE（同步／async SDK-free OpenAI Responses 與 Anthropic Messages loop core 已實作；真實 SDK/provider/API 相容性未驗證）；本次結果：NOT RUN。**本機離線入口：`python3 -B tests/test_maccontrol_openai_loop.py`、`python3 -B tests/test_maccontrol_anthropic_loop.py`。
+- **狀態：KNOWN ISSUE（同步／async SDK-free OpenAI Responses 與 Anthropic Messages loop core、本機 MCP stdio session manager 已實作；真實 MacControl 子程序、GUI 與 SDK/provider/API 相容性未驗證）；本次結果：NOT RUN。**本機離線入口：`python3 -B tests/test_maccontrol_openai_loop.py`、`python3 -B tests/test_maccontrol_anthropic_loop.py`、`python3 -B tests/test_maccontrol_mcp_session.py`。
 - **環境與前置條件：**離線 contract 測試使用 fake Responses callback 和 fake MCP transport；不安裝 SDK、不設定 API key、不連 provider network、不操作 GUI。真實相容性後續需另有明確授權、provider／SDK 版本矩陣與正式 API 設定。
-- **操作步驟：**離線測試涵蓋 OpenAI 初始 request、截圖／動作／終態續接與 response/call ID 配對，以及 Anthropic 單次／批次續接、assistant/user message mapping 與 tool_use_id/result matching；兩者均測格式錯誤、有界停止、callback／adapter 錯誤及 async cancellation。此測試不把假資料結果視為 live API 相容性；目前不建立 API key、不呼叫遠端模型、不上傳 MacControl 截圖。
-- **通過／失敗判準：**離線 contract 只證明 loop 的本機控制流程；真實 SDK/provider/API 仍記 `NOT RUN`，不得宣稱相容或完成第 19 項。Loop 的 bound stop 必須 `completed=false`、明確指出固定 stop reason，並在動作無法續交模型時零派送。
+- **操作步驟：**離線 loop tests 涵蓋初始 request、截圖／動作／終態續接、ID/result matching、有界停止、callback／adapter 錯誤及 async cancellation。MCP session test 只啟動 repository 內合成 fake stdio subprocess，驗 initialize／initialized handshake、tools/call result 與 isError mapping、序列 request/correlation、錯誤與 oversized frame、timeout／cancellation no-retry／poison、early exit 和 close cleanup（sync／async）。此測試不啟動 `.build` 或真實 MacControl server、不把假資料結果視為 live API 相容性；不建立 API key、不呼叫遠端模型、不上傳截圖、不操作 GUI。
+- **通過／失敗判準：**目前僅離線 loop 與 fake-process local transport contract 為 PASS；真實 MacControl subprocess、GUI、SDK/provider/API 仍記 `NOT RUN`，不得宣稱相容或完成第 19 項。Loop 的 bound stop 必須 `completed=false`、明確指出固定 stop reason，並在動作無法續交模型時零派送。MCP transport 的 timeout／cancellation／protocol error 必須 no-retry 並 fail closed。
 - **停止／安全條件：**不得讀取、顯示、匯出或寫入 credential；不得為測試建立外部 API 費用。
-- **證據欄位：**local test command／result、sync／async、response turn count、computer call count、fixed stop reason；不得保存 prompt、圖片、call ID 或 payload。真實 provider／SDK version 和 API test result 僅在另行明確授權後紀錄。
+- **證據欄位：**local test command／result、sync／async、response turn/call count、固定 stop reason、fake subprocess handshake/call/cleanup counts；不得保存 command、prompt、圖片、tool args/ID、stdout/stderr payload。真實 MacControl server、provider／SDK version 和 API test result 僅在另行明確授權後紀錄。
 
 ## 已知阻礙與重跑規則
 

@@ -277,6 +277,7 @@ python3 -B "$project_dir/tests/test_background_input_fixture.py" --focus-visual-
 python3 -B "$project_dir/tests/test_computer_client.py"
 python3 -B "$project_dir/tests/test_maccontrol_openai_loop.py"
 python3 -B "$project_dir/tests/test_maccontrol_anthropic_loop.py"
+python3 -B "$project_dir/tests/test_maccontrol_mcp_session.py"
 # Adapter live GUI acceptance is opt-in; this deterministic default path checks syntax and skips before launch.
 MACCONTROL_RUN_ADAPTER_GUI= MACCONTROL_ADAPTER_GUI_USER_IDLE= \
   python3 -B "$project_dir/tests/test_computer_client_gui.py"
