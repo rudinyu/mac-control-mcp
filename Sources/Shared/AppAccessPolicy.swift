@@ -125,7 +125,7 @@ private struct AppAccessPolicyJSONScanner {
     }
 }
 
-enum AppAccessPolicyOperation: String {
+enum AppAccessPolicyOperation: String, Equatable {
     case observation
     case backgroundInput
     case foregroundInput
@@ -265,6 +265,37 @@ enum AppAccessPolicyStoreState {
             return policy.allows(bundleIdentifier: bundleIdentifier, operation: operation)
         case .unavailable:
             return false
+        }
+    }
+}
+
+enum AppAccessPolicyEnforcement {
+    static func allows(_ state: AppAccessPolicyStoreState,
+                       bundleIdentifier: String?,
+                       operations: [AppAccessPolicyOperation]) -> Bool {
+        operations.allSatisfy { state.allows(bundleIdentifier: bundleIdentifier, operation: $0) }
+    }
+
+    static func allowsNamedCapture(_ state: AppAccessPolicyStoreState,
+                                   bundleIdentifier: String?,
+                                   isDisplayWide: Bool) -> Bool {
+        if isDisplayWide {
+            if case .legacy = state { return true }
+            return false
+        }
+        return allows(state, bundleIdentifier: bundleIdentifier, operations: [.observation])
+    }
+
+    static func requiredComputerUseOperations(action: String,
+                                              background: Bool) -> [AppAccessPolicyOperation]? {
+        switch action {
+        case "screenshot", "zoom", "wait_region":
+            return [.observation]
+        case "click", "double_click", "triple_click", "right_click", "middle_click",
+             "move", "drag", "scroll", "type", "key":
+            return [.observation, background ? .backgroundInput : .foregroundInput]
+        default:
+            return nil
         }
     }
 }
