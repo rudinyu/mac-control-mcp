@@ -8305,6 +8305,10 @@ private final class MacControlServer: MCPServer {
         if visual { return try visualTypeText(value, args: args) }
         if background {
             let (target, field, foregroundBefore) = try backgroundTarget(args, policyTool: "mac_type_text")
+            guard let requiredPolicyOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                tool: "mac_type_text", background: true, consumesScreenshotBaseline: false) else {
+                throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+            }
             // Up to backgroundUnitsPerEvent UTF-16 units go in one key event, split only between characters.
             var chunks: [String] = [], chunk = ""
             for character in value {
@@ -8337,6 +8341,11 @@ private final class MacControlServer: MCPServer {
                     try cancellation.check()
                     try requireUnlocked()
                     try requireBackgroundFocus(target, field, sent: posted)
+                    // Keep the current named-app grant as close as possible to each indivisible
+                    // Unicode down/up pair. If it changed, stop before beginning another pair.
+                    try requireAppAccessPolicy(AppAccessPolicyStore.load(),
+                                               bundleIdentifier: target.bundleIdentifier,
+                                               operations: requiredPolicyOperations)
                 } catch {
                     throw partialBackgroundFailure(error, eventsPosted: posted)
                 }

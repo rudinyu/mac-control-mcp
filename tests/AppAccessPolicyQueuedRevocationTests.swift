@@ -85,6 +85,47 @@ private enum AppAccessPolicyQueuedRevocationTests {
                 groupedAllowedControl.completedGroups == 3 &&
                 groupedAllowedControl.dispatchCount == 3)
 
+        guard let backgroundTextOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+            tool: "mac_type_text", background: true, consumesScreenshotBaseline: false) else {
+            throw TestFailure.missingNativeInputPolicyMapping
+        }
+        check("background AX text uses the exact backgroundInput-only grant",
+              backgroundTextOperations == [.backgroundInput])
+
+        try AppAccessPolicyStore.save(revokedPolicy, at: root)
+        var deniedTextDownEvents = 0
+        var deniedTextUpEvents = 0
+        let textRefusedBeforeFirstPair = try runGroupedMutation(
+            bundleIdentifier: targetBundleID, operations: backgroundTextOperations,
+            groupCount: 3, at: root, afterDispatchingGroup: { _ in
+                deniedTextDownEvents += 1
+                deniedTextUpEvents += 1
+            })
+        check("revoked text grant before the first key pair has known zero delivery",
+              textRefusedBeforeFirstPair.refusedBeforeGroup == 1 &&
+                textRefusedBeforeFirstPair.completedGroups == 0 &&
+                textRefusedBeforeFirstPair.dispatchCount == 0 &&
+                deniedTextDownEvents == 0 && deniedTextUpEvents == 0)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        var textDownEvents = 0
+        var textUpEvents = 0
+        let textRevokedAfterFirstPair = try runGroupedMutation(
+            bundleIdentifier: targetBundleID, operations: backgroundTextOperations,
+            groupCount: 3, at: root,
+            afterDispatchingGroup: { pairIndex in
+                // Each accepted synthetic pair is indivisible: count its matching key-up
+                // before making a revocation visible to the next boundary.
+                textDownEvents += 1
+                textUpEvents += 1
+                if pairIndex == 1 { try AppAccessPolicyStore.save(revokedPolicy, at: root) }
+            })
+        check("revocation after a complete key pair stops before the next pair",
+              textRevokedAfterFirstPair.refusedBeforeGroup == 2 &&
+                textRevokedAfterFirstPair.completedGroups == 1 &&
+                textRevokedAfterFirstPair.dispatchCount == 1 &&
+                textDownEvents == 1 && textUpEvents == 1)
+
         let allowedControlResult = try runQueuedMutation(
             bundleIdentifier: controlBundleID, operations: mutationOperations, at: root,
             whileRequestQueued: {})
@@ -197,6 +238,7 @@ private enum AppAccessPolicyQueuedRevocationTests {
         case requestWasNotQueued
         case queuedRequestDidNotAcquireLock
         case noEventGroups
+        case missingNativeInputPolicyMapping
     }
 
     private static func check(_ name: String, _ condition: Bool) {
