@@ -309,6 +309,8 @@
 
 **本次 AX 文字選取測試流程增量（0.87.0／build 112）：**將既有 `tests/test_ax_text_selection_gui.py` 加入 CI，執行其離線 UTF-16／焦點解析合約測試；CI 呼叫時明確清空 live GUI opt-in 與 user-idle 兩個環境旗標，因此不會建置、註冊或啟動測試 App。背景 GUI acceptance 仍只有在本機明確設定兩旗標並提供專案 server 時才執行；本次沒有執行 live GUI case，也沒有變更 TCC、權限或 Launch Services。現有 synthetic App fixture 與其 runner 保留原內容。此增量只讓純測試進入支援的 CI 流程，不代表 `mac_ax_select_text` 已完成實機 GUI 驗收。
 
+**本次瀏覽器 snapshot-change workflow 增量（0.89.0／build 114）：**同步與 async `BrowserWorkflowRunner` 新增唯讀 `wait_for_snapshot_change` step。以同一 browser/tab 的第一份完整 DOM control snapshot 為 baseline，只在記憶體比較 role/text/tag/type/disabled/checked；ref 不參與 signature。只有新狀態連續兩次相同才成功，若變化後回到 baseline 則以固定 `state_cycle` 停止；最多觀察 64 次並沿用既有 timeout／25–1000ms polling bounds。截斷、身份不符、snapshot 欄位格式錯誤、transport error、timeout 或取消均 fail closed，不派送 mutation；後續 action 仍重新 snapshot 取得 ref。step result 僅帶固定 state、observed 布林值與 observation_count，timeline 僅記固定 step enum 和 transport outcome，不存文字、ref、hash、URL、tab ID 或 snapshot 本文。schema v1 嚴格接受此 step 的 timeout/poll 欄位。fake-only sync／async 測試涵蓋 ref-independent stable change、state cycle、timeout、invalid snapshot、64 次上限、後續 action fresh ref、timeline/結果隱私與 async cancellation；未操作 GUI、真實 App 或瀏覽器。此切片只完成第 15 項的 snapshot-change wait，不代表第 15／16 項完整驗收。
+
 ## 如何判定可以交付
 
 - MCP 欄位、舊客戶端相容性、視窗幾何、錯誤語意及鎖定競態進入 [既有 CI](../scripts/ci.sh)。無 AX 的背景操作沿用 [AppKit fixture](../tests/BackgroundInputFixture.swift) 和 [桌面驗收入口](../tests/test_background_input_fixture.py)。原生桌面驗收由明確啟用的測試執行，並記錄所用的 macOS、App 版本與顯示器配置。
