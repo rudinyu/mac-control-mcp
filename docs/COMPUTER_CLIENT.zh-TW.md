@@ -2,7 +2,7 @@
 
 `clients/maccontrol_computer.py` 是一個使用 Python 標準函式庫的輸入配接核心。它接收呼叫端已取得的 provider tool call，透過呼叫端注入的同步或非同步 MCP `tools/call` transport 呼叫同一 session 中的 `mac_computer_use`，再把最新的 JPEG 視窗圖整理成該 provider 的 tool result。
 
-Adapter 核心不安裝或匯入 OpenAI／Anthropic SDK、不讀取 API key，也不呼叫外部模型 API。呼叫端負責建立 MCP session、管理模型憑證和 provider 對話。另有可選的 SDK-free OpenAI Responses loop core，使用呼叫端提供的 Responses callback；它不管理 session、憑證或 provider SDK。
+Adapter 核心不安裝或匯入 OpenAI／Anthropic SDK、不讀取 API key，也不呼叫外部模型 API。呼叫端負責建立 MCP session、管理模型憑證和 provider 對話。另有可選的 SDK-free OpenAI Responses 與 Anthropic Messages loop core，使用呼叫端提供的 callback；它們不管理 session、憑證或 provider SDK。
 
 ## 使用方式
 
@@ -61,6 +61,16 @@ Loop 逐一讀取 Responses `output`。只有一個 `computer_call` 時才交給
 預設最多呼叫模型 8 輪、最多處理 8 個 computer call；呼叫端可調低或提高到硬上限 16。若目前回應要求的動作無法在上限內再送回模型，loop 會回傳 `completed=false` 和固定 `stop_reason`，不派送該動作，也不暴露未處理回應或呼叫 ID。完成時則回傳 `completed=true` 與 `final_response`。Provider callback 錯誤、取消、格式錯誤或 adapter 錯誤均不重試；先前已有 computer call 時會作廢 adapter screenshot token，再原樣拋出錯誤。
 
 離線 `tests/test_maccontrol_openai_loop.py` 使用 fake Responses callback 和 fake MCP transport，涵蓋同步／非同步初始 request、截圖到動作再到最終回應、續接與 call ID 配對、格式錯誤、多個／不支援呼叫、有界停止、callback 失敗、adapter 失敗與取消。測試不匯入 provider SDK、不連 API／網路、不操作 GUI。真實 SDK、provider API 相容性及實機驗收仍為 **NOT RUN／KNOWN ISSUE**。
+
+## 有界 Anthropic Messages loop core
+
+`clients/maccontrol_anthropic_loop.py` 提供同步 `run_anthropic_messages_loop(...)` 和 async `run_anthropic_messages_loop_async(...)`。呼叫端注入自己的 `create_message(request_mapping)` callback、已設定的 Anthropic adapter 和初始 Messages request；核心不安裝或匯入 Anthropic SDK、不建立 MCP session、不讀取 API key，也不呼叫外部 API。
+
+只有 `stop_reason="tool_use"` 且所有 tool-use block 都是 `toolset_name="computer"` 時才會呼叫 adapter。所有 ID 必須非空，且在整個 loop 中不重複；`server_tool_use`、其他 toolset 的 `tool_use`、錯誤 stop reason 或格式不符都在該回應的任何電腦動作派送前停止。Adapter 回傳的結果須逐一依序匹配 `tool_use_id`、`type="tool_result"` 與 `toolset_name="computer"`。續接會保留其他 request options，依序把 assistant 的 `content` 和包含所有 matched tool result 的 user message 附加至新 `messages`；初始 request 和訊息清單不會由 loop 修改。
+
+預設最多 8 個模型回合、16 個 computer blocks；硬上限分別為 16 與 32。若目前批次超過剩餘 block 上限，或沒有可將結果送回模型的回合，整批都不派送，回傳 `completed=false` 及固定 `stop_reason`，不暴露未處理的 tool ID／payload。其他 provider stop reason 會結束 loop 並回傳 `completed=true` 與 `final_response`；這只表示 loop 收到正常 stop，不代表任務效果已驗證。Callback／adapter 錯誤和 async cancellation 不重試；若前面已有 computer blocks，會作廢 screenshot token 並原樣拋出。
+
+離線 `tests/test_maccontrol_anthropic_loop.py` 使用 fake Messages callback 和 fake MCP transport，涵蓋同步／非同步批次續接、ID/type/toolset 配對、格式錯誤、混合工具、跨回合 ID 重複、有界停止、callback／adapter 失敗及取消。測試不匯入 provider SDK、不連 API／網路、不操作 GUI。真實 SDK、API 相容性與實機驗收仍為 **NOT RUN／KNOWN ISSUE**。
 
 如果其他程式碼透過同一 MCP session 呼叫 `mac_computer_use`，先呼叫 `adapter.invalidate()`。若 MCP transport timeout、回應無法驗證或 session 狀態不明，adapter 會丟棄本機 token；先取得新截圖、檢查畫面，再交下一個視覺輸入。它不會自動重試。`invalidate()` 只作廢截圖 token，不會解除已固定的 PID／window ID／bundle ID；要換 App 或視窗，請建立新的 adapter instance。
 

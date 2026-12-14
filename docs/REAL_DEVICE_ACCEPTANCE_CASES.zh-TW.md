@@ -375,9 +375,9 @@
 
 ### ADAPTER-02：OpenAI／Claude 真實 SDK、模型迴圈與 API 相容性
 
-- **狀態：KNOWN ISSUE（同步／async SDK-free OpenAI Responses loop core 已實作；真實 SDK/provider/API 相容性未驗證）；本次結果：NOT RUN。**本機離線入口：`python3 -B tests/test_maccontrol_openai_loop.py`。
+- **狀態：KNOWN ISSUE（同步／async SDK-free OpenAI Responses 與 Anthropic Messages loop core 已實作；真實 SDK/provider/API 相容性未驗證）；本次結果：NOT RUN。**本機離線入口：`python3 -B tests/test_maccontrol_openai_loop.py`、`python3 -B tests/test_maccontrol_anthropic_loop.py`。
 - **環境與前置條件：**離線 contract 測試使用 fake Responses callback 和 fake MCP transport；不安裝 SDK、不設定 API key、不連 provider network、不操作 GUI。真實相容性後續需另有明確授權、provider／SDK 版本矩陣與正式 API 設定。
-- **操作步驟：**離線測試涵蓋初始 request、截圖／動作／終態 response 續接、`previous_response_id` 與 `call_id` 配對、格式錯誤、多個或不支援 tool call、有界停止、provider callback 錯誤、adapter 錯誤和 async cancellation。此測試不把假資料結果視為 live API 相容性；目前不建立 API key、不呼叫遠端模型、不上傳 MacControl 截圖。
+- **操作步驟：**離線測試涵蓋 OpenAI 初始 request、截圖／動作／終態續接與 response/call ID 配對，以及 Anthropic 單次／批次續接、assistant/user message mapping 與 tool_use_id/result matching；兩者均測格式錯誤、有界停止、callback／adapter 錯誤及 async cancellation。此測試不把假資料結果視為 live API 相容性；目前不建立 API key、不呼叫遠端模型、不上傳 MacControl 截圖。
 - **通過／失敗判準：**離線 contract 只證明 loop 的本機控制流程；真實 SDK/provider/API 仍記 `NOT RUN`，不得宣稱相容或完成第 19 項。Loop 的 bound stop 必須 `completed=false`、明確指出固定 stop reason，並在動作無法續交模型時零派送。
 - **停止／安全條件：**不得讀取、顯示、匯出或寫入 credential；不得為測試建立外部 API 費用。
 - **證據欄位：**local test command／result、sync／async、response turn count、computer call count、fixed stop reason；不得保存 prompt、圖片、call ID 或 payload。真實 provider／SDK version 和 API test result 僅在另行明確授權後紀錄。
