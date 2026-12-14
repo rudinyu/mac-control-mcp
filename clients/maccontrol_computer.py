@@ -1698,8 +1698,6 @@ class AnthropicComputerAdapter(_MacControlComputerAdapter):
         if name in {"left_click", "right_click", "middle_click", "double_click", "triple_click"}:
             _reject_extra_keys(raw, {"coordinate", "text"}, name)
             modifiers = _parse_anthropic_mouse_modifiers(raw.get("text"), name)
-            if name == "right_click" and modifiers:
-                raise UnsupportedActionError("Anthropic right_click does not support modifier keys.")
             x, y = _point(raw.get("coordinate"))
             self._check_point(x, y)
             action = {
