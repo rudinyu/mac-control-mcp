@@ -76,6 +76,7 @@ private struct SectionTitle: View {
 struct SetupView: View {
     @ObservedObject var model: SetupModel
     @State private var confirmHostExec = false
+    @State private var confirmManagedAppAccess = false
     @State private var clientToDisconnect: Client?
     @State private var confirmRemove = false
     @State private var showPermissions = true
@@ -110,6 +111,10 @@ struct SetupView: View {
                         .buttonStyle(.plain)
                         .accessibilityHint(showPermissions ? "Hides the permission steps" : "Shows the permission steps")
                         if showPermissions { GroupBox { permissions.padding(6) } }
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        SectionTitle(text: "App access")
+                        GroupBox { appAccessPolicy.padding(6) }
                     }
                     VStack(alignment: .leading, spacing: 8) {
                         SectionTitle(text: "Sandbox settings")
@@ -171,6 +176,14 @@ struct SetupView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("host_exec runs commands directly on this Mac with all of your permissions. It can read and change any of your files. Only allow it if you need macOS programs, and read every command in the approval prompt before allowing it.")
+        }
+        .alert("Enable Managed App Access?", isPresented: $confirmManagedAppAccess) {
+            Button("Enable Managed Policy", role: .destructive) {
+                model.enableManagedAppAccessPolicyAfterConfirmation()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Managed mode stays active after you enable it here. You can edit grants, but this window has no switch back to legacy. Unlisted apps fail closed, and all grants start denied until you select them.")
         }
     }
 
@@ -513,5 +526,121 @@ struct SetupView: View {
                 .font(.caption).foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var appAccessPolicy: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(appAccessPolicyModeTitle).font(.headline)
+                    Text(appAccessPolicyModeDetail)
+                        .font(.callout).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer()
+                Button("Refresh Apps") { model.refreshAppAccessPolicyApps() }
+                    .help("Lists currently running regular apps. Configured bundle IDs remain listed when their app is not running.")
+            }
+
+            if case .legacy = model.appAccessPolicyState {
+                Button("Enable Managed Policy…") { confirmManagedAppAccess = true }
+                    .controlSize(.small)
+            }
+
+            if case .unavailable = model.appAccessPolicyState {
+                Label("Policy unavailable; policy-controlled actions fail closed.", systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout).foregroundStyle(.red)
+            }
+
+            if !model.appAccessPolicyEntries.isEmpty {
+                appAccessGrantHeaders
+                ForEach(model.appAccessPolicyEntries) { entry in
+                    appAccessGrantRow(entry)
+                    if entry.id != model.appAccessPolicyEntries.last?.id { Divider() }
+                }
+            } else {
+                Text("No apps listed yet. Refresh Apps to list regular apps that are running.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+
+            if let error = model.appAccessPolicySaveError {
+                Text(error).font(.callout).foregroundStyle(.red)
+                    .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var appAccessPolicyModeTitle: String {
+        switch model.appAccessPolicyState {
+        case .legacy: String(localized: "Legacy mode")
+        case .managed: String(localized: "Managed mode")
+        case .unavailable: String(localized: "Policy unavailable")
+        }
+    }
+
+    private var appAccessPolicyModeDetail: String {
+        switch model.appAccessPolicyState {
+        case .legacy:
+            String(localized: "Existing access behavior is preserved. Per-app grants are inactive until you explicitly enable managed mode.")
+        case .managed:
+            String(localized: "Managed mode stays active. You can edit grants here, but this window has no switch back to legacy. Apps without selected grants are denied.")
+        case .unavailable:
+            String(localized: "The policy could not be safely loaded. Policy-controlled actions are denied.")
+        }
+    }
+
+    private var isManagedAppAccessPolicy: Bool {
+        if case .managed = model.appAccessPolicyState { return true }
+        return false
+    }
+
+    private var appAccessGrantHeaders: some View {
+        HStack(spacing: 8) {
+            Text("App / bundle ID").frame(maxWidth: .infinity, alignment: .leading)
+            Text("Observe").frame(width: 108, alignment: .leading)
+            Text("Background").frame(width: 122, alignment: .leading)
+            Text("Foreground").frame(width: 122, alignment: .leading)
+        }
+        .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+    }
+
+    private func appAccessGrantRow(_ entry: AppAccessPolicyAppEntry) -> some View {
+        HStack(alignment: .center, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Text(entry.displayName).font(.callout)
+                    if !entry.isRunning {
+                        Text("Not running").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Text(entry.bundleIdentifier)
+                    .font(.system(.caption2, design: .monospaced)).foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            appAccessGrantToggle("Observe", operation: .observation,
+                                 isAllowed: entry.grants.observation, entry: entry)
+            appAccessGrantToggle("Background", operation: .backgroundInput,
+                                 isAllowed: entry.grants.backgroundInput, entry: entry)
+            appAccessGrantToggle("Foreground", operation: .foregroundInput,
+                                 isAllowed: entry.grants.foregroundInput, entry: entry)
+        }
+        .padding(.vertical, 3)
+    }
+
+    private func appAccessGrantToggle(_ title: LocalizedStringKey,
+                                      operation: AppAccessPolicyOperation,
+                                      isAllowed: Bool,
+                                      entry: AppAccessPolicyAppEntry) -> some View {
+        Toggle(title, isOn: Binding(
+            get: { isAllowed },
+            set: { model.setAppAccessGrant(operation, for: entry.bundleIdentifier, allowed: $0) }
+        ))
+        .toggleStyle(.checkbox)
+        .controlSize(.small)
+        .frame(width: operation == .observation ? 108 : 122, alignment: .leading)
+        .disabled(!isManagedAppAccessPolicy)
+        .help("Changes this grant for \(entry.bundleIdentifier).")
     }
 }

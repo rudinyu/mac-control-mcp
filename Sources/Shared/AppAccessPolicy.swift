@@ -314,6 +314,97 @@ enum AppAccessPolicyStoreState {
     }
 }
 
+struct AppAccessPolicyRunningApp: Equatable {
+    let displayName: String
+    let bundleIdentifier: String
+}
+
+struct AppAccessPolicyAppEntry: Equatable, Identifiable {
+    let displayName: String
+    let bundleIdentifier: String
+    let isRunning: Bool
+    let grants: AppAccessPolicyGrants
+
+    var id: String { bundleIdentifier }
+}
+
+/// Pure editing helpers shared by the local setup UI and offline tests. Bundle identifiers are
+/// the only merge key; a configured app remains visible after it exits.
+enum AppAccessPolicyEditor {
+    private static let deniedGrants = AppAccessPolicyGrants(
+        observation: false, backgroundInput: false, foregroundInput: false)
+
+    static func entries(runningApps: [AppAccessPolicyRunningApp],
+                        policy: AppAccessPolicy?) -> [AppAccessPolicyAppEntry] {
+        var namesByBundleIdentifier: [String: String] = [:]
+        for app in runningApps.sorted(by: {
+            let lhs = $0.bundleIdentifier.lowercased()
+            let rhs = $1.bundleIdentifier.lowercased()
+            if lhs != rhs { return lhs < rhs }
+            return $0.displayName < $1.displayName
+        }) {
+            guard AppAccessPolicy.isValidBundleIdentifier(app.bundleIdentifier) else { continue }
+            let bundleIdentifier = app.bundleIdentifier.lowercased()
+            let displayName = app.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if namesByBundleIdentifier[bundleIdentifier] == nil ||
+                displayName < (namesByBundleIdentifier[bundleIdentifier] ?? "") {
+                namesByBundleIdentifier[bundleIdentifier] = displayName.isEmpty ? bundleIdentifier : displayName
+            }
+        }
+
+        for bundleIdentifier in policy?.grantsByBundleIdentifier.keys.sorted() ?? [] {
+            namesByBundleIdentifier[bundleIdentifier] = namesByBundleIdentifier[bundleIdentifier] ?? bundleIdentifier
+        }
+
+        return namesByBundleIdentifier.keys.sorted().map { bundleIdentifier in
+            AppAccessPolicyAppEntry(
+                displayName: namesByBundleIdentifier[bundleIdentifier] ?? bundleIdentifier,
+                bundleIdentifier: bundleIdentifier,
+                isRunning: runningApps.contains {
+                    $0.bundleIdentifier.lowercased() == bundleIdentifier &&
+                        AppAccessPolicy.isValidBundleIdentifier($0.bundleIdentifier)
+                },
+                grants: policy?.grantsByBundleIdentifier[bundleIdentifier] ?? deniedGrants
+            )
+        }
+    }
+
+    static func updating(policy: AppAccessPolicy,
+                         bundleIdentifier: String,
+                         operation: AppAccessPolicyOperation,
+                         allowed: Bool) throws -> AppAccessPolicy {
+        guard AppAccessPolicy.isValidBundleIdentifier(bundleIdentifier) else {
+            throw CurtainPrivateFile.error(EINVAL, path: "app access policy bundle identifier")
+        }
+        let canonicalIdentifier = bundleIdentifier.lowercased()
+        var grantsByBundleIdentifier = policy.grantsByBundleIdentifier
+        var grants = grantsByBundleIdentifier[canonicalIdentifier] ?? deniedGrants
+        switch operation {
+        case .observation:
+            grants = AppAccessPolicyGrants(observation: allowed,
+                                           backgroundInput: grants.backgroundInput,
+                                           foregroundInput: grants.foregroundInput)
+        case .backgroundInput:
+            grants = AppAccessPolicyGrants(observation: grants.observation,
+                                           backgroundInput: allowed,
+                                           foregroundInput: grants.foregroundInput)
+        case .foregroundInput:
+            grants = AppAccessPolicyGrants(observation: grants.observation,
+                                           backgroundInput: grants.backgroundInput,
+                                           foregroundInput: allowed)
+        }
+        grantsByBundleIdentifier[canonicalIdentifier] = grants
+        return try AppAccessPolicy(grantsByBundleIdentifier: grantsByBundleIdentifier)
+    }
+
+    /// Returns a deny-all managed policy only for an explicit confirmation from legacy mode.
+    static func managedPolicyAfterLegacyConfirmation(state: AppAccessPolicyStoreState,
+                                                     confirmed: Bool) -> AppAccessPolicy? {
+        guard confirmed, case .legacy = state else { return nil }
+        return try? AppAccessPolicy(grantsByBundleIdentifier: [:])
+    }
+}
+
 /// A fail-closed result from resolving the one live application instance expected for a browser.
 /// Managed browser access requires `.identified` with the exact bundle ID and a live process.
 enum BrowserProcessIdentityResolution: Equatable {
