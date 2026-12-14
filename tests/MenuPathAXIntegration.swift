@@ -653,7 +653,8 @@ private struct MenuPathAXIntegration {
             exit(2)
         }
         let application = NSApplication.shared
-        guard application.setActivationPolicy(.accessory) else {
+        guard application.activationPolicy() == .accessory ||
+              application.setActivationPolicy(.accessory) else {
             fputs("Could not register the accessory AppKit fixture.\n", stderr)
             exit(2)
         }
