@@ -582,7 +582,8 @@ private struct ComputerUseRegionSample {
 }
 
 private struct ComputerUseRegionFinalization {
-    let screenshotID: String
+    let screenshotID: String?
+    let estimatedImageBytes: Int?
     let frame: ComputerUseScreen.Frame
     let response: [String: Any]
 }
@@ -884,10 +885,10 @@ private final class MacControlServer: MCPServer {
     let name = "mac-control"
     private let occlusionKeepAliveOwnerID = UUID()
     private var occlusionKeepAliveWasUsed = false
-    let instructions = "Use mac_status first. If Accessibility has no usable tree for a named app while OS Accessibility permission is granted, use mac_computer_use with action=screenshot; optionally set include_accessibility=true for a bounded AX tree paired only when process, window ID, and position match. If AX succeeds without pixels, the result has no screenshot_id. Inspect the image, then perform one action with its screenshot_id; every action returns a fresh image and one-use ID. Default background:true preserves the real foreground app and pointer. Use background:false only when deliberately choosing visible desktop input on the screenshot call, and repeat that mode with every action. Typing and keys require a visual click in that same window and are refused during Secure Event Input or for protected authentication apps. AX-less visual input does not inspect control password roles; a third-party secure field may be unidentifiable if it does not enable Secure Event Input. For other named-app work, use mac_find or mac_ui_tree without activating it, then mac_ax_action with the same app and background:true. To select exact text or place a caret in an already focused native text field, use mac_ax_select_text with its current ref and the exact expected full field text; it never changes field contents or focus. If a Chromium/Electron app has a sparse Accessibility tree, call mac_prepare_web_accessibility for that named app, then inspect its returned tree. If Accessibility cannot find or operate a visible control through the legacy path, call mac_screenshot or mac_screenshot_markup with app and background:true, inspect the returned image, and use its screenshot_id with mac_mouse background:true, method=mouse, at the visible control's image coordinates. mac_mouse method=sky_click is an explicit experimental SkyLight route for a left click or double-click in that exact visible background window; it requires its exact fresh screenshot_id, app, and background:true. mac_computer_use action=click or action=double_click may separately set method=sky_click to use that tool’s exact one-use screenshot_id and process/window identity without AX point lookup; it requires background:true and leaves the physical cursor in place. The two tools’ screenshot IDs are not interchangeable. This route refuses protected authentication processes, active Secure Event Input, changed foreground, and unavailable SkyLight SPI. It does no per-control AX lookup, so third-party password fields may be unidentifiable if they do not enable Secure Event Input. Capture and inspect a fresh background screenshot after the click before typing. Then use mac_key or mac_type_text with background:true, the same app, and that fresh screenshot_id. key_method=auto keeps existing AX/process routing. Explicit key_method=sky_key uses a temporary target-only key-window state and ordinary process-targeted key events for a non-secure text field or focused AXGroup in the captured window. For an AXGroup or AX-less custom editor with only a proven sole window, it uses the existing window-numbered process route and reports key_method=windowed unless the AX window positively confirms key focus. It is limited to editing keys and does not support menu shortcuts. Secure Event Input must be off. The real foreground app must be known and unchanged from the screenshot. SkyLight input requires runtime SPI support and macOS event-post authorization and may be unavailable. Posting is not receipt confirmation; each visual screenshot authorizes only one input attempt. Default visual keyboard input and key_method=windowed consume the screenshot on the first key post; sky_key consumes it when the target-only focus attempt begins. Never use a display screenshot ID or reuse an older ID. SkyLight keyboard results have verified=false; inspect the app before another effect and do not blindly repeat Enter, Return, or a call whose retry is \"check\", since it may have happened. Protected authentication UI, hidden/minimized windows, and stale scope are refused. The AX-less visual route cannot confirm a per-control password role; inspect the target type before sending sensitive keys. Default display screenshots use display coordinates. Never use a window screenshot's coordinates as desktop coordinates. A failed call also returns JSON with code, delivered, and retry; follow retry, and check the app before repeating an action whose retry is \"check\", since it may have happened. A mac_ax_action result says whether it was verified; when verified is false, read the app before relying on the result. Ask the user before irreversible actions."
+    let instructions = "Use mac_status first. If Accessibility has no usable tree for a named app while OS Accessibility permission is granted, use mac_computer_use with action=screenshot; optionally set include_accessibility=true for a bounded AX tree paired only when process, window ID, and position match. If AX succeeds without pixels, the result has no screenshot_id. Inspect the image, then perform one action with that screenshot's unexpired screenshot_id; every action returns a fresh image and one-use ID. Up to six background-window observations can remain available independently for 60 seconds within a bounded image-memory budget; another window's screenshot does not invalidate them. A foreground capture or existing global safety invalidation clears them. Default background:true preserves the real foreground app and pointer. Use background:false only when deliberately choosing visible desktop input on the screenshot call, and repeat that mode with every action. Typing and keys require a visual click in that same window and are refused during Secure Event Input or for protected authentication apps. AX-less visual input does not inspect control password roles; a third-party secure field may be unidentifiable if it does not enable Secure Event Input. For other named-app work, use mac_find or mac_ui_tree without activating it, then mac_ax_action with the same app and background:true. To select exact text or place a caret in an already focused native text field, use mac_ax_select_text with its current ref and the exact expected full field text; it never changes field contents or focus. If a Chromium/Electron app has a sparse Accessibility tree, call mac_prepare_web_accessibility for that named app, then inspect its returned tree. If Accessibility cannot find or operate a visible control through the legacy path, call mac_screenshot or mac_screenshot_markup with app and background:true, inspect the returned image, and use its screenshot_id with mac_mouse background:true, method=mouse, at the visible control's image coordinates. mac_mouse method=sky_click is an explicit experimental SkyLight route for a left click or double-click in that exact visible background window; it requires its exact fresh screenshot_id, app, and background:true. mac_computer_use action=click or action=double_click may separately set method=sky_click to use that tool’s exact one-use screenshot_id and process/window identity without AX point lookup; it requires background:true and leaves the physical cursor in place. The two tools’ screenshot IDs are not interchangeable. This route refuses protected authentication processes, active Secure Event Input, changed foreground, and unavailable SkyLight SPI. It does no per-control AX lookup, so third-party password fields may be unidentifiable if they do not enable Secure Event Input. Capture and inspect a fresh background screenshot after the click before typing. Then use mac_key or mac_type_text with background:true, the same app, and that fresh screenshot_id. key_method=auto keeps existing AX/process routing. Explicit key_method=sky_key uses a temporary target-only key-window state and ordinary process-targeted key events for a non-secure text field or focused AXGroup in the captured window. For an AXGroup or AX-less custom editor with only a proven sole window, it uses the existing window-numbered process route and reports key_method=windowed unless the AX window positively confirms key focus. It is limited to editing keys and does not support menu shortcuts. Secure Event Input must be off. The real foreground app must be known and unchanged from the screenshot. SkyLight input requires runtime SPI support and macOS event-post authorization and may be unavailable. Posting is not receipt confirmation; each visual screenshot authorizes only one input attempt. Default visual keyboard input and key_method=windowed consume the screenshot on the first key post; sky_key consumes it when the target-only focus attempt begins. Never use a display screenshot ID or reuse an older ID. SkyLight keyboard results have verified=false; inspect the app before another effect and do not blindly repeat Enter, Return, or a call whose retry is \"check\", since it may have happened. Protected authentication UI, hidden/minimized windows, and stale scope are refused. The AX-less visual route cannot confirm a per-control password role; inspect the target type before sending sensitive keys. Default display screenshots use display coordinates. Never use a window screenshot's coordinates as desktop coordinates. A failed call also returns JSON with code, delivered, and retry; follow retry, and check the app before repeating an action whose retry is \"check\", since it may have happened. A mac_ax_action result says whether it was verified; when verified is false, read the app before relying on the result. Ask the user before irreversible actions."
 
     private var lastCapture: CaptureSize?
-    private var computerUseSession: ComputerUseSession?
+    private var computerUseSessions = ComputerUseSessionRegistry<ComputerUseSession>()
     private var userHandoffObservationHistory = UserHandoffObservationHistory()
     private lazy var lastCurtainPhase = curtainCheck().phase
     private var recordings: [String: Recording] = [:]
@@ -1771,15 +1772,15 @@ private final class MacControlServer: MCPServer {
             ],
             [
                 "name": "mac_computer_use",
-                "description": "Capture window. Input consumes latest one-use screenshot_id and returns a new image. wait_region may match expected_text or report local Vision/pixel diffs; it returns no OCR text or pixel data. background:true preserves foreground/cursor; background:false sends visible input and must match each action. full_resolution uses native pixels. sky_click (click/double_click only) targets this token's window via SkyLight without AX hit-testing or cursor movement; requires background:true; its IDs are separate from mac_mouse. Auth apps and Secure Event Input are blocked; password fields may be unidentified. Requires Screen Recording, unlocked session and Screen Curtain off; input needs Accessibility/event access. Posting is unverified; inspect before retry.",
+                "description": "Capture a window. Up to 6 background one-use screenshot_id tokens last 60 seconds (384 MiB estimated image memory). Another window's screenshot leaves them valid; a new capture replaces the same window's token. A background input consumes its token and invalidates tokens for that PID/process start; unrelated processes remain. Foreground input and global safety invalidations clear all. Actions return a fresh token; posting is unverified, so inspect before retry. wait_region uses local Vision and pixel checks; it returns no OCR text or pixel data. background:true preserves foreground/cursor; background:false clears sessions. full_resolution uses native pixels. sky_click targets the captured window without AX hit-testing or moving the cursor; its IDs are separate from mac_mouse.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
                         "app": appProperty("Required; this same running app and exact PID/process/window are required for every action."),
                         "pid": ["type": "integer", "minimum": 1, "maximum": Int32.max,
                                 "description": "Optional exact running process ID from mac_list_apps or a prior result. It must match app."],
-                        "action": ["type": "string", "enum": computerUseActions, "description": "Capture a screenshot, return a read-only zoom crop, wait for stable pixels, or perform one input action against the immediately preceding screenshot_id."],
-                        "screenshot_id": ["type": "string", "description": "Required for every action except screenshot. Use the fresh one-use ID returned by the previous mac_computer_use call."],
+                        "action": ["type": "string", "enum": computerUseActions, "description": "Capture a screenshot, return a read-only zoom crop, wait for stable pixels, or perform one input action against its matching unexpired screenshot_id."],
+                        "screenshot_id": ["type": "string", "description": "Required for every action except screenshot. Use the unexpired, unconsumed ID returned with that exact screenshot; observing a different background window does not revoke it."],
                         "method": ["type": "string", "enum": ["sky_click"], "description": "Optional explicit SkyLight route for action=click or action=double_click only. Requires background:true and the exact fresh mac_computer_use screenshot_id. Targets the exact captured PID/window without AX point lookup or moving the physical cursor. It is not interchangeable with mac_mouse method=sky_click. Protected authentication processes, active Secure Event Input, stale identity, or unavailable runtime SPI are refused. No per-control AX lookup is done, so third-party password fields may be unidentifiable if they do not enable Secure Event Input. A click that activates Secure Event Input may be reported as unknown after posting."],
                         "x": ["type": "number", "description": "Image pixel coordinate from the top-left of the returned screenshot. Required for mouse and scroll actions."],
                         "y": ["type": "number", "description": "Image pixel coordinate from the top-left of the returned screenshot. Required for mouse and scroll actions."],
@@ -1919,7 +1920,7 @@ private final class MacControlServer: MCPServer {
 
     private func invalidateUserHandoffObservations() {
         lastCapture = nil
-        computerUseSession = nil
+        computerUseSessions.removeAll()
         refs.invalidateAllForUserHandoff()
     }
 
@@ -2013,21 +2014,23 @@ private final class MacControlServer: MCPServer {
            inputTools.contains(name) || name == "mac_screenshot_markup"
             || (name == "mac_window" && args["action"] as? String != "list")
             || mutatingMenuOperation {
-            computerUseSession = nil
+            computerUseSessions.removeAll()
             releaseComputerUseOcclusionKeepAlive()
         }
         if name == "mac_computer_use", args["action"] as? String == "screenshot" {
-            computerUseSession = nil
+            // Background screenshots are independent observations. A visible-desktop capture can
+            // activate or change the foreground target, so it still invalidates every old token.
+            if args["background"] as? Bool == false { computerUseSessions.removeAll() }
         }
         if name == "mac_agent_display", ["move", "restore"].contains(args["action"] as? String ?? "") {
             lastCapture = nil
-            computerUseSession = nil
+            computerUseSessions.removeAll()
         }
         let curtainState = curtainCheck()
         let curtainPhase = curtainState.phase
         if curtainPhase != lastCurtainPhase {
             lastCapture = nil
-            computerUseSession = nil
+            computerUseSessions.removeAll()
             releaseComputerUseOcclusionKeepAlive()
             lastCurtainPhase = curtainPhase
         }
@@ -2273,7 +2276,7 @@ private final class MacControlServer: MCPServer {
             parkedAgentDisplayRecordIDs.insert(record.recordID)
             parkedAgentDisplayLock.unlock()
             lastCapture = nil
-            computerUseSession = nil
+            computerUseSessions.removeAll()
             return ["action": "move", "enabled": true, "records": [],
                     "record": agentDisplayRecordSummary(parked),
                     "message": "The exact AX window was moved without resizing and its new position was verified. Capture a fresh screenshot before any next action; the old screenshot IDs are invalid."]
@@ -2361,7 +2364,7 @@ private final class MacControlServer: MCPServer {
             parkedAgentDisplayRecordIDs.remove(recordID)
             parkedAgentDisplayLock.unlock()
             lastCapture = nil
-            computerUseSession = nil
+            computerUseSessions.removeAll()
             return
         } catch {
             if let failure = error as? ToolFailure, failure.kind == .outcomeUnknown {
@@ -2857,35 +2860,36 @@ private final class MacControlServer: MCPServer {
         guard let screenshotID = args["screenshot_id"] as? String, !screenshotID.isEmpty else {
             throw ToolFailure("Call mac_computer_use with action=screenshot first and pass its fresh screenshot_id; no input was sent.", .staleScreenshot)
         }
-        guard let session = computerUseSession, session.screenshotID == screenshotID else {
+        guard let session = computerUseSessions.lookup(screenshotID,
+                                                       now: ProcessInfo.processInfo.systemUptime) else {
             throw ToolFailure("screenshot_id is missing, stale, already consumed, or from another tool. Capture the exact app again with mac_computer_use action=screenshot; no input was sent.", .staleScreenshot)
         }
         let surface = session.frame.surface
         guard session.appQuery.caseInsensitiveCompare(appQuery) == .orderedSame else {
-            computerUseSession = nil
+            computerUseSessions.remove(screenshotID)
             throw ToolFailure("app must name the same app used for this screenshot; the captured process/window token was invalidated and no input was sent.", .staleScreenshot)
         }
         guard requestedPID == nil || requestedPID == surface.pid else {
-            computerUseSession = nil
+            computerUseSessions.remove(screenshotID)
             throw ToolFailure("pid must match the exact process pinned by screenshot_id; the token was invalidated and no input was sent.", .staleScreenshot)
         }
         let target: NSRunningApplication
         do {
             target = try computerUseTargetApp(appQuery, pid: surface.pid)
         } catch {
-            computerUseSession = nil
+            computerUseSessions.remove(screenshotID)
             throw error
         }
         guard target.processIdentifier == surface.pid,
               let liveStart = processStartTime(target.processIdentifier),
               liveStart.tv_sec == surface.processStart.tv_sec,
               liveStart.tv_usec == surface.processStart.tv_usec else {
-            computerUseSession = nil
+            computerUseSessions.remove(screenshotID)
             throw ToolFailure("The named app no longer resolves to the exact PID and process start captured by screenshot_id; capture it again before input.", .staleScreenshot)
         }
         guard background == surface.background, fullResolution == surface.fullResolution,
               requestedWindowID == nil || requestedWindowID == surface.windowID else {
-            computerUseSession = nil
+            computerUseSessions.remove(screenshotID)
             throw ToolFailure("background, full_resolution, or window_id conflicts with the screenshot token. Capture again using the intended exact window and mode; no input was sent.", .staleScreenshot)
         }
 
@@ -2909,7 +2913,7 @@ private final class MacControlServer: MCPServer {
                 throw ToolFailure("region exceeds the bounded pixel comparison size.")
             }
             // The one-use token is consumed before the first safety check or pixel observation.
-            computerUseSession = nil
+            computerUseSessions.remove(screenshotID)
             return try computerUseWaitRegion(appQuery: appQuery, target: target,
                                              session: session, context: regionWaitContext)
         }
@@ -2917,7 +2921,7 @@ private final class MacControlServer: MCPServer {
             let region = try computerUseZoomRegion(args["region"], frame: session.frame)
             // Unlike input actions, zoom consumes the token before recapture starts. A failed or
             // cancelled read cannot leave the prior screenshot available for later input.
-            computerUseSession = nil
+            computerUseSessions.remove(screenshotID)
             return try computerUseZoom(region: region, appQuery: appQuery,
                                        target: target, session: session)
         }
@@ -3032,7 +3036,7 @@ private final class MacControlServer: MCPServer {
             throw ToolFailure("keep_alive_when_occluded requires background:true.")
         }
         if !keepAliveWhenOccluded { releaseComputerUseOcclusionKeepAlive() }
-        computerUseSession = nil
+        if !background { computerUseSessions.removeAll() }
         try requireUnlocked()
         try requireCurtainOff("mac_computer_use screenshots")
         let appAccessPolicy = AppAccessPolicyStore.load()
@@ -3092,7 +3096,8 @@ private final class MacControlServer: MCPServer {
             do {
                 try ComputerUseScreen.validate(frame.surface, for: target, points: [], keyboard: false)
             } catch {
-                computerUseSession = nil
+                // The failed capture only makes this observation unusable; unrelated background
+                // windows keep their own independently validated screenshot tokens.
                 releaseComputerUseOcclusionKeepAlive()
                 if let current = accessibility {
                     accessibility = ComputerUseAccessibilityObservation(
@@ -3497,14 +3502,19 @@ private final class MacControlServer: MCPServer {
             }
             jpeg = encoded
         }
-        let screenshotID = issueScreenshotID ? (preparedScreenshotID ?? UUID().uuidString.lowercased()) : nil
+        let estimatedImageBytes = computerUseEstimatedImageBytes(frame)
+        let canRetainSession = estimatedImageBytes.map {
+            $0 <= ComputerUseSessionRegistryLimits.maximumEstimatedBytes
+        } ?? false
+        let screenshotID = issueScreenshotID && canRetainSession
+            ? (preparedScreenshotID ?? UUID().uuidString.lowercased()) : nil
         let surface = frame.surface
         let name = app.localizedName ?? appQuery
         let foreground = ForegroundObservation(before: before, after: after)
         let observation = (accessibility != nil || captureError != nil)
             ? computerUseObservationSummary(imageAvailable: true, accessibility: accessibility,
                                             captureError: captureError,
-                                            screenshotBaselineValid: issueScreenshotID)
+                                            screenshotBaselineValid: screenshotID != nil)
             : nil
         let responseFailure = ComputerUseObservationResponseFailure.resolve(
             eventPosted: eventPosted, captureError: captureError,
@@ -3513,13 +3523,15 @@ private final class MacControlServer: MCPServer {
         let responseRetry: Any = responseFailure.retry.map { $0 as Any } ?? NSNull()
         let responseReason: Any = eventPosted ? "Input events were posted, but their effect was not read back."
             : (captureError?.localizedDescription as Any? ?? accessibility?.reason as Any? ?? NSNull())
-        let responseEvidence: Any = !issueScreenshotID
+        let responseEvidence: Any = screenshotID == nil
             ? (observation?["evidence"] ?? [])
             : (eventPosted ? ["input_events_posted", "post_action_window_pixels"]
                 : (observation?["evidence"] ?? ["validated_window_pixels"]))
-        let responseNextStep: Any = !issueScreenshotID
+        let responseNextStep: Any = screenshotID == nil
             ? (observation?["next_step"]
-                ?? "Discard the returned pixels and all AX refs from this observation. Request a fresh screenshot and AX observation before any visual or AX action; no screenshot_id was issued.")
+                ?? (canRetainSession
+                    ? "Discard the returned pixels and all AX refs from this observation. Request a fresh screenshot and AX observation before any visual or AX action; no screenshot_id was issued."
+                    : "The captured image exceeds the bounded screenshot-session memory budget, so no screenshot_id was issued. Use a smaller capture if visual input is needed."))
             : (eventPosted ? "Inspect the returned screenshot or AX state before any retry or further effect."
                 : (observation?["next_step"] ?? "Inspect the returned screenshot before choosing an action."))
         var responseMessage = message
@@ -3528,6 +3540,8 @@ private final class MacControlServer: MCPServer {
         }
         if !issueScreenshotID {
             responseMessage += " No screenshot_id was issued because the screenshot baseline was no longer current."
+        } else if !canRetainSession {
+            responseMessage += " No screenshot_id was issued because the captured image exceeds the bounded session memory budget."
         }
         var info: [String: Any] = [
             "action": action,
@@ -3585,14 +3599,43 @@ private final class MacControlServer: MCPServer {
         let response = toolResult(info, images: [["type": "image", "data": jpeg.base64EncodedString(), "mimeType": "image/jpeg"]])
         try validateBeforeScreenshotToken?()
         if registerScreenshotSession {
-            if let screenshotID {
-                computerUseSession = ComputerUseSession(screenshotID: screenshotID, appQuery: appQuery,
-                                                        frame: frame, keyboardReady: keyboardReady)
-            } else {
-                computerUseSession = nil
+            let surface = frame.surface
+            _ = computerUseSessions.removeAll { existing in
+                let existingSurface = existing.frame.surface
+                return existingSurface.pid == surface.pid
+                    && existingSurface.processStart.tv_sec == surface.processStart.tv_sec
+                    && existingSurface.processStart.tv_usec == surface.processStart.tv_usec
+                    && existingSurface.windowID == surface.windowID
+            }
+            if let screenshotID, let estimatedImageBytes {
+                let registered = computerUseSessions.register(
+                    ComputerUseSession(screenshotID: screenshotID, appQuery: appQuery,
+                                       frame: frame, keyboardReady: keyboardReady),
+                    screenshotID: screenshotID, estimatedBytes: estimatedImageBytes,
+                    now: ProcessInfo.processInfo.systemUptime)
+                assert(registered, "a validated screenshot session must fit its preflighted registry budget")
             }
         }
         return response
+    }
+
+    private func computerUseEstimatedImageBytes(_ frame: ComputerUseScreen.Frame) -> Int? {
+        guard frame.image.bytesPerRow > 0, frame.image.height > 0,
+              frame.image.bytesPerRow <= Int.max / frame.image.height else { return nil }
+        return frame.image.bytesPerRow * frame.image.height
+    }
+
+    private func computerUseInvalidateSessionsForInput(surface: ComputerUseScreen.Surface) {
+        guard surface.background else {
+            computerUseSessions.removeAll()
+            return
+        }
+        _ = computerUseSessions.removeAll { existing in
+            let existingSurface = existing.frame.surface
+            return existingSurface.pid == surface.pid
+                && existingSurface.processStart.tv_sec == surface.processStart.tv_sec
+                && existingSurface.processStart.tv_usec == surface.processStart.tv_usec
+        }
     }
 
     private struct ComputerUsePoint {
@@ -4097,9 +4140,9 @@ private final class MacControlServer: MCPServer {
 
         try cancellation.check()
         let focus = try spi.makeTargetFocus(pid: target.processIdentifier, windowID: surface.windowID)
-        // Temporary target-only focus can affect event routing, so this visual token is consumed
-        // before that attempt, just as it is for the existing explicit SkyLight keyboard route.
-        computerUseSession = nil
+        // Temporary target-only focus can affect event routing, so the exact process identity's
+        // visual tokens are consumed before that attempt.
+        computerUseInvalidateSessionsForInput(surface: surface)
         var activeFocus: SkyLightTargetFocus? = focus
         var posted = 0
         var restorationError: Error?
@@ -4146,10 +4189,15 @@ private final class MacControlServer: MCPServer {
     }
 
     private func computerUseWaitRegionExpireQueuedToken(arguments: [String: Any]) {
+        let requestedID = arguments["screenshot_id"] as? String
+        let now = ProcessInfo.processInfo.systemUptime
+        let currentID = requestedID.flatMap {
+            computerUseSessions.contains($0, now: now) ? $0 : nil
+        }
         _ = ComputerUseWaitQueuedToken.expireIfMatching(
-            requestedID: arguments["screenshot_id"] as? String,
-            currentID: computerUseSession?.screenshotID) {
-                computerUseSession = nil
+            requestedID: requestedID,
+            currentID: currentID) {
+                if let requestedID { computerUseSessions.remove(requestedID) }
             }
     }
 
@@ -4403,7 +4451,11 @@ private final class MacControlServer: MCPServer {
                                                                            size: expectedSize, target: target,
                                                                            deadline: deadline,
                                                                            cancellation: requestCancellation)
-            let screenshotID = UUID().uuidString.lowercased()
+            let estimatedImageBytes = self.computerUseEstimatedImageBytes(finalSample.frame)
+            let canRetainSession = estimatedImageBytes.map {
+                $0 <= ComputerUseSessionRegistryLimits.maximumEstimatedBytes
+            } ?? false
+            let screenshotID = canRetainSession ? UUID().uuidString.lowercased() : nil
             let response = try self.computerUseResponse(
                 action: "wait_region", appQuery: appQuery, app: target,
                 frame: finalSample.frame, keyboardReady: false, eventPosted: false,
@@ -4425,6 +4477,7 @@ private final class MacControlServer: MCPServer {
                                                        cancellation: requestCancellation)
             try deadline.check(message: "The bounded region wait expired; no screenshot token was issued.")
             return ComputerUseRegionFinalization(screenshotID: screenshotID,
+                                                 estimatedImageBytes: estimatedImageBytes,
                                                  frame: finalSample.frame,
                                                  response: response)
         }
@@ -4432,15 +4485,18 @@ private final class MacControlServer: MCPServer {
             try requestCancellation.check()
             try deadline.check(message: "The bounded region wait expired; no screenshot token was issued.")
         }, issue: {
-            self.computerUseSession = ComputerUseSession(screenshotID: finalization.screenshotID,
-                                                        appQuery: appQuery,
-                                                        frame: finalization.frame,
-                                                        keyboardReady: false)
+            guard let screenshotID = finalization.screenshotID,
+                  let estimatedBytes = finalization.estimatedImageBytes else { return }
+            _ = self.computerUseSessions.register(
+                ComputerUseSession(screenshotID: screenshotID, appQuery: appQuery,
+                                   frame: finalization.frame, keyboardReady: false),
+                screenshotID: screenshotID, estimatedBytes: estimatedBytes,
+                now: ProcessInfo.processInfo.systemUptime)
         }, rollback: {
-            if self.computerUseSession?.screenshotID == finalization.screenshotID {
-                self.computerUseSession = nil
+            if let screenshotID = finalization.screenshotID {
+                self.computerUseSessions.remove(screenshotID)
             }
-        })
+        }, shouldIssue: finalization.screenshotID != nil)
         return finalization.response
     }
 
@@ -4584,7 +4640,7 @@ private final class MacControlServer: MCPServer {
                     windowID: requestedWindowID ?? surface.windowID,
                     background: requestedBackground,
                     fullResolution: requestedFullResolution) else {
-                computerUseSession = nil
+                computerUseSessions.remove(args["screenshot_id"] as? String ?? "")
                 throw ToolFailure("method=sky_click requires the exact fresh screenshot_id, PID/process start, window, and capture mode from this mac_computer_use session; no input was sent.", .staleScreenshot)
             }
         }
@@ -4827,7 +4883,7 @@ private final class MacControlServer: MCPServer {
         }
         let foregroundBefore = frontmostFromWorkspace()
         guard computerUseForegroundMatches(foregroundBefore, surface: surface) else {
-            computerUseSession = nil
+            computerUseSessions.removeAll()
             throw ToolFailure("The foreground app changed since the screenshot; no input was sent.", .focusLost)
         }
 
@@ -4846,7 +4902,7 @@ private final class MacControlServer: MCPServer {
                         try computerUseValidate(group, target: target, session: session)
                     }
                     holdRecentlyValidated = false
-                    if posted == 0 { computerUseSession = nil }
+                    if posted == 0 { computerUseInvalidateSessionsForInput(surface: surface) }
                     if group.beginsHeldInput { heldInputIsActive = true }
                     for event in group.events {
                         if surface.background { event.postToPid(target.processIdentifier) }
@@ -4865,7 +4921,7 @@ private final class MacControlServer: MCPServer {
                         holdRecentlyValidated = true
                     }
                 } catch {
-                    computerUseSession = nil
+                    computerUseSessions.removeAll()
                     if heldInputIsActive, let releaseHeldInputIfAborted {
                         for releaseEvent in releaseHeldInputIfAborted {
                             if surface.background { releaseEvent.postToPid(target.processIdentifier) }
@@ -4887,7 +4943,7 @@ private final class MacControlServer: MCPServer {
             do {
                 try ComputerUsePostActionWait.wait(waitAfterMilliseconds, cancellation: cancellation)
             } catch {
-                computerUseSession = nil
+                computerUseSessions.removeAll()
                 throw computerUseUnknownFailure(action: action, actionDetail: actionDetail,
                                                 target: target, surface: surface, cause: error,
                                                 eventCount: posted)
@@ -4901,7 +4957,7 @@ private final class MacControlServer: MCPServer {
                     try ComputerUseScreen.validateClickContext(surface, for: target, point: point)
                 }
             } catch {
-                computerUseSession = nil
+                computerUseSessions.removeAll()
                 throw computerUseUnknownFailure(action: action, actionDetail: actionDetail,
                                                 target: target, surface: surface, cause: error,
                                                 eventCount: posted)
@@ -4939,7 +4995,7 @@ private final class MacControlServer: MCPServer {
                 throw ToolFailure("The foreground app or process start changed during the action; no follow-on token is safe.", .focusLost)
             }
         } catch {
-            computerUseSession = nil
+            computerUseSessions.removeAll()
             throw computerUseUnknownFailure(action: action, actionDetail: actionDetail,
                                             target: target, surface: surface, cause: error,
                                             eventCount: posted)
@@ -4962,7 +5018,7 @@ private final class MacControlServer: MCPServer {
                                            eventPosted: true, before: foregroundBefore, after: foregroundAfter,
                                            message: message)
         } catch {
-            computerUseSession = nil
+            computerUseSessions.removeAll()
             throw computerUseUnknownFailure(action: action, actionDetail: actionDetail,
                                             target: target, surface: surface, cause: error,
                                             eventCount: posted)

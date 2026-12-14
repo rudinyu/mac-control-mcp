@@ -162,10 +162,10 @@
 
 ### SESSION-01：獨立工作階段、並行控制與可見提示
 
-- **狀態：NOT IMPLEMENTED（尚無可驗收的獨立 agent 工作階段模型與目標視窗操作提示）；本次結果：NOT RUN。**對應功能計畫第 7 項。
-- **環境與前置條件：**目前沒有已交付的多工作階段／操作者提示驗收入口。功能交付後，使用兩個隔離 MCP client、兩個獨立合成 App fixture、以及同一 App 內兩個共用鍵盤焦點的測試視窗；僅用本機合成文字及 receiver 計數。
-- **操作步驟：**目前不執行。未來讓 client A、B 各取得不同視窗的新觀察並對不重疊 fixture 並行輸入；再讓兩者操作共用同一 App，檢查輸入序列化與各自的視窗／token 隔離。嘗試跨 client 使用另一方的舊 token，並觀察視窗提示在操作期間顯示／消失及使用者點擊時的行為。
-- **通過／失敗判準：**未實作期間記 `N/A: not_implemented`。未來獨立視窗操作可並行且 receiver 內容分離；共享鍵盤焦點及全域桌面操作必須有序；跨 client token 不得接受；提示清楚指示操作者與目標位置，不取焦點、不攔截點擊，也不出現在用於判位的截圖中。
+- **狀態：PARTIAL LOCALLY（只完成序列化 MCP server 內最多 6 個背景截圖 token、60 秒到期及 384 MiB 像素估算上限；背景輸入只使相同 PID/process-start 的 token 失效；本次離線 registry contract tests：PASS）；完整 SESSION-01 本次結果：NOT RUN。**對應功能計畫第 7 項。
+- **環境與前置條件：**本次 registry 測試只使用合成值，不啟動 GUI fixture、真實 App 或 MCP client。完整驗收仍需兩個隔離 MCP client、兩個獨立合成 App fixture、以及同一 App 內兩個共用鍵盤焦點的測試視窗；只用本機合成文字及 receiver 計數。
+- **操作步驟：**本次只執行離線 registry 的註冊、查找／單次消耗、容量與位元組淘汰、到期、token 隔離，以及相同 PID/process-start 失效、不同 PID／啟動身分保留檢查。未來再讓 client A、B 各取得不同視窗的新觀察並對不重疊 fixture 並行輸入；讓兩者操作共用同一 App，檢查輸入序列化與各自的視窗／token 隔離；嘗試跨 client 使用另一方的舊 token，並觀察視窗提示在操作期間顯示／消失及使用者點擊時的行為。
+- **通過／失敗判準：**registry 單元測試只判定本機 bounded token 子切片。完整驗收仍要求獨立視窗操作可並行且 receiver 內容分離；共享鍵盤焦點及全域桌面操作必須有序；跨 client token 不得接受；提示清楚指示操作者與目標位置，不取焦點、不攔截點擊，也不出現在用於判位的截圖中。單一 MCP 連線的請求仍序列化，不能據此宣稱連線內並行或第 7 項完成。
 - **停止／安全條件：**不得以同一 MCP session 的順序測試宣稱工作階段隔離或並行驗收。提示意外取得焦點、跨視窗派送、receiver 計數不一致或前景／游標變更時立即停止；不將任何輸入送到真實 App。
 - **證據欄位：**implementation status/build、匿名 client/session enum、fixture/window 隔離結果、dispatch／receiver 順序與計數、跨 client token 拒絕、提示可見／焦點／capture 排除布林值、foreground/pointer changed、cleanup。
 
