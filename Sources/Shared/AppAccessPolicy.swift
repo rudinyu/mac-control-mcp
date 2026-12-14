@@ -269,6 +269,15 @@ enum AppAccessPolicyStoreState {
     }
 }
 
+/// A fail-closed result from resolving the one live application instance expected for a browser.
+/// Managed browser access requires `.identified` with the exact bundle ID and a live process.
+enum BrowserProcessIdentityResolution: Equatable {
+    case unavailable
+    case missing
+    case ambiguous
+    case identified(bundleIdentifier: String, isRunning: Bool)
+}
+
 enum AppAccessPolicyEnforcement {
     static func allows(_ state: AppAccessPolicyStoreState,
                        bundleIdentifier: String?,
@@ -335,6 +344,62 @@ enum AppAccessPolicyEnforcement {
         default:
             return nil
         }
+    }
+
+    /// Browser labels are protocol selectors only. Managed authorization uses this fixed mapping
+    /// to the browser app's bundle ID and never trusts a display name or process name.
+    static func browserBundleIdentifier(for browserKind: String) -> String? {
+        switch browserKind {
+        case "chrome": "com.google.Chrome"
+        case "firefox": "org.mozilla.firefox"
+        case "safari": "com.apple.Safari"
+        default: nil
+        }
+    }
+
+    static func requiredBrowserOperations(tool: String) -> [AppAccessPolicyOperation]? {
+        switch tool {
+        case "mac_browser_tabs", "mac_browser_snapshot", "mac_browser_download_status":
+            return [.observation]
+        case "mac_browser_action":
+            return [.observation, .backgroundInput]
+        case "mac_browser_navigate", "mac_browser_download":
+            return [.backgroundInput]
+        default:
+            return nil
+        }
+    }
+
+    static func allowsBrowserRequest(state: AppAccessPolicyStoreState,
+                                     browserKind: String,
+                                     tool: String,
+                                     processIdentity: BrowserProcessIdentityResolution?) -> Bool {
+        guard let expectedBundleIdentifier = browserBundleIdentifier(for: browserKind),
+              let operations = requiredBrowserOperations(tool: tool) else { return false }
+
+        switch state {
+        case .legacy:
+            // Preserve pre-policy behavior; legacy mode does not require browser process lookup.
+            return true
+        case .unavailable:
+            return false
+        case .managed:
+            guard let processIdentity,
+                  case .identified(let bundleIdentifier, let isRunning) = processIdentity,
+                  isRunning, bundleIdentifier == expectedBundleIdentifier else { return false }
+            return allows(state, bundleIdentifier: expectedBundleIdentifier, operations: operations)
+        }
+    }
+
+    /// The production route and its deterministic fake tests share this pre-bridge gate.
+    static func dispatchBrowserRequestIfAllowed<T>(state: AppAccessPolicyStoreState,
+                                                   browserKind: String,
+                                                   tool: String,
+                                                   processIdentity: BrowserProcessIdentityResolution?,
+                                                   dispatch: () throws -> T) rethrows -> T? {
+        guard allowsBrowserRequest(state: state, browserKind: browserKind,
+                                   tool: tool, processIdentity: processIdentity) else { return nil }
+        return try dispatch()
     }
 }
 

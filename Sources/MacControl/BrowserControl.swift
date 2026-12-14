@@ -1,4 +1,5 @@
 import CoreFoundation
+import AppKit
 import Darwin
 import Foundation
 import Security
@@ -46,6 +47,7 @@ func browserActionFallbackValue(
 }
 
 private let browserFileInputVisualFallbackMessage = "Take a fresh mac_computer_use screenshot of the browser, then use its screenshot-anchored visual UI to open the native file chooser and select only the user-designated file. This action does not select or upload files."
+private let browserAccessPolicyDenialMessage = "The browser request is denied by the local app access policy."
 
 private final class BrowserPeer {
     let browser: String
@@ -565,6 +567,51 @@ final class BrowserControl {
         return value
     }
 
+    private func currentBrowserProcessIdentity(browserKind: String) -> BrowserProcessIdentityResolution {
+        guard let expectedBundleIdentifier = AppAccessPolicyEnforcement.browserBundleIdentifier(
+            for: browserKind) else { return .missing }
+        let applications = NSRunningApplication.runningApplications(
+            withBundleIdentifier: expectedBundleIdentifier)
+        guard !applications.isEmpty else { return .missing }
+        guard applications.count == 1 else { return .ambiguous }
+        guard let application = applications.first,
+              !application.isTerminated,
+              application.processIdentifier > 0,
+              let bundleIdentifier = application.bundleIdentifier else { return .unavailable }
+        return .identified(bundleIdentifier: bundleIdentifier, isRunning: true)
+    }
+
+    private func policyDenied(_ name: String, browser: String,
+                              arguments: [String: Any]) -> [String: Any] {
+        switch name {
+        case "mac_browser_tabs":
+            return toolResult(["browser": browser, "source": "mac-control", "connected": false,
+                               "user_action_required": false, "busy": false, "owner_active": false,
+                               "tabs": [], "message": browserAccessPolicyDenialMessage])
+        case "mac_browser_snapshot":
+            return toolResult(["browser": browser, "source": "mac-control", "connected": false,
+                               "user_action_required": false, "busy": false, "owner_active": false,
+                               "tab_id": arguments["tab_id"] as? Int ?? 0, "url": "", "title": "",
+                               "items": [], "truncated": false,
+                               "message": browserAccessPolicyDenialMessage])
+        case "mac_browser_action":
+            return invalidAction(browser: browser, tabID: arguments["tab_id"],
+                                 action: arguments["action"], message: browserAccessPolicyDenialMessage)
+        case "mac_browser_navigate":
+            return invalidNavigation(browser: browser, tabID: arguments["tab_id"],
+                                     url: nil,
+                                     message: browserAccessPolicyDenialMessage)
+        case "mac_browser_download":
+            return invalidDownload(browser: browser, tabID: arguments["tab_id"],
+                                   message: browserAccessPolicyDenialMessage)
+        case "mac_browser_download_status":
+            return invalidDownloadStatus(browser: browser, tabID: arguments["tab_id"],
+                                         message: browserAccessPolicyDenialMessage)
+        default:
+            return invalid(browser: browser, message: browserAccessPolicyDenialMessage)
+        }
+    }
+
     private func normalizedNavigationURL(_ raw: Any?) -> String? {
         guard let raw = raw as? String, !raw.isEmpty, raw.unicodeScalars.count <= 4_096,
               raw == raw.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
@@ -748,6 +795,7 @@ final class BrowserControl {
         }
         var payload: [String: Any] = [:]
         var includeContent = false
+        var unsupportedSafariDownload = false
         switch name {
         case "mac_browser_tabs":
             payload = ["command": "tabs"]
@@ -797,8 +845,11 @@ final class BrowserControl {
                 return invalidDownload(browser: browser, tabID: tabID,
                                        message: "url must be an absolute HTTP(S) URL without credentials, whitespace, or control characters.")
             }
-            if browser == "safari" { return unsupportedDownload(browser: browser, tabID: tabID, statusOnly: false) }
-            payload = ["command": "download", "tab_id": tabID, "url": destinationURL]
+            if browser == "safari" {
+                unsupportedSafariDownload = true
+            } else {
+                payload = ["command": "download", "tab_id": tabID, "url": destinationURL]
+            }
         case "mac_browser_download_status":
             let allowedArguments: Set<String> = ["browser", "tab_id", "download_ref"]
             guard arguments.keys.allSatisfy({ allowedArguments.contains($0) }) else {
@@ -810,8 +861,11 @@ final class BrowserControl {
                 return invalidDownloadStatus(browser: browser, tabID: arguments["tab_id"],
                                              message: "tab_id or download_ref is invalid.")
             }
-            if browser == "safari" { return unsupportedDownload(browser: browser, tabID: tabID, downloadRef: downloadRef, statusOnly: true) }
-            payload = ["command": "download_status", "tab_id": tabID, "download_ref": downloadRef]
+            if browser == "safari" {
+                unsupportedSafariDownload = true
+            } else {
+                payload = ["command": "download_status", "tab_id": tabID, "download_ref": downloadRef]
+            }
         case "mac_browser_action":
             guard let tabID = arguments["tab_id"] as? Int, tabID >= 0,
                   let ref = arguments["ref"] as? String, ref.range(of: "^mc-[A-Za-z0-9_-]{8,80}$", options: .regularExpression) != nil,
@@ -839,9 +893,38 @@ final class BrowserControl {
         default:
             return invalid(browser: browser, message: "Unknown browser tool.")
         }
+
+        let policyState = AppAccessPolicyStore.load()
+        let processIdentity: BrowserProcessIdentityResolution?
+        if case .managed = policyState {
+            processIdentity = currentBrowserProcessIdentity(browserKind: browser)
+        } else {
+            processIdentity = nil
+        }
+        if unsupportedSafariDownload {
+            guard AppAccessPolicyEnforcement.allowsBrowserRequest(
+                state: policyState, browserKind: browser, tool: name,
+                processIdentity: processIdentity) else {
+                return policyDenied(name, browser: browser, arguments: arguments)
+            }
+            if name == "mac_browser_download" {
+                return unsupportedDownload(browser: browser, tabID: arguments["tab_id"] as? Int ?? 0,
+                                           statusOnly: false)
+            }
+            return unsupportedDownload(browser: browser, tabID: arguments["tab_id"] as? Int ?? 0,
+                                       downloadRef: arguments["download_ref"] as? String,
+                                       statusOnly: true)
+        }
+
         let requestCancellation = cancellation
         if name == "mac_browser_action" || name == "mac_browser_navigate" || name == "mac_browser_download" { try cancellation.check() }
-        let result = redactBrowserURLs(try bridge.request(browser: browser, payload: payload, cancellation: requestCancellation))
+        guard let dispatchedResult = try AppAccessPolicyEnforcement.dispatchBrowserRequestIfAllowed(
+            state: policyState, browserKind: browser, tool: name,
+            processIdentity: processIdentity,
+            dispatch: { try bridge.request(browser: browser, payload: payload, cancellation: requestCancellation) }) else {
+            return policyDenied(name, browser: browser, arguments: arguments)
+        }
+        let result = redactBrowserURLs(dispatchedResult)
         if name == "mac_browser_tabs" {
             return toolResult(["browser": result["browser"] ?? browser, "source": result["source"] ?? "mac-control",
                                "connected": result["connected"] ?? false,
