@@ -44,11 +44,53 @@ struct WindowDiscoveryTests {
         precondition(noSheet == AXDialogInspectSummary(status: "none", surfaceKind: "none", ownerMatch: false),
                      "a complete stable scan may report that no directly attached sheet was found")
 
+        let crossProcessNonSheet = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
+            AXDialogInspectChildEvidence(processMatchesOwner: false, role: "AXButton")
+        ], stable: true)
+        precondition(crossProcessNonSheet == AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil),
+                     "a child from another process that is not a sheet must not be ignored as an empty result")
+
+        let ownedSheetWithCrossProcessNonSheet = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
+            AXDialogInspectChildEvidence(processMatchesOwner: true, role: "AXSheet"),
+            AXDialogInspectChildEvidence(processMatchesOwner: false, role: "AXButton")
+        ], stable: true)
+        precondition(ownedSheetWithCrossProcessNonSheet == AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil),
+                     "a foreign non-sheet child must not be hidden by a same-process sheet")
+
         let crossProcess = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
-            AXDialogInspectChildEvidence(processMatchesOwner: false, role: nil)
+            AXDialogInspectChildEvidence(processMatchesOwner: false, role: "AXSheet",
+                                         parentMatchesOwner: false, processStartStable: true)
         ], stable: true)
         precondition(crossProcess == AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil),
-                     "a child from another process is ambiguous and must not be classified")
+                     "a cross-process sheet with a different AXParent must not be classified")
+
+        let crossProcessOwnedSheet = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
+            AXDialogInspectChildEvidence(processMatchesOwner: false, role: "AXSheet",
+                                         parentMatchesOwner: true, processStartStable: true)
+        ], stable: true)
+        precondition(crossProcessOwnedSheet == AXDialogInspectSummary(status: "found", surfaceKind: "sheet", ownerMatch: true),
+                     "a cross-process sheet is accepted only with exact parent and stable process-start evidence")
+
+        let missingParent = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
+            AXDialogInspectChildEvidence(processMatchesOwner: false, role: "AXSheet",
+                                         parentMatchesOwner: nil, processStartStable: true)
+        ], stable: true)
+        precondition(missingParent == AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil),
+                     "a cross-process sheet with no readable parent is unavailable")
+
+        let unstableProcess = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
+            AXDialogInspectChildEvidence(processMatchesOwner: false, role: "AXSheet",
+                                         parentMatchesOwner: true, processStartStable: false)
+        ], stable: true)
+        precondition(unstableProcess == AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil),
+                     "a process identity that changes around AXParent reading is not trusted")
+
+        let missingProcessStart = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
+            AXDialogInspectChildEvidence(processMatchesOwner: false, role: "AXSheet",
+                                         parentMatchesOwner: true, processStartStable: nil)
+        ], stable: true)
+        precondition(missingProcessStart == AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil),
+                     "an unreadable process start identity is unavailable")
 
         let unreadable = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
             AXDialogInspectChildEvidence(processMatchesOwner: true, role: nil)
@@ -64,7 +106,8 @@ struct WindowDiscoveryTests {
 
         let multiple = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
             AXDialogInspectChildEvidence(processMatchesOwner: true, role: "AXSheet"),
-            AXDialogInspectChildEvidence(processMatchesOwner: true, role: "AXSheet")
+            AXDialogInspectChildEvidence(processMatchesOwner: false, role: "AXSheet",
+                                         parentMatchesOwner: true, processStartStable: true)
         ], stable: true)
         precondition(multiple == AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil),
                      "multiple direct sheets are ambiguous")

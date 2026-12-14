@@ -54,6 +54,11 @@ def main():
         raise AssertionError("mac_dialog_inspect owner_match must be tri-state")
     if tool.get("annotations", {}).get("readOnlyHint") is not True:
         raise AssertionError("mac_dialog_inspect must be marked read-only")
+    description = tool.get("description", "").lower()
+    for contract in ("direct axchildren", "cross-process axsheet child", "axparent is cfequal",
+                     "process-start identity", "does not read titles", "unprovable panels are unknown"):
+        if contract not in description:
+            raise AssertionError(f"mac_dialog_inspect description is missing contract: {contract}")
     rejected = responses[2].get("result", {})
     if rejected.get("isError") is not True:
         raise AssertionError("an unsupported title argument must be rejected")

@@ -102,6 +102,18 @@ struct AXDialogInspectChildEvidence: Equatable {
     let processMatchesOwner: Bool?
     // nil means the role could not be read. Callers must not infer absence from it.
     let role: String?
+    // Required only for an AXSheet hosted by a different process.
+    let parentMatchesOwner: Bool?
+    // Whether that other process had the same start identity before and after reading AXParent.
+    let processStartStable: Bool?
+
+    init(processMatchesOwner: Bool?, role: String?, parentMatchesOwner: Bool? = nil,
+         processStartStable: Bool? = nil) {
+        self.processMatchesOwner = processMatchesOwner
+        self.role = role
+        self.parentMatchesOwner = parentMatchesOwner
+        self.processStartStable = processStartStable
+    }
 }
 
 struct AXDialogInspectSummary: Equatable {
@@ -117,14 +129,14 @@ struct AXDialogInspectSummary: Equatable {
         guard stable, let children else {
             return AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil)
         }
-        guard children.allSatisfy({ $0.processMatchesOwner == true }) else {
-            if children.contains(where: { $0.processMatchesOwner == false }) {
-                return AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil)
-            }
+        guard children.allSatisfy({ $0.processMatchesOwner != nil }) else {
             return AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil)
         }
         guard children.allSatisfy({ $0.role != nil }) else {
             return AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil)
+        }
+        guard !children.contains(where: { $0.processMatchesOwner == false && $0.role != "AXSheet" }) else {
+            return AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil)
         }
         let sheets = children.filter { $0.role == "AXSheet" }
         guard sheets.count <= 1 else {
@@ -132,6 +144,18 @@ struct AXDialogInspectSummary: Equatable {
         }
         guard !sheets.isEmpty else {
             return AXDialogInspectSummary(status: "none", surfaceKind: "none", ownerMatch: false)
+        }
+        guard let sheet = sheets.first, let processMatchesOwner = sheet.processMatchesOwner else {
+            return AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil)
+        }
+        if processMatchesOwner {
+            return AXDialogInspectSummary(status: "found", surfaceKind: "sheet", ownerMatch: true)
+        }
+        if sheet.parentMatchesOwner == false || sheet.processStartStable == false {
+            return AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil)
+        }
+        guard sheet.parentMatchesOwner == true, sheet.processStartStable == true else {
+            return AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil)
         }
         return AXDialogInspectSummary(status: "found", surfaceKind: "sheet", ownerMatch: true)
     }
