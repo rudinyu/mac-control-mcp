@@ -281,10 +281,11 @@
 
 ### BROWSER-04：網頁檔案上傳
 
-- **狀態：NOT IMPLEMENTED（目前沒有已交付的瀏覽器 file-input upload 工具）；本次結果：NOT RUN。**
-- **環境與前置條件：**待有 upload API 和安全 fixture 後再定；不得用一般網站或使用者檔案試探 input 欄位。
-- **操作步驟：**目前不選檔、不注入 file input、不操作原生 file chooser。功能交付後只可對 local server 傳送專用 synthetic fixture，接收端核對 hash。
-- **通過／失敗判準：**未實作時為 `N/A: not_implemented`。未來必須證明取消選檔時接收端 bytes 為零。
+- **狀態：NOT IMPLEMENTED（完整 receiver-backed file-input upload 尚未實作；已交付安全視覺交接部分切片）；本次結果：NOT RUN（未執行真實瀏覽器或 receiver）。**
+- **本次離線合約：**合成 DOM fixture 核對 `input[type=file]` 的 `click` 在 DOM click 前回 `delivered:false`、`outcome_unknown:false`、`verified:false`、`fallback:"computer_use_visual"`，且不讀取或回傳本機路徑、檔名或 bytes sentinel；Swift contract fixture 只接受 `action=click`、固定 fallback enum，且 `delivered`／`outcome_unknown`／`verified` 為精確 JSON boolean false。MCP schema 僅列出固定 fallback enum。這不是選檔、上傳或 receiver/hash 通過紀錄。
+- **環境與前置條件：**完整 receiver acceptance 待有隔離的本機 upload fixture 後再定；不得用一般網站或使用者檔案試探 input 欄位。
+- **操作步驟：**視覺交接建議先用 `mac_computer_use` 對瀏覽器取得新截圖，再以該截圖錨定的視覺 UI 開啟原生選檔器，只選使用者指定檔案。本次未執行 GUI；完成 upload receiver fixture 後，只能對 local server 傳送專用 synthetic fixture 並核對 hash。
+- **通過／失敗判準：**本切片只以離線 zero-dispatch／privacy contract 測試通過；完整 BROWSER-04 必須再證明接收端實際收到指定合成檔及 hash 相符，取消選檔時接收端 bytes 為零。
 - **停止／安全條件：**禁止讀取或上傳使用者路徑、cookie、真實文件；不可把 `mac_paste_file` 說成 browser upload。
 - **證據欄位：**implementation status、local receiver count/hash、cancelled-before-send、browser profile enum；不記檔名或路徑。
 

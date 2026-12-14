@@ -30,6 +30,23 @@ func browserContentCursorValue(_ raw: Any) -> String? {
     return value
 }
 
+func browserActionFallbackValue(
+    _ raw: Any?,
+    action: Any?,
+    delivered: Any?,
+    outcomeUnknown: Any?,
+    verified: Any?
+) -> String? {
+    guard let action = action as? String, action == "click",
+          let value = raw as? String, value == "computer_use_visual",
+          browserContentBooleanValue(delivered ?? NSNull()) == false,
+          browserContentBooleanValue(outcomeUnknown ?? NSNull()) == false,
+          browserContentBooleanValue(verified ?? NSNull()) == false else { return nil }
+    return value
+}
+
+private let browserFileInputVisualFallbackMessage = "Take a fresh mac_computer_use screenshot of the browser, then use its screenshot-anchored visual UI to open the native file chooser and select only the user-designated file. This action does not select or upload files."
+
 private final class BrowserPeer {
     let browser: String
     let descriptor: Int32
@@ -688,19 +705,22 @@ final class BrowserControl {
                                       "status", "bytes_received", "file_size", "destination", "message"]),
              "annotations": ["readOnlyHint": true, "destructiveHint": false, "openWorldHint": false]],
             ["name": "mac_browser_action",
-             "description": "Perform one structured action on a current snapshot ref. fill_text refuses password fields. Clicks can submit forms or trigger page actions; ask the user before consequential actions. If outcome_unknown is true, inspect a fresh snapshot before retrying.",
+             "description": "Perform one structured action on a current snapshot ref. fill_text refuses password fields. Clicks can submit forms or trigger page actions; ask the user before consequential actions. A click on an input[type=file] is refused before dispatch and returns fallback=computer_use_visual so the caller can use a fresh screenshot and screenshot-anchored mac_computer_use UI with the native chooser; no file is selected or uploaded. The file-input handoff accepts no file path, filename, file bytes, or file contents. If outcome_unknown is true, inspect a fresh snapshot before retrying.",
              "inputSchema": ["type": "object", "properties": ["browser": browser, "tab_id": tab,
                                                                      "ref": ["type": "string", "description": "A ref from mac_browser_snapshot for this tab."],
                                                                      "action": ["type": "string", "enum": ["click", "fill_text", "check", "uncheck", "select_option", "scroll_into_view"],
                                                                                 "description": "One structured action to perform on this ref."],
-                                                                     "text": ["type": "string", "maxLength": 2000, "description": "Text for fill_text or select_option; never returned from the page."]],
+                                                                     "text": ["type": "string", "maxLength": 2000, "description": "Text for fill_text or select_option only; click rejects it, and it is never returned from the page."]],
                              "required": ["browser", "tab_id", "ref", "action"], "additionalProperties": false],
              "outputSchema": output(["browser": string, "source": string, "connected": ["type": "boolean"],
                                       "busy": ["type": "boolean"], "owner_active": ["type": "boolean"],
                                       "tab_id": integer, "action": string,
                                       "delivered": ["type": ["boolean", "null"], "description": "Null when the action may have been dispatched but no page response arrived."],
                                       "outcome_unknown": ["type": "boolean", "description": "True only when the action may have been dispatched but no page response arrived; inspect a fresh snapshot before retrying."],
-                                      "verified": ["type": "boolean"], "user_action_required": ["type": "boolean"], "message": string],
+                                      "verified": ["type": "boolean"], "user_action_required": ["type": "boolean"],
+                                      "fallback": ["type": "string", "enum": ["computer_use_visual"],
+                                                   "description": "When present, take a fresh mac_computer_use screenshot and use screenshot-anchored visual UI to open the native file chooser. This handoff does not select or upload a file."],
+                                      "message": string],
                                      ["browser", "source", "connected", "user_action_required", "delivered", "outcome_unknown", "message"]),
              "annotations": ["readOnlyHint": false, "destructiveHint": true, "openWorldHint": true]]
         ]
@@ -858,14 +878,27 @@ final class BrowserControl {
             let action = arguments["action"] as? String ?? ""
             let outcomeUnknown = result["outcome_unknown"] as? Bool ?? false
             let delivered: Any = outcomeUnknown ? NSNull() : result["delivered"] ?? false
-            return toolResult(["browser": result["browser"] ?? browser, "source": result["source"] ?? "mac-control",
-                               "connected": result["connected"] ?? false,
-                               "user_action_required": result["user_action_required"] ?? false,
-                               "busy": result["busy"] ?? false, "owner_active": result["owner_active"] ?? false,
-                               "tab_id": result["tab_id"] ?? arguments["tab_id"] ?? 0, "action": result["action"] ?? action,
-                               "delivered": delivered, "outcome_unknown": outcomeUnknown,
-                               "verified": result["verified"] ?? false,
-                               "message": result["message"] ?? "Browser connection is unavailable."])
+            var response: [String: Any] = ["browser": result["browser"] ?? browser, "source": result["source"] ?? "mac-control",
+                                           "connected": result["connected"] ?? false,
+                                           "user_action_required": result["user_action_required"] ?? false,
+                                           "busy": result["busy"] ?? false, "owner_active": result["owner_active"] ?? false,
+                                           "tab_id": result["tab_id"] ?? arguments["tab_id"] ?? 0, "action": result["action"] ?? action,
+                                           "delivered": delivered, "outcome_unknown": outcomeUnknown,
+                                           "verified": result["verified"] ?? false,
+                                           "message": result["message"] ?? "Browser connection is unavailable."]
+            if action == "click",
+               let fallback = browserActionFallbackValue(result["fallback"], action: result["action"],
+                                                        delivered: result["delivered"],
+                                                        outcomeUnknown: result["outcome_unknown"],
+                                                        verified: result["verified"]) {
+                response["delivered"] = false
+                response["outcome_unknown"] = false
+                response["verified"] = false
+                response["user_action_required"] = false
+                response["fallback"] = fallback
+                response["message"] = browserFileInputVisualFallbackMessage
+            }
+            return toolResult(response)
         }
         if name == "mac_browser_navigate" {
             let destinationURL = redactURL(payload["url"] as? String ?? "")

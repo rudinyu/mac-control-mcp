@@ -22,6 +22,24 @@ struct BrowserContentBooleanFixture {
               browserContentCursorValue(NSNumber(value: 1)) == nil else {
             fatalError("Browser content cursor validation accepted a malformed value")
         }
+        let validFallback = browserActionFallbackValue("computer_use_visual", action: "click",
+            delivered: false, outcomeUnknown: false, verified: false)
+        guard validFallback == "computer_use_visual",
+              browserActionFallbackValue("/Users/test/private-file.txt", action: "click",
+                  delivered: false, outcomeUnknown: false, verified: false) == nil,
+              browserActionFallbackValue("computer_use_visual", action: "fill_text",
+                  delivered: false, outcomeUnknown: false, verified: false) == nil,
+              browserActionFallbackValue("computer_use_visual", action: "click",
+                  delivered: true, outcomeUnknown: false, verified: false) == nil,
+              browserActionFallbackValue("computer_use_visual", action: "click",
+                  delivered: false, outcomeUnknown: true, verified: false) == nil,
+              browserActionFallbackValue("computer_use_visual", action: "click",
+                  delivered: false, outcomeUnknown: false, verified: true) == nil,
+              browserActionFallbackValue("computer_use_visual", action: "click",
+                  delivered: NSNumber(value: 0), outcomeUnknown: false, verified: false) == nil else {
+            fatalError("Browser action fallback validation accepted an inconsistent or unlisted value")
+        }
         print("Browser content booleans and cursors are validated")
+        print("Browser action fallback enum is validated")
     }
 }

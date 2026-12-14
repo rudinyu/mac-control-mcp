@@ -176,6 +176,18 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertIn("400 characters", browser_snapshot["description"])
         self.assertIn("no scrolling", browser_snapshot["description"])
         self.assertTrue(browser_snapshot["annotations"]["readOnlyHint"])
+        browser_action = listed_by_name["mac_browser_action"]
+        action_input = browser_action["inputSchema"]
+        action_output = browser_action["outputSchema"]
+        self.assertFalse(action_input["additionalProperties"])
+        self.assertEqual(action_output["properties"]["fallback"]["enum"], ["computer_use_visual"])
+        self.assertNotIn("fallback", action_output["required"])
+        self.assertIn("fresh mac_computer_use screenshot", action_output["properties"]["fallback"]["description"])
+        self.assertIn("native file chooser", browser_action["description"])
+        self.assertIn("select_option only", action_input["properties"]["text"]["description"])
+        for name in ("path", "filename", "file_name", "file_bytes", "file_contents"):
+            self.assertNotIn(name, action_input["properties"])
+            self.assertNotIn(name, action_output["properties"])
         browser_navigation = listed_by_name["mac_browser_navigate"]
         self.assertEqual(browser_navigation["inputSchema"]["required"], ["browser", "tab_id", "url"])
         self.assertEqual(browser_navigation["inputSchema"]["properties"]["url"]["maxLength"], 4096)
