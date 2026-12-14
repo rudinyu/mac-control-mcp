@@ -305,6 +305,8 @@
 
 **本次 `wait_region` pixel-diff 增量（0.86.0／build 111）：**新增預設關閉的 `include_pixel_diff`，使用被消耗截圖 ROI 與最終穩定 ROI 的本機 RGBA8 crop 計算精確 changed-pixel count 與全圖座標半開 bounds；像素未變時 bounds 為 `null`。輸出僅包含 `region_stability.pixel_diff.changed_pixel_count` 和 `bounds`，不回傳像素資料、OCR 文字或 fingerprint。兩個 RGBA8 crop 合計受既有 64 MiB 上限限制，運算納入既有 deadline／cancellation；格式、幾何、記憶體界線或期限失敗時 fail closed，不發新截圖 token。未啟用時維持原本 pixel-only／`include_text_diff` 行為。離線 helper 測試涵蓋相同／變更像素、分離變更群、crop offset、半開邊界、未變 null bounds 與超限拒絕；protocol 測試確認 default、schema、錯型拒絕及不暴露 pixel／OCR payload。未操作 GUI 或呼叫 provider API；本增量只完成第 9 項的局部 diff evidence，不代表第 9 項或第 19 項完整驗收。
 
+**本次 AX 文字選取測試流程增量（0.87.0／build 112）：**將既有 `tests/test_ax_text_selection_gui.py` 加入 CI，執行其離線 UTF-16／焦點解析合約測試；CI 呼叫時明確清空 live GUI opt-in 與 user-idle 兩個環境旗標，因此不會建置、註冊或啟動測試 App。背景 GUI acceptance 仍只有在本機明確設定兩旗標並提供專案 server 時才執行；本次沒有執行 live GUI case，也沒有變更 TCC、權限或 Launch Services。現有 synthetic App fixture 與其 runner 保留原內容。此增量只讓純測試進入支援的 CI 流程，不代表 `mac_ax_select_text` 已完成實機 GUI 驗收。
+
 ## 如何判定可以交付
 
 - MCP 欄位、舊客戶端相容性、視窗幾何、錯誤語意及鎖定競態進入 [既有 CI](../scripts/ci.sh)。無 AX 的背景操作沿用 [AppKit fixture](../tests/BackgroundInputFixture.swift) 和 [桌面驗收入口](../tests/test_background_input_fixture.py)。原生桌面驗收由明確啟用的測試執行，並記錄所用的 macOS、App 版本與顯示器配置。
