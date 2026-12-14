@@ -4,7 +4,8 @@ import Foundation
 // clients could interleave, or one could restore the clipboard over the other's paste, and each server's check
 // for a running recording sees only its own. The lock is an flock on a file in the user's temporary folder, so
 // the system releases it when the server holding it ends, however it ends. Each SharedLock object is one holder.
-final class SharedLock {
+// Its mutable descriptor is protected by guardLock, so one holder can safely unlock it from another task.
+final class SharedLock: @unchecked Sendable {
     private let path: String
     private var descriptor: Int32 = -1
     // The recording lock is released from the recording process's termination handler, on another thread.

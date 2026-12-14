@@ -373,6 +373,148 @@ private enum CurtainPrivateFile {
     }
 }
 
+/// App-owned, per-user pause state shared with every MacControl helper. The epoch changes on both
+/// handoff and resume so observations captured before either transition cannot authorize later input.
+struct UserHandoffState: Equatable {
+    let isPaused: Bool
+    let epoch: UUID
+
+    static let initial = UserHandoffState(
+        isPaused: false,
+        epoch: UUID(uuidString: "00000000-0000-0000-0000-000000000000")!
+    )
+}
+
+enum UserHandoffInputGate {
+    static func blocksMutation(state: UserHandoffState) -> Bool { state.isPaused }
+
+    static func blocksTermination(isPaused: Bool, isChanging: Bool) -> Bool {
+        isPaused || isChanging
+    }
+
+    static func observationsMustBeInvalidated(previousEpoch: UUID?, currentEpoch: UUID) -> Bool {
+        previousEpoch != currentEpoch
+    }
+}
+
+enum AppTerminationDecision: Equatable {
+    case allow
+    case cancel
+}
+
+enum AppTerminationPolicy {
+    static func decision(agentDisplayBlocks: Bool, userHandoffBlocks: Bool) -> AppTerminationDecision {
+        agentDisplayBlocks || userHandoffBlocks ? .cancel : .allow
+    }
+}
+
+enum UserHandoffObservationScope: Hashable {
+    case screenshot
+    case computerUseScreenshot
+    case accessibility
+    case browserTabs
+    case browserSnapshot
+    case windowList
+    case agentDisplayList
+    case menu
+}
+
+struct UserHandoffBrowserSnapshotKey: Hashable {
+    let browser: String
+    let tabID: Int
+}
+
+/// Tracks observations independently by input path. A screenshot must not refresh browser DOM refs,
+/// and listing browser tabs must not refresh refs from an older DOM snapshot.
+struct UserHandoffObservationHistory {
+    private(set) var currentEpoch = UserHandoffState.initial.epoch
+    private(set) var hasCrossedHandoffEpoch = false
+    private var observedScopes: Set<UserHandoffObservationScope> = []
+    private var observedBrowserSnapshots: Set<UserHandoffBrowserSnapshotKey> = []
+
+    @discardableResult
+    mutating func synchronize(to epoch: UUID) -> Bool {
+        guard epoch != currentEpoch else { return false }
+        currentEpoch = epoch
+        hasCrossedHandoffEpoch = true
+        observedScopes.removeAll()
+        observedBrowserSnapshots.removeAll()
+        return true
+    }
+
+    mutating func record(_ scope: UserHandoffObservationScope, at epoch: UUID) {
+        guard epoch == currentEpoch, scope != .browserSnapshot else { return }
+        observedScopes.insert(scope)
+    }
+
+    @discardableResult
+    mutating func recordBrowserSnapshotResult(_ result: [String: Any], browser: String,
+                                              requestedTabID: Int, at epoch: UUID) -> Bool {
+        guard epoch == currentEpoch,
+              let content = result["structuredContent"] as? [String: Any],
+              content["connected"] as? Bool == true,
+              content["user_action_required"] as? Bool == false,
+              content["browser"] as? String == browser,
+              let resultTabID = content["tab_id"] as? Int,
+              resultTabID == requestedTabID,
+              content["items"] as? [Any] != nil else { return false }
+        observedBrowserSnapshots.insert(UserHandoffBrowserSnapshotKey(browser: browser, tabID: resultTabID))
+        return true
+    }
+
+    func allowsMutation(state: UserHandoffState,
+                        requiringAnyOf scopes: Set<UserHandoffObservationScope>,
+                        browser: String? = nil, tabID: Int? = nil) -> Bool {
+        guard !state.isPaused else { return false }
+        guard hasCrossedHandoffEpoch, !scopes.isEmpty else { return true }
+        let nonBrowserScopes = scopes.subtracting([.browserSnapshot])
+        if !observedScopes.isDisjoint(with: nonBrowserScopes) { return true }
+        guard scopes.contains(.browserSnapshot), let browser, let tabID else { return false }
+        return observedBrowserSnapshots.contains(UserHandoffBrowserSnapshotKey(browser: browser, tabID: tabID))
+    }
+}
+
+/// A small atomic state file in the same private, per-user IPC directory as the Screen Curtain.
+/// Missing state means the feature has never been used. Corrupt or inaccessible state throws so
+/// callers can fail closed instead of assuming that user input is allowed.
+enum UserHandoffStateStore {
+    private static let fileName = "user-handoff-state"
+    private static let maximumFileBytes = 256
+
+    static func read(at baseDirectory: URL? = nil) throws -> UserHandoffState {
+        guard let directory = try CurtainIPCStore.directoryURL(baseDirectory: baseDirectory, create: false) else {
+            return .initial
+        }
+        let file = directory.appendingPathComponent(fileName, isDirectory: false)
+        guard let data = try CurtainPrivateFile.read(file, maxBytes: maximumFileBytes) else { return .initial }
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw CurtainPrivateFile.error(EINVAL, path: file.path)
+        }
+        let lines = text.split(whereSeparator: \.isNewline)
+        guard lines.count == 3, lines[0] == "1",
+              let epoch = UUID(uuidString: String(lines[2])) else {
+            throw CurtainPrivateFile.error(EINVAL, path: file.path)
+        }
+        let isPaused: Bool
+        switch lines[1] {
+        case "paused": isPaused = true
+        case "resumed": isPaused = false
+        default: throw CurtainPrivateFile.error(EINVAL, path: file.path)
+        }
+        return UserHandoffState(isPaused: isPaused, epoch: epoch)
+    }
+
+    static func write(_ state: UserHandoffState, at baseDirectory: URL? = nil) throws {
+        guard let directory = try CurtainIPCStore.directoryURL(baseDirectory: baseDirectory, create: true) else {
+            throw CurtainPrivateFile.error(ENOENT, path: "user handoff IPC directory")
+        }
+        let file = directory.appendingPathComponent(fileName, isDirectory: false)
+        let phase = state.isPaused ? "paused" : "resumed"
+        let text = "1\n\(phase)\n\(state.epoch.uuidString.lowercased())\n"
+        try CurtainPrivateFile.writeAtomically(Data(text.utf8), to: file)
+    }
+}
+
 enum AgentDisplayIPCAction: String, Codable {
     case list
     case movePrepare = "move_prepare"

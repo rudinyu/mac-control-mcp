@@ -77,6 +77,10 @@
 
 另提供本機「接手／交還」控制，適用於登入或需要人手選擇的系統視窗。接手期間停止排隊中的輸入，使用者交還後才從新畫面繼續。驗收時在畫面定位後接手、換到另一個欄位再交還，核對舊點擊被作廢、輸入次數為零。另測可自訂的全域停止快捷鍵與選單列停止能取消同一個工作階段。[Codex 的手動接手](https://learn.chatgpt.com/docs/computer-use) · [Claude Code CLI 的全域停止](https://code.claude.com/docs/en/computer-use)
 
+**本次本機交接實作（0.100.0/build 125；2026-12-14）：**MacControl 選單列新增「暫停 MacControl 輸入／交還控制權」。App 先以原子檔案發布暫停意圖；目前版本 Helper 在取得既有跨程序輸入鎖後、呼叫輸入工具前讀取同一狀態，因此排隊中的操作會在派送前拒絕。選單列取得該鎖並確認狀態仍是本次要求後，會持有輸入鎖直到交還狀態與新 epoch 原子寫入完成，才釋放給 Helper。若目前操作仍未結束，狀態會顯示等待或要求再次確認，不宣稱已完成交接。Helper 偵測 epoch 改變後清除舊截圖與 AX refs，並要求該輸入路徑的新 observation；瀏覽器舊 ref 只有成功的 fresh DOM snapshot 能作廢，截圖、分頁列表或失敗的 snapshot 都不會解鎖。Helper 無法讀取或驗證狀態時會拒絕輸入；損毀狀態可由本機交還控制權重新寫入。交還前會要求使用者確認已停止並重新啟動所有連線的 agent/MCP clients；這只是使用者聲明，App 無法盤點舊 Helper 或檢查其他程序是否仍保留舊 refs。**已知限制：**目前版本 Helper 會依新 epoch 作廢舊觀察；尚未重啟的舊版 Helper 不讀 epoch，交還後仍可能使用舊 screenshot/AX/browser refs。App 在 paused 或 handoff 變更期間會拒絕一般 orderly termination；強制結束、崩潰或 OS 終止仍會由 OS 釋放暫停鎖。新版 Helper 會讀取持久 paused 狀態並拒絕輸入，但舊版 Helper 可能在 App 結束後取得鎖並派送。因此保證僅涵蓋 MacControl.app 持續執行期間的暫停鎖，以及已重啟且遵守 epoch 的目前版本 Helper。離線測試覆蓋原子狀態讀寫、錯誤狀態拒絕、鎖持有期間封鎖另一 Helper、epoch 失效及舊 AX ref 作廢。此切片只完成選單列手動控制；自動偵測前景切換、鍵盤／滑鼠活動及自動讓出／返回尚未實作。未操作真實第三方 App，也未執行桌面 GUI 驗收。
+
+**本機真實裝置驗收案例（尚未執行）：**只使用專案的 `BackgroundInputFixture.app`。取得 fixture 的新截圖後，從 MacControl 選單列接手，等到狀態確認交接，再用舊截圖 ID 與 AX ref 嘗試一次 fixture 點擊；Helper 在 App 持有鎖期間不得派送。打開交還確認後先取消，確認狀態及鎖仍 paused；再停止並重新啟動所有測試用 agent/MCP clients，確認已重啟後才交還。新 Helper 取得新的 screenshot/AX tree 後才可進行一次明確測試點擊。舊 Helper 忽略 epoch 與 App crash 釋鎖不在此 case 宣稱的保護範圍；目前版 Helper 的舊 observation 作廢由離線 regression 測試覆蓋。另在輸入鎖正忙時接手，確認選單先顯示等待，鎖釋出後才確認暫停。此案例只在本機明確執行；本次未啟動 GUI fixture。
+
 ### 6．逐 App 授權、撤銷及本機停止
 
 由 MacControl.app 提供選用的 App 存取設定，可分別允許觀察、背景輸入或前景操作，並從選單列停止目前的控制。Helper 在觀察及送出動作時執行相同政策，涵蓋既有 AX、截圖和鍵鼠入口。全桌面截圖及錄影在無法排除受限 App 時拒絕擷取。瀏覽器分頁仍遵守擴充功能與網站權限。macOS TCC、MCP 客戶端審核和 MacControl 的本機授權各自生效。[App 設定入口](../App/Sources/SetupView.swift) · [Codex 的逐 App 授權](https://learn.chatgpt.com/docs/computer-use)

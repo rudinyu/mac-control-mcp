@@ -17,7 +17,14 @@ Sources/MacExec/PathGuard.swift"
 app_logic_sources="App/Sources/ClientConfig.swift
 App/Sources/JSONEdit.swift
 App/Sources/RuntimePlan.swift
-App/Sources/SetupLogic.swift"
+App/Sources/SetupLogic.swift
+App/Sources/UserHandoffCoordinator.swift
+Sources/Shared/CurtainState.swift
+Sources/Shared/AgentDisplayPlacement.swift
+Sources/Shared/Cancellation.swift
+Sources/Shared/JSON.swift
+Sources/MacControl/Failure.swift
+Sources/MacControl/SharedLock.swift"
 
 # The exact menu path resolver stays AX-independent; only the standalone integration fixture links AppKit/AX.
 menu_path_test_sources="Sources/MacControl/MenuPath.swift
