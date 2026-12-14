@@ -239,6 +239,8 @@
 
 **本次 bounded browser editing 增量（0.66.0／build 91）：**DOM 擴充功能只列出明確標記為 `contenteditable="true"` 或 `contenteditable="plaintext-only"` 的頂層編輯 host，且只在有外部 `aria-label`／`title` 時當作 textbox；不把繼承或巢狀內容重複列為控制項。`fill_text` 以純文字取代編輯區內容並觸發 `input`／`change`；只回傳 delivered／verified 布林值和固定訊息。快照、ref fingerprint、action response、timeline 與錯誤不含編輯區草稿；停用、aria-disabled、aria-readonly、不支援值或 stale ref 都拒絕。合成 DOM fixture 涵蓋 true／plaintext-only、名稱及草稿隱私、輸入事件、拒絕條件、繼承／巢狀 host 和 `contenteditable=false` 的舊控制項行為。此切片不保留 rich-text markup，不支援未命名／巢狀編輯 host，也沒有真實瀏覽器或網站驗收；不代表第 15 項或第 16 項完整驗收。
 
+**本次 bounded first slice（0.98.0／build 123）：**新增 `OperationTimeline.to_html()`，把已驗證的事件 allowlist 輸出成有界、自包含、無 JavaScript 的靜態 HTML 時間軸。每列只顯示序號、operation path、call／step kind、可選 action、耗時、transport 狀態與可選 failure kind；動態文字會 HTML escape。輸出不包含外部資源、圖片或未列入 schema 的資料，也不改 JSON schema、round-trip、`replay()` 或檔案行為。此切片只提供 metadata 檢視；截圖 frame 擷取與遮蔽、真實 UI acceptance 仍未完成，因此不代表第 16 項完整驗收。
+
 ### 17．帶修飾鍵的點擊、拖曳路徑與限時按住
 
 目前支援快捷鍵、起終點拖曳、帶修飾鍵的截圖綁定左鍵／右鍵點擊與拖曳及捲動、經過多個中間路點的拖曳，以及左鍵 click 和鍵盤「修飾鍵＋單鍵或 2–4 普通鍵」的限時按住。`type` 是逐字 Unicode 輸入，使用成對文字事件，不代表可持續按住的實體單鍵；文字按住列為 known issue，需先定義接收端行為，目前維持逐字輸入。按住操作須在取消、失焦或工作階段結束時釋放代理已按下的鍵或按鈕。[現有視窗與路徑核對](../Sources/MacControl/ComputerUseScreen.swift) · [Claude API 的按住與修飾鍵](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool) · [Cua 拖曳事件](https://cua.ai/docs/cua-driver/reference/mcp-tools/pointer-cursor-and-browser)

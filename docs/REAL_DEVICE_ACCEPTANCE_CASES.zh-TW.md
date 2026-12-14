@@ -324,10 +324,10 @@
 
 ### TL-02：含遮蔽畫面的完整視覺 timeline UI
 
-- **狀態：NOT IMPLEMENTED（現有 `OperationTimeline` 是 transport metadata，不是含畫面／遮蔽 UI 的操作時間軸）；本次結果：NOT RUN。**
-- **環境與前置條件：**待產品實作提供明確 UI、遮蔽政策、保存期限和刪除操作。
-- **操作步驟：**目前不錄製桌面、不匯出圖像、不以現有 transport timeline 宣稱已驗收視覺紀錄。
-- **通過／失敗判準：**記 `N/A: not_implemented`；未來須核對遮蔽後預覽、匯出、刪除與 replay 零 dispatch。
+- **狀態：PARTIAL（已實作 metadata-only 靜態 HTML renderer；41 項本機時間軸單元測試通過）。截圖擷取／遮蔽、native UI 與真機 acceptance 仍 NOT IMPLEMENTED／NOT RUN。**`OperationTimeline.to_html()` 只輸出有界、自包含 HTML metadata 檢視，不保存檔案、不含圖片或 JavaScript。
+- **環境與前置條件：**metadata renderer 可用離線事件 fixture 測試；完整案例仍待產品提供畫面擷取與遮蔽政策、保存期限、刪除操作及可驗收的 native UI。
+- **操作步驟：**目前只可在本機測試 fixture 上驗證靜態 metadata HTML；不錄製桌面、不擷取或匯出圖像，也不將 metadata renderer 宣稱為完整視覺紀錄 UI。完整實機案例暫不執行。
+- **通過／失敗判準：**metadata 子切片需符合 allowlist、escaping、輸出上限、無 script／外部資源和空時間軸測試；完整 TL-02 仍記 `N/A: not_implemented`，未來另驗收遮蔽後預覽、匯出、刪除與 replay 零 dispatch。
 - **停止／安全條件：**不得保存 real screenshot、OCR 或聊天內容作為暫時 workaround。
 - **證據欄位：**implementation status、UI/build version、redaction/export/delete/replay policy verdict。
 

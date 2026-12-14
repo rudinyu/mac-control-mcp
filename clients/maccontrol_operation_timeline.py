@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
+from html import escape
 from types import MappingProxyType
 from typing import Any
 
@@ -21,6 +22,7 @@ SCHEMA_VERSION = 2
 _SUPPORTED_SCHEMA_VERSIONS = frozenset({LEGACY_SCHEMA_VERSION, SCHEMA_VERSION})
 MAX_EVENTS = 256
 MAX_JSON_BYTES = 65_536
+MAX_HTML_BYTES = 262_144
 MAX_DURATION_MS = 86_400_000
 
 _BROWSER_OPERATION_PATH = "browser_dom"
@@ -60,6 +62,42 @@ _BASE_FIELDS = frozenset({"sequence", "operation_path", "call_kind", "step_kind"
 _OPTIONAL_FIELDS = frozenset({"action", "failure_kind"})
 _ENVELOPE_FIELDS = frozenset({"schema", "version", "events"})
 _LEGACY_V1_EVENT_COUNT_FIELD = "legacy_v1_event_count"
+_HTML_PREFIX = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Operation timeline</title>
+<style>
+:root { color-scheme: light; font: 16px/1.5 system-ui, sans-serif; }
+body { margin: 0; padding: 2rem; color: #172033; background: #f5f7fa; }
+main { max-width: 56rem; margin: 0 auto; }
+h1 { margin-top: 0; }
+.notice { color: #46536a; }
+.timeline { list-style: none; margin: 1.5rem 0; padding: 0 0 0 1.25rem; border-left: 2px solid #c7d0dd; }
+.event { position: relative; margin: 0 0 1rem; padding: 1rem; background: #fff; border: 1px solid #dbe2ec; border-radius: .5rem; }
+.event::before { position: absolute; top: 1.25rem; left: -1.72rem; width: .75rem; height: .75rem; content: ""; background: #47678f; border: 2px solid #f5f7fa; border-radius: 50%; }
+.event-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; }
+.event-heading h2 { margin: 0; font-size: 1.05rem; }
+.state { color: #315c43; font-weight: 650; }
+.state-transport_raised .state { color: #8b3d32; }
+.event-details { display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); gap: .75rem 1rem; margin: 1rem 0 0; }
+.event-details div { min-width: 0; }
+.event-details dt { color: #59677c; font-size: .8rem; }
+.event-details dd { margin: .1rem 0 0; overflow-wrap: anywhere; font-family: ui-monospace, monospace; }
+.empty { padding: 1rem; background: #fff; border: 1px solid #dbe2ec; border-radius: .5rem; }
+@media (max-width: 40rem) { body { padding: 1rem; } }
+</style>
+</head>
+<body>
+<main>
+<h1>Operation timeline</h1>
+<p class="notice">Metadata only. Transport status does not establish delivery or verification.</p>
+"""
+_HTML_SUFFIX = """</main>
+</body>
+</html>
+"""
 
 
 @dataclass(frozen=True)
@@ -220,6 +258,66 @@ class OperationTimeline:
         if len(encoded.encode("utf-8")) > MAX_JSON_BYTES:
             raise ValueError("operation timeline export exceeds the JSON byte limit")
         return encoded
+
+    def to_html(self) -> str:
+        """Render a bounded static HTML view of validated, allowlisted metadata."""
+
+        events = tuple(self._events)
+        if len(events) > MAX_EVENTS:
+            raise ValueError("operation timeline event list is invalid or too large")
+
+        parts: list[str] = []
+        output_bytes = 0
+
+        def append(part: str) -> None:
+            nonlocal output_bytes
+            part_bytes = len(part.encode("utf-8"))
+            if output_bytes + part_bytes > MAX_HTML_BYTES:
+                raise ValueError("operation timeline HTML exceeds the HTML byte limit")
+            parts.append(part)
+            output_bytes += part_bytes
+
+        append(_HTML_PREFIX)
+        if not events:
+            append('<p class="empty" role="status">No events recorded.</p>\n')
+        else:
+            append('<ol class="timeline" aria-label="Operation events">\n')
+            for expected_sequence, event in enumerate(events, start=1):
+                # Revalidate the allowlisted mapping before rendering. This also
+                # supports schema-v1 events that predate failure classifications.
+                validated = _event_from_mapping(
+                    event.as_dict(),
+                    expected_sequence,
+                    SCHEMA_VERSION,
+                    allow_legacy_unclassified=(expected_sequence <= self._legacy_v1_event_count),
+                )
+                sequence = _escape_html_text(str(validated.sequence))
+                state = _escape_html_text(validated.state)
+                path = _escape_html_text(validated.operation_path)
+                call_kind = _escape_html_text(validated.call_kind)
+                step_kind = _escape_html_text(validated.step_kind)
+                duration = _escape_html_text(str(validated.duration_ms))
+                append(f'<li class="event state-{state}">\n')
+                append('  <header class="event-heading">\n')
+                append(f'    <h2>Event {sequence}</h2>\n')
+                append(f'    <span class="state">{state}</span>\n')
+                append('  </header>\n')
+                append('  <dl class="event-details">\n')
+                append(f'    <div><dt>Operation path</dt><dd>{path}</dd></div>\n')
+                append(f'    <div><dt>Call kind</dt><dd>{call_kind}</dd></div>\n')
+                append(f'    <div><dt>Step kind</dt><dd>{step_kind}</dd></div>\n')
+                if validated.action is not None:
+                    action = _escape_html_text(validated.action)
+                    append(f'    <div><dt>Action</dt><dd>{action}</dd></div>\n')
+                append(f'    <div><dt>Duration</dt><dd>{duration} ms</dd></div>\n')
+                if validated.failure_kind is not None:
+                    failure_kind = _escape_html_text(validated.failure_kind)
+                    append(f'    <div><dt>Failure kind</dt><dd>{failure_kind}</dd></div>\n')
+                append('  </dl>\n')
+                append('</li>\n')
+            append('</ol>\n')
+        append(_HTML_SUFFIX)
+        return "".join(parts)
 
     @classmethod
     def from_json(cls, data: str | bytes) -> "OperationTimeline":
@@ -390,6 +488,12 @@ def _event_from_mapping(
         failure_kind=raw_event.get("failure_kind"),
         require_failure_kind=(schema_version == SCHEMA_VERSION and not allow_legacy_unclassified),
     )
+
+
+def _escape_html_text(value: str) -> str:
+    """Escape dynamic text for HTML text and quoted attribute contexts."""
+
+    return escape(value, quote=True)
 
 
 def transport_failure_kind(error: BaseException) -> str:
