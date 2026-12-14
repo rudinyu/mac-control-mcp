@@ -1748,7 +1748,7 @@ private final class MacControlServer: MCPServer {
                         "include_text_diff": ["type": "boolean", "default": false,
                                                "description": "For wait_region only: compare local OCR of the consumed ROI and final stable ROI. Returns only region_stability.text_changed; recognized text is never returned. Default false."],
                         "include_pixel_diff": ["type": "boolean", "default": false,
-                                               "description": "For wait_region only: compare RGBA8 pixels in the consumed and final stable ROI. Returns only changed_pixel_count and half-open screenshot-pixel bounds; unchanged bounds are null. Pixel data is never returned. Default false; both crops share the 64 MiB bound."],
+                                               "description": "For wait_region only: compare RGBA8 pixels in the consumed and final stable ROI. Returns the exact changed_pixel_count and half-open screenshot-pixel bounds; unchanged bounds are null. Also returns up to 64 individual 8-connected changed regions in top-left order. regions_truncated is true when more regions exist or the bounded region-detail scratch budget is exceeded; on scratch exhaustion the region list is empty. Pixel data is never returned. Default false; both crops share the 64 MiB bound."],
                         "timeout_ms": ["type": "integer", "minimum": 1000, "maximum": 10000, "default": 5000,
                                        "description": "For wait_region only: deadline starts before shared input-lock waiting and includes queue, capture, and stability checks. Synchronous WindowServer calls can return late; a late result has no screenshot ID. Must exceed stable_for_ms. Default 5000."],
                         "include_accessibility": ["type": "boolean", "description": "For action=screenshot only, also read a bounded Accessibility tree without activating the app. It is marked paired only if it matches the captured process, window ID, and position. If screenshot capture fails but AX succeeds, returns the tree and capture reason without a screenshot_id. Default false."],
@@ -1804,8 +1804,16 @@ private final class MacControlServer: MCPServer {
                                 "x": integer, "y": integer, "width": integer, "height": integer
                             ], "required": ["x", "y", "width", "height"], "additionalProperties": false,
                                 "description": "Optional half-open bounding rectangle in full screenshot pixels; null when no RGBA8 pixel changed."],
-                        ], "required": ["changed_pixel_count", "bounds"],
-                            "description": "Present only when include_pixel_diff was true; exact changed-pixel count and bounds only, never pixel data."],
+                            "regions": ["type": "array", "items": ["type": "object", "properties": [
+                                "changed_pixel_count": integer,
+                                "bounds": ["type": "object", "properties": [
+                                    "x": integer, "y": integer, "width": integer, "height": integer
+                                ], "required": ["x", "y", "width", "height"], "additionalProperties": false,
+                                  "description": "Half-open bounds in full screenshot pixels for one 8-connected changed region."]
+                            ], "required": ["changed_pixel_count", "bounds"], "additionalProperties": false]],
+                            "regions_truncated": ["type": "boolean", "description": "True when the 64-region output cap omits components or bounded scratch prevents complete enumeration; in the latter case regions is empty."],
+                        ], "required": ["changed_pixel_count", "bounds", "regions", "regions_truncated"],
+                            "description": "Present only when include_pixel_diff was true; exact aggregate count and bounds plus bounded 8-connected region details, never pixel data."],
                         "stable_observation_count": integer, "observation_count": integer
                     ], "required": ["status", "pixels_changed", "stable_observation_count", "observation_count"]],
                     "expected_text_observed": ["type": "boolean", "description": "Present only when expected_text was requested; true means local Vision matched text inside the requested region after the pixels were stable. OCR text is not returned."],
@@ -3674,7 +3682,19 @@ private final class MacControlServer: MCPServer {
             }
             stability["pixel_diff"] = [
                 "changed_pixel_count": pixelDiff.changedPixelCount,
-                "bounds": bounds
+                "bounds": bounds,
+                "regions": pixelDiff.regions.map { region in
+                    [
+                        "changed_pixel_count": region.changedPixelCount,
+                        "bounds": [
+                            "x": region.bounds.x,
+                            "y": region.bounds.y,
+                            "width": region.bounds.width,
+                            "height": region.bounds.height
+                        ]
+                    ] as [String: Any]
+                },
+                "regions_truncated": pixelDiff.regionsTruncated
             ]
         }
         let pixelStabilitySummary = request.requiresChange
