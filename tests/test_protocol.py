@@ -1569,9 +1569,12 @@ class MCPProtocolTests(unittest.TestCase):
         properties = markup["inputSchema"]["properties"]
         self.assertEqual(set(properties),
                          {"app", "background", "window", "display", "full_resolution", "annotations", "redactions", "ocr",
-                          "capture_method", "include_ocr_candidates"})
+                          "capture_method", "include_ocr_candidates", "number_ocr_candidates"})
         self.assertEqual(properties["include_ocr_candidates"]["type"], "boolean")
         self.assertIn("Requires ocr:true", properties["include_ocr_candidates"]["description"])
+        self.assertEqual(properties["number_ocr_candidates"]["type"], "boolean")
+        self.assertIn("Requires include_ocr_candidates:true and ocr:true",
+                      properties["number_ocr_candidates"]["description"])
         self.assertEqual(properties["capture_method"]["enum"], ["auto", "skylight"])
         self.assertEqual(properties["redactions"]["items"]["required"], ["x", "y", "width", "height"])
         self.assertEqual(properties["annotations"]["items"]["required"], ["type", "x1", "y1", "x2", "y2"])
@@ -1580,6 +1583,11 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertEqual(candidates["type"], "array")
         self.assertEqual(candidates["maxItems"], 100)
         self.assertEqual(candidates["items"]["properties"]["verified"]["type"], "boolean")
+        self.assertEqual(candidates["items"]["properties"]["index"]["minimum"], 1)
+        self.assertEqual(candidates["items"]["properties"]["marker_bounds"]["properties"]["x"]["type"],
+                         "integer")
+        self.assertNotIn("index", candidates["items"]["required"])
+        self.assertNotIn("marker_bounds", candidates["items"]["required"])
         self.assertIn("recognized_text_candidates", markup["outputSchema"]["required"])
         self.assertEqual(markup["outputSchema"]["properties"]["coordinate_space"]["enum"], ["display", "window"])
         self.assertEqual(markup["outputSchema"]["properties"]["screenshot_id"]["type"], "string")
@@ -1600,6 +1608,16 @@ class MCPProtocolTests(unittest.TestCase):
 
         rejected = self.error_details("mac_screenshot_markup", {
             "ocr": False, "include_ocr_candidates": True
+        })
+        self.assertEqual(rejected, {"code": "INVALID_ARGS", "delivered": False, "retry": "fix"})
+        rejected = self.error_details("mac_screenshot_markup", {"number_ocr_candidates": True})
+        self.assertEqual(rejected, {"code": "INVALID_ARGS", "delivered": False, "retry": "fix"})
+        rejected = self.error_details("mac_screenshot_markup", {
+            "include_ocr_candidates": True, "number_ocr_candidates": True, "ocr": False
+        })
+        self.assertEqual(rejected, {"code": "INVALID_ARGS", "delivered": False, "retry": "fix"})
+        rejected = self.error_details("mac_screenshot_markup", {
+            "include_ocr_candidates": True, "number_ocr_candidates": 1
         })
         self.assertEqual(rejected, {"code": "INVALID_ARGS", "delivered": False, "retry": "fix"})
 

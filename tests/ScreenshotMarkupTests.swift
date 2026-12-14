@@ -31,6 +31,47 @@ private func isOpaqueBlack(_ image: CGImage, x: Int, y: Int) -> Bool {
             && pixel.alphaComponent > 0.99)
 }
 
+private func topLeftVisionBox(x: Int, y: Int, width: Int, height: Int,
+                              imageWidth: Int, imageHeight: Int) -> CGRect {
+    CGRect(x: Double(x) / Double(imageWidth),
+           y: 1 - Double(y + height) / Double(imageHeight),
+           width: Double(width) / Double(imageWidth),
+           height: Double(height) / Double(imageHeight))
+}
+
+private func containsBlueBadgePixel(_ image: CGImage) -> Bool {
+    let rep = NSBitmapImageRep(cgImage: image)
+    for x in 0..<image.width {
+        for y in 0..<image.height {
+            guard let pixel = rep.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { continue }
+            if pixel.redComponent < 0.2 && pixel.greenComponent < 0.4 && pixel.blueComponent > 0.4 {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+private func containsWhitePixelInsideMarker(_ image: CGImage,
+                                            marker: ScreenshotMarkup.PixelRect) -> Bool {
+    let rep = NSBitmapImageRep(cgImage: image)
+    let minX = marker.x + 3
+    let maxX = marker.x + marker.width - 3
+    let topY = marker.y + 3
+    let flippedTopY = image.height - marker.y - marker.height + 3
+    for startY in [topY, flippedTopY] {
+        for x in minX..<maxX {
+            for y in startY..<(startY + marker.height - 6) {
+                guard let pixel = rep.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { continue }
+                if pixel.redComponent > 0.8 && pixel.greenComponent > 0.8 && pixel.blueComponent > 0.8 {
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
 private func imageWithText() -> CGImage {
     let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 640, pixelsHigh: 128, bitsPerSample: 8,
                                samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
@@ -57,6 +98,8 @@ private enum ScreenshotMarkupTests {
         testRasterOrderAndOpaqueRedaction()
         testOCRCandidateCoordinatesAndPrivacyBoundary()
         testOCRCandidateLimitsAndValidation()
+        testNumberedOCRCandidateMarkersAndInputProtection()
+        testNumberedOCRCandidatePrerequisitesAndPlacementFailure()
         testBadRegionsAreRejected()
         testRedactionsBlockMouseCoordinates()
         testScreenshotWindowPairSelection()
@@ -127,8 +170,191 @@ private enum ScreenshotMarkupTests {
             check("candidate carries OCR text and confidence",
                   result.recognizedTextCandidates.first?.text == "Retina target"
                     && result.recognizedTextCandidates.first?.confidence == 0.91)
+            check("numbered-candidate option defaults to no marker metadata",
+                  result.candidateMarkerRects.isEmpty
+                    && result.recognizedTextCandidates.first?.index == nil
+                    && result.recognizedTextCandidates.first?.markerBounds == nil)
+            let withoutCandidates = try ScreenshotMarkup.process(
+                source: source, annotations: [],
+                redactions: [.init(x: 0.25, y: 0.25, width: 0.5, height: 0.5)],
+                recognizeText: true,
+                textRecognizer: { _ in ["legacy OCR stays available"] })
+            check("candidate options leave the unnumbered PNG render unchanged",
+                  result.png == withoutCandidates.png)
         } catch {
             check("OCR candidate processing succeeds: \(error.localizedDescription)", false)
+        }
+    }
+
+    private static func testNumberedOCRCandidateMarkersAndInputProtection() {
+        let source = solidImage(width: 120, height: 120)
+        let observations = [
+            ScreenshotMarkup.TextObservation(text: "bottom-left",
+                                             boundingBox: topLeftVisionBox(x: 10, y: 80, width: 20, height: 10,
+                                                                           imageWidth: 120, imageHeight: 120),
+                                             confidence: 0.9),
+            ScreenshotMarkup.TextObservation(text: "top-right",
+                                             boundingBox: topLeftVisionBox(x: 70, y: 20, width: 20, height: 10,
+                                                                           imageWidth: 120, imageHeight: 120),
+                                             confidence: 0.9),
+            ScreenshotMarkup.TextObservation(text: "top-left",
+                                             boundingBox: topLeftVisionBox(x: 10, y: 20, width: 20, height: 10,
+                                                                           imageWidth: 120, imageHeight: 120),
+                                             confidence: 0.9)
+        ]
+        do {
+            let result = try ScreenshotMarkup.process(
+                source: source, annotations: [], redactions: [], recognizeText: true,
+                includeTextCandidates: true, numberTextCandidates: true,
+                candidateRecognizer: { _ in observations })
+            check("numbered candidates sort top-to-bottom then left-to-right",
+                  result.recognizedTextCandidates.map(\.text) == ["top-left", "top-right", "bottom-left"]
+                    && result.recognizedTextCandidates.map(\.index) == [1, 2, 3])
+            check("each numbered candidate has its matching visible marker bounds",
+                  result.recognizedTextCandidates.enumerated().allSatisfy { offset, candidate in
+                      candidate.index == offset + 1 && candidate.markerBounds == result.candidateMarkerRects[offset]
+                  })
+            let markerRects = result.candidateMarkerRects.map {
+                CGRect(x: CGFloat($0.x), y: CGFloat($0.y),
+                       width: CGFloat($0.width), height: CGFloat($0.height))
+            }
+            check("numbered badge rectangles do not overlap each other or OCR text",
+                  markerRects.enumerated().allSatisfy { index, marker in
+                      !markerRects.dropFirst(index + 1).contains(where: { marker.intersects($0) })
+                        && !result.recognizedTextCandidates.contains { candidate in
+                            marker.intersects(CGRect(x: CGFloat(candidate.bounds.x), y: CGFloat(candidate.bounds.y),
+                                                     width: CGFloat(candidate.bounds.width),
+                                                     height: CGFloat(candidate.bounds.height)))
+                        }
+                  })
+            check("numbered markers are drawn visibly into the returned image",
+                  containsBlueBadgePixel(result.image) && result.png != NSBitmapImageRep(cgImage: source).representation(using: .png, properties: [:]))
+            check("the one-based numeral is drawn inside its badge",
+                  result.candidateMarkerRects.first.map {
+                      containsWhitePixelInsideMarker(result.image, marker: $0)
+                  } == true)
+            let inputProtectedRects = ScreenshotMarkup.candidateMarkerPixelRects(result.candidateMarkerRects)
+            if let marker = result.candidateMarkerRects.first {
+                let center = CGPoint(x: CGFloat(marker.x) + CGFloat(marker.width) / 2,
+                                     y: CGFloat(marker.y) + CGFloat(marker.height) / 2)
+                check("a click on a numbered marker pixel is protected",
+                      ScreenshotMarkup.pointIntersectsRedaction(center, rects: inputProtectedRects))
+                check("a drag crossing a numbered marker pixel is protected",
+                      ScreenshotMarkup.segmentIntersectsRedaction(
+                        from: CGPoint(x: 0, y: center.y), to: CGPoint(x: 119, y: center.y),
+                        rects: inputProtectedRects))
+                check("candidate text pixels remain outside marker input protection",
+                      !ScreenshotMarkup.pointIntersectsRedaction(CGPoint(x: 15, y: 25), rects: inputProtectedRects))
+            } else {
+                check("numbered marker rectangles are present", false)
+            }
+        } catch {
+            check("numbered candidate rendering succeeds: \(error.localizedDescription)", false)
+        }
+
+        let redactions = [ScreenshotMarkup.UnitRect(x: 0.25, y: 0.16, width: 0.16, height: 0.16)]
+        do {
+            let result = try ScreenshotMarkup.process(
+                source: source, annotations: [], redactions: redactions, recognizeText: true,
+                includeTextCandidates: true, numberTextCandidates: true,
+                candidateRecognizer: { _ in [
+                    .init(text: "near redaction",
+                          boundingBox: topLeftVisionBox(x: 30, y: 40, width: 20, height: 10,
+                                                        imageWidth: 120, imageHeight: 120),
+                          confidence: 0.9)
+                ] })
+            let redactionRects = ScreenshotMarkup.redactionPixelRects(redactions, width: 120, height: 120)
+            check("marker placement avoids opaque redactions",
+                  result.candidateMarkerRects.allSatisfy { marker in
+                      let rect = CGRect(x: CGFloat(marker.x), y: CGFloat(marker.y),
+                                        width: CGFloat(marker.width), height: CGFloat(marker.height))
+                      return !redactionRects.contains(where: { $0.intersects(rect) })
+                  })
+            check("redaction remains visible after marker rendering",
+                  (0..<120).contains { x in (0..<120).contains { y in isOpaqueBlack(result.image, x: x, y: y) } })
+        } catch {
+            check("redaction-safe marker placement succeeds: \(error.localizedDescription)", false)
+        }
+
+        let truncatedSource = solidImage(width: 300, height: 1_000)
+        let longText = String(repeating: "x", count: ScreenshotMarkup.maximumCandidateTextLength)
+        let truncatedObservations = (0..<19).map { index in
+            ScreenshotMarkup.TextObservation(
+                text: longText,
+                boundingBox: topLeftVisionBox(x: 10, y: 20 + index * 30, width: 10, height: 10,
+                                              imageWidth: 300, imageHeight: 1_000),
+                confidence: 0.9
+            )
+        } + [
+            ScreenshotMarkup.TextObservation(
+                text: longText,
+                boundingBox: topLeftVisionBox(x: 100, y: 620, width: 10, height: 10,
+                                              imageWidth: 300, imageHeight: 1_000),
+                confidence: 0.9
+            ),
+            ScreenshotMarkup.TextObservation(
+                text: "omitted valid OCR box",
+                boundingBox: topLeftVisionBox(x: 112, y: 620, width: 22, height: 10,
+                                              imageWidth: 300, imageHeight: 1_000),
+                confidence: 0.9
+            )
+        ]
+        let markerBlockingRedaction = [ScreenshotMarkup.UnitRect(x: 0.30, y: 0.60, width: 0.07, height: 0.019)]
+        do {
+            let result = try ScreenshotMarkup.process(
+                source: truncatedSource, annotations: [], redactions: markerBlockingRedaction,
+                recognizeText: true, includeTextCandidates: true, numberTextCandidates: true,
+                candidateRecognizer: { _ in truncatedObservations })
+            let omittedBox = CGRect(x: 112, y: 620, width: 22, height: 10)
+            let finalCandidate = result.recognizedTextCandidates.last
+            let finalMarker = finalCandidate?.markerBounds.map {
+                CGRect(x: CGFloat($0.x), y: CGFloat($0.y),
+                       width: CGFloat($0.width), height: CGFloat($0.height))
+            }
+            check("marker placement avoids valid OCR boxes omitted by output truncation",
+                  result.recognizedTextCandidates.count == 20 && finalCandidate?.index == 20
+                    && finalMarker.map { !$0.intersects(omittedBox) } == true)
+        } catch {
+            check("truncated OCR boxes remain placement obstacles: \(error.localizedDescription)", false)
+        }
+    }
+
+    private static func testNumberedOCRCandidatePrerequisitesAndPlacementFailure() {
+        let source = solidImage(width: 120, height: 120)
+        do {
+            _ = try ScreenshotMarkup.process(
+                source: source, annotations: [], redactions: [], recognizeText: true,
+                numberTextCandidates: true, candidateRecognizer: { _ in [] })
+            check("numbering requires include_ocr_candidates", false)
+        } catch ScreenshotMarkupError.numberedCandidatesRequireOCRCandidates {
+            check("numbering requires include_ocr_candidates", true)
+        } catch {
+            check("numbering reports the prerequisite error", false)
+        }
+        do {
+            _ = try ScreenshotMarkup.process(
+                source: source, annotations: [], redactions: [], recognizeText: false,
+                includeTextCandidates: true, numberTextCandidates: true,
+                candidateRecognizer: { _ in [] })
+            check("numbering requires OCR", false)
+        } catch ScreenshotMarkupError.numberedCandidatesRequireOCRCandidates {
+            check("numbering requires OCR", true)
+        } catch {
+            check("numbering reports the OCR prerequisite error", false)
+        }
+        do {
+            _ = try ScreenshotMarkup.process(
+                source: source, annotations: [], redactions: [], recognizeText: true,
+                includeTextCandidates: true, numberTextCandidates: true,
+                candidateRecognizer: { _ in [
+                    .init(text: "fills the image", boundingBox: CGRect(x: 0, y: 0, width: 1, height: 1),
+                          confidence: 0.9)
+                ] })
+            check("unsafe badge placement fails closed", false)
+        } catch ScreenshotMarkupError.candidateMarkerPlacementFailed {
+            check("unsafe badge placement fails closed", true)
+        } catch {
+            check("unsafe badge placement reports the marker error", false)
         }
     }
 

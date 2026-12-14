@@ -1,4 +1,5 @@
 import AppKit
+import CoreText
 import Foundation
 import Vision
 
@@ -7,6 +8,8 @@ enum ScreenshotMarkupError: LocalizedError {
     case invalidPoint
     case invalidRectangle
     case invalidLineWidth
+    case numberedCandidatesRequireOCRCandidates
+    case candidateMarkerPlacementFailed
     case imageTooLarge
     case renderFailed
     case encodeFailed
@@ -22,6 +25,10 @@ enum ScreenshotMarkupError: LocalizedError {
             return "Redactions must have positive width and height and stay inside the image."
         case .invalidLineWidth:
             return "Annotation line_width must be a finite number from 1 to 32 pixels."
+        case .numberedCandidatesRequireOCRCandidates:
+            return "number_ocr_candidates requires include_ocr_candidates:true and ocr:true."
+        case .candidateMarkerPlacementFailed:
+            return "A numbered OCR candidate marker could not be placed safely outside redactions and candidate text."
         case .imageTooLarge:
             return "The screenshot is too large to process safely."
         case .renderFailed:
@@ -103,11 +110,29 @@ enum ScreenshotMarkup {
         let confidence: Double
     }
 
+    private struct CandidateDraft {
+        let observation: TextObservation
+        let bounds: PixelRect
+        let originalIndex: Int
+    }
+
     struct TextCandidate {
         let text: String
         let bounds: PixelRect
         let confidence: Double
         let textTruncated: Bool
+        let index: Int?
+        let markerBounds: PixelRect?
+
+        init(text: String, bounds: PixelRect, confidence: Double, textTruncated: Bool,
+             index: Int? = nil, markerBounds: PixelRect? = nil) {
+            self.text = text
+            self.bounds = bounds
+            self.confidence = confidence
+            self.textTruncated = textTruncated
+            self.index = index
+            self.markerBounds = markerBounds
+        }
     }
 
     struct Rendered {
@@ -115,6 +140,7 @@ enum ScreenshotMarkup {
         let png: Data
         let recognizedText: [String]
         let recognizedTextCandidates: [TextCandidate]
+        let candidateMarkerRects: [PixelRect]
         let width: Int
         let height: Int
     }
@@ -125,6 +151,8 @@ enum ScreenshotMarkup {
     static let maximumCandidateTextCharacters = 10_000
     private static let maximumRecognitionObservations = 300
     private static let maximumRecognizedTextCharacters = 20_000
+    private static let candidateMarkerHeight = 18
+    private static let candidateMarkerGap = 2
 
     // A selected AX window may be chosen from a larger app window set only when the match is one-to-one in
     // both directions. Without a ref, the image must identify exactly one pair for the app.
@@ -200,8 +228,12 @@ enum ScreenshotMarkup {
     // The optional recognizers are test seams. The normal app and MCP path use Vision on the final raster.
     static func process(source: CGImage, annotations: [Annotation], redactions: [UnitRect], recognizeText: Bool,
                         includeTextCandidates: Bool = false,
+                        numberTextCandidates: Bool = false,
                         textRecognizer: ((CGImage) throws -> [String])? = nil,
                         candidateRecognizer: ((CGImage) throws -> [TextObservation])? = nil) throws -> Rendered {
+        guard !numberTextCandidates || (includeTextCandidates && recognizeText) else {
+            throw ScreenshotMarkupError.numberedCandidatesRequireOCRCandidates
+        }
         guard annotations.count <= maximumShapes, redactions.count <= maximumShapes else {
             throw ScreenshotMarkupError.tooManyShapes
         }
@@ -275,34 +307,40 @@ enum ScreenshotMarkup {
         }
         context.restoreGState()
 
-        guard let finalImage = context.makeImage() else { throw ScreenshotMarkupError.renderFailed }
-        guard let png = NSBitmapImageRep(cgImage: finalImage).representation(using: .png, properties: [:]) else {
-            throw ScreenshotMarkupError.encodeFailed
-        }
-        guard png.count <= 32 * 1024 * 1024 else { throw ScreenshotMarkupError.imageTooLarge }
+        guard let redactedImage = context.makeImage() else { throw ScreenshotMarkupError.renderFailed }
 
         let recognizedText: [String]
-        let recognizedTextCandidates: [TextCandidate]
+        var recognizedTextCandidates: [TextCandidate]
+        var candidateMarkerRects: [PixelRect] = []
+        var candidateObservationRects: [CGRect] = []
         if recognizeText {
             do {
                 if includeTextCandidates {
                     let observations: [TextObservation]
                     if let candidateRecognizer {
-                        observations = try candidateRecognizer(finalImage)
+                        observations = try candidateRecognizer(redactedImage)
                     } else {
-                        observations = try recognizeObservations(finalImage)
+                        observations = try recognizeObservations(redactedImage)
                     }
                     if let textRecognizer {
-                        recognizedText = try textRecognizer(finalImage)
+                        recognizedText = try textRecognizer(redactedImage)
                     } else {
                         recognizedText = legacyTextLines(from: observations)
                     }
-                    recognizedTextCandidates = makeTextCandidates(from: observations, width: width, height: height)
+                    recognizedTextCandidates = makeTextCandidates(
+                        from: observations, width: width, height: height,
+                        stableTopLeftOrder: numberTextCandidates
+                    )
+                    if numberTextCandidates {
+                        candidateObservationRects = candidateObservationPixelRects(
+                            from: observations, width: width, height: height
+                        )
+                    }
                 } else if let textRecognizer {
-                    recognizedText = try textRecognizer(finalImage)
+                    recognizedText = try textRecognizer(redactedImage)
                     recognizedTextCandidates = []
                 } else {
-                    recognizedText = legacyTextLines(from: try recognizeObservations(finalImage))
+                    recognizedText = legacyTextLines(from: try recognizeObservations(redactedImage))
                     recognizedTextCandidates = []
                 }
             } catch let error as ScreenshotMarkupError {
@@ -314,8 +352,27 @@ enum ScreenshotMarkup {
             recognizedText = []
             recognizedTextCandidates = []
         }
-        return Rendered(image: finalImage, png: png, recognizedText: recognizedText,
+
+        let outputImage: CGImage
+        if numberTextCandidates {
+            let numbered = try numberCandidates(recognizedTextCandidates,
+                                                candidateObservationRects: candidateObservationRects,
+                                                redactions: redactions,
+                                                width: width, height: height)
+            recognizedTextCandidates = numbered.candidates
+            candidateMarkerRects = numbered.markerRects
+            outputImage = try imageByDrawingCandidateMarkers(on: redactedImage,
+                                                              candidates: recognizedTextCandidates)
+        } else {
+            outputImage = redactedImage
+        }
+        guard let png = NSBitmapImageRep(cgImage: outputImage).representation(using: .png, properties: [:]) else {
+            throw ScreenshotMarkupError.encodeFailed
+        }
+        guard png.count <= 32 * 1024 * 1024 else { throw ScreenshotMarkupError.imageTooLarge }
+        return Rendered(image: outputImage, png: png, recognizedText: recognizedText,
                         recognizedTextCandidates: recognizedTextCandidates,
+                        candidateMarkerRects: candidateMarkerRects,
                         width: width, height: height)
     }
 
@@ -392,19 +449,27 @@ enum ScreenshotMarkup {
     }
 
     private static func makeTextCandidates(from observations: [TextObservation], width: Int,
-                                           height: Int) -> [TextCandidate] {
+                                           height: Int, stableTopLeftOrder: Bool) -> [TextCandidate] {
         guard width > 0, height > 0 else { return [] }
-        var candidates: [TextCandidate] = []
-        var characterBudget = maximumCandidateTextCharacters
-        for observation in observations.prefix(maximumRecognitionObservations) {
-            guard candidates.count < maximumTextCandidates,
-                  characterBudget > 0,
-                  !observation.text.isEmpty,
+        var drafts: [CandidateDraft] = observations.prefix(maximumRecognitionObservations).enumerated().compactMap { element in
+            let (index, observation) = element
+            guard !observation.text.isEmpty,
                   observation.confidence.isFinite,
                   (0...1).contains(observation.confidence),
                   let bounds = pixelBounds(for: observation.boundingBox, width: width, height: height) else {
-                continue
+                return nil
             }
+            return CandidateDraft(observation: observation, bounds: bounds, originalIndex: index)
+        }
+        if stableTopLeftOrder {
+            drafts.sort(by: candidateDraftPrecedes)
+        }
+
+        var candidates: [TextCandidate] = []
+        var characterBudget = maximumCandidateTextCharacters
+        for draft in drafts {
+            guard candidates.count < maximumTextCandidates, characterBudget > 0 else { break }
+            let observation = draft.observation
             let scalarLimit = min(observation.text.unicodeScalars.count,
                                   min(maximumCandidateTextLength, characterBudget))
             guard scalarLimit > 0 else { continue }
@@ -417,12 +482,168 @@ enum ScreenshotMarkup {
                 scalarCount += characterScalars
             }
             guard scalarCount > 0 else { continue }
-            candidates.append(TextCandidate(text: text, bounds: bounds,
+            candidates.append(TextCandidate(text: text, bounds: draft.bounds,
                                             confidence: observation.confidence,
                                             textTruncated: text != observation.text))
             characterBudget -= scalarCount
         }
         return candidates
+    }
+
+    private static func candidateDraftPrecedes(_ lhs: CandidateDraft, _ rhs: CandidateDraft) -> Bool {
+        if lhs.bounds.y != rhs.bounds.y { return lhs.bounds.y < rhs.bounds.y }
+        if lhs.bounds.x != rhs.bounds.x { return lhs.bounds.x < rhs.bounds.x }
+        if lhs.observation.text != rhs.observation.text { return lhs.observation.text < rhs.observation.text }
+        if lhs.bounds.height != rhs.bounds.height { return lhs.bounds.height < rhs.bounds.height }
+        if lhs.bounds.width != rhs.bounds.width { return lhs.bounds.width < rhs.bounds.width }
+        if lhs.observation.confidence != rhs.observation.confidence {
+            return lhs.observation.confidence > rhs.observation.confidence
+        }
+        return lhs.originalIndex < rhs.originalIndex
+    }
+
+    private static func numberCandidates(_ candidates: [TextCandidate],
+                                         candidateObservationRects: [CGRect], redactions: [UnitRect],
+                                         width: Int, height: Int)
+        throws -> (candidates: [TextCandidate], markerRects: [PixelRect]) {
+        guard !candidates.isEmpty else { return ([], []) }
+        let redactionRects = redactionPixelRects(redactions, width: width, height: height)
+        var placedMarkerRects: [CGRect] = []
+        var numbered: [TextCandidate] = []
+        var markerBounds: [PixelRect] = []
+        numbered.reserveCapacity(candidates.count)
+        markerBounds.reserveCapacity(candidates.count)
+
+        for (offset, candidate) in candidates.enumerated() {
+            let index = offset + 1
+            guard let marker = placeCandidateMarker(index: index, candidate: candidate.bounds,
+                                                    candidateRects: candidateObservationRects,
+                                                    redactionRects: redactionRects,
+                                                    placedMarkerRects: placedMarkerRects,
+                                                    width: width, height: height) else {
+                throw ScreenshotMarkupError.candidateMarkerPlacementFailed
+            }
+            let rect = CGRect(x: CGFloat(marker.x), y: CGFloat(marker.y),
+                              width: CGFloat(marker.width), height: CGFloat(marker.height))
+            placedMarkerRects.append(rect.insetBy(dx: -1, dy: -1))
+            markerBounds.append(marker)
+            numbered.append(TextCandidate(text: candidate.text, bounds: candidate.bounds,
+                                          confidence: candidate.confidence,
+                                          textTruncated: candidate.textTruncated,
+                                          index: index, markerBounds: marker))
+        }
+        return (numbered, markerBounds)
+    }
+
+    private static func candidateObservationPixelRects(from observations: [TextObservation],
+                                                        width: Int, height: Int) -> [CGRect] {
+        observations.prefix(maximumRecognitionObservations).compactMap { observation in
+            guard !observation.text.isEmpty,
+                  observation.confidence.isFinite,
+                  (0...1).contains(observation.confidence),
+                  let bounds = pixelBounds(for: observation.boundingBox, width: width, height: height) else {
+                return nil
+            }
+            return CGRect(x: CGFloat(bounds.x), y: CGFloat(bounds.y),
+                          width: CGFloat(bounds.width), height: CGFloat(bounds.height))
+                .insetBy(dx: -1, dy: -1)
+        }
+    }
+
+    private static func placeCandidateMarker(index: Int, candidate: PixelRect,
+                                             candidateRects: [CGRect], redactionRects: [CGRect],
+                                             placedMarkerRects: [CGRect], width: Int, height: Int) -> PixelRect? {
+        let markerWidth = max(18, String(index).count * 7 + 8)
+        let markerHeight = candidateMarkerHeight
+        let gap = candidateMarkerGap
+        let candidateRight = candidate.x + candidate.width
+        let candidateBottom = candidate.y + candidate.height
+        let positions = [
+            (candidate.x, candidate.y - gap - markerHeight),
+            (candidateRight - markerWidth, candidate.y - gap - markerHeight),
+            (candidateRight + gap, candidate.y),
+            (candidateRight + gap, candidateBottom - markerHeight),
+            (candidate.x, candidateBottom + gap),
+            (candidateRight - markerWidth, candidateBottom + gap),
+            (candidate.x - markerWidth - gap, candidate.y),
+            (candidate.x - markerWidth - gap, candidateBottom - markerHeight)
+        ]
+        for (x, y) in positions {
+            guard x >= 0, y >= 0, x + markerWidth <= width, y + markerHeight <= height else { continue }
+            let marker = CGRect(x: CGFloat(x), y: CGFloat(y),
+                                width: CGFloat(markerWidth), height: CGFloat(markerHeight))
+            let safetyRect = marker.insetBy(dx: -1, dy: -1)
+            guard !redactionRects.contains(where: { $0.intersects(safetyRect) }),
+                  !candidateRects.contains(where: { $0.intersects(safetyRect) }),
+                  !placedMarkerRects.contains(where: { $0.intersects(safetyRect) }) else { continue }
+            return PixelRect(x: x, y: y, width: markerWidth, height: markerHeight)
+        }
+        return nil
+    }
+
+    private static func imageByDrawingCandidateMarkers(on image: CGImage,
+                                                       candidates: [TextCandidate]) throws -> CGImage {
+        guard !candidates.isEmpty else { return image }
+        let width = image.width
+        let height = image.height
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: width * 4, space: colorSpace,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                                        | CGBitmapInfo.byteOrder32Big.rawValue) else {
+            throw ScreenshotMarkupError.renderFailed
+        }
+        let bounds = CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height))
+        context.setBlendMode(.copy)
+        context.setFillColor(CGColor(gray: 0, alpha: 1))
+        context.fill(bounds)
+        context.setBlendMode(.normal)
+        context.draw(image, in: bounds)
+
+        let font = CTFontCreateWithName("Helvetica-Bold" as CFString, 11, nil)
+        let textColor = CGColor(gray: 1, alpha: 1)
+        let fillColor = CGColor(red: 0.04, green: 0.20, blue: 0.58, alpha: 1)
+        for candidate in candidates {
+            guard let index = candidate.index, let marker = candidate.markerBounds else {
+                throw ScreenshotMarkupError.candidateMarkerPlacementFailed
+            }
+            let rect = CGRect(x: CGFloat(marker.x),
+                              y: CGFloat(height - marker.y - marker.height),
+                              width: CGFloat(marker.width), height: CGFloat(marker.height))
+            let path = CGPath(roundedRect: rect, cornerWidth: rect.height / 2,
+                              cornerHeight: rect.height / 2, transform: nil)
+            context.addPath(path)
+            context.setFillColor(fillColor)
+            context.fillPath()
+            context.addPath(path)
+            context.setStrokeColor(textColor)
+            context.setLineWidth(1)
+            context.strokePath()
+
+            let attributes: [NSAttributedString.Key: Any] = [
+                NSAttributedString.Key(kCTFontAttributeName as String): font,
+                NSAttributedString.Key(kCTForegroundColorAttributeName as String): textColor
+            ]
+            let line = CTLineCreateWithAttributedString(
+                NSAttributedString(string: String(index), attributes: attributes)
+            )
+            var ascent: CGFloat = 0
+            var descent: CGFloat = 0
+            var leading: CGFloat = 0
+            let textWidth = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
+            context.textPosition = CGPoint(x: rect.midX - textWidth / 2,
+                                           y: rect.midY - (ascent - descent) / 2)
+            CTLineDraw(line, context)
+        }
+        guard let markedImage = context.makeImage() else { throw ScreenshotMarkupError.renderFailed }
+        return markedImage
+    }
+
+    static func candidateMarkerPixelRects(_ markers: [PixelRect]) -> [CGRect] {
+        markers.map {
+            CGRect(x: CGFloat($0.x), y: CGFloat($0.y),
+                   width: CGFloat($0.width), height: CGFloat($0.height)).insetBy(dx: -0.5, dy: -0.5)
+        }
     }
 
     // Reject invalid or partially out-of-image Vision boxes instead of rounding them into misleading coordinates.

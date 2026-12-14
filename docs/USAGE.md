@@ -162,7 +162,9 @@ Accepts the same display or window target as `mac_screenshot`. It returns a PNG 
 
 Set `include_ocr_candidates: true` to also return `recognized_text_candidates`. Each candidate includes the recognized text, Vision confidence, source, and a `bounds` rectangle in integer pixels from the top-left of the complete returned image. The rectangle uses that image's pixel dimensions, including Retina pixels. Each candidate repeats the response's `screenshot_id`; `verified` is always false. Candidates come from the final redacted image and are suggestions only: they do not confirm that text or a control is correct and do not authorize an input action. Inspect the image, then use the same fresh `screenshot_id` and visible coordinates if you choose to act. The existing screenshot lifetime and redaction click and drag blocks still apply. This option returns bounds for the full image; it does not crop or enlarge regions.
 
-Use the returned image directly for the next `mac_mouse` call. Choose a visible point outside all redactions. A drag must also stay clear of redactions along its path.
+Set `number_ocr_candidates: true` as well (it requires `include_ocr_candidates: true` and `ocr: true`) to draw one-based badges on the image. Candidates are returned in top-to-bottom, then left-to-right order, with a matching `index` and `marker_bounds`. Badges avoid OCR text boxes, redactions, and other badges. If any badge cannot be placed safely, the marked screenshot fails and issues no usable input token. A click on a badge pixel or a drag crossing a badge is refused before a mouse event is sent. The numbers only help match visible badges to OCR suggestions; they do not verify a control or authorize a click.
+
+Use the returned image directly for the next `mac_mouse` call. Choose a visible point outside all redactions and numbered badges. A drag must also stay clear of these areas along its path.
 
 | Parameter | Type | Notes |
 | --- | --- | --- |
@@ -173,6 +175,7 @@ Use the returned image directly for the next `mac_mouse` call. Choose a visible 
 | `redactions` | array, up to 50 | Optional opaque black rectangles, each with normalized `x`, `y`, `width`, and `height`. Positive-area rectangles must stay inside the image. |
 | `ocr` | boolean | Run local Apple Vision text recognition after drawing and redacting. Default true. Set false to return an empty `recognized_text` array. |
 | `include_ocr_candidates` | boolean | Include up to 100 unverified text candidates with pixel bounds and confidence. Default false; requires `ocr: true`. Candidate strings are limited to 512 characters each and 10,000 characters total. |
+| `number_ocr_candidates` | boolean | Draw one-based badges and add `index` and `marker_bounds` to candidates. Default false; requires `include_ocr_candidates: true` and `ocr: true`. The call is refused if any badge cannot be placed safely. |
 
 ```json
 {
@@ -182,11 +185,12 @@ Use the returned image directly for the next `mac_mouse` call. Choose a visible 
   ],
   "redactions": [{"x": 0.74, "y": 0.10, "width": 0.18, "height": 0.08}],
   "ocr": true,
-  "include_ocr_candidates": true
+  "include_ocr_candidates": true,
+  "number_ocr_candidates": true
 }
 ```
 
-The response always includes `recognized_text_candidates`; it is empty unless requested. Every candidate has `text`, `bounds` (`x`, `y`, `width`, and `height` in pixels), `confidence` from 0 to 1, `source: "apple_vision"`, the matching `screenshot_id`, `verified: false`, and `text_truncated`. Invalid, non-finite, or out-of-image bounds and invalid confidence values are omitted.
+The response always includes `recognized_text_candidates`; it is empty unless requested. Every candidate has `text`, `bounds` (`x`, `y`, `width`, and `height` in pixels), `confidence` from 0 to 1, `source: "apple_vision"`, the matching `screenshot_id`, `verified: false`, and `text_truncated`. Only with `number_ocr_candidates` enabled, each item also has a one-based `index` and the badge's pixel `marker_bounds`. Invalid, non-finite, or out-of-image bounds and invalid confidence values are omitted.
 
 Malformed, non-finite, or out-of-bounds regions are rejected before capture. The app's visual editor also opens with **Control-Option-Command-5**; use **Save PNG** or **Copy Image** for the rendered result, or **Copy Text** for local OCR output. The app asks for its own Screen Recording permission on first capture; this is separate from the permission used by MCP capture.
 

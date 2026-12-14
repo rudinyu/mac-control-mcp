@@ -169,10 +169,10 @@
 
 - **狀態：READY（限合成視窗）；本次結果：NOT RUN。**
 - **環境與前置條件：**使用背景 AppKit fixture 的唯一色塊／button，取得完整新背景截圖；不在 LINE／WeChat 做此案。
-- **操作步驟：**用 `mac_screenshot_markup` 取得含本機 OCR candidate 的標記圖，人工在該圖核對合成目標；只用該 image 的座標與 screenshot ID 對 fixture 送一次 click；取新圖並核對 receiver marker。可另以 `mac_computer_use action=zoom` 對同一圖的局部 ROI 只讀放大，再以產品契約要求的有效新 token 操作。
-- **通過／失敗判準：**命中唯一 synthetic target、receiver click 計數恰為 1、後續使用舊 ID 被拒絕；OCR candidate 本身不被當作輸入授權。縮圖、遮蔽區、候選歧義及不一致座標均不得 dispatch。
+- **操作步驟：**用 `mac_screenshot_markup` 設定 `include_ocr_candidates:true` 和 `number_ocr_candidates:true` 取得含本機 OCR candidate 徽章的標記圖；核對可見徽章編號、candidate `index` 和 `marker_bounds` 一一對應，再人工確認合成目標。嘗試在徽章像素 click 並拖曳穿過徽章，確認都在 dispatch 前拒絕且 receiver 計數不變；再只用同一張 image 的座標與 screenshot ID 點選合成目標，取新圖並核對 receiver marker。可另以 `mac_computer_use action=zoom` 對同一圖的局部 ROI 只讀放大，再以產品契約要求的有效新 token 操作。
+- **通過／失敗判準：**徽章與 candidate 編號／邊界正確對應；徽章輸入及遮蔽區 input 都在 dispatch 前拒絕；命中唯一 synthetic target、receiver click 計數恰為 1，後續使用舊 ID 被拒絕。OCR candidate 本身不被當作輸入授權。縮圖、遮蔽區、徽章、候選歧義及不一致座標均不得 dispatch；任一徽章無法安全放置時呼叫 fail closed 且不發出新可用 token。
 - **停止／安全條件：**選點前後視窗、前景、尺寸或幾何變更即停止並重新觀察；不可拿 display 座標當 window 座標。
-- **證據欄位：**capture method／尺寸／coordinate-space、candidate count bucket、人工選定布林值、receiver click count、stale-token rejection、foreground/pointer changed。
+- **證據欄位：**capture method／尺寸／coordinate-space、candidate count bucket、人工選定布林值、index／marker_bounds 對應布林值、badge click／drag refusal、receiver click count、stale-token rejection、foreground/pointer changed。
 
 ### REGION-01：合成區域文字／像素差異與有界等待
 

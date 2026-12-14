@@ -109,6 +109,8 @@
 
 現有 `mac_screenshot_markup` 能遮蔽影像、畫框並回傳本機 OCR 文字。可借用 Cua Driver 的視覺區域、Peekaboo 的編號標示及 Claude API 的局部放大，讓每個候選項目帶有文字、像素範圍、辨識來源和原截圖 ID。先支援繁體中文與英文文字，再用有標準答案的圖示測定位能力。裁切與放大都從同一張已遮蔽的圖產生，提供到原圖的座標換算，共用一次輸入額度。[現有 OCR](../Sources/MacControl/ScreenshotMarkup.swift) · [Cua 視覺區域](https://cua.ai/docs/cua-driver/guides/visual-regions) · [Peekaboo 標示](https://github.com/openclaw/Peekaboo/blob/v4.9.11/docs/commands/see.md) · [Claude API 局部放大](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool)
 
+**本次 numbered OCR candidate 增量（0.93.0／build 118）：**`mac_screenshot_markup` 新增預設 false 的 exact-bool `number_ocr_candidates`，且需 `include_ocr_candidates:true` 與 `ocr:true`。沿用只對已遮蔽底圖執行的 OCR；候選依完整影像像素的上到下、左到右順序編號，在 OCR 範圍旁繪製可見徽章，並於對應 candidate 加入 `index` 與 `marker_bounds`。徽章及候選文字範圍不重疊，徽章避開遮蔽區和彼此；任何徽章無法安全放置時整次呼叫 fail closed，不發出可用的 screenshot ID。相同 token 的滑鼠 click 或 drag 若碰到徽章會在事件派送前拒絕；遮蔽區仍維持原本完全不透明及輸入阻擋。預設未編號輸出不加徽章或新 metadata。合成影像／fake recognizer 測試涵蓋排序、繪製、遮蔽避讓、輸入保護、前置條件、放置失敗及預設輸出；protocol 測試涵蓋 schema 與 exact-bool／先決條件。未操作 GUI 或真實 App，本增量不代表第 8 項完成驗收。
+
 **驗收**用模擬聊天室放入兩個同名搜尋結果。先放大讀取可區分兩者的副標。若清單在觀察後重新排序，送出前要重查目標區域，換位時回傳新圖供重新選點。更高解析度需要重新擷取時同樣換發新圖。覆蓋 Retina、不同縮放和視窗移動，核對接收端實際選到的項目。候選仍有歧義、只取得縮圖或點落在遮蔽區時，輸入次數應為零。
 
 ### 9．只回傳變化，等畫面穩定並停止無進展的重試

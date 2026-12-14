@@ -523,6 +523,7 @@ private struct CaptureSize {
     let windowFrame: CGRect?
     let focusedWindowElement: AXUIElement?
     var redactedRects: [CGRect] = []
+    var ocrMarkerRects: [CGRect] = []
 }
 
 private struct ScreenshotCapture {
@@ -991,7 +992,14 @@ private final class MacControlServer: MCPServer {
                 "source": ["type": "string", "enum": ["apple_vision"]],
                 "screenshot_id": ["type": "string"],
                 "verified": ["type": "boolean", "description": "Always false; this is only an OCR suggestion."],
-                "text_truncated": ["type": "boolean"]
+                "text_truncated": ["type": "boolean"],
+                "index": ["type": "integer", "minimum": 1, "maximum": ScreenshotMarkup.maximumTextCandidates,
+                          "description": "Optional one-based visible marker index; present only when number_ocr_candidates:true."],
+                "marker_bounds": ["type": "object", "properties": [
+                    "x": ["type": "integer", "minimum": 0], "y": ["type": "integer", "minimum": 0],
+                    "width": ["type": "integer", "minimum": 1], "height": ["type": "integer", "minimum": 1]
+                ], "required": ["x", "y", "width", "height"],
+                   "description": "Optional top-left pixel bounds of the visible input-protected marker; present only when number_ocr_candidates:true."]
             ],
             "required": ["text", "bounds", "confidence", "source", "screenshot_id", "verified", "text_truncated"]
         ]
@@ -1186,7 +1194,7 @@ private final class MacControlServer: MCPServer {
             ],
             [
                 "name": "mac_screenshot_markup",
-                "description": "Capture a display or one app window as a PNG, add rectangles or arrows, cover private regions with opaque black pixels, and run local Apple Vision OCR on the final redacted image. Optionally return unverified text candidate boxes in the image's pixel coordinates. Set background:true with app to capture its window without bringing it forward; pass window from mac_window list when needed. The returned screenshot_id binds background mouse and visual keyboard actions to these pixels. Annotation points and redaction rectangles use normalized 0-to-1 coordinates from the image's top-left. Redactions cover every mark beneath them and cannot be clicked through. Requires Screen Recording and Accessibility permission.",
+                "description": "Capture a display or one app window as a PNG, add rectangles or arrows, cover private regions with opaque black pixels, and run local Apple Vision OCR on the final redacted image. Optionally return unverified text candidate boxes; number_ocr_candidates:true also draws visible numbered badges and returns their pixel bounds. Set background:true with app to capture its window without bringing it forward; pass window from mac_window list when needed. The returned screenshot_id binds background mouse and visual keyboard actions to these pixels. Annotation points and redaction rectangles use normalized 0-to-1 coordinates from the image's top-left. Redactions and numbered candidate badges cannot be clicked or dragged through. Requires Screen Recording and Accessibility permission.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
@@ -1216,7 +1224,8 @@ private final class MacControlServer: MCPServer {
                                            "height": ["type": "number", "description": "Positive height as a fraction of the image."]
                                        ], "required": ["x", "y", "width", "height"], "additionalProperties": false]],
                         "ocr": ["type": "boolean", "description": "Run local Apple Vision OCR on the final rendered image after redactions. Default true."],
-                        "include_ocr_candidates": ["type": "boolean", "description": "Include up to \(ScreenshotMarkup.maximumTextCandidates) unverified OCR text candidates with pixel bounds, confidence, source, and this capture's screenshot_id. Requires ocr:true. Candidate bounds refer to the complete returned image and never authorize an input action. Default false."]
+                        "include_ocr_candidates": ["type": "boolean", "description": "Include up to \(ScreenshotMarkup.maximumTextCandidates) unverified OCR text candidates with pixel bounds, confidence, source, and this capture's screenshot_id. Requires ocr:true. Candidate bounds refer to the complete returned image and never authorize an input action. Default false."],
+                        "number_ocr_candidates": ["type": "boolean", "description": "Draw a visible one-based numbered badge for each returned OCR candidate and include its index and marker_bounds in that candidate. Requires include_ocr_candidates:true and ocr:true. Badge rectangles are protected from mouse and drag input. Default false."]
                     ],
                     "additionalProperties": false
                 ],
@@ -4386,8 +4395,13 @@ private final class MacControlServer: MCPServer {
         let recognizeText = try markupBoolean(args["ocr"], name: "ocr", defaultValue: true)
         let includeTextCandidates = try markupBoolean(args["include_ocr_candidates"],
                                                       name: "include_ocr_candidates", defaultValue: false)
+        let numberTextCandidates = try markupBoolean(args["number_ocr_candidates"],
+                                                     name: "number_ocr_candidates", defaultValue: false)
         guard !includeTextCandidates || recognizeText else {
             throw ToolFailure("include_ocr_candidates requires ocr:true.")
+        }
+        guard !numberTextCandidates || includeTextCandidates else {
+            throw ToolFailure("number_ocr_candidates requires include_ocr_candidates:true and ocr:true.")
         }
         guard try inputLock.lock(timeout: inputLockSeconds, cancellation: cancellation) else {
             throw ToolFailure("Another mac-control server, started by another client, has been sending input for \(Int(inputLockSeconds)) seconds; nothing was captured. Try again.", .busy)
@@ -4401,12 +4415,16 @@ private final class MacControlServer: MCPServer {
         do {
             rendered = try ScreenshotMarkup.process(source: source, annotations: annotations, redactions: redactions,
                                                     recognizeText: recognizeText,
-                                                    includeTextCandidates: includeTextCandidates)
+                                                    includeTextCandidates: includeTextCandidates,
+                                                    numberTextCandidates: numberTextCandidates)
         } catch let error as ScreenshotMarkupError {
             let kind: FailureKind
             switch error {
-            case .tooManyShapes, .invalidPoint, .invalidRectangle, .invalidLineWidth, .imageTooLarge:
+            case .tooManyShapes, .invalidPoint, .invalidRectangle, .invalidLineWidth,
+                 .numberedCandidatesRequireOCRCandidates, .imageTooLarge:
                 kind = .invalidArgs
+            case .candidateMarkerPlacementFailed:
+                kind = .unsupported
             case .renderFailed, .encodeFailed, .recognitionFailed(_):
                 kind = .internalError
             }
@@ -4423,20 +4441,31 @@ private final class MacControlServer: MCPServer {
             throw ToolFailure("The screenshot has no valid ID to bind OCR candidates to.", .internalError)
         }
         info["recognized_text_candidates"] = rendered.recognizedTextCandidates.map { candidate in
-            ["text": candidate.text,
-             "bounds": ["x": candidate.bounds.x, "y": candidate.bounds.y,
-                        "width": candidate.bounds.width, "height": candidate.bounds.height],
-             "confidence": candidate.confidence,
-             "source": "apple_vision",
-             "screenshot_id": screenshotID ?? "",
-             "verified": false,
-             "text_truncated": candidate.textTruncated] as [String: Any]
+            var result: [String: Any] = [
+                "text": candidate.text,
+                "bounds": ["x": candidate.bounds.x, "y": candidate.bounds.y,
+                           "width": candidate.bounds.width, "height": candidate.bounds.height],
+                "confidence": candidate.confidence,
+                "source": "apple_vision",
+                "screenshot_id": screenshotID ?? "",
+                "verified": false,
+                "text_truncated": candidate.textTruncated
+            ]
+            if let index = candidate.index, let marker = candidate.markerBounds {
+                result["index"] = index
+                result["marker_bounds"] = ["x": marker.x, "y": marker.y,
+                                            "width": marker.width, "height": marker.height]
+            }
+            return result
         }
         var description = recognizeText
             ? "Returned a PNG with annotations and opaque black redactions. Apple Vision recognized text locally from the final redacted pixels."
             : "Returned a PNG with annotations and opaque black redactions. Local OCR was not requested."
         if includeTextCandidates {
             description += " recognized_text_candidates are unverified Apple Vision suggestions bound to this screenshot_id and the full returned image's pixel coordinates; they do not authorize input. Any visual input still requires this fresh screenshot_id and remains blocked from redacted pixels."
+        }
+        if numberTextCandidates {
+            description += " Each OCR candidate has a one-based index matching the visible badge and marker_bounds; mouse clicks and drags that touch a badge are refused."
         }
         if capture.info["coordinate_space"] as? String == "window" {
             description += " This is a background window image; its screenshot_id can guard a window-targeted mouse action or visual keyboard input. Inspect a fresh screenshot after clicking and before typing."
@@ -4451,6 +4480,9 @@ private final class MacControlServer: MCPServer {
             coordinateCapture.redactedRects = ScreenshotMarkup.redactionPixelRects(redactions,
                                                                                     width: rendered.width,
                                                                                     height: rendered.height)
+            coordinateCapture.ocrMarkerRects = ScreenshotMarkup.candidateMarkerPixelRects(
+                rendered.candidateMarkerRects
+            )
             lastCapture = coordinateCapture
         }
         return toolResult(info, images: [["type": "image", "data": rendered.png.base64EncodedString(), "mimeType": "image/png"]])
@@ -6592,18 +6624,35 @@ private final class MacControlServer: MCPServer {
     }
 
     private func requireUnredactedMousePath(action: String, start: CGPoint, end: CGPoint?, capture: CaptureSize) throws {
-        let blocked: Bool
+        let blockedByRedaction: Bool
         switch action {
         case "click", "double_click", "right_click":
-            blocked = ScreenshotMarkup.pointIntersectsRedaction(start, rects: capture.redactedRects)
+            blockedByRedaction = ScreenshotMarkup.pointIntersectsRedaction(start, rects: capture.redactedRects)
         case "drag":
             guard let end else { throw ToolFailure("Missing drag destination.") }
-            blocked = ScreenshotMarkup.segmentIntersectsRedaction(from: start, to: end, rects: capture.redactedRects)
+            blockedByRedaction = ScreenshotMarkup.segmentIntersectsRedaction(
+                from: start, to: end, rects: capture.redactedRects
+            )
         default:
-            blocked = false
+            blockedByRedaction = false
         }
-        if blocked {
+        if blockedByRedaction {
             throw ToolFailure("The requested click or drag intersects an opaque redaction in the latest screenshot; no mouse input was sent.", .unsupported)
+        }
+        let blockedByMarker: Bool
+        switch action {
+        case "click", "double_click", "right_click":
+            blockedByMarker = ScreenshotMarkup.pointIntersectsRedaction(start, rects: capture.ocrMarkerRects)
+        case "drag":
+            guard let end else { throw ToolFailure("Missing drag destination.") }
+            blockedByMarker = ScreenshotMarkup.segmentIntersectsRedaction(
+                from: start, to: end, rects: capture.ocrMarkerRects
+            )
+        default:
+            blockedByMarker = false
+        }
+        if blockedByMarker {
+            throw ToolFailure("The requested click or drag intersects a numbered OCR marker in the latest screenshot; no mouse input was sent.", .unsupported)
         }
     }
 
