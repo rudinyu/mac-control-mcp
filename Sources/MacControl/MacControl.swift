@@ -8830,6 +8830,7 @@ private final class MacControlServer: MCPServer {
                     throw ToolFailure("field cannot be combined with a background cmd/ctrl shortcut, which does not target a text field; no key was sent.")
                 }
                 let target = try backgroundShortcutApp(args)
+                let targetIdentity = appAccessPolicyIdentity(target)?.identity
                 guard let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
                       let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) else {
                     throw ToolFailure("Could not create a keyboard event.", .internalError)
@@ -8841,6 +8842,7 @@ private final class MacControlServer: MCPServer {
                 guard originalForeground.processIdentifier != target.processIdentifier else {
                     throw ToolFailure("\(target.localizedName ?? "The target app") is already in front; background shortcuts require a different known app in front. No input was sent.", .unsupported)
                 }
+                try recheckBackgroundKeyPolicy(args, target: target, expectedIdentity: targetIdentity)
                 down.flags = flags
                 up.flags = flags
                 down.postToPid(target.processIdentifier)
@@ -8855,7 +8857,13 @@ private final class MacControlServer: MCPServer {
                     .merging(foreground.evidence.fields) { $1 }
                     .merging(["message": "Posted a process-targeted attempt for \(keys) to \(name). Core Graphics does not confirm event receipt or app handling; inspect the app before retrying.\(foreground.note)"]) { $1 }
             }
-            let (target, field, foregroundBefore) = try backgroundTarget(args, policyTool: "mac_key")
+            guard let initialTarget = try nativeInputTarget(
+                args, tool: "mac_key", background: true, consumesScreenshotBaseline: false) else {
+                throw ToolFailure("With background, app is required: it names the app whose focused field gets the input.")
+            }
+            let targetIdentity = appAccessPolicyIdentity(initialTarget)?.identity
+            let (target, field, foregroundBefore) = try backgroundTarget(
+                args, policyTool: "mac_key", preauthorizedTarget: initialTarget)
             guard let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
                   let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) else {
                 throw ToolFailure("Could not create a keyboard event.", .internalError)
@@ -8864,6 +8872,7 @@ private final class MacControlServer: MCPServer {
             up.flags = flags
             try cancellation.check()
             try requireBackgroundFocus(target, field, sent: 0)
+            try recheckBackgroundKeyPolicy(args, target: target, expectedIdentity: targetIdentity)
             down.postToPid(target.processIdentifier)
             usleep(backgroundKeyMicroseconds)
             up.postToPid(target.processIdentifier)
@@ -9678,6 +9687,43 @@ private final class MacControlServer: MCPServer {
         try requireAccessibility()
         try requireUnlocked()
         return target
+    }
+
+    /// Rechecks the named process and its backgroundInput grant immediately before a process-targeted
+    /// key-down. The caller posts the matching key-up without another gate once the pair begins.
+    private func recheckBackgroundKeyPolicy(_ args: [String: Any],
+                                            target: NSRunningApplication,
+                                            expectedIdentity: AppAccessPolicyAXProcessIdentity?) throws {
+        let policyState = AppAccessPolicyStore.load()
+        if case .legacy = policyState { return }
+
+        func deny() -> ToolFailure {
+            ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+        }
+
+        guard let expectedIdentity,
+              let operations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                tool: "mac_key", background: true, consumesScreenshotBaseline: false),
+              operations == [.backgroundInput],
+              let currentTarget = try nativeInputTarget(
+                args, tool: "mac_key", background: true, consumesScreenshotBaseline: false,
+                policyState: policyState),
+              currentTarget.processIdentifier == target.processIdentifier,
+              let currentIdentity = appAccessPolicyIdentity(currentTarget)?.identity,
+              let dispatchedTargetIdentity = appAccessPolicyIdentity(target)?.identity,
+              currentIdentity == expectedIdentity,
+              dispatchedTargetIdentity == expectedIdentity else {
+            throw deny()
+        }
+
+        let latestPolicy = AppAccessPolicyStore.load()
+        if case .legacy = latestPolicy { return }
+        guard AppAccessPolicyEnforcement.allows(
+            latestPolicy, bundleIdentifier: expectedIdentity.bundleIdentifier,
+            operations: operations) else {
+            throw deny()
+        }
+        try cancellation.check()
     }
 
     private func backgroundShortcutForegroundNote(original: NSRunningApplication, target: NSRunningApplication) -> (note: String, evidence: ForegroundObservation) {
