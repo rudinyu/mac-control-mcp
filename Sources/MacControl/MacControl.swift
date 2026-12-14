@@ -1325,7 +1325,7 @@ private final class MacControlServer: MCPServer {
             ],
             [
                 "name": "mac_dialog_inspect",
-                "description": "Read-only first slice: inspect only the direct AXChildren of the exact current AXWindow ref and report one direct AXSheet only when its process matches the owner window. Does not read titles, descriptions, values, identifiers, filenames, or sheet contents; does not classify open versus save. Indirect or system-owned panels are unknown/out of scope. Requires Accessibility and does not activate the app.",
+                "description": "Read-only first slice: inspect only the direct AXChildren of the exact current AXWindow ref. A same-process AXSheet is accepted when directly attached; a cross-process AXSheet child is accepted only when its AXParent is CFEqual to that exact owner and its process-start identity is readable and unchanged before/after the parent read. The owner identity, role, and direct-child list are rechecked. Does not read titles, descriptions, values, identifiers, filenames, or sheet contents; does not classify open versus save. Indirect or unprovable panels are unknown/out of scope. Requires Accessibility and does not activate the app.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
@@ -9726,6 +9726,10 @@ private final class MacControlServer: MCPServer {
     private let dialogInspectDirectChildLimit = 64
     private let dialogInspectTimeLimit: TimeInterval = 4
 
+    private func dialogInspectSameProcessStart(_ first: timeval, _ second: timeval) -> Bool {
+        first.tv_sec == second.tv_sec && first.tv_usec == second.tv_usec
+    }
+
     private func dialogInspectChildren(_ owner: AXUIElement, deadline: Date) -> [AXUIElement]? {
         func prepare(_ element: AXUIElement) -> Bool {
             let remaining = deadline.timeIntervalSinceNow
@@ -9782,6 +9786,7 @@ private final class MacControlServer: MCPServer {
         }
 
         var evidence: [AXDialogInspectChildEvidence] = []
+        var crossProcessSheetStarts: [(pid: pid_t, start: timeval)] = []
         evidence.reserveCapacity(firstChildren.count)
         for child in firstChildren {
             guard deadline.timeIntervalSinceNow > 0 else {
@@ -9792,9 +9797,6 @@ private final class MacControlServer: MCPServer {
             guard AXUIElementGetPid(child, &childPID) == .success else {
                 return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
             }
-            guard childPID == owner.pid else {
-                return Self.dialogInspectResult(AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil))
-            }
             guard deadline.timeIntervalSinceNow > 0 else {
                 return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
             }
@@ -9804,7 +9806,37 @@ private final class MacControlServer: MCPServer {
                   let role = rawRole as? String, deadline.timeIntervalSinceNow > 0 else {
                 return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
             }
-            evidence.append(AXDialogInspectChildEvidence(processMatchesOwner: true, role: role))
+            let processMatchesOwner = childPID == owner.pid
+            guard processMatchesOwner || role == "AXSheet" else {
+                return Self.dialogInspectResult(AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil))
+            }
+            var parentMatchesOwner: Bool?
+            var processStartStable: Bool?
+            if role == "AXSheet", !processMatchesOwner {
+                guard deadline.timeIntervalSinceNow > 0,
+                      let startBeforeParentRead = processStartTime(childPID),
+                      deadline.timeIntervalSinceNow > 0 else {
+                    return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
+                }
+                AXUIElementSetMessagingTimeout(child, Float(min(0.25, deadline.timeIntervalSinceNow)))
+                var rawParent: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(child, kAXParentAttribute as CFString, &rawParent) == .success,
+                      let rawParent, CFGetTypeID(rawParent) == AXUIElementGetTypeID() else {
+                    return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
+                }
+                let parent = rawParent as! AXUIElement
+                parentMatchesOwner = CFEqual(parent, owner.element)
+                guard deadline.timeIntervalSinceNow > 0,
+                      let startAfterParentRead = processStartTime(childPID),
+                      deadline.timeIntervalSinceNow > 0 else {
+                    return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
+                }
+                processStartStable = dialogInspectSameProcessStart(startBeforeParentRead, startAfterParentRead)
+                crossProcessSheetStarts.append((childPID, startAfterParentRead))
+            }
+            evidence.append(AXDialogInspectChildEvidence(processMatchesOwner: processMatchesOwner, role: role,
+                                                         parentMatchesOwner: parentMatchesOwner,
+                                                         processStartStable: processStartStable))
         }
 
         guard refs.confirmCurrentRun(owner) else {
@@ -9832,6 +9864,16 @@ private final class MacControlServer: MCPServer {
         }
         guard ownerPID == owner.pid else {
             return Self.dialogInspectResult(AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil))
+        }
+        for process in crossProcessSheetStarts {
+            guard deadline.timeIntervalSinceNow > 0,
+                  let currentStart = processStartTime(process.pid),
+                  deadline.timeIntervalSinceNow > 0 else {
+                return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
+            }
+            guard dialogInspectSameProcessStart(process.start, currentStart) else {
+                return Self.dialogInspectResult(AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil))
+            }
         }
         let stable = firstChildren.count == finalChildren.count
             && zip(firstChildren, finalChildren).allSatisfy { CFEqual($0, $1) }

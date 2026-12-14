@@ -1225,7 +1225,10 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertTrue(tool["annotations"]["readOnlyHint"])
         self.assertIn("direct AXChildren", tool["description"])
         self.assertIn("does not read titles", tool["description"].lower())
-        self.assertIn("system-owned panels are unknown", tool["description"])
+        self.assertIn("unprovable panels are unknown", tool["description"])
+        self.assertIn("cross-process AXSheet", tool["description"])
+        self.assertIn("AXParent", tool["description"])
+        self.assertIn("process-start identity", tool["description"])
 
         self.require_compatible_curtain_owner("dialog inspect argument validation")
         for arguments, expected in [
