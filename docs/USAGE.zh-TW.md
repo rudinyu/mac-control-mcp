@@ -166,7 +166,9 @@ Anthropic `computer_toolset_20260801` 的 `zoom` 可在目前截圖中讀取局�
 
 設為 `include_ocr_candidates: true` 可另外取得 `recognized_text_candidates`。每個候選項目包含辨識文字、Vision 信心值、來源，以及相對於完整回傳影像、由左上角起算的整數像素 `bounds`。Retina 影像會使用 PNG 的實際像素尺寸。每個候選項目的 `screenshot_id` 都和回應相同，`verified` 一律為 false。候選項目只由已遮蔽的最終影像辨識，是未驗證的提示，不能證明文字或控制項正確，也不會授權輸入動作。請先查看影像；若決定操作，仍須使用同一個最新 `screenshot_id` 和影像中可見的位置。既有截圖有效期和遮蔽區點擊、拖曳限制照常生效。這個選項回傳完整影像的座標，不會裁切或放大區域。
 
-可直接使用回傳的影像呼叫 `mac_mouse`。請選擇遮蔽區以外的可見位置。拖曳路徑也必須避開遮蔽區。
+另外設為 `number_ocr_candidates: true`（需同時設 `include_ocr_candidates: true` 和 `ocr: true`）會在影像上繪製 1 起算的編號徽章，並依由上到下、再由左到右的順序回傳每個候選項目的 `index` 和 `marker_bounds`。徽章會避開 OCR 文字範圍、遮蔽區和其他徽章；若無法安全放置任一徽章，整個標記截圖會失敗且不發出可用的輸入 token。點擊徽章像素或拖曳穿過徽章會在送出滑鼠事件前被拒絕。編號只協助將可見徽章對應到 OCR 候選，並不代表控制項已驗證或授權點擊。
+
+可直接使用回傳的影像呼叫 `mac_mouse`。請選擇遮蔽區與編號徽章以外的可見位置。拖曳路徑也必須避開這些區域。
 
 | 參數 | 型別 | 說明 |
 | --- | --- | --- |
@@ -177,6 +179,7 @@ Anthropic `computer_toolset_20260801` 的 `zoom` 可在目前截圖中讀取局�
 | `redactions` | 陣列，最多 50 個 | 可選的不透明黑色矩形；每個項目包含標準化的 `x`、`y`、`width`、`height`。必須有正面積且完整位於影像內。 |
 | `ocr` | 布林 | 在繪製和遮蔽後執行本機 Apple Vision OCR。預設 true；設為 false 時 `recognized_text` 會是空陣列。 |
 | `include_ocr_candidates` | 布林 | 回傳最多 100 個未驗證的文字候選項目及像素範圍、信心值。預設 false；必須同時設 `ocr: true`。每項文字最多 512 字元，總計最多 10,000 字元。 |
+| `number_ocr_candidates` | 布林 | 為回傳的候選項目繪製編號徽章，並加入 `index` 和 `marker_bounds`。預設 false；需同時設 `include_ocr_candidates: true` 和 `ocr: true`。徽章無法安全放置時拒絕整次截圖。 |
 
 ```json
 {
@@ -186,11 +189,12 @@ Anthropic `computer_toolset_20260801` 的 `zoom` 可在目前截圖中讀取局�
   ],
   "redactions": [{"x": 0.74, "y": 0.10, "width": 0.18, "height": 0.08}],
   "ocr": true,
-  "include_ocr_candidates": true
+  "include_ocr_candidates": true,
+  "number_ocr_candidates": true
 }
 ```
 
-回應一律包含 `recognized_text_candidates`；未要求時是空陣列。每個項目含 `text`、以像素表示的 `bounds`（`x`、`y`、`width`、`height`）、0 到 1 的 `confidence`、`source: "apple_vision"`、相符的 `screenshot_id`、`verified: false` 和 `text_truncated`。範圍無效、非有限值、超出影像或信心值無效的候選項目會略過。
+回應一律包含 `recognized_text_candidates`；未要求時是空陣列。每個項目含 `text`、以像素表示的 `bounds`（`x`、`y`、`width`、`height`）、0 到 1 的 `confidence`、`source: "apple_vision"`、相符的 `screenshot_id`、`verified: false` 和 `text_truncated`。只有啟用 `number_ocr_candidates` 時，項目才會多出 1 起算的 `index` 和徽章像素範圍 `marker_bounds`。範圍無效、非有限值、超出影像或信心值無效的候選項目會略過。
 
 格式錯誤、非有限數值或超出影像範圍的區域會在擷取前被拒絕。MacControl 的視覺編輯器也可用 **Control-Option-Command-5** 開啟；用 **Save PNG** 或 **Copy Image** 匯出最終影像，用 **Copy Text** 複製本機 OCR 文字。第一次擷取時，MacControl.app 會要求自己的螢幕錄製權限；這和 MCP 擷取所用的權限不同。
 
