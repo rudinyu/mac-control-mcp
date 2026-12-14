@@ -373,6 +373,17 @@ When an app stops answering, as a busy or hung app does, the read stops there in
 {"app": "Slack", "root": "p8w2kd.7", "max_depth": 6}
 ```
 
+### `mac_dialog_inspect`
+
+| Parameter | Type | Notes |
+| --- | --- | --- |
+| `app` | string, required | The running app that owns the window ref. It is not activated. |
+| `owner_window_ref` | string, required | A current `AXWindow` ref from `mac_window list` or `mac_ui_tree` for that app. |
+
+This read-only first slice inspects only the owner window's direct AX children. It returns `found`/`sheet`/`owner_match: true` only when exactly one direct `AXSheet` has the same PID as the verified current owner and the child list stays unchanged during the read. A complete stable scan with no direct sheet returns `none`/`none`/`false`. Multiple sheets or a child from another process return `unknown`; an unreadable or changing AX structure returns `unavailable` with an unknown kind and null owner match. The direct-child list is capped at 64 and the read is time-bounded.
+
+The result has only `status`, `surface_kind`, and `owner_match`. The tool never reads titles, descriptions, values, identifiers, sheet contents, filenames, or paths, and it does not classify Open versus Save. It does not inspect indirect or system-owned panels, and `none` means only that no directly attached sheet was found under this exact window. It never activates the app, presses controls, selects files, or reads the filesystem. The central Screen Curtain policy blocks it during preparing, releasing, and fault phases, as it does other ordinary Accessibility reads.
+
 ### `mac_menu_resolve`
 
 | Parameter | Type | Notes |
