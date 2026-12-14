@@ -19,6 +19,13 @@ private enum AppAccessPolicyQueuedRevocationTests {
         let dispatchCount: Int
     }
 
+    private struct AXActionMutationResult {
+        let policyReadWhileHoldingLock: Bool
+        let refOwnerMatches: Bool
+        let policyAllowsMutation: Bool
+        let dispatchCount: Int
+    }
+
     static func main() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("mac-control-policy-queue-\(UUID().uuidString)", isDirectory: true)
@@ -126,6 +133,46 @@ private enum AppAccessPolicyQueuedRevocationTests {
                 textRevokedAfterFirstPair.dispatchCount == 1 &&
                 textDownEvents == 1 && textUpEvents == 1)
 
+        guard let backgroundAXPressOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+            tool: "mac_ax_action", background: true, consumesScreenshotBaseline: false,
+            action: "press"),
+              let foregroundAXFocusOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                tool: "mac_ax_action", background: false, consumesScreenshotBaseline: false,
+                action: "focus") else {
+            throw TestFailure.missingNativeInputPolicyMapping
+        }
+        check("AX action route maps background press and foreground focus to their exact grants",
+              backgroundAXPressOperations == [.backgroundInput] &&
+                foregroundAXFocusOperations == [.foregroundInput])
+        let axRefIdentity = AppAccessPolicyAXProcessIdentity(
+            pid: 410, processStartSeconds: 900, processStartMicroseconds: 21,
+            bundleIdentifier: targetBundleID)
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let axEntryState = AppAccessPolicyStore.load(at: root)
+        check("AX action is initially authorized for the exact synthetic ref owner",
+              allowsMutation(axEntryState, bundleIdentifier: targetBundleID,
+                             operations: backgroundAXPressOperations) &&
+                AppAccessPolicyEnforcement.matchesAXProcessIdentity(axRefIdentity, axRefIdentity))
+
+        try AppAccessPolicyStore.save(revokedPolicy, at: root)
+        let revokedAXAction = try runAXActionMutation(
+            bundleIdentifier: targetBundleID, operations: backgroundAXPressOperations,
+            refIdentity: axRefIdentity, ownerIdentity: axRefIdentity, at: root)
+        check("current AX grant revoked before mutation blocks dispatch after an allowed entry check",
+              revokedAXAction.policyReadWhileHoldingLock && revokedAXAction.refOwnerMatches &&
+                !revokedAXAction.policyAllowsMutation && revokedAXAction.dispatchCount == 0)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let reusedPIDOwner = AppAccessPolicyAXProcessIdentity(
+            pid: 410, processStartSeconds: 901, processStartMicroseconds: 21,
+            bundleIdentifier: targetBundleID)
+        let mismatchedAXOwner = try runAXActionMutation(
+            bundleIdentifier: targetBundleID, operations: backgroundAXPressOperations,
+            refIdentity: axRefIdentity, ownerIdentity: reusedPIDOwner, at: root)
+        check("AX mutation with a reused-PID ref-owner identity is denied before dispatch",
+              mismatchedAXOwner.policyReadWhileHoldingLock && !mismatchedAXOwner.refOwnerMatches &&
+                mismatchedAXOwner.dispatchCount == 0)
+
         let allowedControlResult = try runQueuedMutation(
             bundleIdentifier: controlBundleID, operations: mutationOperations, at: root,
             whileRequestQueued: {})
@@ -231,6 +278,30 @@ private enum AppAccessPolicyQueuedRevocationTests {
         return EventGroupRevocationResult(completedGroups: completedGroups,
                                          refusedBeforeGroup: nil,
                                          dispatchCount: dispatchCount)
+    }
+
+    private static func runAXActionMutation(bundleIdentifier: String,
+                                            operations: [AppAccessPolicyOperation],
+                                            refIdentity: AppAccessPolicyAXProcessIdentity,
+                                            ownerIdentity: AppAccessPolicyAXProcessIdentity,
+                                            at root: URL) throws -> AXActionMutationResult {
+        let lock = SharedLock("app-access-ax-action-\(UUID().uuidString)")
+        let cancellation = Cancellation()
+        defer { lock.unlock() }
+        guard try lock.lock(timeout: 1, cancellation: cancellation) else {
+            throw TestFailure.couldNotAcquireCurrentOwnerLock
+        }
+
+        let policyReadWhileHoldingLock = lock.isHeld
+        let currentPolicy = AppAccessPolicyStore.load(at: root)
+        let refOwnerMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(refIdentity, ownerIdentity)
+        let policyAllowsMutation = allowsMutation(currentPolicy, bundleIdentifier: bundleIdentifier,
+                                                  operations: operations)
+        let allowed = policyReadWhileHoldingLock && refOwnerMatches && policyAllowsMutation
+        return AXActionMutationResult(policyReadWhileHoldingLock: policyReadWhileHoldingLock,
+                                      refOwnerMatches: refOwnerMatches,
+                                      policyAllowsMutation: policyAllowsMutation,
+                                      dispatchCount: allowed ? 1 : 0)
     }
 
     private enum TestFailure: Error {
