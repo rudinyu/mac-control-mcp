@@ -131,6 +131,8 @@
 
 目前 MCP 診斷回報執行中伺服器版本、TCC preflight 和擷取元件載入狀態；為避免讀取 Helper 的 App Data 觸發權限提示，安裝版 Helper 版本也保留未知。Chrome／Firefox 另提供主 bridge owner 程序的記憶體 peer 登記快照；已登記不代表仍在線，沒有登記也不代表瀏覽器無法連線。次要代理程序、鎖忙碌與設定失敗都維持未知；Safari 因輪詢狀態沒有安全的非阻塞快照，也維持未知。診斷不測試實際擷取、不主動連線瀏覽器擴充功能，也沒有客戶端核准或逐 App 驗證的持久紀錄，尚未完成本項完整驗收。
 
+**本機離線匯出增量：**`scripts/export-diagnostics.py` 將既有 `mac_diagnostics.structuredContent` 重建為固定 allowlist 的 schema-v1 JSON；可讀本機輸入檔或 stdin，輸入／輸出分別限制 256 KiB／16 KiB，拒絕重複欄位、未知 schema／enum、不安全 symlink 路徑與覆寫既有輸出，成功檔案使用 `0600` 權限。匯出不啟動 MCP、瀏覽器或 GUI，也不補出工具沒有取得的 Helper 版本、extension liveness、客戶端核准或 App 操作驗證。失敗注入與檔案邊界由離線測試覆蓋；使用方式見[離線診斷匯出說明](DIAGNOSTICS_EXPORT.zh-TW.md)。本切片完成安全的本機匯出，不代表第 10 項完整驗收。
+
 ### 11．在原生 App 依文字選取範圍或放置游標
 
 現版的背景文字輸入會讀取選取範圍，公開工具能設定整個欄位。可在可編輯的 AX 文字欄位新增「選取這段文字」「將游標放在前／後」，讓客戶端只改草稿裡的一句。重複字串可用前後文辨識。送出前以該欄位的原文重新核對，並依 macOS 的 UTF-16 範圍讀回選取位置。密碼欄位沿用既有排除規則。[現有背景文字操作](../Sources/MacControl/MacControl.swift) · [open-computer-use 的文字選取](https://github.com/iFurySt/open-computer-use/blob/v1.1.7/skills/open-computer-use/references/usage.md#L271-L285)
