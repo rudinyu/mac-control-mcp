@@ -39,6 +39,7 @@ private enum FakeNativeInputGate {
                          bundleIdentifier: String?,
                          background: Bool,
                          consumesScreenshotBaseline: Bool,
+                         action: String? = nil,
                          identity: IdentityResolution = .resolved,
                          capturedProcessMatches: Bool = true,
                          activationCount: inout Int,
@@ -46,7 +47,8 @@ private enum FakeNativeInputGate {
                          dispatchCount: inout Int) -> Bool {
         guard let operations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
             tool: tool, background: background,
-            consumesScreenshotBaseline: consumesScreenshotBaseline) else { return false }
+            consumesScreenshotBaseline: consumesScreenshotBaseline,
+            action: action) else { return false }
 
         if case .legacy = state {
             // Legacy deliberately retains the existing caller's target resolution and routing behavior.
@@ -57,7 +59,7 @@ private enum FakeNativeInputGate {
                                                     operations: operations) else { return false }
         }
 
-        if !background { activationCount += 1 }
+        if !background && tool != "mac_ax_select_text" { activationCount += 1 }
         if tool == "mac_type_text" && !background ||
             tool == "mac_paste_file" || tool == "mac_paste_clipboard" {
             clipboardMutationCount += 1
@@ -116,6 +118,32 @@ private enum AppAccessPolicyEnforcementTests {
                     tool: "mac_scroll", background: true, consumesScreenshotBaseline: false) == nil &&
                 AppAccessPolicyEnforcement.requiredNativeInputOperations(
                     tool: "mac_paste_clipboard", background: true, consumesScreenshotBaseline: false) == nil)
+        check("AX action mapping uses foreground grants for focus and raise, and follows the requested route otherwise",
+              AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                tool: "mac_ax_action", background: true, consumesScreenshotBaseline: false,
+                action: "focus") == [.foregroundInput] &&
+                AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                    tool: "mac_ax_action", background: false, consumesScreenshotBaseline: false,
+                    action: "raise") == [.foregroundInput] &&
+                AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                    tool: "mac_ax_action", background: true, consumesScreenshotBaseline: false,
+                    action: "press") == [.backgroundInput] &&
+                AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                    tool: "mac_ax_action", background: false, consumesScreenshotBaseline: false,
+                    action: "press") == [.foregroundInput])
+        check("AX selection mapping follows the ref-owning process foreground route",
+              AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                tool: "mac_ax_select_text", background: true, consumesScreenshotBaseline: false) == [.backgroundInput] &&
+                AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                    tool: "mac_ax_select_text", background: false, consumesScreenshotBaseline: false) == [.foregroundInput])
+        check("AX route mapping rejects missing actions and screenshot-bound requests",
+              AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                tool: "mac_ax_action", background: false, consumesScreenshotBaseline: false) == nil &&
+                AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                    tool: "mac_ax_action", background: false, consumesScreenshotBaseline: true,
+                    action: "press") == nil &&
+                AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                    tool: "mac_ax_select_text", background: false, consumesScreenshotBaseline: true) == nil)
 
         let legacy = AppAccessPolicyStoreState.legacy
         var legacyDispatches = 0
@@ -148,6 +176,150 @@ private enum AppAccessPolicyEnforcementTests {
                 observation: false, backgroundInput: true, foregroundInput: true)
         ])
         let managed = AppAccessPolicyStoreState.managed(policy)
+
+        var deniedAXActivations = 0
+        var deniedAXClipboardMutations = 0
+        var deniedAXActionDispatches = 0
+        check("managed AX denial is generic-gate safe before activation or action dispatch",
+              !FakeNativeInputGate.dispatch(
+                tool: "mac_ax_action", state: managed,
+                bundleIdentifier: sameNameApps[0].bundleIdentifier,
+                background: true, consumesScreenshotBaseline: false, action: "press",
+                activationCount: &deniedAXActivations,
+                clipboardMutationCount: &deniedAXClipboardMutations,
+                dispatchCount: &deniedAXActionDispatches) &&
+                deniedAXActivations == 0 && deniedAXActionDispatches == 0)
+        var unidentifiableAXActivations = 0
+        var unidentifiableAXClipboardMutations = 0
+        var unidentifiableAXActionDispatches = 0
+        check("managed AX action with an unidentifiable ref owner has no side effects",
+              !FakeNativeInputGate.dispatch(
+                tool: "mac_ax_action", state: managed, bundleIdentifier: nil,
+                background: false, consumesScreenshotBaseline: false, action: "press",
+                identity: .missing,
+                activationCount: &unidentifiableAXActivations,
+                clipboardMutationCount: &unidentifiableAXClipboardMutations,
+                dispatchCount: &unidentifiableAXActionDispatches) &&
+                unidentifiableAXActivations == 0 && unidentifiableAXActionDispatches == 0)
+        var unavailableAXActivations = 0
+        var unavailableAXClipboardMutations = 0
+        var unavailableAXActionDispatches = 0
+        check("unavailable policy denies AX action before activation or action dispatch",
+              !FakeNativeInputGate.dispatch(
+                tool: "mac_ax_action", state: .unavailable,
+                bundleIdentifier: sameNameApps[0].bundleIdentifier,
+                background: false, consumesScreenshotBaseline: false, action: "focus",
+                activationCount: &unavailableAXActivations,
+                clipboardMutationCount: &unavailableAXClipboardMutations,
+                dispatchCount: &unavailableAXActionDispatches) &&
+                unavailableAXActivations == 0 && unavailableAXActionDispatches == 0)
+
+        var deniedSelectionActivations = 0
+        var deniedSelectionClipboardMutations = 0
+        var deniedSelectionDispatches = 0
+        check("managed text selection denial has zero activation and selection dispatch",
+              !FakeNativeInputGate.dispatch(
+                tool: "mac_ax_select_text", state: managed,
+                bundleIdentifier: sameNameApps[0].bundleIdentifier,
+                background: true, consumesScreenshotBaseline: false,
+                activationCount: &deniedSelectionActivations,
+                clipboardMutationCount: &deniedSelectionClipboardMutations,
+                dispatchCount: &deniedSelectionDispatches) &&
+                deniedSelectionActivations == 0 && deniedSelectionDispatches == 0)
+        var unidentifiableSelectionActivations = 0
+        var unidentifiableSelectionClipboardMutations = 0
+        var unidentifiableSelectionDispatches = 0
+        check("managed text selection with an unidentifiable ref owner is not dispatched",
+              !FakeNativeInputGate.dispatch(
+                tool: "mac_ax_select_text", state: managed, bundleIdentifier: nil,
+                background: false, consumesScreenshotBaseline: false, identity: .ambiguous,
+                activationCount: &unidentifiableSelectionActivations,
+                clipboardMutationCount: &unidentifiableSelectionClipboardMutations,
+                dispatchCount: &unidentifiableSelectionDispatches) &&
+                unidentifiableSelectionActivations == 0 && unidentifiableSelectionDispatches == 0)
+        var unavailableSelectionActivations = 0
+        var unavailableSelectionClipboardMutations = 0
+        var unavailableSelectionDispatches = 0
+        check("unavailable policy denies text selection before selection dispatch",
+              !FakeNativeInputGate.dispatch(
+                tool: "mac_ax_select_text", state: .unavailable,
+                bundleIdentifier: sameNameApps[0].bundleIdentifier,
+                background: false, consumesScreenshotBaseline: false,
+                activationCount: &unavailableSelectionActivations,
+                clipboardMutationCount: &unavailableSelectionClipboardMutations,
+                dispatchCount: &unavailableSelectionDispatches) &&
+                unavailableSelectionActivations == 0 && unavailableSelectionDispatches == 0)
+        var backgroundAXActivations = 0
+        var backgroundAXClipboardMutations = 0
+        var backgroundAXDispatches = 0
+        check("managed background AX action passes only with the exact bundle background grant",
+              FakeNativeInputGate.dispatch(
+                tool: "mac_ax_action", state: managed,
+                bundleIdentifier: sameNameApps[1].bundleIdentifier,
+                background: true, consumesScreenshotBaseline: false, action: "press",
+                activationCount: &backgroundAXActivations,
+                clipboardMutationCount: &backgroundAXClipboardMutations,
+                dispatchCount: &backgroundAXDispatches) &&
+                backgroundAXActivations == 0 && backgroundAXDispatches == 1)
+        var foregroundAXActivations = 0
+        var foregroundAXClipboardMutations = 0
+        var foregroundAXDispatches = 0
+        check("managed focus action uses the ref owner's foreground grant",
+              FakeNativeInputGate.dispatch(
+                tool: "mac_ax_action", state: managed,
+                bundleIdentifier: sameNameApps[0].bundleIdentifier,
+                background: false, consumesScreenshotBaseline: false, action: "focus",
+                activationCount: &foregroundAXActivations,
+                clipboardMutationCount: &foregroundAXClipboardMutations,
+                dispatchCount: &foregroundAXDispatches) &&
+                foregroundAXActivations == 1 && foregroundAXDispatches == 1)
+        var backgroundSelectionActivations = 0
+        var backgroundSelectionClipboardMutations = 0
+        var backgroundSelectionDispatches = 0
+        check("managed text selection follows a background target without activating it",
+              FakeNativeInputGate.dispatch(
+                tool: "mac_ax_select_text", state: managed,
+                bundleIdentifier: sameNameApps[1].bundleIdentifier,
+                background: true, consumesScreenshotBaseline: false,
+                activationCount: &backgroundSelectionActivations,
+                clipboardMutationCount: &backgroundSelectionClipboardMutations,
+                dispatchCount: &backgroundSelectionDispatches) &&
+                backgroundSelectionActivations == 0 && backgroundSelectionDispatches == 1)
+        var foregroundSelectionActivations = 0
+        var foregroundSelectionClipboardMutations = 0
+        var foregroundSelectionDispatches = 0
+        check("managed text selection follows a foreground ref owner without activation",
+              FakeNativeInputGate.dispatch(
+                tool: "mac_ax_select_text", state: managed,
+                bundleIdentifier: sameNameApps[0].bundleIdentifier,
+                background: false, consumesScreenshotBaseline: false,
+                activationCount: &foregroundSelectionActivations,
+                clipboardMutationCount: &foregroundSelectionClipboardMutations,
+                dispatchCount: &foregroundSelectionDispatches) &&
+                foregroundSelectionActivations == 0 && foregroundSelectionDispatches == 1)
+        var legacyAXActivations = 0
+        var legacyAXClipboardMutations = 0
+        var legacyAXDispatches = 0
+        check("legacy AX action keeps the existing unresolved-target route",
+              FakeNativeInputGate.dispatch(
+                tool: "mac_ax_action", state: legacy, bundleIdentifier: nil,
+                background: true, consumesScreenshotBaseline: false, action: "press",
+                identity: .missing,
+                activationCount: &legacyAXActivations,
+                clipboardMutationCount: &legacyAXClipboardMutations,
+                dispatchCount: &legacyAXDispatches) &&
+                legacyAXActivations == 0 && legacyAXDispatches == 1)
+        var legacySelectionActivations = 0
+        var legacySelectionClipboardMutations = 0
+        var legacySelectionDispatches = 0
+        check("legacy text selection keeps the existing unresolved-target route",
+              FakeNativeInputGate.dispatch(
+                tool: "mac_ax_select_text", state: legacy, bundleIdentifier: nil,
+                background: true, consumesScreenshotBaseline: false, identity: .missing,
+                activationCount: &legacySelectionActivations,
+                clipboardMutationCount: &legacySelectionClipboardMutations,
+                dispatchCount: &legacySelectionDispatches) &&
+                legacySelectionActivations == 0 && legacySelectionDispatches == 1)
 
         var nativeActivations = 0
         var nativeClipboardMutations = 0

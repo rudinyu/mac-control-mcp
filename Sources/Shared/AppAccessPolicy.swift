@@ -305,8 +305,17 @@ enum AppAccessPolicyEnforcement {
     /// foreground mouse also needs observation.
     static func requiredNativeInputOperations(tool: String,
                                               background: Bool,
-                                              consumesScreenshotBaseline: Bool) -> [AppAccessPolicyOperation]? {
+                                              consumesScreenshotBaseline: Bool,
+                                              action: String? = nil) -> [AppAccessPolicyOperation]? {
         switch tool {
+        case "mac_ax_action":
+            guard !consumesScreenshotBaseline, let action else { return nil }
+            if ["focus", "raise"].contains(action) { return [.foregroundInput] }
+            return [background ? .backgroundInput : .foregroundInput]
+        case "mac_ax_select_text":
+            // The route is based on whether the ref-owning process is frontmost. The tool never activates it.
+            guard !consumesScreenshotBaseline else { return nil }
+            return [background ? .backgroundInput : .foregroundInput]
         case "mac_mouse":
             if background {
                 return consumesScreenshotBaseline ? [.observation, .backgroundInput] : nil
