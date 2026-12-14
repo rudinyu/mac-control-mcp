@@ -2,7 +2,7 @@
 
 `clients/maccontrol_computer.py` 是一個使用 Python 標準函式庫的輸入配接核心。它接收呼叫端已取得的 provider tool call，透過呼叫端注入的同步或非同步 MCP `tools/call` transport 呼叫同一 session 中的 `mac_computer_use`，再把最新的 JPEG 視窗圖整理成該 provider 的 tool result。
 
-此模組不實作模型迴圈、不安裝或匯入 OpenAI／Anthropic SDK、不讀取 API key，也不呼叫外部模型 API。呼叫端負責建立 MCP session、管理模型憑證和 provider 對話，並把 `DispatchResult.provider_output` 送回同一個 provider 對話。
+Adapter 核心不安裝或匯入 OpenAI／Anthropic SDK、不讀取 API key，也不呼叫外部模型 API。呼叫端負責建立 MCP session、管理模型憑證和 provider 對話。另有可選的 SDK-free OpenAI Responses loop core，使用呼叫端提供的 Responses callback；它不管理 session、憑證或 provider SDK。
 
 ## 使用方式
 
@@ -51,6 +51,16 @@ send_to_same_provider_conversation(result.provider_output)
 ```
 
 Anthropic 使用 `await adapter.handle_response(message)`。兩個 async adapter 都不引入 SDK、不建立 MCP session、不呼叫 provider API，也不處理 provider 對話 loop。
+
+## 有界 OpenAI Responses loop core
+
+`clients/maccontrol_openai_loop.py` 提供同步 `run_openai_responses_loop(...)` 和 async `run_openai_responses_loop_async(...)`。呼叫端傳入自己的 `create_response(request_mapping)` callback、已設定的 OpenAI adapter 和初始 request mapping；callback 可自行使用 SDK，但本機 loop core 不匯入或安裝 SDK，也不持有 API key。
+
+Loop 逐一讀取 Responses `output`。只有一個 `computer_call` 時才交給 adapter，並以該回應的 `id` 作為下一次 `previous_response_id`，把 adapter 回傳且 `call_id` 相符的 `computer_call_output` 放進下一次 `input`。初始 request 的 `model`、`tools`、`instructions` 等欄位會保留；續接時移除 `conversation`，避免和 `previous_response_id` 同時送出。每個回應若有多個 `computer_call`、其他工具呼叫、缺少有效 response ID、狀態未完成或輸出結構錯誤，loop 會在該回應的任何電腦動作派送前停止，並丟出不帶呼叫 ID／payload 的錯誤。
+
+預設最多呼叫模型 8 輪、最多處理 8 個 computer call；呼叫端可調低或提高到硬上限 16。若目前回應要求的動作無法在上限內再送回模型，loop 會回傳 `completed=false` 和固定 `stop_reason`，不派送該動作，也不暴露未處理回應或呼叫 ID。完成時則回傳 `completed=true` 與 `final_response`。Provider callback 錯誤、取消、格式錯誤或 adapter 錯誤均不重試；先前已有 computer call 時會作廢 adapter screenshot token，再原樣拋出錯誤。
+
+離線 `tests/test_maccontrol_openai_loop.py` 使用 fake Responses callback 和 fake MCP transport，涵蓋同步／非同步初始 request、截圖到動作再到最終回應、續接與 call ID 配對、格式錯誤、多個／不支援呼叫、有界停止、callback 失敗、adapter 失敗與取消。測試不匯入 provider SDK、不連 API／網路、不操作 GUI。真實 SDK、provider API 相容性及實機驗收仍為 **NOT RUN／KNOWN ISSUE**。
 
 如果其他程式碼透過同一 MCP session 呼叫 `mac_computer_use`，先呼叫 `adapter.invalidate()`。若 MCP transport timeout、回應無法驗證或 session 狀態不明，adapter 會丟棄本機 token；先取得新截圖、檢查畫面，再交下一個視覺輸入。它不會自動重試。`invalidate()` 只作廢截圖 token，不會解除已固定的 PID／window ID／bundle ID；要換 App 或視窗，請建立新的 adapter instance。
 
