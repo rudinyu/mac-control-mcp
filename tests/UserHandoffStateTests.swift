@@ -17,6 +17,7 @@ struct UserHandoffStateTests {
         atomicTransitionsChangeTheObservationEpoch(at: root)
         observationsStayScopedAfterHandoff()
         acknowledgedPauseRetainsTheSharedInputLock(at: root)
+        queuedHelperAcquiresAfterPauseAndRefusesDispatch(at: root)
         corruptStateFailsClosed(at: root)
 
         if failures.isEmpty {
@@ -84,13 +85,22 @@ struct UserHandoffStateTests {
         let paused = UserHandoffState(isPaused: true, epoch: UUID())
         let resumed = UserHandoffState(isPaused: false, epoch: UUID())
         var history = UserHandoffObservationHistory()
+        history.record(.screenshot, at: UserHandoffState.initial.epoch)
+        history.record(.accessibility, at: UserHandoffState.initial.epoch)
         check("pause epoch invalidates previous observations", history.synchronize(to: paused.epoch))
         check("pause state blocks mutation", !history.allowsMutation(state: paused, requiringAnyOf: [.browserSnapshot]))
         check("resume epoch invalidates observations made while paused", history.synchronize(to: resumed.epoch))
+        check("the pre-pause screenshot cannot authorize input after return",
+              !history.allowsMutation(state: resumed, requiringAnyOf: [.screenshot]))
+        check("pre-pause Accessibility refs cannot authorize input after return",
+              !history.allowsMutation(state: resumed, requiringAnyOf: [.accessibility]))
 
         history.record(.screenshot, at: resumed.epoch)
         check("a fresh screenshot authorizes only screenshot-based input",
               history.allowsMutation(state: resumed, requiringAnyOf: [.screenshot]))
+        history.record(.accessibility, at: resumed.epoch)
+        check("a fresh Accessibility observation authorizes its input path",
+              history.allowsMutation(state: resumed, requiringAnyOf: [.accessibility]))
         check("a fresh screenshot does not authorize an old browser ref",
               !history.allowsMutation(state: resumed, requiringAnyOf: [.browserSnapshot]))
 
@@ -163,6 +173,48 @@ struct UserHandoffStateTests {
             pausedLock.unlock()
             waitingHelperLock.unlock()
             check("shared input lock handoff sequence completes", false)
+        }
+    }
+
+    private static func queuedHelperAcquiresAfterPauseAndRefusesDispatch(at root: URL) {
+        let sharedName = "user-handoff-queued-test-\(UUID().uuidString)"
+        let currentActionLock = SharedLock(sharedName)
+        let queuedHelperLock = SharedLock(sharedName)
+        let cancellation = Cancellation()
+        defer {
+            currentActionLock.unlock()
+            queuedHelperLock.unlock()
+        }
+
+        do {
+            let currentActionAcquired = try currentActionLock.lock(timeout: 1, cancellation: cancellation)
+            check("current action holds the shared input lock", currentActionAcquired)
+            guard currentActionAcquired else { return }
+
+            let helperWasQueued = try !queuedHelperLock.tryLock()
+            check("helper request queues behind the current lock owner", helperWasQueued)
+            guard helperWasQueued else { return }
+
+            let paused = UserHandoffState(isPaused: true, epoch: UUID())
+            try UserHandoffStateStore.write(paused, at: root)
+            currentActionLock.unlock()
+
+            let helperAcquiredAfterPause = try queuedHelperLock.lock(timeout: 1, cancellation: cancellation)
+            check("queued helper acquires the shared lock only after pause publication and release",
+                  helperAcquiredAfterPause)
+            guard helperAcquiredAfterPause else { return }
+
+            let stateAfterLockAcquisition = try UserHandoffStateStore.read(at: root)
+            var dispatchCount = 0
+            if !UserHandoffInputGate.blocksMutation(state: stateAfterLockAcquisition) {
+                dispatchCount += 1
+            }
+            check("queued helper reads paused state after lock acquisition and refuses dispatch",
+                  stateAfterLockAcquisition == paused &&
+                    UserHandoffInputGate.blocksMutation(state: stateAfterLockAcquisition) &&
+                    dispatchCount == 0)
+        } catch {
+            check("queued helper pause sequence completes", false)
         }
     }
 

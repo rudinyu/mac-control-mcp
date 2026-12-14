@@ -178,9 +178,11 @@ private struct MenuContent: View {
                 }
                 Button("Return Control to MacControl…") { showingReturnControlConfirmation = true }
             } else {
-                Button("Pause MacControl Input") { handoff.toggle() }
+                Button("Stop Queued MacControl Input") { handoff.toggle() }
             }
-            Text("Pausing waits for the current MacControl action to finish. While paused, input is blocked. Returning control requires a fresh screenshot or Accessibility observation. Browser actions require a fresh DOM snapshot from the same browser and tab.")
+            Text(handoff.isPaused
+                 ? String(localized: "Queued and future mutations remain blocked. Earlier screenshots and Accessibility references are invalid. To return control, confirm that you restarted all connected agents and MCP clients, then get a fresh screenshot or Accessibility observation for the next action. Browser actions need a fresh DOM snapshot from the same browser and tab.")
+                 : String(localized: "Stop does not cancel an action already in progress. The pause waits for the current shared-lock owner to finish and can time out after 15 seconds; if it does, input remains blocked and the menu does not confirm the handoff. After acknowledgement, queued and future mutations are blocked, and earlier screenshots and Accessibility references are invalidated."))
                 .font(.caption)
                 .fixedSize(horizontal: false, vertical: true)
             if let problem = handoff.problem {
