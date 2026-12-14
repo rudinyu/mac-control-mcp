@@ -1,0 +1,363 @@
+# Mac 實機驗收案例
+
+本文件把[功能計畫](COMPUTER_USE_FEATURE_PLAN.zh-TW.md)中仍需在本機 Mac 驗收的項目整理成可執行案例。案例描述測試方法與目前可執行程度；它們不是通過紀錄。本文件建立時沒有執行任何真機案例。
+
+## 狀態標籤
+
+- **READY**：功能與測試入口已存在。只有滿足該案例列出的前置條件才可執行；此標籤不表示測試已通過。
+- **BLOCKED**：功能或 runner 存在，但目前有已知環境、授權或 fixture 阻礙。阻礙排除前只記為 `SKIP`，不可把未執行解讀為通過或產品失敗。
+- **NOT IMPLEMENTED**：功能或所需驗收介面尚未實作。不得以手動替代操作宣稱通過。
+- **本次結果**：以下案例一律為 `NOT RUN`；正式執行時另記 `PASS`、`FAIL` 或 `SKIP` 和固定原因碼。
+
+## 全案例安全條件
+
+1. 全程只用合成視窗、fixture、無登入的本機測試網站，以及唯一的 `MACCONTROL-TEST-<nonce>` 標記；opt-in fixture runner 只可使用其明確內建的固定合成測試字串。不得向外部服務送測試資料、呼叫 OpenAI／Anthropic API，或使用真實使用者檔案。
+2. LINE／WeChat 僅測既有搜尋欄。測試前確認欄位為空；只可暫時輸入測試標記並以 AX 讀回，清理前再次比對目前值。**不得按 Enter、Return、搜尋送出鈕、聊天送出鈕，不得發訊息、邀請、轉帳或撥打電話。**若搜尋頁面出現非測試資料，不保存畫面或內容並停止。
+3. 權限或狀態必須在測試前已具備：缺少 Accessibility、Screen Recording、事件輸入授權，桌面鎖定、Screen Curtain 開啟或狀態不明時，一律 `SKIP`。不顯示權限提示、不改 TCC／系統設定、不重啟權限服務。
+4. 實機操作前確認操作者可隨時接管桌面；若前景 App、游標、視窗／程序身分或測試標記不符預期，停止後續輸入。不得因結果不明而重送 click、Enter、拖曳、貼上或其他可能已送達的動作。
+5. 測試期間不把截圖、OCR 原文、聊天內容、欄位值、URL/query、檔名／路徑、剪貼簿 payload、refs、screenshot IDs、browser/tab/window/process IDs 或原始錯誤寫入報告。影像只在本機記憶體內核對；測試輸出只保留下列允許的證據欄位。
+6. GUI fixture 只能由其專用 opt-in runner 啟動，且應以唯一暫存 bundle ID 執行。離開時確認 fixture、MCP 子程序及暫存檔已清理；清理不明時標為 `FAIL: cleanup_unverified` 並保留路徑供操作者處理，不執行廣泛清理。
+
+### 共用證據欄位
+
+每次執行以固定 schema 保存：`case_id`、`result`、`reason_code`、UTC 時間、macOS 版本、MacControl app/server 版本、目標 App／瀏覽器版本（若適用）、fixture 版本、輸入路徑 enum、前置檢查布林值、capture method、影像寬高／座標空間、動作計數、readback／receiver 計數、`foreground_changed`、`pointer_moved`、`old_token_reused`、`cleanup_verified`。只加入該案列出的欄位。報告不得包含會還原測試內容或識別目標視窗的資料。
+
+## 前置檢查與 LINE／WeChat
+
+### ACC-PRE-01：登入桌面、TCC 與操作者安全檢查
+
+- **狀態：READY；本次結果：NOT RUN。**
+- **環境與前置條件：**登入中的一般使用者桌面；使用者明確確認桌面暫時閒置；有該專案最新本機 build 的 server。
+- **操作步驟：**先呼叫 `mac_status`；檢查解鎖、Screen Curtain、display、Accessibility、Screen Recording、前景 App 與游標位置；等待短間隔後再讀一次狀態，確認前景及游標穩定。只讀取 `mac_diagnostics`，不呼叫會要求權限的工具。
+- **通過／失敗判準：**所有必要狀態都有明確安全值且兩次前景／游標一致才可繼續；沒有產生輸入事件。狀態缺值、登入 session 不可見或任何授權缺失記 `SKIP`。
+- **停止／安全條件：**不點系統設定、不觸發 TCC prompt。若狀態回報鎖定、簾幕非 off、前景為認證 App／System Settings 或桌面有人操作，立即停止。
+- **證據欄位：**共用欄位中的 OS/server 版本、解鎖／curtain／display／TCC 布林值、前景與游標穩定布林值、reason code。
+
+### CHAT-LINE-01：LINE 搜尋欄背景 AX 寫入、讀回與清理
+
+- **狀態：READY；本次結果：NOT RUN。**既有入口：[`tests/test_app_compatibility.py`](../tests/test_app_compatibility.py)、[LINE／WeChat 相容性 harness](APP_COMPATIBILITY_HARNESS.zh-TW.md)。
+- **環境與前置條件：**ACC-PRE-01 通過；LINE 已由使用者開啟且留在背景；指定唯一主視窗；搜尋欄為空；能讀到 LINE 與 macOS 版本。
+- **操作步驟：**以 `MACCONTROL_RUN_APP_COMPATIBILITY=1 python3 -B tests/test_app_compatibility.py line --route ax --window-state covered-same-space --mcp-server "$PWD/.build/mac-control-mcp"` 執行。確認 harness 唯一解析搜尋欄後，僅寫入短的合成標記，使用新 AX tree 獨立讀回，再只在值仍符合本次標記條件時清除並讀回空值。
+- **通過／失敗判準：**搜尋欄角色／標籤唯一、寫入後讀回精確標記、清理後為空；`send_count=0`、`enter_count=0`、前景及游標未變。歧義、讀回不符或清理後非空為 `FAIL`，不可重試輸入。
+- **停止／安全條件：**若原搜尋欄非空、視窗不唯一、App 版本不明或使用者切換前景，不觸碰欄位；清理時若目前內容不再是本次標記，不覆寫、不清除。
+- **證據欄位：**OS/App 版本、AX route、目標唯一布林值、write/readback/cleanup 狀態、send／Enter 計數、foreground/pointer changed、cleanup verified。
+
+### CHAT-WECHAT-01：WeChat `Search` 搜尋欄背景 AX 驗收
+
+- **狀態：READY；本次結果：NOT RUN。**
+- **環境與前置條件：**同 CHAT-LINE-01；WeChat 搜尋欄為空且唯一，驗證角色可為 `AXTextArea`，標籤須符合 `Search`。
+- **操作步驟：**以 `MACCONTROL_RUN_APP_COMPATIBILITY=1 python3 -B tests/test_app_compatibility.py wechat --route ax --window-state covered-same-space --mcp-server "$PWD/.build/mac-control-mcp"` 執行；只暫時寫入及讀回合成標記，再按 harness 條件清理。
+- **通過／失敗判準：**`Search` label、角色、空值與欄位 ref 一致；讀回與清理成功，且訊息／Enter 計數為零。不得將聊天輸入框誤認為搜尋欄。
+- **停止／安全條件：**搜尋欄不是空白、出現多個同名欄位、讀回不完整或前景改變時停止且不清理使用者資料。
+- **證據欄位：**OS/App 版本、role/label gate 布林值、write/readback/cleanup 狀態、輸入及送出計數、foreground/pointer changed。
+
+### CHAT-VIS-01：WeChat 畫面 OCR 診斷，只觀察不輸入
+
+- **狀態：READY；本次結果：NOT RUN。**
+- **環境與前置條件：**WeChat 已由使用者開啟；使用者提供實際 window state 和已知完整視窗像素尺寸；不切換 Space、不改視窗位置。
+- **操作步驟：**僅在目前視窗確實被同一 Space 的其他視窗遮住、且已知此 WeChat 視窗完整尺寸為 2582 × 1280 像素時，執行以下唯讀診斷命令。若目前版本／視窗的實測狀態或尺寸不同，先以該次已知值替換 `--window-state`／`--baseline-pixels`；不得猜測。`--route visual` 必須提供完整視窗基準尺寸，`--window-state` 也是必要參數。
+
+  ```sh
+  MACCONTROL_RUN_APP_COMPATIBILITY=1 \
+  python3 -B tests/test_app_compatibility.py wechat \
+    --route visual \
+    --diagnose-wechat-ocr \
+    --window-state covered-same-space \
+    --baseline-pixels 2582x1280 \
+    --mcp-server "$PWD/.build/mac-control-mcp"
+  ```
+
+  命令只讀一張背景截圖，檢查 `Search` 候選、ROI 一致性、空欄提示與品質分類。不得加 click、type、清理、submit 或其他輸入選項。
+- **通過／失敗判準：**輸出只呈現固定候選數量／品質分類，截圖保持記憶體內；確認 click/type/Enter/send 全為零。這只驗證可否安全進入視覺流程，不證明焦點或輸入相容。
+- **停止／安全條件：**低信心、候選歧義、縮圖、位置不一致、空值無法證明或觀察狀態改變時立即停止；不嘗試其他 ROI 或多次點擊。
+- **證據欄位：**OS/App 版本、window-state enum、capture method／尺寸、候選數量 bucket、品質 bucket、click/type/Enter/send 計數、foreground/pointer changed。
+
+### CHAT-VIS-02：純畫面搜尋欄焦點閘門
+
+- **狀態：BLOCKED（純畫面輸入因缺少獨立焦點證據而 fail-closed；目前沒有端到端 classifier runner，故本案尚不可執行）；本次結果：NOT RUN。**
+- **環境與前置條件：**只規劃以合成搜尋欄視窗驗收；禁止 LINE／WeChat 輸入路徑。fixture 已有 `focused_blinking`、`unfocused_static`、`unfocused_blinking` 等合成焦點狀態和 receiver ground truth，但沒有 runner 把 app-compatibility 純視覺焦點 classifier 接到這些狀態。離線 fixture contract 檢查或單獨呈現合成狀態都不等於 classifier 端到端驗收。
+- **操作步驟：**目前不執行 classifier 驗收，也不把 fixture 影像送進 LINE／WeChat 流程。待有連接上述狀態、classifier 與 receiver 判定的端到端 runner 後，再以單一合成情境逐一測試聚焦與未聚焦反例；不得用手動檢視影像代替 classifier runner。
+- **通過／失敗判準：**診斷不把像素變化稱作焦點；正式路徑 fail-closed，`type_count=0`、`Enter_count=0`。如任何反例被判為可輸入，即 `FAIL` 並停用該路徑。
+- **停止／安全條件：**目前沒有跨聚焦／未聚焦反例驗證過的焦點訊號；不可為了繼續驗收而送文字、Cmd+A、Backspace 或 Enter。
+- **證據欄位：**synthetic scenario enum、觀察幀數、分類 enum、type/Enter/send 計數、前景／游標變更。
+
+### INPUT-BG-01：合成 AppKit 背景 AX 與鍵鼠接收
+
+- **狀態：READY；本次結果：NOT RUN。**入口：[`tests/test_background_input_fixture.py`](../tests/test_background_input_fixture.py)。
+- **環境與前置條件：**ACC-PRE-01 通過；`$PWD/.build/mac-control-mcp` 是新 build；測試以唯一暫存 AppKit fixture 執行。先確認桌面無人操作、前景 App 已知且游標穩定。
+- **操作步驟：**依 runner 頂端範例設定 `MACCONTROL_BACKGROUND_GUI_USER_IDLE=1`、`MACCONTROL_RUN_BACKGROUND_GUI=1`、`MAC_CONTROL_SERVER`。以 fixture 的空白欄位／按鈕做 AX set/readback，再以 fresh screenshot ID 測一次背景 click、Unicode type 及 Enter receiver 計數；各動作後讀取獨立 receiver receipt。可以分別執行預設 AX 路徑及 `MACCONTROL_FIXTURE_COMPUTER_USE_ONLY=1` 的 AX-opaque 視覺路徑。
+- **通過／失敗判準：**接收端逐項記錄預期值和精確事件數；背景輸入不改變實際前景 App 或實體游標；舊、錯 App、被遮蔽座標及已消耗 screenshot ID 均被拒絕。每種錯誤只有一次嘗試。
+- **停止／安全條件：**TCC 缺失、cursor 不穩、前景未知、server 不在目前登入 session 或 Launch Services 找不到 fixture 時 `SKIP`。不可在真實 App 使用此組事件測試。
+- **證據欄位：**OS/server/fixture 版本、capture/input route、receiver click/type/key 計數、AX readback 布林值、stale/redaction/wrong-app guard 結果、foreground/pointer changed、cleanup verified。
+
+## 截圖、觀察、遮蔽與診斷
+
+### OBS-01：AX tree 與視窗像素配對／解配
+
+- **狀態：BLOCKED（現有 `ComputerUseObservationAcceptanceTests.swift` 為合約測試，沒有涵蓋所有配對條件的 live receiver case）；本次結果：NOT RUN。**
+- **環境與前置條件：**合成 AppKit fixture，能在同一視窗產生可變測試標記；使用背景截圖及唯讀 AX tree。
+- **操作步驟：**取得一組同 PID／程序啟動身分／window ID／frame 的 AX 與 image observation；再依序製造程序替換、window ID 不同、position 移動及 AX timeout／image thumbnail 情境。
+- **通過／失敗判準：**只有同一身分與位置的完整資料標示 paired；其他情境保留可用的單一路徑 evidence、明確標示原因，不回傳不存在的 screenshot ID 或 coordinate。AX 逾時不丟棄有效像素；縮圖不宣稱有 pixel target。
+- **停止／安全條件：**唯讀、不輸入、不啟動其他 App。任何身份或位置欄位不明即記 unpaired/skip，不用標題相似推測配對。
+- **證據欄位：**association state/reason enum、image/AX available 布林值、完整度、capture size bucket、是否發出有效 token。
+
+### OBS-02：動作結果未知後只觀察，不重送輸入
+
+- **狀態：READY（有 opt-in 合成 receiver GUI runner）；本次結果：NOT RUN。**入口：[`tests/test_delayed_enter_observation.py`](../tests/test_delayed_enter_observation.py)。
+- **環境與前置條件：**ACC-PRE-01 通過；登入中的同一桌面已解鎖、Screen Curtain 關閉，該 server 的 Screen Recording 與 Accessibility 已授權；`$PWD/.build/mac-control-mcp` 是新建 server。桌面保持閒置，測試會建置並啟動唯一 UUID 的本機合成 AppKit fixture。權限缺失、server 看不到登入桌面或 Launch Services 找不到 fixture 時只記 `SKIP`。
+- **操作步驟：**執行以下 opt-in live case：
+
+  ```sh
+  MACCONTROL_RUN_DELAYED_ENTER_GUI=1 \
+  MAC_CONTROL_SERVER="$PWD/.build/mac-control-mcp" \
+  python3 -B tests/test_delayed_enter_observation.py
+  ```
+
+  runner 在合成欄位各送一次 click、文字及 Enter。確認 Enter 回覆為 `delivered=unknown` 後，接收端延遲顯示成功標記；client 只能使用新截圖觀察，直到標記出現或期限到，不得再次送出 Enter 或其他輸入。
+- **通過／失敗判準：**fixture receipt 的 click、文字、Enter 次數分別恰為 1；Enter 首次回覆為未知時尚未看見延遲標記；其後每個 MCP 呼叫都是 screenshot，截圖 ID 每次更新，期限內讀到標記且 Enter 計數始終為 1。未知結果後有任何重送、receiver 計數不符、前景變更或未在期限內觀察到標記即 `FAIL`；前置條件不成立則 `SKIP`。
+- **停止／安全條件：**只對 runner 自建的合成 fixture 輸入，不操作真實 App。未知結果一律先觀察；不重播 click、type 或 Enter。preflight 失敗、目標 PID／視窗身分不符、前景意外改變或清理未完成時立即停止，不嘗試手動輸入或重試。
+- **證據欄位：**OS/server/fixture 版本、`delivered=unknown` 布林值、動作 enum 與計數、receiver click/text/Enter 計數、延遲標記觀察狀態序列、fresh screenshot ID 布林值、unknown 後 screenshot/action 計數、foreground changed、fixture cleanup、skip/failure reason；不保存合成文字或截圖。
+
+### WIN-01：已顯示視窗被遮住後仍持續更新
+
+- **狀態：BLOCKED（現有 live runner 驗收 crash-recovery/cleanup，尚未證明覆蓋後新標記可由新截圖讀到；目前 sandbox server 也曾看不到登入桌面）；本次結果：NOT RUN。**參考：[`tests/test_occlusion_crash_recovery.py`](../tests/test_occlusion_crash_recovery.py)。
+- **環境與前置條件：**登入中的同一使用者 session；具備 Screen Recording 和 Accessibility；本地無其他 keep-alive journal；可用支援該 macOS 的 SkyLight 路徑；只用合成 Chromium/Electron/AppKit 窗口。
+- **操作步驟：**先讓合成頁可見並持續更新；呼叫 `mac_computer_use` 的受支援遮蔽保持選項後，以另一個安全測試 App 覆蓋，再用新的 capture 讀取後續隨機標記。分開測同一 Space 覆蓋和其他 Space；結束時關閉 fixture／server並確認釋放狀態。
+- **通過／失敗判準：**只有遮蔽後新產生的標記能讀回且 image 尺寸完整，才記 capture path 通過；前景、游標、Space 不變。首次就被遮住、只得到縮圖或 SPI unavailable 都是 `SKIP/unsupported`，不得算 keep-alive 成功。
+- **停止／安全條件：**若子 server 的 `mac_status` 顯示鎖定、無 display 或 curtain fault，立即 skip；不可用 host UI 的狀態替子 server 代填，也不切 Space／改系統設定。
+- **證據欄位：**OS/server/fixture 版本、遮蔽情境 enum、capture size bucket、標記 readback 布林值、前景／pointer／Space changed、keep-alive release／cleanup 狀態。
+
+### HANDOFF-01：使用者接手、交還與停止佇列
+
+- **狀態：NOT IMPLEMENTED；本次結果：NOT RUN。**
+- **環境與前置條件：**功能實作及可控合成 receiver 尚未交付。
+- **操作步驟：**未有正式入口前不執行。功能完成後，才在合成表單定位後觸發接手、把焦點移到另一欄、交還並確認舊 screenshot/token 與佇列作廢，再從新觀察繼續。
+- **通過／失敗判準：**未實作期間記 `N/A: not_implemented`，不得用手動切 App 模擬產品支援。未來通過條件為接手期間輸入數零、舊 token 不可用、交還後先 fresh observe。
+- **停止／安全條件：**不得在人使用的桌面排隊測試；不得注入全域停止快捷鍵或改系統快捷鍵。
+- **證據欄位：**case/status、feature build、佇列長度 bucket、舊 token invalidated、接手／交還狀態、輸入計數。
+
+### VDISP-01：代理顯示器搬移、復原與取消
+
+- **狀態：NOT IMPLEMENTED（沒有已交付的代理虛擬顯示器或正式搬移／復原入口）；本次結果：NOT RUN。**對應功能計畫第 4 項。
+- **環境與前置條件：**目前無可執行入口；不得以手動更改顯示器、拖曳視窗或第三方虛擬顯示器工具代替產品測試。功能交付後，使用解鎖且閒置的登入桌面、兩個合成 AppKit fixture 視窗及可記錄原始顯示器／位置／尺寸的測試環境；不使用 LINE、WeChat 或真實文件。
+- **操作步驟：**目前不執行。未來在有完整視窗身分和縮圖基準後，分別測：使用者取消搬移前的請求、搬移成功後正常復原、搬移中取消、MCP 斷線及 Helper 結束後復原；每次由產品入口操作，並以新截圖確認搬移後尺寸。取消情境核對是否未搬移或已安全復原。
+- **通過／失敗判準：**未實作期間記 `N/A: not_implemented`。未來只有同一 PID／程序啟動身分／window ID 的視窗成功搬移、產生完整新截圖、舊 token 失效，且復原後原顯示器、位置與尺寸均符合搬移前記錄，才通過；取消、斷線或 Helper 結束不得留下未說明的搬移狀態。身分不明或視窗已被使用者移動時不得自動復原。
+- **停止／安全條件：**不得現在手動搬移視窗來模擬功能。功能交付後若目標身分改變、使用者接手或原顯示器消失，立即停止自動復原並保留本機取回路徑；不切換使用者 Space、不拔除實體顯示器、不改系統設定。
+- **證據欄位：**implementation status/build、synthetic fixture ID（匿名）、初始／結束 display-position-size 比對布林值、搬移／取消／復原狀態 enum、舊 token invalidated、完整截圖尺寸 bucket、MCP／Helper cleanup、使用者接手狀態。
+
+## 逐 App 授權與多工作階段
+
+### AUTH-01：逐 App 觀察／輸入授權撤銷與本機停止
+
+- **狀態：NOT IMPLEMENTED（目前沒有產品提供的逐 App 觀察／輸入政策、撤銷控制或本機停止入口）；本次結果：NOT RUN。**對應功能計畫第 6 項。
+- **環境與前置條件：**目前沒有可測的本機逐 App 控制面；macOS TCC、MCP client approval 與本功能所需的 App 級政策是不同層次。功能交付後，使用兩個內容全為合成資料的 fixture App、同一 MCP server 和可觀察 receiver；不改 TCC。
+- **操作步驟：**目前不執行。未來在 MacControl 本機政策介面分別設定一個 fixture 為僅可觀察、另一個允許背景輸入；核對各自 observe/input 路徑的准許與拒絕。輸入工作排隊後撤銷該 App 的輸入授權，再按本機 Stop；觀察後續事件、已送出動作狀態與舊截圖 token，最後重新啟動 Helper 核對政策狀態。
+- **通過／失敗判準：**未實作期間記 `N/A: not_implemented`。未來未授權路徑必須在 dispatch 前拒絕且 receiver 計數不變；撤銷後佇列不得再送出動作，Stop 使舊 token 失效並停止後續工作；已送出動作如結果未知須明確保留未知狀態，不自動重試。政策須綁定正確 App 身分，不以同名 App 混淆。
+- **停止／安全條件：**不得要求或開啟 TCC 提示、切換系統權限或藉更改全域設定製造拒絕狀態。若產品入口不存在就保持 `NOT IMPLEMENTED`；未授權事件若到達任何非合成 receiver，立即停止並判 `FAIL`。
+- **證據欄位：**implementation status/build、fixture app 身分比對布林值、observe/input policy enum、撤銷與 Stop 時間序列、dispatch／receiver 計數、舊 token invalidated、未知動作狀態、Helper 重啟後政策比對、cleanup。
+
+### SESSION-01：獨立工作階段、並行控制與可見提示
+
+- **狀態：NOT IMPLEMENTED（尚無可驗收的獨立 agent 工作階段模型與目標視窗操作提示）；本次結果：NOT RUN。**對應功能計畫第 7 項。
+- **環境與前置條件：**目前沒有已交付的多工作階段／操作者提示驗收入口。功能交付後，使用兩個隔離 MCP client、兩個獨立合成 App fixture、以及同一 App 內兩個共用鍵盤焦點的測試視窗；僅用本機合成文字及 receiver 計數。
+- **操作步驟：**目前不執行。未來讓 client A、B 各取得不同視窗的新觀察並對不重疊 fixture 並行輸入；再讓兩者操作共用同一 App，檢查輸入序列化與各自的視窗／token 隔離。嘗試跨 client 使用另一方的舊 token，並觀察視窗提示在操作期間顯示／消失及使用者點擊時的行為。
+- **通過／失敗判準：**未實作期間記 `N/A: not_implemented`。未來獨立視窗操作可並行且 receiver 內容分離；共享鍵盤焦點及全域桌面操作必須有序；跨 client token 不得接受；提示清楚指示操作者與目標位置，不取焦點、不攔截點擊，也不出現在用於判位的截圖中。
+- **停止／安全條件：**不得以同一 MCP session 的順序測試宣稱工作階段隔離或並行驗收。提示意外取得焦點、跨視窗派送、receiver 計數不一致或前景／游標變更時立即停止；不將任何輸入送到真實 App。
+- **證據欄位：**implementation status/build、匿名 client/session enum、fixture/window 隔離結果、dispatch／receiver 順序與計數、跨 client token 拒絕、提示可見／焦點／capture 排除布林值、foreground/pointer changed、cleanup。
+
+### VIS-01：標記截圖、人工選點與一次性 token
+
+- **狀態：READY（限合成視窗）；本次結果：NOT RUN。**
+- **環境與前置條件：**使用背景 AppKit fixture 的唯一色塊／button，取得完整新背景截圖；不在 LINE／WeChat 做此案。
+- **操作步驟：**用 `mac_screenshot_markup` 取得含本機 OCR candidate 的標記圖，人工在該圖核對合成目標；只用該 image 的座標與 screenshot ID 對 fixture 送一次 click；取新圖並核對 receiver marker。可另以 `mac_computer_use action=zoom` 對同一圖的局部 ROI 只讀放大，再以產品契約要求的有效新 token 操作。
+- **通過／失敗判準：**命中唯一 synthetic target、receiver click 計數恰為 1、後續使用舊 ID 被拒絕；OCR candidate 本身不被當作輸入授權。縮圖、遮蔽區、候選歧義及不一致座標均不得 dispatch。
+- **停止／安全條件：**選點前後視窗、前景、尺寸或幾何變更即停止並重新觀察；不可拿 display 座標當 window 座標。
+- **證據欄位：**capture method／尺寸／coordinate-space、candidate count bucket、人工選定布林值、receiver click count、stale-token rejection、foreground/pointer changed。
+
+### REGION-01：合成區域文字／像素差異與有界等待
+
+- **狀態：BLOCKED（GUI fixture 曾在進入 wait 前因遮擋／尺寸無法證明而安全 SKIP）；本次結果：NOT RUN。**入口：[`tests/test_region_wait_gui.py`](../tests/test_region_wait_gui.py)。
+- **環境與前置條件：**解鎖、閒置桌面及已授權的同登入 session server；合成 RegionWait fixture 完全位於指定 anchor window 之下且 WindowServer 能確認 z-order。
+- **操作步驟：**依 runner 說明設定 `MACCONTROL_RUN_REGION_WAIT_GUI=1`、`MACCONTROL_REGION_WAIT_USER_IDLE=1` 和 `MAC_CONTROL_SERVER`。執行固定動畫停止、延遲出現測試文字與 timeout 情境；只觀察，不送鍵鼠事件。
+- **通過／失敗判準：**文字／pixel evidence 只在指定 ROI 穩定後出現，期限及觀察上限有效；逾時回固定原因且不發新 screenshot ID。像素外區域動畫不影響 ROI 結果。
+- **停止／安全條件：**anchor、尺寸、遮擋關係、前景 PID 或游標任一不穩，開始等待前即 skip。不得移動使用者視窗來滿足 fixture 幾何。
+- **證據欄位：**OS/server/fixture、preflight geometry/z-order 布林值、capture size、observation count bucket、stop reason、是否發新 token、foreground/pointer changed。
+
+### DIAG-01：能力與狀態診斷不觸發權限提示
+
+- **狀態：READY；本次結果：NOT RUN。**
+- **環境與前置條件：**一般本機登入桌面；可以使用 `mac_status`／`mac_diagnostics` 唯讀路徑。只觀察當前既有設定，不刻意製造缺權限情境。
+- **操作步驟：**呼叫 `mac_status` 和 `mac_diagnostics`，檢查目前 TCC、擷取元件及 extension 登記狀態；不要呼叫擷取、輸入、Safari extension 或請求權限的工具。若該機原本就缺少權限，只確認診斷如實回報，不嘗試實際操作。
+- **通過／失敗判準：**回報只使用 schema 的固定狀態／原因 enum；狀態未知時保持 unknown；不打開權限提示、不建立 extension 連線。Safari 登記狀態不得解讀成可達或已連線。
+- **停止／安全條件：**任何權限 prompt 出現即取消並記 `FAIL: unexpected_prompt`；不得選取「允許」或變更設定。
+- **證據欄位：**OS/server 版本、diagnostic fields 的固定 enum／布林值、prompt_count、extension_request_count、敏感欄位輸出檢查。
+
+## AX 文字、選單與檔案對話框
+
+### AX-TEXT-01：合成文字編輯器精確選取範圍／游標位置
+
+- **狀態：BLOCKED（目前 live AX runner 尚未完成 receiver acceptance，且 Launch Services fixture 曾無法由 `NSWorkspace` 找到）；本次結果：NOT RUN。**入口：[`tests/test_ax_text_selection_gui.py`](../tests/test_ax_text_selection_gui.py)。
+- **環境與前置條件：**閒置、解鎖桌面；已授權 Accessibility；server 與 fixture 必須處於同一登入 session；合成編輯器含兩處相同短句、繁中、組合字與 emoji；焦點由 fixture 自行設定並確認。
+- **操作步驟：**依檔頭 opt-in flags 執行 `MACCONTROL_RUN_AX_TEXT_SELECTION_GUI=1 MACCONTROL_AX_TEXT_SELECTION_USER_IDLE=1 MAC_CONTROL_SERVER="$PWD/.build/mac-control-mcp" python3 -B tests/test_ax_text_selection_gui.py`。僅操作合成欄位，選取第二個完全相同的目標範圍，再把游標放在指定 UTF-16 邊界。
+- **通過／失敗判準：**receiver 確認選取 range 及前後原文，範圍不以 UTF-8 byte 或 Unicode scalar 誤算；沒有輸入或欄位值變化。無法證明目前 focused ref／tree 完整時 `SKIP`。
+- **停止／安全條件：**不嘗試把背景欄位聚焦；若 LS register 成功但 app launch 回 `APP_NOT_FOUND`，直接記 blocker，不重試 register 或 reset LS database。
+- **證據欄位：**OS/server/fixture 版本、UTF-16 expected/actual range match 布林值、focused ref matched、field changed、cleanup／foreground／pointer state、skip reason。
+
+### MENU-01：唯讀 `File → Export` 完整 menu path
+
+- **狀態：BLOCKED（目前獨立 MCP server 無法看見登入桌面；fixture process 自己也須通過 AX trust）；本次結果：NOT RUN。**入口：[`tests/test_menu_path_ax_integration.py`](../tests/test_menu_path_ax_integration.py)、[`tests/MenuPathAXIntegration.swift`](../tests/MenuPathAXIntegration.swift)。
+- **環境與前置條件：**合成無視窗 AppKit menu fixture；同一登入 session 的 server；server 與 fixture process 的 Accessibility preflight 各自明確通過。`MACCONTROL_RUN_MENU_PATH_AX_INTEGRATION=1` 是明確 opt-in。
+- **操作步驟：**完成 fixture build 後以現有 runner 傳入 binary；確認 MCP `mac_status` 能證明解鎖、curtain off 及 Accessibility。呼叫唯讀 `mac_menu_resolve` 查 `File → Export`，不設 `open_submenus` 或 `press_target`。
+- **通過／失敗判準：**PID/path/roles/refs 完整且一致；`press_target=false`、`open_submenus=false`，所有 press attempts 為零；fixture 和 server 都正常收尾。
+- **停止／安全條件：**若 process-level AX denied 或 desktop 不可用，runner 必須 `SKIP` 且不啟動 child；不得要求或修改 TCC。只記錄固定 path 結果，不保存 PID/ref。
+- **證據欄位：**OS/server/fixture 版本、兩層 AX preflight 結果、path matched、press attempts、frontmost changed、child/server cleanup、skip reason。
+
+### MENU-02：合成 submenu 展開與 leaf receiver 計數
+
+- **狀態：BLOCKED（現有 live fixture 只覆蓋唯讀路徑，沒有 receiver-backed submenu press acceptance；另受 MENU-01 preflight 阻擋）；本次結果：NOT RUN。**
+- **環境與前置條件：**MENU-01 preflight 通過；另需一個 leaf action 只會切換合成視窗內布林值的專用 menu fixture。不得使用真實 App 的 Save、Delete、Send、Quit 或其他有副作用項目。
+- **操作步驟：**唯讀解析完整路徑；先對單一 submenu 設 `open_submenus=true` 並核對重解析路徑；另以 fresh snapshot／target_ref 對 synthetic leaf 送一次 `press_target=true`，再以 receiver state 讀回。
+- **通過／失敗判準：**中間 submenu 只按唯一 AXMenu；每次按後重新解析。leaf attempt/ack 與 receiver state 分開報告，只有 receiver 確認狀態翻轉才算效果驗證；歧義、stale ref、process/foreground change 時零次或 unknown outcome 且不重送。
+- **停止／安全條件：**沒有合成 receiver fixture 時不得嘗試葉節點 action。AXPress acknowledgement 不等於 App 效果；未知結果先唯讀觀察。
+- **證據欄位：**path step count、各 step attempt/ack count、receiver state before/after 布林值、身份重驗、foreground changed、preflight/cleanup。
+
+### DIALOG-01：開啟／儲存 panel 綁定與檔名驗證
+
+- **狀態：NOT IMPLEMENTED（計畫中的綁定 file-dialog 流程尚未交付）；本次結果：NOT RUN。**
+- **環境與前置條件：**待有 dialog API 和合成 panel receiver 後再定；不能用使用者的最近項目或真實文件。
+- **操作步驟：**目前不操作原生 Open/Save panel。功能交付後使用暫存目錄中的空白合成文件，核對 panel 發起視窗、選取項目及測試檔名，再只寫入新檔一次。
+- **通過／失敗判準：**尚未實作時記 `N/A: not_implemented`。未來須確認新檔實際內容、取消不寫檔、同名既有檔不覆寫。
+- **停止／安全條件：**禁止選取任意使用者文件、覆寫既有檔、批准 OS 權限對話框或跨程序猜測 panel 所屬視窗。
+- **證據欄位：**implementation status、panel owner matched、cancel/write result、synthetic output hash、existing-file-preserved、cleanup verified；不記絕對路徑或檔名。
+
+## 瀏覽器、workflow 與 timeline
+
+### BROWSER-01：本機網站控制項快照與單次 DOM action
+
+- **狀態：READY（Chrome／Firefox／Safari 各自驗收）；本次結果：NOT RUN。**參考：[Browser Control](BROWSER_CONTROL.zh-TW.md)。
+- **環境與前置條件：**全新隔離測試 profile；載入本專案 extension；只有 `http://127.0.0.1`／本機測試 origin；fixture 提供唯一按鈕和 receiver counter，不載入帳號資料。
+- **操作步驟：**確認 extension 只授權本機 origin；呼叫 `mac_browser_tabs`、`mac_browser_snapshot`；對唯一 synthetic button 用 fresh ref 執行一次 click，再以新 snapshot 和 fixture receiver 狀態核對。三款瀏覽器分開記錄版本。
+- **通過／失敗判準：**snapshot 只含可見控制項；ref 每次刷新；receiver count 恰為 1。未授權 origin、歧義、stale ref 或 tab identity mismatch 必須拒絕，不另開 tab、不重試。
+- **停止／安全條件：**extension/site permission 未事先存在即 `SKIP`，不在測試中核准。不得導向公網、登入真實 profile 或對使用者分頁操作。
+- **證據欄位：**browser/extension 版本、local-origin authorized 布林值、snapshot truncation、unique target count、receiver click count、stale-ref rejection、tab count delta。
+
+### BROWSER-02：可見正文、同 origin 導覽與未授權 redirect
+
+- **狀態：READY；本次結果：NOT RUN。**
+- **環境與前置條件：**本機 web server 提供兩個同 origin 頁面和一個不在 extension 授權清單的本機 origin；頁面只含隨機合成段落、表格與 hidden sentinel。
+- **操作步驟：**以 `include_content=true` 分頁讀取可見內容；同一既有 tab 導覽到第二頁並用 fresh snapshot/readback 核對；最後以 fixture redirect 嘗試跨至未授權 origin。
+- **通過／失敗判準：**只有可見內容回傳；hidden/form values 不出現；cursor 單次使用、文檔變更或過期時拒絕續讀；同 origin 頁面只更新指定 tab；跨 origin 未授權後不讀取新 DOM。
+- **停止／安全條件：**不連外、不放真實 cookie 或 credentials；來源、目的地權限任何未知即停止，不自動降級到畫面操作。
+- **證據欄位：**browser/extension 版本、頁數／項目數 bucket、cursor error enum、tab count before/after、navigation delivered/verified 布林值、hidden-sentinel absent。
+
+### BROWSER-03：Chrome／Firefox 本機合成下載；Safari 邊界
+
+- **狀態：READY（Chrome／Firefox）；Safari 下載追蹤為 NOT IMPLEMENTED；本次結果：NOT RUN。**
+- **環境與前置條件：**隔離 browser profile；local server 提供固定小檔和完整接收端雜湊；Chrome／Firefox 的 `downloads` 權限已由使用者事先授予。
+- **操作步驟：**在已授權 local origin 呼叫一次 download，使用唯讀 status 輪詢到 completed，再由本機 fixture 核對內容 hash。另用 Safari 驗證工具明確拒絕／標 unsupported，不嘗試替代 API。
+- **通過／失敗判準：**Chrome／Firefox 完成狀態與 receiver hash 相符、byte count 正確、同名既有 synthetic file 保留。Safari 不支援狀態正確回報且無 download dispatch。
+- **停止／安全條件：**未預授權 downloads 時 `SKIP`，不顯示權限提示。未知開始或回覆遺失時先看隔離 profile 的 Downloads 狀態，不重送。
+- **證據欄位：**browser/extension 版本、permission state、download status enum、byte count、hash matched、dispatch count、Safari unsupported reason。
+
+### BROWSER-04：網頁檔案上傳
+
+- **狀態：NOT IMPLEMENTED（目前沒有已交付的瀏覽器 file-input upload 工具）；本次結果：NOT RUN。**
+- **環境與前置條件：**待有 upload API 和安全 fixture 後再定；不得用一般網站或使用者檔案試探 input 欄位。
+- **操作步驟：**目前不選檔、不注入 file input、不操作原生 file chooser。功能交付後只可對 local server 傳送專用 synthetic fixture，接收端核對 hash。
+- **通過／失敗判準：**未實作時為 `N/A: not_implemented`。未來必須證明取消選檔時接收端 bytes 為零。
+- **停止／安全條件：**禁止讀取或上傳使用者路徑、cookie、真實文件；不可把 `mac_paste_file` 說成 browser upload。
+- **證據欄位：**implementation status、local receiver count/hash、cancelled-before-send、browser profile enum；不記檔名或路徑。
+
+### WORKFLOW-01：在真實 MCP session 上跑本機合成表單流程
+
+- **狀態：BLOCKED（`BrowserWorkflowRunner` 現有合約測試使用 fake transport，尚無專用 live browser fixture runner）；本次結果：NOT RUN。**使用說明：[Browser workflows](COMPUTER_WORKFLOWS.zh-TW.md)。
+- **環境與前置條件：**BROWSER-01 的隔離 profile/local origin；需有能把 `BrowserWorkflowRunner` 綁到該專案 MCP session 的本機 client。只用合成表單，送出後 receiver 只增加本機計數。
+- **操作步驟：**依序執行 `locate → fill_text → wait_for_text → readback_text`；另跑取消、stale ref、zero/multiple match、action timeout 與回覆 unknown 情境。
+- **通過／失敗判準：**正常流程 receiver 值和 submit counter 符合 fixture；每個 mutation 前都用 fresh snapshot；cancel/unknown 不重送，result 指出最後確定完成的 step。timeline 只保留固定 transport enum。
+- **停止／安全條件：**live transport runner 尚未建立前，不以 fake test 宣稱真機通過；不在日常 browser profile 執行；未知 dispatch 後先 observe。
+- **證據欄位：**browser/extension 版本、step state enum、last-confirmed step、receiver counter、action dispatch count、stale/unknown reason、timeline redaction audit。
+
+### WORKFLOW-02：等待變更穩定與 snapshot diff opt-in
+
+- **狀態：BLOCKED（snapshot-change diff 整合目前尚未完成測試與 review）；本次結果：NOT RUN。**
+- **環境與前置條件：**僅在 WORKFLOW-01 的 live fixture ready，且相關實作已完成 review/validation 後執行；baseline 和 changed controls 全是合成資料。
+- **操作步驟：**讓 fixture 依序呈現 baseline、一次 changed、連續兩次相同 changed；另測 refs 更新但內容不變、A→B→A cycle、截斷、URL/tab mismatch、transport error、timeout/cancel。
+- **通過／失敗判準：**只有穩定且相容的完整快照才輸出安全 `added`／`removed` controls；輸出不得含 refs、URL、title、browser/tab IDs、hash、unchanged items。cycle／錯誤結果不得有 diff；timeline 永不含 diff。
+- **停止／安全條件：**不得測真實網站或包含真實頁面文字；功能標為 BLOCKED 時不得使用未驗證分支作為 live mutation 前置條件。
+- **證據欄位：**fixture scenario enum、observation count、added/removed safe-item counts、excluded-field scan、timeline diff absent、stop reason。
+
+### TL-01：本機 transport timeline 與離線 replay 不派送
+
+- **狀態：READY（只驗 transport metadata 與離線檢視）；本次結果：NOT RUN。**
+- **環境與前置條件：**本機合成 MCP response，或 BROWSER-01 已授權的 read-only local snapshot；不使用 provider SDK/API。
+- **操作步驟：**啟用 `OperationTimeline`；做一次 snapshot/read-only read，再以合成 transport 做一次固定 action enum；匯出 JSON、清除 runtime timeline，再從 JSON 匯入並 `replay()`。
+- **通過／失敗判準：**匯出只有允許的固定路徑／tool/action enum、耗時、transport state 和固定 failure kind；重播只回傳 sanitized events，transport call count 不增加。
+- **停止／安全條件：**timeline 僅限本機記憶體／新建暫存 JSON；不得加 screenshots、OCR、頁面內容、app/window/tab IDs、ref 或原始 exception。完成後刪除本次專用新檔，不能覆寫既有檔。
+- **證據欄位：**schema version、event count、enum allowlist check、replay dispatch count delta、export file mode/cleanup。
+
+### TL-02：含遮蔽畫面的完整視覺 timeline UI
+
+- **狀態：NOT IMPLEMENTED（現有 `OperationTimeline` 是 transport metadata，不是含畫面／遮蔽 UI 的操作時間軸）；本次結果：NOT RUN。**
+- **環境與前置條件：**待產品實作提供明確 UI、遮蔽政策、保存期限和刪除操作。
+- **操作步驟：**目前不錄製桌面、不匯出圖像、不以現有 transport timeline 宣稱已驗收視覺紀錄。
+- **通過／失敗判準：**記 `N/A: not_implemented`；未來須核對遮蔽後預覽、匯出、刪除與 replay 零 dispatch。
+- **停止／安全條件：**不得保存 real screenshot、OCR 或聊天內容作為暫時 workaround。
+- **證據欄位：**implementation status、UI/build version、redaction/export/delete/replay policy verdict。
+
+## 手勢、剪貼簿與 provider adapters
+
+### GESTURE-01：修飾鍵點擊、拖曳路徑與限時按住
+
+- **狀態：BLOCKED（實作與離線事件計畫存在；合成 GUI receiver acceptance 曾被 Launch Services `APP_NOT_FOUND` 阻擋）；本次結果：NOT RUN。**入口：[背景輸入 fixture](../tests/test_background_input_fixture.py)。
+- **環境與前置條件：**已確認可由 `mac_launch_app` 找到唯一暫存 fixture；合成清單／畫布有固定選取及筆畫計數；server 與 fixture 位於同一登入 desktop。
+- **操作步驟：**先測 modifier click down/up mask，再測經過三個 synthetic waypoints 的 drag；分別以 hold_ms 測 click/key，取消前確認有 receiver reset。每次都使用 fresh screenshot ID；取消後執行一個乾淨 baseline click 檢查是否殘留按鍵或滑鼠按下。
+- **通過／失敗判準：**接收端 modifier mask、選取範圍、路點／單條筆畫、按下／放開次數和 hold duration 均與 case 一致；取消後所有代理持有輸入都釋放；失敗回報 unknown outcome 且不重送。
+- **停止／安全條件：**若 fixture LS registration 成功但 `mac_launch_app` 回 `APP_NOT_FOUND`，直接 `SKIP`，不重置 Launch Services、不反覆登記；不得改在真實 App 驗收。
+- **證據欄位：**OS/server/fixture 版本、gesture enum、receiver event counts、modifier mask match、release verified、cancel reason、foreground/pointer changed、cleanup。
+
+### CLIP-01：合成 PNG／RTF 貼上與接收端驗證
+
+- **狀態：BLOCKED（paste API 與 synthetic payload tests 存在，live receiver fixture 受 Launch Services 已知問題影響）；本次結果：NOT RUN。**
+- **環境與前置條件：**合成 AppKit receiver 可正常啟動；唯一合成 PNG／RTF 位於本次 `.build` 暫存目錄；接收欄位已確認焦點且不是密碼欄位；操作者準備了可安全還原的測試剪貼簿。
+- **操作步驟：**用最新 screenshot token 對 fixture 貼一次 PNG，再貼一次有固定 bold marker 的 RTF；receiver 檢查解碼 pixel hash 和 attributed text style。另在測試中途由另一個受控 fixture 改變剪貼簿，檢查不覆蓋較新資料。
+- **通過／失敗判準：**receiver 收到正確 image/style；結果不回傳 payload/path；clipboard 只在 changeCount 未變時還原；焦點改變、拒絕讀取或格式超限時送出次數為零。
+- **停止／安全條件：**不得使用使用者文件或一般 clipboard 內容；若無法確認 clipboard 原值／測試值或 Launch Services 無法啟動 receiver，立即 skip。macOS 無 compare-and-swap，並行剪貼簿變更時不宣稱可完全避免極窄競態。
+- **證據欄位：**格式 enum、byte/pixel count bucket、receiver hash/style match、delivered/verified bool、clipboard changeCount changed、restore result、focus changed、cleanup。
+
+### CLIP-02：`mac_paste_clipboard` 單一合成來源與變更保護
+
+- **狀態：BLOCKED（來源與變更保護已有離線測試，尚無可安全保留操作者原 clipboard 的 live receiver runner）；本次結果：NOT RUN。**
+- **環境與前置條件：**CLIP-01 的 synthetic receiver 已可啟動；使用專用測試使用者，或操作者已確認一般 pasteboard 只含可丟棄的單一合成 PNG／RTF item。不得先備份／輸出使用者原 clipboard 內容。
+- **操作步驟：**在專用測試帳戶放入一個 synthetic PNG 或 RTF item；確認其 type 和 item count，不讀出／記錄 payload。以新 screenshot token 對合成 receiver 呼叫一次 `mac_paste_clipboard`。另在隔離 case 中讓 fixture 在讀取與貼上之間把 clipboard 換成另一個 synthetic item，驗證 changeCount 防護。
+- **通過／失敗判準：**恰好一個指定格式的 item 才可貼上；receiver 驗證像素 hash 或固定 formatting；多 item、缺格式、超限／無效內容或變更的 changeCount 在 paste dispatch 前拒絕，且保留較新的 synthetic clipboard。測試結束後清空專用測試 pasteboard，不觸碰其他使用者 session。
+- **停止／安全條件：**不是專用測試使用者、pasteboard 含非合成內容、內容 item 數不明或新值可能屬於使用者時立即停止，不清空、不還原、不覆寫。macOS 沒有 compare-and-swap，競態限制須保留在結果中。
+- **證據欄位：**format enum、item count、changeCount changed、pre-dispatch rejection reason、receiver hash/style match、paste dispatch count、test-account flag、cleanup verified；不記 payload、檔名或 clipboard 文字。
+
+### ADAPTER-01：OpenAI／Claude 格式的本機合成 request mapping
+
+- **狀態：BLOCKED（SDK-free adapter 核心與 fake transport tests 存在，尚無接合真實 Mac fixture 的 local integration runner）；本次結果：NOT RUN。**
+- **環境與前置條件：**一個隔離合成 App 和本機 MCP session；使用手寫 provider-shaped JSON，不安裝 SDK、不設 API key、不連 provider 網路。
+- **操作步驟：**以本機合成 request 分別送 OpenAI 與 Claude adapter；測一次 screenshot→click→fresh screenshot 和一個 supported modifier/drag case。再測 malformed input、stale token、unsupported action 與 transport timeout。
+- **通過／失敗判準：**映射到單次 MacControl action、座標依指定 image space 校驗、token 一次性消耗；對照 receiver 狀態及 transport result。錯型在 dispatch 前拒絕；已 dispatch 結果未知時不重試；兩 adapter 對應同一合成任務的效果一致。
+- **停止／安全條件：**沒有 local integration runner 或 synthetic receiver 時只執行 offline contract tests，不得宣稱實機 adapter 通過；禁止真實 provider API、帳戶、憑證、遠端 endpoint。
+- **證據欄位：**adapter enum/version、request action enum、MacControl dispatch count、receiver event count、token invalidated、新圖 dimensions、malformed/timeout status；不記 provider call/tool IDs 或 payload。
+
+### ADAPTER-02：OpenAI／Claude 真實 SDK、模型迴圈與 API 相容性
+
+- **狀態：NOT IMPLEMENTED（目前只有 caller-owned SDK-free adapter core，完整 provider/model loop 不在交付範圍）；本次結果：NOT RUN。**
+- **環境與前置條件：**待有明確使用者授權、正式 API 設定及 provider/version matrix 後再立項。
+- **操作步驟：**目前不建立 API key、不呼叫遠端模型、不把 MacControl 截圖上傳給 provider。
+- **通過／失敗判準：**現況記 `N/A: not_implemented`。不得以假 provider-shaped JSON 或 fake transport 宣稱完成真實 API 相容性。
+- **停止／安全條件：**不得讀取、顯示、匯出或寫入 credential；不得為測試建立外部 API 費用。
+- **證據欄位：**implementation status；待實作後才記 provider/SDK version 和經授權的 API test result。
+
+## 已知阻礙與重跑規則
+
+- **登入 session 可見性：**本機 Codex sandbox 啟動的獨立 server 曾回報 `screen_locked=true`、`display_available=false`、`curtain_state=fault`，看不到 host MCP 工具所在的登入桌面。此時只 `SKIP`；host UI 狀態不可代替該 server 的 preflight，不得更改 sandbox 或繞過核准。
+- **Menu fixture process AX：**`MenuPathAXIntegration` 自己的 process-level `AXIsProcessTrusted()` 與 server 的 Accessibility 狀態分開。前者不可用時 runner 應在啟動 fixture child 前 `SKIP`；不得為 fixture 要求新權限或改 TCC。
+- **Launch Services 暫存 App：**已知 `LSRegisterURL` 回傳成功後，`NSWorkspace.urlsForApplications(withBundleIdentifier:)` 仍可能找不到暫存 bundle，`mac_launch_app` 回 `APP_NOT_FOUND`。停止該案、記 blocker 並做安全清理；不要反覆登記、reset/重建 Launch Services database 或更動系統設定。
+- **Safari downloads：**Safari Web Extension 沒有目前 Chrome／Firefox 路徑所用的 `downloads.download()`／`downloads.onChanged` 支援；Safari case 僅驗證明確 unsupported，不可宣稱下載完成追蹤可用。Safari 原生選檔上傳同樣是已知未支援路徑。
+- **純視覺焦點：**目前 LINE／WeChat 的可視焦點證據不足；畫面上 caret 樣像素變化不能證明欄位已聚焦。純視覺正式路徑停止後，不打字、不選取、不清理、不按 Enter。AX 驗證路徑與 pure visual 路徑分別記錄。
+- **遮蔽／區域等待：**SkyLight private SPI、Stage Manager thumbnail、WindowServer 幾何與遮擋證明依 macOS/桌面狀態改變。任何不可證明情況屬 `SKIP/unsupported`，不能要求操作者移動視窗或切換 Space 以湊通過。
+- **剪貼簿競態：**macOS 不提供 pasteboard compare-and-swap；只在受控測試剪貼簿中使用 synthetic payload。若 changeCount 改變，不還原舊 payload，也不重送貼上。
+- **測試結果保存：**`PASS` 只限該 OS/App/browser/fixture 組合與當次條件。報告不含 image/text payload，失敗時記固定 reason code、計數和清理狀態；未測項目保持 `NOT RUN`，不可由離線 unit tests 推論為實機通過。
