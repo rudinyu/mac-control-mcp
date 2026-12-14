@@ -31,6 +31,48 @@ struct WindowDiscoveryTests {
         precondition(AXWindowDiscovery.searchLimitHasUnvisitedElements(hasQueuedElements: true, currentHasChildren: false))
         precondition(!AXWindowDiscovery.searchLimitHasUnvisitedElements(hasQueuedElements: false, currentHasChildren: false))
 
+        let ownedSheet = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
+            AXDialogInspectChildEvidence(processMatchesOwner: true, role: "AXSheet")
+        ], stable: true)
+        precondition(ownedSheet == AXDialogInspectSummary(status: "found", surfaceKind: "sheet", ownerMatch: true),
+                     "only a stable direct sheet with a verified same-process owner is reported")
+
+        let noSheet = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
+            AXDialogInspectChildEvidence(processMatchesOwner: true, role: "AXButton"),
+            AXDialogInspectChildEvidence(processMatchesOwner: true, role: "AXGroup")
+        ], stable: true)
+        precondition(noSheet == AXDialogInspectSummary(status: "none", surfaceKind: "none", ownerMatch: false),
+                     "a complete stable scan may report that no directly attached sheet was found")
+
+        let crossProcess = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
+            AXDialogInspectChildEvidence(processMatchesOwner: false, role: nil)
+        ], stable: true)
+        precondition(crossProcess == AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil),
+                     "a child from another process is ambiguous and must not be classified")
+
+        let unreadable = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
+            AXDialogInspectChildEvidence(processMatchesOwner: true, role: nil)
+        ], stable: true)
+        precondition(unreadable == AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil),
+                     "an unreadable direct child role must not become a negative result")
+
+        let changed = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
+            AXDialogInspectChildEvidence(processMatchesOwner: true, role: "AXSheet")
+        ], stable: false)
+        precondition(changed == AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil),
+                     "an owner child list that changes during inspection is not a verified relationship")
+
+        let multiple = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
+            AXDialogInspectChildEvidence(processMatchesOwner: true, role: "AXSheet"),
+            AXDialogInspectChildEvidence(processMatchesOwner: true, role: "AXSheet")
+        ], stable: true)
+        precondition(multiple == AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil),
+                     "multiple direct sheets are ambiguous")
+
+        let wrongOwner = AXDialogInspectSummary.summarize(ownerVerified: false, children: [], stable: true)
+        precondition(wrongOwner == AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil),
+                     "an unverified owner cannot establish a result")
+
         precondition(!AXWindowDiscovery.hasExceededLimit(observedCount: 100, limit: 100), "exactly 100 windows is not truncated")
         precondition(AXWindowDiscovery.hasExceededLimit(observedCount: 101, limit: 100), "a 101st window makes the result truncated")
 

@@ -240,6 +240,16 @@
 - **停止／安全條件：**禁止選取任意使用者文件、覆寫既有檔、批准 OS 權限對話框或跨程序猜測 panel 所屬視窗。
 - **證據欄位：**implementation status、panel owner matched、cancel/write result、synthetic output hash、existing-file-preserved、cleanup verified；不記絕對路徑或檔名。
 
+### DIALOG-02：合成 owner window 的唯讀 AXSheet 偵測
+
+- **本次結果：NOT RUN（待以合成 AX fixture 驗收；本切片沒有建立或啟動 GUI fixture）。**DIALOG-01 的開啟／儲存操作流程仍未實作。
+- **本機 CI 環境處理：**`MCPProtocolTests` 只會在以下五項同時完全相符時標為 skip：`mac_status.screen_locked=true`、`mac_status.display_available=false`、`mac_curtain_status.state=fault`、`mac_curtain_status.native_screen_locked=true`、`mac_curtain_status.display_count=0`。任何其他 Curtain fault 仍會讓測試失敗。`scripts/ci.sh` 另有不需 GUI/TCC 的真 server stdio smoke，檢查工具 schema、read-only 標記與 `title` 額外參數在派送前遭拒；它不代表即時 AX 驗收通過。
+- **環境與前置條件：**在已具 Accessibility trust 的隔離 macOS 驗收身分，啟動專用合成 AppKit fixture；fixture 只建立一個 owner window 與一個直接附掛的空白合成 `AXSheet`，不載入真實檔案、路徑或使用者資料。取得該 window 的新 `owner_window_ref`。本次開發沒有啟動 GUI 或 fixture。
+- **操作步驟：**以精確 fixture app 與 owner ref 呼叫一次 `mac_dialog_inspect`。以 fixture 可切換的無 sheet 狀態再呼叫一次；若 fixture 能安全提供跨程序、重複 sheet 或讀取失敗情境，僅核對 fail-closed 結果，不嘗試修復或操作 panel。
+- **通過／失敗判準：**唯一、穩定、同程序的直接 `AXSheet` 回 `status=found`、`surface_kind=sheet`、`owner_match=true`；完整穩定且沒有直接 sheet 回 `none`／`none`／`false`。跨程序或多個候選回 `unknown`，讀取不完整或 owner children 改變回 `unavailable`／`unknown`，且 `owner_match` 為 null。每次成功回應只含固定三個摘要欄位；不回傳 title、description、value、identifier、檔名、路徑、PID、window ID 或 sheet 子樹。Screen Curtain preparing/releasing/fault 階段仍應封鎖此工具。
+- **停止／安全條件：**若出現任何非合成視窗、真實 Open/Save panel、權限提示、跨程序歧義或需要按鈕／檔案操作，立即停止。不得選檔、按下、接受、取消或讀取檔案系統；不請求或修改 Accessibility/TCC 權限。
+- **允許證據：**fixture build/version、合成案例 enum、三個輸出欄位、ref 新鮮度布林值及工具是否被 Curtain policy 封鎖。不得留存畫面、AX 原始屬性、程序或視窗識別資訊、檔名與路徑。
+
 ## 瀏覽器、workflow 與 timeline
 
 ### BROWSER-01：本機網站控制項快照與單次 DOM action

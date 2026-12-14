@@ -96,3 +96,43 @@ enum AXWindowDiscovery {
         hasQueuedElements || currentHasChildren
     }
 }
+
+struct AXDialogInspectChildEvidence: Equatable {
+    // nil means AX did not let the caller establish the child's process.
+    let processMatchesOwner: Bool?
+    // nil means the role could not be read. Callers must not infer absence from it.
+    let role: String?
+}
+
+struct AXDialogInspectSummary: Equatable {
+    let status: String
+    let surfaceKind: String
+    let ownerMatch: Bool?
+
+    static func summarize(ownerVerified: Bool, children: [AXDialogInspectChildEvidence]?, stable: Bool)
+        -> AXDialogInspectSummary {
+        guard ownerVerified else {
+            return AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil)
+        }
+        guard stable, let children else {
+            return AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil)
+        }
+        guard children.allSatisfy({ $0.processMatchesOwner == true }) else {
+            if children.contains(where: { $0.processMatchesOwner == false }) {
+                return AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil)
+            }
+            return AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil)
+        }
+        guard children.allSatisfy({ $0.role != nil }) else {
+            return AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil)
+        }
+        let sheets = children.filter { $0.role == "AXSheet" }
+        guard sheets.count <= 1 else {
+            return AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil)
+        }
+        guard !sheets.isEmpty else {
+            return AXDialogInspectSummary(status: "none", surfaceKind: "none", ownerMatch: false)
+        }
+        return AXDialogInspectSummary(status: "found", surfaceKind: "sheet", ownerMatch: true)
+    }
+}

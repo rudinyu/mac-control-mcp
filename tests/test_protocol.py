@@ -9,6 +9,7 @@ import time
 import unittest
 
 from tool_descriptions import check_output_schemas, check_structured_result, check_tool_descriptions
+from protocol_environment import is_locked_desktop_unavailable
 
 SERVER = os.environ.get(
     "MAC_CONTROL_SERVER",
@@ -70,6 +71,12 @@ class MCPProtocolTests(unittest.TestCase):
         cls.initial_curtain_response = cls.request("tools/call", {"name": "mac_curtain_status", "arguments": {}})
         status = json.loads(cls.initial_status_response["result"]["content"][0]["text"])
         curtain = json.loads(cls.initial_curtain_response["result"]["content"][0]["text"])
+        if is_locked_desktop_unavailable(status, curtain):
+            cls._close_process()
+            raise unittest.SkipTest(
+                "desktop-dependent MCP protocol tests skipped: screen_locked=true, display_available=false, "
+                "Curtain fault, native_screen_locked=true, display_count=0"
+            )
         cls.legacy_incompatible_owner = is_verified_legacy_mixture(cls.menu_app_build, status, curtain)
         if curtain["state"] == "fault" and not cls.legacy_incompatible_owner:
             raise AssertionError(
@@ -90,10 +97,22 @@ class MCPProtocolTests(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls.process.stdin.close()
-        cls.process.wait(timeout=5)
-        cls.process.stdout.close()
-        cls.process.stderr.close()
+        cls._close_process()
+
+    @classmethod
+    def _close_process(cls):
+        process = getattr(cls, "process", None)
+        if process is None:
+            return
+        process.stdin.close()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.terminate()
+            process.wait(timeout=5)
+        process.stdout.close()
+        process.stderr.close()
+        cls.process = None
 
     @classmethod
     def request(cls, method, params=None):
@@ -136,7 +155,7 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertEqual(
             {tool["name"] for tool in listed},
             {
-                "mac_status", "mac_diagnostics", "mac_curtain_status", "mac_curtain_enable", "mac_list_apps", "mac_launch_app", "mac_screenshot", "mac_screenshot_markup", "mac_request_screen_recording", "mac_ui_tree", "mac_menu_resolve", "mac_prepare_web_accessibility", "mac_ax_action", "mac_ax_select_text", "mac_find", "mac_wait", "mac_window", "mac_record_start",
+                "mac_status", "mac_diagnostics", "mac_curtain_status", "mac_curtain_enable", "mac_list_apps", "mac_launch_app", "mac_screenshot", "mac_screenshot_markup", "mac_request_screen_recording", "mac_ui_tree", "mac_dialog_inspect", "mac_menu_resolve", "mac_prepare_web_accessibility", "mac_ax_action", "mac_ax_select_text", "mac_find", "mac_wait", "mac_window", "mac_record_start",
                 "mac_record_status", "mac_record_stop", "mac_mouse", "mac_scroll", "mac_type_text", "mac_paste_file", "mac_paste_clipboard", "mac_key",
                 "mac_computer_use",
                 "mac_browser_tabs", "mac_browser_snapshot", "mac_browser_action",
@@ -1189,6 +1208,36 @@ class MCPProtocolTests(unittest.TestCase):
         text = response["result"]["content"][0]["text"]
         self.assertIn("dy", text)
         self.assertIn("vertical", text)
+
+    def test_dialog_inspect_is_narrow_read_only_and_requires_exact_owner_ref(self):
+        listed = {tool["name"]: tool for tool in self.request("tools/list")["result"]["tools"]}
+        tool = listed["mac_dialog_inspect"]
+        schema = tool["inputSchema"]
+        self.assertEqual(schema["required"], ["app", "owner_window_ref"])
+        self.assertEqual(set(schema["properties"]), {"app", "owner_window_ref"})
+        self.assertFalse(schema["additionalProperties"])
+        output = tool["outputSchema"]
+        self.assertFalse(output["additionalProperties"])
+        self.assertEqual(set(output["properties"]), {"status", "surface_kind", "owner_match"})
+        self.assertEqual(output["properties"]["status"]["enum"], ["found", "none", "unknown", "unavailable"])
+        self.assertEqual(output["properties"]["surface_kind"]["enum"], ["sheet", "none", "unknown"])
+        self.assertEqual(output["properties"]["owner_match"]["type"], ["boolean", "null"])
+        self.assertTrue(tool["annotations"]["readOnlyHint"])
+        self.assertIn("direct AXChildren", tool["description"])
+        self.assertIn("does not read titles", tool["description"].lower())
+        self.assertIn("system-owned panels are unknown", tool["description"])
+
+        self.require_compatible_curtain_owner("dialog inspect argument validation")
+        for arguments, expected in [
+            ({}, "app is required"),
+            ({"app": "TextEdit"}, "owner_window_ref must be"),
+            ({"app": "TextEdit", "owner_window_ref": "not-a-ref"}, "is not a ref"),
+            ({"app": "TextEdit", "owner_window_ref": "zzzzzz.1", "title": "private"}, "does not take title"),
+        ]:
+            with self.subTest(arguments=arguments):
+                response = self.request("tools/call", {"name": "mac_dialog_inspect", "arguments": arguments})
+                self.assertTrue(response["result"]["isError"])
+                self.assertIn(expected, response["result"]["content"][0]["text"])
 
     def test_08_compatible_owner_ax_action_refuses_bad_arguments_and_unknown_refs(self):
         # All of these fail before Accessibility permission is checked, so they hold on any machine.

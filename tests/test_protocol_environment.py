@@ -1,0 +1,31 @@
+import unittest
+
+from protocol_environment import is_locked_desktop_unavailable
+
+
+class ProtocolEnvironmentTests(unittest.TestCase):
+    def test_recognizes_only_locked_desktop_without_display_and_curtain_fault(self):
+        status = {"screen_locked": True, "display_available": False}
+        curtain = {"state": "fault", "native_screen_locked": True, "display_count": 0}
+        self.assertTrue(is_locked_desktop_unavailable(status, curtain))
+
+    def test_near_misses_are_not_skipped(self):
+        status = {"screen_locked": True, "display_available": False}
+        curtain = {"state": "fault", "native_screen_locked": True, "display_count": 0}
+        cases = [
+            ({**status, "screen_locked": False}, curtain),
+            ({**status, "display_available": True}, curtain),
+            (status, {**curtain, "state": "preparing"}),
+            (status, {**curtain, "native_screen_locked": False}),
+            (status, {**curtain, "display_count": 1}),
+            (status, {**curtain, "display_count": False}),
+            ({"screen_locked": True}, curtain),
+            (status, {"state": "fault", "native_screen_locked": True}),
+        ]
+        for near_miss in cases:
+            with self.subTest(status=near_miss[0], curtain=near_miss[1]):
+                self.assertFalse(is_locked_desktop_unavailable(*near_miss))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
