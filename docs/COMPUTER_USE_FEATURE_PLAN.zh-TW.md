@@ -113,6 +113,8 @@
 
 **本機 `mac_ax_select_text` mutation-time grant recheck（0.108.8/build 141；2026-12-15）：**既有 `requireCurrentTextSelectionField` 通過後、`AXSelectedTextRange` setter 前重新載入目前 policy，重新解析 ref owner 並核對 exact ref 的 PID、process-start、bundle ID，再依 gate 當下 target/frontmost PID 選擇 backgroundInput 或 foregroundInput grant。managed 身分不符、grant 撤銷、foreground 無法確認或 policy unavailable 都在 setter 前以零 delivery 拒絕；legacy 保留原行為。此 gate 不 activation、不改焦點、不改欄位文字，也不額外讀取或變更選取範圍。離線 component contract 使用正式 route mapping、store/enforcement 與 shared lock，涵蓋 entry grant 通過後撤銷、reused-PID/process-start mismatch；測試不呼叫 MCP handler 或 AX API。policy read 到 AX setter 間仍有狹窄 race；live GUI／第三方 App acceptance 未執行。
 
+**本機 `mac_menu_resolve` mutation-time grant recheck（0.108.9/build 142；2026-12-15）：**managed mode 每次 `open_submenus` 或 `press_target` 真正 AXPress 前，使用 reader 專用 authorization closure，在最後的 pressability、owner、cancellation/deadline checks 後，緊接 `willSend` 和 AXPress 前重讀 policy，重新取得正式 menu route，核對最初 app PID、process-start、bundle ID、當前 frontmost 身分及 observation + foregroundInput grant。撤銷後拒絕下一次 AXPress；若前面已有 AXPress，沿用既有 outcome-unknown 並禁止重試；不做 App activation。Legacy 保留既有行為。離線 component contract 使用 route mapping、store/enforcement、exact process identity 與 shared lock，驗證 submenu 按一次後撤銷會阻止下一次 dispatch、`press_target` 撤銷時零 dispatch、PID/start 或 bundle identity 不符時零 dispatch。測試不呼叫 MCP handler 或 AX API；policy read 到 AXPress 間仍有狹窄 race，live GUI／第三方 App acceptance 未執行。
+
 ### 7．多工作階段與可見操作提示
 
 先讓同一 MCP 連線能分別保留不同視窗的觀察，再讓不同連線在確定互不影響的目標程序上並行背景操作。現有跨程序輸入鎖仍用於全域鍵鼠、前景切換、顯示器配置與簾幕。共享同一個 App 鍵盤焦點的視窗以程序為單位排隊。新舊 Helper 同時執行時，使用雙方都能遵守的鎖定方式。[既有跨程序鎖](../Sources/MacControl/SharedLock.swift) · [Codex 背景並行操作](https://openai.com/index/codex-for-almost-everything/)
