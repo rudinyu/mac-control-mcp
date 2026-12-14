@@ -5087,12 +5087,33 @@ private final class MacControlServer: MCPServer {
     private struct ManagedAXPolicyTarget {
         let application: NSRunningApplication
         let bundleIdentifier: String
+        let identity: AppAccessPolicyAXProcessIdentity
+        let refOwnerIdentity: AppAccessPolicyAXProcessIdentity?
+    }
+
+    private func appAccessPolicyIdentity(_ application: NSRunningApplication)
+        -> (application: NSRunningApplication, identity: AppAccessPolicyAXProcessIdentity)? {
+        let pid = application.processIdentifier
+        guard !application.isTerminated,
+              let bundleIdentifier = application.bundleIdentifier,
+              AppAccessPolicy.isValidBundleIdentifier(bundleIdentifier),
+              let start = processStartTime(pid),
+              let current = NSRunningApplication(processIdentifier: pid),
+              !current.isTerminated,
+              current.bundleIdentifier == bundleIdentifier,
+              let confirmedStart = processStartTime(pid),
+              confirmedStart.tv_sec == start.tv_sec,
+              confirmedStart.tv_usec == start.tv_usec else { return nil }
+        return (current, AppAccessPolicyAXProcessIdentity(
+            pid: Int32(pid), processStartSeconds: Int64(start.tv_sec),
+            processStartMicroseconds: start.tv_usec, bundleIdentifier: bundleIdentifier))
     }
 
     /// In managed mode, the ref itself identifies the process. The supplied app label is only
     /// checked against that process; authorization always uses its stable bundle ID and ref start time.
     private func managedAXPolicyTarget(_ args: [String: Any],
-                                       state: AppAccessPolicyStoreState) throws -> ManagedAXPolicyTarget? {
+                                       state: AppAccessPolicyStoreState,
+                                       referenceKey: String = "ref") throws -> ManagedAXPolicyTarget? {
         switch state {
         case .legacy:
             return nil
@@ -5106,44 +5127,131 @@ private final class MacControlServer: MCPServer {
             ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
         }
 
-        guard let refName = args["ref"] as? String, !refName.isEmpty,
+        guard let refName = args[referenceKey] as? String, !refName.isEmpty,
               case .found(let ref) = refs.lookup(refName),
               refs.confirmCurrentRun(ref),
               let target = NSRunningApplication(processIdentifier: ref.pid),
-              !target.isTerminated,
-              let bundleIdentifier = target.bundleIdentifier,
-              AppAccessPolicy.isValidBundleIdentifier(bundleIdentifier),
+              let resolved = appAccessPolicyIdentity(target),
+              resolved.identity.pid == Int32(ref.pid),
+              resolved.identity.processStartSeconds == Int64(ref.processStart.tv_sec),
+              resolved.identity.processStartMicroseconds == ref.processStart.tv_usec,
+              let bundleIdentifier = resolved.identity.bundleIdentifier,
+              ref.bundleIdentifier == bundleIdentifier,
               let processStart = processStartTime(ref.pid),
               processStart.tv_sec == ref.processStart.tv_sec,
               processStart.tv_usec == ref.processStart.tv_usec else {
             throw deny()
         }
 
-        var elementPID: pid_t = 0
-        guard AXUIElementGetPid(ref.element, &elementPID) == .success, elementPID == ref.pid else {
-            throw deny()
-        }
-
         if let rawApp = args["app"] {
-            guard target.activationPolicy == .regular,
+            guard resolved.application.activationPolicy == .regular,
                   let query = rawApp as? String,
                   !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   query.caseInsensitiveCompare(bundleIdentifier) == .orderedSame
-                    || query.caseInsensitiveCompare(target.localizedName ?? "") == .orderedSame else {
+                    || query.caseInsensitiveCompare(resolved.application.localizedName ?? "") == .orderedSame else {
                 throw deny()
             }
         }
 
         guard refs.confirmCurrentRun(ref),
-              let current = NSRunningApplication(processIdentifier: ref.pid),
-              !current.isTerminated,
-              current.bundleIdentifier == bundleIdentifier,
-              let currentStart = processStartTime(ref.pid),
-              currentStart.tv_sec == ref.processStart.tv_sec,
-              currentStart.tv_usec == ref.processStart.tv_usec else {
+              let current = appAccessPolicyIdentity(resolved.application),
+              current.identity == resolved.identity else {
             throw deny()
         }
-        return ManagedAXPolicyTarget(application: current, bundleIdentifier: bundleIdentifier)
+        let refOwnerIdentity = AppAccessPolicyAXProcessIdentity(
+            pid: Int32(ref.pid), processStartSeconds: Int64(ref.processStart.tv_sec),
+            processStartMicroseconds: ref.processStart.tv_usec, bundleIdentifier: ref.bundleIdentifier)
+        return ManagedAXPolicyTarget(application: current.application, bundleIdentifier: bundleIdentifier,
+                                     identity: current.identity, refOwnerIdentity: refOwnerIdentity)
+    }
+
+    /// Resolves and authorizes a target without reading any AX element. For default managed reads,
+    /// NSWorkspace supplies the current frontmost process; legacy retains its AX focused-app resolver.
+    private func requireAXObservationTarget(_ args: [String: Any],
+                                           route: AppAccessPolicyAXObservationRoute,
+                                           state: AppAccessPolicyStoreState,
+                                           referenceKey: String? = nil,
+                                           targetOverride: NSRunningApplication? = nil) throws -> ManagedAXPolicyTarget? {
+        if case .legacy = state { return nil }
+
+        func deny() -> ToolFailure {
+            ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+        }
+
+        if case .unavailable = state { throw deny() }
+        guard route.requiredOperations != nil else { throw deny() }
+
+        do {
+            let target: ManagedAXPolicyTarget
+            if route.requiresRefOwner {
+                guard let referenceKey,
+                      let resolved = try managedAXPolicyTarget(args, state: state, referenceKey: referenceKey) else {
+                    throw deny()
+                }
+                target = resolved
+            } else {
+                guard referenceKey == nil else { throw deny() }
+                let application: NSRunningApplication
+                if let targetOverride {
+                    application = targetOverride
+                } else if args["app"] != nil {
+                    guard let resolved = try targetApp(args) else { throw deny() }
+                    application = resolved
+                } else {
+                    guard let frontmost = frontmostFromWorkspace() else { throw deny() }
+                    application = frontmost
+                }
+                guard let resolved = appAccessPolicyIdentity(application),
+                      let bundleIdentifier = resolved.identity.bundleIdentifier else { throw deny() }
+                target = ManagedAXPolicyTarget(application: resolved.application,
+                                               bundleIdentifier: bundleIdentifier,
+                                               identity: resolved.identity, refOwnerIdentity: nil)
+            }
+
+            guard AppAccessPolicyEnforcement.allowsAXObservationRequest(
+                state: state, route: route, target: .identified(target.identity),
+                refOwner: target.refOwnerIdentity) else { throw deny() }
+            return target
+        } catch {
+            throw deny()
+        }
+    }
+
+    /// Revalidates the authorized process immediately before an AX read. When a route creates a
+    /// ref owner, that snapshot must carry the same PID, start time, and bundle ID as the grant target.
+    private func requireCurrentManagedAXPolicyTarget(_ target: ManagedAXPolicyTarget?,
+                                                      owner: AXOwner? = nil,
+                                                      requireOwner: Bool = false) throws {
+        guard let target else { return }
+
+        func deny() -> ToolFailure {
+            ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+        }
+
+        guard let current = appAccessPolicyIdentity(target.application),
+              current.identity == target.identity else { throw deny() }
+        if requireOwner {
+            guard owner != nil else { throw deny() }
+        }
+        if let owner {
+            let ownerIdentity = AppAccessPolicyAXProcessIdentity(
+                pid: Int32(owner.pid), processStartSeconds: Int64(owner.start.tv_sec),
+                processStartMicroseconds: owner.start.tv_usec,
+                bundleIdentifier: owner.bundleIdentifier)
+            guard AppAccessPolicyEnforcement.matchesAXProcessIdentity(target.identity,
+                                                                      ownerIdentity) else { throw deny() }
+        }
+    }
+
+    /// Prepares a no-ref managed route's snapshot without AX reads, then verifies it still names
+    /// the exact process that received the grant before the route starts reading elements.
+    private func requireManagedAXPolicyOwnerSnapshot(_ target: ManagedAXPolicyTarget?,
+                                                      pid: pid_t) throws {
+        guard let target, target.refOwnerIdentity == nil else { return }
+        guard let owner = refs.owner(pid) else {
+            throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+        }
+        try requireCurrentManagedAXPolicyTarget(target, owner: owner, requireOwner: true)
     }
 
     private func requireManagedAXPolicy(_ state: AppAccessPolicyStoreState,
@@ -9849,10 +9957,24 @@ private final class MacControlServer: MCPServer {
             throw ToolFailure("max_depth must be 0 to \(treeDepthLimit).")
         }
 
-        // appToRead resolves the required running target and checks Accessibility trust before any write.
-        let app = try appToRead(args)
+        let appAccessPolicy = AppAccessPolicyStore.load()
+        guard let policyRoute = AppAccessPolicyEnforcement.axObservationRoute(
+            tool: "mac_prepare_web_accessibility") else {
+            throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+        }
+        let policyTarget = try requireAXObservationTarget(args, route: policyRoute,
+                                                          state: appAccessPolicy)
+        let app: NSRunningApplication
+        if let policyTarget {
+            app = policyTarget.application
+            try requireAccessibility()
+        } else {
+            // Legacy keeps its existing resolver and Accessibility preflight.
+            app = try appToRead(args)
+        }
         try requireUnlocked()
         try requireCurtainOff("web Accessibility setup")
+        try requireCurrentManagedAXPolicyTarget(policyTarget)
         let report = requestWebAccessibility(app)
         return try uiTree(args, appOverride: app, webAccessibility: report)
     }
@@ -9886,11 +10008,27 @@ private final class MacControlServer: MCPServer {
             throw ToolFailure("path must contain 1 to 16 non-empty exact menu labels, each at most 200 characters.")
         }
 
-        let app = try appToRead(args)
+        let appAccessPolicy = AppAccessPolicyStore.load()
+        guard let policyRoute = AppAccessPolicyEnforcement.axObservationRoute(
+            tool: "mac_menu_resolve", openSubmenus: openSubmenus,
+            pressTarget: pressTarget) else {
+            throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+        }
+        let policyTarget = try requireAXObservationTarget(args, route: policyRoute,
+                                                          state: appAccessPolicy)
+        let app: NSRunningApplication
+        if let policyTarget {
+            app = policyTarget.application
+            try requireAccessibility()
+        } else {
+            app = try appToRead(args)
+        }
         let pid = app.processIdentifier
         guard let owner = refs.owner(pid) else {
             throw ToolFailure("Could not confirm the selected app's process identity; no menu path was resolved.", .staleRef)
         }
+        try requireCurrentManagedAXPolicyTarget(policyTarget, owner: owner,
+                                                requireOwner: policyTarget != nil)
         guard menuPathProcessMatches(pid, owner.start) else {
             throw menuPathSnapshotFailure(snapshot: owner.snapshot, issue: "process_changed")
         }
@@ -10633,9 +10771,18 @@ private final class MacControlServer: MCPServer {
               !appName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw ToolFailure("app is required and must identify the running app that owns owner_window_ref.")
         }
+        let appAccessPolicy = AppAccessPolicyStore.load()
+        guard let policyRoute = AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_dialog_inspect") else {
+            throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+        }
+        let policyTarget = try requireAXObservationTarget(args, route: policyRoute,
+                                                          state: appAccessPolicy,
+                                                          referenceKey: "owner_window_ref")
         let owner: AXRef
         do {
-            owner = try resolveRef(args, key: "owner_window_ref", outcome: "no dialog summary was returned")
+            owner = try resolveRef(args, key: "owner_window_ref", outcome: "no dialog summary was returned",
+                                   exactTarget: policyTarget?.application,
+                                   verifyOwnerPID: policyTarget != nil)
         } catch let failure as ToolFailure where failure.kind == .appAmbiguous {
             throw ToolFailure("app must identify exactly one running app that owns owner_window_ref; no dialog summary was returned.", .appAmbiguous)
         }
@@ -10786,10 +10933,25 @@ private final class MacControlServer: MCPServer {
         } else {
             childrenOffset = nil
         }
+        let appAccessPolicy = AppAccessPolicyStore.load()
+        guard let policyRoute = AppAccessPolicyEnforcement.axObservationRoute(
+            tool: "mac_ui_tree", hasRef: args["root"] != nil) else {
+            throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+        }
+        let policyTarget = try requireAXObservationTarget(
+            args, route: policyRoute, state: appAccessPolicy,
+            referenceKey: args["root"] == nil ? nil : "root", targetOverride: appOverride)
         var budget = TreeBudget(remaining: treeElementLimit, deadline: Date().addingTimeInterval(treeTimeLimit))
         guard args["root"] != nil else {
             let app: NSRunningApplication
-            if let appOverride { app = appOverride } else { app = try appToRead(args) }
+            if let policyTarget {
+                app = policyTarget.application
+                try requireAccessibility()
+            } else if let appOverride {
+                app = appOverride
+            } else {
+                app = try appToRead(args)
+            }
             let pid = app.processIdentifier
             if let webAccessibility, let stoppedBy = webAccessibility.stoppedBy {
                 budget.observed = 1
@@ -10810,6 +10972,8 @@ private final class MacControlServer: MCPServer {
                 return result
             }
             let owner = refs.owner(pid)
+            try requireCurrentManagedAXPolicyTarget(policyTarget, owner: owner,
+                                                    requireOwner: policyTarget != nil)
             let appElement = AXUIElementCreateApplication(pid)
             // Elements obtained through the app element use its timeout, so a hung app cannot stall the tree.
             AXUIElementSetMessagingTimeout(appElement, axMessagingTimeout)
@@ -10858,9 +11022,12 @@ private final class MacControlServer: MCPServer {
         }
         // Reading below a ref keeps the app's refs, so the agent can map a large window first and then open
         // one part of it.
-        let ref = try resolveRef(args, key: "root", outcome: "nothing was read")
+        let ref = try resolveRef(args, key: "root", outcome: "nothing was read",
+                                 exactTarget: policyTarget?.application,
+                                 verifyOwnerPID: policyTarget != nil)
         let app = NSRunningApplication(processIdentifier: ref.pid)
         let owner = refs.owner(ref.pid)
+        try requireCurrentManagedAXPolicyTarget(policyTarget, owner: owner)
         let tree = describeElement(ref.element, depth: childrenOffset == nil ? Int(depth) : 1, budget: &budget,
                                   owner: owner, childPageOffset: childrenOffset)
         var result: [String: Any] = ["app": app?.localizedName ?? "Unknown", "bundle_id": app?.bundleIdentifier ?? "",
@@ -11023,7 +11190,8 @@ private final class MacControlServer: MCPServer {
     // Looks up the ref in args[key] and checks that it still names the same kind of element in the same
     // running app. outcome says what did not happen when it does not, such as "no action was sent".
     private func resolveRef(_ args: [String: Any], key: String, outcome: String,
-                            exactTarget: NSRunningApplication? = nil) throws -> AXRef {
+                            exactTarget: NSRunningApplication? = nil,
+                            verifyOwnerPID: Bool = false) throws -> AXRef {
         guard let refName = args[key] as? String, !refName.isEmpty else {
             throw ToolFailure("\(key) must be a ref from mac_ui_tree.")
         }
@@ -11053,6 +11221,12 @@ private final class MacControlServer: MCPServer {
         }
         guard refs.confirmCurrentRun(ref) else {
             throw ToolFailure("\(name) has quit or relaunched since mac_ui_tree; \(outcome). Call mac_ui_tree again.", .staleRef)
+        }
+        if verifyOwnerPID {
+            var elementPID: pid_t = 0
+            guard AXUIElementGetPid(ref.element, &elementPID) == .success, elementPID == ref.pid else {
+                throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+            }
         }
         AXUIElementSetMessagingTimeout(ref.element, axMessagingTimeout)
         // Read the role again, so an element that went away, or that the app reused for another kind of
@@ -11248,23 +11422,40 @@ private final class MacControlServer: MCPServer {
 
     // What mac_find and mac_wait search: below the root ref if given, the app's menu bar with scope menubar,
     // otherwise the app's windows.
-    private func searchScope(_ args: [String: Any]) throws -> SearchScope {
+    private func searchScope(_ args: [String: Any],
+                             targetOverride: NSRunningApplication? = nil,
+                             verifyRefOwnerPID: Bool = false) throws -> SearchScope {
         guard args["scope"] == nil || ["windows", "menubar"].contains(args["scope"] as? String) else {
             throw ToolFailure("scope must be windows or menubar.")
         }
         let menuBar = args["scope"] as? String == "menubar"
         if args["root"] != nil {
             guard !menuBar else { throw ToolFailure("Give root or scope menubar, not both; a root ref already says where to search.") }
-            let ref = try resolveRef(args, key: "root", outcome: "nothing was searched")
+            let ref = try resolveRef(args, key: "root", outcome: "nothing was searched",
+                                     exactTarget: targetOverride,
+                                     verifyOwnerPID: verifyRefOwnerPID)
             return SearchScope(app: NSRunningApplication(processIdentifier: ref.pid), pid: ref.pid, root: ref, menuBar: false)
         }
-        let app = try appToRead(args)
+        let app: NSRunningApplication
+        if let targetOverride {
+            try requireAccessibility()
+            app = targetOverride
+        } else {
+            app = try appToRead(args)
+        }
         return SearchScope(app: app, pid: app.processIdentifier, root: nil, menuBar: menuBar)
     }
 
     // Every match gets a ref, even one with no action of its own, so it can be read below or waited on.
-    private func describeMatches(_ found: [AXUIElement], pid: pid_t) -> [[String: Any]] {
+    private func describeMatches(_ found: [AXUIElement], pid: pid_t,
+                                 policyTarget: ManagedAXPolicyTarget? = nil) throws -> [[String: Any]] {
         let owner = refs.owner(pid)
+        if let policyTarget {
+            guard let owner else {
+                throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+            }
+            try requireCurrentManagedAXPolicyTarget(policyTarget, owner: owner, requireOwner: true)
+        }
         return found.map { element in
             var budget = TreeBudget(remaining: 1, deadline: .distantFuture)
             return describeElement(element, depth: 0, budget: &budget, owner: owner, alwaysRef: true)
@@ -11275,9 +11466,20 @@ private final class MacControlServer: MCPServer {
         let query = try searchQuery(args)
         let limit = try args["limit"].map { _ in try number(args, "limit") } ?? Double(findDefaultLimit)
         guard limit.rounded() == limit, limit >= 1, limit <= Double(findMatchLimit) else { throw ToolFailure("limit must be 1 to \(findMatchLimit).") }
-        let scope = try searchScope(args)
+        let appAccessPolicy = AppAccessPolicyStore.load()
+        guard let policyRoute = AppAccessPolicyEnforcement.axObservationRoute(
+            tool: "mac_find", hasRef: args["root"] != nil) else {
+            throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+        }
+        let policyTarget = try requireAXObservationTarget(
+            args, route: policyRoute, state: appAccessPolicy,
+            referenceKey: args["root"] == nil ? nil : "root")
+        let scope = try searchScope(args, targetOverride: policyTarget?.application,
+                                    verifyRefOwnerPID: policyTarget != nil)
+        try requireCurrentManagedAXPolicyTarget(policyTarget)
+        try requireManagedAXPolicyOwnerSnapshot(policyTarget, pid: scope.pid)
         let result = search(scope, query, limit: Int(limit), deadline: Date().addingTimeInterval(5))
-        let matches = describeMatches(result.found, pid: scope.pid)
+        let matches = try describeMatches(result.found, pid: scope.pid, policyTarget: policyTarget)
         var output: [String: Any] = ["app": scope.app?.localizedName ?? "Unknown", "snapshot": refs.snapshot(of: scope.pid) ?? NSNull(),
                                      "matches": matches, "complete": result.complete, "stopped_by": result.stoppedBy ?? NSNull()]
         if result.stoppedBy == "app_not_answering" {
@@ -11343,7 +11545,9 @@ private final class MacControlServer: MCPServer {
     }
 
     private func describeWindowForList(_ element: AXUIElement, app: NSRunningApplication,
-                                       focusedWindow: AXUIElement?) -> (window: [String: Any], stoppedBy: String?) {
+                                       focusedWindow: AXUIElement?,
+                                       policyTarget: ManagedAXPolicyTarget? = nil) throws
+        -> (window: [String: Any], stoppedBy: String?) {
         var statuses: [AXWindowReadStatus] = []
         var answered = true
         func read(_ attribute: String) -> CFTypeRef? {
@@ -11381,7 +11585,14 @@ private final class MacControlServer: MCPServer {
             "minimized": boolValue(minimizedValue) ?? false, "main": boolValue(mainValue) ?? false,
             "focused": focusedWindow.map { CFEqual($0, element) } ?? false
         ]
-        if let owner = refs.owner(app.processIdentifier) {
+        let owner = refs.owner(app.processIdentifier)
+        if let policyTarget {
+            guard let owner else {
+                throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+            }
+            try requireCurrentManagedAXPolicyTarget(policyTarget, owner: owner, requireOwner: true)
+        }
+        if let owner {
             result["ref"] = refs.ref(for: element, role: kAXWindowRole, owner: owner)
         }
         return (result, AXWindowDiscovery.stoppedBy(statuses))
@@ -11408,8 +11619,17 @@ private final class MacControlServer: MCPServer {
         }
         if action == "list" {
             guard args["window"] == nil else { throw ToolFailure("window is not used with list.") }
+            let appAccessPolicy = AppAccessPolicyStore.load()
+            guard let policyRoute = AppAccessPolicyEnforcement.axObservationRoute(
+                tool: "mac_window", action: "list", appScoped: args["app"] != nil) else {
+                throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+            }
+            let policyTarget = try requireAXObservationTarget(args, route: policyRoute,
+                                                              state: appAccessPolicy)
             let apps: [NSRunningApplication]
-            if args["app"] != nil {
+            if let policyTarget {
+                apps = [policyTarget.application]
+            } else if args["app"] != nil {
                 apps = [try targetApp(args)!]
             } else {
                 apps = regularApps()
@@ -11419,6 +11639,8 @@ private final class MacControlServer: MCPServer {
             var failedApps: [[String: Any]] = []
             var truncated = false
             appLoop: for app in apps {
+                try requireCurrentManagedAXPolicyTarget(policyTarget)
+                try requireManagedAXPolicyOwnerSnapshot(policyTarget, pid: app.processIdentifier)
                 let appElement = AXUIElementCreateApplication(app.processIdentifier)
                 let reading = discoverWindows(appElement)
                 var appStoppedBy = reading.stoppedBy
@@ -11431,7 +11653,9 @@ private final class MacControlServer: MCPServer {
                         truncated = true
                         break
                     }
-                    let described = describeWindowForList(element, app: app, focusedWindow: reading.focused)
+                    let described = try describeWindowForList(element, app: app,
+                                                              focusedWindow: reading.focused,
+                                                              policyTarget: policyTarget)
                     windows.append(described.window)
                     if let issue = described.stoppedBy {
                         appStoppedBy = AXWindowDiscovery.stoppedBy([appStoppedBy == "app_not_answering" || issue == "app_not_answering" ? .appNotAnswering : .readError])
@@ -11552,7 +11776,16 @@ private final class MacControlServer: MCPServer {
         }
         let seconds = try args["timeout_seconds"].map { _ in try number(args, "timeout_seconds") } ?? waitDefaultSeconds
         guard seconds >= waitMinSeconds, seconds <= waitMaxSeconds else { throw ToolFailure("timeout_seconds must be \(waitMinSeconds) to \(Int(waitMaxSeconds)).") }
-        let scope = try searchScope(args)
+        let appAccessPolicy = AppAccessPolicyStore.load()
+        guard let policyRoute = AppAccessPolicyEnforcement.axObservationRoute(
+            tool: "mac_wait", hasRef: args["root"] != nil) else {
+            throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+        }
+        let policyTarget = try requireAXObservationTarget(
+            args, route: policyRoute, state: appAccessPolicy,
+            referenceKey: args["root"] == nil ? nil : "root")
+        let scope = try searchScope(args, targetOverride: policyTarget?.application,
+                                    verifyRefOwnerPID: policyTarget != nil)
         let started = Date()
         let deadline = started.addingTimeInterval(seconds)
         var sawIncomplete = false
@@ -11560,6 +11793,8 @@ private final class MacControlServer: MCPServer {
         var sawReadError = false
         repeat {
             try cancellation.check()
+            try requireCurrentManagedAXPolicyTarget(policyTarget)
+            try requireManagedAXPolicyOwnerSnapshot(policyTarget, pid: scope.pid)
             var rootRole: CFTypeRef?
             if let root = scope.root, case .invalidUIElement = AXUIElementCopyAttributeValue(root.element, kAXRoleAttribute as CFString, &rootRole) {
                 throw ToolFailure("The root element went away while waiting. Call mac_ui_tree again.", .staleRef)
@@ -11567,7 +11802,8 @@ private final class MacControlServer: MCPServer {
             // Windows and the menu bar are looked up on every try, so a dialog that opens in a new window is found.
             let result = search(scope, query, limit: 20, deadline: deadline)
             if state == "present", !result.found.isEmpty {
-                let matches = describeMatches(result.found, pid: scope.pid)
+                let matches = try describeMatches(result.found, pid: scope.pid,
+                                                  policyTarget: policyTarget)
                 return ["app": scope.app?.localizedName ?? "Unknown", "state": state,
                         "waited_seconds": (Date().timeIntervalSince(started) * 10).rounded() / 10,
                         "snapshot": refs.snapshot(of: scope.pid) ?? NSNull(), "matches": matches]
@@ -11909,7 +12145,7 @@ private final class MacControlServer: MCPServer {
             try requireManagedAXPolicy(appAccessPolicy, target: policyTarget,
                                        tool: "mac_ax_select_text", background: background)
             ref = try resolveRef(args, key: "ref", outcome: "text selection was not changed",
-                                 exactTarget: target)
+                                 exactTarget: target, verifyOwnerPID: true)
             foregroundBefore = foreground
         } else {
             guard let legacyTarget = try targetApp(args) else {
@@ -12105,7 +12341,7 @@ private final class MacControlServer: MCPServer {
         let requestedApp: NSRunningApplication?
         if let policyTarget {
             ref = try resolveRef(args, key: "ref", outcome: "no action was sent",
-                                 exactTarget: policyTarget.application)
+                                 exactTarget: policyTarget.application, verifyOwnerPID: true)
             requestedApp = requiresNamedApp ? policyTarget.application : nil
         } else if requiresNamedApp && hasBackgroundArgument && explicitBackground {
             guard let target = try targetApp(args) else {

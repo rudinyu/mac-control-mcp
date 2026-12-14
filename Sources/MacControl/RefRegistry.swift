@@ -9,6 +9,7 @@ struct AXRef {
     let pid: pid_t
     // A relaunched app, or another process given the same PID, has a different start time.
     let processStart: timeval
+    let bundleIdentifier: String?
     let role: String
 }
 
@@ -16,6 +17,7 @@ struct AXRef {
 struct AXOwner {
     let pid: pid_t
     let start: timeval
+    let bundleIdentifier: String?
     let snapshot: String
 }
 
@@ -90,16 +92,19 @@ final class RefRegistry {
     private let processStart: (pid_t) -> timeval?
     private let isRunning: (pid_t) -> Bool
     private let appName: (pid_t) -> String?
+    private let appBundleIdentifier: (pid_t) -> String?
     private let refLimit: Int
 
     // The process checks can be replaced, so tests can relaunch and quit apps, and the limit lowered.
     init(processStart: @escaping (pid_t) -> timeval? = processStartTime,
          isRunning: @escaping (pid_t) -> Bool = { NSRunningApplication(processIdentifier: $0) != nil },
          appName: @escaping (pid_t) -> String? = { NSRunningApplication(processIdentifier: $0)?.localizedName },
+         appBundleIdentifier: @escaping (pid_t) -> String? = { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier },
          refLimit: Int = snapshotRefLimit) {
         self.processStart = processStart
         self.isRunning = isRunning
         self.appName = appName
+        self.appBundleIdentifier = appBundleIdentifier
         self.refLimit = refLimit
     }
 
@@ -108,6 +113,7 @@ final class RefRegistry {
     // then no refs.
     func owner(_ pid: pid_t) -> AXOwner? {
         guard let start = processStart(pid) else { return nil }
+        let bundleIdentifier = appBundleIdentifier(pid)
         // Release the refs of apps that have quit, so a long session does not keep their elements.
         let quit = apps.keys.filter { $0 != pid && !isRunning($0) }
         for other in quit {
@@ -116,17 +122,19 @@ final class RefRegistry {
             retire(snapshot, .quit)
         }
         let current = apps[pid]
-        if let current, sameStart(current.start, start), counts[current.snapshot, default: 0] < refLimit {
+        if let current, sameStart(current.start, start), current.bundleIdentifier == bundleIdentifier,
+           counts[current.snapshot, default: 0] < refLimit {
             if !quit.isEmpty { drop { quit.contains($0.pid) } }
             return current
         }
         let snapshot = newSnapshotID()
         let name = appName(pid) ?? "the app"
         if let current {
-            retire(current.snapshot, sameStart(current.start, start) ? .replaced(by: snapshot, app: name) : .earlierRun(app: name))
+            let sameProcess = sameStart(current.start, start) && current.bundleIdentifier == bundleIdentifier
+            retire(current.snapshot, sameProcess ? .replaced(by: snapshot, app: name) : .earlierRun(app: name))
         }
         drop { $0.pid == pid || quit.contains($0.pid) }
-        let owner = AXOwner(pid: pid, start: start, snapshot: snapshot)
+        let owner = AXOwner(pid: pid, start: start, bundleIdentifier: bundleIdentifier, snapshot: snapshot)
         apps[pid] = owner
         counts = counts.filter { count in apps.values.contains { $0.snapshot == count.key } }
         return owner
@@ -148,7 +156,8 @@ final class RefRegistry {
         }
         counts[owner.snapshot, default: 0] += 1
         let name = prefix + String(counts[owner.snapshot]!)
-        refs[name] = AXRef(element: element, pid: owner.pid, processStart: owner.start, role: role)
+        refs[name] = AXRef(element: element, pid: owner.pid, processStart: owner.start,
+                           bundleIdentifier: owner.bundleIdentifier, role: role)
         byHash[hash, default: []].append(name)
         return name
     }

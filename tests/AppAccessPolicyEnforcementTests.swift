@@ -69,6 +69,48 @@ private enum FakeNativeInputGate {
     }
 }
 
+private enum FakeAXObservationGate {
+    static func dispatch(state: AppAccessPolicyStoreState,
+                         route: AppAccessPolicyAXObservationRoute,
+                         target: AppAccessPolicyAXTargetResolution,
+                         refOwner: AppAccessPolicyAXProcessIdentity? = nil,
+                         snapshotOwner: AppAccessPolicyAXProcessIdentity? = nil,
+                         requireSnapshotOwner: Bool = false,
+                         axReadCount: inout Int,
+                         axActionCount: inout Int) -> Bool {
+        guard AppAccessPolicyEnforcement.allowsAXObservationRequest(
+            state: state, route: route, target: target, refOwner: refOwner) else { return false }
+        if requireSnapshotOwner {
+            guard case .identified(let identity) = target, let snapshotOwner,
+                  AppAccessPolicyEnforcement.matchesAXProcessIdentity(identity, snapshotOwner) else { return false }
+        }
+        axReadCount += 1
+        if case .menuResolve(let openSubmenus, let pressTarget) = route,
+           openSubmenus || pressTarget {
+            axActionCount += 1
+        }
+        return true
+    }
+
+    static func resolveManagedRef(state: AppAccessPolicyStoreState,
+                                  route: AppAccessPolicyAXObservationRoute,
+                                  target: AppAccessPolicyAXTargetResolution,
+                                  refOwner: AppAccessPolicyAXProcessIdentity,
+                                  elementOwnerPIDMatches: Bool,
+                                  ownerPIDProbeCount: inout Int,
+                                  roleReadCount: inout Int,
+                                  axActionCount: inout Int) -> Bool {
+        guard route.requiresRefOwner,
+              AppAccessPolicyEnforcement.allowsAXObservationRequest(
+                state: state, route: route, target: target, refOwner: refOwner) else { return false }
+        // Mirrors resolveRef's post-grant AXUIElementGetPid probe before the role/tree read.
+        ownerPIDProbeCount += 1
+        guard elementOwnerPIDMatches else { return false }
+        roleReadCount += 1
+        return true
+    }
+}
+
 @main
 private enum AppAccessPolicyEnforcementTests {
     private static var failures = 0
@@ -94,6 +136,125 @@ private enum AppAccessPolicyEnforcementTests {
         check("unknown computer-use action has no policy mapping",
               AppAccessPolicyEnforcement.requiredComputerUseOperations(action: "not_an_action",
                                                                         background: true) == nil)
+        let observationRoutes = [
+            AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_ui_tree", hasRef: false),
+            AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_ui_tree", hasRef: true),
+            AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_find", hasRef: true),
+            AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_wait", hasRef: false),
+            AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_dialog_inspect"),
+            AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_window", action: "list", appScoped: true),
+            AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_menu_resolve"),
+            AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_prepare_web_accessibility")
+        ]
+        check("AX route mapping covers tree, search, dialog, scoped window, menu, and web setup",
+              observationRoutes.allSatisfy { $0 != nil } &&
+                AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_window", action: "list", appScoped: false)?.requiredOperations == nil &&
+                AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_window", action: "focus", appScoped: true) == nil &&
+                AppAccessPolicyEnforcement.axObservationRoute(tool: "unknown") == nil)
+        check("AX route mapping assigns menu and web setup mutation grants",
+              AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_menu_resolve", openSubmenus: true)?.requiredOperations == [.observation, .foregroundInput] &&
+                AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_menu_resolve", pressTarget: true)?.requiredOperations == [.observation, .foregroundInput] &&
+                AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_menu_resolve")?.requiredOperations == [.observation] &&
+                AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_prepare_web_accessibility")?.requiredOperations == [.observation, .backgroundInput])
+        let exactAXIdentity = AppAccessPolicyAXProcessIdentity(
+            pid: 410, processStartSeconds: 900, processStartMicroseconds: 21,
+            bundleIdentifier: "com.example.reader")
+        let exactAXGrants = try AppAccessPolicy(grantsByBundleIdentifier: [
+            "com.example.reader": AppAccessPolicyGrants(observation: true,
+                                                         backgroundInput: true,
+                                                         foregroundInput: true)
+        ])
+        let exactAXState = AppAccessPolicyStoreState.managed(exactAXGrants)
+        let treeRoute = AppAccessPolicyAXObservationRoute.uiTree(hasRootRef: false)
+        var axReads = 0
+        var axActions = 0
+        let observationDeniedState = AppAccessPolicyStoreState.managed(try AppAccessPolicy(
+            grantsByBundleIdentifier: ["com.example.reader": AppAccessPolicyGrants(
+                observation: false, backgroundInput: true, foregroundInput: true)]))
+        check("denied or unidentifiable pre-AX gates leave read and action counts at zero",
+              !FakeAXObservationGate.dispatch(
+                state: observationDeniedState, route: treeRoute, target: .identified(exactAXIdentity),
+                axReadCount: &axReads, axActionCount: &axActions) &&
+                !FakeAXObservationGate.dispatch(
+                    state: .unavailable, route: treeRoute, target: .identified(exactAXIdentity),
+                    axReadCount: &axReads, axActionCount: &axActions) &&
+                !FakeAXObservationGate.dispatch(
+                    state: exactAXState, route: treeRoute, target: .unavailable,
+                    axReadCount: &axReads, axActionCount: &axActions) &&
+                axReads == 0 && axActions == 0)
+        check("an exact bundle-ID grant passes the fake pre-AX gate",
+              FakeAXObservationGate.dispatch(
+                state: exactAXState, route: treeRoute, target: .identified(exactAXIdentity),
+                axReadCount: &axReads, axActionCount: &axActions) && axReads == 1 && axActions == 0)
+        let reusedPIDOwner = AppAccessPolicyAXProcessIdentity(
+            pid: 410, processStartSeconds: 901, processStartMicroseconds: 21,
+            bundleIdentifier: "com.example.reader")
+        check("a no-ref route rejects a mismatched refs.owner snapshot before its first AX read",
+              !FakeAXObservationGate.dispatch(
+                state: exactAXState, route: treeRoute, target: .identified(exactAXIdentity),
+                snapshotOwner: reusedPIDOwner, requireSnapshotOwner: true,
+                axReadCount: &axReads, axActionCount: &axActions) &&
+                AppAccessPolicyEnforcement.matchesAXProcessIdentity(exactAXIdentity, exactAXIdentity) &&
+                !AppAccessPolicyEnforcement.matchesAXProcessIdentity(exactAXIdentity, reusedPIDOwner) &&
+                axReads == 1 && axActions == 0)
+        let refTreeRoute = AppAccessPolicyAXObservationRoute.uiTree(hasRootRef: true)
+        let mismatchedRefOwners = [
+            AppAccessPolicyAXProcessIdentity(pid: 411, processStartSeconds: 900,
+                                             processStartMicroseconds: 21, bundleIdentifier: "com.example.reader"),
+            AppAccessPolicyAXProcessIdentity(pid: 410, processStartSeconds: 901,
+                                             processStartMicroseconds: 21, bundleIdentifier: "com.example.reader"),
+            AppAccessPolicyAXProcessIdentity(pid: 410, processStartSeconds: 900,
+                                             processStartMicroseconds: 21, bundleIdentifier: "com.example.other")
+        ]
+        check("ref routes reject PID, process-start, and bundle mismatches before AX calls",
+              mismatchedRefOwners.allSatisfy { owner in
+                  !FakeAXObservationGate.dispatch(
+                    state: exactAXState, route: refTreeRoute, target: .identified(exactAXIdentity),
+                    refOwner: owner, axReadCount: &axReads, axActionCount: &axActions)
+              } && axReads == 1 && axActions == 0)
+        var ownerPIDProbeCount = 0
+        var roleReadCount = 0
+        var refAXActions = 0
+        check("managed ref element PID mismatch stops after the owner probe and before role read or action",
+              !FakeAXObservationGate.resolveManagedRef(
+                state: exactAXState, route: refTreeRoute, target: .identified(exactAXIdentity),
+                refOwner: exactAXIdentity, elementOwnerPIDMatches: false,
+                ownerPIDProbeCount: &ownerPIDProbeCount, roleReadCount: &roleReadCount,
+                axActionCount: &refAXActions) &&
+                ownerPIDProbeCount == 1 && roleReadCount == 0 && refAXActions == 0 &&
+                FakeAXObservationGate.resolveManagedRef(
+                    state: exactAXState, route: refTreeRoute, target: .identified(exactAXIdentity),
+                    refOwner: exactAXIdentity, elementOwnerPIDMatches: true,
+                    ownerPIDProbeCount: &ownerPIDProbeCount, roleReadCount: &roleReadCount,
+                    axActionCount: &refAXActions) &&
+                ownerPIDProbeCount == 2 && roleReadCount == 1 && refAXActions == 0)
+        let scopedWindowList = AppAccessPolicyAXObservationRoute.windowList(appScoped: true)
+        let unscopedWindowList = AppAccessPolicyAXObservationRoute.windowList(appScoped: false)
+        check("scoped window list passes while managed list-all fails before enumeration",
+              FakeAXObservationGate.dispatch(
+                state: exactAXState, route: scopedWindowList, target: .identified(exactAXIdentity),
+                axReadCount: &axReads, axActionCount: &axActions) &&
+                !FakeAXObservationGate.dispatch(
+                    state: exactAXState, route: unscopedWindowList, target: .identified(exactAXIdentity),
+                    axReadCount: &axReads, axActionCount: &axActions) && axReads == 2 && axActions == 0)
+        let menuMutationRoute = AppAccessPolicyAXObservationRoute.menuResolve(openSubmenus: true,
+                                                                              pressTarget: false)
+        let observationOnlyState = AppAccessPolicyStoreState.managed(try AppAccessPolicy(
+            grantsByBundleIdentifier: ["com.example.reader": AppAccessPolicyGrants(
+                observation: true, backgroundInput: false, foregroundInput: false)]))
+        check("menu mutation needs foreground grant before any AX read or AXPress",
+              !FakeAXObservationGate.dispatch(
+                state: observationOnlyState, route: menuMutationRoute,
+                target: .identified(exactAXIdentity), axReadCount: &axReads,
+                axActionCount: &axActions) && axReads == 2 && axActions == 0 &&
+                FakeAXObservationGate.dispatch(
+                    state: exactAXState, route: menuMutationRoute,
+                    target: .identified(exactAXIdentity), axReadCount: &axReads,
+                    axActionCount: &axActions) && axReads == 3 && axActions == 1)
+        check("legacy retains unscoped window enumeration with unresolved process identity",
+              FakeAXObservationGate.dispatch(
+                state: .legacy, route: unscopedWindowList, target: .unavailable,
+                axReadCount: &axReads, axActionCount: &axActions) && axReads == 4 && axActions == 1)
         check("native input mapping separates foreground, background AX, and screenshot-bound grants",
               AppAccessPolicyEnforcement.requiredNativeInputOperations(
                 tool: "mac_mouse", background: false, consumesScreenshotBaseline: true) == [.observation, .foregroundInput] &&

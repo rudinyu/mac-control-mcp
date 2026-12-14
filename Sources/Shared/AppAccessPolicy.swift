@@ -131,6 +131,51 @@ enum AppAccessPolicyOperation: String, Equatable {
     case foregroundInput
 }
 
+/// Process identity captured without reading an Accessibility element. Ref based routes compare
+/// this live identity with the process identity recorded when the ref was created.
+struct AppAccessPolicyAXProcessIdentity: Equatable {
+    let pid: Int32
+    let processStartSeconds: Int64
+    let processStartMicroseconds: Int32
+    let bundleIdentifier: String?
+}
+
+enum AppAccessPolicyAXTargetResolution: Equatable {
+    case unavailable
+    case identified(AppAccessPolicyAXProcessIdentity)
+}
+
+enum AppAccessPolicyAXObservationRoute: Equatable {
+    case uiTree(hasRootRef: Bool)
+    case find(hasRootRef: Bool)
+    case wait(hasRootRef: Bool)
+    case dialogInspect
+    case windowList(appScoped: Bool)
+    case menuResolve(openSubmenus: Bool, pressTarget: Bool)
+    case prepareWebAccessibility
+
+    var requiresRefOwner: Bool {
+        switch self {
+        case .uiTree(let hasRootRef), .find(let hasRootRef), .wait(let hasRootRef): hasRootRef
+        case .dialogInspect: true
+        case .windowList, .menuResolve, .prepareWebAccessibility: false
+        }
+    }
+
+    var requiredOperations: [AppAccessPolicyOperation]? {
+        switch self {
+        case .uiTree, .find, .wait, .dialogInspect:
+            return [.observation]
+        case .windowList(let appScoped):
+            return appScoped ? [.observation] : nil
+        case .menuResolve(let openSubmenus, let pressTarget):
+            return openSubmenus || pressTarget ? [.observation, .foregroundInput] : [.observation]
+        case .prepareWebAccessibility:
+            return [.observation, .backgroundInput]
+        }
+    }
+}
+
 struct AppAccessPolicyGrants: Equatable {
     let observation: Bool
     let backgroundInput: Bool
@@ -283,6 +328,57 @@ enum AppAccessPolicyEnforcement {
                        bundleIdentifier: String?,
                        operations: [AppAccessPolicyOperation]) -> Bool {
         operations.allSatisfy { state.allows(bundleIdentifier: bundleIdentifier, operation: $0) }
+    }
+
+    /// Maps the app-targeted native AX and menu observation routes to the grants they need.
+    /// Window list-all deliberately has no managed mapping because it can expose unauthorized apps.
+    static func axObservationRoute(tool: String,
+                                   action: String? = nil,
+                                   hasRef: Bool = false,
+                                   appScoped: Bool = false,
+                                   openSubmenus: Bool = false,
+                                   pressTarget: Bool = false) -> AppAccessPolicyAXObservationRoute? {
+        switch tool {
+        case "mac_ui_tree": .uiTree(hasRootRef: hasRef)
+        case "mac_find": .find(hasRootRef: hasRef)
+        case "mac_wait": .wait(hasRootRef: hasRef)
+        case "mac_dialog_inspect": .dialogInspect
+        case "mac_window": action == "list" ? .windowList(appScoped: appScoped) : nil
+        case "mac_menu_resolve": .menuResolve(openSubmenus: openSubmenus, pressTarget: pressTarget)
+        case "mac_prepare_web_accessibility": .prepareWebAccessibility
+        default: nil
+        }
+    }
+
+    /// The pre-AX gate shared by production routes and deterministic fake dispatch tests.
+    static func allowsAXObservationRequest(state: AppAccessPolicyStoreState,
+                                           route: AppAccessPolicyAXObservationRoute,
+                                           target: AppAccessPolicyAXTargetResolution,
+                                           refOwner: AppAccessPolicyAXProcessIdentity? = nil) -> Bool {
+        if case .legacy = state { return true }
+        guard let operations = route.requiredOperations,
+              case .identified(let identity) = target,
+              let bundleIdentifier = identity.bundleIdentifier,
+              AppAccessPolicy.isValidBundleIdentifier(bundleIdentifier) else { return false }
+
+        if route.requiresRefOwner {
+            guard let refOwner, matchesAXProcessIdentity(identity, refOwner) else { return false }
+        } else if refOwner != nil {
+            return false
+        }
+
+        return allows(state, bundleIdentifier: bundleIdentifier, operations: operations)
+    }
+
+    static func matchesAXProcessIdentity(_ lhs: AppAccessPolicyAXProcessIdentity,
+                                         _ rhs: AppAccessPolicyAXProcessIdentity) -> Bool {
+        guard let lhsBundle = lhs.bundleIdentifier,
+              let rhsBundle = rhs.bundleIdentifier,
+              AppAccessPolicy.isValidBundleIdentifier(lhsBundle),
+              lhsBundle == rhsBundle else { return false }
+        return lhs.pid == rhs.pid &&
+            lhs.processStartSeconds == rhs.processStartSeconds &&
+            lhs.processStartMicroseconds == rhs.processStartMicroseconds
     }
 
     static func allowsNamedCapture(_ state: AppAccessPolicyStoreState,
