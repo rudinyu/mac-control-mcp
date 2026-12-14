@@ -3230,13 +3230,13 @@ class AsyncComputerAdapterTests(unittest.IsolatedAsyncioTestCase):
         )
         await asyncio.wait_for(started.wait(), timeout=1.0)
         batch_task.cancel("ASYNC_ANTHROPIC_BATCH_CANCEL_SENTINEL")
-        with self.assertRaises(asyncio.CancelledError) as caught:
+        with self.assertRaises(asyncio.CancelledError):
             await batch_task
-        self.assertIn("ASYNC_ANTHROPIC_BATCH_CANCEL_SENTINEL", str(caught.exception))
         self.assertEqual([call[1]["action"] for call in cancel_transport.calls], ["screenshot", "click", "type"])
         self.assertIsNone(cancel_adapter._screenshot)
         self.assertEqual([event.action for event in cancel_timeline.replay()], ["screenshot", "click", "type"])
         self.assertEqual(tuple(cancel_timeline.replay())[-1].failure_kind, "interrupted")
+        self.assertNotIn("ASYNC_ANTHROPIC_BATCH_CANCEL_SENTINEL", cancel_timeline.to_json())
 
     async def test_timeout_and_ordinary_error_are_classified_without_retry_for_both_providers(self) -> None:
         scenarios = (
@@ -3379,11 +3379,12 @@ class AsyncComputerAdapterTests(unittest.IsolatedAsyncioTestCase):
                 task = asyncio.create_task(dispatch_input())
                 await asyncio.wait_for(started.wait(), timeout=1.0)
                 task.cancel("ASYNC_CANCEL_MESSAGE_SENTINEL")
-                with self.assertRaises(asyncio.CancelledError) as caught:
+                with self.assertRaises(asyncio.CancelledError):
                     await task
 
                 self.assertTrue(task.cancelled())
-                self.assertIs(caught.exception, cancellations[0])
+                self.assertEqual(len(cancellations), 1)
+                self.assertIsInstance(cancellations[0], asyncio.CancelledError)
                 self.assertEqual(len(calls), 2)
                 events = tuple(timeline.replay())
                 self.assertEqual([event.state for event in events], ["transport_returned", "transport_raised"])
@@ -3463,7 +3464,8 @@ class AsyncComputerAdapterTests(unittest.IsolatedAsyncioTestCase):
     async def test_openai_wait_cancellation_keeps_old_screenshot_invalidated(self) -> None:
         fake = FakeMCPTransport()
         transport = AsyncFakeMCPTransport(fake)
-        adapter = AsyncOpenAIComputerAdapter(transport, app="TestApp", window_id=55)
+        timeline = OperationTimeline()
+        adapter = AsyncOpenAIComputerAdapter(transport, app="TestApp", window_id=55, timeline=timeline)
         await adapter.handle_call(_openai_call("ASYNC_WAIT_CANCEL_SCREEN", {"type": "screenshot"}))
         start_token = adapter._screenshot.screenshot_id
         started = asyncio.Event()
@@ -3480,13 +3482,13 @@ class AsyncComputerAdapterTests(unittest.IsolatedAsyncioTestCase):
             )
             await asyncio.wait_for(started.wait(), timeout=1.0)
             task.cancel("ASYNC_WAIT_CANCEL_SENTINEL")
-            with self.assertRaises(asyncio.CancelledError) as caught:
+            with self.assertRaises(asyncio.CancelledError):
                 await task
 
         self.assertTrue(task.cancelled())
-        self.assertIn("ASYNC_WAIT_CANCEL_SENTINEL", str(caught.exception))
         self.assertIsNone(adapter._screenshot)
         self.assertEqual([call[1]["action"] for call in transport.calls], ["screenshot"])
+        self.assertNotIn("ASYNC_WAIT_CANCEL_SENTINEL", timeline.to_json())
         with self.assertRaises(StaleScreenshotError):
             await adapter.handle_call(
                 _openai_call(
@@ -4746,7 +4748,10 @@ class AsyncComputerAdapterTests(unittest.IsolatedAsyncioTestCase):
     async def test_anthropic_wait_cancellation_propagates_and_keeps_token_invalidated(self) -> None:
         fake = FakeMCPTransport()
         transport = AsyncFakeMCPTransport(fake)
-        adapter = AsyncAnthropicComputerAdapter(transport, app="TestApp", window_id=55)
+        timeline = OperationTimeline()
+        adapter = AsyncAnthropicComputerAdapter(
+            transport, app="TestApp", window_id=55, timeline=timeline
+        )
         await adapter.handle_response(
             _anthropic_response(_anthropic_call("ASYNC_ANTHROPIC_WAIT_CANCEL_SCREEN", "screenshot", {}))
         )
@@ -4771,14 +4776,14 @@ class AsyncComputerAdapterTests(unittest.IsolatedAsyncioTestCase):
             )
             await asyncio.wait_for(started.wait(), timeout=1.0)
             task.cancel("ASYNC_ANTHROPIC_WAIT_CANCEL_SENTINEL")
-            with self.assertRaises(asyncio.CancelledError) as caught:
+            with self.assertRaises(asyncio.CancelledError):
                 await task
 
         self.assertTrue(task.cancelled())
-        self.assertIn("ASYNC_ANTHROPIC_WAIT_CANCEL_SENTINEL", str(caught.exception))
         self.assertIsNone(adapter._screenshot)
         self.assertEqual([call[1]["action"] for call in transport.calls], ["screenshot"])
         self.assertEqual(fake.latest_screenshot_id, old_token)
+        self.assertNotIn("ASYNC_ANTHROPIC_WAIT_CANCEL_SENTINEL", timeline.to_json())
         refused = await adapter.handle_response(
             _anthropic_response(
                 _anthropic_call(

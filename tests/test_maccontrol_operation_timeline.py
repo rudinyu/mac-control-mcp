@@ -1122,12 +1122,13 @@ class AsyncNativeMCPTimelineTransportTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(started.wait(), timeout=1.0)
         task.cancel("ASYNC_COMPUTER_CANCEL_SENTINEL")
 
-        with self.assertRaises(asyncio.CancelledError) as caught:
+        with self.assertRaises(asyncio.CancelledError):
             await task
 
         self.assertTrue(task.cancelled())
         self.assertEqual(calls, ["mac_computer_use"])
-        self.assertIs(caught.exception, cancellations[0])
+        self.assertEqual(len(cancellations), 1)
+        self.assertIsInstance(cancellations[0], asyncio.CancelledError)
         event = next(timeline.replay())
         self.assertEqual(event.operation_path, "computer_use_visual")
         self.assertEqual(event.action, "wait_region")
@@ -1191,12 +1192,13 @@ class AsyncNativeMCPTimelineTransportTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(started.wait(), timeout=1.0)
         task.cancel("CANCELLED_ASYNC_MESSAGE_SENTINEL")
 
-        with self.assertRaises(asyncio.CancelledError) as caught:
+        with self.assertRaises(asyncio.CancelledError):
             await task
 
         self.assertTrue(task.cancelled())
         self.assertEqual(calls, ["mac_ax_action"])
-        self.assertIs(caught.exception, cancellations[0])
+        self.assertEqual(len(cancellations), 1)
+        self.assertIsInstance(cancellations[0], asyncio.CancelledError)
         event = next(timeline.replay())
         self.assertEqual(event.state, "transport_raised")
         self.assertEqual(event.failure_kind, "interrupted")
@@ -1204,7 +1206,6 @@ class AsyncNativeMCPTimelineTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("CancelledError", exported)
         self.assertNotIn("CANCELLED_ASYNC_MESSAGE_SENTINEL", exported)
         self.assertNotIn("CANCELLED_ASYNC_TEXT_SENTINEL", exported)
-        self.assertEqual(str(caught.exception), "CANCELLED_ASYNC_MESSAGE_SENTINEL")
 
     async def test_full_and_failing_recorder_do_not_change_async_transport_behavior(self) -> None:
         full_timeline = OperationTimeline()

@@ -2143,9 +2143,11 @@ class VisibleContentReadError(RuntimeError):
         super().__init__(f"visible content read failed: {reason}")
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class VisibleContentBlock:
     """One validated visible page text block; it contains no browser metadata."""
+
+    __slots__ = ("type", "text")
 
     type: str
     text: str
