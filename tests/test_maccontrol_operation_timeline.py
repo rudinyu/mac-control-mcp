@@ -30,6 +30,7 @@ from clients.maccontrol_operation_timeline import (
 )
 from clients.maccontrol_operation_timeline_io import (
     OperationTimelineExportError,
+    export_operation_timeline_html,
     export_operation_timeline_json,
 )
 from clients.maccontrol_timeline_transport import (
@@ -185,6 +186,102 @@ class OperationTimelineTests(unittest.TestCase):
             ):
                 with self.assertRaisesRegex(OperationTimelineExportError, "could not safely remove") as caught:
                     export_operation_timeline_json(timeline, target)
+
+            partial_files = [item for item in Path(directory).iterdir() if item.name.endswith(".partial")]
+            self.assertFalse(target.exists())
+            self.assertEqual(len(partial_files), 1)
+            self.assertIn(str(partial_files[0]), str(caught.exception))
+
+    def test_html_file_export_writes_static_output_with_private_mode(self) -> None:
+        timeline = OperationTimeline()
+        timeline.record_browser_call(
+            call_kind="action",
+            step_kind="action",
+            action="click",
+            duration_ms=5,
+            state="transport_returned",
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "timeline.html"
+            expected = timeline.to_html().encode("utf-8")
+            exported = export_operation_timeline_html(timeline, target)
+
+            self.assertEqual(exported, target)
+            self.assertEqual(target.read_bytes(), expected)
+            self.assertIn(b"<!doctype html>", expected)
+            self.assertNotIn(b"<script", expected.lower())
+            self.assertNotIn(b"href=", expected.lower())
+            self.assertNotIn(b"src=", expected.lower())
+            self.assertEqual(stat.S_IMODE(os.stat(target, follow_symlinks=False).st_mode), 0o600)
+            self.assertEqual([item.name for item in Path(directory).iterdir()], [target.name])
+
+    def test_html_file_export_enforces_html_byte_limit_before_creating_files(self) -> None:
+        timeline = OperationTimeline()
+        rendered_size = len(timeline.to_html().encode("utf-8"))
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "too-large.html"
+            with patch("clients.maccontrol_operation_timeline_io.MAX_HTML_BYTES", rendered_size - 1):
+                with self.assertRaisesRegex(ValueError, "HTML byte limit"):
+                    export_operation_timeline_html(timeline, target)
+            self.assertFalse(target.exists())
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_html_file_export_refuses_existing_files_and_symlink_targets(self) -> None:
+        timeline = OperationTimeline()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            existing = root / "existing.html"
+            existing.write_bytes(b"KEEP_EXISTING_HTML")
+            with self.assertRaises(FileExistsError):
+                export_operation_timeline_html(timeline, existing)
+            self.assertEqual(existing.read_bytes(), b"KEEP_EXISTING_HTML")
+
+            referent = root / "referent.html"
+            referent.write_bytes(b"KEEP_HTML_SYMLINK_REFERENT")
+            symlink_target = root / "linked.html"
+            symlink_target.symlink_to(referent)
+            with self.assertRaises(FileExistsError):
+                export_operation_timeline_html(timeline, symlink_target)
+            self.assertTrue(symlink_target.is_symlink())
+            self.assertEqual(referent.read_bytes(), b"KEEP_HTML_SYMLINK_REFERENT")
+            self.assertEqual({item.name for item in root.iterdir()}, {
+                "existing.html", "referent.html", "linked.html",
+            })
+
+    def test_html_file_export_removes_partial_file_after_write_failure(self) -> None:
+        timeline = OperationTimeline()
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "failed.html"
+            real_write = os.write
+            writes = 0
+
+            def fail_after_partial(descriptor: int, payload: bytes | memoryview) -> int:
+                nonlocal writes
+                writes += 1
+                if writes == 1:
+                    return real_write(descriptor, payload[:3])
+                raise OSError("synthetic disk-full failure")
+
+            with patch("clients.maccontrol_operation_timeline_io.os.write", side_effect=fail_after_partial):
+                with self.assertRaises(OSError):
+                    export_operation_timeline_html(timeline, target)
+            self.assertFalse(target.exists())
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_html_file_export_reports_when_partial_cleanup_fails(self) -> None:
+        timeline = OperationTimeline()
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "failed-cleanup.html"
+            with patch(
+                "clients.maccontrol_operation_timeline_io.os.write",
+                side_effect=OSError("synthetic disk-full failure"),
+            ), patch(
+                "clients.maccontrol_operation_timeline_io.os.unlink",
+                side_effect=PermissionError("synthetic cleanup failure"),
+            ):
+                with self.assertRaisesRegex(OperationTimelineExportError, "could not safely remove") as caught:
+                    export_operation_timeline_html(timeline, target)
 
             partial_files = [item for item in Path(directory).iterdir() if item.name.endswith(".partial")]
             self.assertFalse(target.exists())
