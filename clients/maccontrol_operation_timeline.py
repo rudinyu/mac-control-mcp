@@ -32,7 +32,10 @@ _OPERATION_PATHS = frozenset({
     _NATIVE_MCP_OPERATION_PATH,
 })
 _CALL_KINDS = frozenset({"snapshot", "action"})
-_STEP_KINDS = frozenset({"locate", "action", "wait_visible_text", "readback", "navigate", "wait_for_locator"})
+_STEP_KINDS = frozenset({
+    "locate", "action", "wait_visible_text", "readback", "navigate",
+    "wait_for_locator", "wait_for_snapshot_change",
+})
 _BROWSER_ACTIONS = frozenset({"click", "fill_text", "check", "uncheck", "select_option", "scroll_into_view", "navigate"})
 _COMPUTER_ACTIONS = frozenset({
     "screenshot", "zoom", "wait_region", "click", "double_click", "triple_click", "right_click", "middle_click", "drag", "move", "scroll", "type", "key",

@@ -29,12 +29,16 @@ _ACTION_TOOL = "mac_browser_action"
 _NAVIGATE_TOOL = "mac_browser_navigate"
 _BROWSERS = {"chrome", "firefox", "safari"}
 _ACTIONS = {"click", "fill_text", "check", "uncheck", "select_option", "scroll_into_view"}
-_STEP_KINDS = {"locate", "action", "wait_visible_text", "readback", "navigate", "wait_for_locator"}
+_STEP_KINDS = {
+    "locate", "action", "wait_visible_text", "readback", "navigate",
+    "wait_for_locator", "wait_for_snapshot_change",
+}
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _CONTENT_CURSOR = re.compile(r"bcp-[0-9a-f]{48}")
 _MAX_STEPS = 32
 _MAX_TOTAL_TIMEOUT_MS = 120_000
 _MAX_STEP_TIMEOUT_MS = 30_000
+_MAX_SNAPSHOT_CHANGE_OBSERVATIONS = 64
 _MAX_EXPECTED_TEXT = 400
 _MAX_ACTION_TEXT = 2_000
 _MAX_NAVIGATION_URL_CHARS = 4_096
@@ -162,6 +166,23 @@ class WorkflowStep:
         )
 
     @classmethod
+    def wait_for_snapshot_change(
+        cls,
+        step_id: str,
+        *,
+        timeout_ms: int = 5_000,
+        poll_interval_ms: int = 100,
+    ) -> "WorkflowStep":
+        """Wait for a complete control snapshot to change and stabilize."""
+
+        return cls(
+            step_id=step_id,
+            kind="wait_for_snapshot_change",
+            timeout_ms=timeout_ms,
+            poll_interval_ms=poll_interval_ms,
+        )
+
+    @classmethod
     def readback_text(
         cls, step_id: str, *, expected_text: str, timeout_ms: int = 5_000
     ) -> "WorkflowStep":
@@ -207,6 +228,7 @@ class StepEvidence:
     delivered: bool | None = None
     verified: bool | None = None
     observed: bool | None = None
+    observation_count: int | None = None
 
     def as_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {"step_id": self.step_id, "state": self.state}
@@ -220,6 +242,8 @@ class StepEvidence:
             result["verified"] = self.verified
         if self.observed is not None:
             result["observed"] = self.observed
+        if self.observation_count is not None:
+            result["observation_count"] = self.observation_count
         return result
 
 
@@ -519,6 +543,57 @@ class BrowserWorkflowRunner:
                     break
                 continue
 
+            if step.kind == "wait_for_snapshot_change":
+                tracker = _SnapshotChangeTracker()
+                completed = False
+                record.observed = False
+                record.observation_count = 0
+                while (self._remaining(step_deadline) > 0 and
+                       record.observation_count < _MAX_SNAPSHOT_CHANGE_OBSERVATIONS):
+                    if self._is_cancelled(cancelled):
+                        record.state = "cancelled"
+                        stop_reason = "cancelled"
+                        break
+                    try:
+                        snapshot = self._snapshot(
+                            workflow,
+                            step_deadline,
+                            include_content=False,
+                            cancelled=cancelled,
+                            step_kind=step.kind,
+                            strict_controls=True,
+                        )
+                    except _RunnerStop as stop:
+                        record.state = stop.step_state
+                        stop_reason = stop.reason
+                        break
+                    record.observation_count = (record.observation_count or 0) + 1
+                    transition = tracker.observe(_control_snapshot_signature(snapshot["items"]))
+                    record.observed = tracker.changed
+                    if transition == "state_cycle":
+                        record.state = "state_cycle"
+                        stop_reason = "state_cycle"
+                        break
+                    if transition == "stable_change":
+                        record.state = "observed"
+                        last_confirmed = step.step_id
+                        completed = True
+                        break
+                    if record.observation_count >= _MAX_SNAPSHOT_CHANGE_OBSERVATIONS:
+                        record.state = "observation_limit"
+                        stop_reason = "observation_limit"
+                        break
+                    remaining = self._remaining(step_deadline)
+                    if remaining > 0:
+                        self._sleep(min(step.poll_interval_ms / 1000, remaining))
+                if stop_reason is not None:
+                    break
+                if not completed:
+                    record.state = "condition_timeout"
+                    stop_reason = "condition_timeout"
+                    break
+                continue
+
             if step.kind == "locate":
                 try:
                     snapshot = self._snapshot(
@@ -720,6 +795,7 @@ class BrowserWorkflowRunner:
         step_kind: str,
         action: str | None = None,
         content_cursor: str | None = None,
+        strict_controls: bool = False,
     ) -> Mapping[str, Any]:
         if content_cursor is not None and (
             not include_content or type(content_cursor) is not str or
@@ -756,7 +832,9 @@ class BrowserWorkflowRunner:
             raise _RunnerStop("timeout", "timed_out")
         if self._is_cancelled(cancelled):
             raise _RunnerStop("cancelled", "cancelled")
-        parsed = self._parse_snapshot(response, workflow, include_content=include_content)
+        parsed = self._parse_snapshot(
+            response, workflow, include_content=include_content, strict_controls=strict_controls
+        )
         if parsed is None:
             raise _RunnerStop("snapshot_unavailable", "failed")
         return parsed
@@ -870,8 +948,11 @@ class BrowserWorkflowRunner:
 
     @staticmethod
     def _parse_snapshot(
-        response: Mapping[str, Any], workflow: BrowserWorkflow, *, include_content: bool
+        response: Mapping[str, Any], workflow: BrowserWorkflow, *, include_content: bool,
+        strict_controls: bool = False,
     ) -> Mapping[str, Any] | None:
+        if strict_controls and "isError" in response and type(response["isError"]) is not bool:
+            return None
         if response.get("isError") is True:
             return None
         evidence = response.get("structuredContent")
@@ -880,6 +961,25 @@ class BrowserWorkflowRunner:
         if (evidence.get("connected") is not True or evidence.get("user_action_required") is not False or
                 evidence.get("busy") is True):
             return None
+        if strict_controls:
+            allowed_snapshot_fields = {
+                "browser", "source", "connected", "busy", "owner_active", "tab_id", "url", "title",
+                "items", "truncated", "user_action_required", "message",
+            }
+            if (set(evidence) - allowed_snapshot_fields or
+                    type(evidence.get("source")) is not str or
+                    evidence["source"] != f"{workflow.browser}-web-extension" or
+                    type(evidence.get("message")) is not str):
+                return None
+            if "busy" in evidence and type(evidence["busy"]) is not bool:
+                return None
+            if "owner_active" in evidence and type(evidence["owner_active"]) is not bool:
+                return None
+            if evidence.get("owner_active") is True:
+                return None
+            for field in ("source", "url", "title", "message"):
+                if field in evidence and type(evidence[field]) is not str:
+                    return None
         if evidence.get("browser") != workflow.browser:
             return None
         if type(evidence.get("tab_id")) is not int or evidence.get("tab_id") != workflow.tab_id:
@@ -896,6 +996,30 @@ class BrowserWorkflowRunner:
             if (not isinstance(item, Mapping) or not isinstance(item.get("role"), str) or
                     not isinstance(item.get("text"), str) or not BrowserWorkflowRunner._valid_ref(item.get("ref"))):
                 return None
+            if strict_controls:
+                if (set(item) - {"role", "text", "tag", "type", "disabled", "checked", "ref"} or
+                        type(item.get("role")) is not str or not item["role"] or len(item["role"]) > 240 or
+                        type(item.get("text")) is not str or len(item["text"]) > 240 or
+                        type(item.get("tag")) is not str or
+                        re.fullmatch(r"[a-z][a-z0-9-]{0,63}", item["tag"]) is None):
+                    return None
+                if "type" in item and (
+                    type(item["type"]) is not str or
+                    re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", item["type"]) is None
+                ):
+                    return None
+                if "disabled" in item and type(item["disabled"]) is not bool:
+                    return None
+                if "checked" in item and type(item["checked"]) is not bool:
+                    return None
+                if "type" in item and item["tag"] != "input":
+                    return None
+                if "disabled" in item and item["tag"] not in {"input", "button"}:
+                    return None
+                if "checked" in item and (
+                    item["tag"] != "input" or item.get("type") not in {"checkbox", "radio"}
+                ):
+                    return None
         if include_content and not isinstance(evidence.get("content"), list):
             return None
         return evidence
@@ -1039,7 +1163,7 @@ class BrowserWorkflowRunner:
                     raise WorkflowDefinitionError("expected_text must be nonempty and at most 400 characters")
             elif step.expected_text is not None:
                 raise WorkflowDefinitionError("only wait/readback steps accept expected_text")
-            if step.kind in {"wait_visible_text", "wait_for_locator"}:
+            if step.kind in {"wait_visible_text", "wait_for_locator", "wait_for_snapshot_change"}:
                 if type(step.poll_interval_ms) is not int or not 25 <= step.poll_interval_ms <= 1_000:
                     raise WorkflowDefinitionError("poll_interval_ms must be between 25 and 1000")
             elif step.poll_interval_ms != 100:
@@ -1098,7 +1222,7 @@ def _workflow_to_json(workflow: BrowserWorkflow, *, include_sensitive_text: bool
             item["text"] = step.text
         if step.expected_text is not None:
             item["expected_text"] = step.expected_text
-        if step.kind in {"wait_visible_text", "wait_for_locator"}:
+        if step.kind in {"wait_visible_text", "wait_for_locator", "wait_for_snapshot_change"}:
             item["poll_interval_ms"] = step.poll_interval_ms
         if step.kind in {"wait_visible_text", "wait_for_locator"} and step.present is False:
             item["present"] = False
@@ -1260,6 +1384,15 @@ def _workflow_step_from_json(value: Any) -> WorkflowStep:
             poll_interval_ms=item["poll_interval_ms"],
             present=item.get("present", True),
         )
+    if kind == "wait_for_snapshot_change":
+        item = _require_workflow_json_fields(
+            value, {"step_id", "kind", "timeout_ms", "poll_interval_ms"}
+        )
+        return WorkflowStep.wait_for_snapshot_change(
+            _require_workflow_json_string(item["step_id"]),
+            timeout_ms=item["timeout_ms"],
+            poll_interval_ms=item["poll_interval_ms"],
+        )
     if kind == "navigate":
         item = _require_workflow_json_fields(value, {"step_id", "kind", "url", "timeout_ms"})
         return WorkflowStep.navigate_to(
@@ -1325,6 +1458,46 @@ class _RunnerStop(Exception):
         self.reason = reason
         self.step_state = step_state
         super().__init__(reason)
+
+
+def _control_snapshot_signature(items: Sequence[Mapping[str, Any]]) -> tuple[tuple[Any, ...], ...]:
+    """Build an ephemeral semantic signature; refs and page metadata are excluded."""
+
+    return tuple(
+        (
+            item["role"],
+            item["text"],
+            item["tag"],
+            item.get("type"),
+            item.get("disabled"),
+            item.get("checked"),
+        )
+        for item in items
+    )
+
+
+class _SnapshotChangeTracker:
+    """Track baseline, cycles, and a changed state stable for two observations."""
+
+    def __init__(self) -> None:
+        self.baseline: tuple[tuple[Any, ...], ...] | None = None
+        self.candidate: tuple[tuple[Any, ...], ...] | None = None
+        self.candidate_count = 0
+        self.changed = False
+
+    def observe(self, signature: tuple[tuple[Any, ...], ...]) -> str:
+        if self.baseline is None:
+            self.baseline = signature
+            return "baseline"
+        if signature == self.baseline:
+            return "state_cycle" if self.changed else "baseline"
+        self.changed = True
+        if signature == self.candidate:
+            self.candidate_count += 1
+        else:
+            self.candidate = signature
+            self.candidate_count = 1
+        return "stable_change" if self.candidate_count >= 2 else "changed"
 
 
 class AsyncBrowserWorkflowRunner(BrowserWorkflowRunner):
@@ -1473,6 +1646,57 @@ class AsyncBrowserWorkflowRunner(BrowserWorkflowRunner):
                 if stop_reason is not None:
                     break
                 if not observed:
+                    record.state = "condition_timeout"
+                    stop_reason = "condition_timeout"
+                    break
+                continue
+
+            if step.kind == "wait_for_snapshot_change":
+                tracker = _SnapshotChangeTracker()
+                completed = False
+                record.observed = False
+                record.observation_count = 0
+                while (self._remaining(step_deadline) > 0 and
+                       record.observation_count < _MAX_SNAPSHOT_CHANGE_OBSERVATIONS):
+                    if self._is_cancelled(cancelled):
+                        record.state = "cancelled"
+                        stop_reason = "cancelled"
+                        break
+                    try:
+                        snapshot = await self._snapshot(
+                            workflow,
+                            step_deadline,
+                            include_content=False,
+                            cancelled=cancelled,
+                            step_kind=step.kind,
+                            strict_controls=True,
+                        )
+                    except _RunnerStop as stop:
+                        record.state = stop.step_state
+                        stop_reason = stop.reason
+                        break
+                    record.observation_count = (record.observation_count or 0) + 1
+                    transition = tracker.observe(_control_snapshot_signature(snapshot["items"]))
+                    record.observed = tracker.changed
+                    if transition == "state_cycle":
+                        record.state = "state_cycle"
+                        stop_reason = "state_cycle"
+                        break
+                    if transition == "stable_change":
+                        record.state = "observed"
+                        last_confirmed = step.step_id
+                        completed = True
+                        break
+                    if record.observation_count >= _MAX_SNAPSHOT_CHANGE_OBSERVATIONS:
+                        record.state = "observation_limit"
+                        stop_reason = "observation_limit"
+                        break
+                    remaining = self._remaining(step_deadline)
+                    if remaining > 0:
+                        await self._sleep(min(step.poll_interval_ms / 1000, remaining))
+                if stop_reason is not None:
+                    break
+                if not completed:
                     record.state = "condition_timeout"
                     stop_reason = "condition_timeout"
                     break
@@ -1679,6 +1903,7 @@ class AsyncBrowserWorkflowRunner(BrowserWorkflowRunner):
         step_kind: str,
         action: str | None = None,
         content_cursor: str | None = None,
+        strict_controls: bool = False,
     ) -> Mapping[str, Any]:
         if content_cursor is not None and (
             not include_content or type(content_cursor) is not str or
@@ -1716,7 +1941,7 @@ class AsyncBrowserWorkflowRunner(BrowserWorkflowRunner):
         if self._is_cancelled(cancelled):
             raise _RunnerStop("cancelled", "cancelled")
         parsed = BrowserWorkflowRunner._parse_snapshot(
-            response, workflow, include_content=include_content
+            response, workflow, include_content=include_content, strict_controls=strict_controls
         )
         if parsed is None:
             raise _RunnerStop("snapshot_unavailable", "failed")
