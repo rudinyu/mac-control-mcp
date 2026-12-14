@@ -279,7 +279,7 @@
 
 ### WORKFLOW-02：等待變更穩定與 snapshot diff opt-in
 
-- **狀態：BLOCKED（snapshot-change diff 整合目前尚未完成測試與 review）；本次結果：NOT RUN。**
+- **狀態：BLOCKED（sync／async fake-transport 整合、穩定性、opt-in diff、隱私與失敗路徑測試已完成並合併；WORKFLOW-01 的 live browser fixture/session runner 尚未就緒）；本次結果：NOT RUN（真實瀏覽器）。**參考：[PR #77](https://github.com/rudinyu/mac-control-mcp/pull/77)。
 - **環境與前置條件：**僅在 WORKFLOW-01 的 live fixture ready，且相關實作已完成 review/validation 後執行；baseline 和 changed controls 全是合成資料。
 - **操作步驟：**讓 fixture 依序呈現 baseline、一次 changed、連續兩次相同 changed；另測 refs 更新但內容不變、A→B→A cycle、截斷、URL/tab mismatch、transport error、timeout/cancel。
 - **通過／失敗判準：**只有穩定且相容的完整快照才輸出安全 `added`／`removed` controls；輸出不得含 refs、URL、title、browser/tab IDs、hash、unchanged items。cycle／錯誤結果不得有 diff；timeline 永不含 diff。
