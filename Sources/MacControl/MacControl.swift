@@ -2768,6 +2768,10 @@ private final class MacControlServer: MCPServer {
             }
         }
         let background = try markupBoolean(args["background"], name: "background", defaultValue: true)
+        guard let requiredPolicyOperations = AppAccessPolicyEnforcement.requiredComputerUseOperations(
+            action: action, background: background) else {
+            throw ToolFailure("action is not supported by the local computer-use policy mapping.", .invalidArgs)
+        }
         let fullResolution = try markupBoolean(args["full_resolution"], name: "full_resolution", defaultValue: false)
         let requestedWindowID = try computerUseWindowID(args["window_id"])
         let skyLightClick = try ComputerUseSkyClickPolicy.isRequested(args["method"],
@@ -2830,6 +2834,7 @@ private final class MacControlServer: MCPServer {
             return try computerUseScreenshot(appQuery: appQuery, requestedPID: requestedPID,
                                              windowID: requestedWindowID,
                                              background: background, fullResolution: fullResolution,
+                                             requiredPolicyOperations: requiredPolicyOperations,
                                              includeAccessibility: includeAccessibility,
                                              keepAliveWhenOccluded: keepAliveWhenOccluded)
         }
@@ -2883,6 +2888,9 @@ private final class MacControlServer: MCPServer {
             computerUseSession = nil
             throw ToolFailure("background, full_resolution, or window_id conflicts with the screenshot token. Capture again using the intended exact window and mode; no input was sent.", .staleScreenshot)
         }
+
+        try requireAppAccessPolicy(AppAccessPolicyStore.load(), bundleIdentifier: target.bundleIdentifier,
+                                   operations: requiredPolicyOperations)
 
         try computerUseRejectUnusedArguments(args, allowed: computerUseAllowedArguments(for: action))
         if action == "wait_region", let request = regionWaitRequest,
@@ -3016,7 +3024,9 @@ private final class MacControlServer: MCPServer {
 
     private func computerUseScreenshot(appQuery: String, requestedPID: pid_t? = nil,
                                        windowID: CGWindowID?, background: Bool,
-                                       fullResolution: Bool, includeAccessibility: Bool = false,
+                                       fullResolution: Bool,
+                                       requiredPolicyOperations: [AppAccessPolicyOperation],
+                                       includeAccessibility: Bool = false,
                                        keepAliveWhenOccluded: Bool = false) throws -> [String: Any] {
         guard !keepAliveWhenOccluded || background else {
             throw ToolFailure("keep_alive_when_occluded requires background:true.")
@@ -3025,7 +3035,13 @@ private final class MacControlServer: MCPServer {
         computerUseSession = nil
         try requireUnlocked()
         try requireCurtainOff("mac_computer_use screenshots")
+        let appAccessPolicy = AppAccessPolicyStore.load()
+        if case .unavailable = appAccessPolicy {
+            throw ToolFailure("The local app access policy could not be validated; no screenshot was captured.", .permissionDenied)
+        }
         let target = try computerUseTargetApp(appQuery, pid: requestedPID)
+        try requireAppAccessPolicy(appAccessPolicy, bundleIdentifier: target.bundleIdentifier,
+                                   operations: requiredPolicyOperations)
         guard !SkyLightInputPolicy.isProtectedAuthenticationTarget(bundleIdentifier: target.bundleIdentifier) else {
             throw ToolFailure("Screenshot-driven control is disabled for a system authentication app.", .unsupported)
         }
@@ -5059,6 +5075,27 @@ private final class MacControlServer: MCPServer {
         return toolResult(capture.info, images: [["type": "image", "data": capture.jpeg.base64EncodedString(), "mimeType": "image/jpeg"]])
     }
 
+    private func requireAppAccessPolicy(_ state: AppAccessPolicyStoreState,
+                                        bundleIdentifier: String?,
+                                        operations: [AppAccessPolicyOperation]) throws {
+        guard AppAccessPolicyEnforcement.allows(state, bundleIdentifier: bundleIdentifier,
+                                                operations: operations) else {
+            throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+        }
+    }
+
+    private func requireScreenshotPolicy(_ state: AppAccessPolicyStoreState,
+                                         bundleIdentifier: String?,
+                                         isDisplayWide: Bool) throws {
+        guard AppAccessPolicyEnforcement.allowsNamedCapture(state, bundleIdentifier: bundleIdentifier,
+                                                            isDisplayWide: isDisplayWide) else {
+            let message = isDisplayWide
+                ? "Display-wide screenshots are blocked by the local app access policy."
+                : "The requested app screenshot is blocked by the local app access policy."
+            throw ToolFailure(message, .permissionDenied)
+        }
+    }
+
     private func screenshotMarkup(_ args: [String: Any]) throws -> [String: Any] {
         lastCapture = nil
         let annotations = try parseMarkupAnnotations(args["annotations"])
@@ -5183,6 +5220,13 @@ private final class MacControlServer: MCPServer {
         } else {
             windowRef = nil
         }
+        let appAccessPolicy = AppAccessPolicyStore.load()
+        if case .unavailable = appAccessPolicy {
+            throw ToolFailure("The local app access policy could not be validated; no screenshot was captured.", .permissionDenied)
+        }
+        if !background {
+            try requireScreenshotPolicy(appAccessPolicy, bundleIdentifier: nil, isDisplayWide: true)
+        }
         // Under the curtain the panels are left out of the image, so the curtain may be active; any other phase
         // has already been refused before the call got here.
         let curtain = curtainCheck().phase
@@ -5198,6 +5242,8 @@ private final class MacControlServer: MCPServer {
                   let appQuery = args["app"] as? String else {
                 throw ToolFailure("background:true requires app to name one running app.")
             }
+            try requireScreenshotPolicy(appAccessPolicy, bundleIdentifier: target.bundleIdentifier,
+                                        isDisplayWide: false)
             guard curtain == .off else {
                 throw ToolFailure("Background app screenshots are paused while the local Screen Curtain is active or changing.", .unsupported)
             }

@@ -149,12 +149,12 @@
 
 ### AUTH-01：逐 App 觀察／輸入授權撤銷與本機停止
 
-- **狀態：PARTIAL LOCAL IMPLEMENTATION（0.101.0/build 126；共用政策 model 與 private IPC store；沒有 UI、Helper enforcement、撤銷控制或本機停止入口）；本次結果：NOT RUN。**對應功能計畫第 6 項。
-- **環境與前置條件：**目前沒有可測的本機逐 App 控制面；本切片僅以離線測試驗證資料模型、policy 與 marker 都不存在時的 legacy 狀態、grant 決策、bundle ID 身分、序列化及安全檔案邊界。完整實機驗收需等 MacControl UI 與 Helper enforcement 完成，再使用兩個內容全為合成資料的 fixture App、同一 MCP server 和可觀察 receiver；不改 TCC。
-- **操作步驟：**目前不執行桌面操作。功能完成後在 MacControl 本機政策介面分別設定一個 fixture 為僅可觀察、另一個允許背景輸入；核對 observation、background input、foreground input 各路徑准許與拒絕。輸入工作排隊後撤銷該 App 的輸入授權，再按本機 Stop；觀察後續事件、已送出動作狀態與舊截圖 token，最後重新啟動 Helper 核對政策狀態。
-- **通過／失敗判準：**目前切片只以離線測試驗證資料層，不能據此宣稱 App 級動作 enforcement 已完成。第一次 managed save 後刪除 policy 時，marker 必須使載入結果 unavailable 並拒絕；marker 與 policy 都不存在時才保留 legacy。後續未授權路徑必須在 dispatch 前拒絕且 receiver 計數不變；撤銷後佇列不得再送出動作，Stop 使舊 token 失效並停止後續工作；已送出動作如結果未知須明確保留未知狀態，不自動重試。政策須以正規化 bundle ID 綁定 App 身分，不以同名或大小寫差異混淆；重複 JSON object keys 必須在解碼前拒絕。
-- **停止／安全條件：**不得要求或開啟 TCC 提示、切換系統權限或藉更改全域設定製造拒絕狀態。UI 與 Helper enforcement 尚未實作時不得執行桌面驗收；未授權事件若到達任何非合成 receiver，立即停止並判 `FAIL`。
-- **證據欄位：**implementation status/build、離線 store 測試結果、fixture app bundle ID 比對、observe/background-input/foreground-input grants、撤銷與 Stop 時間序列、dispatch／receiver 計數、舊 token invalidated、未知動作狀態、Helper 重啟後政策比對、cleanup。
+- **狀態：PARTIAL LOCAL IMPLEMENTATION（0.102.0/build 127；shared policy model/store，並只在 named-app `mac_screenshot`／`mac_screenshot_markup`、`mac_computer_use` enforce grants；沒有 UI、AX／其他輸入工具 enforcement、撤銷佇列或 Stop）；本次結果：NOT RUN。**對應功能計畫第 6 項。
+- **環境與前置條件：**目前沒有本機逐 App 設定介面。本切片只用離線 model/store 測試與 fake dispatch gate 驗證：legacy 行為、同名不同 bundle ID、named screenshot observation grant、computer-use screenshot／zoom observation grant、input 的 observation 加 background／foreground grant、未知或缺少身分、display-wide managed refusal，以及拒絕時 dispatch count 不增加。完整實機驗收仍需等 UI 與其餘 Helper／AX 路徑完成，再使用兩個內容全為合成資料的 fixture App、同一 MCP server 和可觀察 receiver；不改 TCC。
+- **操作步驟：**本次不啟動 GUI 或執行桌面操作。全功能交付後，在 MacControl 本機政策介面分別設定一個 fixture 為僅可觀察、另一個允許背景輸入；核對 observation、background input、foreground input 各路徑及 named/display-wide screenshot 的准許與拒絕。輸入工作排隊後撤銷該 App 的輸入授權，再按本機 Stop；觀察後續事件、已送出動作狀態與舊截圖 token，最後重新啟動 Helper 核對政策狀態。
+- **通過／失敗判準：**本切片的 managed named capture 必須在 capture 前拒絕缺少 observation grant 或未知 bundle ID；computer-use screenshot／zoom／wait_region 只需 observation grant；input 必須同時具備 observation grant 及依 background mode 選擇的 input grant，拒絕時不得派送任何 event。managed／unavailable 下 display-wide screenshot 必須拒絕；legacy 保持相容。測試用 fake gate 未執行實際 capture/event，因此不能據此宣稱實機 receiver 已驗證。未來撤銷後佇列不得再送出動作，Stop 使舊 token 失效；已送出動作如結果未知須明確保留未知狀態，不自動重試。
+- **停止／安全條件：**不得要求或開啟 TCC 提示、切換系統權限或藉更改全域設定製造拒絕狀態。此切片未涵蓋的 AX／其他輸入路徑不得視為已受逐 App policy 保護；若未授權事件到達任何非合成 receiver，立即停止並判 `FAIL`。
+- **證據欄位：**implementation status/build、focused store／fake gate 測試結果、fixture app bundle ID 比對、observation/backgroundInput/foregroundInput grants、display-wide refusal、capture／dispatch 計數、實機 receiver 結果（本次未取得）、cleanup。
 
 ### SESSION-01：獨立工作階段、並行控制與可見提示
 
