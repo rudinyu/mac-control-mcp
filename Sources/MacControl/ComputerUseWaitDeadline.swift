@@ -22,8 +22,10 @@ struct ComputerUseWaitDeadline: Equatable {
 enum ComputerUseWaitTokenCommit {
     static func perform(validate: () throws -> Void,
                         issue: () -> Void,
-                        rollback: () -> Void) throws {
+                        rollback: () -> Void,
+                        shouldIssue: Bool = true) throws {
         try validate()
+        guard shouldIssue else { return }
         issue()
         do {
             try validate()

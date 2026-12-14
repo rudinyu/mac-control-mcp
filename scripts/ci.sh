@@ -180,6 +180,10 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/MacControl/ComputerUseObservation.swift" "$project_dir/tests/ComputerUseObservationAcceptanceTests.swift" \
   -o "$project_dir/.build/computer-use-observation-acceptance-tests"
 swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/Sources/MacControl/ComputerUseSessionRegistry.swift" \
+  "$project_dir/tests/ComputerUseSessionRegistryTests.swift" \
+  -o "$project_dir/.build/computer-use-session-registry-tests"
+swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/Shared/BrowserNativeWire.swift" "$project_dir/Sources/Shared/Cancellation.swift" \
   "$project_dir/tests/BrowserNativeWireTests.swift" \
   -o "$project_dir/.build/browser-native-wire-tests"
@@ -231,6 +235,7 @@ swiftc -module-cache-path "$cache" -parse-as-library \
 "$project_dir/.build/window-occlusion-keep-alive-tests"
 "$project_dir/.build/computer-use-observation-tests"
 "$project_dir/.build/computer-use-observation-acceptance-tests"
+"$project_dir/.build/computer-use-session-registry-tests"
 "$project_dir/.build/browser-native-wire-tests"
 "$project_dir/.build/shared-lock-tests"
 "$project_dir/.build/recording-script-tests"

@@ -6,6 +6,7 @@ private enum ComputerUseWaitTokenCommitTests {
         testExpiredPayloadIsNeverCommitted()
         testDeadlineDuringCommitRollsBackToken()
         testCancellationDuringCommitRollsBackToken()
+        testNoTokenRevalidatesWithoutRegistryCommit()
         testValidCommitKeepsToken()
         testSharedLockQueueUsesWaitDeadline()
         testLateLockAcquisitionIsReleased()
@@ -79,6 +80,41 @@ private enum ComputerUseWaitTokenCommitTests {
             preconditionFailure("late cancellation must preserve cancellation semantics")
         }
         precondition(token == nil, "cancellation must not leave a screenshot token in session state")
+    }
+
+    private static func testNoTokenRevalidatesWithoutRegistryCommit() {
+        let cancellation = Cancellation()
+        var validationCount = 0
+        var token: String?
+        do {
+            try ComputerUseWaitTokenCommit.perform(validate: {
+                validationCount += 1
+                try cancellation.check()
+            }, issue: {
+                token = "unexpected-token"
+            }, rollback: {
+                token = nil
+            }, shouldIssue: false)
+        } catch {
+            preconditionFailure("a screenshot with no issueable token should still return its response")
+        }
+        precondition(validationCount == 1, "the no-token path must recheck cancellation before returning")
+        precondition(token == nil, "the no-token path must skip registry commit")
+
+        var deadlineIssueAttempted = false
+        do {
+            try ComputerUseWaitTokenCommit.perform(validate: {
+                throw ToolFailure("region wait expired before no-token response", .timeout)
+            }, issue: {
+                deadlineIssueAttempted = true
+            }, rollback: {}, shouldIssue: false)
+            preconditionFailure("an expired deadline must prevent returning a no-token response")
+        } catch let failure as ToolFailure {
+            precondition(failure.kind == .timeout)
+        } catch {
+            preconditionFailure("deadline failure must preserve timeout semantics")
+        }
+        precondition(!deadlineIssueAttempted, "an expired no-token response must never commit")
     }
 
     private static func testValidCommitKeepsToken() {

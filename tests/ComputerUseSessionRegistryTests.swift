@@ -1,0 +1,105 @@
+@main
+enum ComputerUseSessionRegistryTests {
+    private struct ProcessIdentity {
+        let pid: Int32
+        let startSeconds: Int64
+        let startMicroseconds: Int64
+    }
+
+    static func check(_ condition: @autoclosure () -> Bool, _ message: String) {
+        guard condition() else { fatalError(message) }
+    }
+
+    static func main() {
+        registrationLookupConsumeAndIsolation()
+        backgroundInputInvalidatesOnlyTheSameProcessIdentity()
+        evictionAndByteBudget()
+        expiry()
+        print("ComputerUseSessionRegistryTests: all checks passed")
+    }
+
+    private static func registrationLookupConsumeAndIsolation() {
+        var registry = ComputerUseSessionRegistry<String>(maximumCount: 3, lifetime: 10,
+                                                          maximumEstimatedBytes: 100)
+        check(registry.register("window-a", screenshotID: "token-a", estimatedBytes: 20, now: 0),
+              "first session should register")
+        check(registry.register("window-b", screenshotID: "token-b", estimatedBytes: 30, now: 1),
+              "a second window session should register independently")
+        check(registry.lookup("token-a", now: 2) == "window-a",
+              "looking up a session must not consume it")
+        check(registry.consume("token-a", now: 2) == "window-a",
+              "consuming a session returns that exact value")
+        check(registry.lookup("token-a", now: 2) == nil,
+              "a consumed token must not be reusable")
+        check(registry.lookup("token-b", now: 2) == "window-b",
+              "consuming one window must preserve an independent session")
+        check(registry.count == 1 && registry.estimatedBytes == 30,
+              "removing one token must release only its retained image budget")
+    }
+
+    private static func backgroundInputInvalidatesOnlyTheSameProcessIdentity() {
+        var registry = ComputerUseSessionRegistry<ProcessIdentity>(maximumCount: 5, lifetime: 100,
+                                                                   maximumEstimatedBytes: 100)
+        check(registry.register(ProcessIdentity(pid: 41, startSeconds: 100, startMicroseconds: 1),
+                                screenshotID: "acting-window", estimatedBytes: 10, now: 0),
+              "acting process session should register")
+        check(registry.register(ProcessIdentity(pid: 41, startSeconds: 100, startMicroseconds: 1),
+                                screenshotID: "same-process-window", estimatedBytes: 10, now: 1),
+              "sibling window in the same process should register")
+        check(registry.register(ProcessIdentity(pid: 41, startSeconds: 200, startMicroseconds: 1),
+                                screenshotID: "reused-pid", estimatedBytes: 10, now: 2),
+              "a reused PID with a different process start should register")
+        check(registry.register(ProcessIdentity(pid: 52, startSeconds: 300, startMicroseconds: 1),
+                                screenshotID: "unrelated-process", estimatedBytes: 10, now: 3),
+              "an unrelated process session should register")
+
+        let invalidated = registry.removeAll { session in
+            session.pid == 41 && session.startSeconds == 100 && session.startMicroseconds == 1
+        }
+        check(invalidated == 2, "background input must invalidate the active process identity's sessions")
+        check(registry.lookup("acting-window", now: 4) == nil
+                  && registry.lookup("same-process-window", now: 4) == nil,
+              "current and sibling-window tokens for the same process identity must be removed")
+        check(registry.lookup("reused-pid", now: 4)?.startSeconds == 200,
+              "a reused PID with a different process start must remain isolated")
+        check(registry.lookup("unrelated-process", now: 4)?.pid == 52,
+              "background input must preserve tokens for unrelated processes")
+    }
+
+    private static func evictionAndByteBudget() {
+        var countBounded = ComputerUseSessionRegistry<String>(maximumCount: 2, lifetime: 100,
+                                                             maximumEstimatedBytes: 100)
+        check(countBounded.register("a", screenshotID: "a", estimatedBytes: 20, now: 0), "register a")
+        check(countBounded.register("b", screenshotID: "b", estimatedBytes: 20, now: 1), "register b")
+        check(countBounded.register("c", screenshotID: "c", estimatedBytes: 20, now: 2), "register c")
+        check(countBounded.lookup("a", now: 2) == nil && countBounded.lookup("b", now: 2) == "b"
+                  && countBounded.lookup("c", now: 2) == "c",
+              "capacity eviction must remove the oldest registration")
+
+        var byteBounded = ComputerUseSessionRegistry<String>(maximumCount: 4, lifetime: 100,
+                                                             maximumEstimatedBytes: 50)
+        check(byteBounded.register("a", screenshotID: "a", estimatedBytes: 30, now: 0), "register byte a")
+        check(byteBounded.register("b", screenshotID: "b", estimatedBytes: 25, now: 1), "register byte b")
+        check(byteBounded.lookup("a", now: 1) == nil && byteBounded.lookup("b", now: 1) == "b",
+              "byte-budget eviction must remove the oldest entries until the new image fits")
+        check(byteBounded.estimatedBytes == 25,
+              "evicted image costs must no longer count toward the bounded budget")
+        check(!byteBounded.register("oversized", screenshotID: "large", estimatedBytes: 51, now: 2),
+              "a single image larger than the budget must not be retained")
+        check(byteBounded.lookup("b", now: 2) == "b",
+              "rejecting an oversized session must not evict a valid session")
+    }
+
+    private static func expiry() {
+        var registry = ComputerUseSessionRegistry<String>(maximumCount: 3, lifetime: 5,
+                                                          maximumEstimatedBytes: 100)
+        check(registry.register("expires", screenshotID: "expires", estimatedBytes: 10, now: 10),
+              "session should register")
+        check(registry.lookup("expires", now: 14.999) == "expires",
+              "session remains valid before expiry")
+        check(registry.lookup("expires", now: 15) == nil,
+              "session expires at its deadline")
+        check(registry.count == 0 && registry.estimatedBytes == 0,
+              "expiry must release its retained image budget")
+    }
+}
