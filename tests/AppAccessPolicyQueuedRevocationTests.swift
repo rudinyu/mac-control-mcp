@@ -26,6 +26,13 @@ private enum AppAccessPolicyQueuedRevocationTests {
         let dispatchCount: Int
     }
 
+    private struct AXSelectionMutationResult {
+        let policyReadWhileHoldingLock: Bool
+        let refOwnerMatches: Bool
+        let policyAllowsMutation: Bool
+        let dispatchCount: Int
+    }
+
     static func main() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("mac-control-policy-queue-\(UUID().uuidString)", isDirectory: true)
@@ -173,6 +180,38 @@ private enum AppAccessPolicyQueuedRevocationTests {
               mismatchedAXOwner.policyReadWhileHoldingLock && !mismatchedAXOwner.refOwnerMatches &&
                 mismatchedAXOwner.dispatchCount == 0)
 
+        guard let backgroundAXSelectionOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+            tool: "mac_ax_select_text", background: true, consumesScreenshotBaseline: false),
+              let foregroundAXSelectionOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                tool: "mac_ax_select_text", background: false, consumesScreenshotBaseline: false) else {
+            throw TestFailure.missingNativeInputPolicyMapping
+        }
+        check("AX text selection maps current frontmost state to its exact grant",
+              backgroundAXSelectionOperations == [.backgroundInput] &&
+                foregroundAXSelectionOperations == [.foregroundInput])
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let selectionEntryState = AppAccessPolicyStore.load(at: root)
+        check("AX text selection entry grant allows the exact synthetic ref owner",
+              allowsMutation(selectionEntryState, bundleIdentifier: targetBundleID,
+                             operations: backgroundAXSelectionOperations) &&
+                AppAccessPolicyEnforcement.matchesAXProcessIdentity(axRefIdentity, axRefIdentity))
+
+        try AppAccessPolicyStore.save(revokedPolicy, at: root)
+        let revokedAXSelection = try runAXSelectionMutation(
+            bundleIdentifier: targetBundleID, operations: backgroundAXSelectionOperations,
+            refIdentity: axRefIdentity, ownerIdentity: axRefIdentity, at: root)
+        check("current AX text selection grant revoked before setter blocks dispatch",
+              revokedAXSelection.policyReadWhileHoldingLock && revokedAXSelection.refOwnerMatches &&
+                !revokedAXSelection.policyAllowsMutation && revokedAXSelection.dispatchCount == 0)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let mismatchedSelectionOwner = try runAXSelectionMutation(
+            bundleIdentifier: targetBundleID, operations: backgroundAXSelectionOperations,
+            refIdentity: axRefIdentity, ownerIdentity: reusedPIDOwner, at: root)
+        check("AX text selection with reused PID and new process-start is denied before dispatch",
+              mismatchedSelectionOwner.policyReadWhileHoldingLock &&
+                !mismatchedSelectionOwner.refOwnerMatches && mismatchedSelectionOwner.dispatchCount == 0)
+
         let allowedControlResult = try runQueuedMutation(
             bundleIdentifier: controlBundleID, operations: mutationOperations, at: root,
             whileRequestQueued: {})
@@ -302,6 +341,30 @@ private enum AppAccessPolicyQueuedRevocationTests {
                                       refOwnerMatches: refOwnerMatches,
                                       policyAllowsMutation: policyAllowsMutation,
                                       dispatchCount: allowed ? 1 : 0)
+    }
+
+    private static func runAXSelectionMutation(bundleIdentifier: String,
+                                               operations: [AppAccessPolicyOperation],
+                                               refIdentity: AppAccessPolicyAXProcessIdentity,
+                                               ownerIdentity: AppAccessPolicyAXProcessIdentity,
+                                               at root: URL) throws -> AXSelectionMutationResult {
+        let lock = SharedLock("app-access-ax-selection-\(UUID().uuidString)")
+        let cancellation = Cancellation()
+        defer { lock.unlock() }
+        guard try lock.lock(timeout: 1, cancellation: cancellation) else {
+            throw TestFailure.couldNotAcquireCurrentOwnerLock
+        }
+
+        let policyReadWhileHoldingLock = lock.isHeld
+        let currentPolicy = AppAccessPolicyStore.load(at: root)
+        let refOwnerMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(refIdentity, ownerIdentity)
+        let policyAllowsMutation = allowsMutation(currentPolicy, bundleIdentifier: bundleIdentifier,
+                                                  operations: operations)
+        let allowed = policyReadWhileHoldingLock && refOwnerMatches && policyAllowsMutation
+        return AXSelectionMutationResult(policyReadWhileHoldingLock: policyReadWhileHoldingLock,
+                                         refOwnerMatches: refOwnerMatches,
+                                         policyAllowsMutation: policyAllowsMutation,
+                                         dispatchCount: allowed ? 1 : 0)
     }
 
     private enum TestFailure: Error {
