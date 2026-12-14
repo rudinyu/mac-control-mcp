@@ -127,6 +127,17 @@ class ExportDiagnosticsTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o600)
         self.assertNotIn(b"SECRET PERSON", output.read_bytes())
 
+    def test_safari_poller_evidence_states_are_preserved_without_connection_claims(self) -> None:
+        for index, evidence in enumerate(("peer_registered_unverified", "no_peer_registered")):
+            with self.subTest(evidence=evidence):
+                report = valid_report()
+                report["browser_bridges"]["safari"]["in_memory_registration_evidence"] = evidence
+                result = self.run_export(output=f"safari-{index}.json", report=report)
+                self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+                exported = json.loads((self.directory / f"safari-{index}.json").read_text(encoding="utf-8"))
+                self.assertEqual(exported, report)
+                self.assertEqual(exported["browser_bridges"]["safari"]["extension_connection_status"], "unknown")
+
     def test_version_suffixes_are_removed_and_unknown_is_preserved(self) -> None:
         cases = (
             ("1.2.3-beta", "1.2.3"),
@@ -184,6 +195,12 @@ class ExportDiagnosticsTests(unittest.TestCase):
         unknown_bridge = valid_report()
         unknown_bridge["browser_bridges"]["chrome"]["in_memory_registration_evidence"] = "connected"
         cases.append(unknown_bridge)
+        unknown_safari_evidence = valid_report()
+        unknown_safari_evidence["browser_bridges"]["safari"]["in_memory_registration_evidence"] = "connected"
+        cases.append(unknown_safari_evidence)
+        connected_safari = valid_report()
+        connected_safari["browser_bridges"]["safari"]["extension_connection_status"] = "connected"
+        cases.append(connected_safari)
         unknown_error = valid_report()
         unknown_error["client_approval"]["error_code"] = "SECRET-ERROR"
         cases.append(unknown_error)

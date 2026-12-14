@@ -53,7 +53,7 @@ Chrome、Firefox 和 Safari 的網頁操作方式，請參閱[瀏覽器 DOM 控�
 
 ### `mac_diagnostics`
 
-回傳只含固定欄位的本機診斷摘要：目前 MCP 程序版本、輔助使用與螢幕錄製的唯讀 TCC preflight，以及 ScreenCaptureKit 框架與 SkyLight 擷取符號是否可載入。`not_granted` 表示 preflight 未確認已有權限，不代表已確認使用者明確拒絕。報告不讀取標準安裝位置的 Helper 資料，因為 macOS 可能為此顯示 App Data 權限提示；因此已安裝 Helper 的版本與是否相同都標示未知。載入狀態不代表擷取已通過實測；診斷不會擷取畫面或跳出權限提示。`extension_connection_status` 仍為 `unknown`。新增的 `in_memory_registration_evidence` 只回報目前程序可安全取得的 Chrome／Firefox peer 登記快照：`peer_registered_unverified` 表示曾完成握手登記，但斷線可能尚未被發現；`no_peer_registered` 只代表目前程序沒有登記 peer，並非即時連線測試。次要代理程序、快照鎖忙碌或 bridge 設定失敗時會回報 `unknown`；Safari 也維持 `unknown`，因為診斷不會阻塞讀取它的輪詢狀態。客戶端審核狀態和 App 個別操作驗證也因沒有可靠的持久紀錄而標示未知。此工具在螢幕簾幕準備中、解除中或故障時仍可呼叫。報告不包含 App 名稱、視窗名稱、PID、檔案路徑、畫面或私人內容。
+回傳只含固定欄位的本機診斷摘要：目前 MCP 程序版本、輔助使用與螢幕錄製的唯讀 TCC preflight，以及 ScreenCaptureKit 框架與 SkyLight 擷取符號是否可載入。`not_granted` 表示 preflight 未確認已有權限，不代表已確認使用者明確拒絕。報告不讀取標準安裝位置的 Helper 資料，因為 macOS 可能為此顯示 App Data 權限提示；因此已安裝 Helper 的版本與是否相同都標示未知。載入狀態不代表擷取已通過實測；診斷不會擷取畫面或跳出權限提示。`extension_connection_status` 仍為 `unknown`。`in_memory_registration_evidence` 是匿名、即時的程序內快照，不代表擴充功能目前可連線：Chrome／Firefox 的 `peer_registered_unverified` 表示曾完成握手登記，但斷線可能尚未被發現；`no_peer_registered` 表示目前程序沒有登記 peer。Safari 只讀取目前程序內的 poller 計數：`peer_registered_unverified` 表示快照當下計數大於零，`no_peer_registered` 表示計數為零；兩者都不證明 Safari extension 可達或仍在線。代理 owner／bridge setup 不可用、Safari setup 失敗或非阻塞快照鎖忙碌時，相應狀態為 `unknown`；Safari 快照忙碌不影響已取得的 Chrome／Firefox 結果。客戶端審核狀態和 App 個別操作驗證也因沒有可靠的持久紀錄而標示未知。此工具在螢幕簾幕準備中、解除中或故障時仍可呼叫。報告不包含 App 名稱、視窗名稱、PID、檔案路徑、畫面或私人內容。
 
 若要將既有診斷報告離線匯出為隱私過濾後的 JSON，請見[離線診斷匯出說明](DIAGNOSTICS_EXPORT.zh-TW.md)。
 
