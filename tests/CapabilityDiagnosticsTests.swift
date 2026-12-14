@@ -26,6 +26,36 @@ struct CapabilityDiagnosticsTests {
                 && captures?["skylight_window"]?["runtime_loadability"] as? String == "unavailable"
                 && captures?["skylight_window"]?["test_status"] as? String == "not_tested")
 
+        let virtualDisplay = matching["virtual_display"] as? [String: Any]
+        check("virtual display report describes class presence without claiming operation support",
+              ["all_present", "one_or_more_missing"].contains(virtualDisplay?["runtime_class_presence"] as? String ?? "")
+                && virtualDisplay?["evidence_scope"] as? String == "class_presence_only"
+                && virtualDisplay?["implementation_status"] as? String == "not_implemented"
+                && virtualDisplay?["test_status"] as? String == "not_tested"
+                && ["none", "required_runtime_class_unavailable"].contains(virtualDisplay?["error_code"] as? String ?? ""))
+
+        var checkedVirtualDisplayClasses: [String] = []
+        let missingClassReport = report(virtualDisplayClassExists: { name in
+            checkedVirtualDisplayClasses.append(name)
+            return name != "CGVirtualDisplayMode"
+        })
+        let missingVirtualDisplay = missingClassReport["virtual_display"] as? [String: Any]
+        check("injected class lookup checks the four fixed runtime names and reports only an aggregate failure",
+              Set(checkedVirtualDisplayClasses) == Set([
+                  "CGVirtualDisplayDescriptor", "CGVirtualDisplay", "CGVirtualDisplaySettings", "CGVirtualDisplayMode"
+              ])
+                && checkedVirtualDisplayClasses.count == 4
+                && missingVirtualDisplay?["runtime_class_presence"] as? String == "one_or_more_missing"
+                && missingVirtualDisplay?["error_code"] as? String == "required_runtime_class_unavailable"
+                && !String(describing: missingClassReport).contains("CGVirtualDisplayMode")
+                && !String(describing: missingClassReport).contains("/System/Library"))
+        let allPresentVirtualDisplay = report(virtualDisplayClassExists: { _ in true })["virtual_display"] as? [String: Any]
+        check("class presence alone keeps creation and restoration unimplemented and untested",
+              allPresentVirtualDisplay?["runtime_class_presence"] as? String == "all_present"
+                && allPresentVirtualDisplay?["implementation_status"] as? String == "not_implemented"
+                && allPresentVirtualDisplay?["test_status"] as? String == "not_tested"
+                && allPresentVirtualDisplay?["error_code"] as? String == "none")
+
         let bridges = matching["browser_bridges"] as? [String: [String: Any]]
         check("server bridge code is distinct from unknown extension connectivity",
               ["chrome", "firefox", "safari"].allSatisfy {
@@ -79,7 +109,8 @@ struct CapabilityDiagnosticsTests {
                 && !String(describing: invalidVersion).contains("/Users/private"))
 
         let allowedKeys: Set<String> = ["schema_version", "runtime", "installed_helper", "permissions",
-                                        "browser_bridges", "capture_methods", "client_approval", "app_verifications"]
+                                        "browser_bridges", "capture_methods", "virtual_display",
+                                        "client_approval", "app_verifications"]
         check("report top level has only the documented allowlisted fields",
               Set(matching.keys) == allowedKeys)
         check("report is JSON serializable", JSONSerialization.isValidJSONObject(matching))
@@ -148,13 +179,16 @@ struct CapabilityDiagnosticsTests {
         }
     }
 
-    private static func report() -> [String: Any] {
+    private static func report(
+        virtualDisplayClassExists: (String) -> Bool = { NSClassFromString($0) != nil }
+    ) -> [String: Any] {
         CapabilityDiagnostics.makeReport(
             runtimeVersion: "0.19.0",
             accessibilityGranted: true,
             screenRecordingGranted: false,
             screenCaptureKitLoadable: true,
-            skyLightCaptureLoadable: false)
+            skyLightCaptureLoadable: false,
+            virtualDisplayClassExists: virtualDisplayClassExists)
     }
 
     private static func check(_ name: String, _ passed: Bool) {
