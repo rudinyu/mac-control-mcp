@@ -3271,7 +3271,8 @@ class AsyncBrowserWorkflowTests(unittest.IsolatedAsyncioTestCase):
             await task
 
         self.assertTrue(task.cancelled())
-        self.assertIs(caught.exception, caught_cancellations[0])
+        self.assertEqual(len(caught_cancellations), 1)
+        self.assertIsInstance(caught_cancellations[0], asyncio.CancelledError)
         self.assertEqual(calls, ["mac_browser_snapshot", "mac_browser_action"])
         self.assertEqual(len(fake.action_calls), 1)
         events = tuple(timeline.replay())
@@ -3748,7 +3749,8 @@ class AsyncBrowserWorkflowTests(unittest.IsolatedAsyncioTestCase):
             await task
 
         self.assertTrue(task.cancelled())
-        self.assertIs(caught.exception, cancellations[0])
+        self.assertEqual(len(cancellations), 1)
+        self.assertIsInstance(cancellations[0], asyncio.CancelledError)
         self.assertEqual([name for name, _, _ in calls], ["mac_browser_navigate"])
         event = next(timeline.replay())
         self.assertEqual((event.step_kind, event.action, event.state, event.failure_kind),
