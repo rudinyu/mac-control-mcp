@@ -281,10 +281,10 @@
 
 ### BROWSER-04：網頁檔案上傳
 
-- **狀態：NOT IMPLEMENTED（目前沒有已交付的瀏覽器 file-input upload 工具）；本次結果：NOT RUN。**
-- **環境與前置條件：**待有 upload API 和安全 fixture 後再定；不得用一般網站或使用者檔案試探 input 欄位。
-- **操作步驟：**目前不選檔、不注入 file input、不操作原生 file chooser。功能交付後只可對 local server 傳送專用 synthetic fixture，接收端核對 hash。
-- **通過／失敗判準：**未實作時為 `N/A: not_implemented`。未來必須證明取消選檔時接收端 bytes 為零。
+- **狀態：BLOCKED（本機 synthetic upload receiver fixture 已建立；目前沒有已交付的瀏覽器 file-input upload 工具）；本次真實瀏覽器結果：NOT RUN，接收端 hash 驗收：NOT RUN。**離線測試只直接送合成 multipart bytes 給 receiver，不代表瀏覽器選檔／上傳整合已通過。
+- **環境與前置條件：**離線 fixture 僅綁定 `127.0.0.1` 的 ephemeral port，使用每次新建的隨機 endpoint token；整個 multipart request body 上限為 64 KiB，且只接受一個 `file` part，僅在記憶體中計數與計算 SHA-256，不寫入檔案。未來瀏覽器驗收不得用一般網站或使用者檔案試探 input 欄位。
+- **操作步驟：**目前不啟動瀏覽器、不選檔、不注入 file input、不操作原生 file chooser。待 upload API 可用後，才在隔離 profile 對 local receiver 傳送專用 synthetic fixture，並以 receiver hash 核對端到端結果。
+- **通過／失敗判準：**離線 receiver 測試只證明單一合成 multipart request 的 hash/count 合約及取消時零 request；真實瀏覽器選檔／上傳和 receiver hash 比對仍未驗收。未來必須證明取消選檔時接收端 bytes 為零。
 - **停止／安全條件：**禁止讀取或上傳使用者路徑、cookie、真實文件；不可把 `mac_paste_file` 說成 browser upload。
 - **證據欄位：**implementation status、local receiver count/hash、cancelled-before-send、browser profile enum；不記檔名或路徑。
 
