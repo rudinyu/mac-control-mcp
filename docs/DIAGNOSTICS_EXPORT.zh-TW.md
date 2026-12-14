@@ -16,4 +16,4 @@ cat diagnostics.json | python3 -B scripts/export-diagnostics.py --output diagnos
 
 輸入上限為 256 KiB，輸出上限為 16 KiB。使用 `--input` 時，輸入必須是一般檔案；檔案路徑中的 symlink 與 `..` 會被拒絕。輸出目錄必須已存在且路徑中不能有 symlink，輸出檔必須是新檔；既有檔案不會被覆寫。成功匯出的新檔權限固定為 `0600`。若權限設定、寫入或同步失敗，已建立的檔案會保留且內容可能不完整；重試時請指定新的檔名。錯誤訊息不會回報使用者提供的路徑或輸入內容。
 
-目前診斷 schema 會保留 Helper 安裝版本為未知、Safari 即時連線狀態為未知，以及 App 驗證結果為未知；這些欄位不能由此離線匯出器補出或推定。
+匯出會保留 Safari `extension_connection_status: "unknown"`，並原樣保留匿名 `in_memory_registration_evidence` 三態：`unknown`、`no_peer_registered` 或 `peer_registered_unverified`。Safari poller 證據只是瞬時程序內計數狀態，不代表 extension 可達或在線；匯出器不會補入計數、連線狀態或推定結果。Helper 安裝版本和 App 驗證結果也維持未知，不能由離線匯出器補出或推定。

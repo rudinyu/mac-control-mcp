@@ -175,13 +175,9 @@ def _version(value: Any) -> str:
     return match.group(1)
 
 
-def _sanitize_bridge(value: Any, *, safari: bool = False) -> dict[str, str]:
+def _sanitize_bridge(value: Any) -> dict[str, str]:
     source = _object(value)
-    evidence_values = (
-        frozenset({"unknown"})
-        if safari
-        else frozenset({"unknown", "no_peer_registered", "peer_registered_unverified"})
-    )
+    evidence_values = frozenset({"unknown", "no_peer_registered", "peer_registered_unverified"})
     return {
         "server_component_status": _enum(
             _required(source, "server_component_status"), frozenset({"included"})
@@ -280,7 +276,7 @@ def sanitize_report(value: Any) -> dict[str, Any]:
         "browser_bridges": {
             "chrome": _sanitize_bridge(_required(bridges, "chrome")),
             "firefox": _sanitize_bridge(_required(bridges, "firefox")),
-            "safari": _sanitize_bridge(_required(bridges, "safari"), safari=True),
+            "safari": _sanitize_bridge(_required(bridges, "safari")),
         },
         "capture_methods": {
             "screen_capture_kit": _sanitize_capture(
