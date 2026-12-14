@@ -183,6 +183,15 @@
 - **停止／安全條件：**anchor、尺寸、遮擋關係、前景 PID 或游標任一不穩，開始等待前即 skip。不得移動使用者視窗來滿足 fixture 幾何。
 - **證據欄位：**OS/server/fixture、preflight geometry/z-order 布林值、capture size、observation count bucket、stop reason、是否發新 token、foreground/pointer changed。
 
+### REGION-02：`wait_region` 分離變更區域清單
+
+- **狀態：READY FOR FUTURE OPT-IN；本次結果：NOT RUN（本次未開啟 GUI）。**入口：[`tests/test_region_wait_gui.py`](../tests/test_region_wait_gui.py) 的 opt-in acceptance。此項延伸 REGION-01，不代表該案例的其他驗收已通過。
+- **環境與前置條件：**解鎖且有人看顧的閒置桌面、已具備權限的同登入 session server，以及可完整遮在當前 anchor 視窗下的合成 RegionWait fixture。桌面、前景 PID、游標、anchor／fixture 幾何與 z-order 都必須由既有 preflight 證明；不可為測試移動使用者視窗、變更權限或開啟權限提示。
+- **操作步驟：**使用 REGION-01 所列的三個 opt-in 環境旗標及本機 `.build/mac-control-mcp`。runner 對 fixture 的 patch-free `regions-baseline` 狀態取一張截圖，再以該新 ID 只呼叫一次 `wait_region`，設定 `include_pixel_diff: true`、`require_change: true` 與 `TARGET_REGION`；fixture 透過私有控制檔延遲切換為兩個分離色塊，同時持續繪製 ROI 外動畫。只讀取觀察結果，不送鍵盤、滑鼠或 HID 輸入。
+- **通過／失敗判準：**成功結果必須包含恰好兩個 8 連通變更區域，順序由上到下、再由左到右；每個半開 bounds 都為正尺寸、位於請求 ROI 內、彼此不重疊；兩個正的 changed-pixel count 相加等於 aggregate count，aggregate bounds 等於兩區域 bounds 的 union，且 `regions_truncated` 為 `false`。成功 token 應是新 ID；若等待失敗，error 與 content 不得帶新 screenshot token 或 image，runner 不重試且不聲稱已有新 token。
+- **停止／安全條件：**preflight 無法證明桌面閒置、anchor、遮擋、尺寸、z-order、前景或游標維持不變時，在呼叫 wait 前安全 skip；執行中出現變更、權限提示、非預期輸入或 fixture cleanup 失敗即停止並記錄固定原因。第一次 changed-region wait 發生錯誤後不得再呼叫一次來取得較佳結果。
+- **允許證據：**OS／server／fixture 版本、`include_pixel_diff` 布林值、合成資料的區域數與順序、半開 bounds、像素數和 aggregate 對應布林值、`regions_truncated`、fixture tick delta、耗時、token 新舊布林值、錯誤碼與 retry count。不得保存或附上 screenshot ID、原始截圖、OCR／使用者文字、PID／window ID、前景 App 名稱或其他使用者資料。
+
 ### DIAG-01：能力與狀態診斷不觸發權限提示
 
 - **狀態：READY；本次結果：NOT RUN。**
