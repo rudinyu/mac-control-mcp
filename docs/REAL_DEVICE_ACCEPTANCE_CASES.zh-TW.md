@@ -120,7 +120,7 @@
 
 ### WIN-01：已顯示視窗被遮住後仍持續更新
 
-- **狀態：BLOCKED（現有 live runner 驗收 crash-recovery/cleanup，尚未證明覆蓋後新標記可由新截圖讀到；目前 sandbox server 也曾看不到登入桌面）；本次結果：NOT RUN。**參考：[`tests/test_occlusion_crash_recovery.py`](../tests/test_occlusion_crash_recovery.py)。
+- **狀態：READY FOR OPT-IN（同 Space Chrome 的 live marker-under-cover runner 已存在）；本次結果：NOT RUN。**入口：[`tests/test_chromium_window_occlusion_keep_alive.py`](../tests/test_chromium_window_occlusion_keep_alive.py)。Crash/restart cleanup 另由 [`tests/test_occlusion_crash_recovery.py`](../tests/test_occlusion_crash_recovery.py) 覆蓋。Electron、其他 Space、LINE 與 WeChat 尚未納入此 runner。
 - **環境與前置條件：**登入中的同一使用者 session；具備 Screen Recording 和 Accessibility；本地無其他 keep-alive journal；可用支援該 macOS 的 SkyLight 路徑；只用合成 Chromium/Electron/AppKit 窗口。
 - **操作步驟：**先讓合成頁可見並持續更新；呼叫 `mac_computer_use` 的受支援遮蔽保持選項後，以另一個安全測試 App 覆蓋，再用新的 capture 讀取後續隨機標記。分開測同一 Space 覆蓋和其他 Space；結束時關閉 fixture／server並確認釋放狀態。
 - **通過／失敗判準：**只有遮蔽後新產生的標記能讀回且 image 尺寸完整，才記 capture path 通過；前景、游標、Space 不變。首次就被遮住、只得到縮圖或 SPI unavailable 都是 `SKIP/unsupported`，不得算 keep-alive 成功。
