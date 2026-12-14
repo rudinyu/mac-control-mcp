@@ -289,6 +289,7 @@ private struct MenuPathAXReader: MenuPathNodeReader {
 
     func pressTarget(_ node: AXUIElement,
                      validateBeforeSend: () throws -> AXUIElement,
+                     authorizeBeforeSend: () throws -> Void,
                      willSend: () -> Void,
                      didReturn: (Bool) -> Void) throws {
         guard try canPressLeafTarget(node) else { throw MenuPathReadFailure(kind: .staleElement) }
@@ -301,6 +302,7 @@ private struct MenuPathAXReader: MenuPathNodeReader {
         }
         try verifyOwner(dispatchNode, context: nil)
         try check(context: nil)
+        try authorizeBeforeSend()
         willSend()
         let error = AXUIElementPerformAction(dispatchNode, kAXPressAction as CFString)
         didReturn(error == .success)
@@ -318,6 +320,7 @@ private struct MenuPathAXReader: MenuPathNodeReader {
 
     func pressSubmenu(_ node: AXUIElement,
                       validateBeforeSend: () throws -> AXUIElement,
+                      authorizeBeforeSend: () throws -> Void,
                       willSend: () -> Void) throws {
         guard try canOpenSubmenu(node) else { throw MenuPathReadFailure(kind: .staleElement) }
         try verifyOwner(node, context: nil)
@@ -328,6 +331,7 @@ private struct MenuPathAXReader: MenuPathNodeReader {
         guard try canOpenSubmenu(dispatchNode) else { throw MenuPathReadFailure(kind: .staleElement) }
         try verifyOwner(dispatchNode, context: nil)
         try check(context: nil)
+        try authorizeBeforeSend()
         willSend()
         let error = AXUIElementPerformAction(dispatchNode, kAXPressAction as CFString)
         try check(context: nil)
@@ -10218,6 +10222,57 @@ private final class MacControlServer: MCPServer {
             initialFocusedWindow = nil
         }
 
+        func recheckCurrentMenuMutationPolicy() throws {
+            let currentPolicy = AppAccessPolicyStore.load()
+            if case .legacy = currentPolicy { return }
+            func deny() -> ToolFailure {
+                ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+            }
+
+            guard let currentRoute = AppAccessPolicyEnforcement.axObservationRoute(
+                tool: "mac_menu_resolve", openSubmenus: openSubmenus,
+                pressTarget: pressTarget),
+                  let currentTarget = try managedAXPolicyTarget(args, state: currentPolicy) else {
+                throw deny()
+            }
+            let expectedOwnerIdentity = AppAccessPolicyAXProcessIdentity(
+                pid: Int32(pid), processStartSeconds: Int64(owner.start.tv_sec),
+                processStartMicroseconds: owner.start.tv_usec,
+                bundleIdentifier: owner.bundleIdentifier)
+            guard AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+                    currentTarget.identity, expectedOwnerIdentity),
+                  refs.snapshot(of: pid) == owner.snapshot,
+                  menuPathProcessMatches(pid, owner.start) else {
+                throw deny()
+            }
+            if let policyTarget, currentTarget.identity != policyTarget.identity {
+                throw deny()
+            }
+            try requireCurrentManagedAXPolicyTarget(currentTarget, owner: refs.owner(pid), requireOwner: true)
+            guard let foreground = frontmostFromWorkspace(), !foreground.isTerminated,
+                  foreground.processIdentifier == pid,
+                  let currentStart = processStartTime(pid),
+                  currentStart.tv_sec == owner.start.tv_sec,
+                  currentStart.tv_usec == owner.start.tv_usec else {
+                throw deny()
+            }
+            guard !cancellation.isCancelled else {
+                throw ToolFailure("The menu operation was cancelled before AXPress; no additional AXPress was sent.",
+                                  .timeout, delivered: false)
+            }
+            guard DispatchTime.now().uptimeNanoseconds < operationDeadline else {
+                throw ToolFailure("The bounded menu operation expired before AXPress; no additional AXPress was sent.",
+                                  .timeout, delivered: false)
+            }
+            let latestPolicy = AppAccessPolicyStore.load()
+            if case .legacy = latestPolicy { return }
+            guard AppAccessPolicyEnforcement.allowsAXObservationRequest(
+                state: latestPolicy, route: currentRoute,
+                target: .identified(currentTarget.identity)) else {
+                throw deny()
+            }
+        }
+
         func validateTargetPressState() throws {
             try requireUnlocked()
             try requireCurtainOff("pressing a resolved AX menu target")
@@ -10433,6 +10488,7 @@ private final class MacControlServer: MCPServer {
 
                                                     return freshParentTarget.node
                                                 },
+                                                authorizeBeforeSend: { try recheckCurrentMenuMutationPolicy() },
                                                 willSend: { submenuPressAttempts.append(path[index]) })
                         submenuPressAcknowledged.append(path[index])
                         _ = try freshSubmenuRoot(stage: "submenu_after_press")
@@ -10622,6 +10678,7 @@ private final class MacControlServer: MCPServer {
                 let freshTarget = try freshLeafTargetForPress()
                 try reader.pressTarget(freshTarget,
                                        validateBeforeSend: { try freshLeafTargetForPress() },
+                                       authorizeBeforeSend: { try recheckCurrentMenuMutationPolicy() },
                                        willSend: { targetPressEvidence.willSend() },
                                        didReturn: { targetPressEvidence.actionReturned(success: $0) })
                 try validateTargetPressState()

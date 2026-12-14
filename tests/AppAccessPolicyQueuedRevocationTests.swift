@@ -33,6 +33,14 @@ private enum AppAccessPolicyQueuedRevocationTests {
         let dispatchCount: Int
     }
 
+    private struct MenuMutationResult {
+        let policyReadWhileHoldingLock: Bool
+        let processIdentityMatches: Bool
+        let policyAllowsMutation: Bool
+        let dispatchCount: Int
+        let refusedBeforePress: Int?
+    }
+
     static func main() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("mac-control-policy-queue-\(UUID().uuidString)", isDirectory: true)
@@ -60,6 +68,12 @@ private enum AppAccessPolicyQueuedRevocationTests {
         let revokedPolicy = try AppAccessPolicyEditor.updating(
             policy: initialPolicy, bundleIdentifier: targetBundleID,
             operation: .backgroundInput, allowed: false)
+        let allowedMenuPolicy = try AppAccessPolicyEditor.updating(
+            policy: initialPolicy, bundleIdentifier: targetBundleID,
+            operation: .foregroundInput, allowed: true)
+        let revokedMenuPolicy = try AppAccessPolicyEditor.updating(
+            policy: allowedMenuPolicy, bundleIdentifier: targetBundleID,
+            operation: .foregroundInput, allowed: false)
         let revokedResult = try runQueuedMutation(
             bundleIdentifier: targetBundleID, operations: mutationOperations, at: root,
             whileRequestQueued: { try AppAccessPolicyStore.save(revokedPolicy, at: root) })
@@ -211,6 +225,78 @@ private enum AppAccessPolicyQueuedRevocationTests {
         check("AX text selection with reused PID and new process-start is denied before dispatch",
               mismatchedSelectionOwner.policyReadWhileHoldingLock &&
                 !mismatchedSelectionOwner.refOwnerMatches && mismatchedSelectionOwner.dispatchCount == 0)
+
+        guard let readOnlyMenuRoute = AppAccessPolicyEnforcement.axObservationRoute(
+            tool: "mac_menu_resolve"),
+              let openSubmenusRoute = AppAccessPolicyEnforcement.axObservationRoute(
+                tool: "mac_menu_resolve", openSubmenus: true),
+              let pressTargetRoute = AppAccessPolicyEnforcement.axObservationRoute(
+                tool: "mac_menu_resolve", pressTarget: true) else {
+            throw TestFailure.missingAXObservationRoute
+        }
+        check("menu mutation routes require observation and foregroundInput while read-only requires observation",
+              readOnlyMenuRoute.requiredOperations == [.observation] &&
+                openSubmenusRoute.requiredOperations == [.observation, .foregroundInput] &&
+                pressTargetRoute.requiredOperations == [.observation, .foregroundInput])
+        try AppAccessPolicyStore.save(allowedMenuPolicy, at: root)
+        let menuEntryState = AppAccessPolicyStore.load(at: root)
+        check("menu mutation entry grant allows the exact synthetic app process",
+              AppAccessPolicyEnforcement.allowsAXObservationRequest(
+                state: menuEntryState, route: openSubmenusRoute,
+                target: .identified(axRefIdentity)) &&
+                AppAccessPolicyEnforcement.matchesAXProcessIdentity(axRefIdentity, axRefIdentity))
+
+        try AppAccessPolicyStore.save(allowedMenuPolicy, at: root)
+        let revokedBetweenMenuPresses = try runMenuMutationGroups(
+            bundleIdentifier: targetBundleID, route: openSubmenusRoute,
+            expectedIdentity: axRefIdentity, currentIdentity: axRefIdentity,
+            pressCount: 3, at: root, afterDispatchingPress: { pressIndex in
+                if pressIndex == 1 { try AppAccessPolicyStore.save(revokedMenuPolicy, at: root) }
+            })
+        check("revoked foreground grant blocks the next submenu AXPress after one prior press",
+              revokedBetweenMenuPresses.policyReadWhileHoldingLock &&
+                revokedBetweenMenuPresses.processIdentityMatches &&
+                !revokedBetweenMenuPresses.policyAllowsMutation &&
+                revokedBetweenMenuPresses.dispatchCount == 1 &&
+                revokedBetweenMenuPresses.refusedBeforePress == 2)
+
+        let revokedTargetPress = try runMenuMutationGroups(
+            bundleIdentifier: targetBundleID, route: pressTargetRoute,
+            expectedIdentity: axRefIdentity, currentIdentity: axRefIdentity,
+            pressCount: 1, at: root, afterDispatchingPress: { _ in })
+        check("revoked foreground grant blocks press_target before its first simulated dispatch",
+              revokedTargetPress.policyReadWhileHoldingLock &&
+                !revokedTargetPress.policyAllowsMutation &&
+                revokedTargetPress.dispatchCount == 0 && revokedTargetPress.refusedBeforePress == 1)
+
+        try AppAccessPolicyStore.save(allowedMenuPolicy, at: root)
+        let reusedMenuPID = AppAccessPolicyAXProcessIdentity(
+            pid: axRefIdentity.pid, processStartSeconds: axRefIdentity.processStartSeconds + 1,
+            processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+            bundleIdentifier: axRefIdentity.bundleIdentifier)
+        let mismatchedMenuProcess = try runMenuMutationGroups(
+            bundleIdentifier: targetBundleID, route: pressTargetRoute,
+            expectedIdentity: axRefIdentity, currentIdentity: reusedMenuPID,
+            pressCount: 1, at: root, afterDispatchingPress: { _ in })
+        check("menu AXPress with reused PID and changed process-start is denied before dispatch",
+              mismatchedMenuProcess.policyReadWhileHoldingLock &&
+                !mismatchedMenuProcess.processIdentityMatches &&
+                mismatchedMenuProcess.dispatchCount == 0 &&
+                mismatchedMenuProcess.refusedBeforePress == 1)
+
+        let mismatchedMenuBundle = AppAccessPolicyAXProcessIdentity(
+            pid: axRefIdentity.pid, processStartSeconds: axRefIdentity.processStartSeconds,
+            processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+            bundleIdentifier: controlBundleID)
+        let wrongBundleMenuProcess = try runMenuMutationGroups(
+            bundleIdentifier: targetBundleID, route: openSubmenusRoute,
+            expectedIdentity: axRefIdentity, currentIdentity: mismatchedMenuBundle,
+            pressCount: 1, at: root, afterDispatchingPress: { _ in })
+        check("menu AXPress is denied when PID and start match but bundle identity differs",
+              wrongBundleMenuProcess.policyReadWhileHoldingLock &&
+                !wrongBundleMenuProcess.processIdentityMatches &&
+                wrongBundleMenuProcess.dispatchCount == 0 &&
+                wrongBundleMenuProcess.refusedBeforePress == 1)
 
         let allowedControlResult = try runQueuedMutation(
             bundleIdentifier: controlBundleID, operations: mutationOperations, at: root,
@@ -367,12 +453,56 @@ private enum AppAccessPolicyQueuedRevocationTests {
                                          dispatchCount: allowed ? 1 : 0)
     }
 
+    private static func runMenuMutationGroups(bundleIdentifier: String,
+                                              route: AppAccessPolicyAXObservationRoute,
+                                              expectedIdentity: AppAccessPolicyAXProcessIdentity,
+                                              currentIdentity: AppAccessPolicyAXProcessIdentity,
+                                              pressCount: Int,
+                                              at root: URL,
+                                              afterDispatchingPress: (Int) throws -> Void) throws -> MenuMutationResult {
+        let lock = SharedLock("app-access-menu-mutation-\(UUID().uuidString)")
+        let cancellation = Cancellation()
+        defer { lock.unlock() }
+        guard pressCount > 0,
+              try lock.lock(timeout: 1, cancellation: cancellation) else {
+            throw TestFailure.couldNotAcquireCurrentOwnerLock
+        }
+
+        var dispatchCount = 0
+        var policyReadWhileHoldingLock = true
+        var processIdentityMatches = true
+        var policyAllowsMutation = true
+        for pressIndex in 1...pressCount {
+            policyReadWhileHoldingLock = policyReadWhileHoldingLock && lock.isHeld
+            let currentPolicy = AppAccessPolicyStore.load(at: root)
+            processIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+                expectedIdentity, currentIdentity) && currentIdentity.bundleIdentifier == bundleIdentifier
+            policyAllowsMutation = AppAccessPolicyEnforcement.allowsAXObservationRequest(
+                state: currentPolicy, route: route, target: .identified(currentIdentity))
+            guard policyReadWhileHoldingLock, processIdentityMatches, policyAllowsMutation else {
+                return MenuMutationResult(policyReadWhileHoldingLock: policyReadWhileHoldingLock,
+                                          processIdentityMatches: processIdentityMatches,
+                                          policyAllowsMutation: policyAllowsMutation,
+                                          dispatchCount: dispatchCount,
+                                          refusedBeforePress: pressIndex)
+            }
+            dispatchCount += 1
+            try afterDispatchingPress(pressIndex)
+        }
+        return MenuMutationResult(policyReadWhileHoldingLock: policyReadWhileHoldingLock,
+                                  processIdentityMatches: processIdentityMatches,
+                                  policyAllowsMutation: policyAllowsMutation,
+                                  dispatchCount: dispatchCount,
+                                  refusedBeforePress: nil)
+    }
+
     private enum TestFailure: Error {
         case couldNotAcquireCurrentOwnerLock
         case requestWasNotQueued
         case queuedRequestDidNotAcquireLock
         case noEventGroups
         case missingNativeInputPolicyMapping
+        case missingAXObservationRoute
     }
 
     private static func check(_ name: String, _ condition: Bool) {
