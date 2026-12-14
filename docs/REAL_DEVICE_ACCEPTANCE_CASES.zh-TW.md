@@ -205,7 +205,8 @@
 
 ### MENU-01：唯讀 `File → Export` 完整 menu path
 
-- **狀態：BLOCKED（目前獨立 MCP server 無法看見登入桌面；fixture process 自己也須通過 AX trust）；本次結果：NOT RUN。**入口：[`tests/test_menu_path_ax_integration.py`](../tests/test_menu_path_ax_integration.py)、[`tests/MenuPathAXIntegration.swift`](../tests/MenuPathAXIntegration.swift)。
+- **狀態：BLOCKED（真實 MCP server 無法看見登入桌面；fixture process 與 server 的 AX trust 仍未驗收，且不得變更 TCC）；本次結果：fake-MCP 嘗試在 fixture child ready 前 BLOCKED，真實 server/AX 驗收未執行。**入口：[`tests/test_menu_path_ax_integration.py`](../tests/test_menu_path_ax_integration.py)、[`tests/MenuPathAXIntegration.swift`](../tests/MenuPathAXIntegration.swift)。
+- **本機 fake-MCP 嘗試（2026-12-14）：**整合 binary 編譯成功；fake server 完成 initialize 與 `mac_status` 後，windowless AppKit child 回報 `Could not register the background AppKit fixture.`，未到 readiness。沒有呼叫 `mac_menu_resolve`、AX API 或啟動／點擊選單；沒有要求或變更權限。child 啟動失敗，因此 fake-MCP `File → Export` 路徑未驗證。
 - **環境與前置條件：**合成無視窗 AppKit menu fixture；同一登入 session 的 server；server 與 fixture process 的 Accessibility preflight 各自明確通過。`MACCONTROL_RUN_MENU_PATH_AX_INTEGRATION=1` 是明確 opt-in。
 - **操作步驟：**完成 fixture build 後以現有 runner 傳入 binary；確認 MCP `mac_status` 能證明解鎖、curtain off 及 Accessibility。呼叫唯讀 `mac_menu_resolve` 查 `File → Export`，不設 `open_submenus` 或 `press_target`。
 - **通過／失敗判準：**PID/path/roles/refs 完整且一致；`press_target=false`、`open_submenus=false`，所有 press attempts 為零；fixture 和 server 都正常收尾。
