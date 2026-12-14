@@ -229,6 +229,8 @@
 
 目前支援快捷鍵、起終點拖曳、帶修飾鍵的截圖綁定左鍵／右鍵點擊與拖曳及捲動、經過多個中間路點的拖曳，以及左鍵 click 和鍵盤「修飾鍵＋單鍵或 2–4 普通鍵」的限時按住。`type` 是逐字 Unicode 輸入，使用成對文字事件，不代表可持續按住的實體單鍵；文字按住列為 known issue，需先定義接收端行為，目前維持逐字輸入。按住操作須在取消、失焦或工作階段結束時釋放代理已按下的鍵或按鈕。[現有視窗與路徑核對](../Sources/MacControl/ComputerUseScreen.swift) · [Claude API 的按住與修飾鍵](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool) · [Cua 拖曳事件](https://cua.ai/docs/cua-driver/reference/mcp-tools/pointer-cursor-and-browser)
 
+**Known issue — Anthropic 分開的 mouse-down/up 與游標位置：**`left_mouse_down`、`left_mouse_up` 和 `cursor_position` 目前明確停用。分開呼叫 down/up 時，模型停止、client 取消或連線中斷可能發生在 down 之後，無法保證後續 up 一定送達；跨呼叫保留按住狀態也沒有可靠的結束與清理界線。`cursor_position` 則可能描述實體游標，而背景視窗操作的座標屬於另一個截圖座標空間，兩者不能安全互換。現有單次 `left_click_drag` 和有界 `hold_ms` 不受影響；若要支援分開的 down/up，需先有可取消且保證 best-effort release 的單次操作生命週期。
+
 **驗收**在合成清單核對 Shift 多選的範圍，在畫布核對經過三個標記點的一條連續筆畫。途中取消後，下一次正常點擊不得延續拖曳或 Shift。背景測試另核對實體游標及前景 App。
 
 **先前的 click-modifier 增量記錄**：完成 `mac_computer_use` 的截圖綁定左鍵 `click`／`double_click` 修飾鍵；`cmd`、`shift`、`alt`、`ctrl` 會同時套用於每一組 down/up 事件，`method=sky_click` 遇到非空修飾鍵會在送出前拒絕。合成 AppKit fixture 已加入接收端 click 計數和 down/up modifier mask 核對。當時 host preflight 通過，但 GUI acceptance 在送出輸入前中止：fixture 的 `--register`（`LSRegisterURL`）成功返回後，`mac_launch_app` 仍回 `APP_NOT_FOUND`，因 `NSWorkspace.urlsForApplications(withBundleIdentifier:)` 沒有查到該暫存 bundle。因此 click 計數和實際接收 modifier mask 尚未完成 GUI 驗收；fixture 維持 opt-in，沒有改登錄策略、TCC 或桌面設定。
