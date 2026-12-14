@@ -1102,7 +1102,7 @@ private final class MacControlServer: MCPServer {
             ],
             [
                 "name": "mac_diagnostics",
-                "description": "Return a privacy-bounded local capability report. This read-only check does not request TCC permissions, capture the screen, or contact browser extensions. Browser connection stays unknown; the report may include this process's in-memory Chrome or Firefox handshake registration as unverified evidence.",
+                "description": "Return a privacy-bounded local capability report. This read-only check does not request TCC permissions, capture the screen, or contact browser extensions. Browser connection stays unknown; the report may include this process's in-memory Chrome or Firefox handshake registration and Safari poller-count registration as unverified evidence.",
                 "inputSchema": ["type": "object", "properties": [:], "additionalProperties": false],
                 "outputSchema": strictObject([
                     "schema_version": integer,
@@ -1133,7 +1133,7 @@ private final class MacControlServer: MCPServer {
                         "safari": strictObject([
                             "server_component_status": ["type": "string", "enum": ["included"], "description": "Only the MCP server-side bridge code is included; this does not show whether a browser extension is installed."],
                             "extension_connection_status": ["type": "string", "enum": ["unknown"]],
-                            "in_memory_registration_evidence": ["type": "string", "enum": ["unknown"], "description": "Safari poll state is not read because a safe nonblocking snapshot is unavailable."],
+                            "in_memory_registration_evidence": ["type": "string", "enum": ["unknown", "no_peer_registered", "peer_registered_unverified"], "description": "Anonymous momentary snapshot of this process's Safari poller count. A positive count is unverified and does not prove extension reachability; zero means no poller was registered at snapshot time. Unknown if owner/setup is unavailable or the nonblocking snapshot lock is busy."],
                             "error_code": ["type": "string", "enum": ["extension_connection_not_probed"]]
                         ], required: ["server_component_status", "extension_connection_status", "in_memory_registration_evidence", "error_code"])
                     ], required: ["chrome", "firefox", "safari"]),

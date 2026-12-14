@@ -12,14 +12,24 @@ enum BrowserBridgeRegistrationEvidence: String {
                                   setupSucceeded: Bool,
                                   snapshotLockAcquired: Bool,
                                   chromePeerRegistered: Bool,
-                                  firefoxPeerRegistered: Bool) -> [String: BrowserBridgeRegistrationEvidence] {
+                                  firefoxPeerRegistered: Bool,
+                                  safariSnapshotLockAcquired: Bool = false,
+                                  safariSetupAvailable: Bool = false,
+                                  safariPollerCount: Int? = nil) -> [String: BrowserBridgeRegistrationEvidence] {
         guard ownerAvailable, setupSucceeded, snapshotLockAcquired else {
             return ["chrome": .unknown, "firefox": .unknown, "safari": .unknown]
+        }
+        let safariEvidence: BrowserBridgeRegistrationEvidence
+        if safariSnapshotLockAcquired, safariSetupAvailable,
+           let safariPollerCount, safariPollerCount >= 0 {
+            safariEvidence = safariPollerCount > 0 ? .peerRegisteredUnverified : .noPeerRegistered
+        } else {
+            safariEvidence = .unknown
         }
         return [
             "chrome": chromePeerRegistered ? .peerRegisteredUnverified : .noPeerRegistered,
             "firefox": firefoxPeerRegistered ? .peerRegisteredUnverified : .noPeerRegistered,
-            "safari": .unknown
+            "safari": safariEvidence
         ]
     }
 }
@@ -52,9 +62,7 @@ enum CapabilityDiagnostics {
         let safeRuntimeVersion = safeVersion(runtimeVersion)
 
         func bridgeReport(_ browser: String) -> [String: Any] {
-            let registrationEvidence = browser == "safari"
-                ? BrowserBridgeRegistrationEvidence.unknown
-                : browserBridgeEvidence[browser, default: .unknown]
+            let registrationEvidence = browserBridgeEvidence[browser, default: .unknown]
             return ["server_component_status": "included",
                     "extension_connection_status": "unknown",
                     "in_memory_registration_evidence": registrationEvidence.rawValue,

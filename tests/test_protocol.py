@@ -244,18 +244,24 @@ class MCPProtocolTests(unittest.TestCase):
         tool = listed["mac_diagnostics"]
         self.assertTrue(tool["annotations"]["readOnlyHint"])
         self.assertEqual(tool["inputSchema"], {"type": "object", "properties": {}, "additionalProperties": False})
+        self.assertIn("Safari poller-count registration", tool["description"])
         bridge_schemas = tool["outputSchema"]["properties"]["browser_bridges"]["properties"]
+        registration_enum = ["unknown", "no_peer_registered", "peer_registered_unverified"]
         self.assertEqual(
             bridge_schemas["chrome"]["properties"]["in_memory_registration_evidence"]["enum"],
-            ["unknown", "no_peer_registered", "peer_registered_unverified"],
+            registration_enum,
         )
         self.assertEqual(
             bridge_schemas["firefox"]["properties"]["in_memory_registration_evidence"]["enum"],
-            ["unknown", "no_peer_registered", "peer_registered_unverified"],
+            registration_enum,
         )
         self.assertEqual(
             bridge_schemas["safari"]["properties"]["in_memory_registration_evidence"]["enum"],
-            ["unknown"],
+            registration_enum,
+        )
+        self.assertIn(
+            "does not prove extension reachability",
+            bridge_schemas["safari"]["properties"]["in_memory_registration_evidence"]["description"],
         )
         response = self.request("tools/call", {"name": "mac_diagnostics", "arguments": {}})["result"]
         check_structured_result(self, tool, response)
@@ -281,8 +287,6 @@ class MCPProtocolTests(unittest.TestCase):
             self.assertIn(bridge["in_memory_registration_evidence"], {
                 "unknown", "no_peer_registered", "peer_registered_unverified",
             })
-            if browser == "safari":
-                self.assertEqual(bridge["in_memory_registration_evidence"], "unknown")
         for capture in report["capture_methods"].values():
             self.assertIn(capture["runtime_loadability"], {"available", "unavailable"})
             self.assertEqual(capture["test_status"], "not_tested")

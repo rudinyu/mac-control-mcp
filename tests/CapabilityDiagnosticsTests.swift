@@ -47,10 +47,10 @@ struct CapabilityDiagnosticsTests {
                 "safari": .peerRegisteredUnverified
             ])
         let evidenceBridges = evidenceReport["browser_bridges"] as? [String: [String: Any]]
-        check("in-memory registration evidence is additive and never upgrades live connection status",
+        check("registration evidence is additive and never upgrades live connection status",
               evidenceBridges?["chrome"]?["in_memory_registration_evidence"] as? String == "peer_registered_unverified"
                 && evidenceBridges?["firefox"]?["in_memory_registration_evidence"] as? String == "no_peer_registered"
-                && evidenceBridges?["safari"]?["in_memory_registration_evidence"] as? String == "unknown"
+                && evidenceBridges?["safari"]?["in_memory_registration_evidence"] as? String == "peer_registered_unverified"
                 && ["chrome", "firefox", "safari"].allSatisfy {
                     evidenceBridges?[$0]?["extension_connection_status"] as? String == "unknown"
                 })
@@ -90,11 +90,40 @@ struct CapabilityDiagnosticsTests {
 
         let ownerEvidence = BrowserBridgeRegistrationEvidence.fromOwnerSnapshot(
             ownerAvailable: true, setupSucceeded: true, snapshotLockAcquired: true,
-            chromePeerRegistered: true, firefoxPeerRegistered: false)
-        check("owner snapshot reports registration without claiming liveness",
+            chromePeerRegistered: true, firefoxPeerRegistered: false,
+            safariSnapshotLockAcquired: true, safariSetupAvailable: true, safariPollerCount: 2)
+        check("owner snapshot reports Safari pollers without claiming liveness",
               ownerEvidence["chrome"]?.rawValue == "peer_registered_unverified"
                 && ownerEvidence["firefox"]?.rawValue == "no_peer_registered"
-                && ownerEvidence["safari"]?.rawValue == "unknown")
+                && ownerEvidence["safari"]?.rawValue == "peer_registered_unverified")
+        let noSafariPollerEvidence = BrowserBridgeRegistrationEvidence.fromOwnerSnapshot(
+            ownerAvailable: true, setupSucceeded: true, snapshotLockAcquired: true,
+            chromePeerRegistered: true, firefoxPeerRegistered: false,
+            safariSnapshotLockAcquired: true, safariSetupAvailable: true, safariPollerCount: 0)
+        check("zero Safari poller count is reported only from an available snapshot",
+              noSafariPollerEvidence["chrome"]?.rawValue == "peer_registered_unverified"
+                && noSafariPollerEvidence["firefox"]?.rawValue == "no_peer_registered"
+                && noSafariPollerEvidence["safari"]?.rawValue == "no_peer_registered")
+        let unavailableSafariSnapshots = [
+            BrowserBridgeRegistrationEvidence.fromOwnerSnapshot(
+                ownerAvailable: true, setupSucceeded: true, snapshotLockAcquired: true,
+                chromePeerRegistered: true, firefoxPeerRegistered: false,
+                safariSnapshotLockAcquired: false, safariSetupAvailable: true, safariPollerCount: 0),
+            BrowserBridgeRegistrationEvidence.fromOwnerSnapshot(
+                ownerAvailable: true, setupSucceeded: true, snapshotLockAcquired: true,
+                chromePeerRegistered: true, firefoxPeerRegistered: false,
+                safariSnapshotLockAcquired: true, safariSetupAvailable: false, safariPollerCount: 1),
+            BrowserBridgeRegistrationEvidence.fromOwnerSnapshot(
+                ownerAvailable: true, setupSucceeded: true, snapshotLockAcquired: true,
+                chromePeerRegistered: true, firefoxPeerRegistered: false,
+                safariSnapshotLockAcquired: true, safariSetupAvailable: true, safariPollerCount: -1)
+        ]
+        check("Safari snapshot contention or setup inconsistency leaves other bridge evidence intact",
+              unavailableSafariSnapshots.allSatisfy { snapshot in
+                  snapshot["chrome"]?.rawValue == "peer_registered_unverified"
+                    && snapshot["firefox"]?.rawValue == "no_peer_registered"
+                    && snapshot["safari"]?.rawValue == "unknown"
+              })
         let unavailableSnapshots = [
             BrowserBridgeRegistrationEvidence.fromOwnerSnapshot(
                 ownerAvailable: false, setupSucceeded: true, snapshotLockAcquired: true,

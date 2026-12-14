@@ -100,6 +100,10 @@ private final class BrowserBridge {
     private var safariRequests: [SafariBrowserRequest] = []
     private var safariPending: [String: SafariBrowserRequest] = [:]
     private var safariPollers = 0
+    // NSCondition has no try-lock API in Swift; this short-held mirror lock protects the
+    // poller count snapshot so diagnostics never wait for the Safari request condition.
+    private let safariPollerSnapshotLock = NSLock()
+    private var safariPollerCountSnapshot = 0
     private var safariPollerGraceDeadline: Date?
 
     init() {
@@ -112,7 +116,7 @@ private final class BrowserBridge {
         }
     }
 
-    /// Reports only this process's in-memory handshake registry. It never probes a socket or contacts an extension.
+    /// Reports only this process's in-memory handshake/poller state. It never probes a socket or contacts an extension.
     func diagnosticRegistrationEvidence() -> [String: BrowserBridgeRegistrationEvidence] {
         // Handshake completion sends while holding this lock. Diagnostics must not wait behind that I/O.
         guard lock.try() else {
@@ -120,11 +124,55 @@ private final class BrowserBridge {
                 ownerAvailable: false, setupSucceeded: false, snapshotLockAcquired: false,
                 chromePeerRegistered: false, firefoxPeerRegistered: false)
         }
-        defer { lock.unlock() }
-        // Safari's poll count is protected by a separate condition lock, so no safe nonblocking snapshot is used.
+        let ownerAvailable = !proxyOwnerActive
+        let setupSucceeded = startupError == nil
+        let chromePeerRegistered = peers["chrome"] != nil
+        let firefoxPeerRegistered = peers["firefox"] != nil
+        lock.unlock()
+
+        guard ownerAvailable, setupSucceeded else {
+            return BrowserBridgeRegistrationEvidence.fromOwnerSnapshot(
+                ownerAvailable: ownerAvailable, setupSucceeded: setupSucceeded, snapshotLockAcquired: true,
+                chromePeerRegistered: chromePeerRegistered, firefoxPeerRegistered: firefoxPeerRegistered)
+        }
+
+        // Do not contend with Safari setup or its condition. A setup failure makes only Safari
+        // evidence unknown; Chrome/Firefox results above remain useful.
+        let safariSetupLockAcquired = safariSetupLock.try()
+        var safariSetupAvailable = false
+        if safariSetupLockAcquired {
+            safariSetupAvailable = !safariSetupAttempted || safariSetupError == nil
+            safariSetupLock.unlock()
+        }
+
+        let safariSnapshotLockAcquired = safariPollerSnapshotLock.try()
+        var safariPollerCount: Int?
+        if safariSnapshotLockAcquired {
+            safariPollerCount = safariPollerCountSnapshot
+            safariPollerSnapshotLock.unlock()
+        }
         return BrowserBridgeRegistrationEvidence.fromOwnerSnapshot(
-            ownerAvailable: !proxyOwnerActive, setupSucceeded: startupError == nil, snapshotLockAcquired: true,
-            chromePeerRegistered: peers["chrome"] != nil, firefoxPeerRegistered: peers["firefox"] != nil)
+            ownerAvailable: ownerAvailable, setupSucceeded: setupSucceeded, snapshotLockAcquired: true,
+            chromePeerRegistered: chromePeerRegistered, firefoxPeerRegistered: firefoxPeerRegistered,
+            safariSnapshotLockAcquired: safariSnapshotLockAcquired,
+            safariSetupAvailable: safariSetupAvailable,
+            safariPollerCount: safariPollerCount)
+    }
+
+    /// Count and mirror change atomically under the short-held snapshot lock.
+    private func incrementSafariPollerCountLocked() {
+        safariPollerSnapshotLock.lock()
+        safariPollers += 1
+        safariPollerCountSnapshot = safariPollers
+        safariPollerSnapshotLock.unlock()
+    }
+
+    /// Count and mirror change atomically under the short-held snapshot lock.
+    private func decrementSafariPollerCountLocked() {
+        safariPollerSnapshotLock.lock()
+        safariPollers -= 1
+        safariPollerCountSnapshot = safariPollers
+        safariPollerSnapshotLock.unlock()
     }
 
     private func hasSafariAppGroupEntitlement() -> Bool {
@@ -350,12 +398,12 @@ private final class BrowserBridge {
             switch message["type"] as? String {
             case "poll":
                 safariQueue.lock()
-                safariPollers += 1
+                incrementSafariPollerCountLocked()
                 safariQueue.broadcast()
                 let deadline = Date().addingTimeInterval(25)
                 while safariRequests.isEmpty && safariQueue.wait(until: deadline) {}
                 let request = safariRequests.isEmpty ? nil : safariRequests.removeFirst()
-                safariPollers -= 1
+                decrementSafariPollerCountLocked()
                 safariQueue.unlock()
                 if let request {
                     try BrowserNativeWire.send(["type": "request", "request_id": request.id,
