@@ -105,6 +105,8 @@
 
 **本機排隊後撤銷 grant component integration test（0.108.1/build 134；2026-12-15）：**新增離線合成 runner，使用正式 `SharedLock`、`AppAccessPolicyStore` 和 `AppAccessPolicyEnforcement`：在持鎖期間讓請求確認自己被排隊，原子撤銷目標 bundle 的 backgroundInput grant，釋放後由排隊請求取得鎖，再載入更新後 policy；拒絕結果的 dispatch count 為 0，未撤銷的控制 App grant 則准許一次 dispatch。已核對 `MacControl.callTool` 先取得共享 input lock 並檢查 handoff，再進入工具 handler；per-app policy 由 handler 讀取。此測試是鎖/store/enforcement 的 component integration contract，並未連接或呼叫真實 MCP tool handler，也未驗證 GUI/live revoke-after-queue；實際 handler 與裝置驗收仍待執行。
 
+**本機 `mac_computer_use` in-flight grant checkpoint（0.108.5/build 138；2026-12-15）：**`computerUseValidate` 在一般 native event group 前重新載入目前 grant；SkyLight click 在每一組不可拆開的 down/up pair 前使用同一 gate。若檢查發現撤銷，停止下一群；held input wait 中的拒絕沿用既有 best-effort release。已送出任何事件後仍由原有 unknown-outcome 路徑失效 token 並拒絕重試；群組前拒絕則保持零 dispatch。離線 grouped test 使用正式 shared lock、policy store/enforcement，在第一群後撤銷目標 grant，驗證下一群前拒絕、控制 App 的三群仍可通過。該測試是 component contract，沒有執行 MCP handler 或 CGEvent；policy read 到 OS post 的時間窗、其他 AUTH-01 tool route 和 live GUI/receiver acceptance 仍未驗證。
+
 ### 7．多工作階段與可見操作提示
 
 先讓同一 MCP 連線能分別保留不同視窗的觀察，再讓不同連線在確定互不影響的目標程序上並行背景操作。現有跨程序輸入鎖仍用於全域鍵鼠、前景切換、顯示器配置與簾幕。共享同一個 App 鍵盤焦點的視窗以程序為單位排隊。新舊 Helper 同時執行時，使用雙方都能遵守的鎖定方式。[既有跨程序鎖](../Sources/MacControl/SharedLock.swift) · [Codex 背景並行操作](https://openai.com/index/codex-for-almost-everything/)
