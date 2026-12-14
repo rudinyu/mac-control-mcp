@@ -272,7 +272,7 @@
 
 ### BROWSER-03：Chrome／Firefox 本機合成下載；Safari 邊界
 
-- **狀態：READY（Chrome／Firefox）；Safari 下載追蹤為 NOT IMPLEMENTED；本次結果：NOT RUN。**
+- **狀態：部分完成（Chrome／Firefox 離線下載合約 PASS，`tests/test_browser_extension.py` 20/20；實際瀏覽器／receiver hash 尚未驗收；Safari 下載追蹤為 KNOWN ISSUE）；live 結果：NOT RUN。**
 - **環境與前置條件：**隔離 browser profile；local server 提供固定小檔和完整接收端雜湊；Chrome／Firefox 的 `downloads` 權限已由使用者事先授予。
 - **操作步驟：**在已授權 local origin 呼叫一次 download，使用唯讀 status 輪詢到 completed，再由本機 fixture 核對內容 hash。另用 Safari 驗證工具明確拒絕／標 unsupported，不嘗試替代 API。
 - **通過／失敗判準：**Chrome／Firefox 完成狀態與 receiver hash 相符、byte count 正確、同名既有 synthetic file 保留。Safari 不支援狀態正確回報且無 download dispatch。
