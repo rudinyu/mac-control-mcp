@@ -55,6 +55,8 @@
 
 參考 Peekaboo 的 Space 清單，為指定視窗補上可讀到的顯示器、Space 歸屬和目前可見性。用兩個顯示器、兩個 Space 驗證只查位置時桌面不切換。macOS 無法提供歸屬時回報未知，另由實際擷取結果判定能否操作。[Peekaboo 的 Space 操作](https://github.com/openclaw/Peekaboo/blob/v4.9.11/docs/commands/space.md)
 
+**本機 live acceptance runner（2026-12-14）：**[`tests/test_chromium_window_occlusion_keep_alive.py`](../tests/test_chromium_window_occlusion_keep_alive.py) 已提供明確 opt-in 的同 Space Chrome 案例。它使用隔離 profile 與 localhost 標記頁，先擷取可見視窗，再以通過 WindowServer 幾何驗證的合成不透明視窗覆蓋，確認頁面更新後的新標記仍出現在新截圖；測試也核對前景程序、硬體游標、視窗身分及清理。此 runner 不測其他 Space、Electron、LINE 或 WeChat；本次沒有執行 GUI acceptance。若本機 server 子程序無法證明登入桌面安全，runner 會在輸入前停止或 skip。
+
 ### 4．實驗性虛擬顯示器與視窗復原
 
 增加本機可選的「移到代理顯示器／復原」操作，預設關閉。使用者啟用後，可把指定視窗移到獨立顯示器，重新取得完整截圖，結束時移回。介面要讓使用者知道該視窗會暫時離開原桌面。上游做法需要可讀寫的頂層 AX 視窗位置。內部控制項缺少 AX 時仍值得測，連頂層 AX 視窗也取不到時則回報不可用。[上游選用條件](https://github.com/iFurySt/open-computer-use/blob/v1.1.7/skills/open-computer-use/references/usage.md#L244-L263) · [上游搬移與復原實作](https://github.com/iFurySt/open-computer-use/blob/v1.1.7/packages/OpenComputerUseKit/Sources/OpenComputerUseKit/AgentDisplay.swift#L124-L142)
