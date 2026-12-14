@@ -213,6 +213,9 @@ MACCONTROL_RUN_OCCLUSION_CRASH_RECOVERY= python3 -B "$project_dir/tests/test_occ
 MACCONTROL_RUN_REGION_WAIT_GUI= MACCONTROL_REGION_WAIT_USER_IDLE= python3 -B "$project_dir/tests/test_region_wait_gui.py"
 python3 -B "$project_dir/tests/test_background_input_fixture.py" --focus-visual-contract
 python3 -B "$project_dir/tests/test_computer_client.py"
+# Adapter live GUI acceptance is opt-in; this deterministic default path checks syntax and skips before launch.
+MACCONTROL_RUN_ADAPTER_GUI= MACCONTROL_ADAPTER_GUI_USER_IDLE= \
+  python3 -B "$project_dir/tests/test_computer_client_gui.py"
 # AX text-selection contracts are hermetic; explicitly keep the live GUI fixture disabled in CI.
 MACCONTROL_RUN_AX_TEXT_SELECTION_GUI= MACCONTROL_AX_TEXT_SELECTION_USER_IDLE= \
   python3 -B "$project_dir/tests/test_ax_text_selection_gui.py"
