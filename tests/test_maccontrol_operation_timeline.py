@@ -6,7 +6,10 @@ import ast
 import asyncio
 import inspect
 import json
+import os
+import stat
 import sys
+import tempfile
 import unittest
 from collections.abc import Iterator, Mapping
 from pathlib import Path
@@ -24,6 +27,10 @@ from clients.maccontrol_operation_timeline import (
     SCHEMA,
     SCHEMA_VERSION,
     TimelineEvent,
+)
+from clients.maccontrol_operation_timeline_io import (
+    OperationTimelineExportError,
+    export_operation_timeline_json,
 )
 from clients.maccontrol_timeline_transport import (
     NATIVE_MCP_TOOL_ALLOWLIST,
@@ -68,6 +75,122 @@ class _ActionLookupCancelledMapping(Mapping[str, object]):
 
 
 class OperationTimelineTests(unittest.TestCase):
+    def test_file_export_writes_sanitized_json_with_private_mode_only_when_called(self) -> None:
+        timeline = OperationTimeline()
+        timeline.record_browser_call(
+            call_kind="action",
+            step_kind="action",
+            action="fill_text",
+            duration_ms=12,
+            state="transport_returned",
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "timeline.json"
+            exported = export_operation_timeline_json(timeline, target)
+
+            self.assertEqual(exported, target)
+            self.assertEqual(target.read_bytes(), timeline.to_json().encode("utf-8"))
+            self.assertEqual(stat.S_IMODE(os.stat(target, follow_symlinks=False).st_mode), 0o600)
+            self.assertEqual([item.name for item in Path(directory).iterdir()], [target.name])
+
+    def test_file_export_refuses_existing_files_and_symlink_targets(self) -> None:
+        timeline = OperationTimeline()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            existing = root / "existing.json"
+            existing.write_bytes(b"KEEP_EXISTING_FILE")
+            with self.assertRaises(FileExistsError):
+                export_operation_timeline_json(timeline, existing)
+            self.assertEqual(existing.read_bytes(), b"KEEP_EXISTING_FILE")
+
+            referent = root / "referent.json"
+            referent.write_bytes(b"KEEP_SYMLINK_REFERENT")
+            symlink_target = root / "linked.json"
+            symlink_target.symlink_to(referent)
+            with self.assertRaises(FileExistsError):
+                export_operation_timeline_json(timeline, symlink_target)
+            self.assertTrue(symlink_target.is_symlink())
+            self.assertEqual(referent.read_bytes(), b"KEEP_SYMLINK_REFERENT")
+            self.assertEqual({item.name for item in root.iterdir()}, {
+                "existing.json", "referent.json", "linked.json",
+            })
+
+    def test_file_export_enforces_the_json_byte_limit_before_creating_files(self) -> None:
+        timeline = OperationTimeline()
+        serialized_size = len(timeline.to_json().encode("utf-8"))
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "too-large.json"
+            with patch("clients.maccontrol_operation_timeline_io.MAX_JSON_BYTES", serialized_size - 1):
+                with self.assertRaisesRegex(ValueError, "JSON byte limit"):
+                    export_operation_timeline_json(timeline, target)
+            self.assertFalse(target.exists())
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_file_export_removes_partial_file_after_write_failure(self) -> None:
+        timeline = OperationTimeline()
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "failed.json"
+            real_write = os.write
+            writes = 0
+
+            def fail_after_partial(descriptor: int, payload: bytes | memoryview) -> int:
+                nonlocal writes
+                writes += 1
+                if writes == 1:
+                    return real_write(descriptor, payload[:3])
+                raise OSError("synthetic disk-full failure")
+
+            with patch("clients.maccontrol_operation_timeline_io.os.write", side_effect=fail_after_partial):
+                with self.assertRaises(OSError):
+                    export_operation_timeline_json(timeline, target)
+            self.assertFalse(target.exists())
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_file_export_fails_closed_if_partial_is_replaced_by_symlink_during_publish(self) -> None:
+        timeline = OperationTimeline()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / "raced.json"
+
+            def race_publish(source: str, destination: str, *, src_dir_fd: int,
+                             dst_dir_fd: int, follow_symlinks: bool) -> None:
+                os.unlink(source, dir_fd=src_dir_fd)
+                os.symlink("outside-sentinel", source, dir_fd=src_dir_fd)
+                os.symlink("outside-sentinel", destination, dir_fd=dst_dir_fd)
+
+            with patch("clients.maccontrol_operation_timeline_io.os.link", side_effect=race_publish):
+                with self.assertRaisesRegex(
+                    OperationTimelineExportError, "refusing to report export success"
+                ) as caught:
+                    export_operation_timeline_json(timeline, target)
+
+            self.assertTrue(target.is_symlink())
+            self.assertIn(str(target), str(caught.exception))
+            self.assertIn("partial path", str(caught.exception))
+            partial_files = [item for item in root.iterdir() if item.name.endswith(".partial")]
+            self.assertEqual(len(partial_files), 1)
+            self.assertTrue(partial_files[0].is_symlink())
+
+    def test_file_export_reports_when_partial_cleanup_is_not_safe_or_possible(self) -> None:
+        timeline = OperationTimeline()
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "failed-cleanup.json"
+            with patch(
+                "clients.maccontrol_operation_timeline_io.os.write",
+                side_effect=OSError("synthetic disk-full failure"),
+            ), patch(
+                "clients.maccontrol_operation_timeline_io.os.unlink",
+                side_effect=PermissionError("synthetic cleanup failure"),
+            ):
+                with self.assertRaisesRegex(OperationTimelineExportError, "could not safely remove") as caught:
+                    export_operation_timeline_json(timeline, target)
+
+            partial_files = [item for item in Path(directory).iterdir() if item.name.endswith(".partial")]
+            self.assertFalse(target.exists())
+            self.assertEqual(len(partial_files), 1)
+            self.assertIn(str(partial_files[0]), str(caught.exception))
+
     def test_to_html_renders_ordered_visual_rows_without_changing_json_or_replay(self) -> None:
         timeline = OperationTimeline()
         timeline.record_browser_call(
