@@ -531,6 +531,12 @@ private struct CaptureSize {
     var ocrMarkerRects: [CGRect] = []
 }
 
+private struct VisualMouseAuthorizationEntry {
+    let screenshotID: String
+    let windowID: CGWindowID
+    let targetIdentity: AppAccessPolicyAXProcessIdentity?
+}
+
 private struct ScreenshotCapture {
     let screenshotID: String
     let image: NSBitmapImageRep
@@ -6514,6 +6520,28 @@ private final class MacControlServer: MCPServer {
                                   policyTool: policyTool)
     }
 
+    private func visualMouseAuthorizationEntry(target: NSRunningApplication,
+                                               window: ScreenshotWindowTarget) -> VisualMouseAuthorizationEntry? {
+        guard let capture = lastCapture,
+              case .window(let capturedWindow, _) = capture.coordinates,
+              capturedWindow.pid == window.pid,
+              capturedWindow.windowID == window.windowID,
+              capturedWindow.processStart.tv_sec == window.processStart.tv_sec,
+              capturedWindow.processStart.tv_usec == window.processStart.tv_usec else { return nil }
+
+        let identity = target.bundleIdentifier.flatMap { bundleIdentifier -> AppAccessPolicyAXProcessIdentity? in
+            guard AppAccessPolicy.isValidBundleIdentifier(bundleIdentifier) else { return nil }
+            return AppAccessPolicyAXProcessIdentity(
+                pid: Int32(target.processIdentifier),
+                processStartSeconds: Int64(window.processStart.tv_sec),
+                processStartMicroseconds: window.processStart.tv_usec,
+                bundleIdentifier: bundleIdentifier)
+        }
+        return VisualMouseAuthorizationEntry(screenshotID: capture.screenshotID,
+                                             windowID: window.windowID,
+                                             targetIdentity: identity)
+    }
+
     private func skyLightInputTarget(_ args: [String: Any], requireKeyboardRoute: Bool,
                                      policyTool: String) throws ->
         (target: NSRunningApplication, window: ScreenshotWindowTarget, capture: CaptureSize,
@@ -8003,7 +8031,8 @@ private final class MacControlServer: MCPServer {
 
     private func backgroundVisualMouse(_ args: [String: Any], action: String,
                                        target: NSRunningApplication,
-                                       window: ScreenshotWindowTarget) throws -> [String: Any] {
+                                       window: ScreenshotWindowTarget,
+                                       authorizationEntry: VisualMouseAuthorizationEntry?) throws -> [String: Any] {
         guard let capture = lastCapture else {
             throw ToolFailure("The screenshot baseline expired before mouse input; no event was sent.", .staleScreenshot)
         }
@@ -8036,6 +8065,10 @@ private final class MacControlServer: MCPServer {
         guard let before = focusedApp(), !before.isTerminated,
               before.processIdentifier != target.processIdentifier else {
             throw ToolFailure("The foreground app is unknown or is the named target, so background mouse routing cannot be confirmed; no event was sent and the screenshot_id remains available. Retry only while another app is known to be in front.", .focusLost)
+        }
+        if action == "click" {
+            _ = try recheckVisualMouseClickPolicy(args, target: target, window: window,
+                                                  entry: authorizationEntry)
         }
         // The UI may change without moving the window. Never reuse these coordinates after any mouse event.
         lastCapture = nil
@@ -8222,17 +8255,23 @@ private final class MacControlServer: MCPServer {
         if method == "mouse" {
             guard background else { throw ToolFailure("method=mouse is only available with background:true.") }
             let (visualTarget, window) = try visualInputWindow(args, policyTool: "mac_mouse")
-            return try backgroundVisualMouse(args, action: action, target: visualTarget, window: window)
+            let authorizationEntry = action == "click"
+                ? visualMouseAuthorizationEntry(target: visualTarget, window: window) : nil
+            return try backgroundVisualMouse(args, action: action, target: visualTarget, window: window,
+                                             authorizationEntry: authorizationEntry)
         }
         if background {
             let (visualTarget, window) = try backgroundInputWindow(
                 args, requireScreenshotID: false, policyTool: "mac_mouse")
+            let authorizationEntry = action == "click"
+                ? visualMouseAuthorizationEntry(target: visualTarget, window: window) : nil
             do {
                 return try backgroundMouse(args, action: action, target: visualTarget)
             } catch is AXMouseUnavailable {
                 // AXPress is attempted only after all identity, window, redaction, and lock checks. Only an
                 // explicit no-target result or AX error that proves no action ran reaches this fallback.
-                return try backgroundVisualMouse(args, action: action, target: visualTarget, window: window)
+                return try backgroundVisualMouse(args, action: action, target: visualTarget, window: window,
+                                                 authorizationEntry: authorizationEntry)
             }
         }
         let capture = lastCapture
@@ -9785,6 +9824,71 @@ private final class MacControlServer: MCPServer {
             throw deny()
         }
         try cancellation.check()
+    }
+
+    /// Rechecks the exact screenshot-bound background click route before consuming its token.
+    /// Managed refusal leaves the token available; once authorized, the caller posts the full
+    /// move/down/up group without interruption. Legacy retains the established path.
+    private func recheckVisualMouseClickPolicy(_ args: [String: Any],
+                                               target: NSRunningApplication,
+                                               window: ScreenshotWindowTarget,
+                                               entry: VisualMouseAuthorizationEntry?) throws -> Bool {
+        let policyState = AppAccessPolicyStore.load()
+        if case .legacy = policyState { return false }
+
+        func deny() -> ToolFailure {
+            ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+        }
+        func staleScreenshot() -> ToolFailure {
+            ToolFailure("The exact screenshot authorization changed before the mouse click; capture the target window again.",
+                        .staleScreenshot)
+        }
+
+        if let rawScreenshotID = args["screenshot_id"] {
+            guard let screenshotID = rawScreenshotID as? String,
+                  screenshotID == entry?.screenshotID else { throw staleScreenshot() }
+        }
+        guard let entry,
+              let expectedIdentity = entry.targetIdentity,
+              let capture = lastCapture,
+              capture.screenshotID == entry.screenshotID,
+              case .window(let capturedWindow, let topology) = capture.coordinates,
+              entry.windowID == window.windowID,
+              capturedWindow.windowID == entry.windowID,
+              capturedWindow.pid == window.pid,
+              capturedWindow.processStart.tv_sec == window.processStart.tv_sec,
+              capturedWindow.processStart.tv_usec == window.processStart.tv_usec,
+              screenshotFramesMatch(capturedWindow.frame, window.frame),
+              expectedIdentity.pid == Int32(window.pid),
+              expectedIdentity.processStartSeconds == Int64(window.processStart.tv_sec),
+              expectedIdentity.processStartMicroseconds == window.processStart.tv_usec,
+              target.processIdentifier == window.pid else {
+            throw staleScreenshot()
+        }
+
+        guard let operations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+            tool: "mac_mouse", background: true, consumesScreenshotBaseline: true),
+              operations == [.observation, .backgroundInput],
+              let currentTarget = try nativeInputTarget(
+                args, tool: "mac_mouse", background: true, consumesScreenshotBaseline: true,
+                policyState: policyState, capturedWindow: window),
+              currentTarget.processIdentifier == target.processIdentifier,
+              appAccessPolicyIdentity(currentTarget)?.identity == expectedIdentity,
+              appAccessPolicyIdentity(target)?.identity == expectedIdentity else {
+            throw deny()
+        }
+
+        _ = try validateBackgroundWindow(window, topology: topology)
+
+        let latestPolicy = AppAccessPolicyStore.load()
+        if case .legacy = latestPolicy { return false }
+        guard AppAccessPolicyEnforcement.allows(
+            latestPolicy, bundleIdentifier: expectedIdentity.bundleIdentifier,
+            operations: operations) else {
+            throw deny()
+        }
+        try cancellation.check()
+        return true
     }
 
     /// Rechecks the exact visual screenshot and its observation/backgroundInput grants before a
