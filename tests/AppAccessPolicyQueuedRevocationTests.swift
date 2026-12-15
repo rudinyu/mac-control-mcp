@@ -311,11 +311,13 @@ private enum AppAccessPolicyQueuedRevocationTests {
         let completedPairs: Int
         let refusedBeforePair: Int?
         let tokenConsumptionCount: Int
+        let tokenConsumptionFailed: Bool
         let keyDownEvents: Int
         let keyUpEvents: Int
 
         var dispatchCount: Int { keyDownEvents + keyUpEvents }
         var outcomeUnknownAfterPartialInput: Bool { refusedBeforePair != nil && completedPairs > 0 }
+        var outcomeUnknownAfterInput: Bool { tokenConsumptionFailed || outcomeUnknownAfterPartialInput }
     }
 
     private struct SkyLightMouseMutationResult {
@@ -3689,16 +3691,47 @@ private enum AppAccessPolicyQueuedRevocationTests {
         let windowedScreenshotID = "synthetic-windowed-skylight-capture"
         let windowedWindowID = 88
         let windowedForegroundPID = skyLightForegroundIdentity.pid
-        for (tool, operations) in [("mac_key", windowedSkyKeyOperations),
-                                   ("mac_type_text", windowedSkyTypeTextOperations)] {
+        let windowedKeyboardTools = [("mac_key", windowedSkyKeyOperations),
+                                     ("mac_type_text", windowedSkyTypeTextOperations)]
+
+        func runWindowedSkyLightCase(
+            tool: String, operations: [AppAccessPolicyOperation],
+            entryPolicyState: AppAccessPolicyStoreState,
+            pairCount: Int = 1,
+            currentScreenshotID: String? = nil,
+            currentWindowID: Int? = nil,
+            screenshotTokenConsumptionSucceeds: Bool = true,
+            beforeLatestPolicyRead: (Int) throws -> Void = { _ in },
+            afterCompletingPair: (Int) throws -> Void = { _ in }
+        ) throws -> WindowedSkyLightKeyboardMutationResult {
+            try runWindowedSkyLightKeyboardMutation(
+                tool: tool, bundleIdentifier: targetBundleID, operations: operations,
+                entryPolicyState: entryPolicyState,
+                expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+                currentWindowIdentity: axRefIdentity,
+                expectedScreenshotID: windowedScreenshotID,
+                currentScreenshotID: currentScreenshotID ?? windowedScreenshotID,
+                expectedWindowID: windowedWindowID,
+                currentWindowID: currentWindowID ?? windowedWindowID,
+                expectedForegroundPID: windowedForegroundPID,
+                currentForegroundPID: windowedForegroundPID,
+                responderRouteMatches: true, pairCount: pairCount, at: root,
+                screenshotTokenConsumptionSucceeds: screenshotTokenConsumptionSucceeds,
+                beforeLatestPolicyRead: beforeLatestPolicyRead,
+                afterCompletingPair: afterCompletingPair)
+        }
+
+        for (tool, operations) in windowedKeyboardTools {
             try AppAccessPolicyStore.save(initialPolicy, at: root)
+            let managedWindowedEntryState = AppAccessPolicyStore.load(at: root)
             check("windowed \(tool) synthetic entry grant is allowed",
                   AppAccessPolicyEnforcement.allows(
-                    AppAccessPolicyStore.load(at: root), bundleIdentifier: targetBundleID,
+                    managedWindowedEntryState, bundleIdentifier: targetBundleID,
                     operations: operations))
             try AppAccessPolicyStore.save(revokedPolicy, at: root)
             let revokedBeforeFirstWindowedPair = try runWindowedSkyLightKeyboardMutation(
                 tool: tool, bundleIdentifier: targetBundleID, operations: operations,
+                entryPolicyState: managedWindowedEntryState,
                 expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
                 currentWindowIdentity: axRefIdentity,
                 expectedScreenshotID: windowedScreenshotID, currentScreenshotID: windowedScreenshotID,
@@ -3716,8 +3749,10 @@ private enum AppAccessPolicyQueuedRevocationTests {
         }
 
         try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let managedWindowedTextEntryState = AppAccessPolicyStore.load(at: root)
         let revokedBetweenWindowedPairs = try runWindowedSkyLightKeyboardMutation(
             tool: "mac_type_text", bundleIdentifier: targetBundleID, operations: windowedSkyTypeTextOperations,
+            entryPolicyState: managedWindowedTextEntryState,
             expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
             currentWindowIdentity: axRefIdentity,
             expectedScreenshotID: windowedScreenshotID, currentScreenshotID: windowedScreenshotID,
@@ -3725,10 +3760,10 @@ private enum AppAccessPolicyQueuedRevocationTests {
             expectedForegroundPID: windowedForegroundPID, currentForegroundPID: windowedForegroundPID,
             responderRouteMatches: true, pairCount: 3, at: root,
             afterCompletingPair: { completedPair in
-                if completedPair == 1 { try AppAccessPolicyStore.save(revokedPolicy, at: root) }
+                if completedPair == 1 { try removeManagedPolicy(at: root) }
             })
-        check("windowed SkyLight revoke between pairs blocks next down and finishes previous key-up",
-              revokedBetweenWindowedPairs.policyReadCount == 2 &&
+        check("managed windowed SkyLight downgrade between text pairs blocks next down and finishes previous key-up",
+              revokedBetweenWindowedPairs.policyReadCount == 3 &&
                 revokedBetweenWindowedPairs.refusedBeforePair == 2 &&
                 revokedBetweenWindowedPairs.completedPairs == 1 &&
                 revokedBetweenWindowedPairs.keyDownEvents == 1 &&
@@ -3824,6 +3859,7 @@ private enum AppAccessPolicyQueuedRevocationTests {
         try markPolicyUnavailable(at: root)
         let unavailableWindowedKeyboard = try runWindowedSkyLightKeyboardMutation(
             tool: "mac_key", bundleIdentifier: targetBundleID, operations: windowedSkyKeyOperations,
+            entryPolicyState: .managed(initialPolicy),
             expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
             currentWindowIdentity: axRefIdentity,
             expectedScreenshotID: windowedScreenshotID, currentScreenshotID: windowedScreenshotID,
@@ -3838,8 +3874,10 @@ private enum AppAccessPolicyQueuedRevocationTests {
                 unavailableWindowedKeyboard.dispatchCount == 0)
 
         try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let allowedWindowedEntryState = AppAccessPolicyStore.load(at: root)
         let allowedWindowedPairs = try runWindowedSkyLightKeyboardMutation(
             tool: "mac_type_text", bundleIdentifier: targetBundleID, operations: windowedSkyTypeTextOperations,
+            entryPolicyState: allowedWindowedEntryState,
             expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
             currentWindowIdentity: axRefIdentity,
             expectedScreenshotID: windowedScreenshotID, currentScreenshotID: windowedScreenshotID,
@@ -3848,7 +3886,7 @@ private enum AppAccessPolicyQueuedRevocationTests {
             responderRouteMatches: true, pairCount: 3, at: root,
             afterCompletingPair: { _ in })
         check("authorized windowed SkyLight route completes multiple pairs and consumes token once",
-              allowedWindowedPairs.policyReadCount == 3 &&
+              allowedWindowedPairs.policyReadCount == 6 &&
                 allowedWindowedPairs.screenshotTokenMatchedBeforeFirstPair &&
                 allowedWindowedPairs.targetIdentityMatches &&
                 allowedWindowedPairs.screenshotWindowIdentityMatches &&
@@ -3858,6 +3896,166 @@ private enum AppAccessPolicyQueuedRevocationTests {
                 allowedWindowedPairs.keyDownEvents == 3 && allowedWindowedPairs.keyUpEvents == 3 &&
                 allowedWindowedPairs.dispatchCount == 6)
 
+        let allowedWindowedKeyPair = try runWindowedSkyLightCase(
+            tool: "mac_key", operations: windowedSkyKeyOperations,
+            entryPolicyState: allowedWindowedEntryState)
+        check("authorized windowed mac_key posts one complete pair then consumes its token",
+              allowedWindowedKeyPair.completedPairs == 1 &&
+                allowedWindowedKeyPair.tokenConsumptionCount == 1 &&
+                allowedWindowedKeyPair.keyDownEvents == 1 &&
+                allowedWindowedKeyPair.keyUpEvents == 1 &&
+                allowedWindowedKeyPair.dispatchCount == 2)
+
+        let failedWindowedKeyTokenConsumption = try runWindowedSkyLightCase(
+            tool: "mac_key", operations: windowedSkyKeyOperations,
+            entryPolicyState: allowedWindowedEntryState,
+            screenshotTokenConsumptionSucceeds: false)
+        check("windowed mac_key token-consume failure keeps key-up and reports posted outcome unknown",
+              failedWindowedKeyTokenConsumption.tokenConsumptionFailed &&
+                failedWindowedKeyTokenConsumption.outcomeUnknownAfterInput &&
+                failedWindowedKeyTokenConsumption.completedPairs == 1 &&
+                failedWindowedKeyTokenConsumption.tokenConsumptionCount == 0 &&
+                failedWindowedKeyTokenConsumption.keyDownEvents == 1 &&
+                failedWindowedKeyTokenConsumption.keyUpEvents == 1 &&
+                failedWindowedKeyTokenConsumption.dispatchCount == 2)
+
+        for (tool, operations) in windowedKeyboardTools {
+            try AppAccessPolicyStore.save(initialPolicy, at: root)
+            let managedEntryState = AppAccessPolicyStore.load(at: root)
+            try removeManagedPolicy(at: root)
+            let downgradedInCurrentRead = try runWindowedSkyLightCase(
+                tool: tool, operations: operations, entryPolicyState: managedEntryState)
+            check("managed windowed \(tool) entry denies legacy in the current read before down and preserves token",
+                  downgradedInCurrentRead.policyReadCount == 1 &&
+                    downgradedInCurrentRead.screenshotTokenMatchedBeforeFirstPair &&
+                    !downgradedInCurrentRead.policyAllowsMutation &&
+                    downgradedInCurrentRead.completedPairs == 0 &&
+                    downgradedInCurrentRead.tokenConsumptionCount == 0 &&
+                    downgradedInCurrentRead.keyDownEvents == 0 &&
+                    downgradedInCurrentRead.keyUpEvents == 0)
+
+            try AppAccessPolicyStore.save(initialPolicy, at: root)
+            let managedLatestEntryState = AppAccessPolicyStore.load(at: root)
+            let downgradedInLatestRead = try runWindowedSkyLightCase(
+                tool: tool, operations: operations, entryPolicyState: managedLatestEntryState,
+                beforeLatestPolicyRead: { _ in try removeManagedPolicy(at: root) })
+            check("managed windowed \(tool) entry denies legacy in the latest read before down and preserves token",
+                  downgradedInLatestRead.policyReadCount == 2 &&
+                    downgradedInLatestRead.screenshotTokenMatchedBeforeFirstPair &&
+                    !downgradedInLatestRead.policyAllowsMutation &&
+                    downgradedInLatestRead.completedPairs == 0 &&
+                    downgradedInLatestRead.tokenConsumptionCount == 0 &&
+                    downgradedInLatestRead.dispatchCount == 0)
+        }
+
+        try removeManagedPolicy(at: root)
+        let legacyWindowedEntryState = AppAccessPolicyStore.load(at: root)
+        for (tool, operations) in windowedKeyboardTools {
+            let legacyPairs = try runWindowedSkyLightCase(
+                tool: tool, operations: operations, entryPolicyState: legacyWindowedEntryState,
+                pairCount: 2)
+            check("legacy windowed \(tool) entry retains legacy pairs and consumes its token once",
+                  legacyPairs.policyAllowsMutation && legacyPairs.completedPairs == 2 &&
+                    legacyPairs.tokenConsumptionCount == 1 && legacyPairs.keyDownEvents == 2 &&
+                    legacyPairs.keyUpEvents == 2 && legacyPairs.dispatchCount == 4)
+        }
+
+        for (tool, operations) in windowedKeyboardTools {
+            try removeManagedPolicy(at: root)
+            let legacyLatestManagedEntry = AppAccessPolicyStore.load(at: root)
+            let legacyToManagedInLatestRead = try runWindowedSkyLightCase(
+                tool: tool, operations: operations, entryPolicyState: legacyLatestManagedEntry,
+                pairCount: 2,
+                beforeLatestPolicyRead: { _ in try AppAccessPolicyStore.save(initialPolicy, at: root) })
+            check("legacy windowed \(tool) entry validates exact identity and route grant when latest policy becomes managed",
+                  legacyToManagedInLatestRead.policyReadCount == 4 &&
+                    legacyToManagedInLatestRead.policyAllowsMutation &&
+                    legacyToManagedInLatestRead.targetIdentityMatches &&
+                    legacyToManagedInLatestRead.screenshotWindowIdentityMatches &&
+                    legacyToManagedInLatestRead.windowIDMatches &&
+                    legacyToManagedInLatestRead.foregroundPIDMatches &&
+                    legacyToManagedInLatestRead.responderRouteMatches &&
+                    legacyToManagedInLatestRead.completedPairs == 2 &&
+                    legacyToManagedInLatestRead.tokenConsumptionCount == 1 &&
+                    legacyToManagedInLatestRead.dispatchCount == 4)
+        }
+
+        try removeManagedPolicy(at: root)
+        let legacyToManagedWindowedEntry = AppAccessPolicyStore.load(at: root)
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        for (tool, operations) in windowedKeyboardTools {
+            let legacyToManagedAllowed = try runWindowedSkyLightCase(
+                tool: tool, operations: operations, entryPolicyState: legacyToManagedWindowedEntry,
+                pairCount: 2)
+            check("legacy windowed \(tool) entry continues under exact managed route grant",
+                  legacyToManagedAllowed.policyAllowsMutation &&
+                    legacyToManagedAllowed.targetIdentityMatches &&
+                    legacyToManagedAllowed.screenshotWindowIdentityMatches &&
+                    legacyToManagedAllowed.windowIDMatches &&
+                    legacyToManagedAllowed.foregroundPIDMatches &&
+                    legacyToManagedAllowed.responderRouteMatches &&
+                    legacyToManagedAllowed.completedPairs == 2 &&
+                    legacyToManagedAllowed.tokenConsumptionCount == 1 &&
+                    legacyToManagedAllowed.dispatchCount == 4)
+        }
+
+        try removeManagedPolicy(at: root)
+        let legacyToRevokedWindowedEntry = AppAccessPolicyStore.load(at: root)
+        try AppAccessPolicyStore.save(revokedPolicy, at: root)
+        for (tool, operations) in windowedKeyboardTools {
+            let legacyToManagedRevoked = try runWindowedSkyLightCase(
+                tool: tool, operations: operations, entryPolicyState: legacyToRevokedWindowedEntry,
+                pairCount: 2)
+            check("legacy windowed \(tool) entry refuses a revoked managed route grant before down",
+                  !legacyToManagedRevoked.policyAllowsMutation &&
+                    legacyToManagedRevoked.completedPairs == 0 &&
+                    legacyToManagedRevoked.tokenConsumptionCount == 0 &&
+                    legacyToManagedRevoked.dispatchCount == 0)
+        }
+
+        try removeManagedPolicy(at: root)
+        let legacyToNoObservationWindowedEntry = AppAccessPolicyStore.load(at: root)
+        try AppAccessPolicyStore.save(revokedObservationPolicy, at: root)
+        for (tool, operations) in windowedKeyboardTools {
+            let legacyToNoObservation = try runWindowedSkyLightCase(
+                tool: tool, operations: operations, entryPolicyState: legacyToNoObservationWindowedEntry,
+                pairCount: 2)
+            check("legacy windowed \(tool) entry requires managed observation as well as backgroundInput",
+                  !legacyToNoObservation.policyAllowsMutation &&
+                    legacyToNoObservation.completedPairs == 0 &&
+                    legacyToNoObservation.tokenConsumptionCount == 0 &&
+                    legacyToNoObservation.dispatchCount == 0)
+        }
+
+        try removeManagedPolicy(at: root)
+        let legacyLatestGrantEntry = AppAccessPolicyStore.load(at: root)
+        for (tool, operations) in windowedKeyboardTools {
+            try AppAccessPolicyStore.save(initialPolicy, at: root)
+            let revokedInLatestRead = try runWindowedSkyLightCase(
+                tool: tool, operations: operations, entryPolicyState: legacyLatestGrantEntry,
+                beforeLatestPolicyRead: { _ in try AppAccessPolicyStore.save(revokedPolicy, at: root) })
+            check("legacy windowed \(tool) entry denies grant revoked before the latest read completes",
+                  revokedInLatestRead.policyReadCount == 2 &&
+                    !revokedInLatestRead.policyAllowsMutation &&
+                    revokedInLatestRead.completedPairs == 0 &&
+                    revokedInLatestRead.tokenConsumptionCount == 0 &&
+                    revokedInLatestRead.dispatchCount == 0)
+        }
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let managedWindowedUnavailableEntry = AppAccessPolicyStore.load(at: root)
+        try markPolicyUnavailable(at: root)
+        for (tool, operations) in windowedKeyboardTools {
+            let unavailableWindowedRoute = try runWindowedSkyLightCase(
+                tool: tool, operations: operations, entryPolicyState: managedWindowedUnavailableEntry)
+            check("managed windowed \(tool) entry refuses unavailable policy before down",
+                  !unavailableWindowedRoute.policyAllowsMutation &&
+                    unavailableWindowedRoute.completedPairs == 0 &&
+                    unavailableWindowedRoute.tokenConsumptionCount == 0 &&
+                    unavailableWindowedRoute.dispatchCount == 0)
+        }
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
         let allowedControlResult = try runQueuedMutation(
             bundleIdentifier: controlBundleID, operations: mutationOperations, at: root,
             whileRequestQueued: {})
@@ -5162,6 +5360,7 @@ private enum AppAccessPolicyQueuedRevocationTests {
 
     private static func runWindowedSkyLightKeyboardMutation(
         tool: String, bundleIdentifier: String, operations: [AppAccessPolicyOperation],
+        entryPolicyState: AppAccessPolicyStoreState = .legacy,
         expectedTargetIdentity: AppAccessPolicyAXProcessIdentity,
         currentTargetIdentity: AppAccessPolicyAXProcessIdentity,
         currentWindowIdentity: AppAccessPolicyAXProcessIdentity,
@@ -5169,6 +5368,8 @@ private enum AppAccessPolicyQueuedRevocationTests {
         expectedWindowID: Int, currentWindowID: Int,
         expectedForegroundPID: Int32, currentForegroundPID: Int32,
         responderRouteMatches: Bool, pairCount: Int, at root: URL,
+        screenshotTokenConsumptionSucceeds: Bool = true,
+        beforeLatestPolicyRead: (Int) throws -> Void = { _ in },
         afterCompletingPair: (Int) throws -> Void
     ) throws -> WindowedSkyLightKeyboardMutationResult {
         guard pairCount > 0 else { throw TestFailure.noEventGroups }
@@ -5192,7 +5393,7 @@ private enum AppAccessPolicyQueuedRevocationTests {
         var keyDownEvents = 0
         var keyUpEvents = 0
 
-        func result(refusedBeforePair: Int?) -> WindowedSkyLightKeyboardMutationResult {
+        func result(refusedBeforePair: Int?, tokenConsumptionFailed: Bool = false) -> WindowedSkyLightKeyboardMutationResult {
             WindowedSkyLightKeyboardMutationResult(
                 policyReadCount: policyReadCount,
                 screenshotTokenMatchedBeforeFirstPair: screenshotTokenMatchedBeforeFirstPair,
@@ -5205,6 +5406,7 @@ private enum AppAccessPolicyQueuedRevocationTests {
                 completedPairs: completedPairs,
                 refusedBeforePair: refusedBeforePair,
                 tokenConsumptionCount: tokenConsumptionCount,
+                tokenConsumptionFailed: tokenConsumptionFailed,
                 keyDownEvents: keyDownEvents,
                 keyUpEvents: keyUpEvents)
         }
@@ -5224,20 +5426,47 @@ private enum AppAccessPolicyQueuedRevocationTests {
             if completedPairs == 0 {
                 screenshotTokenMatchedBeforeFirstPair = screenshotIDMatches && windowIDMatches
             }
-            policyAllowsMutation = AppAccessPolicyEnforcement.allows(
-                currentPolicy, bundleIdentifier: bundleIdentifier, operations: operations)
-
             let originalCaptureMatches = completedPairs > 0 || screenshotTokenMatchedBeforeFirstPair
-            let authorized = policyReadWhileHoldingLock && screenshotIDMatches && originalCaptureMatches &&
+            let routeMatches = screenshotIDMatches && originalCaptureMatches &&
                 targetIdentityMatches && screenshotWindowIdentityMatches && windowIDMatches &&
-                foregroundPIDMatches && currentResponderRouteMatches && policyAllowsMutation
+                foregroundPIDMatches && currentResponderRouteMatches
+            let expectedOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                tool: tool, background: true, consumesScreenshotBaseline: true)
+            let currentEntryAuthorization = AppAccessPolicyEnforcement.allowsNativeInputAfterEntry(
+                entryState: entryPolicyState, currentState: currentPolicy,
+                tool: tool, background: true,
+                targetIdentity: expectedTargetIdentity,
+                currentTargetIdentity: currentTargetIdentity)
+            let currentPolicyAllowsMutation = expectedOperations == operations && currentEntryAuthorization &&
+                AppAccessPolicyEnforcement.allows(
+                    currentPolicy, bundleIdentifier: bundleIdentifier, operations: operations)
+
+            var latestPolicy = currentPolicy
+            if policyReadWhileHoldingLock, routeMatches, currentPolicyAllowsMutation {
+                try beforeLatestPolicyRead(pairIndex)
+                latestPolicy = AppAccessPolicyStore.load(at: root)
+                policyReadCount += 1
+            }
+            let latestEntryAuthorization = AppAccessPolicyEnforcement.allowsNativeInputAfterEntry(
+                entryState: entryPolicyState, currentState: latestPolicy,
+                tool: tool, background: true,
+                targetIdentity: expectedTargetIdentity,
+                currentTargetIdentity: currentTargetIdentity)
+            policyAllowsMutation = currentPolicyAllowsMutation && latestEntryAuthorization &&
+                AppAccessPolicyEnforcement.allows(
+                    latestPolicy, bundleIdentifier: bundleIdentifier, operations: operations)
+
+            let authorized = policyReadWhileHoldingLock && routeMatches && policyAllowsMutation
             guard authorized else { return result(refusedBeforePair: pairIndex) }
 
             let firstPair = completedPairs == 0
             keyDownEvents += 1
-            if firstPair { tokenConsumptionCount += 1 }
+            if firstPair && screenshotTokenConsumptionSucceeds { tokenConsumptionCount += 1 }
             keyUpEvents += 1
             completedPairs += 1
+            if firstPair && !screenshotTokenConsumptionSucceeds {
+                return result(refusedBeforePair: nil, tokenConsumptionFailed: true)
+            }
             try afterCompletingPair(completedPairs)
         }
         return result(refusedBeforePair: nil)
