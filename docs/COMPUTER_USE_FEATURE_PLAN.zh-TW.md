@@ -17,7 +17,7 @@
 | 項目 | 狀態 | 尚缺內容 |
 | --- | --- | --- |
 | VDISP-01 虛擬顯示器 | 程式路徑已包含，runtime 未驗證 | 診斷只查 runtime class presence；實際建立、搬移、截圖完整度、復原與取消尚未在目標 macOS 驗收。 |
-| HANDOFF-01 自動讓出控制 | 部分完成／known issue | 手動暫停、接手與交還已實作；依使用者鍵鼠活動自動暫停、續做及切換 App 後重觀察尚未實作。 |
+| HANDOFF-01 自動讓出控制 | 部分完成／known issue | 本機新版已依 `.hidSystemState` 鍵盤／滑鼠事件年齡偵測新活動並自動暫停代理輸入；啟動時先建立基準，暫停後只由選單列明確交還控制。真實鍵鼠／GUI 驗收、依 App 切換調整及自動續做仍未完成。 |
 | SESSION-01 多工作階段並行 | known issue | 每個 stdio 連線的請求依序處理，跨 Helper 的共享鎖也會序列化操作；目前沒有跨客戶端的目標程序並行排程或可見操作提示。 |
 | DIALOG-01 Open／Save 面板 | known issue | `mac_dialog_inspect` 只辨認可證明 owner 關係的直屬 AXSheet；不分類 Open／Save、不讀選取檔名，也不執行面板操作。安全的合成 receiver 與不覆寫驗收仍缺。 |
 | BROWSER-04 網頁上傳 | 部分完成 | `input[type=file]` 只交接到截圖視覺路徑；完整選檔、receiver 收件與內容雜湊驗證尚未完成。 |
@@ -500,3 +500,5 @@
 **本次 official SDK create callbacks（0.108.50／build 183；2026-12-15）：**新增標準函式庫 `clients/maccontrol_provider_sdk.py`，提供同步與 async OpenAI `client.responses.create(**request)` 及 Anthropic `client.messages.create(**request)` callback wrapper。wrapper 不建立 client、匯入 SDK 或在建立時送出請求；保留 request kwargs，將 SDK `model_dump()`／`to_dict()` response object 轉成 loop 使用的 mapping，並原樣傳遞 SDK exception 與 cancellation。fake client 單測涵蓋四種 wrapper、kwargs、response 正規化、例外、async cancellation、錯誤 surface 與建立時零呼叫；focused tests：PASS。沒有安裝或呼叫真實 SDK、讀取憑證、連線 provider／模型/API、呼叫本機 MCP、操作 GUI 或執行 real-device acceptance；真實 SDK/provider/API 相容性維持 **NOT RUN**，不代表第 19 項完成。
 
 **本次官方 SDK MockTransport 測試（0.108.51／build 184；2026-12-16）：**把同步／async OpenAI 與 Anthropic 官方 client 離線 probe 加入 `tests/test_maccontrol_provider_sdk.py`，每個 client 都注入 `httpx2.MockTransport`、synthetic API key、loopback base URL 與 `trust_env=False`；比對精確 outbound JSON，並檢查 Responses `computer_call` 的 type／call_id／`actions[0].type=screenshot` 及 Anthropic `tool_use.toolset_name` 經 SDK model normalization 後保留。離線 probe：PASS，版本為 `openai 3.69.1`、`anthropic 2.21.0`、`httpx2 2.18.1`。本 checkout 的一般 Python 環境未安裝這些 optional packages，focused command `python3 -B tests/test_maccontrol_provider_sdk.py` 結果為 10 tests、6 PASS、4 optional integration SKIP；改用已具備上述版本的臨時驗證環境重跑相同命令後，4 個官方 SDK cases 也 PASS；未為此安裝依賴。未呼叫真實 provider／模型／API，未執行 GUI／device acceptance；Safari 仍排除。
+
+**本次 HANDOFF-01 本機 HID 活動自動暫停切片（0.108.52／build 185；2026-12-16）：**MacControl 啟動時以 `CGEventSource.secondsSinceLastEventType(.hidSystemState, ...)` 取得鍵盤 `.keyDown` 與滑鼠事件年齡基準，每 0.25 秒比較事件年齡是否重設，忽略 10 ms 內可由順序取樣造成的差異；不讀取按鍵內容、不安裝全域 event tap、不要求或變更權限。只在觀察到基準後的新 HID 活動時沿用既有共享 input lock／handoff 狀態暫停代理輸入；暫停後維持 paused，必須由選單列既有「Return Control to MacControl」確認流程明確交還，且交還前重新建立偵測基準。純合成 detector 測試覆蓋舊事件基準、鍵盤／滑鼠新事件、安靜與重複輪詢、取樣誤差、空歷史及無效樣本 fail closed：PASS。真實本機鍵鼠觸發、選單 acknowledgement 與 GUI/device acceptance：**NOT RUN**；App 切換後的目標重觀察及自動續做仍未實作。只限合成 fixture 的實機驗收留在最後階段；Safari 仍排除。

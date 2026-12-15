@@ -44,6 +44,10 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/tests/UserHandoffStateTests.swift" \
   -o "$project_dir/.build/user-handoff-state-tests"
 swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/Sources/Shared/LocalHIDActivityDetector.swift" \
+  "$project_dir/tests/LocalHIDActivityDetectorTests.swift" \
+  -o "$project_dir/.build/local-hid-activity-detector-tests"
+swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/Shared/AgentDisplayPlacement.swift" "$project_dir/tests/AgentDisplayPlacementTests.swift" \
   -o "$project_dir/.build/agent-display-placement-tests"
 swiftc -module-cache-path "$cache" -parse-as-library \
@@ -218,6 +222,7 @@ swiftc -module-cache-path "$cache" -parse-as-library \
 "$project_dir/.build/app-access-policy-enforcement-tests"
 "$project_dir/.build/app-access-policy-queued-revocation-tests"
 "$project_dir/.build/user-handoff-state-tests"
+"$project_dir/.build/local-hid-activity-detector-tests"
 "$project_dir/.build/agent-display-placement-tests"
 "$project_dir/.build/agent-display-ipc-tests"
 "$project_dir/.build/failure-tests"
