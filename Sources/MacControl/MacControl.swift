@@ -9727,6 +9727,7 @@ private final class MacControlServer: MCPServer {
     }
 
     private func skyLightTypeText(_ value: String, args: [String: Any]) throws -> [String: Any] {
+        let entryPolicyState = AppAccessPolicyStore.load()
         let (target, window, capture, foreground, focusedWindow, responder, keyWindowConfirmed) =
             try skyLightInputTarget(args, requireKeyboardRoute: true, policyTool: "mac_type_text")
         _ = try requireSkyLightEditingResponder(responder, routeWindow: focusedWindow,
@@ -9766,11 +9767,13 @@ private final class MacControlServer: MCPServer {
                                             target: target, window: window,
                                             capture: capture, foreground: foreground, responder: responder,
                                             routeWindow: focusedWindow,
+                                            entryPolicyState: entryPolicyState,
                                             report: ["characters": value.count], actionDescription: "Unicode text")
     }
 
     private func skyLightKey(_ keyName: String, code: CGKeyCode, modifiers: [String], flags: CGEventFlags,
                              args: [String: Any]) throws -> [String: Any] {
+        let entryPolicyState = AppAccessPolicyStore.load()
         let (target, window, capture, foreground, focusedWindow, responder, keyWindowConfirmed) =
             try skyLightInputTarget(args, requireKeyboardRoute: true, policyTool: "mac_key")
         _ = try requireSkyLightEditingResponder(responder, routeWindow: focusedWindow,
@@ -9799,6 +9802,7 @@ private final class MacControlServer: MCPServer {
                                             capture: capture,
                                             foreground: foreground, responder: responder,
                                             routeWindow: focusedWindow,
+                                            entryPolicyState: entryPolicyState,
                                             report: ["keys": keys], actionDescription: keys)
     }
 
@@ -9950,6 +9954,7 @@ private final class MacControlServer: MCPServer {
         args: [String: Any], policyTool: String, target: NSRunningApplication, window: ScreenshotWindowTarget,
         capture: CaptureSize, foreground: NSRunningApplication, responder: AXUIElement?,
         routeWindow: AXUIElement?,
+        entryPolicyState: AppAccessPolicyStoreState,
         report: [String: Any], actionDescription: String
     ) throws -> [String: Any] {
         let spi = SkyLightInputSPI.shared
@@ -9999,6 +10004,7 @@ private final class MacControlServer: MCPServer {
                 try spi.requirePostEventAccess()
                 try recheckSkyLightKeyboardPolicy(
                     args, tool: policyTool, target: target, window: window, capture: capture,
+                    entryPolicyState: entryPolicyState,
                     expectedTargetIdentity: expectedTargetIdentity,
                     expectedForegroundIdentity: expectedForegroundIdentity,
                     currentForeground: route.foregroundApp,
@@ -10065,6 +10071,7 @@ private final class MacControlServer: MCPServer {
     private func recheckSkyLightKeyboardPolicy(
         _ args: [String: Any], tool: String, target: NSRunningApplication,
         window: ScreenshotWindowTarget, capture: CaptureSize,
+        entryPolicyState: AppAccessPolicyStoreState,
         expectedTargetIdentity: AppAccessPolicyAXProcessIdentity?,
         expectedForegroundIdentity: AppAccessPolicyAXProcessIdentity?,
         currentForeground: NSRunningApplication,
@@ -10072,11 +10079,22 @@ private final class MacControlServer: MCPServer {
         expectedResponder: AXUIElement?, currentResponder: AXUIElement?
     ) throws {
         let policyState = AppAccessPolicyStore.load()
-        if case .legacy = policyState { return }
 
         func deny() -> ToolFailure {
             ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
         }
+
+        guard let operations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+            tool: tool, background: true, consumesScreenshotBaseline: true),
+              operations == [.observation, .backgroundInput] else {
+            throw deny()
+        }
+
+        if case .legacy = policyState {
+            guard case .legacy = entryPolicyState else { throw deny() }
+            return
+        }
+        guard case .managed = policyState else { throw deny() }
 
         guard let screenshotID = args["screenshot_id"] as? String,
               screenshotID == capture.screenshotID,
@@ -10097,9 +10115,6 @@ private final class MacControlServer: MCPServer {
               expectedForegroundIdentity.processStartSeconds == Int64(capturedForegroundStart.tv_sec),
               expectedForegroundIdentity.processStartMicroseconds == capturedForegroundStart.tv_usec,
               expectedForegroundIdentity.pid != expectedTargetIdentity.pid,
-              let operations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
-                tool: tool, background: true, consumesScreenshotBaseline: true),
-              operations == [.observation, .backgroundInput],
               sameVisualResponder(expectedRouteWindow, currentRouteWindow),
               sameVisualResponder(expectedResponder, currentResponder),
               let currentTarget = try nativeInputTarget(
@@ -10116,8 +10131,12 @@ private final class MacControlServer: MCPServer {
         }
 
         let latestPolicy = AppAccessPolicyStore.load()
-        if case .legacy = latestPolicy { return }
-        guard AppAccessPolicyEnforcement.allows(
+        guard AppAccessPolicyEnforcement.allowsNativeInputAfterEntry(
+            entryState: entryPolicyState, currentState: latestPolicy,
+            tool: tool, background: true,
+            targetIdentity: expectedTargetIdentity,
+            currentTargetIdentity: currentTargetIdentity),
+              AppAccessPolicyEnforcement.allows(
             latestPolicy, bundleIdentifier: expectedTargetIdentity.bundleIdentifier,
             operations: operations) else {
             throw deny()
