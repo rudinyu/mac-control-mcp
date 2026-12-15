@@ -406,7 +406,7 @@ enum AppAccessPolicyEditor {
 }
 
 /// A fail-closed result from resolving the one live application instance expected for a browser.
-/// Browser actions that need a fresh dispatch-time check use `.identifiedProcess` so a relaunched process
+/// Browser mutations that need a fresh dispatch-time check use `.identifiedProcess` so a relaunched process
 /// with the same bundle ID cannot inherit the prior process's grant check.
 enum BrowserProcessIdentityResolution: Equatable {
     case unavailable
@@ -578,7 +578,8 @@ enum AppAccessPolicyEnforcement {
             return false
         case .managed:
             guard let processIdentity else { return false }
-            if tool == "mac_browser_action" && (browserKind == "chrome" || browserKind == "firefox") {
+            if (tool == "mac_browser_action" || tool == "mac_browser_navigate") &&
+                (browserKind == "chrome" || browserKind == "firefox") {
                 guard case .identifiedProcess(let bundleIdentifier, _, _, _, let isRunning) = processIdentity,
                       isRunning, bundleIdentifier == expectedBundleIdentifier else { return false }
                 return allows(state, bundleIdentifier: expectedBundleIdentifier, operations: operations)
@@ -620,7 +621,40 @@ enum AppAccessPolicyEnforcement {
         loadCurrentPolicy: () -> AppAccessPolicyStoreState,
         dispatch: () throws -> T
     ) rethrows -> T? {
+        try dispatchManagedBrowserRequestWithFreshPolicy(
+            browserKind: browserKind, tool: "mac_browser_action",
+            initiallyResolvedIdentity: initiallyResolvedIdentity,
+            resolveCurrentIdentity: resolveCurrentIdentity,
+            loadCurrentPolicy: loadCurrentPolicy,
+            dispatch: dispatch)
+    }
+
+    /// Navigation requires a fresh Chrome/Firefox process identity and current background-input grant.
+    static func dispatchBrowserNavigationWithFreshPolicy<T>(
+        browserKind: String,
+        initiallyResolvedIdentity: BrowserProcessIdentityResolution,
+        resolveCurrentIdentity: () -> BrowserProcessIdentityResolution?,
+        loadCurrentPolicy: () -> AppAccessPolicyStoreState,
+        dispatch: () throws -> T
+    ) rethrows -> T? {
+        try dispatchManagedBrowserRequestWithFreshPolicy(
+            browserKind: browserKind, tool: "mac_browser_navigate",
+            initiallyResolvedIdentity: initiallyResolvedIdentity,
+            resolveCurrentIdentity: resolveCurrentIdentity,
+            loadCurrentPolicy: loadCurrentPolicy,
+            dispatch: dispatch)
+    }
+
+    private static func dispatchManagedBrowserRequestWithFreshPolicy<T>(
+        browserKind: String,
+        tool: String,
+        initiallyResolvedIdentity: BrowserProcessIdentityResolution,
+        resolveCurrentIdentity: () -> BrowserProcessIdentityResolution?,
+        loadCurrentPolicy: () -> AppAccessPolicyStoreState,
+        dispatch: () throws -> T
+    ) rethrows -> T? {
         guard (browserKind == "chrome" || browserKind == "firefox"),
+              (tool == "mac_browser_action" || tool == "mac_browser_navigate"),
               case .identifiedProcess = initiallyResolvedIdentity else { return nil }
 
         let currentIdentity = resolveCurrentIdentity()
@@ -628,7 +662,7 @@ enum AppAccessPolicyEnforcement {
         guard case .identifiedProcess = currentIdentity,
               currentIdentity == initiallyResolvedIdentity else { return nil }
         return try dispatchBrowserRequestIfAllowed(
-            state: currentPolicy, browserKind: browserKind, tool: "mac_browser_action",
+            state: currentPolicy, browserKind: browserKind, tool: tool,
             processIdentity: currentIdentity, dispatch: dispatch)
     }
 }
