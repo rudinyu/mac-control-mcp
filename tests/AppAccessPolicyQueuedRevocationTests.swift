@@ -102,6 +102,24 @@ private enum AppAccessPolicyQueuedRevocationTests {
         }
     }
 
+    private struct VisualMouseDoubleClickMutationResult {
+        let policyReadWhileHoldingLock: Bool
+        let screenshotTokenMatches: Bool
+        let screenshotWindowIDMatches: Bool
+        let targetIdentityMatches: Bool
+        let screenshotWindowIdentityMatches: Bool
+        let foregroundIsKnownOtherApp: Bool
+        let policyAllowsMutation: Bool
+        let tokenConsumed: Bool
+        let mouseMoveEvents: Int
+        let leftMouseDownEvents: Int
+        let leftMouseUpEvents: Int
+
+        var dispatchCount: Int {
+            mouseMoveEvents + leftMouseDownEvents + leftMouseUpEvents
+        }
+    }
+
     private struct VisualTypeTextMutationResult {
         let policyReadCount: Int
         let screenshotTokenMatchedBeforeFirstPair: Bool
@@ -950,6 +968,130 @@ private enum AppAccessPolicyQueuedRevocationTests {
                 allowedVisualMouseRightClick.rightMouseDownEvents == 1 &&
                 allowedVisualMouseRightClick.rightMouseUpEvents == 1 &&
                 allowedVisualMouseRightClick.dispatchCount == 3)
+
+        guard let visualMouseDoubleClickOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+            tool: "mac_mouse", background: true, consumesScreenshotBaseline: true,
+            action: "double_click") else {
+            throw TestFailure.missingNativeInputPolicyMapping
+        }
+        check("background screenshot-bound visual mouse double-click maps exactly to observation plus backgroundInput",
+              visualMouseDoubleClickOperations == [.observation, .backgroundInput])
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let doubleClickEntryState = AppAccessPolicyStore.load(at: root)
+        check("visual mouse double-click entry grant allows the exact synthetic target route",
+              AppAccessPolicyEnforcement.allows(
+                doubleClickEntryState, bundleIdentifier: targetBundleID,
+                operations: visualMouseDoubleClickOperations) &&
+                AppAccessPolicyEnforcement.matchesAXProcessIdentity(axRefIdentity, axRefIdentity))
+
+        try AppAccessPolicyStore.save(revokedPolicy, at: root)
+        let revokedVisualMouseDoubleClick = try runVisualMouseDoubleClickMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseDoubleClickOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("revoked visual mouse double-click grant sends zero events and preserves the token",
+              revokedVisualMouseDoubleClick.policyReadWhileHoldingLock &&
+                revokedVisualMouseDoubleClick.screenshotTokenMatches &&
+                revokedVisualMouseDoubleClick.screenshotWindowIDMatches &&
+                revokedVisualMouseDoubleClick.targetIdentityMatches &&
+                revokedVisualMouseDoubleClick.screenshotWindowIdentityMatches &&
+                revokedVisualMouseDoubleClick.foregroundIsKnownOtherApp &&
+                !revokedVisualMouseDoubleClick.policyAllowsMutation &&
+                !revokedVisualMouseDoubleClick.tokenConsumed &&
+                revokedVisualMouseDoubleClick.dispatchCount == 0)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let replacedVisualMouseDoubleClickToken = try runVisualMouseDoubleClickMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseDoubleClickOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: "replacement-double-click-shot",
+            foregroundIsKnownOtherApp: true, at: root)
+        check("visual mouse double-click token mismatch sends zero events and preserves the token",
+              !replacedVisualMouseDoubleClickToken.screenshotTokenMatches &&
+                !replacedVisualMouseDoubleClickToken.tokenConsumed &&
+                replacedVisualMouseDoubleClickToken.dispatchCount == 0)
+
+        let changedVisualMouseDoubleClickWindow = try runVisualMouseDoubleClickMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseDoubleClickOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            expectedWindowID: 101, currentWindowID: 102,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("visual mouse double-click window ID mismatch sends zero events and preserves the token",
+              !changedVisualMouseDoubleClickWindow.screenshotWindowIDMatches &&
+                !changedVisualMouseDoubleClickWindow.tokenConsumed &&
+                changedVisualMouseDoubleClickWindow.dispatchCount == 0)
+
+        let mismatchedVisualMouseDoubleClickTarget = try runVisualMouseDoubleClickMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseDoubleClickOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: reusedVisualMousePID,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("visual mouse double-click target process identity mismatch sends zero events and preserves the token",
+              !mismatchedVisualMouseDoubleClickTarget.targetIdentityMatches &&
+                !mismatchedVisualMouseDoubleClickTarget.tokenConsumed &&
+                mismatchedVisualMouseDoubleClickTarget.dispatchCount == 0)
+
+        let mismatchedVisualMouseDoubleClickWindowIdentity = try runVisualMouseDoubleClickMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseDoubleClickOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: reusedVisualMousePID,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("visual mouse double-click screenshot process identity mismatch sends zero events and preserves the token",
+              !mismatchedVisualMouseDoubleClickWindowIdentity.screenshotWindowIdentityMatches &&
+                !mismatchedVisualMouseDoubleClickWindowIdentity.tokenConsumed &&
+                mismatchedVisualMouseDoubleClickWindowIdentity.dispatchCount == 0)
+
+        let unknownVisualMouseDoubleClickForeground = try runVisualMouseDoubleClickMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseDoubleClickOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: false, at: root)
+        check("visual mouse double-click refuses an unknown or target foreground and preserves the token",
+              !unknownVisualMouseDoubleClickForeground.foregroundIsKnownOtherApp &&
+                !unknownVisualMouseDoubleClickForeground.tokenConsumed &&
+                unknownVisualMouseDoubleClickForeground.dispatchCount == 0)
+
+        try markPolicyUnavailable(at: root)
+        let unavailableVisualMouseDoubleClick = try runVisualMouseDoubleClickMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseDoubleClickOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("unavailable visual mouse double-click policy sends zero events and preserves the token",
+              !unavailableVisualMouseDoubleClick.policyAllowsMutation &&
+                !unavailableVisualMouseDoubleClick.tokenConsumed &&
+                unavailableVisualMouseDoubleClick.dispatchCount == 0)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let allowedVisualMouseDoubleClick = try runVisualMouseDoubleClickMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseDoubleClickOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("authorized visual mouse double-click consumes one token and dispatches one move plus exactly two left down/up pairs",
+              allowedVisualMouseDoubleClick.policyReadWhileHoldingLock &&
+                allowedVisualMouseDoubleClick.screenshotTokenMatches &&
+                allowedVisualMouseDoubleClick.screenshotWindowIDMatches &&
+                allowedVisualMouseDoubleClick.targetIdentityMatches &&
+                allowedVisualMouseDoubleClick.screenshotWindowIdentityMatches &&
+                allowedVisualMouseDoubleClick.foregroundIsKnownOtherApp &&
+                allowedVisualMouseDoubleClick.policyAllowsMutation &&
+                allowedVisualMouseDoubleClick.tokenConsumed &&
+                allowedVisualMouseDoubleClick.mouseMoveEvents == 1 &&
+                allowedVisualMouseDoubleClick.leftMouseDownEvents == 2 &&
+                allowedVisualMouseDoubleClick.leftMouseUpEvents == 2 &&
+                allowedVisualMouseDoubleClick.dispatchCount == 5)
 
         guard let visualTypeTextOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
             tool: "mac_type_text", background: true, consumesScreenshotBaseline: true) else {
@@ -1817,6 +1959,49 @@ private enum AppAccessPolicyQueuedRevocationTests {
             mouseMoveEvents: allowed ? 1 : 0,
             rightMouseDownEvents: allowed ? 1 : 0,
             rightMouseUpEvents: allowed ? 1 : 0)
+    }
+
+    private static func runVisualMouseDoubleClickMutation(
+        bundleIdentifier: String, operations: [AppAccessPolicyOperation],
+        expectedIdentity: AppAccessPolicyAXProcessIdentity,
+        currentTargetIdentity: AppAccessPolicyAXProcessIdentity,
+        screenshotWindowIdentity: AppAccessPolicyAXProcessIdentity,
+        expectedScreenshotID: String, currentScreenshotID: String,
+        expectedWindowID: Int = 101, currentWindowID: Int = 101,
+        foregroundIsKnownOtherApp: Bool, at root: URL
+    ) throws -> VisualMouseDoubleClickMutationResult {
+        let lock = SharedLock("app-access-visual-mouse-double-click-\(UUID().uuidString)")
+        let cancellation = Cancellation()
+        defer { lock.unlock() }
+        guard try lock.lock(timeout: 1, cancellation: cancellation) else {
+            throw TestFailure.couldNotAcquireCurrentOwnerLock
+        }
+
+        let policyReadWhileHoldingLock = lock.isHeld
+        let currentPolicy = AppAccessPolicyStore.load(at: root)
+        let screenshotTokenMatches = expectedScreenshotID == currentScreenshotID
+        let screenshotWindowIDMatches = expectedWindowID == currentWindowID
+        let targetIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedIdentity, currentTargetIdentity)
+        let screenshotWindowIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedIdentity, screenshotWindowIdentity)
+        let policyAllowsMutation = AppAccessPolicyEnforcement.allows(
+            currentPolicy, bundleIdentifier: bundleIdentifier, operations: operations)
+        let allowed = policyReadWhileHoldingLock && screenshotTokenMatches && screenshotWindowIDMatches &&
+            targetIdentityMatches && screenshotWindowIdentityMatches && foregroundIsKnownOtherApp &&
+            policyAllowsMutation
+        return VisualMouseDoubleClickMutationResult(
+            policyReadWhileHoldingLock: policyReadWhileHoldingLock,
+            screenshotTokenMatches: screenshotTokenMatches,
+            screenshotWindowIDMatches: screenshotWindowIDMatches,
+            targetIdentityMatches: targetIdentityMatches,
+            screenshotWindowIdentityMatches: screenshotWindowIdentityMatches,
+            foregroundIsKnownOtherApp: foregroundIsKnownOtherApp,
+            policyAllowsMutation: policyAllowsMutation,
+            tokenConsumed: allowed,
+            mouseMoveEvents: allowed ? 1 : 0,
+            leftMouseDownEvents: allowed ? 2 : 0,
+            leftMouseUpEvents: allowed ? 2 : 0)
     }
 
     private static func runVisualTypeTextMutation(bundleIdentifier: String,
