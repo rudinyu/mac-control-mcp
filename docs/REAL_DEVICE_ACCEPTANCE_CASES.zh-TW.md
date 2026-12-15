@@ -281,32 +281,34 @@
 
 ## 瀏覽器、workflow 與 timeline
 
+**Safari 範圍：**依使用者指示，Safari 專屬功能及其實機驗收不列為交付條件；保留既有實作，不新增 Safari-specific code。以下瀏覽器案例以 Chrome／Firefox 驗收。
+
 ### BROWSER-01：本機網站控制項快照與單次 DOM action
 
-- **狀態：READY（Chrome／Firefox／Safari 各自驗收）；本次結果：NOT RUN。**參考：[Browser Control](BROWSER_CONTROL.zh-TW.md)。
+- **狀態：READY（Chrome／Firefox）；Safari：OUT OF SCOPE；本次結果：NOT RUN。**參考：[Browser Control](BROWSER_CONTROL.zh-TW.md)。
 - **環境與前置條件：**全新隔離測試 profile；載入本專案 extension；只有 `http://127.0.0.1`／本機測試 origin；fixture 提供唯一按鈕和 receiver counter，不載入帳號資料。
-- **操作步驟：**確認 extension 只授權本機 origin；呼叫 `mac_browser_tabs`、`mac_browser_snapshot`；對唯一 synthetic button 用 fresh ref 執行一次 click，再以新 snapshot 和 fixture receiver 狀態核對。三款瀏覽器分開記錄版本。
+- **操作步驟：**確認 extension 只授權本機 origin；呼叫 `mac_browser_tabs`、`mac_browser_snapshot`；對唯一 synthetic button 用 fresh ref 執行一次 click，再以新 snapshot 和 fixture receiver 狀態核對。Chrome、Firefox 分開記錄版本。
 - **通過／失敗判準：**snapshot 只含可見控制項；ref 每次刷新；receiver count 恰為 1。未授權 origin、歧義、stale ref 或 tab identity mismatch 必須拒絕，不另開 tab、不重試。
 - **停止／安全條件：**extension/site permission 未事先存在即 `SKIP`，不在測試中核准。不得導向公網、登入真實 profile 或對使用者分頁操作。
 - **證據欄位：**browser/extension 版本、local-origin authorized 布林值、snapshot truncation、unique target count、receiver click count、stale-ref rejection、tab count delta。
 
 ### BROWSER-02：可見正文、同 origin 導覽與未授權 redirect
 
-- **狀態：READY；本次結果：NOT RUN。**
+- **狀態：READY（Chrome／Firefox）；Safari：OUT OF SCOPE；本次結果：NOT RUN。**
 - **環境與前置條件：**本機 web server 提供兩個同 origin 頁面和一個不在 extension 授權清單的本機 origin；頁面只含隨機合成段落、表格與 hidden sentinel。
 - **操作步驟：**以 `include_content=true` 分頁讀取可見內容；同一既有 tab 導覽到第二頁並用 fresh snapshot/readback 核對；最後以 fixture redirect 嘗試跨至未授權 origin。
 - **通過／失敗判準：**只有可見內容回傳；hidden/form values 不出現；cursor 單次使用、文檔變更或過期時拒絕續讀；同 origin 頁面只更新指定 tab；跨 origin 未授權後不讀取新 DOM。
 - **停止／安全條件：**不連外、不放真實 cookie 或 credentials；來源、目的地權限任何未知即停止，不自動降級到畫面操作。
 - **證據欄位：**browser/extension 版本、頁數／項目數 bucket、cursor error enum、tab count before/after、navigation delivered/verified 布林值、hidden-sentinel absent。
 
-### BROWSER-03：Chrome／Firefox 本機合成下載；Safari 邊界
+### BROWSER-03：Chrome／Firefox 本機合成下載
 
-- **狀態：部分完成（Chrome／Firefox 離線下載合約 PASS，`tests/test_browser_extension.py` 21/21；實際瀏覽器／receiver hash 尚未驗收；Safari 下載追蹤為 KNOWN ISSUE）；live 結果：NOT RUN。**
+- **狀態：部分完成（Chrome／Firefox 離線下載合約 PASS，`tests/test_browser_extension.py` 21/21；實際瀏覽器／receiver hash 尚未驗收；Safari：OUT OF SCOPE）；live 結果：NOT RUN。**
 - **環境與前置條件：**隔離 browser profile；local server 提供固定小檔和完整接收端雜湊；Chrome／Firefox 的 `downloads` 權限已由使用者事先授予。
-- **操作步驟：**在已授權 local origin 呼叫一次 download，使用唯讀 status 輪詢到 completed，再由本機 fixture 核對內容 hash。另用 Safari 驗證工具明確拒絕／標 unsupported，不嘗試替代 API。
-- **通過／失敗判準：**Chrome／Firefox 完成狀態與 receiver hash 相符、byte count 正確、同名既有 synthetic file 保留。Safari 不支援狀態正確回報且無 download dispatch。
+- **操作步驟：**在已授權 local origin 呼叫一次 download，使用唯讀 status 輪詢到 completed，再由本機 fixture 核對內容 hash。
+- **通過／失敗判準：**Chrome／Firefox 完成狀態與 receiver hash 相符、byte count 正確、同名既有 synthetic file 保留。
 - **停止／安全條件：**未預授權 downloads 時 `SKIP`，不顯示權限提示。未知開始或回覆遺失時先看隔離 profile 的 Downloads 狀態，不重送。
-- **證據欄位：**browser/extension 版本、permission state、download status enum、byte count、hash matched、dispatch count、Safari unsupported reason。
+- **證據欄位：**browser/extension 版本、permission state、download status enum、byte count、hash matched、dispatch count。
 
 ### BROWSER-04：網頁檔案上傳
 
@@ -408,7 +410,7 @@
 - **登入 session 可見性：**本機 Codex sandbox 啟動的獨立 server 曾回報 `screen_locked=true`、`display_available=false`、`curtain_state=fault`，看不到 host MCP 工具所在的登入桌面。此時只 `SKIP`；host UI 狀態不可代替該 server 的 preflight，不得更改 sandbox 或繞過核准。
 - **Menu fixture process AX：**`MenuPathAXIntegration` 自己的 process-level `AXIsProcessTrusted()` 與 server 的 Accessibility 狀態分開。前者不可用時 runner 應在啟動 fixture child 前 `SKIP`；不得為 fixture 要求新權限或改 TCC。
 - **Launch Services 暫存 App：**已知 `LSRegisterURL` 回傳成功後，`NSWorkspace.urlsForApplications(withBundleIdentifier:)` 仍可能找不到暫存 bundle，`mac_launch_app` 回 `APP_NOT_FOUND`。停止該案、記 blocker 並做安全清理；不要反覆登記、reset/重建 Launch Services database 或更動系統設定。
-- **Safari downloads：**Safari Web Extension 沒有目前 Chrome／Firefox 路徑所用的 `downloads.download()`／`downloads.onChanged` 支援；Safari case 僅驗證明確 unsupported，不可宣稱下載完成追蹤可用。Safari 原生選檔上傳同樣是已知未支援路徑。
+- **Safari scope：**依使用者指示，Safari download tracking、browser upload 與其他 Safari-specific browser work 均不列入後續交付或實機驗收；既有程式碼維持不變。
 - **純視覺焦點：**目前 LINE／WeChat 的可視焦點證據不足；畫面上 caret 樣像素變化不能證明欄位已聚焦。純視覺正式路徑停止後，不打字、不選取、不清理、不按 Enter。AX 驗證路徑與 pure visual 路徑分別記錄。
 - **遮蔽／區域等待：**SkyLight private SPI、Stage Manager thumbnail、WindowServer 幾何與遮擋證明依 macOS/桌面狀態改變。任何不可證明情況屬 `SKIP/unsupported`，不能要求操作者移動視窗或切換 Space 以湊通過。
 - **剪貼簿競態：**macOS 不提供 pasteboard compare-and-swap；只在受控測試剪貼簿中使用 synthetic payload。若 changeCount 改變，不還原舊 payload，也不重送貼上。

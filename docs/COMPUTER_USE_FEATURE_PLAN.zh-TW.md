@@ -6,6 +6,8 @@
 
 現版已有背景 AX、ScreenCaptureKit 與 SkyLight 視窗擷取，以及每次輸入後回傳新圖的 `mac_computer_use`。沒有可用 AX 視窗的 AppKit 測試程式，已實際收到背景捲動、點擊、Unicode 文字和一次 Enter。瀏覽器另有 Chrome、Firefox、Safari 的 DOM 擴充功能路徑。[操作說明](USAGE.zh-TW.md#mac_computer_use) · [AppKit 驗收程式](../tests/test_background_input_fixture.py) · [瀏覽器控制](BROWSER_CONTROL.zh-TW.md)
 
+**Safari 範圍（2026-12-15）：**依使用者指示，後續不要求新增 Safari 專屬 browser 功能或實機驗收；既有 Safari 程式碼與目前不支援的能力維持現況，不列為本計畫完成條件。
+
 **LINE、WeChat 最先需要改善的是背景畫面。** LINE 26.6.0 和 WeChat 4.2.1 的搜尋欄均已通過背景 AX 寫入、讀回與清空。WeChat 同一扇視窗曾回傳完整的 2582 × 1280 像素，切換幕前調度配置後只剩 268 × 212。LINE 也曾只回傳 214 × 222。現版會比對原始視窗尺寸，只提供完整影像的座標。這兩款 App 在縮圖情境下的純畫面輸入仍待驗證。[App 相容性紀錄](USAGE.zh-TW.md#app-相容性) · [視窗擷取實作](../Sources/MacControl/ComputerUseScreen.swift)
 
 ## 交付順序
