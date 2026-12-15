@@ -56,11 +56,21 @@ Anthropic 使用 `await adapter.handle_response(message)`。兩個 async adapter
 
 `clients/maccontrol_openai_loop.py` 提供同步 `run_openai_responses_loop(...)` 和 async `run_openai_responses_loop_async(...)`。呼叫端傳入自己的 `create_response(request_mapping)` callback、已設定的 OpenAI adapter 和初始 request mapping；callback 可自行使用 SDK，但本機 loop core 不匯入或安裝 SDK，也不持有 API key。
 
+呼叫端若已建立官方 Python SDK client，可選用 `clients/maccontrol_provider_sdk.py` 的 `make_openai_responses_callback(client)` 或 `make_async_openai_responses_callback(client)`。它們只呼叫 `client.responses.create(**request)`，不建立 client、不讀取憑證，也不在建立 wrapper 時發出請求；request 欄位和值以 keyword arguments 原樣傳入。Mapping response 會原樣回傳；官方 SDK response object 則透過 `model_dump()` 或 `to_dict()` 轉成 loop 接受的 mapping。原始 SDK 例外與 async cancellation 直接傳給呼叫端。Anthropic 對應使用 `make_anthropic_messages_callback(client)` 或 `make_async_anthropic_messages_callback(client)`，呼叫 `client.messages.create(**request)`。
+
+```python
+from clients.maccontrol_provider_sdk import make_openai_responses_callback
+from clients.maccontrol_openai_loop import run_openai_responses_loop
+
+create_response = make_openai_responses_callback(caller_created_openai_client)
+result = run_openai_responses_loop(create_response, adapter, initial_request)
+```
+
 Loop 逐一讀取 Responses `output`。只有一個 `computer_call` 時才交給 adapter，並以該回應的 `id` 作為下一次 `previous_response_id`，把 adapter 回傳且 `call_id` 相符的 `computer_call_output` 放進下一次 `input`。初始 request 的 `model`、`tools`、`instructions` 等欄位會保留；續接時移除 `conversation`，避免和 `previous_response_id` 同時送出。每個回應若有多個 `computer_call`、其他工具呼叫、缺少有效 response ID、狀態未完成或輸出結構錯誤，loop 會在該回應的任何電腦動作派送前停止，並丟出不帶呼叫 ID／payload 的錯誤。
 
 預設最多呼叫模型 8 輪、最多處理 8 個 computer call；呼叫端可調低或提高到硬上限 16。若目前回應要求的動作無法在上限內再送回模型，loop 會回傳 `completed=false` 和固定 `stop_reason`，不派送該動作，也不暴露未處理回應或呼叫 ID。完成時則回傳 `completed=true` 與 `final_response`。Provider callback 錯誤、取消、格式錯誤或 adapter 錯誤均不重試；先前已有 computer call 時會作廢 adapter screenshot token，再原樣拋出錯誤。
 
-離線 `tests/test_maccontrol_openai_loop.py` 使用 fake Responses callback 和 fake MCP transport，涵蓋同步／非同步初始 request、截圖到動作再到最終回應、續接與 call ID 配對、格式錯誤、多個／不支援呼叫、有界停止、callback 失敗、adapter 失敗與取消。測試不匯入 provider SDK、不連 API／網路、不操作 GUI。真實 SDK、provider API 相容性及實機驗收仍為 **NOT RUN／KNOWN ISSUE**。
+離線 `tests/test_maccontrol_openai_loop.py` 使用 fake Responses callback 和 fake MCP transport，涵蓋同步／非同步初始 request、截圖到動作再到最終回應、續接與 call ID 配對、格式錯誤、多個／不支援呼叫、有界停止、callback 失敗、adapter 失敗與取消。新增的 `tests/test_maccontrol_provider_sdk.py` 以 fake client 驗證 wrapper 建立時不發請求、kwargs 傳遞、SDK response object 正規化、例外身分保留、async cancellation 與無效 client surface 拒絕。離線測試不匯入 provider SDK、不連 API／網路、不操作 GUI。真實 SDK 安裝／互通、provider／模型／API 相容性及實機驗收仍為 **NOT RUN**。
 
 ## 有界 Anthropic Messages loop core
 
@@ -70,7 +80,7 @@ Loop 逐一讀取 Responses `output`。只有一個 `computer_call` 時才交給
 
 預設最多 8 個模型回合、16 個 computer blocks；硬上限分別為 16 與 32。若目前批次超過剩餘 block 上限，或沒有可將結果送回模型的回合，整批都不派送，回傳 `completed=false` 及固定 `stop_reason`，不暴露未處理的 tool ID／payload。其他 provider stop reason 會結束 loop 並回傳 `completed=true` 與 `final_response`；這只表示 loop 收到正常 stop，不代表任務效果已驗證。Callback／adapter 錯誤和 async cancellation 不重試；若前面已有 computer blocks，會作廢 screenshot token 並原樣拋出。
 
-離線 `tests/test_maccontrol_anthropic_loop.py` 使用 fake Messages callback 和 fake MCP transport，涵蓋同步／非同步批次續接、ID/type/toolset 配對、格式錯誤、混合工具、跨回合 ID 重複、有界停止、callback／adapter 失敗及取消。測試不匯入 provider SDK、不連 API／網路、不操作 GUI。真實 SDK、API 相容性與實機驗收仍為 **NOT RUN／KNOWN ISSUE**。
+離線 `tests/test_maccontrol_anthropic_loop.py` 使用 fake Messages callback 和 fake MCP transport，涵蓋同步／非同步批次續接、ID/type/toolset 配對、格式錯誤、混合工具、跨回合 ID 重複、有界停止、callback／adapter 失敗及取消；前述 optional SDK callback 另有 sync／async fake-client 測試。測試不匯入 provider SDK、不連 API／網路、不操作 GUI。真實 SDK 安裝／互通、provider／API 相容性與實機驗收仍為 **NOT RUN**。
 
 ## 本機 MCP stdio session
 
