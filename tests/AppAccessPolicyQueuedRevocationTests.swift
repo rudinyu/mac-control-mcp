@@ -84,6 +84,22 @@ private enum AppAccessPolicyQueuedRevocationTests {
         }
     }
 
+    private struct VisualTypeTextMutationResult {
+        let policyReadCount: Int
+        let screenshotTokenMatchedBeforeFirstPair: Bool
+        let targetIdentityMatches: Bool
+        let screenshotWindowIdentityMatches: Bool
+        let policyAllowsMutation: Bool
+        let completedPairs: Int
+        let refusedBeforePair: Int?
+        let tokenConsumptionCount: Int
+        let keyDownEvents: Int
+        let keyUpEvents: Int
+
+        var dispatchCount: Int { keyDownEvents + keyUpEvents }
+        var outcomeUnknownAfterPartialInput: Bool { refusedBeforePair != nil && completedPairs > 0 }
+    }
+
     static func main() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("mac-control-policy-queue-\(UUID().uuidString)", isDirectory: true)
@@ -756,6 +772,143 @@ private enum AppAccessPolicyQueuedRevocationTests {
                 allowedVisualMouse.mouseMoveEvents == 1 && allowedVisualMouse.leftMouseDownEvents == 1 &&
                 allowedVisualMouse.leftMouseUpEvents == 1 && allowedVisualMouse.dispatchCount == 3)
 
+        guard let visualTypeTextOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+            tool: "mac_type_text", background: true, consumesScreenshotBaseline: true) else {
+            throw TestFailure.missingNativeInputPolicyMapping
+        }
+        check("background screenshot-bound visual type text maps exactly to observation plus backgroundInput",
+              visualTypeTextOperations == [.observation, .backgroundInput])
+        let visualTypeTextScreenshotID = "synthetic-visual-type-text-shot"
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let visualTypeTextEntryState = AppAccessPolicyStore.load(at: root)
+        check("visual type text entry grants allow the exact synthetic target and screenshot window",
+              AppAccessPolicyEnforcement.allows(
+                visualTypeTextEntryState, bundleIdentifier: targetBundleID,
+                operations: visualTypeTextOperations) &&
+                AppAccessPolicyEnforcement.matchesAXProcessIdentity(axRefIdentity, axRefIdentity))
+
+        try AppAccessPolicyStore.save(revokedPolicy, at: root)
+        let revokedBeforeVisualTextPair = try runVisualTypeTextMutation(
+            bundleIdentifier: targetBundleID, operations: visualTypeTextOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualTypeTextScreenshotID,
+            currentScreenshotID: visualTypeTextScreenshotID, pairCount: 3, at: root,
+            afterCompletingPair: { _ in })
+        check("revoked visual type text grant before the first pair sends zero events and preserves its token",
+              revokedBeforeVisualTextPair.policyReadCount == 1 &&
+                revokedBeforeVisualTextPair.screenshotTokenMatchedBeforeFirstPair &&
+                !revokedBeforeVisualTextPair.policyAllowsMutation &&
+                revokedBeforeVisualTextPair.completedPairs == 0 &&
+                revokedBeforeVisualTextPair.tokenConsumptionCount == 0 &&
+                revokedBeforeVisualTextPair.dispatchCount == 0)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let replacedVisualTextToken = try runVisualTypeTextMutation(
+            bundleIdentifier: targetBundleID, operations: visualTypeTextOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualTypeTextScreenshotID,
+            currentScreenshotID: "replacement-visual-type-text-shot", pairCount: 2, at: root,
+            afterCompletingPair: { _ in })
+        check("visual type text with a replaced token refuses before consuming or dispatching",
+              !replacedVisualTextToken.screenshotTokenMatchedBeforeFirstPair &&
+                replacedVisualTextToken.completedPairs == 0 &&
+                replacedVisualTextToken.tokenConsumptionCount == 0 &&
+                replacedVisualTextToken.dispatchCount == 0)
+
+        let changedVisualTextWindowID = try runVisualTypeTextMutation(
+            bundleIdentifier: targetBundleID, operations: visualTypeTextOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualTypeTextScreenshotID,
+            currentScreenshotID: visualTypeTextScreenshotID,
+            expectedWindowID: 101, currentWindowID: 102, pairCount: 2, at: root,
+            afterCompletingPair: { _ in })
+        check("visual type text with a changed screenshot window ID refuses before consumption",
+              !changedVisualTextWindowID.screenshotTokenMatchedBeforeFirstPair &&
+                changedVisualTextWindowID.completedPairs == 0 &&
+                changedVisualTextWindowID.tokenConsumptionCount == 0 &&
+                changedVisualTextWindowID.dispatchCount == 0)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let revokedBetweenVisualTextPairs = try runVisualTypeTextMutation(
+            bundleIdentifier: targetBundleID, operations: visualTypeTextOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualTypeTextScreenshotID,
+            currentScreenshotID: visualTypeTextScreenshotID, pairCount: 3, at: root,
+            afterCompletingPair: { completedPair in
+                if completedPair == 1 { try AppAccessPolicyStore.save(revokedPolicy, at: root) }
+            })
+        check("visual type text rechecks between pairs, preserves key-up, and stops before the next down",
+              revokedBetweenVisualTextPairs.policyReadCount == 2 &&
+                !revokedBetweenVisualTextPairs.policyAllowsMutation &&
+                revokedBetweenVisualTextPairs.refusedBeforePair == 2 &&
+                revokedBetweenVisualTextPairs.completedPairs == 1 &&
+                revokedBetweenVisualTextPairs.keyDownEvents == 1 &&
+                revokedBetweenVisualTextPairs.keyUpEvents == 1 &&
+                revokedBetweenVisualTextPairs.tokenConsumptionCount == 1 &&
+                revokedBetweenVisualTextPairs.outcomeUnknownAfterPartialInput)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let reusedVisualTextPID = AppAccessPolicyAXProcessIdentity(
+            pid: axRefIdentity.pid, processStartSeconds: axRefIdentity.processStartSeconds + 1,
+            processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+            bundleIdentifier: axRefIdentity.bundleIdentifier)
+        let mismatchedVisualTextIdentity = try runVisualTypeTextMutation(
+            bundleIdentifier: targetBundleID, operations: visualTypeTextOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: reusedVisualTextPID,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualTypeTextScreenshotID,
+            currentScreenshotID: visualTypeTextScreenshotID, pairCount: 2, at: root,
+            afterCompletingPair: { _ in })
+        check("visual type text with a reused-PID process-start mismatch sends zero events and preserves its token",
+              !mismatchedVisualTextIdentity.targetIdentityMatches &&
+                mismatchedVisualTextIdentity.completedPairs == 0 &&
+                mismatchedVisualTextIdentity.tokenConsumptionCount == 0 &&
+                mismatchedVisualTextIdentity.dispatchCount == 0)
+
+        try markPolicyUnavailable(at: root)
+        let visualTypeTextPolicyUnavailable: Bool
+        if case .unavailable = AppAccessPolicyStore.load(at: root) {
+            visualTypeTextPolicyUnavailable = true
+        } else {
+            visualTypeTextPolicyUnavailable = false
+        }
+        let unavailableVisualText = try runVisualTypeTextMutation(
+            bundleIdentifier: targetBundleID, operations: visualTypeTextOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualTypeTextScreenshotID,
+            currentScreenshotID: visualTypeTextScreenshotID, pairCount: 2, at: root,
+            afterCompletingPair: { _ in })
+        check("unavailable visual type text policy sends zero events and preserves its token",
+              visualTypeTextPolicyUnavailable && !unavailableVisualText.policyAllowsMutation &&
+                unavailableVisualText.completedPairs == 0 &&
+                unavailableVisualText.tokenConsumptionCount == 0 &&
+                unavailableVisualText.dispatchCount == 0)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let allowedVisualTextPairs = try runVisualTypeTextMutation(
+            bundleIdentifier: targetBundleID, operations: visualTypeTextOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualTypeTextScreenshotID,
+            currentScreenshotID: visualTypeTextScreenshotID, pairCount: 3, at: root,
+            afterCompletingPair: { _ in })
+        check("authorized visual type text rechecks each pair and consumes its token exactly once",
+              allowedVisualTextPairs.policyReadCount == 3 &&
+                allowedVisualTextPairs.screenshotTokenMatchedBeforeFirstPair &&
+                allowedVisualTextPairs.targetIdentityMatches &&
+                allowedVisualTextPairs.screenshotWindowIdentityMatches &&
+                allowedVisualTextPairs.policyAllowsMutation &&
+                allowedVisualTextPairs.completedPairs == 3 &&
+                allowedVisualTextPairs.keyDownEvents == 3 &&
+                allowedVisualTextPairs.keyUpEvents == 3 &&
+                allowedVisualTextPairs.tokenConsumptionCount == 1 &&
+                allowedVisualTextPairs.dispatchCount == 6)
+
         let allowedControlResult = try runQueuedMutation(
             bundleIdentifier: controlBundleID, operations: mutationOperations, at: root,
             whileRequestQueued: {})
@@ -1088,6 +1241,78 @@ private enum AppAccessPolicyQueuedRevocationTests {
             mouseMoveEvents: allowed ? 1 : 0,
             leftMouseDownEvents: allowed ? 1 : 0,
             leftMouseUpEvents: allowed ? 1 : 0)
+    }
+
+    private static func runVisualTypeTextMutation(bundleIdentifier: String,
+                                                  operations: [AppAccessPolicyOperation],
+                                                  expectedIdentity: AppAccessPolicyAXProcessIdentity,
+                                                  currentTargetIdentity: AppAccessPolicyAXProcessIdentity,
+                                                  screenshotWindowIdentity: AppAccessPolicyAXProcessIdentity,
+                                                  expectedScreenshotID: String,
+                                                  currentScreenshotID: String?,
+                                                  expectedWindowID: Int = 101,
+                                                  currentWindowID: Int = 101,
+                                                  pairCount: Int,
+                                                  at root: URL,
+                                                  afterCompletingPair: (Int) throws -> Void) throws -> VisualTypeTextMutationResult {
+        guard pairCount > 0 else { throw TestFailure.noEventGroups }
+        let lock = SharedLock("app-access-visual-type-text-\(UUID().uuidString)")
+        let cancellation = Cancellation()
+        defer { lock.unlock() }
+        guard try lock.lock(timeout: 1, cancellation: cancellation) else {
+            throw TestFailure.couldNotAcquireCurrentOwnerLock
+        }
+
+        var policyReadCount = 0
+        var screenshotTokenMatchedBeforeFirstPair = false
+        var targetIdentityMatches = false
+        var screenshotWindowIdentityMatches = false
+        var policyAllowsMutation = false
+        var completedPairs = 0
+        var tokenConsumptionCount = 0
+        var keyDownEvents = 0
+        var keyUpEvents = 0
+
+        func result(refusedBeforePair: Int?) -> VisualTypeTextMutationResult {
+            VisualTypeTextMutationResult(
+                policyReadCount: policyReadCount,
+                screenshotTokenMatchedBeforeFirstPair: screenshotTokenMatchedBeforeFirstPair,
+                targetIdentityMatches: targetIdentityMatches,
+                screenshotWindowIdentityMatches: screenshotWindowIdentityMatches,
+                policyAllowsMutation: policyAllowsMutation,
+                completedPairs: completedPairs,
+                refusedBeforePair: refusedBeforePair,
+                tokenConsumptionCount: tokenConsumptionCount,
+                keyDownEvents: keyDownEvents,
+                keyUpEvents: keyUpEvents)
+        }
+
+        for pairIndex in 1...pairCount {
+            let policyReadWhileHoldingLock = lock.isHeld
+            let currentPolicy = AppAccessPolicyStore.load(at: root)
+            policyReadCount += 1
+            targetIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+                expectedIdentity, currentTargetIdentity)
+            screenshotWindowIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+                expectedIdentity, screenshotWindowIdentity)
+            if completedPairs == 0 {
+                screenshotTokenMatchedBeforeFirstPair = expectedScreenshotID == currentScreenshotID &&
+                    expectedWindowID == currentWindowID
+            }
+            policyAllowsMutation = AppAccessPolicyEnforcement.allows(
+                currentPolicy, bundleIdentifier: bundleIdentifier, operations: operations)
+            let baselineMatches = completedPairs > 0 || screenshotTokenMatchedBeforeFirstPair
+            let authorized = policyReadWhileHoldingLock && baselineMatches && targetIdentityMatches &&
+                screenshotWindowIdentityMatches && policyAllowsMutation
+            guard authorized else { return result(refusedBeforePair: pairIndex) }
+
+            if completedPairs == 0 { tokenConsumptionCount += 1 }
+            keyDownEvents += 1
+            keyUpEvents += 1
+            completedPairs += 1
+            try afterCompletingPair(completedPairs)
+        }
+        return result(refusedBeforePair: nil)
     }
 
     private static func markPolicyUnavailable(at root: URL) throws {

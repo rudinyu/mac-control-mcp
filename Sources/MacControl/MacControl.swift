@@ -9623,6 +9623,8 @@ private final class MacControlServer: MCPServer {
 
         let (target, window, foregroundBefore, initialResponder) = try visualBackgroundTarget(
             args, policyTool: "mac_type_text", expectedRoute: expectedRoute)
+        let expectedScreenshotID = args["screenshot_id"] as? String
+        let expectedTargetIdentity = appAccessPolicyIdentity(target)?.identity
         var events: [(downSource: NSEvent, down: CGEvent, upSource: NSEvent, up: CGEvent)] = []
         for piece in chunks {
             let down = try windowBoundVisualEvent(window: window, keyDown: true, characters: piece,
@@ -9639,6 +9641,7 @@ private final class MacControlServer: MCPServer {
         var hasPinnedResponder = initialResponder != nil
         try cancellation.check()
         for pair in events {
+            var screenshotConsumedBeforeFirstDown = false
             do {
                 try cancellation.check()
                 try requireUnlocked()
@@ -9655,12 +9658,28 @@ private final class MacControlServer: MCPServer {
                 } else if !sameVisualResponder(pinnedResponder, route.focusedElement) {
                     throw visualKeyboardFailure("The keyboard responder changed after an earlier text chunk; no later text was sent. Inspect the app before retrying.", .focusLost, appName: target.localizedName ?? window.appName)
                 }
+                if expectedRoute == nil {
+                    let firstPair = posted == 0
+                    if try recheckVisualInputPolicy(
+                        args, target: target, window: window, tool: "mac_type_text",
+                        expectedScreenshotID: expectedScreenshotID,
+                        expectedIdentity: expectedTargetIdentity,
+                        requireScreenshotBaseline: firstPair,
+                        operation: firstPair ? "the text chunk was sent" : "the next text chunk was sent") {
+                        if firstPair {
+                            guard consumeVisualScreenshot(args) else {
+                                throw visualKeyboardFailure("The screenshot authorization changed before text input; capture the target window again.", .staleScreenshot, appName: target.localizedName ?? window.appName)
+                            }
+                            screenshotConsumedBeforeFirstDown = true
+                        }
+                    }
+                }
             } catch {
                 throw partialBackgroundFailure(error, eventsPosted: posted)
             }
             // Keep each down/up pair together. A focus change stops later chunks while preserving the key-up.
             pair.down.postToPid(target.processIdentifier)
-            if posted == 0 { consumeVisualScreenshot(args) }
+            if posted == 0 && !screenshotConsumedBeforeFirstDown { consumeVisualScreenshot(args) }
             posted += 1
             usleep(backgroundKeyMicroseconds)
             pair.up.postToPid(target.processIdentifier)
@@ -9709,9 +9728,11 @@ private final class MacControlServer: MCPServer {
             guard let expectedScreenshotID else {
                 throw visualKeyboardFailure("The visual screenshot ID is missing; no key was sent.", .staleScreenshot, appName: name)
             }
-            if try recheckVisualKeyPolicy(args, target: target, window: window,
-                                          expectedScreenshotID: expectedScreenshotID,
-                                          expectedIdentity: expectedTargetIdentity) {
+            if try recheckVisualInputPolicy(
+                args, target: target, window: window, tool: "mac_key",
+                expectedScreenshotID: expectedScreenshotID,
+                expectedIdentity: expectedTargetIdentity,
+                requireScreenshotBaseline: true, operation: "the key was sent") {
                 guard consumeVisualScreenshot(args) else {
                     throw visualKeyboardFailure("The screenshot authorization changed before the key was sent; capture the target window again.", .staleScreenshot, appName: name)
                 }
@@ -9891,14 +9912,17 @@ private final class MacControlServer: MCPServer {
         return true
     }
 
-    /// Rechecks the exact visual screenshot and its observation/backgroundInput grants before a
-    /// visual key attempt. A managed refusal leaves the one-use screenshot token available because
-    /// no key event has started; successful authorization consumes it immediately before key-down.
-    private func recheckVisualKeyPolicy(_ args: [String: Any],
-                                        target: NSRunningApplication,
-                                        window: ScreenshotWindowTarget,
-                                        expectedScreenshotID: String,
-                                        expectedIdentity: AppAccessPolicyAXProcessIdentity?) throws -> Bool {
+    /// Rechecks the exact visual keyboard route and its observation/backgroundInput grants.
+    /// The first managed attempt also requires the original screenshot token; later text chunks
+    /// keep checking the current grant and process identity after that one-use token is consumed.
+    private func recheckVisualInputPolicy(_ args: [String: Any],
+                                          target: NSRunningApplication,
+                                          window: ScreenshotWindowTarget,
+                                          tool: String,
+                                          expectedScreenshotID: String?,
+                                          expectedIdentity: AppAccessPolicyAXProcessIdentity?,
+                                          requireScreenshotBaseline: Bool,
+                                          operation: String) throws -> Bool {
         let policyState = AppAccessPolicyStore.load()
         if case .legacy = policyState { return false }
 
@@ -9906,20 +9930,24 @@ private final class MacControlServer: MCPServer {
             ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
         }
         func staleScreenshot() -> ToolFailure {
-            visualKeyboardFailure("The exact screenshot authorization changed before the key was sent; capture the target window again.",
+            visualKeyboardFailure("The exact screenshot authorization changed before \(operation); capture the target window again.",
                                   .staleScreenshot, appName: target.localizedName ?? window.appName)
         }
 
         guard let screenshotID = args["screenshot_id"] as? String,
-              screenshotID == expectedScreenshotID,
-              let capture = lastCapture,
-              capture.screenshotID == expectedScreenshotID,
-              case .window(let capturedWindow, _) = capture.coordinates,
-              capturedWindow.pid == window.pid,
-              capturedWindow.windowID == window.windowID,
-              capturedWindow.processStart.tv_sec == window.processStart.tv_sec,
-              capturedWindow.processStart.tv_usec == window.processStart.tv_usec else {
+              screenshotID == expectedScreenshotID else {
             throw staleScreenshot()
+        }
+        if requireScreenshotBaseline {
+            guard let capture = lastCapture,
+                  capture.screenshotID == expectedScreenshotID,
+                  case .window(let capturedWindow, _) = capture.coordinates,
+                  capturedWindow.pid == window.pid,
+                  capturedWindow.windowID == window.windowID,
+                  capturedWindow.processStart.tv_sec == window.processStart.tv_sec,
+                  capturedWindow.processStart.tv_usec == window.processStart.tv_usec else {
+                throw staleScreenshot()
+            }
         }
 
         guard let expectedIdentity,
@@ -9927,10 +9955,10 @@ private final class MacControlServer: MCPServer {
               expectedIdentity.processStartSeconds == Int64(window.processStart.tv_sec),
               expectedIdentity.processStartMicroseconds == window.processStart.tv_usec,
               let operations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
-                tool: "mac_key", background: true, consumesScreenshotBaseline: true),
+                tool: tool, background: true, consumesScreenshotBaseline: true),
               operations == [.observation, .backgroundInput],
               let currentTarget = try nativeInputTarget(
-                args, tool: "mac_key", background: true, consumesScreenshotBaseline: true,
+                args, tool: tool, background: true, consumesScreenshotBaseline: true,
                 policyState: policyState, capturedWindow: window),
               currentTarget.processIdentifier == target.processIdentifier,
               let currentTargetIdentity = appAccessPolicyIdentity(currentTarget)?.identity,
