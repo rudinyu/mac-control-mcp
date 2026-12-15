@@ -278,6 +278,8 @@ python3 -B "$project_dir/tests/test_computer_client.py"
 python3 -B "$project_dir/tests/test_maccontrol_openai_loop.py"
 python3 -B "$project_dir/tests/test_maccontrol_anthropic_loop.py"
 python3 -B "$project_dir/tests/test_maccontrol_mcp_session.py"
+# SDK-free provider loops use real local stdio sessions backed only by the synthetic MCP fixture.
+python3 -B "$project_dir/tests/test_maccontrol_mcp_transport_e2e.py"
 # Read-only local-process discovery uses only initialize/initialized and tools/list; it never calls a tool.
 python3 -B "$project_dir/tests/test_maccontrol_mcp_server_discovery.py" \
   "$project_dir/.build/mac-control-mcp"

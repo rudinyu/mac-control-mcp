@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import sys
@@ -28,6 +29,17 @@ def _response(request_id: Any, result: Any, *, mode: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": request_id, "result": result}
 
 
+def _synthetic_jpeg() -> str:
+    width, height = 64, 48
+    frame = (
+        b"\xff\xc0\x00\x11\x08"
+        + height.to_bytes(2, "big")
+        + width.to_bytes(2, "big")
+        + b"\x03\x01\x11\x00\x02\x11\x00\x03\x11\x00"
+    )
+    return base64.b64encode(b"\xff\xd8" + frame + b"\xff\xd9").decode("ascii")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", default="normal")
@@ -51,6 +63,8 @@ def main() -> int:
             os._exit(5)
         method = request.get("method")
         if method == "initialize":
+            if args.mode == "computer_use_e2e":
+                _record(args.marker, "initialize")
             if args.mode == "early_init_exit":
                 _record(args.marker, "early_init_exit")
                 os._exit(7)
@@ -67,6 +81,8 @@ def main() -> int:
             _send(response)
         elif method == "notifications/initialized":
             initialized = True
+            if args.mode == "computer_use_e2e":
+                _record(args.marker, "notifications/initialized")
         elif method == "notifications/cancelled":
             _record(args.marker, "cancelled")
         elif method == "tools/list":
@@ -180,9 +196,75 @@ def main() -> int:
             _send(_response(request.get("id"), result, mode=args.mode))
         elif method == "tools/call":
             call_count += 1
-            _record(args.marker, "call")
+            _record(args.marker, "tools/call" if args.mode == "computer_use_e2e" else "call")
             if args.mode == "early_call_exit":
                 os._exit(8)
+            if args.mode == "computer_use_e2e":
+                params = request.get("params", {})
+                call_arguments = params.get("arguments") if isinstance(params, dict) else None
+                if not isinstance(call_arguments, dict):
+                    result: Any = {"isError": True, "content": []}
+                else:
+                    common_target = {
+                        "app": "SyntheticApp",
+                        "background": True,
+                        "full_resolution": False,
+                        "window_id": 45,
+                    }
+                    if call_count == 1:
+                        expected = {**common_target, "action": "screenshot"}
+                    elif call_count == 2:
+                        expected = {
+                            **common_target,
+                            "action": "click",
+                            "pid": 123,
+                            "screenshot_id": "synthetic-screen-1",
+                            "x": 5,
+                            "y": 7,
+                        }
+                    else:
+                        expected = {}
+                    request_is_valid = (
+                        initialized is True
+                        and params.get("name") == "mac_computer_use"
+                        and call_arguments == expected
+                    )
+                    if not request_is_valid:
+                        result = {"isError": True, "content": []}
+                    else:
+                        action = call_arguments["action"]
+                        screenshot_id = f"synthetic-screen-{call_count}"
+                        result = {
+                            "isError": False,
+                            "structuredContent": {
+                                "action": action,
+                                "app": "SyntheticApp",
+                                "bundle_id": "test.synthetic.app",
+                                "pid": 123,
+                                "window_id": 45,
+                                "background": True,
+                                "mode": "background_window",
+                                "full_resolution": False,
+                                "coordinate_space": "image_pixels_top_left",
+                                "width": 64,
+                                "height": 48,
+                                "image_width": 64,
+                                "image_height": 48,
+                                "screenshot_id": screenshot_id,
+                                "keyboard_ready": action == "click",
+                                "event_posted": action == "click",
+                                "delivered": "unknown" if action == "click" else False,
+                                "verified": False,
+                                "foreground_changed": False,
+                            },
+                            "content": [{
+                                "type": "image",
+                                "mimeType": "image/jpeg",
+                                "data": _synthetic_jpeg(),
+                            }],
+                        }
+                _send(_response(request.get("id"), result, mode=args.mode))
+                continue
             if args.mode in {"timeout", "async_cancel"}:
                 time.sleep(0.25)
             if args.mode == "malformed_json":
