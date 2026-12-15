@@ -9737,8 +9737,22 @@ private final class MacControlServer: MCPServer {
                 } else if !sameVisualResponder(pinnedResponder, route.focusedElement) {
                     throw visualKeyboardFailure("The keyboard responder changed after an earlier text chunk; no later text was sent. Inspect the app before retrying.", .focusLost, appName: target.localizedName ?? window.appName)
                 }
-                if expectedRoute == nil {
-                    let firstPair = posted == 0
+                let firstPair = posted == 0
+                if let expectedRoute {
+                    // Window-numbered SkyLight keyboard input keeps its screenshot token until
+                    // the first key-down is posted, but the first pair must still prove that
+                    // the original capture is present. Later pairs recheck route/grants after
+                    // the one-use capture has been consumed.
+                    _ = try recheckVisualInputPolicy(
+                        args, target: target, window: window, tool: "mac_type_text",
+                        expectedScreenshotID: expectedScreenshotID,
+                        expectedIdentity: expectedTargetIdentity,
+                        requireScreenshotBaseline: firstPair,
+                        operation: firstPair ? "the text chunk was sent" : "the next text chunk was sent",
+                        expectedRoute: expectedRoute,
+                        currentForeground: route.foregroundApp,
+                        currentResponder: route.focusedElement)
+                } else {
                     if try recheckVisualInputPolicy(
                         args, target: target, window: window, tool: "mac_type_text",
                         expectedScreenshotID: expectedScreenshotID,
@@ -9803,7 +9817,16 @@ private final class MacControlServer: MCPServer {
         let keys = (modifiers + [keyName]).joined(separator: "+")
         let name = target.localizedName ?? window.appName
         var screenshotConsumedBeforeKeyDown = false
-        if expectedRoute == nil {
+        if let expectedRoute {
+            _ = try recheckVisualInputPolicy(
+                args, target: target, window: window, tool: "mac_key",
+                expectedScreenshotID: expectedScreenshotID,
+                expectedIdentity: expectedTargetIdentity,
+                requireScreenshotBaseline: true, operation: "the key was sent",
+                expectedRoute: expectedRoute,
+                currentForeground: route.foregroundApp,
+                currentResponder: route.focusedElement)
+        } else {
             guard let expectedScreenshotID else {
                 throw visualKeyboardFailure("The visual screenshot ID is missing; no key was sent.", .staleScreenshot, appName: name)
             }
@@ -10001,7 +10024,10 @@ private final class MacControlServer: MCPServer {
                                           expectedScreenshotID: String?,
                                           expectedIdentity: AppAccessPolicyAXProcessIdentity?,
                                           requireScreenshotBaseline: Bool,
-                                          operation: String) throws -> Bool {
+                                          operation: String,
+                                          expectedRoute: VisualKeyboardExpectation? = nil,
+                                          currentForeground: NSRunningApplication? = nil,
+                                          currentResponder: AXUIElement? = nil) throws -> Bool {
         let policyState = AppAccessPolicyStore.load()
         if case .legacy = policyState { return false }
 
@@ -10045,6 +10071,18 @@ private final class MacControlServer: MCPServer {
               currentTargetIdentity == expectedIdentity,
               dispatchedTargetIdentity == expectedIdentity else {
             throw deny()
+        }
+
+        if let expectedRoute {
+            guard expectedRoute.targetPID == target.processIdentifier,
+                  expectedRoute.targetPID == window.pid,
+                  expectedRoute.windowID == window.windowID,
+                  let currentForeground,
+                  !currentForeground.isTerminated,
+                  currentForeground.processIdentifier == expectedRoute.foregroundPID,
+                  sameVisualResponder(expectedRoute.responder, currentResponder) else {
+                throw deny()
+            }
         }
 
         let latestPolicy = AppAccessPolicyStore.load()
