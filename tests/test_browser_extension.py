@@ -139,6 +139,27 @@ class BrowserExtensionTests(unittest.TestCase):
         self.assertIn('try beforeWrite?()', wire)
         self.assertIn('"mac_browser_tabs", "mac_browser_snapshot", "mac_browser_action", "mac_browser_navigate", "mac_browser_download", "mac_browser_download_status"', mac_control)
 
+    def test_managed_chrome_firefox_actions_refresh_identity_and_policy_before_bridge(self):
+        browser_control = (ROOT / "Sources/MacControl/BrowserControl.swift").read_text(encoding="utf-8")
+        policy = (ROOT / "Sources/Shared/AppAccessPolicy.swift").read_text(encoding="utf-8")
+        self.assertIn('if name == "mac_browser_action", (browser == "chrome" || browser == "firefox"),', browser_control)
+        self.assertIn('case .managed = policyState', browser_control)
+        self.assertIn('AppAccessPolicyEnforcement.allowsBrowserRequest(', browser_control)
+        self.assertIn('dispatchBrowserActionWithFreshPolicy(', browser_control)
+        self.assertIn('resolveCurrentIdentity: {\n                        currentBrowserProcessIdentity(browserKind: browser,', browser_control)
+        self.assertIn('loadCurrentPolicy: { AppAccessPolicyStore.load() }', browser_control)
+        self.assertIn('let needsProcessStartIdentity = name == "mac_browser_action"', browser_control)
+        self.assertIn('includeProcessStartIdentity: needsProcessStartIdentity', browser_control)
+        self.assertIn('currentBrowserProcessIdentity(browserKind: browser,\n                                                      includeProcessStartIdentity: true)', browser_control)
+        self.assertIn('processStartTime(application.processIdentifier)', browser_control)
+        self.assertIn('processStartSeconds: processStart.tv_sec', browser_control)
+        self.assertIn('processStartMicroseconds: Int(processStart.tv_usec)', browser_control)
+        self.assertIn('let currentIdentity = resolveCurrentIdentity()', policy)
+        self.assertIn('let currentPolicy = loadCurrentPolicy()', policy)
+        self.assertLess(policy.index('let currentIdentity = resolveCurrentIdentity()'),
+                        policy.index('let currentPolicy = loadCurrentPolicy()'))
+        self.assertIn('guard case .identifiedProcess = currentIdentity,\n              currentIdentity == initiallyResolvedIdentity else { return nil }', policy)
+
     def test_navigation_is_authorized_same_tab_only_and_never_reads_content(self):
         core = (EXTENSION / "shared/background-core.js").read_text(encoding="utf-8")
         swift = (ROOT / "Sources/MacControl/BrowserControl.swift").read_text(encoding="utf-8")
@@ -300,6 +321,7 @@ class BrowserExtensionTests(unittest.TestCase):
             ROOT / "Sources/MacControl/BrowserControl.swift",
             ROOT / "Sources/MacControl/CapabilityDiagnostics.swift",
             ROOT / "Sources/MacControl/Failure.swift",
+            ROOT / "Sources/MacControl/RefRegistry.swift",
             ROOT / "Sources/Shared/BrowserNativeWire.swift",
             ROOT / "Sources/Shared/Cancellation.swift",
             ROOT / "Sources/Shared/CurtainState.swift",

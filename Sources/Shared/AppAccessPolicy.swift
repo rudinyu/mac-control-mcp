@@ -406,12 +406,18 @@ enum AppAccessPolicyEditor {
 }
 
 /// A fail-closed result from resolving the one live application instance expected for a browser.
-/// Managed browser access requires `.identified` with the exact bundle ID and a live process.
+/// Browser actions that need a fresh dispatch-time check use `.identifiedProcess` so a relaunched process
+/// with the same bundle ID cannot inherit the prior process's grant check.
 enum BrowserProcessIdentityResolution: Equatable {
     case unavailable
     case missing
     case ambiguous
     case identified(bundleIdentifier: String, isRunning: Bool)
+    case identifiedProcess(bundleIdentifier: String,
+                           pid: pid_t,
+                           processStartSeconds: Int,
+                           processStartMicroseconds: Int,
+                           isRunning: Bool)
 }
 
 enum AppAccessPolicyEnforcement {
@@ -571,9 +577,25 @@ enum AppAccessPolicyEnforcement {
         case .unavailable:
             return false
         case .managed:
-            guard let processIdentity,
-                  case .identified(let bundleIdentifier, let isRunning) = processIdentity,
-                  isRunning, bundleIdentifier == expectedBundleIdentifier else { return false }
+            guard let processIdentity else { return false }
+            if tool == "mac_browser_action" && (browserKind == "chrome" || browserKind == "firefox") {
+                guard case .identifiedProcess(let bundleIdentifier, _, _, _, let isRunning) = processIdentity,
+                      isRunning, bundleIdentifier == expectedBundleIdentifier else { return false }
+                return allows(state, bundleIdentifier: expectedBundleIdentifier, operations: operations)
+            }
+            let bundleIdentifier: String
+            let isRunning: Bool
+            switch processIdentity {
+            case .identified(let resolvedBundleIdentifier, let running):
+                bundleIdentifier = resolvedBundleIdentifier
+                isRunning = running
+            case .identifiedProcess(let resolvedBundleIdentifier, _, _, _, let running):
+                bundleIdentifier = resolvedBundleIdentifier
+                isRunning = running
+            case .unavailable, .missing, .ambiguous:
+                return false
+            }
+            guard isRunning, bundleIdentifier == expectedBundleIdentifier else { return false }
             return allows(state, bundleIdentifier: expectedBundleIdentifier, operations: operations)
         }
     }
@@ -587,6 +609,27 @@ enum AppAccessPolicyEnforcement {
         guard allowsBrowserRequest(state: state, browserKind: browserKind,
                                    tool: tool, processIdentity: processIdentity) else { return nil }
         return try dispatch()
+    }
+
+    /// Refreshes the exact live browser identity, then the current policy, immediately before
+    /// dispatching a managed Chrome/Firefox action. Other browser routes keep their existing gate.
+    static func dispatchBrowserActionWithFreshPolicy<T>(
+        browserKind: String,
+        initiallyResolvedIdentity: BrowserProcessIdentityResolution,
+        resolveCurrentIdentity: () -> BrowserProcessIdentityResolution?,
+        loadCurrentPolicy: () -> AppAccessPolicyStoreState,
+        dispatch: () throws -> T
+    ) rethrows -> T? {
+        guard (browserKind == "chrome" || browserKind == "firefox"),
+              case .identifiedProcess = initiallyResolvedIdentity else { return nil }
+
+        let currentIdentity = resolveCurrentIdentity()
+        let currentPolicy = loadCurrentPolicy()
+        guard case .identifiedProcess = currentIdentity,
+              currentIdentity == initiallyResolvedIdentity else { return nil }
+        return try dispatchBrowserRequestIfAllowed(
+            state: currentPolicy, browserKind: browserKind, tool: "mac_browser_action",
+            processIdentity: currentIdentity, dispatch: dispatch)
     }
 }
 

@@ -741,14 +741,27 @@ private enum AppAccessPolicyEnforcementTests {
         let browserManaged = AppAccessPolicyStoreState.managed(browserPolicy)
         let browserRoutes = ["mac_browser_tabs", "mac_browser_snapshot", "mac_browser_action",
                              "mac_browser_navigate", "mac_browser_download", "mac_browser_download_status"]
+        let chromePID: pid_t = 501
+        let firefoxPID: pid_t = 502
+        let processStartSeconds = 1_700_000_000
+        let processStartMicroseconds = 123_456
         let liveChrome = BrowserProcessIdentityResolution.identified(
             bundleIdentifier: "com.google.Chrome", isRunning: true)
+        let liveChromeProcess = BrowserProcessIdentityResolution.identifiedProcess(
+            bundleIdentifier: "com.google.Chrome", pid: chromePID,
+            processStartSeconds: processStartSeconds,
+            processStartMicroseconds: processStartMicroseconds, isRunning: true)
+        let liveFirefoxProcess = BrowserProcessIdentityResolution.identifiedProcess(
+            bundleIdentifier: "org.mozilla.firefox", pid: firefoxPID,
+            processStartSeconds: processStartSeconds,
+            processStartMicroseconds: processStartMicroseconds, isRunning: true)
         var browserDispatches = 0
         var allBrowserRoutesDispatched = true
         for route in browserRoutes {
+            let routeIdentity = route == "mac_browser_action" ? liveChromeProcess : liveChrome
             let result = AppAccessPolicyEnforcement.dispatchBrowserRequestIfAllowed(
                 state: browserManaged, browserKind: "chrome", tool: route,
-                processIdentity: liveChrome, dispatch: {
+                processIdentity: routeIdentity, dispatch: {
                     browserDispatches += 1
                     return "dispatched"
                 })
@@ -756,6 +769,159 @@ private enum AppAccessPolicyEnforcementTests {
         }
         check("managed policy dispatches every allowed browser route after its pre-bridge gate",
               allBrowserRoutesDispatched && browserDispatches == browserRoutes.count)
+
+        let refreshedBrowserCases: [(String, String, pid_t, BrowserProcessIdentityResolution)] = [
+            ("chrome", "com.google.Chrome", chromePID, liveChromeProcess),
+            ("firefox", "org.mozilla.firefox", firefoxPID, liveFirefoxProcess)
+        ]
+        for (browserKind, bundleIdentifier, processPID, initialIdentity) in refreshedBrowserCases {
+            let weakIdentity = BrowserProcessIdentityResolution.identified(
+                bundleIdentifier: bundleIdentifier, isRunning: true)
+            var weakIdentityDispatches = 0
+            let weakIdentityAction = AppAccessPolicyEnforcement.dispatchBrowserRequestIfAllowed(
+                state: browserManaged, browserKind: browserKind, tool: "mac_browser_action",
+                processIdentity: weakIdentity, dispatch: {
+                    weakIdentityDispatches += 1
+                    return "dispatched"
+                })
+            check("managed \(browserKind) action denies weak bundle-only identity before dispatch",
+                  weakIdentityAction == nil && weakIdentityDispatches == 0)
+
+            let revokedPolicy = AppAccessPolicyStoreState.managed(try AppAccessPolicyEditor.updating(
+                policy: browserPolicy, bundleIdentifier: bundleIdentifier,
+                operation: .backgroundInput, allowed: false))
+            check("managed \(browserKind) action entry grant allows its exact process identity",
+                  AppAccessPolicyEnforcement.allowsBrowserRequest(
+                    state: browserManaged, browserKind: browserKind, tool: "mac_browser_action",
+                    processIdentity: initialIdentity))
+
+            var finalPolicy: AppAccessPolicyStoreState = browserManaged
+            var refreshOrder: [String] = []
+            var revokeDispatches = 0
+            let revokedAction = AppAccessPolicyEnforcement.dispatchBrowserActionWithFreshPolicy(
+                browserKind: browserKind,
+                initiallyResolvedIdentity: initialIdentity,
+                resolveCurrentIdentity: {
+                    refreshOrder.append("identity")
+                    finalPolicy = revokedPolicy
+                    return initialIdentity
+                },
+                loadCurrentPolicy: {
+                    refreshOrder.append("policy")
+                    return finalPolicy
+                },
+                dispatch: {
+                    revokeDispatches += 1
+                    return "dispatched"
+                })
+            check("managed \(browserKind) action reloads policy after identity refresh and blocks revoke",
+                  revokedAction == nil && revokeDispatches == 0 && refreshOrder == ["identity", "policy"])
+
+            finalPolicy = browserManaged
+            refreshOrder.removeAll()
+            var unavailableDispatches = 0
+            let unavailableAction = AppAccessPolicyEnforcement.dispatchBrowserActionWithFreshPolicy(
+                browserKind: browserKind,
+                initiallyResolvedIdentity: initialIdentity,
+                resolveCurrentIdentity: {
+                    refreshOrder.append("identity")
+                    finalPolicy = .unavailable
+                    return initialIdentity
+                },
+                loadCurrentPolicy: {
+                    refreshOrder.append("policy")
+                    return finalPolicy
+                },
+                dispatch: {
+                    unavailableDispatches += 1
+                    return "dispatched"
+                })
+            check("managed \(browserKind) action fails closed when refreshed policy is unavailable",
+                  unavailableAction == nil && unavailableDispatches == 0 &&
+                    refreshOrder == ["identity", "policy"])
+
+            let otherBundleIdentifier = bundleIdentifier == "com.google.Chrome"
+                ? "org.mozilla.firefox" : "com.google.Chrome"
+            let changedIdentities: [BrowserProcessIdentityResolution?] = [
+                .missing, .ambiguous, .unavailable,
+                nil,
+                .identifiedProcess(bundleIdentifier: otherBundleIdentifier, pid: processPID,
+                                   processStartSeconds: processStartSeconds,
+                                   processStartMicroseconds: processStartMicroseconds, isRunning: true),
+                .identifiedProcess(bundleIdentifier: bundleIdentifier, pid: processPID + 1,
+                                   processStartSeconds: processStartSeconds,
+                                   processStartMicroseconds: processStartMicroseconds, isRunning: true),
+                .identifiedProcess(bundleIdentifier: bundleIdentifier, pid: processPID,
+                                   processStartSeconds: processStartSeconds + 1,
+                                   processStartMicroseconds: processStartMicroseconds, isRunning: true),
+                .identifiedProcess(bundleIdentifier: bundleIdentifier, pid: processPID,
+                                   processStartSeconds: processStartSeconds,
+                                   processStartMicroseconds: processStartMicroseconds + 1, isRunning: true),
+                .identifiedProcess(bundleIdentifier: bundleIdentifier, pid: processPID,
+                                   processStartSeconds: processStartSeconds,
+                                   processStartMicroseconds: processStartMicroseconds, isRunning: false)
+            ]
+            var allChangedIdentitiesDenied = true
+            var changedIdentityDispatches = 0
+            for changedIdentity in changedIdentities {
+                let result = AppAccessPolicyEnforcement.dispatchBrowserActionWithFreshPolicy(
+                    browserKind: browserKind,
+                    initiallyResolvedIdentity: initialIdentity,
+                    resolveCurrentIdentity: { changedIdentity },
+                    loadCurrentPolicy: { browserManaged },
+                    dispatch: {
+                        changedIdentityDispatches += 1
+                        return "dispatched"
+                    })
+                allChangedIdentitiesDenied = allChangedIdentitiesDenied && result == nil
+            }
+            check("managed \(browserKind) action denies unknown, unavailable, or replaced browser identity",
+                  allChangedIdentitiesDenied && changedIdentityDispatches == 0)
+
+            var allowedActionDispatches = 0
+            let allowedAction = AppAccessPolicyEnforcement.dispatchBrowserActionWithFreshPolicy(
+                browserKind: browserKind,
+                initiallyResolvedIdentity: initialIdentity,
+                resolveCurrentIdentity: { initialIdentity },
+                loadCurrentPolicy: { browserManaged },
+                dispatch: {
+                    allowedActionDispatches += 1
+                    return "dispatched"
+                })
+            check("managed \(browserKind) action with fresh grant and identity dispatches exactly once",
+                  allowedAction == "dispatched" && allowedActionDispatches == 1)
+        }
+
+        var excludedSafariIdentityResolutions = 0
+        var excludedSafariPolicyLoads = 0
+        var excludedSafariDispatches = 0
+        let excludedSafariAction = AppAccessPolicyEnforcement.dispatchBrowserActionWithFreshPolicy(
+            browserKind: "safari", initiallyResolvedIdentity: .ambiguous,
+            resolveCurrentIdentity: {
+                excludedSafariIdentityResolutions += 1
+                return .ambiguous
+            },
+            loadCurrentPolicy: {
+                excludedSafariPolicyLoads += 1
+                return browserManaged
+            },
+            dispatch: {
+                excludedSafariDispatches += 1
+                return "dispatched"
+            })
+        check("the fresh managed action helper excludes Safari without refreshing or dispatching",
+              excludedSafariAction == nil && excludedSafariIdentityResolutions == 0 &&
+                excludedSafariPolicyLoads == 0 && excludedSafariDispatches == 0)
+        var safariActionDispatches = 0
+        let safariAction = AppAccessPolicyEnforcement.dispatchBrowserRequestIfAllowed(
+            state: browserManaged, browserKind: "safari", tool: "mac_browser_action",
+            processIdentity: .identified(bundleIdentifier: "com.apple.Safari", isRunning: true),
+            dispatch: {
+                safariActionDispatches += 1
+                return "dispatched"
+            })
+        check("managed Safari action keeps its existing bundle-only gate",
+              safariAction == "dispatched" && safariActionDispatches == 1)
 
         let deniedBrowserIdentities: [BrowserProcessIdentityResolution?] = [
             .missing, .unavailable, .ambiguous,
