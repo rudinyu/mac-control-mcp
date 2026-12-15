@@ -185,7 +185,7 @@ class BrowserExtensionTests(unittest.TestCase):
                 self.assertIn("dispatchBrowserObservationWithFreshPolicy(", browser_control)
                 self.assertIn('initiallyResolvedIdentity: processIdentity', browser_control)
                 self.assertIn('loadCurrentPolicy: { AppAccessPolicyStore.load() }', browser_control)
-                self.assertIn("requireManagedPolicy: true", policy)
+                self.assertIn("guard case .managed = currentPolicy else { return nil }", policy)
                 self.assertIn("entry observation grant accepts exact process identity", swift_tests)
                 self.assertIn("with fresh grant and identity dispatches exactly once", swift_tests)
                 self.assertIn("blocks observation revoke after identity refresh", swift_tests)
@@ -208,6 +208,33 @@ class BrowserExtensionTests(unittest.TestCase):
         self.assertNotIn('dispatchBrowserDownloadWithFreshPolicy', unsupported_branch)
         self.assertIn('name == "mac_browser_download_status"', browser_control)
         self.assertIn('"mac_browser_download_status"', policy)
+
+    def test_managed_fresh_browser_gates_reject_policy_downgrade_to_legacy(self):
+        browser_control = (ROOT / "Sources/MacControl/BrowserControl.swift").read_text(encoding="utf-8")
+        policy = (ROOT / "Sources/Shared/AppAccessPolicy.swift").read_text(encoding="utf-8")
+        swift_tests = (ROOT / "tests/AppAccessPolicyEnforcementTests.swift").read_text(encoding="utf-8")
+        helper_start = policy.index("private static func dispatchManagedBrowserRequestWithFreshPolicy")
+        helper_end = policy.index("\n    }\n}\n\nenum AppAccessPolicyStore", helper_start)
+        fresh_helper = policy[helper_start:helper_end]
+        self.assertIn("guard case .managed = currentPolicy else { return nil }", fresh_helper)
+        self.assertNotIn("requireManagedPolicy", fresh_helper)
+
+        for route in ("action", "navigation", "download"):
+            with self.subTest(route=route):
+                self.assertIn(
+                    f"managed \\(browserKind) {route} fails closed if refreshed policy returns to legacy",
+                    swift_tests,
+                )
+
+        fallback_start = browser_control.index(
+            "} else {\n            guard let result = try AppAccessPolicyEnforcement.dispatchBrowserRequestIfAllowed("
+        )
+        fallback_end = browser_control.index("\n            dispatchedResult = result", fallback_start)
+        legacy_entry_fallback = browser_control[fallback_start:fallback_end]
+        self.assertIn("dispatchBrowserRequestIfAllowed(", legacy_entry_fallback)
+        self.assertNotIn("dispatchBrowserActionWithFreshPolicy", legacy_entry_fallback)
+        self.assertNotIn("dispatchBrowserNavigationWithFreshPolicy", legacy_entry_fallback)
+        self.assertNotIn("dispatchBrowserDownloadWithFreshPolicy", legacy_entry_fallback)
 
     def test_navigation_is_authorized_same_tab_only_and_never_reads_content(self):
         core = (EXTENSION / "shared/background-core.js").read_text(encoding="utf-8")

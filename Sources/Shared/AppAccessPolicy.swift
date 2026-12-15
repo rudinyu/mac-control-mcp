@@ -681,7 +681,6 @@ enum AppAccessPolicyEnforcement {
             initiallyResolvedIdentity: initiallyResolvedIdentity,
             resolveCurrentIdentity: resolveCurrentIdentity,
             loadCurrentPolicy: loadCurrentPolicy,
-            requireManagedPolicy: true,
             dispatch: dispatch)
     }
 
@@ -691,7 +690,6 @@ enum AppAccessPolicyEnforcement {
         initiallyResolvedIdentity: BrowserProcessIdentityResolution,
         resolveCurrentIdentity: () -> BrowserProcessIdentityResolution?,
         loadCurrentPolicy: () -> AppAccessPolicyStoreState,
-        requireManagedPolicy: Bool = false,
         dispatch: () throws -> T
     ) rethrows -> T? {
         guard (browserKind == "chrome" || browserKind == "firefox"),
@@ -704,9 +702,7 @@ enum AppAccessPolicyEnforcement {
         let currentPolicy = loadCurrentPolicy()
         guard case .identifiedProcess = currentIdentity,
               currentIdentity == initiallyResolvedIdentity else { return nil }
-        if requireManagedPolicy {
-            guard case .managed = currentPolicy else { return nil }
-        }
+        guard case .managed = currentPolicy else { return nil }
         return try dispatchBrowserRequestIfAllowed(
             state: currentPolicy, browserKind: browserKind, tool: tool,
             processIdentity: currentIdentity, dispatch: dispatch)

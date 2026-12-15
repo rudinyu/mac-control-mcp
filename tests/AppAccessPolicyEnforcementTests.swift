@@ -1061,6 +1061,27 @@ private enum AppAccessPolicyEnforcementTests {
                   unavailableAction == nil && unavailableDispatches == 0 &&
                     refreshOrder == ["identity", "policy"])
 
+            refreshOrder.removeAll()
+            var legacyActionDispatches = 0
+            let legacyAction = AppAccessPolicyEnforcement.dispatchBrowserActionWithFreshPolicy(
+                browserKind: browserKind,
+                initiallyResolvedIdentity: initialIdentity,
+                resolveCurrentIdentity: {
+                    refreshOrder.append("identity")
+                    return initialIdentity
+                },
+                loadCurrentPolicy: {
+                    refreshOrder.append("policy")
+                    return .legacy
+                },
+                dispatch: {
+                    legacyActionDispatches += 1
+                    return "dispatched"
+                })
+            check("managed \(browserKind) action fails closed if refreshed policy returns to legacy",
+                  legacyAction == nil && legacyActionDispatches == 0 &&
+                    refreshOrder == ["identity", "policy"])
+
             let otherBundleIdentifier = bundleIdentifier == "com.google.Chrome"
                 ? "org.mozilla.firefox" : "com.google.Chrome"
             let changedIdentities: [BrowserProcessIdentityResolution?] = [
@@ -1171,6 +1192,27 @@ private enum AppAccessPolicyEnforcementTests {
                 })
             check("managed \(browserKind) navigation fails closed when refreshed policy is unavailable",
                   unavailableNavigation == nil && navigationUnavailableDispatches == 0 &&
+                    refreshOrder == ["identity", "policy"])
+
+            refreshOrder.removeAll()
+            var legacyNavigationDispatches = 0
+            let legacyNavigation = AppAccessPolicyEnforcement.dispatchBrowserNavigationWithFreshPolicy(
+                browserKind: browserKind,
+                initiallyResolvedIdentity: initialIdentity,
+                resolveCurrentIdentity: {
+                    refreshOrder.append("identity")
+                    return initialIdentity
+                },
+                loadCurrentPolicy: {
+                    refreshOrder.append("policy")
+                    return .legacy
+                },
+                dispatch: {
+                    legacyNavigationDispatches += 1
+                    return "dispatched"
+                })
+            check("managed \(browserKind) navigation fails closed if refreshed policy returns to legacy",
+                  legacyNavigation == nil && legacyNavigationDispatches == 0 &&
                     refreshOrder == ["identity", "policy"])
 
             let changedNavigationIdentities: [BrowserProcessIdentityResolution?] = [
@@ -1288,6 +1330,27 @@ private enum AppAccessPolicyEnforcementTests {
                 })
             check("managed \(browserKind) download fails closed when refreshed policy is unavailable",
                   unavailableDownload == nil && unavailableDownloadDispatches == 0 &&
+                    downloadRefreshOrder == ["identity", "policy"])
+
+            downloadRefreshOrder.removeAll()
+            var legacyDownloadDispatches = 0
+            let legacyDownload = AppAccessPolicyEnforcement.dispatchBrowserDownloadWithFreshPolicy(
+                browserKind: browserKind,
+                initiallyResolvedIdentity: initialIdentity,
+                resolveCurrentIdentity: {
+                    downloadRefreshOrder.append("identity")
+                    return initialIdentity
+                },
+                loadCurrentPolicy: {
+                    downloadRefreshOrder.append("policy")
+                    return .legacy
+                },
+                dispatch: {
+                    legacyDownloadDispatches += 1
+                    return "dispatched"
+                })
+            check("managed \(browserKind) download fails closed if refreshed policy returns to legacy",
+                  legacyDownload == nil && legacyDownloadDispatches == 0 &&
                     downloadRefreshOrder == ["identity", "policy"])
 
             let changedDownloadIdentities: [BrowserProcessIdentityResolution?] = [
