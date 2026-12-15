@@ -1541,6 +1541,167 @@ private enum AppAccessPolicyEnforcementTests {
         check("background-only browser grant permits navigation but denies observation and snapshot-based action",
               navigationAllowed == true && snapshotDenied == nil && actionDenied == nil)
 
+        func dispatchLegacyBrowserUpgrade(
+            browserKind: String,
+            tool: String,
+            resolveCurrentIdentity: () -> BrowserProcessIdentityResolution?,
+            loadCurrentPolicy: () -> AppAccessPolicyStoreState,
+            dispatch: () -> String
+        ) -> String? {
+            AppAccessPolicyEnforcement.dispatchBrowserRequestAfterLegacyEntryWithFreshPolicy(
+                entryState: .legacy, browserKind: browserKind, tool: tool,
+                resolveCurrentIdentity: resolveCurrentIdentity,
+                loadCurrentPolicy: loadCurrentPolicy,
+                dispatch: dispatch)
+        }
+
+        var legacyUpgradeCompatibility = true
+        var legacyUpgradeManagedAllow = true
+        var legacyUpgradeIdentityDenial = true
+        var legacyUpgradeUnavailableDenial = true
+        var legacyUpgradeGrantDenial = true
+        for (browserKind, bundleIdentifier, processPID, exactIdentity) in observationBrowserCases {
+            for route in browserRoutes {
+                var policyReads = 0
+                var identityLookups = 0
+                var dispatches = 0
+                let legacyResult = dispatchLegacyBrowserUpgrade(
+                    browserKind: browserKind, tool: route,
+                    resolveCurrentIdentity: { identityLookups += 1; return exactIdentity },
+                    loadCurrentPolicy: { policyReads += 1; return .legacy },
+                    dispatch: { dispatches += 1; return "dispatched" })
+                legacyUpgradeCompatibility = legacyUpgradeCompatibility &&
+                    legacyResult == "dispatched" && policyReads == 1 && identityLookups == 0 && dispatches == 1
+
+                policyReads = 0
+                identityLookups = 0
+                dispatches = 0
+                var managedReads = 0
+                let managedAllowResult = dispatchLegacyBrowserUpgrade(
+                    browserKind: browserKind, tool: route,
+                    resolveCurrentIdentity: { identityLookups += 1; return exactIdentity },
+                    loadCurrentPolicy: {
+                        policyReads += 1
+                        managedReads += 1
+                        return browserManaged
+                    },
+                    dispatch: { dispatches += 1; return "dispatched" })
+                legacyUpgradeManagedAllow = legacyUpgradeManagedAllow &&
+                    managedAllowResult == "dispatched" && policyReads == 2 && identityLookups == 2 &&
+                    managedReads == 2 && dispatches == 1
+
+                let wrongBundle = browserKind == "chrome" ? "org.mozilla.firefox" : "com.google.Chrome"
+                let wrongIdentities: [(String, BrowserProcessIdentityResolution?, BrowserProcessIdentityResolution?)] = [
+                    ("resolver unavailable", .unavailable, .unavailable),
+                    ("missing", .missing, .missing),
+                    ("ambiguous", .ambiguous, .ambiguous),
+                    ("weak", .identified(bundleIdentifier: bundleIdentifier, isRunning: true),
+                     .identified(bundleIdentifier: bundleIdentifier, isRunning: true)),
+                    ("bundle", .identifiedProcess(bundleIdentifier: wrongBundle, pid: processPID,
+                                                   processStartSeconds: processStartSeconds,
+                                                   processStartMicroseconds: processStartMicroseconds,
+                                                   isRunning: true),
+                     .identifiedProcess(bundleIdentifier: wrongBundle, pid: processPID,
+                                        processStartSeconds: processStartSeconds,
+                                        processStartMicroseconds: processStartMicroseconds,
+                                        isRunning: true)),
+                    ("reused process", exactIdentity,
+                     .identifiedProcess(bundleIdentifier: bundleIdentifier, pid: processPID,
+                                        processStartSeconds: processStartSeconds + 1,
+                                        processStartMicroseconds: processStartMicroseconds,
+                                        isRunning: true)),
+                    ("changed PID", exactIdentity,
+                     .identifiedProcess(bundleIdentifier: bundleIdentifier, pid: processPID + 1,
+                                        processStartSeconds: processStartSeconds,
+                                        processStartMicroseconds: processStartMicroseconds,
+                                        isRunning: true))
+                ]
+                for (_, firstIdentity, secondIdentity) in wrongIdentities {
+                    policyReads = 0
+                    identityLookups = 0
+                    dispatches = 0
+                    var identityIndex = 0
+                    let denied = dispatchLegacyBrowserUpgrade(
+                        browserKind: browserKind, tool: route,
+                        resolveCurrentIdentity: {
+                            defer { identityIndex += 1; identityLookups += 1 }
+                            return identityIndex == 0 ? firstIdentity : secondIdentity
+                        },
+                        loadCurrentPolicy: { policyReads += 1; return browserManaged },
+                        dispatch: { dispatches += 1; return "dispatched" })
+                    legacyUpgradeIdentityDenial = legacyUpgradeIdentityDenial && denied == nil &&
+                        policyReads == 2 && identityLookups == 2 && dispatches == 0
+                }
+
+                policyReads = 0
+                identityLookups = 0
+                dispatches = 0
+                let unavailableInitial = dispatchLegacyBrowserUpgrade(
+                    browserKind: browserKind, tool: route,
+                    resolveCurrentIdentity: { identityLookups += 1; return exactIdentity },
+                    loadCurrentPolicy: { policyReads += 1; return .unavailable },
+                    dispatch: { dispatches += 1; return "dispatched" })
+                legacyUpgradeUnavailableDenial = legacyUpgradeUnavailableDenial &&
+                    unavailableInitial == nil && policyReads == 1 && identityLookups == 0 && dispatches == 0
+
+                policyReads = 0
+                identityLookups = 0
+                dispatches = 0
+                let unavailableLatest = dispatchLegacyBrowserUpgrade(
+                    browserKind: browserKind, tool: route,
+                    resolveCurrentIdentity: { identityLookups += 1; return exactIdentity },
+                    loadCurrentPolicy: {
+                        policyReads += 1
+                        return policyReads == 1 ? browserManaged : .unavailable
+                    },
+                    dispatch: { dispatches += 1; return "dispatched" })
+                legacyUpgradeUnavailableDenial = legacyUpgradeUnavailableDenial &&
+                    unavailableLatest == nil && policyReads == 2 && identityLookups == 2 && dispatches == 0
+
+                let operations = AppAccessPolicyEnforcement.requiredBrowserOperations(tool: route) ?? []
+                guard let deniedOperation = operations.last else {
+                    legacyUpgradeGrantDenial = false
+                    continue
+                }
+                let routeRevokedPolicy = AppAccessPolicyStoreState.managed(
+                    try AppAccessPolicyEditor.updating(policy: browserPolicy,
+                                                       bundleIdentifier: bundleIdentifier,
+                                                       operation: deniedOperation, allowed: false))
+                policyReads = 0
+                identityLookups = 0
+                dispatches = 0
+                let routeRevoked = dispatchLegacyBrowserUpgrade(
+                    browserKind: browserKind, tool: route,
+                    resolveCurrentIdentity: { identityLookups += 1; return exactIdentity },
+                    loadCurrentPolicy: { policyReads += 1; return routeRevokedPolicy },
+                    dispatch: { dispatches += 1; return "dispatched" })
+                legacyUpgradeGrantDenial = legacyUpgradeGrantDenial && routeRevoked == nil &&
+                    policyReads == 2 && identityLookups == 2 && dispatches == 0
+            }
+        }
+        check("legacy Chrome/Firefox requests keep legacy compatibility without process lookup across all six tools",
+              legacyUpgradeCompatibility)
+        check("legacy Chrome/Firefox requests upgrade to managed only with a stable exact identity and route grant",
+              legacyUpgradeManagedAllow)
+        check("legacy Chrome/Firefox managed upgrades deny unavailable, missing, ambiguous, weak, wrong-bundle, reused, or changed-PID identities",
+              legacyUpgradeIdentityDenial)
+        check("legacy Chrome/Firefox requests deny unavailable entry or refreshed policies before bridge dispatch",
+              legacyUpgradeUnavailableDenial)
+        check("legacy Chrome/Firefox managed upgrades deny each tool's revoked route grant before dispatch",
+              legacyUpgradeGrantDenial)
+
+        var safariUpgradePolicyLoads = 0
+        var safariUpgradeIdentityLookups = 0
+        var safariUpgradeDispatches = 0
+        let safariLegacyUpgrade = AppAccessPolicyEnforcement.dispatchBrowserRequestAfterLegacyEntryWithFreshPolicy(
+            entryState: .legacy, browserKind: "safari", tool: "mac_browser_action",
+            resolveCurrentIdentity: { safariUpgradeIdentityLookups += 1; return nil },
+            loadCurrentPolicy: { safariUpgradePolicyLoads += 1; return browserManaged },
+            dispatch: { safariUpgradeDispatches += 1; return "dispatched" })
+        check("legacy-entry upgrade helper excludes Safari without reading policy or resolving identity",
+              safariLegacyUpgrade == nil && safariUpgradePolicyLoads == 0 &&
+                safariUpgradeIdentityLookups == 0 && safariUpgradeDispatches == 0)
+
         var legacyBrowserDispatches = 0
         var legacyBrowserRoutesDispatched = true
         for route in browserRoutes {

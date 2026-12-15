@@ -715,6 +715,48 @@ enum AppAccessPolicyEnforcement {
         return try dispatch()
     }
 
+    /// Rechecks a Chrome/Firefox request that entered in legacy mode immediately before bridge
+    /// dispatch. Legacy mode keeps its process-lookup-free path; if management appears, the
+    /// current process identity and route grant must remain exact through the dispatch gate.
+    static func dispatchBrowserRequestAfterLegacyEntryWithFreshPolicy<T>(
+        entryState: AppAccessPolicyStoreState,
+        browserKind: String,
+        tool: String,
+        resolveCurrentIdentity: () -> BrowserProcessIdentityResolution?,
+        loadCurrentPolicy: () -> AppAccessPolicyStoreState,
+        dispatch: () throws -> T
+    ) rethrows -> T? {
+        guard case .legacy = entryState,
+              (browserKind == "chrome" || browserKind == "firefox"),
+              requiredBrowserOperations(tool: tool) != nil else { return nil }
+
+        let currentPolicy = loadCurrentPolicy()
+        switch currentPolicy {
+        case .legacy:
+            return try dispatch()
+        case .unavailable:
+            return nil
+        case .managed:
+            let initiallyResolvedIdentity = resolveCurrentIdentity()
+            let refreshedIdentity = resolveCurrentIdentity()
+            let latestPolicy = loadCurrentPolicy()
+            switch latestPolicy {
+            case .legacy:
+                return try dispatch()
+            case .unavailable:
+                return nil
+            case .managed:
+                guard let initiallyResolvedIdentity,
+                      refreshedIdentity == initiallyResolvedIdentity,
+                      allowsBrowserRequest(state: latestPolicy, browserKind: browserKind,
+                                           tool: tool, processIdentity: refreshedIdentity) else {
+                    return nil
+                }
+                return try dispatch()
+            }
+        }
+    }
+
     /// Refreshes the exact live browser identity and current policy immediately before a managed
     /// Chrome/Firefox bridge dispatch for a route that requires a process-scoped gate.
     static func dispatchBrowserActionWithFreshPolicy<T>(
