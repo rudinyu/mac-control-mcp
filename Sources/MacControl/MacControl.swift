@@ -1146,7 +1146,7 @@ private final class MacControlServer: MCPServer {
             ],
             [
                 "name": "mac_diagnostics",
-                "description": "Return a privacy-bounded local capability report. This read-only check does not request TCC permissions, capture the screen, construct a virtual display, or contact browser extensions. Browser connection stays unknown; the report may include this process's in-memory Chrome or Firefox handshake registration and Safari poller-count registration as unverified evidence. Virtual display diagnostics only check runtime class presence and do not establish that a display can be created or safely restored.",
+                "description": "Return a privacy-bounded local capability report. This read-only check does not request TCC permissions, capture the screen, construct a virtual display, or contact browser extensions. Browser connection stays unknown; the report may include this process's in-memory Chrome or Firefox handshake registration and Safari poller-count registration as unverified evidence. Agent-display App/helper paths are included but not runtime-verified; virtual-display diagnostics probe runtime class presence only and do not establish that a display can be created or safely restored.",
                 "inputSchema": ["type": "object", "properties": [:], "additionalProperties": false],
                 "outputSchema": strictObject([
                     "schema_version": integer,
@@ -1199,8 +1199,8 @@ private final class MacControlServer: MCPServer {
                         "runtime_class_presence": ["type": "string", "enum": ["all_present", "one_or_more_missing"],
                                                   "description": "Aggregate Objective-C runtime class presence only; all_present does not mean that a virtual display can be created or restored."],
                         "evidence_scope": ["type": "string", "enum": ["class_presence_only"]],
-                        "implementation_status": ["type": "string", "enum": ["not_implemented"],
-                                                  "description": "Virtual display creation, window movement, and restoration are not implemented."],
+                        "implementation_status": ["type": "string", "enum": ["path_present_unverified"],
+                                                  "description": "App/helper creation, movement, and restoration code paths are included, but runtime class presence is the only evidence; this does not mean virtual display operations are usable."],
                         "test_status": ["type": "string", "enum": ["not_tested"],
                                        "description": "Virtual display creation, movement, and restoration have not been tested; this status does not describe the class lookup unit test."],
                         "error_code": ["type": "string", "enum": ["none", "required_runtime_class_unavailable"]]

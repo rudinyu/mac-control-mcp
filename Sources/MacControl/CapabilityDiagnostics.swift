@@ -129,7 +129,7 @@ enum CapabilityDiagnostics {
         [
             "runtime_class_presence": classesAvailable ? "all_present" : "one_or_more_missing",
             "evidence_scope": "class_presence_only",
-            "implementation_status": "not_implemented",
+            "implementation_status": "path_present_unverified",
             "test_status": "not_tested",
             "error_code": classesAvailable ? "none" : "required_runtime_class_unavailable"
         ]
