@@ -10724,29 +10724,37 @@ private final class MacControlServer: MCPServer {
     // Keep this opt-in bounded and scoped to the explicitly named running app; any cannotComplete response
     // stops the sequence so a busy app is not queried repeatedly.
     private func recheckWebAccessibilityPolicy(args: [String: Any],
+                                               entryState: AppAccessPolicyStoreState,
                                                target: ManagedAXPolicyTarget?,
                                                tool: String,
                                                expectedOperations: [AppAccessPolicyOperation],
                                                checkCancellationBeforeReturn: Bool = false) throws {
-        guard let target else { return }
-
         func deny() -> ToolFailure {
             ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
         }
 
+        guard let route = AppAccessPolicyEnforcement.axObservationRoute(tool: tool),
+              route.requiredOperations == expectedOperations else {
+            throw deny()
+        }
         let policyBeforeIdentityCheck = AppAccessPolicyStore.load()
-        switch policyBeforeIdentityCheck {
-        case .legacy:
+        let entryTarget: AppAccessPolicyAXTargetResolution = target.map {
+            .identified($0.identity)
+        } ?? .unavailable
+        guard AppAccessPolicyEnforcement.allowsAXObservationRequestAfterEntry(
+            entryState: entryState, currentState: policyBeforeIdentityCheck,
+            route: route, target: entryTarget) else {
+            throw deny()
+        }
+
+        // Legacy entry has no captured managed target. Preserve that path only while the
+        // current policy is also legacy; a transition to managed must fail closed.
+        guard let target else {
             if checkCancellationBeforeReturn { try cancellation.check() }
             return
-        case .unavailable:
-            throw deny()
-        case .managed:
-            break
         }
-        guard let route = AppAccessPolicyEnforcement.axObservationRoute(tool: tool),
-              route.requiredOperations == expectedOperations,
-              let currentTarget = try requireAXObservationTarget(
+
+        guard let currentTarget = try requireAXObservationTarget(
                 args, route: route, state: policyBeforeIdentityCheck,
                 targetOverride: target.application),
               AppAccessPolicyEnforcement.matchesAXProcessIdentity(
@@ -10759,19 +10767,10 @@ private final class MacControlServer: MCPServer {
         // Identity resolution can take time. Reload once more after it so a grant revoked during
         // that check is visible at the setter/tree boundary.
         let latestPolicy = AppAccessPolicyStore.load()
-        switch latestPolicy {
-        case .legacy:
-            if checkCancellationBeforeReturn { try cancellation.check() }
-            return
-        case .unavailable:
-            throw deny()
-        case .managed:
-            break
-        }
         guard let latestRoute = AppAccessPolicyEnforcement.axObservationRoute(tool: tool),
               latestRoute.requiredOperations == expectedOperations,
-              AppAccessPolicyEnforcement.allowsAXObservationRequest(
-                state: latestPolicy, route: latestRoute,
+              AppAccessPolicyEnforcement.allowsAXObservationRequestAfterEntry(
+                entryState: entryState, currentState: latestPolicy, route: latestRoute,
                 target: .identified(currentTarget.identity)) else {
             throw deny()
         }
@@ -10809,6 +10808,7 @@ private final class MacControlServer: MCPServer {
 
     private func requestWebAccessibility(_ args: [String: Any],
                                          _ app: NSRunningApplication,
+                                         entryState: AppAccessPolicyStoreState,
                                          policyTarget: ManagedAXPolicyTarget?) throws -> WebAccessibilityRequest {
         let attributes = ["AXManualAccessibility", "AXEnhancedUserInterface"]
         var flagReports: [String: [String: Any]] = Dictionary(uniqueKeysWithValues: attributes.map {
@@ -10892,7 +10892,7 @@ private final class MacControlServer: MCPServer {
             guard currentRunMatches() else { stopForRunChange(attribute); break }
             do {
                 try recheckWebAccessibilityPolicy(
-                    args: args, target: policyTarget, tool: "mac_ui_tree",
+                    args: args, entryState: entryState, target: policyTarget, tool: "mac_ui_tree",
                     expectedOperations: [.observation])
             } catch let error as CancelledError {
                 throw error
@@ -10934,7 +10934,7 @@ private final class MacControlServer: MCPServer {
 
             do {
                 try recheckWebAccessibilityPolicy(
-                    args: args, target: policyTarget,
+                    args: args, entryState: entryState, target: policyTarget,
                     tool: "mac_prepare_web_accessibility",
                     expectedOperations: [.observation, .backgroundInput],
                     checkCancellationBeforeReturn: true)
@@ -10956,7 +10956,7 @@ private final class MacControlServer: MCPServer {
                 guard currentRunMatches() else { stopForRunChange(attribute, status: "accepted"); break }
                 do {
                     try recheckWebAccessibilityPolicy(
-                        args: args, target: policyTarget, tool: "mac_ui_tree",
+                        args: args, entryState: entryState, target: policyTarget, tool: "mac_ui_tree",
                         expectedOperations: [.observation])
                 } catch let error as CancelledError {
                     throw error
@@ -11008,7 +11008,7 @@ private final class MacControlServer: MCPServer {
         if stoppedBy == nil {
             do {
                 try recheckWebAccessibilityPolicy(
-                    args: args, target: policyTarget, tool: "mac_ui_tree",
+                    args: args, entryState: entryState, target: policyTarget, tool: "mac_ui_tree",
                     expectedOperations: [.observation])
             } catch let error as CancelledError {
                 throw error
@@ -11110,9 +11110,11 @@ private final class MacControlServer: MCPServer {
         try requireUnlocked()
         try requireCurtainOff("web Accessibility setup")
         try requireCurrentManagedAXPolicyTarget(policyTarget)
-        let report = try requestWebAccessibility(args, app, policyTarget: policyTarget)
+        let report = try requestWebAccessibility(args, app, entryState: appAccessPolicy,
+                                                 policyTarget: policyTarget)
         do {
-            try recheckWebAccessibilityPolicy(args: args, target: policyTarget,
+            try recheckWebAccessibilityPolicy(args: args, entryState: appAccessPolicy,
+                                              target: policyTarget,
                                               tool: "mac_ui_tree",
                                               expectedOperations: [.observation])
         } catch {
@@ -11126,7 +11128,9 @@ private final class MacControlServer: MCPServer {
             treeRequest.stoppedBy = nil
         }
         do {
-            return try uiTree(args, appOverride: app, webAccessibility: treeRequest)
+            return try uiTree(args, appOverride: app, webAccessibility: treeRequest,
+                              policyEntryState: appAccessPolicy,
+                              policyEntryTarget: policyTarget)
         } catch {
             throw webAccessibilityFailure(error, request: report)
         }
@@ -12125,7 +12129,9 @@ private final class MacControlServer: MCPServer {
     }
 
     private func uiTree(_ args: [String: Any], appOverride: NSRunningApplication? = nil,
-                        webAccessibility: WebAccessibilityRequest? = nil) throws -> [String: Any] {
+                        webAccessibility: WebAccessibilityRequest? = nil,
+                        policyEntryState: AppAccessPolicyStoreState? = nil,
+                        policyEntryTarget: ManagedAXPolicyTarget? = nil) throws -> [String: Any] {
         guard args["enable_web_accessibility"] == nil else {
             throw ToolFailure("mac_ui_tree does not take enable_web_accessibility; use mac_prepare_web_accessibility with a named app.")
         }
@@ -12153,9 +12159,27 @@ private final class MacControlServer: MCPServer {
             tool: "mac_ui_tree", hasRef: args["root"] != nil) else {
             throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
         }
+        if let policyEntryState {
+            let entryTarget: AppAccessPolicyAXTargetResolution = policyEntryTarget.map {
+                .identified($0.identity)
+            } ?? .unavailable
+            guard AppAccessPolicyEnforcement.allowsAXObservationRequestAfterEntry(
+                entryState: policyEntryState, currentState: appAccessPolicy,
+                route: policyRoute, target: entryTarget) else {
+                throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+            }
+        }
         let policyTarget = try requireAXObservationTarget(
             args, route: policyRoute, state: appAccessPolicy,
             referenceKey: args["root"] == nil ? nil : "root", targetOverride: appOverride)
+        if let policyEntryTarget {
+            guard let policyTarget,
+                  AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+                    policyEntryTarget.identity, policyTarget.identity),
+                  policyEntryTarget.bundleIdentifier == policyTarget.bundleIdentifier else {
+                throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+            }
+        }
         var budget = TreeBudget(remaining: treeElementLimit, deadline: Date().addingTimeInterval(treeTimeLimit))
         guard args["root"] != nil else {
             let app: NSRunningApplication
