@@ -8390,6 +8390,12 @@ private final class MacControlServer: MCPServer {
         let capture = lastCapture
         let target = try nativeInputTarget(args, tool: "mac_mouse", background: false,
                                            consumesScreenshotBaseline: true, capturedCapture: capture)
+        let expectedTargetIdentity: AppAccessPolicyAXProcessIdentity?
+        if case .legacy = AppAccessPolicyStore.load() {
+            expectedTargetIdentity = nil
+        } else {
+            expectedTargetIdentity = target.flatMap { appAccessPolicyIdentity($0)?.identity }
+        }
         guard let capture else { throw ToolFailure("Call mac_screenshot before mac_mouse.", .staleScreenshot) }
         try validateScreenshotID(args, required: false)
         try validateDisplayCapture(capture)
@@ -8448,6 +8454,8 @@ private final class MacControlServer: MCPServer {
             events.append(try mouseEvent(.leftMouseUp, at: end))
         default: break
         }
+        try recheckForegroundMousePolicy(args, action: action, target: target,
+                                         capture: capture, expectedIdentity: expectedTargetIdentity)
         for (index, event) in events.enumerated() {
             event.post(tap: .cghidEventTap)
             // Spaces the drag steps out so apps see movement rather than a jump.
@@ -8460,6 +8468,49 @@ private final class MacControlServer: MCPServer {
                 "message": target == nil ? "Posted mouse \(action). Core Graphics does not confirm event receipt or app handling; inspect the app before retrying."
                     : "Posted mouse \(action) in \(receiver). Core Graphics does not confirm event receipt or app handling; inspect the app before retrying."]
             .merging(foreground) { $1 }
+    }
+
+    /// Rechecks the managed foreground mouse grant and exact receiver before the first event in its group.
+    /// Legacy mode keeps the existing route and event behavior.
+    private func recheckForegroundMousePolicy(_ args: [String: Any],
+                                             action: String,
+                                             target: NSRunningApplication?,
+                                             capture: CaptureSize,
+                                             expectedIdentity: AppAccessPolicyAXProcessIdentity?) throws {
+        let policyState = AppAccessPolicyStore.load()
+        if case .legacy = policyState { return }
+
+        func deny() -> ToolFailure {
+            ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+        }
+
+        guard let expectedIdentity,
+              let target,
+              let operations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                tool: "mac_mouse", background: false, consumesScreenshotBaseline: true, action: action),
+              operations == [.observation, .foregroundInput],
+              let currentTarget = try nativeInputTarget(
+                args, tool: "mac_mouse", background: false, consumesScreenshotBaseline: true,
+                policyState: policyState, capturedCapture: capture, fallbackTarget: target),
+              currentTarget.processIdentifier == target.processIdentifier,
+              let currentTargetIdentity = appAccessPolicyIdentity(currentTarget)?.identity,
+              let dispatchedTargetIdentity = appAccessPolicyIdentity(target)?.identity,
+              let foreground = focusedApp(),
+              let foregroundIdentity = appAccessPolicyIdentity(foreground)?.identity,
+              currentTargetIdentity == expectedIdentity,
+              dispatchedTargetIdentity == expectedIdentity,
+              foregroundIdentity == expectedIdentity else {
+            throw deny()
+        }
+
+        let latestPolicy = AppAccessPolicyStore.load()
+        if case .legacy = latestPolicy { return }
+        guard AppAccessPolicyEnforcement.allows(
+            latestPolicy, bundleIdentifier: expectedIdentity.bundleIdentifier,
+            operations: operations) else {
+            throw deny()
+        }
+        try cancellation.check()
     }
 
     private func scroll(_ args: [String: Any]) throws -> [String: Any] {

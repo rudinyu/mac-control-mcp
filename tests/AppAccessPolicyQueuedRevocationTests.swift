@@ -65,6 +65,15 @@ private enum AppAccessPolicyQueuedRevocationTests {
         let scrollEventCount: Int
     }
 
+    private struct ForegroundMouseMutationResult {
+        let policyReadWhileHoldingLock: Bool
+        let entryPolicyAllowsMutation: Bool
+        let targetIdentityMatches: Bool
+        let foregroundIdentityMatches: Bool
+        let policyAllowsMutation: Bool
+        let eventCount: Int
+    }
+
     private struct VisualKeyMutationResult {
         let policyReadWhileHoldingLock: Bool
         let screenshotTokenMatches: Bool
@@ -769,6 +778,101 @@ private enum AppAccessPolicyQueuedRevocationTests {
                 allowedForegroundScroll.foregroundIdentityMatches &&
                 allowedForegroundScroll.policyAllowsMutation &&
                 allowedForegroundScroll.scrollEventCount == 1)
+
+        let foregroundMouseActions: [(action: String, eventCount: Int)] = [
+            ("move", 1), ("click", 2), ("double_click", 4), ("right_click", 2), ("drag", 14)
+        ]
+        for (action, _) in foregroundMouseActions {
+            guard let operations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                tool: "mac_mouse", background: false, consumesScreenshotBaseline: true, action: action) else {
+                throw TestFailure.missingNativeInputPolicyMapping
+            }
+            check("foreground mac_mouse \(action) route maps to observation plus foregroundInput",
+                  operations == [.observation, .foregroundInput])
+        }
+        guard let foregroundMouseOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+            tool: "mac_mouse", background: false, consumesScreenshotBaseline: true, action: "click") else {
+            throw TestFailure.missingNativeInputPolicyMapping
+        }
+
+        try AppAccessPolicyStore.save(foregroundKeyAllowedPolicy, at: root)
+        let revokedDuringForegroundMouseIdentityCheck = try runForegroundMouseMutation(
+            action: "click", bundleIdentifier: targetBundleID, operations: foregroundMouseOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentForegroundIdentity: axRefIdentity, at: root,
+            afterIdentityCheck: { try AppAccessPolicyStore.save(revokedForegroundKeyPolicy, at: root) })
+        check("foreground mouse reloads and observes a revoke after entry identity validation",
+              revokedDuringForegroundMouseIdentityCheck.policyReadWhileHoldingLock &&
+                revokedDuringForegroundMouseIdentityCheck.entryPolicyAllowsMutation &&
+                revokedDuringForegroundMouseIdentityCheck.targetIdentityMatches &&
+                revokedDuringForegroundMouseIdentityCheck.foregroundIdentityMatches &&
+                !revokedDuringForegroundMouseIdentityCheck.policyAllowsMutation &&
+                revokedDuringForegroundMouseIdentityCheck.eventCount == 0)
+
+        try AppAccessPolicyStore.save(foregroundKeyAllowedPolicy, at: root)
+        let unavailableDuringForegroundMouseIdentityCheck = try runForegroundMouseMutation(
+            action: "click", bundleIdentifier: targetBundleID, operations: foregroundMouseOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentForegroundIdentity: axRefIdentity, at: root,
+            afterIdentityCheck: { try markPolicyUnavailable(at: root) })
+        check("foreground mouse refuses when policy becomes unavailable before dispatch",
+              unavailableDuringForegroundMouseIdentityCheck.policyReadWhileHoldingLock &&
+                unavailableDuringForegroundMouseIdentityCheck.entryPolicyAllowsMutation &&
+                !unavailableDuringForegroundMouseIdentityCheck.policyAllowsMutation &&
+                unavailableDuringForegroundMouseIdentityCheck.eventCount == 0)
+
+        try AppAccessPolicyStore.save(foregroundKeyAllowedPolicy, at: root)
+        let reusedForegroundMousePID = AppAccessPolicyAXProcessIdentity(
+            pid: axRefIdentity.pid, processStartSeconds: axRefIdentity.processStartSeconds + 1,
+            processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+            bundleIdentifier: axRefIdentity.bundleIdentifier)
+        let mismatchedForegroundMouseTarget = try runForegroundMouseMutation(
+            action: "click", bundleIdentifier: targetBundleID, operations: foregroundMouseOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: reusedForegroundMousePID,
+            currentForegroundIdentity: axRefIdentity, at: root)
+        check("foreground mouse refuses a target whose PID was reused by another process start",
+              !mismatchedForegroundMouseTarget.targetIdentityMatches &&
+                mismatchedForegroundMouseTarget.eventCount == 0)
+
+        let mismatchedForegroundMouseBundle = AppAccessPolicyAXProcessIdentity(
+            pid: axRefIdentity.pid, processStartSeconds: axRefIdentity.processStartSeconds,
+            processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+            bundleIdentifier: controlBundleID)
+        let changedForegroundMouseTargetBundle = try runForegroundMouseMutation(
+            action: "click", bundleIdentifier: targetBundleID, operations: foregroundMouseOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: mismatchedForegroundMouseBundle,
+            currentForegroundIdentity: axRefIdentity, at: root)
+        check("foreground mouse refuses a target whose bundle identity changed",
+              !changedForegroundMouseTargetBundle.targetIdentityMatches &&
+                changedForegroundMouseTargetBundle.eventCount == 0)
+
+        let otherForegroundMouseIdentity = AppAccessPolicyAXProcessIdentity(
+            pid: axRefIdentity.pid + 1, processStartSeconds: axRefIdentity.processStartSeconds,
+            processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+            bundleIdentifier: controlBundleID)
+        let mismatchedForegroundMouseReceiver = try runForegroundMouseMutation(
+            action: "click", bundleIdentifier: targetBundleID, operations: foregroundMouseOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentForegroundIdentity: otherForegroundMouseIdentity, at: root)
+        check("foreground mouse refuses when another receiver is frontmost",
+              mismatchedForegroundMouseReceiver.targetIdentityMatches &&
+                !mismatchedForegroundMouseReceiver.foregroundIdentityMatches &&
+                mismatchedForegroundMouseReceiver.eventCount == 0)
+
+        try AppAccessPolicyStore.save(foregroundKeyAllowedPolicy, at: root)
+        for (action, expectedEventCount) in foregroundMouseActions {
+            let allowedForegroundMouse = try runForegroundMouseMutation(
+                action: action, bundleIdentifier: targetBundleID, operations: foregroundMouseOperations,
+                expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+                currentForegroundIdentity: axRefIdentity, at: root)
+            check("authorized foreground mouse \(action) dispatches its original event group exactly once",
+                  allowedForegroundMouse.policyReadWhileHoldingLock &&
+                    allowedForegroundMouse.entryPolicyAllowsMutation &&
+                    allowedForegroundMouse.targetIdentityMatches &&
+                    allowedForegroundMouse.foregroundIdentityMatches &&
+                    allowedForegroundMouse.policyAllowsMutation &&
+                    allowedForegroundMouse.eventCount == expectedEventCount)
+        }
 
         guard let visualKeyOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
             tool: "mac_key", background: true, consumesScreenshotBaseline: true) else {
@@ -2477,6 +2581,52 @@ private enum AppAccessPolicyQueuedRevocationTests {
             foregroundIdentityMatches: foregroundIdentityMatches,
             policyAllowsMutation: policyAllowsMutation,
             scrollEventCount: allowed ? 1 : 0)
+    }
+
+    private static func runForegroundMouseMutation(action: String,
+                                                   bundleIdentifier: String,
+                                                   operations: [AppAccessPolicyOperation],
+                                                   expectedIdentity: AppAccessPolicyAXProcessIdentity,
+                                                   currentTargetIdentity: AppAccessPolicyAXProcessIdentity,
+                                                   currentForegroundIdentity: AppAccessPolicyAXProcessIdentity,
+                                                   at root: URL,
+                                                   afterIdentityCheck: () throws -> Void = {}) throws -> ForegroundMouseMutationResult {
+        let lock = SharedLock("app-access-foreground-mouse-\(UUID().uuidString)")
+        let cancellation = Cancellation()
+        defer { lock.unlock() }
+        guard try lock.lock(timeout: 1, cancellation: cancellation) else {
+            throw TestFailure.couldNotAcquireCurrentOwnerLock
+        }
+
+        let policyReadWhileHoldingLock = lock.isHeld
+        let entryPolicy = AppAccessPolicyStore.load(at: root)
+        let entryPolicyAllowsMutation = AppAccessPolicyEnforcement.allows(
+            entryPolicy, bundleIdentifier: bundleIdentifier, operations: operations)
+        let targetIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedIdentity, currentTargetIdentity) && currentTargetIdentity.bundleIdentifier == bundleIdentifier
+        let foregroundIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedIdentity, currentForegroundIdentity)
+        try afterIdentityCheck()
+        let latestPolicy = AppAccessPolicyStore.load(at: root)
+        let policyAllowsMutation = AppAccessPolicyEnforcement.allows(
+            latestPolicy, bundleIdentifier: bundleIdentifier, operations: operations)
+        let eventGroupCount: Int?
+        switch action {
+        case "move": eventGroupCount = 1
+        case "click", "right_click": eventGroupCount = 2
+        case "double_click": eventGroupCount = 4
+        case "drag": eventGroupCount = 14
+        default: eventGroupCount = nil
+        }
+        let allowed = policyReadWhileHoldingLock && entryPolicyAllowsMutation &&
+            targetIdentityMatches && foregroundIdentityMatches && policyAllowsMutation
+        return ForegroundMouseMutationResult(
+            policyReadWhileHoldingLock: policyReadWhileHoldingLock,
+            entryPolicyAllowsMutation: entryPolicyAllowsMutation,
+            targetIdentityMatches: targetIdentityMatches,
+            foregroundIdentityMatches: foregroundIdentityMatches,
+            policyAllowsMutation: policyAllowsMutation,
+            eventCount: allowed ? (eventGroupCount ?? 0) : 0)
     }
 
     private static func runVisualKeyMutation(bundleIdentifier: String,
