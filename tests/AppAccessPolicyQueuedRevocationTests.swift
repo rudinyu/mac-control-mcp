@@ -100,6 +100,25 @@ private enum AppAccessPolicyQueuedRevocationTests {
         var outcomeUnknownAfterPartialInput: Bool { refusedBeforePair != nil && completedPairs > 0 }
     }
 
+    private struct SkyLightKeyboardMutationResult {
+        let policyReadCount: Int
+        let screenshotRouteMatches: Bool
+        let targetIdentityMatches: Bool
+        let windowIdentityMatches: Bool
+        let windowIDMatches: Bool
+        let foregroundIdentityMatches: Bool
+        let windowRouteMatches: Bool
+        let responderRouteMatches: Bool
+        let policyAllowsMutation: Bool
+        let completedPairs: Int
+        let refusedBeforePair: Int?
+        let keyDownEvents: Int
+        let keyUpEvents: Int
+
+        var dispatchCount: Int { keyDownEvents + keyUpEvents }
+        var outcomeUnknownAfterPartialInput: Bool { refusedBeforePair != nil && completedPairs > 0 }
+    }
+
     static func main() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("mac-control-policy-queue-\(UUID().uuidString)", isDirectory: true)
@@ -909,6 +928,174 @@ private enum AppAccessPolicyQueuedRevocationTests {
                 allowedVisualTextPairs.tokenConsumptionCount == 1 &&
                 allowedVisualTextPairs.dispatchCount == 6)
 
+        let skyKeyOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+            tool: "mac_key", background: true, consumesScreenshotBaseline: true)
+        let skyTypeTextOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+            tool: "mac_type_text", background: true, consumesScreenshotBaseline: true)
+        guard let skyKeyOperations, let skyTypeTextOperations else {
+            throw TestFailure.missingNativeInputPolicyMapping
+        }
+        check("non-windowed sky_key maps exactly to observation plus backgroundInput",
+              skyKeyOperations == [.observation, .backgroundInput])
+        check("non-windowed skyLightTypeText maps exactly to observation plus backgroundInput",
+              skyTypeTextOperations == [.observation, .backgroundInput])
+        let skyLightForegroundIdentity = AppAccessPolicyAXProcessIdentity(
+            pid: 812, processStartSeconds: 330, processStartMicroseconds: 7,
+            bundleIdentifier: "com.example.sky-foreground")
+        let skyLightScreenshotID = "synthetic-skylight-keyboard-capture"
+        let skyLightWindowID = 77
+
+        for (tool, operations) in [("mac_key", skyKeyOperations),
+                                   ("mac_type_text", skyTypeTextOperations)] {
+            try AppAccessPolicyStore.save(initialPolicy, at: root)
+            let entryPolicy = AppAccessPolicyStore.load(at: root)
+            check("\(tool) SkyLight entry grant covers the exact synthetic target route",
+                  AppAccessPolicyEnforcement.allows(
+                    entryPolicy, bundleIdentifier: targetBundleID, operations: operations))
+            try AppAccessPolicyStore.save(revokedPolicy, at: root)
+            let revokedBeforeFirstPair = try runSkyLightKeyboardMutation(
+                tool: tool, bundleIdentifier: targetBundleID, operations: operations,
+                expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+                currentWindowIdentity: axRefIdentity,
+                expectedForegroundIdentity: skyLightForegroundIdentity,
+                currentForegroundIdentity: skyLightForegroundIdentity,
+                expectedScreenshotID: skyLightScreenshotID,
+                currentScreenshotID: skyLightScreenshotID,
+                expectedWindowID: skyLightWindowID, currentWindowID: skyLightWindowID,
+                windowRouteMatches: true, responderRouteMatches: true, pairCount: 3, at: root,
+                afterCompletingPair: { _ in })
+            check("revoked \(tool) SkyLight grant before the first pair sends zero events",
+                  revokedBeforeFirstPair.policyReadCount == 1 &&
+                    revokedBeforeFirstPair.screenshotRouteMatches &&
+                    !revokedBeforeFirstPair.policyAllowsMutation &&
+                    revokedBeforeFirstPair.completedPairs == 0 &&
+                    revokedBeforeFirstPair.dispatchCount == 0)
+        }
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let revokedBetweenSkyLightPairs = try runSkyLightKeyboardMutation(
+            tool: "mac_type_text", bundleIdentifier: targetBundleID, operations: skyTypeTextOperations,
+            expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentWindowIdentity: axRefIdentity,
+            expectedForegroundIdentity: skyLightForegroundIdentity,
+            currentForegroundIdentity: skyLightForegroundIdentity,
+            expectedScreenshotID: skyLightScreenshotID, currentScreenshotID: skyLightScreenshotID,
+            expectedWindowID: skyLightWindowID, currentWindowID: skyLightWindowID,
+            windowRouteMatches: true, responderRouteMatches: true, pairCount: 3, at: root,
+            afterCompletingPair: { completedPair in
+                if completedPair == 1 { try AppAccessPolicyStore.save(revokedPolicy, at: root) }
+            })
+        check("SkyLight rechecks grant between pairs, completes key-up, and reports partial outcome unknown",
+              revokedBetweenSkyLightPairs.policyReadCount == 2 &&
+                revokedBetweenSkyLightPairs.refusedBeforePair == 2 &&
+                revokedBetweenSkyLightPairs.completedPairs == 1 &&
+                revokedBetweenSkyLightPairs.keyDownEvents == 1 &&
+                revokedBetweenSkyLightPairs.keyUpEvents == 1 &&
+                revokedBetweenSkyLightPairs.outcomeUnknownAfterPartialInput)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let reusedSkyLightPID = AppAccessPolicyAXProcessIdentity(
+            pid: axRefIdentity.pid, processStartSeconds: axRefIdentity.processStartSeconds + 1,
+            processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+            bundleIdentifier: axRefIdentity.bundleIdentifier)
+        let mismatchedSkyLightTarget = try runSkyLightKeyboardMutation(
+            tool: "mac_key", bundleIdentifier: targetBundleID, operations: skyKeyOperations,
+            expectedTargetIdentity: axRefIdentity, currentTargetIdentity: reusedSkyLightPID,
+            currentWindowIdentity: axRefIdentity,
+            expectedForegroundIdentity: skyLightForegroundIdentity,
+            currentForegroundIdentity: skyLightForegroundIdentity,
+            expectedScreenshotID: skyLightScreenshotID, currentScreenshotID: skyLightScreenshotID,
+            expectedWindowID: skyLightWindowID, currentWindowID: skyLightWindowID,
+            windowRouteMatches: true, responderRouteMatches: true, pairCount: 2, at: root,
+            afterCompletingPair: { _ in })
+        check("SkyLight PID reuse/process-start mismatch refuses before dispatch",
+              !mismatchedSkyLightTarget.targetIdentityMatches &&
+                mismatchedSkyLightTarget.completedPairs == 0 &&
+                mismatchedSkyLightTarget.dispatchCount == 0)
+
+        let mismatchedSkyLightWindow = try runSkyLightKeyboardMutation(
+            tool: "mac_key", bundleIdentifier: targetBundleID, operations: skyKeyOperations,
+            expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentWindowIdentity: axRefIdentity,
+            expectedForegroundIdentity: skyLightForegroundIdentity,
+            currentForegroundIdentity: skyLightForegroundIdentity,
+            expectedScreenshotID: skyLightScreenshotID, currentScreenshotID: skyLightScreenshotID,
+            expectedWindowID: skyLightWindowID, currentWindowID: skyLightWindowID + 1,
+            windowRouteMatches: true, responderRouteMatches: true, pairCount: 2, at: root,
+            afterCompletingPair: { _ in })
+        check("SkyLight captured window ID mismatch refuses before dispatch",
+              !mismatchedSkyLightWindow.windowIDMatches &&
+                mismatchedSkyLightWindow.completedPairs == 0 &&
+                mismatchedSkyLightWindow.dispatchCount == 0)
+
+        let mismatchedSkyLightRoute = try runSkyLightKeyboardMutation(
+            tool: "mac_key", bundleIdentifier: targetBundleID, operations: skyKeyOperations,
+            expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentWindowIdentity: axRefIdentity,
+            expectedForegroundIdentity: skyLightForegroundIdentity,
+            currentForegroundIdentity: AppAccessPolicyAXProcessIdentity(
+                pid: skyLightForegroundIdentity.pid, processStartSeconds: skyLightForegroundIdentity.processStartSeconds + 1,
+                processStartMicroseconds: skyLightForegroundIdentity.processStartMicroseconds,
+                bundleIdentifier: skyLightForegroundIdentity.bundleIdentifier),
+            expectedScreenshotID: skyLightScreenshotID, currentScreenshotID: skyLightScreenshotID,
+            expectedWindowID: skyLightWindowID, currentWindowID: skyLightWindowID,
+            windowRouteMatches: false, responderRouteMatches: false, pairCount: 2, at: root,
+            afterCompletingPair: { _ in })
+        check("SkyLight foreground/responder route mismatch refuses before dispatch",
+              !mismatchedSkyLightRoute.foregroundIdentityMatches &&
+                !mismatchedSkyLightRoute.windowRouteMatches &&
+                !mismatchedSkyLightRoute.responderRouteMatches &&
+                mismatchedSkyLightRoute.completedPairs == 0 &&
+                mismatchedSkyLightRoute.dispatchCount == 0)
+
+        try markPolicyUnavailable(at: root)
+        let skyLightPolicyUnavailable: Bool
+        if case .unavailable = AppAccessPolicyStore.load(at: root) {
+            skyLightPolicyUnavailable = true
+        } else {
+            skyLightPolicyUnavailable = false
+        }
+        let unavailableSkyLightKeyboard = try runSkyLightKeyboardMutation(
+            tool: "mac_key", bundleIdentifier: targetBundleID, operations: skyKeyOperations,
+            expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentWindowIdentity: axRefIdentity,
+            expectedForegroundIdentity: skyLightForegroundIdentity,
+            currentForegroundIdentity: skyLightForegroundIdentity,
+            expectedScreenshotID: skyLightScreenshotID, currentScreenshotID: skyLightScreenshotID,
+            expectedWindowID: skyLightWindowID, currentWindowID: skyLightWindowID,
+            windowRouteMatches: true, responderRouteMatches: true, pairCount: 2, at: root,
+            afterCompletingPair: { _ in })
+        check("unavailable SkyLight route policy sends zero key events",
+              skyLightPolicyUnavailable && !unavailableSkyLightKeyboard.policyAllowsMutation &&
+                unavailableSkyLightKeyboard.completedPairs == 0 &&
+                unavailableSkyLightKeyboard.dispatchCount == 0)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let allowedSkyLightPairs = try runSkyLightKeyboardMutation(
+            tool: "mac_type_text", bundleIdentifier: targetBundleID, operations: skyTypeTextOperations,
+            expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentWindowIdentity: axRefIdentity,
+            expectedForegroundIdentity: skyLightForegroundIdentity,
+            currentForegroundIdentity: skyLightForegroundIdentity,
+            expectedScreenshotID: skyLightScreenshotID, currentScreenshotID: skyLightScreenshotID,
+            expectedWindowID: skyLightWindowID, currentWindowID: skyLightWindowID,
+            windowRouteMatches: true, responderRouteMatches: true, pairCount: 3, at: root,
+            afterCompletingPair: { _ in })
+        check("authorized SkyLight keyboard route rechecks and completes all pairs",
+              allowedSkyLightPairs.policyReadCount == 3 &&
+                allowedSkyLightPairs.screenshotRouteMatches &&
+                allowedSkyLightPairs.targetIdentityMatches &&
+                allowedSkyLightPairs.windowIdentityMatches &&
+                allowedSkyLightPairs.windowIDMatches &&
+                allowedSkyLightPairs.foregroundIdentityMatches &&
+                allowedSkyLightPairs.windowRouteMatches &&
+                allowedSkyLightPairs.responderRouteMatches &&
+                allowedSkyLightPairs.policyAllowsMutation &&
+                allowedSkyLightPairs.completedPairs == 3 &&
+                allowedSkyLightPairs.keyDownEvents == 3 &&
+                allowedSkyLightPairs.keyUpEvents == 3 &&
+                allowedSkyLightPairs.dispatchCount == 6)
+
         let allowedControlResult = try runQueuedMutation(
             bundleIdentifier: controlBundleID, operations: mutationOperations, at: root,
             whileRequestQueued: {})
@@ -1307,6 +1494,87 @@ private enum AppAccessPolicyQueuedRevocationTests {
             guard authorized else { return result(refusedBeforePair: pairIndex) }
 
             if completedPairs == 0 { tokenConsumptionCount += 1 }
+            keyDownEvents += 1
+            keyUpEvents += 1
+            completedPairs += 1
+            try afterCompletingPair(completedPairs)
+        }
+        return result(refusedBeforePair: nil)
+    }
+
+    private static func runSkyLightKeyboardMutation(
+        tool: String, bundleIdentifier: String, operations: [AppAccessPolicyOperation],
+        expectedTargetIdentity: AppAccessPolicyAXProcessIdentity,
+        currentTargetIdentity: AppAccessPolicyAXProcessIdentity,
+        currentWindowIdentity: AppAccessPolicyAXProcessIdentity,
+        expectedForegroundIdentity: AppAccessPolicyAXProcessIdentity,
+        currentForegroundIdentity: AppAccessPolicyAXProcessIdentity,
+        expectedScreenshotID: String, currentScreenshotID: String,
+        expectedWindowID: Int, currentWindowID: Int,
+        windowRouteMatches: Bool, responderRouteMatches: Bool, pairCount: Int, at root: URL,
+        afterCompletingPair: (Int) throws -> Void
+    ) throws -> SkyLightKeyboardMutationResult {
+        guard pairCount > 0 else { throw TestFailure.noEventGroups }
+        let lock = SharedLock("app-access-skylight-keyboard-\(UUID().uuidString)")
+        let cancellation = Cancellation()
+        defer { lock.unlock() }
+        guard try lock.lock(timeout: 1, cancellation: cancellation) else {
+            throw TestFailure.couldNotAcquireCurrentOwnerLock
+        }
+
+        var policyReadCount = 0
+        var screenshotRouteMatches = false
+        var targetIdentityMatches = false
+        var windowIdentityMatches = false
+        var windowIDMatches = false
+        var foregroundIdentityMatches = false
+        var currentWindowRouteMatches = false
+        var currentResponderRouteMatches = false
+        var policyAllowsMutation = false
+        var completedPairs = 0
+        var keyDownEvents = 0
+        var keyUpEvents = 0
+
+        func result(refusedBeforePair: Int?) -> SkyLightKeyboardMutationResult {
+            SkyLightKeyboardMutationResult(
+                policyReadCount: policyReadCount,
+                screenshotRouteMatches: screenshotRouteMatches,
+                targetIdentityMatches: targetIdentityMatches,
+                windowIdentityMatches: windowIdentityMatches,
+                windowIDMatches: windowIDMatches,
+                foregroundIdentityMatches: foregroundIdentityMatches,
+                windowRouteMatches: currentWindowRouteMatches,
+                responderRouteMatches: currentResponderRouteMatches,
+                policyAllowsMutation: policyAllowsMutation,
+                completedPairs: completedPairs,
+                refusedBeforePair: refusedBeforePair,
+                keyDownEvents: keyDownEvents,
+                keyUpEvents: keyUpEvents)
+        }
+
+        for pairIndex in 1...pairCount {
+            let policyReadWhileHoldingLock = lock.isHeld
+            let currentPolicy = AppAccessPolicyStore.load(at: root)
+            policyReadCount += 1
+            screenshotRouteMatches = expectedScreenshotID == currentScreenshotID
+            targetIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+                expectedTargetIdentity, currentTargetIdentity)
+            windowIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+                expectedTargetIdentity, currentWindowIdentity)
+            windowIDMatches = expectedWindowID == currentWindowID
+            foregroundIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+                expectedForegroundIdentity, currentForegroundIdentity)
+            currentWindowRouteMatches = windowRouteMatches
+            currentResponderRouteMatches = responderRouteMatches
+            policyAllowsMutation = AppAccessPolicyEnforcement.allows(
+                currentPolicy, bundleIdentifier: bundleIdentifier, operations: operations)
+
+            let authorized = policyReadWhileHoldingLock && screenshotRouteMatches &&
+                targetIdentityMatches && windowIdentityMatches && windowIDMatches &&
+                foregroundIdentityMatches && currentWindowRouteMatches &&
+                currentResponderRouteMatches && policyAllowsMutation
+            guard authorized else { return result(refusedBeforePair: pairIndex) }
+
             keyDownEvents += 1
             keyUpEvents += 1
             completedPairs += 1
