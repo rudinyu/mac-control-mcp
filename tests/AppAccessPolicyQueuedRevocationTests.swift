@@ -60,6 +60,24 @@ private enum AppAccessPolicyQueuedRevocationTests {
         let dispatchCount: Int
     }
 
+    private enum BackgroundKeyDispatchBranch: String, CaseIterable {
+        case focusedField = "focused-field key"
+        case commandShortcut = "cmd-ctrl shortcut"
+    }
+
+    private struct BackgroundKeyAfterEntryMutationResult {
+        let branch: BackgroundKeyDispatchBranch
+        let policyReadWhileHoldingLock: Bool
+        let routeMatches: Bool
+        let processIdentityMatches: Bool
+        let policyAllowsMutation: Bool
+        let keyDownEvents: Int
+        let keyUpEvents: Int
+
+        var dispatchCount: Int { keyDownEvents + keyUpEvents }
+        var completedPairs: Int { keyDownEvents == 1 && keyUpEvents == 1 ? 1 : 0 }
+    }
+
     private struct BackgroundAXTypeTextMutationResult {
         let policyReadCount: Int
         let policyReadWhileHoldingLock: Bool
@@ -956,6 +974,108 @@ private enum AppAccessPolicyQueuedRevocationTests {
               allowedBackgroundKey.policyReadWhileHoldingLock &&
                 allowedBackgroundKey.processIdentityMatches &&
                 allowedBackgroundKey.policyAllowsMutation && allowedBackgroundKey.dispatchCount == 2)
+
+        guard let backgroundKeyOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+            tool: "mac_key", background: true, consumesScreenshotBaseline: false) else {
+            throw TestFailure.missingNativeInputPolicyMapping
+        }
+        for branch in BackgroundKeyDispatchBranch.allCases {
+            try AppAccessPolicyStore.save(initialPolicy, at: root)
+            let managedEntryState = AppAccessPolicyStore.load(at: root)
+            let downgradedKey = try runBackgroundKeyAfterEntryMutation(
+                branch: branch, bundleIdentifier: targetBundleID, operations: backgroundKeyOperations,
+                entryState: managedEntryState,
+                expectedIdentity: axRefIdentity, currentIdentity: axRefIdentity, at: root,
+                beforePolicyRead: { try removeManagedPolicy(at: root) })
+            check("\(branch.rawValue) managed entry denies downgrade to legacy before the key pair",
+                  downgradedKey.policyReadWhileHoldingLock && downgradedKey.routeMatches &&
+                    !downgradedKey.policyAllowsMutation && downgradedKey.completedPairs == 0 &&
+                    downgradedKey.keyDownEvents == 0 && downgradedKey.keyUpEvents == 0)
+
+            try AppAccessPolicyStore.save(initialPolicy, at: root)
+            let managedUnavailableEntry = AppAccessPolicyStore.load(at: root)
+            let unavailableKey = try runBackgroundKeyAfterEntryMutation(
+                branch: branch, bundleIdentifier: targetBundleID, operations: backgroundKeyOperations,
+                entryState: managedUnavailableEntry,
+                expectedIdentity: axRefIdentity, currentIdentity: axRefIdentity, at: root,
+                beforePolicyRead: { try markPolicyUnavailable(at: root) })
+            check("\(branch.rawValue) managed entry denies unavailable policy before the key pair",
+                  unavailableKey.policyReadWhileHoldingLock && !unavailableKey.policyAllowsMutation &&
+                    unavailableKey.completedPairs == 0 && unavailableKey.dispatchCount == 0)
+
+            try AppAccessPolicyStore.save(initialPolicy, at: root)
+            let managedRevokeEntry = AppAccessPolicyStore.load(at: root)
+            let revokedKey = try runBackgroundKeyAfterEntryMutation(
+                branch: branch, bundleIdentifier: targetBundleID, operations: backgroundKeyOperations,
+                entryState: managedRevokeEntry,
+                expectedIdentity: axRefIdentity, currentIdentity: axRefIdentity, at: root,
+                beforePolicyRead: { try AppAccessPolicyStore.save(revokedPolicy, at: root) })
+            check("\(branch.rawValue) managed entry denies a revoked backgroundInput grant before the key pair",
+                  revokedKey.policyReadWhileHoldingLock && !revokedKey.policyAllowsMutation &&
+                    revokedKey.completedPairs == 0 && revokedKey.keyDownEvents == 0 &&
+                    revokedKey.keyUpEvents == 0)
+
+            try removeManagedPolicy(at: root)
+            let legacyEntryState = AppAccessPolicyStore.load(at: root)
+            let legacyKey = try runBackgroundKeyAfterEntryMutation(
+                branch: branch, bundleIdentifier: targetBundleID, operations: backgroundKeyOperations,
+                entryState: legacyEntryState,
+                expectedIdentity: nil, currentIdentity: nil, at: root)
+            check("\(branch.rawValue) legacy entry preserves legacy complete-pair behavior",
+                  legacyKey.policyReadWhileHoldingLock && legacyKey.routeMatches &&
+                    legacyKey.policyAllowsMutation && legacyKey.completedPairs == 1 &&
+                    legacyKey.keyDownEvents == 1 && legacyKey.keyUpEvents == 1)
+
+            try removeManagedPolicy(at: root)
+            let legacyToManagedEntryState = AppAccessPolicyStore.load(at: root)
+            let legacyToManagedKey = try runBackgroundKeyAfterEntryMutation(
+                branch: branch, bundleIdentifier: targetBundleID, operations: backgroundKeyOperations,
+                entryState: legacyToManagedEntryState,
+                expectedIdentity: axRefIdentity, currentIdentity: axRefIdentity, at: root,
+                beforePolicyRead: { try AppAccessPolicyStore.save(initialPolicy, at: root) })
+            check("\(branch.rawValue) legacy entry permits current managed grant for the exact target identity",
+                  legacyToManagedKey.policyReadWhileHoldingLock && legacyToManagedKey.routeMatches &&
+                    legacyToManagedKey.processIdentityMatches && legacyToManagedKey.policyAllowsMutation &&
+                    legacyToManagedKey.completedPairs == 1 && legacyToManagedKey.dispatchCount == 2)
+
+            try removeManagedPolicy(at: root)
+            let legacyToManagedRevokedEntry = AppAccessPolicyStore.load(at: root)
+            let legacyToManagedRevoked = try runBackgroundKeyAfterEntryMutation(
+                branch: branch, bundleIdentifier: targetBundleID, operations: backgroundKeyOperations,
+                entryState: legacyToManagedRevokedEntry,
+                expectedIdentity: axRefIdentity, currentIdentity: axRefIdentity, at: root,
+                beforePolicyRead: { try AppAccessPolicyStore.save(revokedPolicy, at: root) })
+            check("\(branch.rawValue) legacy entry denies a revoked current managed grant",
+                  !legacyToManagedRevoked.policyAllowsMutation &&
+                    legacyToManagedRevoked.completedPairs == 0 &&
+                    legacyToManagedRevoked.dispatchCount == 0)
+
+            try removeManagedPolicy(at: root)
+            let legacyToManagedMismatchEntry = AppAccessPolicyStore.load(at: root)
+            let legacyToManagedMismatch = try runBackgroundKeyAfterEntryMutation(
+                branch: branch, bundleIdentifier: targetBundleID, operations: backgroundKeyOperations,
+                entryState: legacyToManagedMismatchEntry,
+                expectedIdentity: axRefIdentity, currentIdentity: reusedKeyPID, at: root,
+                beforePolicyRead: { try AppAccessPolicyStore.save(initialPolicy, at: root) })
+            check("\(branch.rawValue) legacy entry denies reused PID with changed process-start identity",
+                  !legacyToManagedMismatch.processIdentityMatches &&
+                    !legacyToManagedMismatch.policyAllowsMutation &&
+                    legacyToManagedMismatch.completedPairs == 0 &&
+                    legacyToManagedMismatch.dispatchCount == 0)
+
+            try removeManagedPolicy(at: root)
+            let legacyToManagedMissingEntry = AppAccessPolicyStore.load(at: root)
+            let legacyToManagedMissingIdentity = try runBackgroundKeyAfterEntryMutation(
+                branch: branch, bundleIdentifier: targetBundleID, operations: backgroundKeyOperations,
+                entryState: legacyToManagedMissingEntry,
+                expectedIdentity: nil, currentIdentity: nil, at: root,
+                beforePolicyRead: { try AppAccessPolicyStore.save(initialPolicy, at: root) })
+            check("\(branch.rawValue) legacy entry denies managed policy when target identity is unavailable",
+                  !legacyToManagedMissingIdentity.processIdentityMatches &&
+                    !legacyToManagedMissingIdentity.policyAllowsMutation &&
+                    legacyToManagedMissingIdentity.completedPairs == 0 &&
+                    legacyToManagedMissingIdentity.dispatchCount == 0)
+        }
 
         guard let backgroundAXTextOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
             tool: "mac_type_text", background: true, consumesScreenshotBaseline: false) else {
@@ -3474,6 +3594,51 @@ private enum AppAccessPolicyQueuedRevocationTests {
                                            processIdentityMatches: processIdentityMatches,
                                            policyAllowsMutation: policyAllowsMutation,
                                            dispatchCount: allowed ? 2 : 0)
+    }
+
+    private static func runBackgroundKeyAfterEntryMutation(
+        branch: BackgroundKeyDispatchBranch,
+        bundleIdentifier: String,
+        operations: [AppAccessPolicyOperation],
+        entryState: AppAccessPolicyStoreState,
+        expectedIdentity: AppAccessPolicyAXProcessIdentity?,
+        currentIdentity: AppAccessPolicyAXProcessIdentity?,
+        at root: URL,
+        beforePolicyRead: () throws -> Void = {}) throws -> BackgroundKeyAfterEntryMutationResult {
+        let lock = SharedLock("app-access-background-key-after-entry-\(branch.rawValue)-\(UUID().uuidString)")
+        let cancellation = Cancellation()
+        defer { lock.unlock() }
+        guard try lock.lock(timeout: 1, cancellation: cancellation) else {
+            throw TestFailure.couldNotAcquireCurrentOwnerLock
+        }
+
+        try beforePolicyRead()
+        let policyReadWhileHoldingLock = lock.isHeld
+        let currentPolicy = AppAccessPolicyStore.load(at: root)
+        let mappedOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+            tool: "mac_key", background: true, consumesScreenshotBaseline: false)
+        let routeMatches = mappedOperations == [.backgroundInput] && operations == [.backgroundInput]
+        let processIdentityMatches: Bool
+        if let expectedIdentity, let currentIdentity {
+            processIdentityMatches = expectedIdentity.bundleIdentifier == bundleIdentifier &&
+                currentIdentity.bundleIdentifier == bundleIdentifier &&
+                AppAccessPolicyEnforcement.matchesAXProcessIdentity(expectedIdentity, currentIdentity)
+        } else {
+            processIdentityMatches = false
+        }
+        let policyAllowsMutation = AppAccessPolicyEnforcement.allowsNativeInputAfterEntry(
+            entryState: entryState, currentState: currentPolicy,
+            tool: "mac_key", background: true,
+            targetIdentity: expectedIdentity, currentTargetIdentity: currentIdentity)
+        let authorized = policyReadWhileHoldingLock && routeMatches && policyAllowsMutation
+        return BackgroundKeyAfterEntryMutationResult(
+            branch: branch,
+            policyReadWhileHoldingLock: policyReadWhileHoldingLock,
+            routeMatches: routeMatches,
+            processIdentityMatches: processIdentityMatches,
+            policyAllowsMutation: policyAllowsMutation,
+            keyDownEvents: authorized ? 1 : 0,
+            keyUpEvents: authorized ? 1 : 0)
     }
 
     private static func runBackgroundAXTypeTextMutation(
