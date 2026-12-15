@@ -10,6 +10,20 @@
 
 **LINE、WeChat 最先需要改善的是背景畫面。** LINE 26.6.0 和 WeChat 4.2.1 的搜尋欄均已通過背景 AX 寫入、讀回與清空。WeChat 同一扇視窗曾回傳完整的 2582 × 1280 像素，切換幕前調度配置後只剩 268 × 212。LINE 也曾只回傳 214 × 222。現版會比對原始視窗尺寸，只提供完整影像的座標。這兩款 App 在縮圖情境下的純畫面輸入仍待驗證。[App 相容性紀錄](USAGE.zh-TW.md#app-相容性) · [視窗擷取實作](../Sources/MacControl/ComputerUseScreen.swift)
 
+## 尚未完成項目與 known issues（2026-12-15）
+
+以下是目前仍未達到完成驗收標準的部分。詳細步驟見[實機與整合驗收案例](REAL_DEVICE_ACCEPTANCE_CASES.zh-TW.md)；實機操作保留到最後階段，Safari 則依使用者指示排除。
+
+| 項目 | 狀態 | 尚缺內容 |
+| --- | --- | --- |
+| VDISP-01 虛擬顯示器 | 程式路徑已包含，runtime 未驗證 | 診斷只查 runtime class presence；實際建立、搬移、截圖完整度、復原與取消尚未在目標 macOS 驗收。 |
+| HANDOFF-01 自動讓出控制 | 部分完成／known issue | 手動暫停、接手與交還已實作；依使用者鍵鼠活動自動暫停、續做及切換 App 後重觀察尚未實作。 |
+| SESSION-01 多工作階段並行 | known issue | 每個 stdio 連線的請求依序處理，跨 Helper 的共享鎖也會序列化操作；目前沒有跨客戶端的目標程序並行排程或可見操作提示。 |
+| DIALOG-01 Open／Save 面板 | known issue | `mac_dialog_inspect` 只辨認可證明 owner 關係的直屬 AXSheet；不分類 Open／Save、不讀選取檔名，也不執行面板操作。安全的合成 receiver 與不覆寫驗收仍缺。 |
+| BROWSER-04 網頁上傳 | 部分完成 | `input[type=file]` 只交接到截圖視覺路徑；完整選檔、receiver 收件與內容雜湊驗證尚未完成。 |
+| ADAPTER-02 真實客戶端相容性 | 未驗證 | SDK-free OpenAI／Anthropic request mapping 已有本機測試；官方 SDK、實際 MCP client/model loop 與 provider 相容性尚未驗收。 |
+| 實機驗收 | 待最後階段 | 本文件列出的 LINE／WeChat、桌面、瀏覽器與跨程序案例尚未全部實機執行；合成測試不取代實機結果。 |
+
 ## 交付順序
 
 | 項目 | 交付給使用者的能力 | 先決條件 |
