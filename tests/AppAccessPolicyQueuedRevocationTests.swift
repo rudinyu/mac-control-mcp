@@ -84,6 +84,24 @@ private enum AppAccessPolicyQueuedRevocationTests {
         }
     }
 
+    private struct VisualMouseRightClickMutationResult {
+        let policyReadWhileHoldingLock: Bool
+        let screenshotTokenMatches: Bool
+        let screenshotWindowIDMatches: Bool
+        let targetIdentityMatches: Bool
+        let screenshotWindowIdentityMatches: Bool
+        let foregroundIsKnownOtherApp: Bool
+        let policyAllowsMutation: Bool
+        let tokenConsumed: Bool
+        let mouseMoveEvents: Int
+        let rightMouseDownEvents: Int
+        let rightMouseUpEvents: Int
+
+        var dispatchCount: Int {
+            mouseMoveEvents + rightMouseDownEvents + rightMouseUpEvents
+        }
+    }
+
     private struct VisualTypeTextMutationResult {
         let policyReadCount: Int
         let screenshotTokenMatchedBeforeFirstPair: Bool
@@ -809,6 +827,129 @@ private enum AppAccessPolicyQueuedRevocationTests {
                 allowedVisualMouse.policyAllowsMutation && allowedVisualMouse.tokenConsumed &&
                 allowedVisualMouse.mouseMoveEvents == 1 && allowedVisualMouse.leftMouseDownEvents == 1 &&
                 allowedVisualMouse.leftMouseUpEvents == 1 && allowedVisualMouse.dispatchCount == 3)
+
+        // This component contract exercises only policy/store mapping and synthetic dispatch
+        // counters; it never calls the MCP handler, CGEvent, or a real app.
+        guard let visualMouseRightClickOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+            tool: "mac_mouse", background: true, consumesScreenshotBaseline: true,
+            action: "right_click") else {
+            throw TestFailure.missingNativeInputPolicyMapping
+        }
+        check("background screenshot-bound visual mouse right-click maps exactly to observation plus backgroundInput",
+              visualMouseRightClickOperations == [.observation, .backgroundInput])
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let rightClickEntryState = AppAccessPolicyStore.load(at: root)
+        check("visual mouse right-click entry grant allows the exact synthetic target route",
+              AppAccessPolicyEnforcement.allows(
+                rightClickEntryState, bundleIdentifier: targetBundleID,
+                operations: visualMouseRightClickOperations))
+        try AppAccessPolicyStore.save(revokedPolicy, at: root)
+        let revokedVisualMouseRightClick = try runVisualMouseRightClickMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseRightClickOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("revoked visual mouse right-click grant sends zero move/down/up events and preserves the token",
+              revokedVisualMouseRightClick.policyReadWhileHoldingLock &&
+                revokedVisualMouseRightClick.screenshotTokenMatches &&
+                revokedVisualMouseRightClick.screenshotWindowIDMatches &&
+                revokedVisualMouseRightClick.targetIdentityMatches &&
+                revokedVisualMouseRightClick.screenshotWindowIdentityMatches &&
+                !revokedVisualMouseRightClick.policyAllowsMutation &&
+                !revokedVisualMouseRightClick.tokenConsumed &&
+                revokedVisualMouseRightClick.dispatchCount == 0)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let replacedVisualMouseRightClickToken = try runVisualMouseRightClickMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseRightClickOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: "replacement-right-click-shot",
+            foregroundIsKnownOtherApp: true, at: root)
+        check("visual mouse right-click token mismatch sends zero events and preserves token",
+              !replacedVisualMouseRightClickToken.screenshotTokenMatches &&
+                !replacedVisualMouseRightClickToken.tokenConsumed &&
+                replacedVisualMouseRightClickToken.dispatchCount == 0)
+
+        let changedVisualMouseRightClickWindow = try runVisualMouseRightClickMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseRightClickOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            expectedWindowID: 101, currentWindowID: 102,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("visual mouse right-click window ID mismatch sends zero events and preserves token",
+              !changedVisualMouseRightClickWindow.screenshotWindowIDMatches &&
+                !changedVisualMouseRightClickWindow.tokenConsumed &&
+                changedVisualMouseRightClickWindow.dispatchCount == 0)
+
+        let replacedVisualMouseRightClickTarget = try runVisualMouseRightClickMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseRightClickOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: wrongVisualMouseBundle,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("visual mouse right-click target bundle mismatch sends zero events and preserves token",
+              !replacedVisualMouseRightClickTarget.targetIdentityMatches &&
+                !replacedVisualMouseRightClickTarget.tokenConsumed &&
+                replacedVisualMouseRightClickTarget.dispatchCount == 0)
+
+        let replacedVisualMouseRightClickWindowIdentity = try runVisualMouseRightClickMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseRightClickOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: reusedVisualMousePID,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("visual mouse right-click screenshot process identity mismatch sends zero events and preserves token",
+              !replacedVisualMouseRightClickWindowIdentity.screenshotWindowIdentityMatches &&
+                !replacedVisualMouseRightClickWindowIdentity.tokenConsumed &&
+                replacedVisualMouseRightClickWindowIdentity.dispatchCount == 0)
+
+        let unknownVisualMouseRightClickForeground = try runVisualMouseRightClickMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseRightClickOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: false, at: root)
+        check("visual mouse right-click refuses when the foreground is not a known other app",
+              !unknownVisualMouseRightClickForeground.foregroundIsKnownOtherApp &&
+                !unknownVisualMouseRightClickForeground.tokenConsumed &&
+                unknownVisualMouseRightClickForeground.dispatchCount == 0)
+
+        try markPolicyUnavailable(at: root)
+        let unavailableVisualMouseRightClick = try runVisualMouseRightClickMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseRightClickOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("unavailable visual mouse right-click policy sends zero events and preserves token",
+              !unavailableVisualMouseRightClick.policyAllowsMutation &&
+                !unavailableVisualMouseRightClick.tokenConsumed &&
+                unavailableVisualMouseRightClick.dispatchCount == 0)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let allowedVisualMouseRightClick = try runVisualMouseRightClickMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseRightClickOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("authorized visual mouse right-click consumes one token and dispatches move/right-down/right-up once",
+              allowedVisualMouseRightClick.policyReadWhileHoldingLock &&
+                allowedVisualMouseRightClick.screenshotTokenMatches &&
+                allowedVisualMouseRightClick.screenshotWindowIDMatches &&
+                allowedVisualMouseRightClick.targetIdentityMatches &&
+                allowedVisualMouseRightClick.screenshotWindowIdentityMatches &&
+                allowedVisualMouseRightClick.foregroundIsKnownOtherApp &&
+                allowedVisualMouseRightClick.policyAllowsMutation &&
+                allowedVisualMouseRightClick.tokenConsumed &&
+                allowedVisualMouseRightClick.mouseMoveEvents == 1 &&
+                allowedVisualMouseRightClick.rightMouseDownEvents == 1 &&
+                allowedVisualMouseRightClick.rightMouseUpEvents == 1 &&
+                allowedVisualMouseRightClick.dispatchCount == 3)
 
         guard let visualTypeTextOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
             tool: "mac_type_text", background: true, consumesScreenshotBaseline: true) else {
@@ -1633,6 +1774,49 @@ private enum AppAccessPolicyQueuedRevocationTests {
             mouseMoveEvents: allowed ? 1 : 0,
             leftMouseDownEvents: allowed ? 1 : 0,
             leftMouseUpEvents: allowed ? 1 : 0)
+    }
+
+    private static func runVisualMouseRightClickMutation(
+        bundleIdentifier: String, operations: [AppAccessPolicyOperation],
+        expectedIdentity: AppAccessPolicyAXProcessIdentity,
+        currentTargetIdentity: AppAccessPolicyAXProcessIdentity,
+        screenshotWindowIdentity: AppAccessPolicyAXProcessIdentity,
+        expectedScreenshotID: String, currentScreenshotID: String,
+        expectedWindowID: Int = 101, currentWindowID: Int = 101,
+        foregroundIsKnownOtherApp: Bool, at root: URL
+    ) throws -> VisualMouseRightClickMutationResult {
+        let lock = SharedLock("app-access-visual-mouse-right-click-\(UUID().uuidString)")
+        let cancellation = Cancellation()
+        defer { lock.unlock() }
+        guard try lock.lock(timeout: 1, cancellation: cancellation) else {
+            throw TestFailure.couldNotAcquireCurrentOwnerLock
+        }
+
+        let policyReadWhileHoldingLock = lock.isHeld
+        let currentPolicy = AppAccessPolicyStore.load(at: root)
+        let screenshotTokenMatches = expectedScreenshotID == currentScreenshotID
+        let screenshotWindowIDMatches = expectedWindowID == currentWindowID
+        let targetIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedIdentity, currentTargetIdentity)
+        let screenshotWindowIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedIdentity, screenshotWindowIdentity)
+        let policyAllowsMutation = AppAccessPolicyEnforcement.allows(
+            currentPolicy, bundleIdentifier: bundleIdentifier, operations: operations)
+        let allowed = policyReadWhileHoldingLock && screenshotTokenMatches && screenshotWindowIDMatches &&
+            targetIdentityMatches && screenshotWindowIdentityMatches && foregroundIsKnownOtherApp &&
+            policyAllowsMutation
+        return VisualMouseRightClickMutationResult(
+            policyReadWhileHoldingLock: policyReadWhileHoldingLock,
+            screenshotTokenMatches: screenshotTokenMatches,
+            screenshotWindowIDMatches: screenshotWindowIDMatches,
+            targetIdentityMatches: targetIdentityMatches,
+            screenshotWindowIdentityMatches: screenshotWindowIdentityMatches,
+            foregroundIsKnownOtherApp: foregroundIsKnownOtherApp,
+            policyAllowsMutation: policyAllowsMutation,
+            tokenConsumed: allowed,
+            mouseMoveEvents: allowed ? 1 : 0,
+            rightMouseDownEvents: allowed ? 1 : 0,
+            rightMouseUpEvents: allowed ? 1 : 0)
     }
 
     private static func runVisualTypeTextMutation(bundleIdentifier: String,
