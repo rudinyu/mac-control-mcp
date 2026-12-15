@@ -56,6 +56,15 @@ private enum AppAccessPolicyQueuedRevocationTests {
         let dispatchCount: Int
     }
 
+    private struct ForegroundScrollMutationResult {
+        let policyReadWhileHoldingLock: Bool
+        let entryPolicyAllowsMutation: Bool
+        let targetIdentityMatches: Bool
+        let foregroundIdentityMatches: Bool
+        let policyAllowsMutation: Bool
+        let scrollEventCount: Int
+    }
+
     private struct VisualKeyMutationResult {
         let policyReadWhileHoldingLock: Bool
         let screenshotTokenMatches: Bool
@@ -638,6 +647,128 @@ private enum AppAccessPolicyQueuedRevocationTests {
                 allowedForegroundKey.targetIdentityMatches &&
                 allowedForegroundKey.foregroundIdentityMatches &&
                 allowedForegroundKey.policyAllowsMutation && allowedForegroundKey.dispatchCount == 2)
+
+        guard let foregroundScrollOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+            tool: "mac_scroll", background: false, consumesScreenshotBaseline: false) else {
+            throw TestFailure.missingNativeInputPolicyMapping
+        }
+        check("foreground mac_scroll route maps to foregroundInput only",
+              foregroundScrollOperations == [.foregroundInput])
+        try AppAccessPolicyStore.save(foregroundKeyAllowedPolicy, at: root)
+        let foregroundScrollEntryState = AppAccessPolicyStore.load(at: root)
+        check("foreground scroll entry grant allows the exact synthetic target identity",
+              AppAccessPolicyEnforcement.allows(
+                foregroundScrollEntryState, bundleIdentifier: targetBundleID,
+                operations: foregroundScrollOperations) &&
+                AppAccessPolicyEnforcement.matchesAXProcessIdentity(axRefIdentity, axRefIdentity))
+
+        try AppAccessPolicyStore.save(revokedForegroundKeyPolicy, at: root)
+        let revokedForegroundScroll = try runForegroundScrollMutation(
+            bundleIdentifier: targetBundleID, operations: foregroundScrollOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentForegroundIdentity: axRefIdentity, at: root)
+        check("revoked foreground scroll grant after entry emits zero scroll events",
+              revokedForegroundScroll.policyReadWhileHoldingLock &&
+                !revokedForegroundScroll.entryPolicyAllowsMutation &&
+                revokedForegroundScroll.targetIdentityMatches &&
+                revokedForegroundScroll.foregroundIdentityMatches &&
+                !revokedForegroundScroll.policyAllowsMutation &&
+                revokedForegroundScroll.scrollEventCount == 0)
+
+        try AppAccessPolicyStore.save(foregroundKeyAllowedPolicy, at: root)
+        let revokedDuringForegroundScrollIdentityCheck = try runForegroundScrollMutation(
+            bundleIdentifier: targetBundleID, operations: foregroundScrollOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentForegroundIdentity: axRefIdentity, at: root,
+            afterIdentityCheck: {
+                try AppAccessPolicyStore.save(revokedForegroundKeyPolicy, at: root)
+            })
+        check("foreground scroll reloads and observes a revoke during identity validation",
+              revokedDuringForegroundScrollIdentityCheck.policyReadWhileHoldingLock &&
+                revokedDuringForegroundScrollIdentityCheck.entryPolicyAllowsMutation &&
+                revokedDuringForegroundScrollIdentityCheck.targetIdentityMatches &&
+                revokedDuringForegroundScrollIdentityCheck.foregroundIdentityMatches &&
+                !revokedDuringForegroundScrollIdentityCheck.policyAllowsMutation &&
+                revokedDuringForegroundScrollIdentityCheck.scrollEventCount == 0)
+
+        try AppAccessPolicyStore.save(foregroundKeyAllowedPolicy, at: root)
+        let reusedForegroundScrollPID = AppAccessPolicyAXProcessIdentity(
+            pid: axRefIdentity.pid, processStartSeconds: axRefIdentity.processStartSeconds + 1,
+            processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+            bundleIdentifier: axRefIdentity.bundleIdentifier)
+        let mismatchedForegroundScrollTarget = try runForegroundScrollMutation(
+            bundleIdentifier: targetBundleID, operations: foregroundScrollOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: reusedForegroundScrollPID,
+            currentForegroundIdentity: axRefIdentity, at: root)
+        check("foreground scroll refuses a target PID reused by a different process start",
+              !mismatchedForegroundScrollTarget.targetIdentityMatches &&
+                mismatchedForegroundScrollTarget.scrollEventCount == 0)
+
+        let changedForegroundScrollPID = AppAccessPolicyAXProcessIdentity(
+            pid: axRefIdentity.pid + 1, processStartSeconds: axRefIdentity.processStartSeconds,
+            processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+            bundleIdentifier: axRefIdentity.bundleIdentifier)
+        let mismatchedForegroundScrollPID = try runForegroundScrollMutation(
+            bundleIdentifier: targetBundleID, operations: foregroundScrollOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: changedForegroundScrollPID,
+            currentForegroundIdentity: axRefIdentity, at: root)
+        check("foreground scroll refuses a different target PID",
+              !mismatchedForegroundScrollPID.targetIdentityMatches &&
+                mismatchedForegroundScrollPID.scrollEventCount == 0)
+
+        let changedForegroundScrollBundle = AppAccessPolicyAXProcessIdentity(
+            pid: axRefIdentity.pid, processStartSeconds: axRefIdentity.processStartSeconds,
+            processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+            bundleIdentifier: controlBundleID)
+        let mismatchedForegroundScrollBundle = try runForegroundScrollMutation(
+            bundleIdentifier: targetBundleID, operations: foregroundScrollOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: changedForegroundScrollBundle,
+            currentForegroundIdentity: axRefIdentity, at: root)
+        check("foreground scroll refuses a target with a different bundle identity",
+              !mismatchedForegroundScrollBundle.targetIdentityMatches &&
+                mismatchedForegroundScrollBundle.scrollEventCount == 0)
+
+        let otherScrollForeground = AppAccessPolicyAXProcessIdentity(
+            pid: axRefIdentity.pid + 1, processStartSeconds: axRefIdentity.processStartSeconds,
+            processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+            bundleIdentifier: controlBundleID)
+        let mismatchedForegroundScroll = try runForegroundScrollMutation(
+            bundleIdentifier: targetBundleID, operations: foregroundScrollOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentForegroundIdentity: otherScrollForeground, at: root)
+        check("foreground scroll refuses when a different process remains in front",
+              mismatchedForegroundScroll.targetIdentityMatches &&
+                !mismatchedForegroundScroll.foregroundIdentityMatches &&
+                mismatchedForegroundScroll.scrollEventCount == 0)
+
+        try AppAccessPolicyStore.save(foregroundKeyAllowedPolicy, at: root)
+        try markPolicyUnavailable(at: root)
+        let foregroundScrollPolicyUnavailable: Bool
+        if case .unavailable = AppAccessPolicyStore.load(at: root) {
+            foregroundScrollPolicyUnavailable = true
+        } else {
+            foregroundScrollPolicyUnavailable = false
+        }
+        let unavailableForegroundScroll = try runForegroundScrollMutation(
+            bundleIdentifier: targetBundleID, operations: foregroundScrollOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentForegroundIdentity: axRefIdentity, at: root)
+        check("unavailable foreground scroll policy emits zero scroll events",
+              foregroundScrollPolicyUnavailable && !unavailableForegroundScroll.policyAllowsMutation &&
+                unavailableForegroundScroll.scrollEventCount == 0)
+
+        try AppAccessPolicyStore.save(foregroundKeyAllowedPolicy, at: root)
+        let allowedForegroundScroll = try runForegroundScrollMutation(
+            bundleIdentifier: targetBundleID, operations: foregroundScrollOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentForegroundIdentity: axRefIdentity, at: root)
+        check("authorized foreground scroll contract emits exactly one scroll event",
+              allowedForegroundScroll.policyReadWhileHoldingLock &&
+                allowedForegroundScroll.entryPolicyAllowsMutation &&
+                allowedForegroundScroll.targetIdentityMatches &&
+                allowedForegroundScroll.foregroundIdentityMatches &&
+                allowedForegroundScroll.policyAllowsMutation &&
+                allowedForegroundScroll.scrollEventCount == 1)
 
         guard let visualKeyOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
             tool: "mac_key", background: true, consumesScreenshotBaseline: true) else {
@@ -2309,6 +2440,43 @@ private enum AppAccessPolicyQueuedRevocationTests {
                                            foregroundIdentityMatches: foregroundIdentityMatches,
                                            policyAllowsMutation: policyAllowsMutation,
                                            dispatchCount: allowed ? 2 : 0)
+    }
+
+    private static func runForegroundScrollMutation(bundleIdentifier: String,
+                                                    operations: [AppAccessPolicyOperation],
+                                                    expectedIdentity: AppAccessPolicyAXProcessIdentity,
+                                                    currentTargetIdentity: AppAccessPolicyAXProcessIdentity,
+                                                    currentForegroundIdentity: AppAccessPolicyAXProcessIdentity,
+                                                    at root: URL,
+                                                    afterIdentityCheck: () throws -> Void = {}) throws -> ForegroundScrollMutationResult {
+        let lock = SharedLock("app-access-foreground-scroll-\(UUID().uuidString)")
+        let cancellation = Cancellation()
+        defer { lock.unlock() }
+        guard try lock.lock(timeout: 1, cancellation: cancellation) else {
+            throw TestFailure.couldNotAcquireCurrentOwnerLock
+        }
+
+        let policyReadWhileHoldingLock = lock.isHeld
+        let entryPolicy = AppAccessPolicyStore.load(at: root)
+        let entryPolicyAllowsMutation = AppAccessPolicyEnforcement.allows(
+            entryPolicy, bundleIdentifier: bundleIdentifier, operations: operations)
+        let targetIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedIdentity, currentTargetIdentity) && currentTargetIdentity.bundleIdentifier == bundleIdentifier
+        let foregroundIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedIdentity, currentForegroundIdentity)
+        try afterIdentityCheck()
+        let latestPolicy = AppAccessPolicyStore.load(at: root)
+        let policyAllowsMutation = AppAccessPolicyEnforcement.allows(
+            latestPolicy, bundleIdentifier: bundleIdentifier, operations: operations)
+        let allowed = policyReadWhileHoldingLock && targetIdentityMatches &&
+            foregroundIdentityMatches && entryPolicyAllowsMutation && policyAllowsMutation
+        return ForegroundScrollMutationResult(
+            policyReadWhileHoldingLock: policyReadWhileHoldingLock,
+            entryPolicyAllowsMutation: entryPolicyAllowsMutation,
+            targetIdentityMatches: targetIdentityMatches,
+            foregroundIdentityMatches: foregroundIdentityMatches,
+            policyAllowsMutation: policyAllowsMutation,
+            scrollEventCount: allowed ? 1 : 0)
     }
 
     private static func runVisualKeyMutation(bundleIdentifier: String,
