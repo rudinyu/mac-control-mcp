@@ -33,6 +33,18 @@ private enum AppAccessPolicyQueuedRevocationTests {
         let dispatchCount: Int
     }
 
+    private struct WebAccessibilityMutationResult {
+        let policyReadWhileHoldingLock: Bool
+        let entryRouteAllowed: Bool
+        let targetIdentityMatches: Bool
+        let routeMatches: Bool
+        let settersDispatched: Int
+        let flagStatuses: [String]
+        let refusedBeforeSetter: Int?
+        let treeReadCount: Int
+        let failureDetailsPreservePartialAcknowledgement: Bool
+    }
+
     private struct MenuMutationResult {
         let policyReadWhileHoldingLock: Bool
         let processIdentityMatches: Bool
@@ -392,6 +404,128 @@ private enum AppAccessPolicyQueuedRevocationTests {
         let axRefIdentity = AppAccessPolicyAXProcessIdentity(
             pid: 410, processStartSeconds: 900, processStartMicroseconds: 21,
             bundleIdentifier: targetBundleID)
+
+        guard let webAccessibilityRoute = AppAccessPolicyEnforcement.axObservationRoute(
+            tool: "mac_prepare_web_accessibility"),
+              let webAccessibilityTreeRoute = AppAccessPolicyEnforcement.axObservationRoute(
+                tool: "mac_ui_tree") else {
+            throw TestFailure.missingAXObservationRoute
+        }
+        check("web Accessibility setter route requires observation plus background input, while its tree requires observation",
+              webAccessibilityRoute.requiredOperations == [.observation, .backgroundInput] &&
+                webAccessibilityTreeRoute.requiredOperations == [.observation])
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let webAccessibilityEntryState = AppAccessPolicyStore.load(at: root)
+        check("web Accessibility entry policy authorizes the exact synthetic target",
+              AppAccessPolicyEnforcement.allowsAXObservationRequest(
+                state: webAccessibilityEntryState, route: webAccessibilityRoute,
+                target: .identified(axRefIdentity)))
+
+        let revokedBeforeWebAccessibilitySetter = try runWebAccessibilityMutation(
+            bundleIdentifier: targetBundleID, route: webAccessibilityRoute,
+            treeRoute: webAccessibilityTreeRoute,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity, at: root,
+            afterEntryCheck: { try AppAccessPolicyStore.save(revokedPolicy, at: root) },
+            afterDispatchingSetter: { _ in })
+        check("web Accessibility rechecks a revoked grant before the first flag setter",
+              revokedBeforeWebAccessibilitySetter.policyReadWhileHoldingLock &&
+                revokedBeforeWebAccessibilitySetter.entryRouteAllowed &&
+                revokedBeforeWebAccessibilitySetter.targetIdentityMatches &&
+                revokedBeforeWebAccessibilitySetter.routeMatches &&
+                revokedBeforeWebAccessibilitySetter.settersDispatched == 0 &&
+                revokedBeforeWebAccessibilitySetter.refusedBeforeSetter == 1)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let revokedBetweenWebAccessibilitySetters = try runWebAccessibilityMutation(
+            bundleIdentifier: targetBundleID, route: webAccessibilityRoute,
+            treeRoute: webAccessibilityTreeRoute,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity, at: root,
+            afterEntryCheck: {},
+            afterDispatchingSetter: { setterIndex in
+                if setterIndex == 1 { try AppAccessPolicyStore.save(revokedPolicy, at: root) }
+            })
+        check("web Accessibility preserves the first setter acknowledgement and blocks the second after revocation",
+              revokedBetweenWebAccessibilitySetters.policyReadWhileHoldingLock &&
+                revokedBetweenWebAccessibilitySetters.entryRouteAllowed &&
+                revokedBetweenWebAccessibilitySetters.settersDispatched == 1 &&
+                revokedBetweenWebAccessibilitySetters.flagStatuses == ["accepted", "permission_denied"] &&
+                revokedBetweenWebAccessibilitySetters.refusedBeforeSetter == 2 &&
+                revokedBetweenWebAccessibilitySetters.treeReadCount == 1)
+
+        let observationRevokedPolicy = try AppAccessPolicyEditor.updating(
+            policy: initialPolicy, bundleIdentifier: targetBundleID,
+            operation: .observation, allowed: false)
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let observationRevokedBetweenWebAccessibilitySetters = try runWebAccessibilityMutation(
+            bundleIdentifier: targetBundleID, route: webAccessibilityRoute,
+            treeRoute: webAccessibilityTreeRoute,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity, at: root,
+            afterEntryCheck: {},
+            afterDispatchingSetter: { setterIndex in
+                if setterIndex == 1 { try AppAccessPolicyStore.save(observationRevokedPolicy, at: root) }
+            })
+        check("web Accessibility returns no tree after observation is revoked and retains its accepted first flag",
+              observationRevokedBetweenWebAccessibilitySetters.settersDispatched == 1 &&
+                observationRevokedBetweenWebAccessibilitySetters.flagStatuses == ["accepted", "permission_denied"] &&
+                observationRevokedBetweenWebAccessibilitySetters.treeReadCount == 0 &&
+                observationRevokedBetweenWebAccessibilitySetters.failureDetailsPreservePartialAcknowledgement)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let unavailableWebAccessibility = try runWebAccessibilityMutation(
+            bundleIdentifier: targetBundleID, route: webAccessibilityRoute,
+            treeRoute: webAccessibilityTreeRoute,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity, at: root,
+            afterEntryCheck: { try markPolicyUnavailable(at: root) },
+            afterDispatchingSetter: { _ in })
+        check("web Accessibility policy becoming unavailable after entry blocks setters and tree reads",
+              unavailableWebAccessibility.entryRouteAllowed &&
+                unavailableWebAccessibility.settersDispatched == 0 &&
+                unavailableWebAccessibility.treeReadCount == 0)
+
+        let mismatchedWebAccessibilityIdentities = [
+            AppAccessPolicyAXProcessIdentity(
+                pid: axRefIdentity.pid + 1,
+                processStartSeconds: axRefIdentity.processStartSeconds,
+                processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+                bundleIdentifier: targetBundleID),
+            AppAccessPolicyAXProcessIdentity(
+                pid: axRefIdentity.pid,
+                processStartSeconds: axRefIdentity.processStartSeconds + 1,
+                processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+                bundleIdentifier: targetBundleID),
+            AppAccessPolicyAXProcessIdentity(
+                pid: axRefIdentity.pid,
+                processStartSeconds: axRefIdentity.processStartSeconds,
+                processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+                bundleIdentifier: controlBundleID)
+        ]
+        for (index, mismatchedIdentity) in mismatchedWebAccessibilityIdentities.enumerated() {
+            try AppAccessPolicyStore.save(initialPolicy, at: root)
+            let mismatch = try runWebAccessibilityMutation(
+                bundleIdentifier: targetBundleID, route: webAccessibilityRoute,
+                treeRoute: webAccessibilityTreeRoute,
+                expectedIdentity: axRefIdentity, currentTargetIdentity: mismatchedIdentity, at: root,
+                afterEntryCheck: {}, afterDispatchingSetter: { _ in })
+            let dimension = ["PID", "process-start", "bundle"][index]
+            check("web Accessibility refuses a changed target \(dimension) before either setter",
+                  mismatch.entryRouteAllowed && !mismatch.targetIdentityMatches &&
+                    mismatch.settersDispatched == 0 && mismatch.treeReadCount == 0)
+        }
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let allowedWebAccessibility = try runWebAccessibilityMutation(
+            bundleIdentifier: targetBundleID, route: webAccessibilityRoute,
+            treeRoute: webAccessibilityTreeRoute,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity, at: root,
+            afterEntryCheck: {}, afterDispatchingSetter: { _ in })
+        check("authorized web Accessibility setup retains both setter acknowledgements and reads one tree",
+              allowedWebAccessibility.policyReadWhileHoldingLock &&
+                allowedWebAccessibility.entryRouteAllowed && allowedWebAccessibility.targetIdentityMatches &&
+                allowedWebAccessibility.routeMatches && allowedWebAccessibility.settersDispatched == 2 &&
+                allowedWebAccessibility.flagStatuses == ["accepted", "accepted"] &&
+                allowedWebAccessibility.refusedBeforeSetter == nil &&
+                allowedWebAccessibility.treeReadCount == 1)
+
         try AppAccessPolicyStore.save(initialPolicy, at: root)
         let axEntryState = AppAccessPolicyStore.load(at: root)
         check("AX action is initially authorized for the exact synthetic ref owner",
@@ -2481,6 +2615,81 @@ private enum AppAccessPolicyQueuedRevocationTests {
                                    policyReadWhileHoldingLock: policyReadWhileHoldingLock,
                                    policyAllowsMutation: policyAllowsMutation,
                                    dispatchCount: dispatchCount)
+    }
+
+    private static func runWebAccessibilityMutation(
+        bundleIdentifier: String,
+        route: AppAccessPolicyAXObservationRoute,
+        treeRoute: AppAccessPolicyAXObservationRoute,
+        expectedIdentity: AppAccessPolicyAXProcessIdentity,
+        currentTargetIdentity: AppAccessPolicyAXProcessIdentity,
+        at root: URL,
+        afterEntryCheck: () throws -> Void,
+        afterDispatchingSetter: (Int) throws -> Void
+    ) throws -> WebAccessibilityMutationResult {
+        let lock = SharedLock("app-access-web-accessibility-\(UUID().uuidString)")
+        let cancellation = Cancellation()
+        defer { lock.unlock() }
+        guard try lock.lock(timeout: 1, cancellation: cancellation) else {
+            throw TestFailure.couldNotAcquireCurrentOwnerLock
+        }
+
+        let routeMatches = route.requiredOperations == [.observation, .backgroundInput] &&
+            treeRoute.requiredOperations == [.observation]
+        let entryState = AppAccessPolicyStore.load(at: root)
+        let entryRouteAllowed = routeMatches && expectedIdentity.bundleIdentifier == bundleIdentifier &&
+            AppAccessPolicyEnforcement.allowsAXObservationRequest(
+                state: entryState, route: route, target: .identified(expectedIdentity))
+        try afterEntryCheck()
+
+        var policyReadWhileHoldingLock = lock.isHeld
+        var targetIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedIdentity, currentTargetIdentity) &&
+            currentTargetIdentity.bundleIdentifier == bundleIdentifier
+        var settersDispatched = 0
+        var flagStatuses = ["not_attempted", "not_attempted"]
+        var refusedBeforeSetter: Int?
+
+        for setterIndex in 0..<flagStatuses.count {
+            policyReadWhileHoldingLock = policyReadWhileHoldingLock && lock.isHeld
+            let currentPolicy = AppAccessPolicyStore.load(at: root)
+            targetIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+                expectedIdentity, currentTargetIdentity) &&
+                currentTargetIdentity.bundleIdentifier == bundleIdentifier
+            let policyAllowsSetter = AppAccessPolicyEnforcement.allowsAXObservationRequest(
+                state: currentPolicy, route: route, target: .identified(currentTargetIdentity))
+            guard policyReadWhileHoldingLock, routeMatches, targetIdentityMatches,
+                  policyAllowsSetter else {
+                flagStatuses[setterIndex] = "permission_denied"
+                refusedBeforeSetter = setterIndex + 1
+                break
+            }
+
+            // This stands for one accepted AX flag setter; no AX API is called by the test.
+            settersDispatched += 1
+            flagStatuses[setterIndex] = "accepted"
+            try afterDispatchingSetter(setterIndex + 1)
+        }
+
+        policyReadWhileHoldingLock = policyReadWhileHoldingLock && lock.isHeld
+        let treePolicy = AppAccessPolicyStore.load(at: root)
+        let treeAllowed = policyReadWhileHoldingLock && routeMatches && targetIdentityMatches &&
+            AppAccessPolicyEnforcement.allowsAXObservationRequest(
+                state: treePolicy, route: treeRoute, target: .identified(currentTargetIdentity))
+        let treeReadCount = treeAllowed ? 1 : 0
+        let failureDetailsPreservePartialAcknowledgement = treeReadCount == 0 &&
+            flagStatuses.contains("accepted")
+
+        return WebAccessibilityMutationResult(
+            policyReadWhileHoldingLock: policyReadWhileHoldingLock,
+            entryRouteAllowed: entryRouteAllowed,
+            targetIdentityMatches: targetIdentityMatches,
+            routeMatches: routeMatches,
+            settersDispatched: settersDispatched,
+            flagStatuses: flagStatuses,
+            refusedBeforeSetter: refusedBeforeSetter,
+            treeReadCount: treeReadCount,
+            failureDetailsPreservePartialAcknowledgement: failureDetailsPreservePartialAcknowledgement)
     }
 
     private static func runGroupedMutation(bundleIdentifier: String,
