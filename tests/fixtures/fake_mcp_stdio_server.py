@@ -69,6 +69,115 @@ def main() -> int:
             initialized = True
         elif method == "notifications/cancelled":
             _record(args.marker, "cancelled")
+        elif method == "tools/list":
+            params = request.get("params", {})
+            _record(args.marker, "list_cursor" if params.get("cursor") is not None else "list")
+            if args.mode in {"timeout", "async_cancel", "list_timeout"}:
+                time.sleep(0.25)
+
+            tools = [
+                {
+                    "name": "echo",
+                    "title": "Synthetic Echo",
+                    "description": "Synthetic echo tool.",
+                    "annotations": {
+                        "title": "Annotated Echo",
+                        "readOnlyHint": True,
+                        "destructiveHint": False,
+                        "idempotentHint": True,
+                        "openWorldHint": False,
+                        "customHint": "preserved",
+                    },
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"text": {"type": "string"}, "disabled": False},
+                        "patternProperties": {"^blocked_": False},
+                        "$defs": {"never": False},
+                        "dependentSchemas": {"mode": False},
+                        "required": ["text"],
+                        "additionalProperties": False,
+                    },
+                    "outputSchema": {
+                        "type": "object",
+                        "properties": {"text": {"type": "string"}},
+                    },
+                },
+                {
+                    "name": "status.read",
+                    "annotations": {"title": "Synthetic Status", "readOnlyHint": True},
+                    "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+                },
+                {
+                    "name": "fallback.name",
+                    "inputSchema": {"type": "object", "additionalProperties": False},
+                },
+            ]
+            result: Any = {"tools": tools, "nextCursor": "opaque-synthetic-cursor"}
+            if args.mode == "tools_list_not_array":
+                result["tools"] = "tools-list-payload-sentinel"
+            elif args.mode == "tools_list_bad_entry":
+                result["tools"] = ["tools-list-payload-sentinel"]
+            elif args.mode == "tools_list_missing_name":
+                result["tools"] = [{"inputSchema": {"type": "object"}}]
+            elif args.mode == "tools_list_bad_name":
+                result["tools"] = [{
+                    "name": "bad name tools-list-payload-sentinel",
+                    "inputSchema": {"type": "object"},
+                }]
+            elif args.mode == "tools_list_bad_annotations_shape":
+                result["tools"] = [{
+                    "name": "bad_annotations",
+                    "inputSchema": {"type": "object"},
+                    "annotations": [],
+                }]
+            elif args.mode == "tools_list_bad_annotation_title":
+                result["tools"] = [{
+                    "name": "bad_annotation_title",
+                    "inputSchema": {"type": "object"},
+                    "annotations": {"title": 7},
+                }]
+            elif args.mode == "tools_list_bad_annotation_hint":
+                result["tools"] = [{
+                    "name": "bad_annotation_hint",
+                    "inputSchema": {"type": "object"},
+                    "annotations": {"readOnlyHint": 1},
+                }]
+            elif args.mode == "tools_list_duplicate_names":
+                result["tools"] = [tools[0], tools[0]]
+            elif args.mode == "tools_list_missing_schema":
+                result["tools"] = [{"name": "missing_schema"}]
+            elif args.mode == "tools_list_bad_schema":
+                result["tools"] = [{
+                    "name": "bad_schema",
+                    "inputSchema": {"type": "array", "properties": "tools-list-payload-sentinel"},
+                }]
+            elif args.mode == "tools_list_bad_properties":
+                result["tools"] = [{
+                    "name": "bad_properties",
+                    "inputSchema": {"type": "object", "properties": []},
+                }]
+            elif args.mode == "tools_list_bad_nested_schema":
+                result["tools"] = [{
+                    "name": "bad_nested_schema",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"nested": {"type": "object", "properties": []}},
+                    },
+                }]
+            elif args.mode == "tools_list_bad_required":
+                result["tools"] = [{
+                    "name": "bad_required",
+                    "inputSchema": {"type": "object", "required": ["duplicate", "duplicate"]},
+                }]
+            elif args.mode == "tools_list_bad_output_schema":
+                result["tools"] = [{
+                    "name": "bad_output_schema",
+                    "inputSchema": {"type": "object"},
+                    "outputSchema": {"type": "string"},
+                }]
+            elif args.mode == "tools_list_bad_cursor":
+                result["nextCursor"] = {"private": "tools-list-payload-sentinel"}
+            _send(_response(request.get("id"), result, mode=args.mode))
         elif method == "tools/call":
             call_count += 1
             _record(args.marker, "call")
