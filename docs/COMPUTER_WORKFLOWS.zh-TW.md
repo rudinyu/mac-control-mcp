@@ -106,6 +106,12 @@ restored_definition = BrowserWorkflow.from_json(definition_json, tab_id=current_
 # definition_json 是否寫入檔案或其他儲存空間，由呼叫端決定
 ```
 
+### 明確本機 JSON 檔案 helper
+
+`clients.maccontrol_browser_workflow_io` 提供標準函式庫的 `export_browser_workflow_json(workflow, target, *, include_sensitive_text=False)` 與 `import_browser_workflow_json(source, *, tab_id=...)`。匯出一定要由 caller 指定新檔目標；helper 先使用既有 `BrowserWorkflow.to_json()` 驗證並序列化，再以同目錄的 0600 暫存檔原子發布，拒絕覆寫既有檔案或 symlink，並限制為 64 KiB UTF-8 JSON。預設會沿用 `to_json()` 的敏感文字拒絕；只有 exact bool `include_sensitive_text=True` 才可把 locator label、action／expected text 或 URL 寫入檔案。若啟用此選項，輸出內容可能敏感，檔案位置、存取控制、保留期限與刪除由 caller 負責。 atomic publish 後會核對檔案身分與權限，但同 UID 程序仍可能在最後一次核對後替換目錄項目；此 helper 不防禦 hostile same-UID filesystem race。
+
+匯入只接受 64 KiB 內的 regular file，拒絕 symlink，並將內容交給 `BrowserWorkflow.from_json(..., tab_id=current_tab_id)` 重新解析和驗證。載入時必須由 caller 提供目前已核對的 tab ID；檔案不保存舊 tab ID。此 helper 不建立 `BrowserWorkflowRunner`、transport 或 browser session，也不會執行 workflow。離線 fake tests 不啟動瀏覽器或 GUI。
+
 每個 step ID 只能是簡短識別字，且在同一流程中不可重複。runner 先驗證整份定義，再開始呼叫工具；每個流程最多 32 步，總逾時最多 120 秒，每個 step 最多 30 秒。等待輪詢間隔為 25–1000 毫秒。
 
 `navigate_to` 只接受最多 4,096 個 Unicode 字元的絕對 HTTP(S) URL，必須有 host，不接受 credentials、空白／控制字元或無效 port；runner 會在本機先拒絕，錯誤不會回顯 URL。派送時只呼叫一次 `mac_browser_navigate`，固定使用 workflow 的 browser/tab，不建立分頁，也不請求或繞過權限；是否授權仍完全由既有 MCP server／browser extension 檢查。`delivered:false` 或 `user_action_required:true` 會停止；`delivered:null`、`outcome_unknown:true`、transport timeout、回應 schema 錯誤或 browser/tab/目的地不符都標為 `outcome_unknown` 並停止，不自動重送。`delivered:true` 僅表示 server 確認 tabs.update 已派送；step 一律是 `dispatched_unverified`、`verified:false`。若需確認載入後狀態，caller 必須明確安排後續 snapshot、`locate` 或可見文字 readback。async task 取消會原樣傳出，不派送下一步。
