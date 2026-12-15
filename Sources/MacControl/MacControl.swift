@@ -8066,9 +8066,11 @@ private final class MacControlServer: MCPServer {
               before.processIdentifier != target.processIdentifier else {
             throw ToolFailure("The foreground app is unknown or is the named target, so background mouse routing cannot be confirmed; no event was sent and the screenshot_id remains available. Retry only while another app is known to be in front.", .focusLost)
         }
-        if action == "click" {
-            _ = try recheckVisualMouseClickPolicy(args, target: target, window: window,
-                                                  entry: authorizationEntry)
+        if action == "click" || action == "right_click" {
+            _ = try recheckVisualMousePolicy(
+                args, target: target, window: window, entry: authorizationEntry,
+                actionDescription: action == "right_click" ? "right click" : "click",
+                requireKnownBackgroundForeground: action == "right_click")
         }
         // The UI may change without moving the window. Never reuse these coordinates after any mouse event.
         lastCapture = nil
@@ -8255,7 +8257,7 @@ private final class MacControlServer: MCPServer {
         if method == "mouse" {
             guard background else { throw ToolFailure("method=mouse is only available with background:true.") }
             let (visualTarget, window) = try visualInputWindow(args, policyTool: "mac_mouse")
-            let authorizationEntry = action == "click"
+            let authorizationEntry = action == "click" || action == "right_click"
                 ? visualMouseAuthorizationEntry(target: visualTarget, window: window) : nil
             return try backgroundVisualMouse(args, action: action, target: visualTarget, window: window,
                                              authorizationEntry: authorizationEntry)
@@ -8263,7 +8265,7 @@ private final class MacControlServer: MCPServer {
         if background {
             let (visualTarget, window) = try backgroundInputWindow(
                 args, requireScreenshotID: false, policyTool: "mac_mouse")
-            let authorizationEntry = action == "click"
+            let authorizationEntry = action == "click" || action == "right_click"
                 ? visualMouseAuthorizationEntry(target: visualTarget, window: window) : nil
             do {
                 return try backgroundMouse(args, action: action, target: visualTarget)
@@ -9949,13 +9951,15 @@ private final class MacControlServer: MCPServer {
         try cancellation.check()
     }
 
-    /// Rechecks the exact screenshot-bound background click route before consuming its token.
+    /// Rechecks a screenshot-bound background button route before consuming its token.
     /// Managed refusal leaves the token available; once authorized, the caller posts the full
-    /// move/down/up group without interruption. Legacy retains the established path.
-    private func recheckVisualMouseClickPolicy(_ args: [String: Any],
-                                               target: NSRunningApplication,
-                                               window: ScreenshotWindowTarget,
-                                               entry: VisualMouseAuthorizationEntry?) throws -> Bool {
+    /// event group without interruption. Legacy retains the established path.
+    private func recheckVisualMousePolicy(_ args: [String: Any],
+                                          target: NSRunningApplication,
+                                          window: ScreenshotWindowTarget,
+                                          entry: VisualMouseAuthorizationEntry?,
+                                          actionDescription: String,
+                                          requireKnownBackgroundForeground: Bool) throws -> Bool {
         let policyState = AppAccessPolicyStore.load()
         if case .legacy = policyState { return false }
 
@@ -9963,7 +9967,7 @@ private final class MacControlServer: MCPServer {
             ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
         }
         func staleScreenshot() -> ToolFailure {
-            ToolFailure("The exact screenshot authorization changed before the mouse click; capture the target window again.",
+            ToolFailure("The exact screenshot authorization changed before the mouse \(actionDescription); capture the target window again.",
                         .staleScreenshot)
         }
 
@@ -10009,6 +10013,12 @@ private final class MacControlServer: MCPServer {
             latestPolicy, bundleIdentifier: expectedIdentity.bundleIdentifier,
             operations: operations) else {
             throw deny()
+        }
+        if requireKnownBackgroundForeground {
+            guard let foreground = focusedApp(), !foreground.isTerminated,
+                  foreground.processIdentifier != target.processIdentifier else {
+                throw ToolFailure("The foreground app is unknown or is the named target, so background mouse routing cannot be confirmed; no \(actionDescription) event was sent and the screenshot_id remains available.", .focusLost)
+            }
         }
         try cancellation.check()
         return true
