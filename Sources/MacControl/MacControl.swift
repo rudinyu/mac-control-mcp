@@ -10127,6 +10127,7 @@ private final class MacControlServer: MCPServer {
 
     private func visualTypeText(_ value: String, args: [String: Any],
                                 expectedRoute: VisualKeyboardExpectation? = nil) throws -> [String: Any] {
+        let entryPolicyState = expectedRoute == nil ? AppAccessPolicyStore.load() : nil
         var chunks: [String] = []
         var chunk = ""
         for character in value {
@@ -10195,18 +10196,20 @@ private final class MacControlServer: MCPServer {
                         currentForeground: route.foregroundApp,
                         currentResponder: route.focusedElement)
                 } else {
-                    if try recheckVisualInputPolicy(
+                    _ = try recheckVisualInputPolicy(
                         args, target: target, window: window, tool: "mac_type_text",
                         expectedScreenshotID: expectedScreenshotID,
                         expectedIdentity: expectedTargetIdentity,
                         requireScreenshotBaseline: firstPair,
-                        operation: firstPair ? "the text chunk was sent" : "the next text chunk was sent") {
-                        if firstPair {
-                            guard consumeVisualScreenshot(args) else {
-                                throw visualKeyboardFailure("The screenshot authorization changed before text input; capture the target window again.", .staleScreenshot, appName: target.localizedName ?? window.appName)
-                            }
-                            screenshotConsumedBeforeFirstDown = true
+                        operation: firstPair ? "the text chunk was sent" : "the next text chunk was sent",
+                        entryPolicyState: entryPolicyState)
+                    if firstPair {
+                        // Legacy and managed visual input both claim the one-use screenshot
+                        // before down. A stale-token refusal must not leave an unmatched down.
+                        guard consumeVisualScreenshot(args) else {
+                            throw visualKeyboardFailure("The screenshot authorization changed before text input; capture the target window again.", .staleScreenshot, appName: target.localizedName ?? window.appName)
                         }
+                        screenshotConsumedBeforeFirstDown = true
                     }
                 }
             } catch {
