@@ -602,13 +602,15 @@ private enum AppAccessPolicyQueuedRevocationTests {
         try AppAccessPolicyStore.save(initialPolicy, at: root)
         let axEntryState = AppAccessPolicyStore.load(at: root)
         check("AX action is initially authorized for the exact synthetic ref owner",
-              allowsMutation(axEntryState, bundleIdentifier: targetBundleID,
-                             operations: backgroundAXPressOperations) &&
+              AppAccessPolicyEnforcement.allowsAXNativeInputAfterEntry(
+                entryState: axEntryState, currentState: axEntryState,
+                tool: "mac_ax_action", background: true, action: "press",
+                targetIdentity: axRefIdentity, refOwnerIdentity: axRefIdentity) &&
                 AppAccessPolicyEnforcement.matchesAXProcessIdentity(axRefIdentity, axRefIdentity))
 
         try AppAccessPolicyStore.save(revokedPolicy, at: root)
         let revokedAXAction = try runAXActionMutation(
-            bundleIdentifier: targetBundleID, operations: backgroundAXPressOperations,
+            entryState: axEntryState, background: true, action: "press",
             refIdentity: axRefIdentity, ownerIdentity: axRefIdentity, at: root)
         check("current AX grant revoked before mutation blocks dispatch after an allowed entry check",
               revokedAXAction.policyReadWhileHoldingLock && revokedAXAction.refOwnerMatches &&
@@ -619,11 +621,64 @@ private enum AppAccessPolicyQueuedRevocationTests {
             pid: 410, processStartSeconds: 901, processStartMicroseconds: 21,
             bundleIdentifier: targetBundleID)
         let mismatchedAXOwner = try runAXActionMutation(
-            bundleIdentifier: targetBundleID, operations: backgroundAXPressOperations,
+            entryState: axEntryState, background: true, action: "press",
             refIdentity: axRefIdentity, ownerIdentity: reusedPIDOwner, at: root)
         check("AX mutation with a reused-PID ref-owner identity is denied before dispatch",
               mismatchedAXOwner.policyReadWhileHoldingLock && !mismatchedAXOwner.refOwnerMatches &&
                 mismatchedAXOwner.dispatchCount == 0)
+
+        let downgradedAXAction = try runAXActionMutation(
+            entryState: axEntryState, background: true, action: "press",
+            refIdentity: axRefIdentity, ownerIdentity: axRefIdentity, at: root,
+            beforePolicyRead: { try clearStoredAppAccessPolicy(at: root) })
+        check("managed AX action entry is denied if the current policy downgrades to legacy",
+              downgradedAXAction.policyReadWhileHoldingLock && downgradedAXAction.refOwnerMatches &&
+                !downgradedAXAction.policyAllowsMutation && downgradedAXAction.dispatchCount == 0)
+
+        let legacyAXEntryState = AppAccessPolicyStore.load(at: root)
+        let legacyAXAction = try runAXActionMutation(
+            entryState: legacyAXEntryState, background: true, action: "press",
+            refIdentity: axRefIdentity, ownerIdentity: axRefIdentity, at: root)
+        check("legacy AX action entry retains compatibility while the current policy stays legacy",
+              legacyAXAction.policyReadWhileHoldingLock && legacyAXAction.refOwnerMatches &&
+                legacyAXAction.policyAllowsMutation && legacyAXAction.dispatchCount == 1)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        try clearStoredAppAccessPolicy(at: root)
+        let legacyToManagedAXEntryState = AppAccessPolicyStore.load(at: root)
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let legacyToManagedAXAction = try runAXActionMutation(
+            entryState: legacyToManagedAXEntryState, background: true, action: "press",
+            refIdentity: axRefIdentity, ownerIdentity: axRefIdentity, at: root)
+        check("legacy AX action entry can proceed under current managed grant for the exact ref owner",
+              legacyToManagedAXAction.policyReadWhileHoldingLock &&
+                legacyToManagedAXAction.refOwnerMatches &&
+                legacyToManagedAXAction.policyAllowsMutation && legacyToManagedAXAction.dispatchCount == 1)
+        try AppAccessPolicyStore.save(revokedPolicy, at: root)
+        let legacyToManagedAXRevoked = try runAXActionMutation(
+            entryState: legacyToManagedAXEntryState, background: true, action: "press",
+            refIdentity: axRefIdentity, ownerIdentity: axRefIdentity, at: root)
+        check("legacy AX action entry is denied when the current managed route grant is revoked",
+              legacyToManagedAXRevoked.policyReadWhileHoldingLock &&
+                legacyToManagedAXRevoked.refOwnerMatches &&
+                !legacyToManagedAXRevoked.policyAllowsMutation && legacyToManagedAXRevoked.dispatchCount == 0)
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let legacyToManagedAXReusedPID = try runAXActionMutation(
+            entryState: legacyToManagedAXEntryState, background: true, action: "press",
+            refIdentity: axRefIdentity, ownerIdentity: reusedPIDOwner, at: root)
+        check("legacy AX action entry fails closed under managed policy when exact owner identity is unavailable",
+              legacyToManagedAXReusedPID.policyReadWhileHoldingLock &&
+                !legacyToManagedAXReusedPID.refOwnerMatches &&
+                !legacyToManagedAXReusedPID.policyAllowsMutation &&
+                legacyToManagedAXReusedPID.dispatchCount == 0)
+        let legacyToManagedAXUnavailableOwner = try runAXActionMutation(
+            entryState: legacyToManagedAXEntryState, background: true, action: "press",
+            refIdentity: axRefIdentity, ownerIdentity: nil, at: root)
+        check("legacy AX action entry fails closed under managed policy when ref-owner identity is unavailable",
+              legacyToManagedAXUnavailableOwner.policyReadWhileHoldingLock &&
+                !legacyToManagedAXUnavailableOwner.refOwnerMatches &&
+                !legacyToManagedAXUnavailableOwner.policyAllowsMutation &&
+                legacyToManagedAXUnavailableOwner.dispatchCount == 0)
 
         guard let backgroundAXSelectionOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
             tool: "mac_ax_select_text", background: true, consumesScreenshotBaseline: false),
@@ -637,13 +692,15 @@ private enum AppAccessPolicyQueuedRevocationTests {
         try AppAccessPolicyStore.save(initialPolicy, at: root)
         let selectionEntryState = AppAccessPolicyStore.load(at: root)
         check("AX text selection entry grant allows the exact synthetic ref owner",
-              allowsMutation(selectionEntryState, bundleIdentifier: targetBundleID,
-                             operations: backgroundAXSelectionOperations) &&
+              AppAccessPolicyEnforcement.allowsAXNativeInputAfterEntry(
+                entryState: selectionEntryState, currentState: selectionEntryState,
+                tool: "mac_ax_select_text", background: true,
+                targetIdentity: axRefIdentity, refOwnerIdentity: axRefIdentity) &&
                 AppAccessPolicyEnforcement.matchesAXProcessIdentity(axRefIdentity, axRefIdentity))
 
         try AppAccessPolicyStore.save(revokedPolicy, at: root)
         let revokedAXSelection = try runAXSelectionMutation(
-            bundleIdentifier: targetBundleID, operations: backgroundAXSelectionOperations,
+            entryState: selectionEntryState, background: true,
             refIdentity: axRefIdentity, ownerIdentity: axRefIdentity, at: root)
         check("current AX text selection grant revoked before setter blocks dispatch",
               revokedAXSelection.policyReadWhileHoldingLock && revokedAXSelection.refOwnerMatches &&
@@ -651,11 +708,70 @@ private enum AppAccessPolicyQueuedRevocationTests {
 
         try AppAccessPolicyStore.save(initialPolicy, at: root)
         let mismatchedSelectionOwner = try runAXSelectionMutation(
-            bundleIdentifier: targetBundleID, operations: backgroundAXSelectionOperations,
+            entryState: selectionEntryState, background: true,
             refIdentity: axRefIdentity, ownerIdentity: reusedPIDOwner, at: root)
         check("AX text selection with reused PID and new process-start is denied before dispatch",
               mismatchedSelectionOwner.policyReadWhileHoldingLock &&
                 !mismatchedSelectionOwner.refOwnerMatches && mismatchedSelectionOwner.dispatchCount == 0)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let managedSelectionEntryState = AppAccessPolicyStore.load(at: root)
+        let downgradedAXSelection = try runAXSelectionMutation(
+            entryState: managedSelectionEntryState, background: true,
+            refIdentity: axRefIdentity, ownerIdentity: axRefIdentity, at: root,
+            beforePolicyRead: { try clearStoredAppAccessPolicy(at: root) })
+        check("managed AX text selection entry is denied if the current policy downgrades to legacy",
+              downgradedAXSelection.policyReadWhileHoldingLock &&
+                downgradedAXSelection.refOwnerMatches &&
+                !downgradedAXSelection.policyAllowsMutation &&
+                downgradedAXSelection.dispatchCount == 0)
+
+        let legacySelectionEntryState = AppAccessPolicyStore.load(at: root)
+        let legacyAXSelection = try runAXSelectionMutation(
+            entryState: legacySelectionEntryState, background: true,
+            refIdentity: axRefIdentity, ownerIdentity: axRefIdentity, at: root)
+        check("legacy AX text selection entry retains compatibility while the current policy stays legacy",
+              legacyAXSelection.policyReadWhileHoldingLock && legacyAXSelection.refOwnerMatches &&
+                legacyAXSelection.policyAllowsMutation && legacyAXSelection.dispatchCount == 1)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        try clearStoredAppAccessPolicy(at: root)
+        let legacyToManagedSelectionEntryState = AppAccessPolicyStore.load(at: root)
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let legacyToManagedAXSelection = try runAXSelectionMutation(
+            entryState: legacyToManagedSelectionEntryState, background: true,
+            refIdentity: axRefIdentity, ownerIdentity: axRefIdentity, at: root)
+        check("legacy AX text selection entry can proceed under current managed grant for the exact ref owner",
+              legacyToManagedAXSelection.policyReadWhileHoldingLock &&
+                legacyToManagedAXSelection.refOwnerMatches &&
+                legacyToManagedAXSelection.policyAllowsMutation &&
+                legacyToManagedAXSelection.dispatchCount == 1)
+        try AppAccessPolicyStore.save(revokedPolicy, at: root)
+        let legacyToManagedSelectionRevoked = try runAXSelectionMutation(
+            entryState: legacyToManagedSelectionEntryState, background: true,
+            refIdentity: axRefIdentity, ownerIdentity: axRefIdentity, at: root)
+        check("legacy AX text selection entry is denied when the current managed route grant is revoked",
+              legacyToManagedSelectionRevoked.policyReadWhileHoldingLock &&
+                legacyToManagedSelectionRevoked.refOwnerMatches &&
+                !legacyToManagedSelectionRevoked.policyAllowsMutation &&
+                legacyToManagedSelectionRevoked.dispatchCount == 0)
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let legacyToManagedSelectionReusedPID = try runAXSelectionMutation(
+            entryState: legacyToManagedSelectionEntryState, background: true,
+            refIdentity: axRefIdentity, ownerIdentity: reusedPIDOwner, at: root)
+        check("legacy AX text selection entry fails closed under managed policy when exact owner identity is unavailable",
+              legacyToManagedSelectionReusedPID.policyReadWhileHoldingLock &&
+                !legacyToManagedSelectionReusedPID.refOwnerMatches &&
+                !legacyToManagedSelectionReusedPID.policyAllowsMutation &&
+                legacyToManagedSelectionReusedPID.dispatchCount == 0)
+        let legacyToManagedSelectionUnavailableOwner = try runAXSelectionMutation(
+            entryState: legacyToManagedSelectionEntryState, background: true,
+            refIdentity: axRefIdentity, ownerIdentity: nil, at: root)
+        check("legacy AX text selection entry fails closed under managed policy when ref-owner identity is unavailable",
+              legacyToManagedSelectionUnavailableOwner.policyReadWhileHoldingLock &&
+                !legacyToManagedSelectionUnavailableOwner.refOwnerMatches &&
+                !legacyToManagedSelectionUnavailableOwner.policyAllowsMutation &&
+                legacyToManagedSelectionUnavailableOwner.dispatchCount == 0)
 
         guard let readOnlyMenuRoute = AppAccessPolicyEnforcement.axObservationRoute(
             tool: "mac_menu_resolve"),
@@ -2856,6 +2972,16 @@ private enum AppAccessPolicyQueuedRevocationTests {
         AppAccessPolicyGrants(observation: true, backgroundInput: true, foregroundInput: false)
     }
 
+    private static func clearStoredAppAccessPolicy(at root: URL) throws {
+        guard let directory = try CurtainIPCStore.directoryURL(baseDirectory: root, create: false) else { return }
+        for name in ["app-access-policy.json", "app-access-policy-managed"] {
+            let file = directory.appendingPathComponent(name, isDirectory: false)
+            if FileManager.default.fileExists(atPath: file.path) {
+                try FileManager.default.removeItem(at: file)
+            }
+        }
+    }
+
     private static func allowsMutation(_ state: AppAccessPolicyStoreState,
                                        bundleIdentifier: String,
                                        operations: [AppAccessPolicyOperation]) -> Bool {
@@ -3030,11 +3156,13 @@ private enum AppAccessPolicyQueuedRevocationTests {
                                          dispatchCount: dispatchCount)
     }
 
-    private static func runAXActionMutation(bundleIdentifier: String,
-                                            operations: [AppAccessPolicyOperation],
-                                            refIdentity: AppAccessPolicyAXProcessIdentity,
-                                            ownerIdentity: AppAccessPolicyAXProcessIdentity,
-                                            at root: URL) throws -> AXActionMutationResult {
+    private static func runAXActionMutation(entryState: AppAccessPolicyStoreState,
+                                            background: Bool,
+                                            action: String,
+                                            refIdentity: AppAccessPolicyAXProcessIdentity?,
+                                            ownerIdentity: AppAccessPolicyAXProcessIdentity?,
+                                            at root: URL,
+                                            beforePolicyRead: () throws -> Void = {}) throws -> AXActionMutationResult {
         let lock = SharedLock("app-access-ax-action-\(UUID().uuidString)")
         let cancellation = Cancellation()
         defer { lock.unlock() }
@@ -3042,11 +3170,19 @@ private enum AppAccessPolicyQueuedRevocationTests {
             throw TestFailure.couldNotAcquireCurrentOwnerLock
         }
 
+        try beforePolicyRead()
         let policyReadWhileHoldingLock = lock.isHeld
         let currentPolicy = AppAccessPolicyStore.load(at: root)
-        let refOwnerMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(refIdentity, ownerIdentity)
-        let policyAllowsMutation = allowsMutation(currentPolicy, bundleIdentifier: bundleIdentifier,
-                                                  operations: operations)
+        let refOwnerMatches: Bool
+        if let refIdentity, let ownerIdentity {
+            refOwnerMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(refIdentity, ownerIdentity)
+        } else {
+            refOwnerMatches = false
+        }
+        let policyAllowsMutation = AppAccessPolicyEnforcement.allowsAXNativeInputAfterEntry(
+            entryState: entryState, currentState: currentPolicy, tool: "mac_ax_action",
+            background: background, action: action,
+            targetIdentity: refIdentity, refOwnerIdentity: ownerIdentity)
         let allowed = policyReadWhileHoldingLock && refOwnerMatches && policyAllowsMutation
         return AXActionMutationResult(policyReadWhileHoldingLock: policyReadWhileHoldingLock,
                                       refOwnerMatches: refOwnerMatches,
@@ -3054,11 +3190,12 @@ private enum AppAccessPolicyQueuedRevocationTests {
                                       dispatchCount: allowed ? 1 : 0)
     }
 
-    private static func runAXSelectionMutation(bundleIdentifier: String,
-                                               operations: [AppAccessPolicyOperation],
-                                               refIdentity: AppAccessPolicyAXProcessIdentity,
-                                               ownerIdentity: AppAccessPolicyAXProcessIdentity,
-                                               at root: URL) throws -> AXSelectionMutationResult {
+    private static func runAXSelectionMutation(entryState: AppAccessPolicyStoreState,
+                                               background: Bool,
+                                               refIdentity: AppAccessPolicyAXProcessIdentity?,
+                                               ownerIdentity: AppAccessPolicyAXProcessIdentity?,
+                                               at root: URL,
+                                               beforePolicyRead: () throws -> Void = {}) throws -> AXSelectionMutationResult {
         let lock = SharedLock("app-access-ax-selection-\(UUID().uuidString)")
         let cancellation = Cancellation()
         defer { lock.unlock() }
@@ -3066,11 +3203,18 @@ private enum AppAccessPolicyQueuedRevocationTests {
             throw TestFailure.couldNotAcquireCurrentOwnerLock
         }
 
+        try beforePolicyRead()
         let policyReadWhileHoldingLock = lock.isHeld
         let currentPolicy = AppAccessPolicyStore.load(at: root)
-        let refOwnerMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(refIdentity, ownerIdentity)
-        let policyAllowsMutation = allowsMutation(currentPolicy, bundleIdentifier: bundleIdentifier,
-                                                  operations: operations)
+        let refOwnerMatches: Bool
+        if let refIdentity, let ownerIdentity {
+            refOwnerMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(refIdentity, ownerIdentity)
+        } else {
+            refOwnerMatches = false
+        }
+        let policyAllowsMutation = AppAccessPolicyEnforcement.allowsAXNativeInputAfterEntry(
+            entryState: entryState, currentState: currentPolicy, tool: "mac_ax_select_text",
+            background: background, targetIdentity: refIdentity, refOwnerIdentity: ownerIdentity)
         let allowed = policyReadWhileHoldingLock && refOwnerMatches && policyAllowsMutation
         return AXSelectionMutationResult(policyReadWhileHoldingLock: policyReadWhileHoldingLock,
                                          refOwnerMatches: refOwnerMatches,
