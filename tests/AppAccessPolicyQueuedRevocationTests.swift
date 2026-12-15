@@ -159,6 +159,22 @@ private enum AppAccessPolicyQueuedRevocationTests {
         let dispatchCount: Int
     }
 
+    private struct VisualKeyAfterEntryMutationResult {
+        let policyReadWhileHoldingLock: Bool
+        let routeMatches: Bool
+        let screenshotTokenMatches: Bool
+        let screenshotWindowIDMatches: Bool
+        let targetIdentityMatches: Bool
+        let screenshotWindowIdentityMatches: Bool
+        let policyAllowsMutation: Bool
+        let tokenConsumed: Bool
+        let keyDownEvents: Int
+        let keyUpEvents: Int
+
+        var dispatchCount: Int { keyDownEvents + keyUpEvents }
+        var completedPairs: Int { keyDownEvents == 1 && keyUpEvents == 1 ? 1 : 0 }
+    }
+
     private struct VisualMouseClickMutationResult {
         let policyReadWhileHoldingLock: Bool
         let screenshotTokenMatches: Bool
@@ -1955,6 +1971,130 @@ private enum AppAccessPolicyQueuedRevocationTests {
                 allowedVisualKey.screenshotWindowIdentityMatches &&
                 allowedVisualKey.policyAllowsMutation && allowedVisualKey.tokenConsumed &&
                 allowedVisualKey.dispatchCount == 2)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let managedVisualKeyEntryState = AppAccessPolicyStore.load(at: root)
+        let downgradedVisualKey = try runVisualKeyAfterEntryMutation(
+            bundleIdentifier: targetBundleID, entryState: managedVisualKeyEntryState,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualScreenshotID, currentScreenshotID: visualScreenshotID, at: root,
+            beforePolicyRead: { try removeManagedPolicy(at: root) })
+        check("managed visual key entry refuses a queued downgrade before down and preserves its screenshot token",
+              downgradedVisualKey.policyReadWhileHoldingLock && downgradedVisualKey.routeMatches &&
+                !downgradedVisualKey.policyAllowsMutation && !downgradedVisualKey.tokenConsumed &&
+                downgradedVisualKey.keyDownEvents == 0 && downgradedVisualKey.keyUpEvents == 0 &&
+                downgradedVisualKey.dispatchCount == 0)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let managedVisualUnavailableEntryState = AppAccessPolicyStore.load(at: root)
+        let unavailableVisualKeyAfterEntry = try runVisualKeyAfterEntryMutation(
+            bundleIdentifier: targetBundleID, entryState: managedVisualUnavailableEntryState,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualScreenshotID, currentScreenshotID: visualScreenshotID, at: root,
+            beforePolicyRead: { try markPolicyUnavailable(at: root) })
+        check("managed visual key entry refuses an unavailable current policy with zero events and an unconsumed token",
+              !unavailableVisualKeyAfterEntry.policyAllowsMutation &&
+                !unavailableVisualKeyAfterEntry.tokenConsumed &&
+                unavailableVisualKeyAfterEntry.dispatchCount == 0)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let managedVisualRevokeEntryState = AppAccessPolicyStore.load(at: root)
+        let revokedVisualKeyAfterEntry = try runVisualKeyAfterEntryMutation(
+            bundleIdentifier: targetBundleID, entryState: managedVisualRevokeEntryState,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualScreenshotID, currentScreenshotID: visualScreenshotID, at: root,
+            beforePolicyRead: { try AppAccessPolicyStore.save(revokedPolicy, at: root) })
+        check("revoked screenshot-bound visual key grant dispatches no key pair and preserves the token",
+              !revokedVisualKeyAfterEntry.policyAllowsMutation && !revokedVisualKeyAfterEntry.tokenConsumed &&
+                revokedVisualKeyAfterEntry.keyDownEvents == 0 && revokedVisualKeyAfterEntry.keyUpEvents == 0 &&
+                revokedVisualKeyAfterEntry.dispatchCount == 0)
+
+        try removeManagedPolicy(at: root)
+        let legacyVisualKeyEntryState = AppAccessPolicyStore.load(at: root)
+        let legacyVisualKey = try runVisualKeyAfterEntryMutation(
+            bundleIdentifier: targetBundleID, entryState: legacyVisualKeyEntryState,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualScreenshotID, currentScreenshotID: visualScreenshotID, at: root)
+        check("legacy visual key entry retains legacy/legacy compatibility with one complete pair",
+              legacyVisualKey.policyReadWhileHoldingLock && legacyVisualKey.routeMatches &&
+                legacyVisualKey.targetIdentityMatches && legacyVisualKey.screenshotWindowIdentityMatches &&
+                legacyVisualKey.policyAllowsMutation && legacyVisualKey.tokenConsumed &&
+                legacyVisualKey.completedPairs == 1 && legacyVisualKey.dispatchCount == 2)
+
+        try removeManagedPolicy(at: root)
+        let legacyToManagedVisualKeyEntryState = AppAccessPolicyStore.load(at: root)
+        let legacyToManagedVisualKey = try runVisualKeyAfterEntryMutation(
+            bundleIdentifier: targetBundleID, entryState: legacyToManagedVisualKeyEntryState,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualScreenshotID, currentScreenshotID: visualScreenshotID, at: root,
+            beforePolicyRead: { try AppAccessPolicyStore.save(initialPolicy, at: root) })
+        check("legacy visual key entry revalidates the exact target and current managed route grant",
+              legacyToManagedVisualKey.policyReadWhileHoldingLock && legacyToManagedVisualKey.routeMatches &&
+                legacyToManagedVisualKey.targetIdentityMatches &&
+                legacyToManagedVisualKey.screenshotWindowIdentityMatches &&
+                legacyToManagedVisualKey.policyAllowsMutation && legacyToManagedVisualKey.tokenConsumed &&
+                legacyToManagedVisualKey.completedPairs == 1 && legacyToManagedVisualKey.dispatchCount == 2)
+
+        try removeManagedPolicy(at: root)
+        let legacyToManagedVisualRevokeEntryState = AppAccessPolicyStore.load(at: root)
+        let legacyToManagedVisualRevoked = try runVisualKeyAfterEntryMutation(
+            bundleIdentifier: targetBundleID, entryState: legacyToManagedVisualRevokeEntryState,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualScreenshotID, currentScreenshotID: visualScreenshotID, at: root,
+            beforePolicyRead: { try AppAccessPolicyStore.save(revokedPolicy, at: root) })
+        check("legacy visual key entry refuses a newly managed route with a revoked grant before consuming the token",
+              !legacyToManagedVisualRevoked.policyAllowsMutation &&
+                !legacyToManagedVisualRevoked.tokenConsumed &&
+                legacyToManagedVisualRevoked.dispatchCount == 0)
+
+        try removeManagedPolicy(at: root)
+        let legacyToManagedVisualMismatchEntryState = AppAccessPolicyStore.load(at: root)
+        let mismatchedVisualKeyStart = AppAccessPolicyAXProcessIdentity(
+            pid: axRefIdentity.pid, processStartSeconds: axRefIdentity.processStartSeconds + 1,
+            processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+            bundleIdentifier: axRefIdentity.bundleIdentifier)
+        let legacyToManagedVisualMismatch = try runVisualKeyAfterEntryMutation(
+            bundleIdentifier: targetBundleID, entryState: legacyToManagedVisualMismatchEntryState,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: mismatchedVisualKeyStart,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualScreenshotID, currentScreenshotID: visualScreenshotID, at: root,
+            beforePolicyRead: { try AppAccessPolicyStore.save(initialPolicy, at: root) })
+        check("legacy visual key entry refuses a reused PID with changed process-start before down",
+              !legacyToManagedVisualMismatch.targetIdentityMatches &&
+                !legacyToManagedVisualMismatch.policyAllowsMutation &&
+                !legacyToManagedVisualMismatch.tokenConsumed && legacyToManagedVisualMismatch.dispatchCount == 0)
+
+        try removeManagedPolicy(at: root)
+        let legacyToManagedVisualMissingEntryState = AppAccessPolicyStore.load(at: root)
+        let legacyToManagedVisualMissingIdentity = try runVisualKeyAfterEntryMutation(
+            bundleIdentifier: targetBundleID, entryState: legacyToManagedVisualMissingEntryState,
+            expectedIdentity: nil, currentTargetIdentity: nil, screenshotWindowIdentity: nil,
+            expectedScreenshotID: visualScreenshotID, currentScreenshotID: visualScreenshotID, at: root,
+            beforePolicyRead: { try AppAccessPolicyStore.save(initialPolicy, at: root) })
+        check("legacy visual key entry refuses managed authorization when the exact target identity is unavailable",
+              !legacyToManagedVisualMissingIdentity.targetIdentityMatches &&
+                !legacyToManagedVisualMissingIdentity.policyAllowsMutation &&
+                !legacyToManagedVisualMissingIdentity.tokenConsumed &&
+                legacyToManagedVisualMissingIdentity.dispatchCount == 0)
+
+        try removeManagedPolicy(at: root)
+        let legacyToUnavailableVisualEntryState = AppAccessPolicyStore.load(at: root)
+        let legacyToUnavailableVisual = try runVisualKeyAfterEntryMutation(
+            bundleIdentifier: targetBundleID, entryState: legacyToUnavailableVisualEntryState,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualScreenshotID, currentScreenshotID: visualScreenshotID, at: root,
+            beforePolicyRead: { try markPolicyUnavailable(at: root) })
+        check("legacy visual key entry fails closed when current policy is unavailable",
+              !legacyToUnavailableVisual.policyAllowsMutation && !legacyToUnavailableVisual.tokenConsumed &&
+                legacyToUnavailableVisual.dispatchCount == 0)
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
 
         guard let visualMouseOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
             tool: "mac_mouse", background: true, consumesScreenshotBaseline: true, action: "click") else {
@@ -4016,6 +4156,91 @@ private enum AppAccessPolicyQueuedRevocationTests {
                                        policyAllowsMutation: policyAllowsMutation,
                                        tokenConsumed: allowed,
                                        dispatchCount: allowed ? 2 : 0)
+    }
+
+    private static func runVisualKeyAfterEntryMutation(
+        bundleIdentifier: String,
+        entryState: AppAccessPolicyStoreState,
+        expectedIdentity: AppAccessPolicyAXProcessIdentity?,
+        currentTargetIdentity: AppAccessPolicyAXProcessIdentity?,
+        screenshotWindowIdentity: AppAccessPolicyAXProcessIdentity?,
+        expectedScreenshotID: String,
+        currentScreenshotID: String,
+        expectedWindowID: Int = 101,
+        currentWindowID: Int = 101,
+        at root: URL,
+        beforePolicyRead: () throws -> Void = {}) throws -> VisualKeyAfterEntryMutationResult {
+        let lock = SharedLock("app-access-visual-key-after-entry-\(UUID().uuidString)")
+        let cancellation = Cancellation()
+        defer { lock.unlock() }
+        guard try lock.lock(timeout: 1, cancellation: cancellation) else {
+            throw TestFailure.couldNotAcquireCurrentOwnerLock
+        }
+
+        try beforePolicyRead()
+        let policyReadWhileHoldingLock = lock.isHeld
+        let currentPolicy = AppAccessPolicyStore.load(at: root)
+        let operations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+            tool: "mac_key", background: true, consumesScreenshotBaseline: true)
+        let routeMatches = operations == [.observation, .backgroundInput]
+        let screenshotTokenMatches = expectedScreenshotID == currentScreenshotID
+        let screenshotWindowIDMatches = expectedWindowID == currentWindowID
+        let targetIdentityMatches: Bool
+        if let expectedIdentity, let currentTargetIdentity {
+            targetIdentityMatches = expectedIdentity.bundleIdentifier == bundleIdentifier &&
+                currentTargetIdentity.bundleIdentifier == bundleIdentifier &&
+                AppAccessPolicyEnforcement.matchesAXProcessIdentity(expectedIdentity, currentTargetIdentity)
+        } else {
+            targetIdentityMatches = false
+        }
+        let screenshotWindowIdentityMatches: Bool
+        if let expectedIdentity, let screenshotWindowIdentity {
+            screenshotWindowIdentityMatches = expectedIdentity.bundleIdentifier == bundleIdentifier &&
+                screenshotWindowIdentity.bundleIdentifier == bundleIdentifier &&
+                AppAccessPolicyEnforcement.matchesAXProcessIdentity(expectedIdentity, screenshotWindowIdentity)
+        } else {
+            screenshotWindowIdentityMatches = false
+        }
+
+        let policyAllowsMutation: Bool
+        switch currentPolicy {
+        case .legacy:
+            if case .legacy = entryState {
+                policyAllowsMutation = true
+            } else {
+                policyAllowsMutation = false
+            }
+        case .unavailable:
+            policyAllowsMutation = false
+        case .managed:
+            let entryWasUnavailable: Bool
+            if case .unavailable = entryState {
+                entryWasUnavailable = true
+            } else {
+                entryWasUnavailable = false
+            }
+            if let operations, !entryWasUnavailable, targetIdentityMatches {
+                policyAllowsMutation = AppAccessPolicyEnforcement.allows(
+                    currentPolicy, bundleIdentifier: bundleIdentifier, operations: operations)
+            } else {
+                policyAllowsMutation = false
+            }
+        }
+
+        let authorized = policyReadWhileHoldingLock && routeMatches && screenshotTokenMatches &&
+            screenshotWindowIDMatches && targetIdentityMatches && screenshotWindowIdentityMatches &&
+            policyAllowsMutation
+        return VisualKeyAfterEntryMutationResult(
+            policyReadWhileHoldingLock: policyReadWhileHoldingLock,
+            routeMatches: routeMatches,
+            screenshotTokenMatches: screenshotTokenMatches,
+            screenshotWindowIDMatches: screenshotWindowIDMatches,
+            targetIdentityMatches: targetIdentityMatches,
+            screenshotWindowIdentityMatches: screenshotWindowIdentityMatches,
+            policyAllowsMutation: policyAllowsMutation,
+            tokenConsumed: authorized,
+            keyDownEvents: authorized ? 1 : 0,
+            keyUpEvents: authorized ? 1 : 0)
     }
 
     private static func runVisualMouseClickMutation(bundleIdentifier: String,

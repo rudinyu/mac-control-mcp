@@ -10232,6 +10232,7 @@ private final class MacControlServer: MCPServer {
     private func visualKey(_ keyName: String, code: CGKeyCode, modifiers: [String], flags: CGEventFlags,
                            args: [String: Any],
                            expectedRoute: VisualKeyboardExpectation? = nil) throws -> [String: Any] {
+        let entryPolicyState = expectedRoute == nil ? AppAccessPolicyStore.load() : nil
         let expectedScreenshotID = args["screenshot_id"] as? String
         let (target, window, foregroundBefore, initialResponder) = try visualBackgroundTarget(
             args, policyTool: "mac_key", expectedRoute: expectedRoute)
@@ -10258,7 +10259,6 @@ private final class MacControlServer: MCPServer {
         }
         let keys = (modifiers + [keyName]).joined(separator: "+")
         let name = target.localizedName ?? window.appName
-        var screenshotConsumedBeforeKeyDown = false
         if let expectedRoute {
             _ = try recheckVisualInputPolicy(
                 args, target: target, window: window, tool: "mac_key",
@@ -10267,24 +10267,25 @@ private final class MacControlServer: MCPServer {
                 requireScreenshotBaseline: true, operation: "the key was sent",
                 expectedRoute: expectedRoute,
                 currentForeground: route.foregroundApp,
-                currentResponder: route.focusedElement)
+                currentResponder: route.focusedElement,
+                entryPolicyState: entryPolicyState)
         } else {
             guard let expectedScreenshotID else {
                 throw visualKeyboardFailure("The visual screenshot ID is missing; no key was sent.", .staleScreenshot, appName: name)
             }
-            if try recheckVisualInputPolicy(
+            _ = try recheckVisualInputPolicy(
                 args, target: target, window: window, tool: "mac_key",
                 expectedScreenshotID: expectedScreenshotID,
                 expectedIdentity: expectedTargetIdentity,
-                requireScreenshotBaseline: true, operation: "the key was sent") {
-                guard consumeVisualScreenshot(args) else {
-                    throw visualKeyboardFailure("The screenshot authorization changed before the key was sent; capture the target window again.", .staleScreenshot, appName: name)
-                }
-                screenshotConsumedBeforeKeyDown = true
+                requireScreenshotBaseline: true, operation: "the key was sent",
+                entryPolicyState: entryPolicyState)
+            // Claim the one-use screenshot before down in both managed and legacy modes so
+            // a stale-token failure cannot leave the key pair half sent.
+            guard consumeVisualScreenshot(args) else {
+                throw visualKeyboardFailure("The screenshot authorization changed before the key was sent; capture the target window again.", .staleScreenshot, appName: name)
             }
         }
         down.event.postToPid(target.processIdentifier)
-        if !screenshotConsumedBeforeKeyDown { consumeVisualScreenshot(args) }
         usleep(backgroundKeyMicroseconds)
         up.event.postToPid(target.processIdentifier)
         usleep(backgroundSettleMicroseconds)
@@ -10545,16 +10546,42 @@ private final class MacControlServer: MCPServer {
                                           operation: String,
                                           expectedRoute: VisualKeyboardExpectation? = nil,
                                           currentForeground: NSRunningApplication? = nil,
-                                          currentResponder: AXUIElement? = nil) throws -> Bool {
-        let policyState = AppAccessPolicyStore.load()
-        if case .legacy = policyState { return false }
-
+                                          currentResponder: AXUIElement? = nil,
+                                          entryPolicyState: AppAccessPolicyStoreState? = nil) throws -> Bool {
         func deny() -> ToolFailure {
             ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
         }
         func staleScreenshot() -> ToolFailure {
             visualKeyboardFailure("The exact screenshot authorization changed before \(operation); capture the target window again.",
                                   .staleScreenshot, appName: target.localizedName ?? window.appName)
+        }
+
+        var policyState = AppAccessPolicyStore.load()
+        if let entryPolicyState {
+            if case .unavailable = entryPolicyState { throw deny() }
+            switch policyState {
+            case .unavailable:
+                throw deny()
+            case .legacy:
+                guard case .legacy = entryPolicyState else { throw deny() }
+                let latestState = AppAccessPolicyStore.load()
+                switch latestState {
+                case .legacy:
+                    return false
+                case .unavailable:
+                    throw deny()
+                case .managed:
+                    // A legacy request that becomes managed during this check still needs the
+                    // same screenshot-bound process identity and current route grant below.
+                    policyState = latestState
+                }
+            case .managed:
+                break
+            }
+        } else if case .legacy = policyState {
+            // Preserve existing legacy behavior for text and windowed SkyLight callers, which do
+            // not supply an operation-entry state to this shared visual-input gate.
+            return false
         }
 
         guard let screenshotID = args["screenshot_id"] as? String,
@@ -10604,7 +10631,17 @@ private final class MacControlServer: MCPServer {
         }
 
         let latestPolicy = AppAccessPolicyStore.load()
-        if case .legacy = latestPolicy { return false }
+        switch latestPolicy {
+        case .legacy:
+            if let entryPolicyState {
+                guard case .legacy = entryPolicyState else { throw deny() }
+            }
+            return false
+        case .unavailable:
+            throw deny()
+        case .managed:
+            break
+        }
         guard AppAccessPolicyEnforcement.allows(
             latestPolicy, bundleIdentifier: expectedIdentity.bundleIdentifier,
             operations: operations) else {
