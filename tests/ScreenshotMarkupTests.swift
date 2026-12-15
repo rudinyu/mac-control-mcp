@@ -100,6 +100,7 @@ private enum ScreenshotMarkupTests {
         testOCRCandidateLimitsAndValidation()
         testNumberedOCRCandidateMarkersAndInputProtection()
         testNumberedOCRCandidatePrerequisitesAndPlacementFailure()
+        testIndexedOCRCandidateClickResolutionAndDispatchGate()
         testBadRegionsAreRejected()
         testRedactionsBlockMouseCoordinates()
         testScreenshotWindowPairSelection()
@@ -316,6 +317,70 @@ private enum ScreenshotMarkupTests {
                     && finalMarker.map { !$0.intersects(omittedBox) } == true)
         } catch {
             check("truncated OCR boxes remain placement obstacles: \(error.localizedDescription)", false)
+        }
+    }
+
+    private static func testIndexedOCRCandidateClickResolutionAndDispatchGate() {
+        let candidateBounds = [1: ScreenshotMarkup.PixelRect(x: 10, y: 20, width: 20, height: 10)]
+
+        func simulate(_ action: String = "click", background: Bool = true, method: String = "mouse",
+                      rawIndex: Any? = 1, screenshotID: String? = "capture-1",
+                      numberedScreenshotID: String? = "capture-1", coordinateArguments: Set<String> = [],
+                      bounds: [Int: ScreenshotMarkup.PixelRect]? = nil,
+                      captureIdentityMatches: Bool = true, protectedRects: [CGRect] = [])
+            -> (point: CGPoint?, clickPairs: Int, axDispatches: Int) {
+            var clickPairs = 0
+            var axDispatches = 0
+            do {
+                let point = try ScreenshotMarkup.indexedCandidateClickPoint(
+                    rawIndex: rawIndex, action: action, background: background, method: method,
+                    screenshotID: screenshotID, numberedScreenshotID: numberedScreenshotID,
+                    coordinateArgumentsPresent: coordinateArguments, candidateBoundsByIndex: bounds ?? candidateBounds,
+                    captureIdentityMatches: captureIdentityMatches, imageWidth: 64, imageHeight: 64,
+                    protectedRects: protectedRects)
+                // This synthetic dispatcher runs only after the same resolver production calls first.
+                if method == "auto" { axDispatches += 1 } else { clickPairs += 1 }
+                return (point, clickPairs, axDispatches)
+            } catch {
+                return (nil, clickPairs, axDispatches)
+            }
+        }
+
+        let mouseClick = simulate()
+        check("indexed candidate maps to the center of its original OCR bounds",
+              mouseClick.point?.x == 20 && mouseClick.point?.y == 25)
+        check("indexed method=mouse allows exactly one synthetic click pair and no AX dispatch",
+              mouseClick.clickPairs == 1 && mouseClick.axDispatches == 0)
+        let autoClick = simulate(method: "auto")
+        check("indexed method=auto allows one synthetic AX click after resolution",
+              autoClick.point?.x == 20 && autoClick.point?.y == 25
+                && autoClick.clickPairs == 0 && autoClick.axDispatches == 1)
+
+        var invalidCases: [(String, () -> (point: CGPoint?, clickPairs: Int, axDispatches: Int))] = [
+            ("non-click action", { simulate("double_click") }),
+            ("foreground scope", { simulate(background: false) }),
+            ("sky_click method", { simulate(method: "sky_click") }),
+            ("missing screenshot ID", { simulate(screenshotID: nil) }),
+            ("different numbered screenshot ID", { simulate(numberedScreenshotID: "capture-2") }),
+            ("stale capture/window identity", { simulate(captureIdentityMatches: false) }),
+            ("boolean index", { simulate(rawIndex: NSNumber(value: true)) }),
+            ("fractional index", { simulate(rawIndex: NSNumber(value: 1.5)) }),
+            ("zero index", { simulate(rawIndex: 0) }),
+            ("unavailable index", { simulate(rawIndex: 2) }),
+            ("candidate was not numbered", { simulate(bounds: [:]) }),
+            ("candidate center is protected", {
+                simulate(protectedRects: [CGRect(x: 18, y: 23, width: 4, height: 4)])
+            })
+        ]
+        for coordinateName in ["x", "y", "to_x", "to_y"] {
+            invalidCases.append(("coordinate conflict \(coordinateName)", {
+                simulate(coordinateArguments: [coordinateName])
+            }))
+        }
+        for (name, run) in invalidCases {
+            let result = run()
+            check("\(name) refuses before AX/event dispatch",
+                  result.point == nil && result.clickPairs == 0 && result.axDispatches == 0)
         }
     }
 

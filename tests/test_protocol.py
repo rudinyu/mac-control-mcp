@@ -1730,6 +1730,16 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertIn("background", listed["mac_mouse"]["inputSchema"]["properties"])
         mouse_input = listed["mac_mouse"]["inputSchema"]["properties"]
         self.assertEqual(mouse_input["method"]["enum"], ["auto", "mouse", "sky_click"])
+        self.assertEqual(mouse_input["ocr_candidate_index"]["type"], "integer")
+        self.assertEqual(mouse_input["ocr_candidate_index"]["minimum"], 1)
+        self.assertEqual(listed["mac_mouse"]["inputSchema"]["required"], ["action"])
+        mouse_one_of = listed["mac_mouse"]["inputSchema"]["oneOf"]
+        self.assertEqual(len(mouse_one_of), 2)
+        self.assertEqual(mouse_one_of[0]["required"], ["x", "y"])
+        self.assertEqual(mouse_one_of[0]["not"]["required"], ["ocr_candidate_index"])
+        self.assertEqual(mouse_one_of[1]["required"], ["ocr_candidate_index"])
+        self.assertEqual(set(requirement for branch in mouse_one_of[1]["not"]["anyOf"]
+                             for requirement in branch["required"]), {"x", "y", "to_x", "to_y"})
         self.assertNotIn("screenshot_id", listed["mac_mouse"]["inputSchema"]["required"])
         self.assertIn("screenshot_id", mouse_input)
         self.assertIn("verified", listed["mac_mouse"]["outputSchema"]["properties"])
@@ -1758,6 +1768,36 @@ class MCPProtocolTests(unittest.TestCase):
         response = self.request("tools/call", {"name": "mac_screenshot_markup", "arguments": {"secret": "x"}})
         self.assertTrue(response["result"]["isError"])
         self.assertIn("mac_screenshot_markup does not take secret", response["result"]["content"][0]["text"])
+
+    def test_mouse_ocr_candidate_gate_precedes_any_background_dispatch(self):
+        source_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                   "..", "Sources", "MacControl", "MacControl.swift")
+        with open(source_path, encoding="utf-8") as source_file:
+            source = source_file.read()
+        start = source.index("private func mouse(_ rawArgs: [String: Any])")
+        end = source.index("private func recheckForegroundMousePolicy", start)
+        mouse = source[start:end]
+        self.assertLess(mouse.index("indexedCandidateMouseArguments"), mouse.index('if method == "sky_click"'))
+        self.assertIn('guard rawArgs.keys.contains("ocr_candidate_index") else { return rawArgs }', source)
+        self.assertIn("candidateBoundsByIndex: capture.ocrCandidateBoundsByIndex", source)
+        self.assertIn("protectedRects: capture.redactedRects + capture.ocrMarkerRects", source)
+        self.assertIn("resolvedArgs[\"x\"] = Double(point.x)", source)
+        self.assertIn("resolvedArgs[\"y\"] = Double(point.y)", source)
+        ax_start = source.index("private func backgroundMouse(")
+        ax_end = source.index("private func requireCapturedAXMouseWindowStillCurrent", ax_start)
+        ax_route = source[ax_start:ax_end]
+        self.assertLess(ax_route.index("validateBackgroundWindow(window, topology: topology)"),
+                        ax_route.index("AXUIElementCopyElementAtPosition"))
+        visual_start = source.index("private func backgroundVisualMouse(")
+        visual_end = source.index("private func skyLightBackgroundMouse(", visual_start)
+        event_route = source[visual_start:visual_end]
+        self.assertLess(event_route.index("validateBackgroundWindow(window, topology: topology)"),
+                        event_route.index("for (index, event) in events.enumerated()"))
+        storage_start = source.index("coordinateCapture.numberedOCRCandidateScreenshotID = nil")
+        storage_end = source.index("lastCapture = coordinateCapture", storage_start)
+        stored_candidate_geometry = source[storage_start:storage_end]
+        self.assertIn("coordinateCapture.ocrCandidateBoundsByIndex[index] = candidate.bounds", stored_candidate_geometry)
+        self.assertNotIn("candidate.text", stored_candidate_geometry)
 
     def test_19_non_browser_status_calls_do_not_access_curtain_or_browser_state(self):
         sandbox_exec = "/usr/bin/sandbox-exec"
