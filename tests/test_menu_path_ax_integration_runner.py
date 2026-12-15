@@ -48,6 +48,8 @@ class MenuPathAXIntegrationRunnerTests(unittest.TestCase):
         stdout = io.StringIO()
         with patch.dict(os.environ):
             os.environ.pop(runner.RUN_ENVIRONMENT_VARIABLE, None)
+            os.environ.pop(runner.MUTATION_RUN_ENVIRONMENT_VARIABLE, None)
+            os.environ.pop(runner.MUTATION_IDLE_ENVIRONMENT_VARIABLE, None)
             with patch.object(runner, "_run_fixture", side_effect=AssertionError("must not launch")):
                 with contextlib.redirect_stdout(stdout):
                     result = runner.main(["/path/that/does/not/exist"])
@@ -56,16 +58,62 @@ class MenuPathAXIntegrationRunnerTests(unittest.TestCase):
         self.assertIn("SKIP:", stdout.getvalue())
         self.assertIn(runner.RUN_ENVIRONMENT_VARIABLE, stdout.getvalue())
 
+    def test_menu_mutations_require_explicit_user_idle_before_binary_validation(self) -> None:
+        stdout = io.StringIO()
+        with patch.dict(os.environ, {
+            runner.RUN_ENVIRONMENT_VARIABLE: "1",
+            runner.MUTATION_RUN_ENVIRONMENT_VARIABLE: "1",
+            runner.MUTATION_IDLE_ENVIRONMENT_VARIABLE: "",
+        }), patch.object(runner, "_run_fixture", side_effect=AssertionError("must not launch")):
+            with contextlib.redirect_stdout(stdout):
+                result = runner.main(["/path/that/does/not/exist"])
+
+        self.assertEqual(result, 0)
+        self.assertIn("SKIP:", stdout.getvalue())
+        self.assertIn("user-idle attestation", stdout.getvalue())
+        self.assertIn("no fixture child or menu action was started", stdout.getvalue())
+
+    def test_menu_mutation_opt_in_requires_and_passes_local_server(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="menu-path-mutation-opt-in-") as temporary:
+            directory = Path(temporary)
+            binary = self.write_executable(directory, "menu-path-ax-integration", "pass\n")
+            server = self.write_executable(directory, "mac-control-mcp", "pass\n")
+            stdout = io.StringIO()
+            observed: list[tuple[Path, Path | None, bool]] = []
+
+            def inspect_fixture(fixture_binary: Path,
+                                server_binary: Path | None = None,
+                                enable_menu_mutations: bool = False) -> tuple[int, str]:
+                observed.append((fixture_binary, server_binary, enable_menu_mutations))
+                return 0, "MenuPathAXIntegration passed"
+
+            environment = {
+                runner.RUN_ENVIRONMENT_VARIABLE: "1",
+                runner.MUTATION_RUN_ENVIRONMENT_VARIABLE: "1",
+                runner.MUTATION_IDLE_ENVIRONMENT_VARIABLE: "1",
+            }
+            with patch.dict(os.environ, environment), patch.object(
+                runner, "_run_fixture", side_effect=inspect_fixture
+            ), contextlib.redirect_stdout(stdout):
+                result = runner.main([str(binary)])
+
+        self.assertEqual(result, 0)
+        self.assertEqual(len(observed), 1)
+        self.assertEqual(observed[0][1], server.resolve())
+        self.assertTrue(observed[0][2])
+        self.assertIn("PASS:", stdout.getvalue())
+
     def test_main_passes_companion_mac_control_server_to_fixture(self) -> None:
         with tempfile.TemporaryDirectory(prefix="menu-path-server-argument-") as temporary:
             directory = Path(temporary)
             binary = self.write_executable(directory, "menu-path-ax-integration", "pass\n")
             server = self.write_executable(directory, "mac-control-mcp", "pass\n")
             stdout = io.StringIO()
-            observed: list[tuple[Path, Path | None]] = []
+            observed: list[tuple[Path, Path | None, bool]] = []
 
             def inspect_fixture_bundle(fixture_binary: Path,
-                                       server_binary: Path | None = None) -> tuple[int, str]:
+                                       server_binary: Path | None = None,
+                                       enable_menu_mutations: bool = False) -> tuple[int, str]:
                 self.assertTrue(fixture_binary.is_file())
                 self.assertEqual(fixture_binary.parent.name, "MacOS")
                 self.assertEqual(fixture_binary.parents[2].name, "MenuPathAXIntegration.app")
@@ -75,10 +123,14 @@ class MenuPathAXIntegrationRunnerTests(unittest.TestCase):
                 self.assertEqual(info["CFBundleExecutable"], fixture_binary.name)
                 self.assertTrue(info["LSUIElement"])
                 self.assertEqual(fixture_binary.read_bytes(), binary.read_bytes())
-                observed.append((fixture_binary, server_binary))
+                observed.append((fixture_binary, server_binary, enable_menu_mutations))
                 return 0, "MenuPathAXIntegration passed"
 
-            with patch.dict(os.environ, {runner.RUN_ENVIRONMENT_VARIABLE: "1"}), patch.object(
+            with patch.dict(os.environ, {
+                runner.RUN_ENVIRONMENT_VARIABLE: "1",
+                runner.MUTATION_RUN_ENVIRONMENT_VARIABLE: "",
+                runner.MUTATION_IDLE_ENVIRONMENT_VARIABLE: "",
+            }), patch.object(
                 runner, "_run_fixture", side_effect=inspect_fixture_bundle
             ), contextlib.redirect_stdout(stdout):
                 result = runner.main([str(binary)])
@@ -86,8 +138,9 @@ class MenuPathAXIntegrationRunnerTests(unittest.TestCase):
 
         self.assertEqual(result, 0)
         self.assertEqual(len(observed), 1)
-        fixture_binary, server_binary = observed[0]
+        fixture_binary, server_binary, _ = observed[0]
         self.assertEqual(server_binary, server.resolve())
+        self.assertFalse(observed[0][2])
         self.assertFalse(fixture_binary.parents[3].exists())
         self.assertIn("PASS:", stdout.getvalue())
 
@@ -111,7 +164,11 @@ class MenuPathAXIntegrationRunnerTests(unittest.TestCase):
                 "raise SystemExit(1)\n",
             )
             stdout = io.StringIO()
-            with patch.dict(os.environ, {runner.RUN_ENVIRONMENT_VARIABLE: "1"}):
+            with patch.dict(os.environ, {
+                runner.RUN_ENVIRONMENT_VARIABLE: "1",
+                runner.MUTATION_RUN_ENVIRONMENT_VARIABLE: "",
+                runner.MUTATION_IDLE_ENVIRONMENT_VARIABLE: "",
+            }):
                 with contextlib.redirect_stdout(stdout):
                     result = runner.main([str(binary)])
 
@@ -129,7 +186,11 @@ class MenuPathAXIntegrationRunnerTests(unittest.TestCase):
                 "raise SystemExit(1)\n",
             )
             stdout = io.StringIO()
-            with patch.dict(os.environ, {runner.RUN_ENVIRONMENT_VARIABLE: "1"}), contextlib.redirect_stdout(stdout):
+            with patch.dict(os.environ, {
+                runner.RUN_ENVIRONMENT_VARIABLE: "1",
+                runner.MUTATION_RUN_ENVIRONMENT_VARIABLE: "",
+                runner.MUTATION_IDLE_ENVIRONMENT_VARIABLE: "",
+            }), contextlib.redirect_stdout(stdout):
                 result = runner.main([str(binary)])
 
         self.assertEqual(result, 0)
@@ -145,7 +206,11 @@ class MenuPathAXIntegrationRunnerTests(unittest.TestCase):
                 "raise SystemExit(7)\n",
             )
             stderr = io.StringIO()
-            with patch.dict(os.environ, {runner.RUN_ENVIRONMENT_VARIABLE: "1"}):
+            with patch.dict(os.environ, {
+                runner.RUN_ENVIRONMENT_VARIABLE: "1",
+                runner.MUTATION_RUN_ENVIRONMENT_VARIABLE: "",
+                runner.MUTATION_IDLE_ENVIRONMENT_VARIABLE: "",
+            }):
                 with contextlib.redirect_stderr(stderr):
                     result = runner.main([str(binary)])
 

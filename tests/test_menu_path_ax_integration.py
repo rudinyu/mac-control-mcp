@@ -15,6 +15,8 @@ from uuid import uuid4
 
 
 RUN_ENVIRONMENT_VARIABLE = "MACCONTROL_RUN_MENU_PATH_AX_INTEGRATION"
+MUTATION_RUN_ENVIRONMENT_VARIABLE = "MACCONTROL_RUN_MENU_PATH_AX_MUTATION_INTEGRATION"
+MUTATION_IDLE_ENVIRONMENT_VARIABLE = "MACCONTROL_MENU_PATH_AX_MUTATION_USER_IDLE"
 PREFLIGHT_FAILURE = (
     "Accessibility permission is not available; no permission prompt or setting change was requested."
 )
@@ -82,10 +84,16 @@ def _stop_fixture_group(process: subprocess.Popen[str]) -> str:
     return output or ""
 
 
-def _run_fixture(binary_path: Path, server_binary_path: Path | None = None) -> tuple[int, str]:
+def _run_fixture(
+    binary_path: Path,
+    server_binary_path: Path | None = None,
+    enable_menu_mutations: bool = False,
+) -> tuple[int, str]:
     command = [str(binary_path)]
     if server_binary_path is not None:
         command.extend(["--mac-control-server", str(server_binary_path)])
+    if enable_menu_mutations:
+        command.append("--include-menu-mutation-cases")
     process = subprocess.Popen(
         command,
         stdin=subprocess.DEVNULL,
@@ -184,6 +192,14 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
+    enable_menu_mutations = os.environ.get(MUTATION_RUN_ENVIRONMENT_VARIABLE) == "1"
+    if enable_menu_mutations and os.environ.get(MUTATION_IDLE_ENVIRONMENT_VARIABLE) != "1":
+        print(
+            "SKIP: synthetic menu mutation cases also require explicit local user-idle attestation; "
+            "no fixture child or menu action was started."
+        )
+        return 0
+
     if len(arguments) != 1:
         print("ERROR: expected the compiled MenuPathAXIntegration binary path.", file=sys.stderr)
         return 2
@@ -199,6 +215,12 @@ def main(argv: list[str] | None = None) -> int:
         if sibling_server.is_file() and os.access(sibling_server, os.X_OK)
         else None
     )
+    if enable_menu_mutations and server_binary_path is None:
+        print(
+            "ERROR: synthetic menu mutation cases require the local mac-control-mcp binary beside the fixture.",
+            file=sys.stderr,
+        )
+        return 2
     try:
         bundle_root, fixture_binary_path = _package_fixture_app(binary_path)
     except OSError as exc:
@@ -206,7 +228,11 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
-        exit_code, output = _run_fixture(fixture_binary_path, server_binary_path)
+        exit_code, output = _run_fixture(
+            fixture_binary_path,
+            server_binary_path,
+            enable_menu_mutations=enable_menu_mutations,
+        )
     except TimeoutError as exc:
         try:
             shutil.rmtree(bundle_root)

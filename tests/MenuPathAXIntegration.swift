@@ -8,6 +8,7 @@ private enum FixtureMode: String {
     case standard
     case duplicate
     case hidden
+    case mutation
 }
 
 private struct AXElementIdentity: Hashable {
@@ -156,6 +157,8 @@ private final class FixtureProcess {
     private let output: Pipe
     private let readinessToken: String
     private let originalFrontmostPID: pid_t?
+    private var outputBuffer = Data()
+    private var actionReceipts: [String] = []
 
     init(mode: FixtureMode, originalFrontmostPID: pid_t?) throws {
         self.mode = mode
@@ -180,16 +183,30 @@ private final class FixtureProcess {
 
         do {
             try Self.waitForReadiness(token, pid: launchedPID, from: launchedOutput)
-            print("Background AppKit menu fixture child became ready.")
-            guard fixtureFrontmostPID() == originalFrontmostPID,
-                  fixtureFrontmostPID() != launchedPID else {
-                throw FixtureFailure("Starting the fixture changed the foreground app; the fixture remains background-only.")
+            if mode == .mutation {
+                print("Synthetic mutation fixture became frontmost after the explicit idle-gated case started.")
+                guard fixtureFrontmostPID() == launchedPID else {
+                    throw FixtureFailure("The synthetic mutation fixture did not become the confirmed frontmost app.")
+                }
+            } else {
+                print("Background AppKit menu fixture child became ready.")
+                guard fixtureFrontmostPID() == originalFrontmostPID,
+                      fixtureFrontmostPID() != launchedPID else {
+                    throw FixtureFailure("Starting the fixture changed the foreground app; the fixture remains background-only.")
+                }
             }
         } catch {
             if launchedProcess.isRunning {
                 launchedProcess.terminate()
                 launchedProcess.waitUntilExit()
             }
+            if mode == .mutation,
+               let originalFrontmostPID,
+               let originalApp = NSRunningApplication(processIdentifier: originalFrontmostPID),
+               !originalApp.isTerminated {
+                _ = originalApp.activate(options: [])
+            }
+            launchedOutput.fileHandleForReading.closeFile()
             throw error
         }
 
@@ -199,7 +216,90 @@ private final class FixtureProcess {
         self.readinessToken = token
     }
 
+    func waitForActionReceipts(_ expected: [String]) throws {
+        let descriptor = output.fileHandleForReading.fileDescriptor
+        let deadline = Date().addingTimeInterval(5)
+        var buffer = [UInt8](repeating: 0, count: 1024)
+
+        while actionReceipts.count < expected.count, Date() < deadline {
+            if let newline = outputBuffer.firstIndex(of: 0x0A) {
+                let line = String(decoding: outputBuffer[..<newline], as: UTF8.self)
+                outputBuffer.removeSubrange(outputBuffer.startIndex...newline)
+                let prefix = "MENU_ACTION:\(readinessToken):"
+                guard line.hasPrefix(prefix) else {
+                    throw FixtureFailure("The synthetic menu fixture emitted an unexpected action receipt.")
+                }
+                actionReceipts.append(String(line.dropFirst(prefix.count)))
+                continue
+            }
+
+            var descriptorState = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+            let remainingMilliseconds = max(1, Int32(min(250, deadline.timeIntervalSinceNow * 1_000)))
+            let pollResult = poll(&descriptorState, 1, remainingMilliseconds)
+            if pollResult < 0 {
+                if errno == EINTR { continue }
+                throw FixtureFailure("Could not wait for a synthetic menu action receipt (errno \(errno)).")
+            }
+            if pollResult == 0 { continue }
+            let count = read(descriptor, &buffer, buffer.count)
+            if count < 0 {
+                if errno == EINTR { continue }
+                throw FixtureFailure("Could not read a synthetic menu action receipt (errno \(errno)).")
+            }
+            guard count > 0 else {
+                throw FixtureFailure("The synthetic menu fixture exited before all expected action receipts arrived.")
+            }
+            outputBuffer.append(contentsOf: buffer.prefix(count))
+        }
+
+        guard actionReceipts == expected else {
+            throw FixtureFailure("The synthetic menu action receipt sequence did not match the selected path.")
+        }
+    }
+
     func stopAndVerify() throws {
+        if mode == .mutation {
+            let processIdentityMatches = process.processIdentifier == pid
+            let childWasRunning = processIdentityMatches && process.isRunning && fixturePIDIsAlive(pid)
+            if processIdentityMatches {
+                if childWasRunning { process.terminate() }
+                process.waitUntilExit()
+            }
+            let terminationStatus = processIdentityMatches && !process.isRunning
+                ? process.terminationStatus
+                : nil
+            output.fileHandleForReading.closeFile()
+
+            if let originalFrontmostPID,
+               let originalApp = NSRunningApplication(processIdentifier: originalFrontmostPID),
+               !originalApp.isTerminated {
+                _ = originalApp.activate(options: [])
+            }
+            let restoreDeadline = Date().addingTimeInterval(2)
+            while fixtureFrontmostPID() != originalFrontmostPID, Date() < restoreDeadline {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+
+            var cleanupFailures: [String] = []
+            if !processIdentityMatches {
+                cleanupFailures.append("The fixture Process no longer names the child PID it created.")
+            }
+            if !childWasRunning {
+                let status = terminationStatus.map(String.init) ?? "unavailable"
+                cleanupFailures.append("The mutation fixture child exited before the parent stopped it (termination status \(status)).")
+            }
+            if !processIdentityMatches || process.isRunning || fixturePIDIsAlive(pid) {
+                cleanupFailures.append("The fixture child PID was not confirmed exited after cleanup.")
+            }
+            if fixtureFrontmostPID() != originalFrontmostPID || fixtureFrontmostPID() == pid {
+                cleanupFailures.append("The original foreground app was not restored after the synthetic mutation fixture stopped.")
+            }
+            guard cleanupFailures.isEmpty else {
+                throw FixtureFailure(cleanupFailures.joined(separator: " "))
+            }
+            return
+        }
+
         guard process.processIdentifier == pid else {
             throw FixtureFailure("The fixture Process no longer names the child PID it created.")
         }
@@ -212,7 +312,7 @@ private final class FixtureProcess {
         guard process.processIdentifier == pid, !process.isRunning, !fixturePIDIsAlive(pid) else {
             throw FixtureFailure("The fixture child PID was not confirmed exited after termination.")
         }
-        guard fixtureFrontmostPID() == originalFrontmostPID else {
+        if fixtureFrontmostPID() != originalFrontmostPID {
             throw FixtureFailure("The foreground app changed during the read-only AX fixture test.")
         }
     }
@@ -343,6 +443,71 @@ private final class FixtureMCPClient {
         print("mac_menu_resolve MCP path matched the synthetic PID and File → Export without an AXPress.")
     }
 
+    func assertSyntheticMenuMutations(for fixture: FixtureProcess) throws {
+        guard fixture.mode == .mutation,
+              let appName = NSRunningApplication(processIdentifier: fixture.pid)?.localizedName,
+              !appName.isEmpty,
+              fixtureFrontmostPID() == fixture.pid else {
+            throw FixtureFailure("The mutation case requires its named synthetic receiver to remain frontmost.")
+        }
+
+        let path = ["File", "More", "Recent"]
+        let submenuResult = try callTool("mac_menu_resolve", arguments: [
+            "app": appName,
+            "path": path,
+            "open_submenus": true
+        ])
+        guard submenuResult["isError"] as? Bool != true,
+              let submenu = submenuResult["structuredContent"] as? [String: Any],
+              (submenu["pid"] as? NSNumber)?.int32Value == fixture.pid,
+              submenu["complete"] as? Bool == true,
+              (submenu["path"] as? [[String: Any]])?.compactMap({ $0["component"] as? String }) == path,
+              (submenu["path"] as? [[String: Any]])?.compactMap({ $0["role"] as? String })
+                == ["AXMenuBarItem", "AXMenuItem", "AXMenuItem"],
+              submenu["open_submenus"] as? Bool == true,
+              submenu["press_target"] as? Bool == false,
+              submenu["submenu_press_attempts"] as? [String] == ["File", "More"],
+              submenu["submenu_press_acknowledged"] as? [String] == ["File", "More"],
+              submenu["target_press_attempted"] as? Bool == false,
+              submenu["target_press_acknowledged"] as? Bool == false,
+              submenu["final_leaf_activated"] as? Bool == false else {
+            throw FixtureFailure("The opt-in MCP submenu case did not report the exact path and only its two selected intermediate presses.")
+        }
+        try fixture.waitForActionReceipts(["submenu:File", "submenu:More"])
+        print("Synthetic MCP submenu case acknowledged File and More once each; Recent was not pressed.")
+
+        let pressResult = try callTool("mac_menu_resolve", arguments: [
+            "app": appName,
+            "path": path,
+            "press_target": true
+        ])
+        guard pressResult["isError"] as? Bool == true else {
+            throw FixtureFailure("The receiver closed its focused window, but mac_menu_resolve did not report an unknown outcome.")
+        }
+        let failure = try errorPayload(from: pressResult)
+        guard failure["code"] as? String == "OUTCOME_UNKNOWN",
+              failure["delivered"] as? String == "unknown",
+              failure["retry"] as? String == "check",
+              failure["target_press_attempted"] as? Bool == true,
+              failure["target_press_acknowledged"] as? Bool == true,
+              failure["final_leaf_activated"] as? Bool == false else {
+            throw FixtureFailure("The leaf case did not preserve attempt/ack evidence with OUTCOME_UNKNOWN.")
+        }
+        try fixture.waitForActionReceipts(["submenu:File", "submenu:More", "leaf:Recent"])
+        print("Synthetic MCP leaf case recorded one Recent effect; its acknowledged result remained OUTCOME_UNKNOWN and was not retried.")
+    }
+
+    private func errorPayload(from result: [String: Any]) throws -> [String: Any] {
+        guard let content = result["content"] as? [[String: Any]],
+              let text = content.first?["text"] as? String,
+              let data = text.data(using: .utf8),
+              let envelope = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let failure = envelope["error"] as? [String: Any] else {
+            throw FixtureFailure("mac_menu_resolve returned no parseable structured error evidence.")
+        }
+        return failure
+    }
+
     func stopAndVerify() throws {
         guard !stopped else { return }
         stopped = true
@@ -450,8 +615,76 @@ private enum FixtureMCPPreflight {
     case desktopUnavailable
 }
 
+private final class FixtureLeafActionReceiver: NSObject {
+    private let readinessToken: String
+    weak var window: NSWindow?
+
+    init(readinessToken: String) {
+        self.readinessToken = readinessToken
+    }
+
+    func install(on item: NSMenuItem) {
+        item.target = self
+        item.action = #selector(selectRecent(_:))
+    }
+
+    @objc private func selectRecent(_ item: NSMenuItem) {
+        emitFixtureAction("leaf:Recent", token: readinessToken)
+        // Closing only the synthetic receiver window makes the post-AXPress
+        // focused-window check fail after the action has been acknowledged.
+        window?.close()
+    }
+}
+
+private final class FixtureMenuMutationState: NSObject, NSMenuDelegate {
+    let mainMenu = NSMenu(title: "Synthetic Mutation Menu")
+    let fileMenu = NSMenu(title: "File")
+    let moreMenu = NSMenu(title: "More")
+
+    private let readinessToken: String
+    private let fileItem = NSMenuItem(title: "File", action: nil, keyEquivalent: "")
+    private let moreItem = NSMenuItem(title: "More", action: nil, keyEquivalent: "")
+    private let recentItem = NSMenuItem(title: "Recent", action: nil, keyEquivalent: "")
+    private let leafReceiver: FixtureLeafActionReceiver
+
+    init(readinessToken: String) {
+        self.readinessToken = readinessToken
+        self.leafReceiver = FixtureLeafActionReceiver(readinessToken: readinessToken)
+        super.init()
+
+        fileItem.submenu = fileMenu
+        moreItem.submenu = moreMenu
+        fileMenu.delegate = self
+        moreMenu.delegate = self
+        leafReceiver.install(on: recentItem)
+        mainMenu.addItem(fileItem)
+    }
+
+    func attach(window: NSWindow) {
+        leafReceiver.window = window
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        if menu === fileMenu {
+            if fileMenu.items.isEmpty { fileMenu.addItem(moreItem) }
+            emitFixtureAction("submenu:File", token: readinessToken)
+        } else if menu === moreMenu {
+            if moreMenu.items.isEmpty { moreMenu.addItem(recentItem) }
+            emitFixtureAction("submenu:More", token: readinessToken)
+        }
+    }
+}
+
+private func emitFixtureAction(_ action: String, token: String) {
+    let line = "MENU_ACTION:\(token):\(action)\n"
+    FileHandle.standardOutput.write(Data(line.utf8))
+}
+
 @main
 private struct MenuPathAXIntegration {
+    private static let mutationOptInEnvironmentVariable = "MACCONTROL_RUN_MENU_PATH_AX_MUTATION_INTEGRATION"
+    private static let mutationIdleEnvironmentVariable = "MACCONTROL_MENU_PATH_AX_MUTATION_USER_IDLE"
+
     static func main() {
         let arguments = Array(CommandLine.arguments.dropFirst())
         if arguments.count >= 3, arguments[0] == "--menu-path-fixture-child" {
@@ -460,19 +693,42 @@ private struct MenuPathAXIntegration {
         }
 
         do {
-            let serverExecutableURL: URL?
-            if arguments.isEmpty {
-                serverExecutableURL = nil
-            } else if arguments.count == 2, arguments[0] == "--mac-control-server" {
-                let serverURL = URL(fileURLWithPath: arguments[1]).standardizedFileURL
-                guard FileManager.default.isExecutableFile(atPath: serverURL.path) else {
-                    throw FixtureFailure("The supplied MacControl MCP server binary is not executable.")
+            var serverExecutableURL: URL?
+            var includeMenuMutationCases = false
+            var argumentIndex = 0
+            while argumentIndex < arguments.count {
+                switch arguments[argumentIndex] {
+                case "--mac-control-server":
+                    guard argumentIndex + 1 < arguments.count, serverExecutableURL == nil else {
+                        throw FixtureFailure("--mac-control-server must be followed by one executable path.")
+                    }
+                    let serverURL = URL(fileURLWithPath: arguments[argumentIndex + 1]).standardizedFileURL
+                    guard FileManager.default.isExecutableFile(atPath: serverURL.path) else {
+                        throw FixtureFailure("The supplied MacControl MCP server binary is not executable.")
+                    }
+                    serverExecutableURL = serverURL
+                    argumentIndex += 2
+                case "--include-menu-mutation-cases":
+                    guard !includeMenuMutationCases else {
+                        throw FixtureFailure("--include-menu-mutation-cases may be supplied only once.")
+                    }
+                    includeMenuMutationCases = true
+                    argumentIndex += 1
+                default:
+                    throw FixtureFailure("Unexpected MenuPathAXIntegration argument: \(arguments[argumentIndex]).")
                 }
-                serverExecutableURL = serverURL
-            } else {
-                throw FixtureFailure("Expected no arguments or --mac-control-server followed by its executable path.")
             }
-            try runReadOnlyIntegrationChecks(serverExecutableURL: serverExecutableURL)
+
+            if includeMenuMutationCases {
+                let environment = ProcessInfo.processInfo.environment
+                guard environment[mutationOptInEnvironmentVariable] == "1",
+                      environment[mutationIdleEnvironmentVariable] == "1",
+                      serverExecutableURL != nil else {
+                    throw FixtureFailure("Synthetic menu mutation cases require both explicit mutation opt-in variables and the local MCP server.")
+                }
+            }
+            try runReadOnlyIntegrationChecks(serverExecutableURL: serverExecutableURL,
+                                             includeMenuMutationCases: includeMenuMutationCases)
             print("MenuPathAXIntegration passed")
         } catch {
             fputs("MenuPathAXIntegration failed: \(error)\n", stderr)
@@ -480,7 +736,8 @@ private struct MenuPathAXIntegration {
         }
     }
 
-    private static func runReadOnlyIntegrationChecks(serverExecutableURL: URL?) throws {
+    private static func runReadOnlyIntegrationChecks(serverExecutableURL: URL?,
+                                                     includeMenuMutationCases: Bool) throws {
         let originalFrontmostPID = fixtureFrontmostPID()
 
         if let serverExecutableURL {
@@ -495,6 +752,10 @@ private struct MenuPathAXIntegration {
                         try runMCPOnlyCheck(originalFrontmostPID: originalFrontmostPID,
                                             mcpClient: mcpClient)
                     }
+                    if includeMenuMutationCases {
+                        try runSyntheticMenuMutationChecks(originalFrontmostPID: originalFrontmostPID,
+                                                           mcpClient: mcpClient)
+                    }
                 case .serverAccessibilityUnavailable:
                     throw FixtureFailure("Accessibility permission is not available; no permission prompt or setting change was requested.")
                 case .desktopUnavailable:
@@ -502,6 +763,9 @@ private struct MenuPathAXIntegration {
                 }
             }
         } else {
+            guard !includeMenuMutationCases else {
+                throw FixtureFailure("Synthetic menu mutation cases require the local MacControl MCP server.")
+            }
             guard AXIsProcessTrusted() else {
                 throw FixtureFailure("Accessibility permission is not available; no permission prompt or setting change was requested.")
             }
@@ -607,6 +871,13 @@ private struct MenuPathAXIntegration {
         }
     }
 
+    private static func runSyntheticMenuMutationChecks(originalFrontmostPID: pid_t?,
+                                                       mcpClient: FixtureMCPClient) throws {
+        try withFixture(.mutation, originalFrontmostPID: originalFrontmostPID) { fixture in
+            try mcpClient.assertSyntheticMenuMutations(for: fixture)
+        }
+    }
+
     private static func withFixture(_ mode: FixtureMode,
                                     originalFrontmostPID: pid_t?,
                                     body: (FixtureProcess) throws -> Void) throws {
@@ -653,21 +924,44 @@ private struct MenuPathAXIntegration {
             exit(2)
         }
         let application = NSApplication.shared
-        guard application.activationPolicy() == .accessory ||
-              application.setActivationPolicy(.accessory) else {
-            fputs("Could not register the accessory AppKit fixture.\n", stderr)
+        let activationPolicy: NSApplication.ActivationPolicy = mode == .mutation ? .regular : .accessory
+        guard application.activationPolicy() == activationPolicy ||
+              application.setActivationPolicy(activationPolicy) else {
+            fputs("Could not register the AppKit menu fixture.\n", stderr)
             exit(2)
         }
-        application.mainMenu = makeMenu(for: mode)
-        application.finishLaunching()
-        guard application.windows.isEmpty else {
-            fputs("The menu fixture unexpectedly created a window.\n", stderr)
-            exit(2)
+
+        let mutationState: FixtureMenuMutationState?
+        let mutationWindow: NSWindow?
+        if mode == .mutation {
+            let state = FixtureMenuMutationState(readinessToken: readinessToken)
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 120),
+                                  styleMask: [.titled], backing: .buffered, defer: false)
+            window.title = "Synthetic Menu Receiver"
+            window.center()
+            state.attach(window: window)
+            application.mainMenu = state.mainMenu
+            application.finishLaunching()
+            application.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            mutationState = state
+            mutationWindow = window
+        } else {
+            application.mainMenu = makeMenu(for: mode)
+            application.finishLaunching()
+            guard application.windows.isEmpty else {
+                fputs("The read-only menu fixture unexpectedly created a window.\n", stderr)
+                exit(2)
+            }
+            mutationState = nil
+            mutationWindow = nil
         }
 
         let readyLine = "\(readinessToken):\(getpid())\n"
         FileHandle.standardOutput.write(Data(readyLine.utf8))
         while true {
+            _ = mutationState
+            _ = mutationWindow
             _ = CFRunLoopRunInMode(.defaultMode, 0.05, true)
         }
     }
@@ -693,6 +987,8 @@ private struct MenuPathAXIntegration {
             fileMenu.addItem(NSMenuItem(title: "Save", action: nil, keyEquivalent: ""))
             fileMenu.addItem(NSMenuItem(title: "Save", action: nil, keyEquivalent: ""))
         case .hidden:
+            break
+        case .mutation:
             break
         }
         return mainMenu
