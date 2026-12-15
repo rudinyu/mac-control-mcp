@@ -1,9 +1,10 @@
 """Local JSON-RPC stdio sessions for caller-owned MacControl MCP clients.
 
 The sync and async sessions start only an argv-selected local subprocess (never
-a shell), perform MCP initialization, and expose a serialized ``tools/call``
-callable suitable for the existing MacControl adapters. Stderr is discarded;
-protocol errors never include subprocess output or request payloads.
+a shell), perform MCP initialization, expose validated ``tools/list`` pages,
+and provide a serialized ``tools/call`` callable for existing MacControl
+adapters. Stderr is discarded; protocol errors never include subprocess output
+or request payloads.
 """
 
 from __future__ import annotations
@@ -12,11 +13,13 @@ import asyncio
 import json
 import math
 import os
+import re
 import select
 import subprocess
 import threading
 import time
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 
@@ -34,6 +37,7 @@ DEFAULT_OPERATION_TIMEOUT = 60.0
 DEFAULT_CLOSE_TIMEOUT = 1.0
 _CANCEL_WRITE_TIMEOUT = 0.05
 _IO_CHUNK_BYTES = 64 * 1024
+_TOOL_NAME_PATTERN = re.compile(r"[A-Za-z0-9_.-]{1,128}", re.ASCII)
 
 
 class MCPStdioSessionError(RuntimeError):
@@ -62,6 +66,36 @@ class MCPStdioBusyError(MCPStdioSessionError):
 
 class MCPStdioClosedError(MCPStdioSessionError):
     """The session is closed or poisoned and cannot accept more requests."""
+
+
+@dataclass(frozen=True)
+class MCPTool:
+    """Validated, caller-facing fields from one MCP tool definition."""
+
+    name: str
+    input_schema: Mapping[str, Any]
+    description: str | None = None
+    title: str | None = None
+    output_schema: Mapping[str, Any] | None = None
+    annotations: Mapping[str, Any] | None = None
+
+    @property
+    def display_title(self) -> str:
+        if self.title:
+            return self.title
+        if self.annotations is not None:
+            annotation_title = self.annotations.get("title")
+            if isinstance(annotation_title, str) and annotation_title:
+                return annotation_title
+        return self.name
+
+
+@dataclass(frozen=True)
+class MCPToolsPage:
+    """One validated page of MCP tools and its optional opaque continuation cursor."""
+
+    tools: tuple[MCPTool, ...]
+    next_cursor: str | None = None
 
 
 def _validate_argv(argv: Sequence[str]) -> list[str]:
@@ -151,7 +185,11 @@ def _decode_response(frame: bytes, expected_id: int, expected_method: str) -> di
     result = response.get("result")
     if not isinstance(result, dict):
         raise MCPStdioProtocolError("The local MCP server result must be a JSON object.")
-    return _validate_tool_result(result) if expected_method == "tools/call" else result
+    if expected_method == "tools/call":
+        return _validate_tool_result(result)
+    if expected_method == "tools/list":
+        return _validate_tools_list_result(result)
+    return result
 
 
 def _validate_tool_result(result: Mapping[str, Any]) -> dict[str, Any]:
@@ -163,8 +201,155 @@ def _validate_tool_result(result: Mapping[str, Any]) -> dict[str, Any]:
     return value
 
 
+def _validate_tool_schema(value: Any) -> dict[str, Any]:
+    schema_types = {"array", "boolean", "integer", "null", "number", "object", "string"}
+
+    def validate_subschema(candidate: Any, depth: int, *, root: bool = False) -> None:
+        if depth > 64 or not isinstance(candidate, Mapping):
+            raise MCPStdioProtocolError("The local MCP tool list contains an invalid JSON schema.")
+        if root and candidate.get("type") != "object":
+            raise MCPStdioProtocolError("The local MCP tool list contains an invalid JSON schema.")
+
+        if "type" in candidate:
+            type_value = candidate["type"]
+            if isinstance(type_value, str):
+                if type_value not in schema_types:
+                    raise MCPStdioProtocolError("The local MCP tool list contains an invalid JSON schema.")
+            elif (
+                not isinstance(type_value, list)
+                or not type_value
+                or any(not isinstance(item, str) or item not in schema_types for item in type_value)
+                or len(set(type_value)) != len(type_value)
+            ):
+                raise MCPStdioProtocolError("The local MCP tool list contains an invalid JSON schema.")
+
+        if "$schema" in candidate and not isinstance(candidate["$schema"], str):
+            raise MCPStdioProtocolError("The local MCP tool list contains an invalid JSON schema.")
+        if "required" in candidate:
+            required = candidate["required"]
+            if (
+                not isinstance(required, list)
+                or any(not isinstance(name, str) for name in required)
+                or len(set(required)) != len(required)
+            ):
+                raise MCPStdioProtocolError("The local MCP tool list contains an invalid JSON schema.")
+
+        for keyword in ("properties", "patternProperties", "$defs", "definitions", "dependentSchemas"):
+            if keyword not in candidate:
+                continue
+            children = candidate[keyword]
+            if not isinstance(children, Mapping) or any(not isinstance(name, str) for name in children):
+                raise MCPStdioProtocolError("The local MCP tool list contains an invalid JSON schema.")
+            if any(not isinstance(child, (bool, Mapping)) for child in children.values()):
+                raise MCPStdioProtocolError("The local MCP tool list contains an invalid JSON schema.")
+            for child in children.values():
+                if isinstance(child, Mapping):
+                    validate_subschema(child, depth + 1)
+
+        for keyword in ("additionalProperties", "items", "contains", "propertyNames", "not", "if", "then", "else"):
+            if keyword not in candidate:
+                continue
+            child = candidate[keyword]
+            if isinstance(child, bool):
+                continue
+            if keyword == "items" and isinstance(child, list):
+                for item in child:
+                    if not isinstance(item, (bool, Mapping)):
+                        raise MCPStdioProtocolError("The local MCP tool list contains an invalid JSON schema.")
+                    if isinstance(item, Mapping):
+                        validate_subschema(item, depth + 1)
+                continue
+            validate_subschema(child, depth + 1)
+
+        for keyword in ("allOf", "anyOf", "oneOf", "prefixItems"):
+            if keyword not in candidate:
+                continue
+            children = candidate[keyword]
+            if not isinstance(children, list) or any(not isinstance(child, (bool, Mapping)) for child in children):
+                raise MCPStdioProtocolError("The local MCP tool list contains an invalid JSON schema.")
+            for child in children:
+                if isinstance(child, Mapping):
+                    validate_subschema(child, depth + 1)
+
+    validate_subschema(value, 0, root=True)
+    return dict(value)
+
+
+def _validate_tools_list_result(result: Mapping[str, Any]) -> dict[str, Any]:
+    tools = result.get("tools")
+    if not isinstance(tools, list):
+        raise MCPStdioProtocolError("The local MCP tool list has an invalid tools field.")
+
+    validated_tools: list[dict[str, Any]] = []
+    names: set[str] = set()
+    for tool in tools:
+        if not isinstance(tool, Mapping):
+            raise MCPStdioProtocolError("The local MCP tool list contains an invalid tool definition.")
+        name = tool.get("name")
+        if not isinstance(name, str) or _TOOL_NAME_PATTERN.fullmatch(name) is None:
+            raise MCPStdioProtocolError("The local MCP tool list contains an invalid tool name.")
+        if name in names:
+            raise MCPStdioProtocolError("The local MCP tool list contains duplicate tool names.")
+        names.add(name)
+
+        description = tool.get("description")
+        if "description" in tool and not isinstance(description, str):
+            raise MCPStdioProtocolError("The local MCP tool list contains an invalid tool definition.")
+        title = tool.get("title")
+        if "title" in tool and not isinstance(title, str):
+            raise MCPStdioProtocolError("The local MCP tool list contains an invalid tool definition.")
+        annotations = tool.get("annotations")
+        if "annotations" in tool:
+            if not isinstance(annotations, Mapping):
+                raise MCPStdioProtocolError("The local MCP tool list contains invalid annotations.")
+            annotations = dict(annotations)
+            if "title" in annotations and not isinstance(annotations["title"], str):
+                raise MCPStdioProtocolError("The local MCP tool list contains invalid annotations.")
+            for hint in ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"):
+                if hint in annotations and type(annotations[hint]) is not bool:
+                    raise MCPStdioProtocolError("The local MCP tool list contains invalid annotations.")
+        output_schema = tool.get("outputSchema")
+        if "outputSchema" in tool:
+            output_schema = _validate_tool_schema(output_schema)
+        input_schema = _validate_tool_schema(tool.get("inputSchema"))
+
+        normalized = {"name": name, "inputSchema": input_schema}
+        if description is not None:
+            normalized["description"] = description
+        if title is not None:
+            normalized["title"] = title
+        if annotations is not None:
+            normalized["annotations"] = annotations
+        if output_schema is not None:
+            normalized["outputSchema"] = output_schema
+        validated_tools.append(normalized)
+
+    next_cursor = result.get("nextCursor")
+    if "nextCursor" in result and not isinstance(next_cursor, str):
+        raise MCPStdioProtocolError("The local MCP tool list has invalid pagination metadata.")
+
+    return {"tools": validated_tools, "nextCursor": next_cursor}
+
+
+def _tool_page_from_result(result: Mapping[str, Any]) -> MCPToolsPage:
+    return MCPToolsPage(
+        tools=tuple(
+            MCPTool(
+                name=tool["name"],
+                description=tool.get("description"),
+                title=tool.get("title"),
+                input_schema=tool["inputSchema"],
+                output_schema=tool.get("outputSchema"),
+                annotations=tool.get("annotations"),
+            )
+            for tool in result["tools"]
+        ),
+        next_cursor=result["nextCursor"],
+    )
+
+
 class MacControlMCPSession:
-    """Synchronous local MCP subprocess session and ``tools/call`` transport."""
+    """Synchronous local MCP subprocess session with discovery and call transport."""
 
     def __init__(
         self,
@@ -251,6 +436,28 @@ class MacControlMCPSession:
             raise MCPStdioBusyError("This local MCP session already has an in-flight request.")
         try:
             return self._exchange("tools/call", {"name": name, "arguments": dict(arguments)}, duration)
+        except MCPStdioProtocolError:
+            self._poisoned = True
+            raise
+        finally:
+            self._inflight.release()
+
+    def list_tools(
+        self,
+        cursor: str | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> MCPToolsPage:
+        """Return one validated tool page without invoking any listed tool."""
+        if cursor is not None and not isinstance(cursor, str):
+            raise TypeError("tools/list cursor must be a string or None.")
+        duration = self.operation_timeout if timeout is None else _validate_timeout(timeout, "timeout")
+        self._ensure_ready()
+        if not self._inflight.acquire(blocking=False):
+            raise MCPStdioBusyError("This local MCP session already has an in-flight request.")
+        try:
+            params = {} if cursor is None else {"cursor": cursor}
+            return _tool_page_from_result(self._exchange("tools/list", params, duration))
         except MCPStdioProtocolError:
             self._poisoned = True
             raise
@@ -439,7 +646,7 @@ class MacControlMCPSession:
 
 
 class AsyncMacControlMCPSession:
-    """Async local MCP subprocess session and ``tools/call`` transport."""
+    """Async local MCP subprocess session with discovery and call transport."""
 
     def __init__(
         self,
@@ -551,6 +758,30 @@ class AsyncMacControlMCPSession:
         await self._inflight.acquire()
         try:
             return await self._exchange("tools/call", {"name": name, "arguments": dict(arguments)}, duration)
+        except MCPStdioProtocolError:
+            self._poisoned = True
+            raise
+        finally:
+            self._inflight.release()
+
+    async def list_tools(
+        self,
+        cursor: str | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> MCPToolsPage:
+        """Return one validated tool page without invoking any listed tool."""
+        if cursor is not None and not isinstance(cursor, str):
+            raise TypeError("tools/list cursor must be a string or None.")
+        duration = self.operation_timeout if timeout is None else _validate_timeout(timeout, "timeout")
+        if not self.ready:
+            raise MCPStdioClosedError("The local MCP session is not available.")
+        if self._inflight.locked():
+            raise MCPStdioBusyError("This local MCP session already has an in-flight request.")
+        await self._inflight.acquire()
+        try:
+            params = {} if cursor is None else {"cursor": cursor}
+            return _tool_page_from_result(await self._exchange("tools/list", params, duration))
         except MCPStdioProtocolError:
             self._poisoned = True
             raise
@@ -692,6 +923,7 @@ __all__ = [
     "DEFAULT_STARTUP_TIMEOUT",
     "MAX_CONFIGURABLE_FRAME_BYTES",
     "MAX_FRAME_BYTES",
+    "MCPTool",
     "MCPStdioBusyError",
     "MCPStdioClosedError",
     "MCPStdioProtocolError",
@@ -699,6 +931,7 @@ __all__ = [
     "MCPStdioStartupError",
     "MCPStdioTimeoutError",
     "MCPStdioTransportError",
+    "MCPToolsPage",
     "MacControlMCPSession",
     "SUPPORTED_PROTOCOL_VERSIONS",
 ]

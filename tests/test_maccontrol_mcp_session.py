@@ -26,6 +26,7 @@ from clients.maccontrol_mcp_session import (
     MCPStdioStartupError,
     MCPStdioTimeoutError,
     MCPStdioTransportError,
+    MCPToolsPage,
     MacControlMCPSession,
 )
 
@@ -82,6 +83,105 @@ class SyncMCPSessionTests(unittest.TestCase):
             self.assertEqual(_events(marker), ["call", "call", "eof"])
             self.assertIsNotNone(process)
             self.assertIsNotNone(process.poll())
+
+    def test_tools_list_returns_typed_page_preserves_cursor_and_keeps_call_transport(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            marker = str(Path(directory) / "events")
+            with MacControlMCPSession(_argv(marker=marker), startup_timeout=1.0) as session:
+                first_page = session.list_tools()
+                second_page = session.list_tools(cursor=first_page.next_cursor)
+                call_result = session("echo", {"sequence": 3})
+
+            self.assertIsInstance(first_page, MCPToolsPage)
+            self.assertEqual([tool.name for tool in first_page.tools], ["echo", "status.read", "fallback.name"])
+            self.assertEqual(first_page.tools[0].title, "Synthetic Echo")
+            self.assertEqual(first_page.tools[0].display_title, "Synthetic Echo")
+            self.assertEqual(first_page.tools[0].description, "Synthetic echo tool.")
+            self.assertEqual(first_page.tools[0].annotations["title"], "Annotated Echo")
+            self.assertIs(first_page.tools[0].annotations["readOnlyHint"], True)
+            self.assertEqual(first_page.tools[0].annotations["customHint"], "preserved")
+            self.assertEqual(first_page.tools[1].display_title, "Synthetic Status")
+            self.assertEqual(first_page.tools[2].display_title, "fallback.name")
+            self.assertEqual(first_page.tools[0].input_schema["type"], "object")
+            self.assertIs(first_page.tools[0].input_schema["properties"]["disabled"], False)
+            self.assertIs(first_page.tools[0].input_schema["patternProperties"]["^blocked_"], False)
+            self.assertIs(first_page.tools[0].input_schema["$defs"]["never"], False)
+            self.assertIs(first_page.tools[0].input_schema["dependentSchemas"]["mode"], False)
+            self.assertEqual(first_page.tools[0].output_schema["type"], "object")
+            self.assertEqual(first_page.next_cursor, "opaque-synthetic-cursor")
+            self.assertEqual(second_page.next_cursor, first_page.next_cursor)
+            self.assertEqual(call_result["structuredContent"]["sequence"], 1)
+            self.assertEqual(_events(marker), ["list", "list_cursor", "call", "eof"])
+
+    def test_tools_list_malformed_shapes_fail_closed_without_payloads(self) -> None:
+        modes = (
+            "tools_list_not_array",
+            "tools_list_bad_entry",
+            "tools_list_missing_name",
+            "tools_list_bad_name",
+            "tools_list_bad_annotations_shape",
+            "tools_list_bad_annotation_title",
+            "tools_list_bad_annotation_hint",
+            "tools_list_duplicate_names",
+            "tools_list_missing_schema",
+            "tools_list_bad_schema",
+            "tools_list_bad_properties",
+            "tools_list_bad_nested_schema",
+            "tools_list_bad_required",
+            "tools_list_bad_output_schema",
+            "tools_list_bad_cursor",
+            "wrong_call_id",
+        )
+        for mode in modes:
+            with self.subTest(mode=mode):
+                session = MacControlMCPSession(_argv(mode), startup_timeout=1.0)
+                try:
+                    with self.assertRaises(MCPStdioProtocolError) as caught:
+                        session.list_tools()
+                    self.assertTrue(session.poisoned)
+                    self.assertNotIn("tools-list-payload-sentinel", str(caught.exception))
+                    with self.assertRaises(MCPStdioClosedError):
+                        session.list_tools()
+                finally:
+                    session.close()
+
+    def test_tools_list_shares_single_inflight_and_timeout_poisoning(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            marker = str(Path(directory) / "events")
+            session = MacControlMCPSession(_argv("list_timeout", marker), startup_timeout=1.0)
+            outcome: list[BaseException | MCPToolsPage] = []
+
+            def list_once() -> None:
+                try:
+                    outcome.append(session.list_tools(timeout=1.0))
+                except BaseException as error:
+                    outcome.append(error)
+
+            worker = threading.Thread(target=list_once)
+            worker.start()
+            _wait_for_event(marker, "list")
+            with self.assertRaises(MCPStdioBusyError):
+                session("echo", {})
+            worker.join(timeout=2)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(len(outcome), 1)
+            self.assertIsInstance(outcome[0], MCPToolsPage)
+            session.close()
+            self.assertEqual(_events(marker).count("list"), 1)
+
+        with tempfile.TemporaryDirectory() as directory:
+            marker = str(Path(directory) / "events")
+            session = MacControlMCPSession(_argv("list_timeout", marker), startup_timeout=1.0)
+            with self.assertRaises(MCPStdioTimeoutError):
+                session.list_tools(timeout=0.05)
+            self.assertTrue(session.poisoned)
+            with self.assertRaises(MCPStdioClosedError):
+                session.list_tools()
+            session.close()
+            events = _events(marker)
+            self.assertEqual(events.count("list"), 1)
+            self.assertEqual(events.count("cancelled"), 1)
+            self.assertEqual(events.count("eof"), 1)
 
     def test_tool_error_mapping_and_stderr_is_drained_to_devnull(self) -> None:
         with MacControlMCPSession(_argv("tool_error"), startup_timeout=1.0) as session:
@@ -218,6 +318,105 @@ class AsyncMCPSessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(first["structuredContent"]["sequence"], 1)
             self.assertEqual(second["structuredContent"]["sequence"], 2)
             self.assertEqual(_events(marker), ["call", "call", "eof"])
+
+    async def test_tools_list_async_returns_typed_page_and_preserves_cursor(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            marker = str(Path(directory) / "events")
+            async with AsyncMacControlMCPSession(_argv(marker=marker), startup_timeout=1.0) as session:
+                first_page = await session.list_tools()
+                second_page = await session.list_tools(cursor=first_page.next_cursor)
+                call_result = await session("echo", {"sequence": 3})
+
+            self.assertIsInstance(first_page, MCPToolsPage)
+            self.assertEqual([tool.name for tool in first_page.tools], ["echo", "status.read", "fallback.name"])
+            self.assertEqual(first_page.tools[0].title, "Synthetic Echo")
+            self.assertEqual(first_page.tools[0].display_title, "Synthetic Echo")
+            self.assertEqual(first_page.tools[0].input_schema["type"], "object")
+            self.assertIs(first_page.tools[0].annotations["readOnlyHint"], True)
+            self.assertEqual(first_page.tools[1].display_title, "Synthetic Status")
+            self.assertEqual(first_page.tools[2].display_title, "fallback.name")
+            self.assertIs(first_page.tools[0].input_schema["properties"]["disabled"], False)
+            self.assertIs(first_page.tools[0].input_schema["$defs"]["never"], False)
+            self.assertIs(first_page.tools[0].input_schema["dependentSchemas"]["mode"], False)
+            self.assertEqual(first_page.next_cursor, "opaque-synthetic-cursor")
+            self.assertEqual(second_page.next_cursor, first_page.next_cursor)
+            self.assertEqual(call_result["structuredContent"]["sequence"], 1)
+            self.assertEqual(_events(marker), ["list", "list_cursor", "call", "eof"])
+
+    async def test_tools_list_async_malformed_shapes_fail_closed_without_payloads(self) -> None:
+        modes = (
+            "tools_list_not_array",
+            "tools_list_bad_entry",
+            "tools_list_missing_name",
+            "tools_list_bad_name",
+            "tools_list_bad_annotations_shape",
+            "tools_list_bad_annotation_title",
+            "tools_list_bad_annotation_hint",
+            "tools_list_duplicate_names",
+            "tools_list_missing_schema",
+            "tools_list_bad_schema",
+            "tools_list_bad_properties",
+            "tools_list_bad_nested_schema",
+            "tools_list_bad_required",
+            "tools_list_bad_output_schema",
+            "tools_list_bad_cursor",
+            "wrong_call_id",
+        )
+        for mode in modes:
+            with self.subTest(mode=mode):
+                session = AsyncMacControlMCPSession(_argv(mode), startup_timeout=1.0)
+                await session.start()
+                try:
+                    with self.assertRaises(MCPStdioProtocolError) as caught:
+                        await session.list_tools()
+                    self.assertTrue(session.poisoned)
+                    self.assertNotIn("tools-list-payload-sentinel", str(caught.exception))
+                    with self.assertRaises(MCPStdioClosedError):
+                        await session.list_tools()
+                finally:
+                    await session.close()
+
+    async def test_tools_list_async_shares_inflight_and_cancellation_poisoning(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            marker = str(Path(directory) / "events")
+            session = AsyncMacControlMCPSession(_argv("list_timeout", marker), startup_timeout=1.0)
+            await session.start()
+            task = asyncio.create_task(session.list_tools(timeout=1.0))
+            await _wait_for_event_async(marker, "list")
+            with self.assertRaises(MCPStdioBusyError):
+                await session("echo", {})
+            self.assertIsInstance(await task, MCPToolsPage)
+            await session.close()
+            self.assertEqual(_events(marker).count("list"), 1)
+
+        with tempfile.TemporaryDirectory() as directory:
+            marker = str(Path(directory) / "events")
+            session = AsyncMacControlMCPSession(_argv("list_timeout", marker), startup_timeout=1.0)
+            await session.start()
+            task = asyncio.create_task(session.list_tools(timeout=2.0))
+            await _wait_for_event_async(marker, "list")
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertTrue(session.poisoned)
+            await session.close()
+            events = _events(marker)
+            self.assertEqual(events.count("list"), 1)
+            self.assertEqual(events.count("cancelled"), 1)
+            self.assertEqual(events.count("eof"), 1)
+
+        with tempfile.TemporaryDirectory() as directory:
+            marker = str(Path(directory) / "events")
+            session = AsyncMacControlMCPSession(_argv("list_timeout", marker), startup_timeout=1.0)
+            await session.start()
+            with self.assertRaises(MCPStdioTimeoutError):
+                await session.list_tools(timeout=0.05)
+            self.assertTrue(session.poisoned)
+            await session.close()
+            events = _events(marker)
+            self.assertEqual(events.count("list"), 1)
+            self.assertEqual(events.count("cancelled"), 1)
+            self.assertEqual(events.count("eof"), 1)
 
     async def test_concurrent_start_is_serialized_and_close_reaps_one_child(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
