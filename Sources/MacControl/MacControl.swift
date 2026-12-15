@@ -5354,16 +5354,25 @@ private final class MacControlServer: MCPServer {
     }
 
     /// Re-reads the current per-app grant immediately before a mutating AX API call. Managed mode
-    /// must still identify the exact ref owner; legacy retains its existing behavior.
+    /// must still identify the exact ref owner. Legacy retains its behavior only if the request
+    /// also entered and remains in legacy mode.
     private func requireCurrentAXActionPolicy(_ args: [String: Any], ref: AXRef,
+                                              entryState: AppAccessPolicyStoreState,
                                               background: Bool, action: String) throws {
         let state = AppAccessPolicyStore.load()
-        if case .legacy = state { return }
 
         func deny() -> ToolFailure {
             ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
         }
 
+        if case .legacy = state {
+            guard AppAccessPolicyEnforcement.allowsAXNativeInputAfterEntry(
+                entryState: entryState, currentState: state, tool: "mac_ax_action",
+                background: background, action: action,
+                targetIdentity: nil, refOwnerIdentity: nil) else { throw deny() }
+            return
+        }
+        guard case .managed = state else { throw deny() }
         guard let target = try managedAXPolicyTarget(args, state: state),
               let refOwnerIdentity = target.refOwnerIdentity else { throw deny() }
         let expectedRefIdentity = AppAccessPolicyAXProcessIdentity(
@@ -5376,20 +5385,29 @@ private final class MacControlServer: MCPServer {
             throw deny()
         }
         try requireCurrentManagedAXPolicyTarget(target, owner: refs.owner(ref.pid), requireOwner: true)
-        try requireManagedAXPolicy(state, target: target, tool: "mac_ax_action",
-                                  background: background, action: action)
+        guard AppAccessPolicyEnforcement.allowsAXNativeInputAfterEntry(
+            entryState: entryState, currentState: state, tool: "mac_ax_action",
+            background: background, action: action,
+            targetIdentity: target.identity, refOwnerIdentity: refOwnerIdentity) else { throw deny() }
     }
 
     /// Re-reads the current grant immediately before setting a text selection. The current
     /// foreground app chooses the route; the ref must still identify the exact granted process.
-    private func requireCurrentAXTextSelectionPolicy(_ args: [String: Any], ref: AXRef) throws {
+    private func requireCurrentAXTextSelectionPolicy(_ args: [String: Any], ref: AXRef,
+                                                     entryState: AppAccessPolicyStoreState) throws {
         let state = AppAccessPolicyStore.load()
-        if case .legacy = state { return }
 
         func deny() -> ToolFailure {
             ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
         }
 
+        if case .legacy = state {
+            guard AppAccessPolicyEnforcement.allowsAXNativeInputAfterEntry(
+                entryState: entryState, currentState: state, tool: "mac_ax_select_text",
+                background: false, targetIdentity: nil, refOwnerIdentity: nil) else { throw deny() }
+            return
+        }
+        guard case .managed = state else { throw deny() }
         guard let target = try managedAXPolicyTarget(args, state: state),
               let refOwnerIdentity = target.refOwnerIdentity else { throw deny() }
         let expectedRefIdentity = AppAccessPolicyAXProcessIdentity(
@@ -5404,7 +5422,10 @@ private final class MacControlServer: MCPServer {
         try requireCurrentManagedAXPolicyTarget(target, owner: refs.owner(ref.pid), requireOwner: true)
         guard let foreground = focusedApp(), !foreground.isTerminated else { throw deny() }
         let background = foreground.processIdentifier != target.identity.pid
-        try requireManagedAXPolicy(state, target: target, tool: "mac_ax_select_text", background: background)
+        guard AppAccessPolicyEnforcement.allowsAXNativeInputAfterEntry(
+            entryState: entryState, currentState: state, tool: "mac_ax_select_text",
+            background: background, targetIdentity: target.identity,
+            refOwnerIdentity: refOwnerIdentity) else { throw deny() }
     }
 
     /// Resolves a stable process identity before applying a native-input policy. Legacy mode keeps
@@ -13412,7 +13433,7 @@ private final class MacControlServer: MCPServer {
                                              expectedFullText: expectedFullText,
                                              foregroundPID: foregroundBefore.processIdentifier,
                                              delivered: false)
-        try requireCurrentAXTextSelectionPolicy(args, ref: ref)
+        try requireCurrentAXTextSelectionPolicy(args, ref: ref, entryState: appAccessPolicy)
         let setError = AXUIElementSetAttributeValue(ref.element, kAXSelectedTextRangeAttribute as CFString, axRange)
         guard setError == .success else {
             switch setError {
@@ -13670,20 +13691,25 @@ private final class MacControlServer: MCPServer {
                 throw ToolFailure("set_value is refused for password fields; no value was changed.", .unsupported)
             }
             let newValue: CFTypeRef = asked.map { NSNumber(value: $0) } ?? value! as CFString
-            try requireCurrentAXActionPolicy(args, ref: ref, background: background, action: action)
+            try requireCurrentAXActionPolicy(args, ref: ref, entryState: appAccessPolicy,
+                                             background: background, action: action)
             error = AXUIElementSetAttributeValue(ref.element, kAXValueAttribute as CFString, newValue)
         case "focus":
-            try requireCurrentAXActionPolicy(args, ref: ref, background: background, action: action)
+            try requireCurrentAXActionPolicy(args, ref: ref, entryState: appAccessPolicy,
+                                             background: background, action: action)
             error = AXUIElementSetAttributeValue(ref.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         case "check", "uncheck":
-            try requireCurrentAXActionPolicy(args, ref: ref, background: background, action: action)
+            try requireCurrentAXActionPolicy(args, ref: ref, entryState: appAccessPolicy,
+                                             background: background, action: action)
             error = AXUIElementPerformAction(ref.element, kAXPressAction as CFString)
         default:
             if let target {
-                try requireCurrentAXActionPolicy(args, ref: ref, background: background, action: action)
+                try requireCurrentAXActionPolicy(args, ref: ref, entryState: appAccessPolicy,
+                                                 background: background, action: action)
                 error = AXUIElementSetAttributeValue(ref.element, target.attribute as CFString, target.value ? kCFBooleanTrue : kCFBooleanFalse)
             } else if let native = axActionNames[action] {
-                try requireCurrentAXActionPolicy(args, ref: ref, background: background, action: action)
+                try requireCurrentAXActionPolicy(args, ref: ref, entryState: appAccessPolicy,
+                                                 background: background, action: action)
                 error = AXUIElementPerformAction(ref.element, native as CFString)
             } else {
                 throw ToolFailure("Invalid action \(action).")

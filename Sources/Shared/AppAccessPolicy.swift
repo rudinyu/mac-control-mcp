@@ -556,6 +556,38 @@ enum AppAccessPolicyEnforcement {
         }
     }
 
+    /// Revalidates the two ref-backed AX mutation routes at dispatch time. Legacy requests retain
+    /// their established behavior only while the store remains legacy. A request that entered in
+    /// legacy mode may continue after a policy appears only when the current managed grant covers
+    /// its route and the exact ref owner is still available; missing identity fails closed.
+    static func allowsAXNativeInputAfterEntry(entryState: AppAccessPolicyStoreState,
+                                              currentState: AppAccessPolicyStoreState,
+                                              tool: String,
+                                              background: Bool,
+                                              action: String? = nil,
+                                              targetIdentity: AppAccessPolicyAXProcessIdentity?,
+                                              refOwnerIdentity: AppAccessPolicyAXProcessIdentity?) -> Bool {
+        if case .unavailable = entryState { return false }
+        guard let operations = requiredNativeInputOperations(
+            tool: tool, background: background, consumesScreenshotBaseline: false, action: action) else {
+            return false
+        }
+
+        switch currentState {
+        case .legacy:
+            if case .legacy = entryState { return true }
+            return false
+        case .unavailable:
+            return false
+        case .managed:
+            guard let targetIdentity, let refOwnerIdentity,
+                  matchesAXProcessIdentity(targetIdentity, refOwnerIdentity),
+                  let bundleIdentifier = targetIdentity.bundleIdentifier,
+                  AppAccessPolicy.isValidBundleIdentifier(bundleIdentifier) else { return false }
+            return allows(currentState, bundleIdentifier: bundleIdentifier, operations: operations)
+        }
+    }
+
     /// Browser labels are protocol selectors only. Managed authorization uses this fixed mapping
     /// to the browser app's bundle ID and never trusts a display name or process name.
     static func browserBundleIdentifier(for browserKind: String) -> String? {
