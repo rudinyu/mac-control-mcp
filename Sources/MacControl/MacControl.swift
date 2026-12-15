@@ -9320,8 +9320,10 @@ private final class MacControlServer: MCPServer {
         for piece in chunks {
             pairFactories.append { try self.skyLightUnicodeKeyPair(piece) }
         }
-        return try dispatchSkyLightKeyboard(pairFactories: pairFactories, args: args, target: target, window: window,
+        return try dispatchSkyLightKeyboard(pairFactories: pairFactories, args: args, policyTool: "mac_type_text",
+                                            target: target, window: window,
                                             capture: capture, foreground: foreground, responder: responder,
+                                            routeWindow: focusedWindow,
                                             report: ["characters": value.count], actionDescription: "Unicode text")
     }
 
@@ -9351,8 +9353,10 @@ private final class MacControlServer: MCPServer {
         }
         let keys = (modifiers + [keyName]).joined(separator: "+")
         return try dispatchSkyLightKeyboard(pairFactories: [pairFactory],
-                                            args: args, target: target, window: window, capture: capture,
+                                            args: args, policyTool: "mac_key", target: target, window: window,
+                                            capture: capture,
                                             foreground: foreground, responder: responder,
+                                            routeWindow: focusedWindow,
                                             report: ["keys": keys], actionDescription: keys)
     }
 
@@ -9501,14 +9505,17 @@ private final class MacControlServer: MCPServer {
 
     private func dispatchSkyLightKeyboard(
         pairFactories: [() throws -> (down: CGEvent, up: CGEvent)],
-        args: [String: Any], target: NSRunningApplication, window: ScreenshotWindowTarget,
+        args: [String: Any], policyTool: String, target: NSRunningApplication, window: ScreenshotWindowTarget,
         capture: CaptureSize, foreground: NSRunningApplication, responder: AXUIElement?,
+        routeWindow: AXUIElement?,
         report: [String: Any], actionDescription: String
     ) throws -> [String: Any] {
         let spi = SkyLightInputSPI.shared
         guard spi.keyboardCapability.isAvailable else {
             throw ToolFailure("key_method=sky_key is unavailable: \(spi.keyboardCapability.unavailableReason); no key was sent.", .unsupported)
         }
+        let expectedTargetIdentity = appAccessPolicyIdentity(target)?.identity
+        let expectedForegroundIdentity = appAccessPolicyIdentity(foreground)?.identity
         var focus: SkyLightTargetFocus?
         var posted = 0
         var restorationError: Error?
@@ -9535,6 +9542,9 @@ private final class MacControlServer: MCPServer {
 
             for pairFactory in pairFactories {
                 try cancellation.check()
+                // Build ordinary process-addressed events after target-only key-window focus settles,
+                // then perform the final window, foreground, responder, and policy checks before down.
+                let pair = try pairFactory()
                 _ = try validateSkyLightInputContext(target, window: window, capture: capture)
                 let route = try visualKeyboardRoute(target, window,
                                                     expectedForegroundPID: foreground.processIdentifier)
@@ -9545,9 +9555,13 @@ private final class MacControlServer: MCPServer {
                     throw ToolFailure("The focused responder changed before the next SkyLight key chunk; no later key was sent.", .focusLost)
                 }
                 try spi.requirePostEventAccess()
-                // Build ordinary process-addressed events after target-only key-window focus settles so
-                // their timestamps cannot predate the authorized focus transition.
-                let pair = try pairFactory()
+                try recheckSkyLightKeyboardPolicy(
+                    args, tool: policyTool, target: target, window: window, capture: capture,
+                    expectedTargetIdentity: expectedTargetIdentity,
+                    expectedForegroundIdentity: expectedForegroundIdentity,
+                    currentForeground: route.foregroundApp,
+                    expectedRouteWindow: routeWindow, currentRouteWindow: route.window,
+                    expectedResponder: responder, currentResponder: route.focusedElement)
                 pair.down.postToPid(target.processIdentifier)
                 posted += 1
                 usleep(backgroundKeyMicroseconds)
@@ -9602,6 +9616,71 @@ private final class MacControlServer: MCPServer {
         result.merge(foregroundObservation.fields) { $1 }
         result["message"] = "Posted \(actionDescription) only to \(target.localizedName ?? window.appName) after temporarily making the captured window key inside that app. The real foreground app was not activated. Posting does not confirm receipt or handling; inspect before another effect."
         return result
+    }
+
+    /// Rechecks the exact screenshot-bound SkyLight keyboard route immediately before each key-down.
+    /// The screenshot token is consumed before temporary focus setup; this gate never restores it.
+    private func recheckSkyLightKeyboardPolicy(
+        _ args: [String: Any], tool: String, target: NSRunningApplication,
+        window: ScreenshotWindowTarget, capture: CaptureSize,
+        expectedTargetIdentity: AppAccessPolicyAXProcessIdentity?,
+        expectedForegroundIdentity: AppAccessPolicyAXProcessIdentity?,
+        currentForeground: NSRunningApplication,
+        expectedRouteWindow: AXUIElement?, currentRouteWindow: AXUIElement?,
+        expectedResponder: AXUIElement?, currentResponder: AXUIElement?
+    ) throws {
+        let policyState = AppAccessPolicyStore.load()
+        if case .legacy = policyState { return }
+
+        func deny() -> ToolFailure {
+            ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+        }
+
+        guard let screenshotID = args["screenshot_id"] as? String,
+              screenshotID == capture.screenshotID,
+              case .window(let capturedWindow, _) = capture.coordinates,
+              capturedWindow.pid == window.pid,
+              capturedWindow.processStart.tv_sec == window.processStart.tv_sec,
+              capturedWindow.processStart.tv_usec == window.processStart.tv_usec,
+              capturedWindow.windowID == window.windowID,
+              let capturedForegroundPID = capture.focusedPID,
+              let capturedForegroundStart = capture.focusedProcessStart,
+              let expectedTargetIdentity,
+              expectedTargetIdentity.pid == Int32(target.processIdentifier),
+              expectedTargetIdentity.pid == Int32(window.pid),
+              expectedTargetIdentity.processStartSeconds == Int64(window.processStart.tv_sec),
+              expectedTargetIdentity.processStartMicroseconds == window.processStart.tv_usec,
+              let expectedForegroundIdentity,
+              expectedForegroundIdentity.pid == capturedForegroundPID,
+              expectedForegroundIdentity.processStartSeconds == Int64(capturedForegroundStart.tv_sec),
+              expectedForegroundIdentity.processStartMicroseconds == capturedForegroundStart.tv_usec,
+              expectedForegroundIdentity.pid != expectedTargetIdentity.pid,
+              let operations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                tool: tool, background: true, consumesScreenshotBaseline: true),
+              operations == [.observation, .backgroundInput],
+              sameVisualResponder(expectedRouteWindow, currentRouteWindow),
+              sameVisualResponder(expectedResponder, currentResponder),
+              let currentTarget = try nativeInputTarget(
+                args, tool: tool, background: true, consumesScreenshotBaseline: true,
+                policyState: policyState, capturedWindow: window),
+              currentTarget.processIdentifier == target.processIdentifier,
+              let currentTargetIdentity = appAccessPolicyIdentity(currentTarget)?.identity,
+              let dispatchedTargetIdentity = appAccessPolicyIdentity(target)?.identity,
+              let currentForegroundIdentity = appAccessPolicyIdentity(currentForeground)?.identity,
+              currentTargetIdentity == expectedTargetIdentity,
+              dispatchedTargetIdentity == expectedTargetIdentity,
+              currentForegroundIdentity == expectedForegroundIdentity else {
+            throw deny()
+        }
+
+        let latestPolicy = AppAccessPolicyStore.load()
+        if case .legacy = latestPolicy { return }
+        guard AppAccessPolicyEnforcement.allows(
+            latestPolicy, bundleIdentifier: expectedTargetIdentity.bundleIdentifier,
+            operations: operations) else {
+            throw deny()
+        }
+        try cancellation.check()
     }
 
     private func visualTypeText(_ value: String, args: [String: Any],
