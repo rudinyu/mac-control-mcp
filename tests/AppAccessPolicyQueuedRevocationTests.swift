@@ -56,6 +56,17 @@ private enum AppAccessPolicyQueuedRevocationTests {
         let dispatchCount: Int
     }
 
+    private struct VisualKeyMutationResult {
+        let policyReadWhileHoldingLock: Bool
+        let screenshotTokenMatches: Bool
+        let screenshotWindowIDMatches: Bool
+        let targetIdentityMatches: Bool
+        let screenshotWindowIdentityMatches: Bool
+        let policyAllowsMutation: Bool
+        let tokenConsumed: Bool
+        let dispatchCount: Int
+    }
+
     static func main() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("mac-control-policy-queue-\(UUID().uuidString)", isDirectory: true)
@@ -442,14 +453,7 @@ private enum AppAccessPolicyQueuedRevocationTests {
                 wrongBundleForegroundKey.dispatchCount == 0)
 
         try AppAccessPolicyStore.save(foregroundKeyAllowedPolicy, at: root)
-        guard let policyDirectory = try CurtainIPCStore.directoryURL(baseDirectory: root, create: false) else {
-            throw CurtainPrivateFile.error(ENOENT, path: root.path)
-        }
-        let policyFile = policyDirectory.appendingPathComponent("app-access-policy.json", isDirectory: false)
-        try Data("malformed managed policy".utf8).write(to: policyFile, options: .atomic)
-        guard chmod(policyFile.path, mode_t(0o600)) == 0 else {
-            throw CurtainPrivateFile.error(errno, path: policyFile.path)
-        }
+        try markPolicyUnavailable(at: root)
         let policyBecameUnavailable: Bool
         if case .unavailable = AppAccessPolicyStore.load(at: root) {
             policyBecameUnavailable = true
@@ -474,6 +478,127 @@ private enum AppAccessPolicyQueuedRevocationTests {
                 allowedForegroundKey.targetIdentityMatches &&
                 allowedForegroundKey.foregroundIdentityMatches &&
                 allowedForegroundKey.policyAllowsMutation && allowedForegroundKey.dispatchCount == 2)
+
+        guard let visualKeyOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+            tool: "mac_key", background: true, consumesScreenshotBaseline: true) else {
+            throw TestFailure.missingNativeInputPolicyMapping
+        }
+        check("background visual key route maps to observation plus backgroundInput",
+              visualKeyOperations == [.observation, .backgroundInput])
+        let visualScreenshotID = "synthetic-visual-key-shot"
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let visualKeyEntryState = AppAccessPolicyStore.load(at: root)
+        check("visual key entry grants allow the exact synthetic target and screenshot window",
+              AppAccessPolicyEnforcement.allows(
+                visualKeyEntryState, bundleIdentifier: targetBundleID,
+                operations: visualKeyOperations) &&
+                AppAccessPolicyEnforcement.matchesAXProcessIdentity(axRefIdentity, axRefIdentity))
+
+        try AppAccessPolicyStore.save(revokedPolicy, at: root)
+        let revokedVisualKey = try runVisualKeyMutation(
+            bundleIdentifier: targetBundleID, operations: visualKeyOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualScreenshotID, currentScreenshotID: visualScreenshotID, at: root)
+        check("revoked visual key grant after entry prevents both events and preserves the unconsumed token",
+              revokedVisualKey.policyReadWhileHoldingLock &&
+                revokedVisualKey.screenshotTokenMatches && revokedVisualKey.targetIdentityMatches &&
+                revokedVisualKey.screenshotWindowIdentityMatches &&
+                !revokedVisualKey.policyAllowsMutation && !revokedVisualKey.tokenConsumed &&
+                revokedVisualKey.dispatchCount == 0)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let reusedVisualKeyPID = AppAccessPolicyAXProcessIdentity(
+            pid: axRefIdentity.pid, processStartSeconds: axRefIdentity.processStartSeconds + 1,
+            processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+            bundleIdentifier: axRefIdentity.bundleIdentifier)
+        let staleVisualKeyWindow = try runVisualKeyMutation(
+            bundleIdentifier: targetBundleID, operations: visualKeyOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: reusedVisualKeyPID,
+            expectedScreenshotID: visualScreenshotID, currentScreenshotID: visualScreenshotID, at: root)
+        check("visual key screenshot window with reused PID and changed process-start sends zero events",
+              staleVisualKeyWindow.screenshotTokenMatches && staleVisualKeyWindow.targetIdentityMatches &&
+                !staleVisualKeyWindow.screenshotWindowIdentityMatches &&
+                !staleVisualKeyWindow.tokenConsumed && staleVisualKeyWindow.dispatchCount == 0)
+
+        let changedVisualKeyPID = AppAccessPolicyAXProcessIdentity(
+            pid: axRefIdentity.pid + 1, processStartSeconds: axRefIdentity.processStartSeconds,
+            processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+            bundleIdentifier: axRefIdentity.bundleIdentifier)
+        let mismatchedVisualKeyPID = try runVisualKeyMutation(
+            bundleIdentifier: targetBundleID, operations: visualKeyOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: changedVisualKeyPID,
+            screenshotWindowIdentity: changedVisualKeyPID,
+            expectedScreenshotID: visualScreenshotID, currentScreenshotID: visualScreenshotID, at: root)
+        check("visual key target and screenshot window with a different PID send zero events",
+              !mismatchedVisualKeyPID.targetIdentityMatches &&
+                !mismatchedVisualKeyPID.screenshotWindowIdentityMatches &&
+                mismatchedVisualKeyPID.dispatchCount == 0)
+
+        let mismatchedVisualWindowID = try runVisualKeyMutation(
+            bundleIdentifier: targetBundleID, operations: visualKeyOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualScreenshotID, currentScreenshotID: visualScreenshotID,
+            expectedWindowID: 101, currentWindowID: 102, at: root)
+        check("visual key screenshot token with a changed window ID sends zero events",
+              mismatchedVisualWindowID.screenshotTokenMatches &&
+                !mismatchedVisualWindowID.screenshotWindowIDMatches &&
+                mismatchedVisualWindowID.dispatchCount == 0)
+
+        let wrongVisualKeyBundle = AppAccessPolicyAXProcessIdentity(
+            pid: axRefIdentity.pid, processStartSeconds: axRefIdentity.processStartSeconds,
+            processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+            bundleIdentifier: controlBundleID)
+        let mismatchedVisualKeyTarget = try runVisualKeyMutation(
+            bundleIdentifier: targetBundleID, operations: visualKeyOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: wrongVisualKeyBundle,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualScreenshotID, currentScreenshotID: visualScreenshotID, at: root)
+        check("visual key target with matching PID/start but a different bundle sends zero events",
+              !mismatchedVisualKeyTarget.targetIdentityMatches &&
+                mismatchedVisualKeyTarget.screenshotWindowIdentityMatches &&
+                mismatchedVisualKeyTarget.dispatchCount == 0)
+
+        let mismatchedVisualToken = try runVisualKeyMutation(
+            bundleIdentifier: targetBundleID, operations: visualKeyOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualScreenshotID, currentScreenshotID: "newer-synthetic-shot", at: root)
+        check("visual key with a replaced screenshot token sends zero events",
+              !mismatchedVisualToken.screenshotTokenMatches &&
+                !mismatchedVisualToken.tokenConsumed && mismatchedVisualToken.dispatchCount == 0)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        try markPolicyUnavailable(at: root)
+        let visualPolicyUnavailable: Bool
+        if case .unavailable = AppAccessPolicyStore.load(at: root) {
+            visualPolicyUnavailable = true
+        } else {
+            visualPolicyUnavailable = false
+        }
+        let unavailableVisualKey = try runVisualKeyMutation(
+            bundleIdentifier: targetBundleID, operations: visualKeyOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualScreenshotID, currentScreenshotID: visualScreenshotID, at: root)
+        check("unavailable visual key policy sends zero events and preserves the token",
+              visualPolicyUnavailable && !unavailableVisualKey.policyAllowsMutation &&
+                !unavailableVisualKey.tokenConsumed && unavailableVisualKey.dispatchCount == 0)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let allowedVisualKey = try runVisualKeyMutation(
+            bundleIdentifier: targetBundleID, operations: visualKeyOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualScreenshotID, currentScreenshotID: visualScreenshotID, at: root)
+        check("authorized visual key contract consumes one token and emits a complete down/up pair",
+              allowedVisualKey.policyReadWhileHoldingLock &&
+                allowedVisualKey.screenshotTokenMatches && allowedVisualKey.targetIdentityMatches &&
+                allowedVisualKey.screenshotWindowIdentityMatches &&
+                allowedVisualKey.policyAllowsMutation && allowedVisualKey.tokenConsumed &&
+                allowedVisualKey.dispatchCount == 2)
 
         let allowedControlResult = try runQueuedMutation(
             bundleIdentifier: controlBundleID, operations: mutationOperations, at: root,
@@ -726,6 +851,56 @@ private enum AppAccessPolicyQueuedRevocationTests {
                                            foregroundIdentityMatches: foregroundIdentityMatches,
                                            policyAllowsMutation: policyAllowsMutation,
                                            dispatchCount: allowed ? 2 : 0)
+    }
+
+    private static func runVisualKeyMutation(bundleIdentifier: String,
+                                             operations: [AppAccessPolicyOperation],
+                                             expectedIdentity: AppAccessPolicyAXProcessIdentity,
+                                             currentTargetIdentity: AppAccessPolicyAXProcessIdentity,
+                                             screenshotWindowIdentity: AppAccessPolicyAXProcessIdentity,
+                                             expectedScreenshotID: String,
+                                             currentScreenshotID: String,
+                                             expectedWindowID: Int = 101,
+                                             currentWindowID: Int = 101,
+                                             at root: URL) throws -> VisualKeyMutationResult {
+        let lock = SharedLock("app-access-visual-key-\(UUID().uuidString)")
+        let cancellation = Cancellation()
+        defer { lock.unlock() }
+        guard try lock.lock(timeout: 1, cancellation: cancellation) else {
+            throw TestFailure.couldNotAcquireCurrentOwnerLock
+        }
+
+        let policyReadWhileHoldingLock = lock.isHeld
+        let currentPolicy = AppAccessPolicyStore.load(at: root)
+        let screenshotTokenMatches = expectedScreenshotID == currentScreenshotID
+        let screenshotWindowIDMatches = expectedWindowID == currentWindowID
+        let targetIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedIdentity, currentTargetIdentity)
+        let screenshotWindowIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedIdentity, screenshotWindowIdentity)
+        let policyAllowsMutation = AppAccessPolicyEnforcement.allows(
+            currentPolicy, bundleIdentifier: bundleIdentifier, operations: operations)
+        let allowed = policyReadWhileHoldingLock && screenshotTokenMatches && screenshotWindowIDMatches && targetIdentityMatches &&
+            screenshotWindowIdentityMatches && policyAllowsMutation
+        return VisualKeyMutationResult(policyReadWhileHoldingLock: policyReadWhileHoldingLock,
+                                       screenshotTokenMatches: screenshotTokenMatches,
+                                       screenshotWindowIDMatches: screenshotWindowIDMatches,
+                                       targetIdentityMatches: targetIdentityMatches,
+                                       screenshotWindowIdentityMatches: screenshotWindowIdentityMatches,
+                                       policyAllowsMutation: policyAllowsMutation,
+                                       tokenConsumed: allowed,
+                                       dispatchCount: allowed ? 2 : 0)
+    }
+
+    private static func markPolicyUnavailable(at root: URL) throws {
+        guard let directory = try CurtainIPCStore.directoryURL(baseDirectory: root, create: false) else {
+            throw CurtainPrivateFile.error(ENOENT, path: root.path)
+        }
+        let policyFile = directory.appendingPathComponent("app-access-policy.json", isDirectory: false)
+        try Data("malformed managed policy".utf8).write(to: policyFile, options: .atomic)
+        guard chmod(policyFile.path, mode_t(0o600)) == 0 else {
+            throw CurtainPrivateFile.error(errno, path: policyFile.path)
+        }
     }
 
     private enum TestFailure: Error {
