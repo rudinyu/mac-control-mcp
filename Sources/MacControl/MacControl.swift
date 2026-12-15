@@ -8066,11 +8066,11 @@ private final class MacControlServer: MCPServer {
               before.processIdentifier != target.processIdentifier else {
             throw ToolFailure("The foreground app is unknown or is the named target, so background mouse routing cannot be confirmed; no event was sent and the screenshot_id remains available. Retry only while another app is known to be in front.", .focusLost)
         }
-        if action == "click" || action == "double_click" || action == "right_click" || action == "drag" {
+        if action == "move" || action == "click" || action == "double_click" || action == "right_click" || action == "drag" {
             _ = try recheckVisualMousePolicy(
                 args, target: target, window: window, entry: authorizationEntry, action: action,
-                actionDescription: action == "right_click" ? "right click" :
-                    (action == "double_click" ? "double click" : (action == "drag" ? "drag" : "click")),
+                actionDescription: action == "move" ? "move" : (action == "right_click" ? "right click" :
+                    (action == "double_click" ? "double click" : (action == "drag" ? "drag" : "click"))),
                 requireKnownBackgroundForeground: action != "click")
         }
         // The UI may change without moving the window. Never reuse these coordinates after any mouse event.
@@ -8258,7 +8258,7 @@ private final class MacControlServer: MCPServer {
         if method == "mouse" {
             guard background else { throw ToolFailure("method=mouse is only available with background:true.") }
             let (visualTarget, window) = try visualInputWindow(args, policyTool: "mac_mouse")
-            let authorizationEntry = action == "click" || action == "double_click" || action == "right_click" || action == "drag"
+            let authorizationEntry = action == "move" || action == "click" || action == "double_click" || action == "right_click" || action == "drag"
                 ? visualMouseAuthorizationEntry(target: visualTarget, window: window) : nil
             return try backgroundVisualMouse(args, action: action, target: visualTarget, window: window,
                                              authorizationEntry: authorizationEntry)
@@ -8266,7 +8266,7 @@ private final class MacControlServer: MCPServer {
         if background {
             let (visualTarget, window) = try backgroundInputWindow(
                 args, requireScreenshotID: false, policyTool: "mac_mouse")
-            let authorizationEntry = action == "click" || action == "double_click" || action == "right_click" || action == "drag"
+            let authorizationEntry = action == "move" || action == "click" || action == "double_click" || action == "right_click" || action == "drag"
                 ? visualMouseAuthorizationEntry(target: visualTarget, window: window) : nil
             do {
                 return try backgroundMouse(args, action: action, target: visualTarget)
