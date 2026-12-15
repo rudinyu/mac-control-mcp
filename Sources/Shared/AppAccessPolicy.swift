@@ -406,7 +406,7 @@ enum AppAccessPolicyEditor {
 }
 
 /// A fail-closed result from resolving the one live application instance expected for a browser.
-/// Browser mutations that need a fresh dispatch-time check use `.identifiedProcess` so a relaunched process
+/// Browser routes that need a fresh dispatch-time check use `.identifiedProcess` so a relaunched process
 /// with the same bundle ID cannot inherit the prior process's grant check.
 enum BrowserProcessIdentityResolution: Equatable {
     case unavailable
@@ -578,8 +578,9 @@ enum AppAccessPolicyEnforcement {
             return false
         case .managed:
             guard let processIdentity else { return false }
-            if (tool == "mac_browser_action" || tool == "mac_browser_navigate" ||
-                tool == "mac_browser_download") &&
+            if (tool == "mac_browser_tabs" || tool == "mac_browser_snapshot" ||
+                tool == "mac_browser_download_status" || tool == "mac_browser_action" ||
+                tool == "mac_browser_navigate" || tool == "mac_browser_download") &&
                 (browserKind == "chrome" || browserKind == "firefox") {
                 guard case .identifiedProcess(let bundleIdentifier, _, _, _, let isRunning) = processIdentity,
                       isRunning, bundleIdentifier == expectedBundleIdentifier else { return false }
@@ -613,8 +614,8 @@ enum AppAccessPolicyEnforcement {
         return try dispatch()
     }
 
-    /// Refreshes the exact live browser identity, then the current policy, immediately before
-    /// dispatching a managed Chrome/Firefox action. Other browser routes keep their existing gate.
+    /// Refreshes the exact live browser identity and current policy immediately before a managed
+    /// Chrome/Firefox bridge dispatch for a route that requires a process-scoped gate.
     static func dispatchBrowserActionWithFreshPolicy<T>(
         browserKind: String,
         initiallyResolvedIdentity: BrowserProcessIdentityResolution,
@@ -662,7 +663,10 @@ enum AppAccessPolicyEnforcement {
             dispatch: dispatch)
     }
 
-    private static func dispatchManagedBrowserRequestWithFreshPolicy<T>(
+    /// Read-only managed Chrome/Firefox observations also refresh the exact process identity and
+    /// policy immediately before Native Messaging dispatch. A request that entered managed mode
+    /// must still have a managed observation grant at dispatch time.
+    static func dispatchBrowserObservationWithFreshPolicy<T>(
         browserKind: String,
         tool: String,
         initiallyResolvedIdentity: BrowserProcessIdentityResolution,
@@ -670,15 +674,39 @@ enum AppAccessPolicyEnforcement {
         loadCurrentPolicy: () -> AppAccessPolicyStoreState,
         dispatch: () throws -> T
     ) rethrows -> T? {
+        guard tool == "mac_browser_tabs" || tool == "mac_browser_snapshot" ||
+                tool == "mac_browser_download_status" else { return nil }
+        return try dispatchManagedBrowserRequestWithFreshPolicy(
+            browserKind: browserKind, tool: tool,
+            initiallyResolvedIdentity: initiallyResolvedIdentity,
+            resolveCurrentIdentity: resolveCurrentIdentity,
+            loadCurrentPolicy: loadCurrentPolicy,
+            requireManagedPolicy: true,
+            dispatch: dispatch)
+    }
+
+    private static func dispatchManagedBrowserRequestWithFreshPolicy<T>(
+        browserKind: String,
+        tool: String,
+        initiallyResolvedIdentity: BrowserProcessIdentityResolution,
+        resolveCurrentIdentity: () -> BrowserProcessIdentityResolution?,
+        loadCurrentPolicy: () -> AppAccessPolicyStoreState,
+        requireManagedPolicy: Bool = false,
+        dispatch: () throws -> T
+    ) rethrows -> T? {
         guard (browserKind == "chrome" || browserKind == "firefox"),
               (tool == "mac_browser_action" || tool == "mac_browser_navigate" ||
-               tool == "mac_browser_download"),
+               tool == "mac_browser_download" || tool == "mac_browser_tabs" ||
+               tool == "mac_browser_snapshot" || tool == "mac_browser_download_status"),
               case .identifiedProcess = initiallyResolvedIdentity else { return nil }
 
         let currentIdentity = resolveCurrentIdentity()
         let currentPolicy = loadCurrentPolicy()
         guard case .identifiedProcess = currentIdentity,
               currentIdentity == initiallyResolvedIdentity else { return nil }
+        if requireManagedPolicy {
+            guard case .managed = currentPolicy else { return nil }
+        }
         return try dispatchBrowserRequestIfAllowed(
             state: currentPolicy, browserKind: browserKind, tool: tool,
             processIdentity: currentIdentity, dispatch: dispatch)
