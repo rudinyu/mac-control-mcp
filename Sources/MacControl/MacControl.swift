@@ -11235,15 +11235,25 @@ private final class MacControlServer: MCPServer {
 
         func recheckCurrentMenuMutationPolicy() throws {
             let currentPolicy = AppAccessPolicyStore.load()
-            if case .legacy = currentPolicy { return }
             func deny() -> ToolFailure {
                 ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
             }
 
             guard let currentRoute = AppAccessPolicyEnforcement.axObservationRoute(
                 tool: "mac_menu_resolve", openSubmenus: openSubmenus,
-                pressTarget: pressTarget),
-                  let currentTarget = try managedAXPolicyTarget(args, state: currentPolicy) else {
+                pressTarget: pressTarget) else {
+                throw deny()
+            }
+            if case .legacy = currentPolicy {
+                guard AppAccessPolicyEnforcement.allowsAXObservationRequestAfterEntry(
+                    entryState: appAccessPolicy, currentState: currentPolicy,
+                    route: currentRoute, target: .unavailable) else {
+                    throw deny()
+                }
+                return
+            }
+
+            guard let currentTarget = try managedAXPolicyTarget(args, state: currentPolicy) else {
                 throw deny()
             }
             let expectedOwnerIdentity = AppAccessPolicyAXProcessIdentity(
@@ -11276,10 +11286,9 @@ private final class MacControlServer: MCPServer {
                                   .timeout, delivered: false)
             }
             let latestPolicy = AppAccessPolicyStore.load()
-            if case .legacy = latestPolicy { return }
-            guard AppAccessPolicyEnforcement.allowsAXObservationRequest(
-                state: latestPolicy, route: currentRoute,
-                target: .identified(currentTarget.identity)) else {
+            guard AppAccessPolicyEnforcement.allowsAXObservationRequestAfterEntry(
+                entryState: appAccessPolicy, currentState: latestPolicy,
+                route: currentRoute, target: .identified(currentTarget.identity)) else {
                 throw deny()
             }
         }
