@@ -139,7 +139,7 @@ class BrowserExtensionTests(unittest.TestCase):
         self.assertIn('try beforeWrite?()', wire)
         self.assertIn('"mac_browser_tabs", "mac_browser_snapshot", "mac_browser_action", "mac_browser_navigate", "mac_browser_download", "mac_browser_download_status"', mac_control)
 
-    def test_managed_chrome_firefox_actions_refresh_identity_and_policy_before_bridge(self):
+    def test_managed_chrome_firefox_mutations_refresh_identity_and_policy_before_bridge(self):
         browser_control = (ROOT / "Sources/MacControl/BrowserControl.swift").read_text(encoding="utf-8")
         policy = (ROOT / "Sources/Shared/AppAccessPolicy.swift").read_text(encoding="utf-8")
         self.assertIn('if name == "mac_browser_action", (browser == "chrome" || browser == "firefox"),', browser_control)
@@ -148,12 +148,17 @@ class BrowserExtensionTests(unittest.TestCase):
         self.assertIn('dispatchBrowserActionWithFreshPolicy(', browser_control)
         self.assertIn('resolveCurrentIdentity: {\n                        currentBrowserProcessIdentity(browserKind: browser,', browser_control)
         self.assertIn('loadCurrentPolicy: { AppAccessPolicyStore.load() }', browser_control)
-        self.assertIn('let needsProcessStartIdentity = name == "mac_browser_action"', browser_control)
+        self.assertIn('else if name == "mac_browser_navigate", (browser == "chrome" || browser == "firefox"),', browser_control)
+        self.assertIn('dispatchBrowserNavigationWithFreshPolicy(', browser_control)
+        self.assertIn('let needsProcessStartIdentity = (name == "mac_browser_action" || name == "mac_browser_navigate")', browser_control)
         self.assertIn('includeProcessStartIdentity: needsProcessStartIdentity', browser_control)
         self.assertIn('currentBrowserProcessIdentity(browserKind: browser,\n                                                      includeProcessStartIdentity: true)', browser_control)
         self.assertIn('processStartTime(application.processIdentifier)', browser_control)
         self.assertIn('processStartSeconds: processStart.tv_sec', browser_control)
         self.assertIn('processStartMicroseconds: Int(processStart.tv_usec)', browser_control)
+        self.assertIn('(tool == "mac_browser_action" || tool == "mac_browser_navigate") &&', policy)
+        self.assertIn('browserKind == "chrome" || browserKind == "firefox"', policy)
+        self.assertIn('case "mac_browser_navigate", "mac_browser_download":\n            return [.backgroundInput]', policy)
         self.assertIn('let currentIdentity = resolveCurrentIdentity()', policy)
         self.assertIn('let currentPolicy = loadCurrentPolicy()', policy)
         self.assertLess(policy.index('let currentIdentity = resolveCurrentIdentity()'),
