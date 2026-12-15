@@ -186,9 +186,21 @@ final class UserHandoffCoordinator: ObservableObject {
 
     private func currentLocalHIDActivitySample() -> LocalHIDActivitySample {
         LocalHIDActivitySample(
-            keyboardAge: Self.minimumHIDEventAge(for: Self.keyboardHIDEventTypes),
+            keyboardAge: LocalHIDActivitySample.minimumKeyboardAge { eventKind in
+                CGEventSource.secondsSinceLastEventType(
+                    .hidSystemState,
+                    eventType: Self.eventType(for: eventKind)
+                )
+            },
             mouseAge: Self.minimumHIDEventAge(for: Self.mouseHIDEventTypes)
         )
+    }
+
+    private static func eventType(for eventKind: LocalHIDKeyboardEventKind) -> CGEventType {
+        switch eventKind {
+        case .keyDown: .keyDown
+        case .flagsChanged: .flagsChanged
+        }
     }
 
     private static func minimumHIDEventAge(for eventTypes: [CGEventType]) -> TimeInterval {
@@ -201,7 +213,6 @@ final class UserHandoffCoordinator: ObservableObject {
         return ages.min() ?? .nan
     }
 
-    private static let keyboardHIDEventTypes: [CGEventType] = [.keyDown]
     private static let mouseHIDEventTypes: [CGEventType] = [
         .leftMouseDown, .rightMouseDown, .otherMouseDown, .mouseMoved,
         .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .scrollWheel,

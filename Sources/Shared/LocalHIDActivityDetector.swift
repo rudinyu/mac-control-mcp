@@ -1,8 +1,19 @@
 import Foundation
 
+enum LocalHIDKeyboardEventKind: CaseIterable, Equatable {
+    case keyDown
+    case flagsChanged
+}
+
 struct LocalHIDActivitySample: Equatable {
     let keyboardAge: TimeInterval
     let mouseAge: TimeInterval
+
+    static func minimumKeyboardAge(reading ageFor: (LocalHIDKeyboardEventKind) -> TimeInterval) -> TimeInterval {
+        let ages = LocalHIDKeyboardEventKind.allCases.map(ageFor)
+        guard ages.allSatisfy({ ($0.isFinite && $0 >= 0) || $0 == .infinity }) else { return .nan }
+        return ages.min() ?? .nan
+    }
 }
 
 enum LocalHIDActivityDetection: Equatable {
