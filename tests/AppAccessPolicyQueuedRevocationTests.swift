@@ -207,6 +207,26 @@ private enum AppAccessPolicyQueuedRevocationTests {
         var outcomeUnknownAfterPartialInput: Bool { refusedBeforePair != nil && completedPairs > 0 }
     }
 
+    private struct SkyLightMouseMutationResult {
+        let policyReadWhileHoldingLock: Bool
+        let exactRouteMatches: Bool
+        let screenshotTokenMatches: Bool
+        let screenshotWindowIDMatches: Bool
+        let targetIdentityMatches: Bool
+        let screenshotWindowIdentityMatches: Bool
+        let foregroundIdentityMatches: Bool
+        let foregroundIsKnownOtherApp: Bool
+        let policyAllowsMutation: Bool
+        let authorizationAllowed: Bool
+        let tokenConsumptionCount: Int
+        let leftMouseDownEvents: Int
+        let leftMouseUpEvents: Int
+        let clickStates: [Int]
+
+        var tokenPreserved: Bool { tokenConsumptionCount == 0 }
+        var dispatchCount: Int { leftMouseDownEvents + leftMouseUpEvents }
+    }
+
     static func main() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("mac-control-policy-queue-\(UUID().uuidString)", isDirectory: true)
@@ -1125,6 +1145,195 @@ private enum AppAccessPolicyQueuedRevocationTests {
                 allowedVisualMouseDoubleClick.leftMouseDownEvents == 2 &&
                 allowedVisualMouseDoubleClick.leftMouseUpEvents == 2 &&
                 allowedVisualMouseDoubleClick.dispatchCount == 5)
+
+        let skyLightMouseScreenshotID = "synthetic-skylight-mouse-capture"
+        let skyLightMouseWindowID = 202
+        let skyLightMouseForegroundIdentity = AppAccessPolicyAXProcessIdentity(
+            pid: 813, processStartSeconds: 410, processStartMicroseconds: 19,
+            bundleIdentifier: controlBundleID)
+        let changedSkyLightMouseForegroundIdentity = AppAccessPolicyAXProcessIdentity(
+            pid: 813, processStartSeconds: 411, processStartMicroseconds: 19,
+            bundleIdentifier: controlBundleID)
+
+        func checkSkyLightMouseRefusal(_ name: String, _ result: SkyLightMouseMutationResult,
+                                       reasonFailed: Bool) {
+            check(name, reasonFailed && !result.authorizationAllowed && result.tokenPreserved &&
+                    result.dispatchCount == 0 && result.leftMouseDownEvents == 0 &&
+                    result.leftMouseUpEvents == 0 && result.clickStates.isEmpty)
+        }
+
+        for action in ["click", "double_click"] {
+            guard let skyLightMouseOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                tool: "mac_mouse", background: true, consumesScreenshotBaseline: true, action: action) else {
+                throw TestFailure.missingNativeInputPolicyMapping
+            }
+            check("background screenshot-bound SkyLight mouse \(action) maps exactly to observation plus backgroundInput",
+                  skyLightMouseOperations == [.observation, .backgroundInput])
+
+            try AppAccessPolicyStore.save(initialPolicy, at: root)
+            let revokedSkyLightMouse = try runSkyLightMouseMutation(
+                action: action, bundleIdentifier: targetBundleID, operations: skyLightMouseOperations,
+                expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+                screenshotWindowIdentity: axRefIdentity,
+                expectedScreenshotID: skyLightMouseScreenshotID,
+                currentScreenshotID: skyLightMouseScreenshotID,
+                expectedWindowID: skyLightMouseWindowID, currentWindowID: skyLightMouseWindowID,
+                expectedForegroundIdentity: skyLightMouseForegroundIdentity,
+                currentForegroundIdentity: skyLightMouseForegroundIdentity, at: root)
+            check("entry SkyLight mouse \(action) grant permits the exact synthetic target route",
+                  revokedSkyLightMouse.exactRouteMatches && revokedSkyLightMouse.targetIdentityMatches &&
+                    revokedSkyLightMouse.screenshotWindowIdentityMatches &&
+                    revokedSkyLightMouse.foregroundIdentityMatches &&
+                    revokedSkyLightMouse.policyAllowsMutation)
+
+            try AppAccessPolicyStore.save(revokedPolicy, at: root)
+            let revoked = try runSkyLightMouseMutation(
+                action: action, bundleIdentifier: targetBundleID, operations: skyLightMouseOperations,
+                expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+                screenshotWindowIdentity: axRefIdentity,
+                expectedScreenshotID: skyLightMouseScreenshotID,
+                currentScreenshotID: skyLightMouseScreenshotID,
+                expectedWindowID: skyLightMouseWindowID, currentWindowID: skyLightMouseWindowID,
+                expectedForegroundIdentity: skyLightMouseForegroundIdentity,
+                currentForegroundIdentity: skyLightMouseForegroundIdentity, at: root)
+            checkSkyLightMouseRefusal("revoked SkyLight mouse \(action) grant preserves its token and sends zero events",
+                                      revoked, reasonFailed: !revoked.policyAllowsMutation)
+
+            try AppAccessPolicyStore.save(initialPolicy, at: root)
+            let replacedToken = try runSkyLightMouseMutation(
+                action: action, bundleIdentifier: targetBundleID, operations: skyLightMouseOperations,
+                expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+                screenshotWindowIdentity: axRefIdentity,
+                expectedScreenshotID: skyLightMouseScreenshotID,
+                currentScreenshotID: "replacement-skylight-mouse-capture",
+                expectedWindowID: skyLightMouseWindowID, currentWindowID: skyLightMouseWindowID,
+                expectedForegroundIdentity: skyLightMouseForegroundIdentity,
+                currentForegroundIdentity: skyLightMouseForegroundIdentity, at: root)
+            checkSkyLightMouseRefusal("SkyLight mouse \(action) token mismatch preserves its token and sends zero events",
+                                      replacedToken, reasonFailed: !replacedToken.screenshotTokenMatches)
+
+            let changedWindow = try runSkyLightMouseMutation(
+                action: action, bundleIdentifier: targetBundleID, operations: skyLightMouseOperations,
+                expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+                screenshotWindowIdentity: axRefIdentity,
+                expectedScreenshotID: skyLightMouseScreenshotID,
+                currentScreenshotID: skyLightMouseScreenshotID,
+                expectedWindowID: skyLightMouseWindowID, currentWindowID: skyLightMouseWindowID + 1,
+                expectedForegroundIdentity: skyLightMouseForegroundIdentity,
+                currentForegroundIdentity: skyLightMouseForegroundIdentity, at: root)
+            checkSkyLightMouseRefusal("SkyLight mouse \(action) window mismatch preserves its token and sends zero events",
+                                      changedWindow, reasonFailed: !changedWindow.screenshotWindowIDMatches)
+
+            let changedTarget = AppAccessPolicyAXProcessIdentity(
+                pid: axRefIdentity.pid + 1, processStartSeconds: axRefIdentity.processStartSeconds,
+                processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+                bundleIdentifier: targetBundleID)
+            let mismatchedTarget = try runSkyLightMouseMutation(
+                action: action, bundleIdentifier: targetBundleID, operations: skyLightMouseOperations,
+                expectedTargetIdentity: axRefIdentity, currentTargetIdentity: changedTarget,
+                screenshotWindowIdentity: axRefIdentity,
+                expectedScreenshotID: skyLightMouseScreenshotID,
+                currentScreenshotID: skyLightMouseScreenshotID,
+                expectedWindowID: skyLightMouseWindowID, currentWindowID: skyLightMouseWindowID,
+                expectedForegroundIdentity: skyLightMouseForegroundIdentity,
+                currentForegroundIdentity: skyLightMouseForegroundIdentity, at: root)
+            checkSkyLightMouseRefusal("SkyLight mouse \(action) target process mismatch preserves its token and sends zero events",
+                                      mismatchedTarget, reasonFailed: !mismatchedTarget.targetIdentityMatches)
+
+            let reusedWindowPID = AppAccessPolicyAXProcessIdentity(
+                pid: axRefIdentity.pid,
+                processStartSeconds: axRefIdentity.processStartSeconds + 1,
+                processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+                bundleIdentifier: targetBundleID)
+            let mismatchedScreenshotWindow = try runSkyLightMouseMutation(
+                action: action, bundleIdentifier: targetBundleID, operations: skyLightMouseOperations,
+                expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+                screenshotWindowIdentity: reusedWindowPID,
+                expectedScreenshotID: skyLightMouseScreenshotID,
+                currentScreenshotID: skyLightMouseScreenshotID,
+                expectedWindowID: skyLightMouseWindowID, currentWindowID: skyLightMouseWindowID,
+                expectedForegroundIdentity: skyLightMouseForegroundIdentity,
+                currentForegroundIdentity: skyLightMouseForegroundIdentity, at: root)
+            checkSkyLightMouseRefusal("SkyLight mouse \(action) screenshot-window identity mismatch preserves its token and sends zero events",
+                                      mismatchedScreenshotWindow,
+                                      reasonFailed: !mismatchedScreenshotWindow.screenshotWindowIdentityMatches)
+
+            let unknownForeground = try runSkyLightMouseMutation(
+                action: action, bundleIdentifier: targetBundleID, operations: skyLightMouseOperations,
+                expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+                screenshotWindowIdentity: axRefIdentity,
+                expectedScreenshotID: skyLightMouseScreenshotID,
+                currentScreenshotID: skyLightMouseScreenshotID,
+                expectedWindowID: skyLightMouseWindowID, currentWindowID: skyLightMouseWindowID,
+                expectedForegroundIdentity: skyLightMouseForegroundIdentity,
+                currentForegroundIdentity: nil, at: root)
+            checkSkyLightMouseRefusal("SkyLight mouse \(action) with unknown foreground preserves its token and sends zero events",
+                                      unknownForeground,
+                                      reasonFailed: !unknownForeground.foregroundIsKnownOtherApp)
+
+            let targetForeground = try runSkyLightMouseMutation(
+                action: action, bundleIdentifier: targetBundleID, operations: skyLightMouseOperations,
+                expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+                screenshotWindowIdentity: axRefIdentity,
+                expectedScreenshotID: skyLightMouseScreenshotID,
+                currentScreenshotID: skyLightMouseScreenshotID,
+                expectedWindowID: skyLightMouseWindowID, currentWindowID: skyLightMouseWindowID,
+                expectedForegroundIdentity: skyLightMouseForegroundIdentity,
+                currentForegroundIdentity: axRefIdentity, at: root)
+            checkSkyLightMouseRefusal("SkyLight mouse \(action) with target foreground preserves its token and sends zero events",
+                                      targetForeground,
+                                      reasonFailed: !targetForeground.foregroundIsKnownOtherApp)
+
+            let changedForeground = try runSkyLightMouseMutation(
+                action: action, bundleIdentifier: targetBundleID, operations: skyLightMouseOperations,
+                expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+                screenshotWindowIdentity: axRefIdentity,
+                expectedScreenshotID: skyLightMouseScreenshotID,
+                currentScreenshotID: skyLightMouseScreenshotID,
+                expectedWindowID: skyLightMouseWindowID, currentWindowID: skyLightMouseWindowID,
+                expectedForegroundIdentity: skyLightMouseForegroundIdentity,
+                currentForegroundIdentity: changedSkyLightMouseForegroundIdentity, at: root)
+            checkSkyLightMouseRefusal("SkyLight mouse \(action) with changed foreground identity preserves its token and sends zero events",
+                                      changedForeground,
+                                      reasonFailed: !changedForeground.foregroundIdentityMatches)
+
+            try markPolicyUnavailable(at: root)
+            let unavailable = try runSkyLightMouseMutation(
+                action: action, bundleIdentifier: targetBundleID, operations: skyLightMouseOperations,
+                expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+                screenshotWindowIdentity: axRefIdentity,
+                expectedScreenshotID: skyLightMouseScreenshotID,
+                currentScreenshotID: skyLightMouseScreenshotID,
+                expectedWindowID: skyLightMouseWindowID, currentWindowID: skyLightMouseWindowID,
+                expectedForegroundIdentity: skyLightMouseForegroundIdentity,
+                currentForegroundIdentity: skyLightMouseForegroundIdentity, at: root)
+            checkSkyLightMouseRefusal("unavailable SkyLight mouse \(action) policy preserves its token and sends zero events",
+                                      unavailable, reasonFailed: !unavailable.policyAllowsMutation)
+
+            try AppAccessPolicyStore.save(initialPolicy, at: root)
+            let authorized = try runSkyLightMouseMutation(
+                action: action, bundleIdentifier: targetBundleID, operations: skyLightMouseOperations,
+                expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+                screenshotWindowIdentity: axRefIdentity,
+                expectedScreenshotID: skyLightMouseScreenshotID,
+                currentScreenshotID: skyLightMouseScreenshotID,
+                expectedWindowID: skyLightMouseWindowID, currentWindowID: skyLightMouseWindowID,
+                expectedForegroundIdentity: skyLightMouseForegroundIdentity,
+                currentForegroundIdentity: skyLightMouseForegroundIdentity, at: root)
+            let expectedPairCount = action == "click" ? 1 : 2
+            let expectedClickStates = action == "click" ? [1] : [1, 2]
+            check("authorized SkyLight mouse \(action) uses the exact route, consumes one token, and sends \(expectedPairCount) complete pair(s)",
+                  authorized.policyReadWhileHoldingLock && authorized.exactRouteMatches &&
+                    authorized.screenshotTokenMatches && authorized.screenshotWindowIDMatches &&
+                    authorized.targetIdentityMatches && authorized.screenshotWindowIdentityMatches &&
+                    authorized.foregroundIdentityMatches && authorized.foregroundIsKnownOtherApp &&
+                    authorized.policyAllowsMutation && authorized.authorizationAllowed &&
+                    authorized.tokenConsumptionCount == 1 &&
+                    authorized.leftMouseDownEvents == expectedPairCount &&
+                    authorized.leftMouseUpEvents == expectedPairCount &&
+                    authorized.clickStates == expectedClickStates &&
+                    authorized.dispatchCount == expectedPairCount * 2)
+        }
 
         guard let visualMouseDragOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
             tool: "mac_mouse", background: true, consumesScreenshotBaseline: true, action: "drag") else {
@@ -2588,6 +2797,75 @@ private enum AppAccessPolicyQueuedRevocationTests {
             try afterCompletingPair(completedPairs)
         }
         return result(refusedBeforePair: nil)
+    }
+
+    private static func runSkyLightMouseMutation(
+        action: String, bundleIdentifier: String, operations: [AppAccessPolicyOperation],
+        expectedTargetIdentity: AppAccessPolicyAXProcessIdentity,
+        currentTargetIdentity: AppAccessPolicyAXProcessIdentity,
+        screenshotWindowIdentity: AppAccessPolicyAXProcessIdentity,
+        expectedScreenshotID: String, currentScreenshotID: String,
+        expectedWindowID: Int, currentWindowID: Int,
+        expectedForegroundIdentity: AppAccessPolicyAXProcessIdentity,
+        currentForegroundIdentity: AppAccessPolicyAXProcessIdentity?, at root: URL
+    ) throws -> SkyLightMouseMutationResult {
+        guard action == "click" || action == "double_click" else {
+            throw TestFailure.noEventGroups
+        }
+        let lock = SharedLock("app-access-skylight-mouse-\(UUID().uuidString)")
+        let cancellation = Cancellation()
+        defer { lock.unlock() }
+        guard try lock.lock(timeout: 1, cancellation: cancellation) else {
+            throw TestFailure.couldNotAcquireCurrentOwnerLock
+        }
+
+        let policyReadWhileHoldingLock = lock.isHeld
+        let currentPolicy = AppAccessPolicyStore.load(at: root)
+        let mappedOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+            tool: "mac_mouse", background: true, consumesScreenshotBaseline: true, action: action)
+        let exactRouteMatches = mappedOperations == [.observation, .backgroundInput] &&
+            operations == [.observation, .backgroundInput] && mappedOperations == operations
+        let screenshotTokenMatches = expectedScreenshotID == currentScreenshotID
+        let screenshotWindowIDMatches = expectedWindowID == currentWindowID
+        let targetIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedTargetIdentity, currentTargetIdentity)
+        let screenshotWindowIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedTargetIdentity, screenshotWindowIdentity)
+        let foregroundIsKnownOtherApp = currentForegroundIdentity.map { identity in
+            identity.pid > 0 && identity.pid != expectedTargetIdentity.pid &&
+                identity.bundleIdentifier.map(AppAccessPolicy.isValidBundleIdentifier) == true
+        } ?? false
+        let foregroundIdentityMatches: Bool
+        if let currentForegroundIdentity {
+            foregroundIdentityMatches = expectedForegroundIdentity.pid != expectedTargetIdentity.pid &&
+                AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+                    expectedForegroundIdentity, currentForegroundIdentity)
+        } else {
+            foregroundIdentityMatches = false
+        }
+        let policyAllowsMutation = AppAccessPolicyEnforcement.allows(
+            currentPolicy, bundleIdentifier: bundleIdentifier, operations: operations)
+        let authorizationAllowed = policyReadWhileHoldingLock && exactRouteMatches &&
+            screenshotTokenMatches && screenshotWindowIDMatches && targetIdentityMatches &&
+            screenshotWindowIdentityMatches && foregroundIdentityMatches && foregroundIsKnownOtherApp &&
+            policyAllowsMutation
+        let pairCount = action == "click" ? 1 : 2
+        let clickStates = authorizationAllowed ? Array(1...pairCount) : []
+        return SkyLightMouseMutationResult(
+            policyReadWhileHoldingLock: policyReadWhileHoldingLock,
+            exactRouteMatches: exactRouteMatches,
+            screenshotTokenMatches: screenshotTokenMatches,
+            screenshotWindowIDMatches: screenshotWindowIDMatches,
+            targetIdentityMatches: targetIdentityMatches,
+            screenshotWindowIdentityMatches: screenshotWindowIdentityMatches,
+            foregroundIdentityMatches: foregroundIdentityMatches,
+            foregroundIsKnownOtherApp: foregroundIsKnownOtherApp,
+            policyAllowsMutation: policyAllowsMutation,
+            authorizationAllowed: authorizationAllowed,
+            tokenConsumptionCount: authorizationAllowed ? 1 : 0,
+            leftMouseDownEvents: authorizationAllowed ? pairCount : 0,
+            leftMouseUpEvents: authorizationAllowed ? pairCount : 0,
+            clickStates: clickStates)
     }
 
     private static func markPolicyUnavailable(at root: URL) throws {

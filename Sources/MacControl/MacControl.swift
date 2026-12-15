@@ -8104,6 +8104,8 @@ private final class MacControlServer: MCPServer {
         }
         let (checkedTarget, checkedWindow, capture, foregroundBefore, _, _, _) =
             try skyLightInputTarget(args, requireKeyboardRoute: false, policyTool: "mac_mouse")
+        let expectedTargetIdentity = appAccessPolicyIdentity(target)?.identity
+        let expectedForegroundIdentity = appAccessPolicyIdentity(foregroundBefore)?.identity
         guard checkedTarget.processIdentifier == target.processIdentifier,
               checkedWindow.windowID == window.windowID,
               case .window = capture.coordinates else {
@@ -8147,8 +8149,18 @@ private final class MacControlServer: MCPServer {
         do {
             try cancellation.check()
             let targetFocus = try spi.makeTargetFocus(pid: target.processIdentifier, windowID: window.windowID)
+            let managedAuthorization = try recheckSkyLightMousePolicy(
+                args, action: action, target: target, window: window, capture: capture,
+                expectedTargetIdentity: expectedTargetIdentity,
+                expectedForegroundIdentity: expectedForegroundIdentity)
+            if managedAuthorization {
+                guard consumeVisualScreenshot(args) else {
+                    throw ToolFailure("The exact screenshot authorization changed before the SkyLight click; capture the target window again.", .staleScreenshot)
+                }
+            } else {
+                consumeVisualScreenshot(args)
+            }
             focus = targetFocus
-            consumeVisualScreenshot(args)
             try spi.beginTargetFocus(targetFocus)
             _ = try validateSkyLightInputContext(target, window: window, capture: capture)
             for pair in pairs {
@@ -8195,6 +8207,104 @@ private final class MacControlServer: MCPServer {
                 "window": window.windowRef.map { $0 as Any } ?? NSNull()]
             .merging(foreground.fields) { $1 }
             .merging(["message": "Posted a left-click sequence to the captured window of \(target.localizedName ?? window.appName) through the per-PID SkyLight path. The hardware cursor was not moved. Posting does not confirm receipt or handling; inspect the app before another effect."]) { $1 }
+    }
+
+    /// Rechecks a managed screenshot-bound SkyLight mouse route immediately before consuming its token.
+    /// Legacy keeps the established token and focus sequence; after authorization the complete click
+    /// sequence remains indivisible and follows the existing SkyLight focus restoration path.
+    private func recheckSkyLightMousePolicy(
+        _ args: [String: Any], action: String, target: NSRunningApplication,
+        window: ScreenshotWindowTarget, capture: CaptureSize,
+        expectedTargetIdentity: AppAccessPolicyAXProcessIdentity?,
+        expectedForegroundIdentity: AppAccessPolicyAXProcessIdentity?
+    ) throws -> Bool {
+        let policyState = AppAccessPolicyStore.load()
+        if case .legacy = policyState { return false }
+
+        func deny() -> ToolFailure {
+            ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+        }
+        func staleScreenshot() -> ToolFailure {
+            ToolFailure("The exact screenshot authorization changed before the SkyLight click; capture the target window again.",
+                        .staleScreenshot)
+        }
+
+        guard let screenshotID = args["screenshot_id"] as? String,
+              screenshotID == capture.screenshotID,
+              let currentCapture = lastCapture,
+              currentCapture.screenshotID == capture.screenshotID,
+              currentCapture.focusedPID == capture.focusedPID,
+              currentCapture.focusedProcessStart?.tv_sec == capture.focusedProcessStart?.tv_sec,
+              currentCapture.focusedProcessStart?.tv_usec == capture.focusedProcessStart?.tv_usec,
+              case .window(let capturedWindow, _) = capture.coordinates,
+              case .window(let currentCapturedWindow, _) = currentCapture.coordinates,
+              capturedWindow.pid == window.pid,
+              capturedWindow.processStart.tv_sec == window.processStart.tv_sec,
+              capturedWindow.processStart.tv_usec == window.processStart.tv_usec,
+              capturedWindow.windowID == window.windowID,
+              screenshotFramesMatch(capturedWindow.frame, window.frame),
+              currentCapturedWindow.pid == capturedWindow.pid,
+              currentCapturedWindow.processStart.tv_sec == capturedWindow.processStart.tv_sec,
+              currentCapturedWindow.processStart.tv_usec == capturedWindow.processStart.tv_usec,
+              currentCapturedWindow.windowID == capturedWindow.windowID,
+              screenshotFramesMatch(currentCapturedWindow.frame, capturedWindow.frame),
+              let expectedTargetIdentity,
+              expectedTargetIdentity.pid == Int32(target.processIdentifier),
+              expectedTargetIdentity.pid == Int32(window.pid),
+              expectedTargetIdentity.processStartSeconds == Int64(window.processStart.tv_sec),
+              expectedTargetIdentity.processStartMicroseconds == window.processStart.tv_usec,
+              let capturedForegroundPID = capture.focusedPID,
+              let capturedForegroundStart = capture.focusedProcessStart,
+              let expectedForegroundIdentity,
+              expectedForegroundIdentity.pid == capturedForegroundPID,
+              expectedForegroundIdentity.processStartSeconds == Int64(capturedForegroundStart.tv_sec),
+              expectedForegroundIdentity.processStartMicroseconds == capturedForegroundStart.tv_usec,
+              expectedForegroundIdentity.pid != expectedTargetIdentity.pid,
+              let operations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                tool: "mac_mouse", background: true, consumesScreenshotBaseline: true, action: action),
+              operations == [.observation, .backgroundInput],
+              let currentTarget = try nativeInputTarget(
+                args, tool: "mac_mouse", background: true, consumesScreenshotBaseline: true,
+                policyState: policyState, capturedWindow: window),
+              currentTarget.processIdentifier == target.processIdentifier,
+              appAccessPolicyIdentity(currentTarget)?.identity == expectedTargetIdentity,
+              appAccessPolicyIdentity(target)?.identity == expectedTargetIdentity else {
+            throw staleScreenshot()
+        }
+
+        let screenshotWindowIdentity = AppAccessPolicyAXProcessIdentity(
+            pid: Int32(capturedWindow.pid),
+            processStartSeconds: Int64(capturedWindow.processStart.tv_sec),
+            processStartMicroseconds: capturedWindow.processStart.tv_usec,
+            bundleIdentifier: expectedTargetIdentity.bundleIdentifier)
+        let currentScreenshotWindowIdentity = AppAccessPolicyAXProcessIdentity(
+            pid: Int32(currentCapturedWindow.pid),
+            processStartSeconds: Int64(currentCapturedWindow.processStart.tv_sec),
+            processStartMicroseconds: currentCapturedWindow.processStart.tv_usec,
+            bundleIdentifier: expectedTargetIdentity.bundleIdentifier)
+        guard AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+                expectedTargetIdentity, screenshotWindowIdentity),
+              AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+                expectedTargetIdentity, currentScreenshotWindowIdentity) else {
+            throw staleScreenshot()
+        }
+
+        let latestPolicy = AppAccessPolicyStore.load()
+        if case .legacy = latestPolicy { return false }
+        guard AppAccessPolicyEnforcement.allows(
+            latestPolicy, bundleIdentifier: expectedTargetIdentity.bundleIdentifier,
+            operations: operations) else {
+            throw deny()
+        }
+
+        guard let foreground = frontmostFromWorkspace(), !foreground.isTerminated,
+              foreground.processIdentifier != target.processIdentifier,
+              let foregroundIdentity = appAccessPolicyIdentity(foreground)?.identity,
+              foregroundIdentity == expectedForegroundIdentity else {
+            throw ToolFailure("The foreground app is unknown or changed from the screenshot baseline, so the SkyLight click is refused; the screenshot_id remains available.", .focusLost)
+        }
+        try cancellation.check()
+        return true
     }
 
     private func skyLightImagePoint(_ args: [String: Any], capture: CaptureSize) throws -> CGPoint {
