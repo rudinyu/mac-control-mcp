@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import ApplicationServices
 
 /// Owns the menu-bar handoff. A pause is acknowledged only after the app obtains the same
 /// cross-process input lock as every helper, proving earlier input has drained.
@@ -15,6 +16,8 @@ final class UserHandoffCoordinator: ObservableObject {
 
     private var hasStarted = false
     private var acknowledgedPauseLock: SharedLock?
+    private var localHIDActivityDetector = LocalHIDActivityDetector()
+    private var localHIDActivityTimer: Timer?
 
     var shouldPreventTermination: Bool {
         UserHandoffInputGate.blocksTermination(isPaused: isPaused, isChanging: isChanging)
@@ -25,10 +28,17 @@ final class UserHandoffCoordinator: ObservableObject {
     func start() {
         guard !hasStarted else { return }
         hasStarted = true
+        let baselineAvailable = establishLocalHIDActivityBaseline()
         do {
             let state = try UserHandoffStateStore.read()
             isPaused = state.isPaused
-            if state.isPaused { change(to: true) }
+            if !baselineAvailable {
+                change(to: true, issueAfterSuccess: localHIDMonitoringUnavailableMessage)
+            } else if state.isPaused {
+                change(to: true)
+            } else {
+                startLocalHIDActivityTimer()
+            }
         } catch {
             // An unreadable state must not be represented as permission to let agents continue.
             isPaused = true
@@ -49,10 +59,15 @@ final class UserHandoffCoordinator: ObservableObject {
 
     func returnControl() {
         guard isPaused, !isChanging else { return }
+        guard establishLocalHIDActivityBaseline() else {
+            problem = localHIDMonitoringUnavailableMessage
+            return
+        }
+        startLocalHIDActivityTimer()
         change(to: false)
     }
 
-    private func change(to requestedPause: Bool) {
+    private func change(to requestedPause: Bool, issueAfterSuccess: String? = nil) {
         guard !isChanging else { return }
         isChanging = true
         isReturningControl = !requestedPause
@@ -122,7 +137,7 @@ final class UserHandoffCoordinator: ObservableObject {
                 self.isChanging = false
                 self.isReturningControl = false
                 self.isAcknowledged = acknowledged
-                self.problem = issue
+                self.problem = issue ?? issueAfterSuccess
                 if let completedState {
                     self.isPaused = completedState.isPaused
                     self.acknowledgedPauseLock = completedState.isPaused ? completedPauseLock : nil
@@ -137,6 +152,63 @@ final class UserHandoffCoordinator: ObservableObject {
                 }
             }
         }
+    }
+
+    private func establishLocalHIDActivityBaseline() -> Bool {
+        localHIDActivityDetector.start(
+            sample: currentLocalHIDActivitySample(),
+            at: ProcessInfo.processInfo.systemUptime
+        )
+    }
+
+    private func startLocalHIDActivityTimer() {
+        guard localHIDActivityTimer == nil else { return }
+        localHIDActivityTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.watchForLocalHIDActivity() }
+        }
+    }
+
+    private func watchForLocalHIDActivity() {
+        guard !isPaused, !isChanging else { return }
+        let result = localHIDActivityDetector.observe(
+            sample: currentLocalHIDActivitySample(),
+            at: ProcessInfo.processInfo.systemUptime
+        )
+        switch result {
+        case .noActivity:
+            return
+        case .keyboardActivity, .mouseActivity:
+            change(to: true)
+        case .unavailable:
+            change(to: true, issueAfterSuccess: localHIDMonitoringUnavailableMessage)
+        }
+    }
+
+    private func currentLocalHIDActivitySample() -> LocalHIDActivitySample {
+        LocalHIDActivitySample(
+            keyboardAge: Self.minimumHIDEventAge(for: Self.keyboardHIDEventTypes),
+            mouseAge: Self.minimumHIDEventAge(for: Self.mouseHIDEventTypes)
+        )
+    }
+
+    private static func minimumHIDEventAge(for eventTypes: [CGEventType]) -> TimeInterval {
+        let ages = eventTypes.map {
+            CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0)
+        }
+        guard !ages.isEmpty,
+              ages.allSatisfy({ ($0.isFinite && $0 >= 0) || $0 == .infinity })
+        else { return .nan }
+        return ages.min() ?? .nan
+    }
+
+    private static let keyboardHIDEventTypes: [CGEventType] = [.keyDown]
+    private static let mouseHIDEventTypes: [CGEventType] = [
+        .leftMouseDown, .rightMouseDown, .otherMouseDown, .mouseMoved,
+        .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .scrollWheel,
+    ]
+
+    private var localHIDMonitoringUnavailableMessage: String {
+        String(localized: "MacControl could not monitor local keyboard and mouse activity. Agent input is blocked until you return control.")
     }
 }
 
