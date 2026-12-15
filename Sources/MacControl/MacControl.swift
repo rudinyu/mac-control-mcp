@@ -8966,12 +8966,14 @@ private final class MacControlServer: MCPServer {
         return true
     }
 
-    private func consumeVisualScreenshot(_ args: [String: Any]) {
+    @discardableResult
+    private func consumeVisualScreenshot(_ args: [String: Any]) -> Bool {
         guard let screenshotID = args["screenshot_id"] as? String,
-              let capture = lastCapture, capture.screenshotID == screenshotID else { return }
+              let capture = lastCapture, capture.screenshotID == screenshotID else { return false }
         // A visual screenshot authorizes one input attempt. Consume it before temporary focus or the first
         // posted event so a partial focus/error path cannot reuse the same visual baseline.
         lastCapture = nil
+        return true
     }
 
     private func visualRecoverySteps(_ appName: String) -> [String] {
@@ -9637,8 +9639,10 @@ private final class MacControlServer: MCPServer {
     private func visualKey(_ keyName: String, code: CGKeyCode, modifiers: [String], flags: CGEventFlags,
                            args: [String: Any],
                            expectedRoute: VisualKeyboardExpectation? = nil) throws -> [String: Any] {
+        let expectedScreenshotID = args["screenshot_id"] as? String
         let (target, window, foregroundBefore, initialResponder) = try visualBackgroundTarget(
             args, policyTool: "mac_key", expectedRoute: expectedRoute)
+        let expectedTargetIdentity = appAccessPolicyIdentity(target)?.identity
         guard let characters = visualKeyCharacters(keyName, code: code, flags: flags) else {
             throw visualKeyboardFailure("Could not translate the key for the current keyboard layout; no key was sent.", .unsupported, appName: target.localizedName ?? window.appName)
         }
@@ -9661,8 +9665,22 @@ private final class MacControlServer: MCPServer {
         }
         let keys = (modifiers + [keyName]).joined(separator: "+")
         let name = target.localizedName ?? window.appName
+        var screenshotConsumedBeforeKeyDown = false
+        if expectedRoute == nil {
+            guard let expectedScreenshotID else {
+                throw visualKeyboardFailure("The visual screenshot ID is missing; no key was sent.", .staleScreenshot, appName: name)
+            }
+            if try recheckVisualKeyPolicy(args, target: target, window: window,
+                                          expectedScreenshotID: expectedScreenshotID,
+                                          expectedIdentity: expectedTargetIdentity) {
+                guard consumeVisualScreenshot(args) else {
+                    throw visualKeyboardFailure("The screenshot authorization changed before the key was sent; capture the target window again.", .staleScreenshot, appName: name)
+                }
+                screenshotConsumedBeforeKeyDown = true
+            }
+        }
         down.event.postToPid(target.processIdentifier)
-        consumeVisualScreenshot(args)
+        if !screenshotConsumedBeforeKeyDown { consumeVisualScreenshot(args) }
         usleep(backgroundKeyMicroseconds)
         up.event.postToPid(target.processIdentifier)
         usleep(backgroundSettleMicroseconds)
@@ -9767,6 +9785,66 @@ private final class MacControlServer: MCPServer {
             throw deny()
         }
         try cancellation.check()
+    }
+
+    /// Rechecks the exact visual screenshot and its observation/backgroundInput grants before a
+    /// visual key attempt. A managed refusal leaves the one-use screenshot token available because
+    /// no key event has started; successful authorization consumes it immediately before key-down.
+    private func recheckVisualKeyPolicy(_ args: [String: Any],
+                                        target: NSRunningApplication,
+                                        window: ScreenshotWindowTarget,
+                                        expectedScreenshotID: String,
+                                        expectedIdentity: AppAccessPolicyAXProcessIdentity?) throws -> Bool {
+        let policyState = AppAccessPolicyStore.load()
+        if case .legacy = policyState { return false }
+
+        func deny() -> ToolFailure {
+            ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+        }
+        func staleScreenshot() -> ToolFailure {
+            visualKeyboardFailure("The exact screenshot authorization changed before the key was sent; capture the target window again.",
+                                  .staleScreenshot, appName: target.localizedName ?? window.appName)
+        }
+
+        guard let screenshotID = args["screenshot_id"] as? String,
+              screenshotID == expectedScreenshotID,
+              let capture = lastCapture,
+              capture.screenshotID == expectedScreenshotID,
+              case .window(let capturedWindow, _) = capture.coordinates,
+              capturedWindow.pid == window.pid,
+              capturedWindow.windowID == window.windowID,
+              capturedWindow.processStart.tv_sec == window.processStart.tv_sec,
+              capturedWindow.processStart.tv_usec == window.processStart.tv_usec else {
+            throw staleScreenshot()
+        }
+
+        guard let expectedIdentity,
+              expectedIdentity.pid == Int32(window.pid),
+              expectedIdentity.processStartSeconds == Int64(window.processStart.tv_sec),
+              expectedIdentity.processStartMicroseconds == window.processStart.tv_usec,
+              let operations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                tool: "mac_key", background: true, consumesScreenshotBaseline: true),
+              operations == [.observation, .backgroundInput],
+              let currentTarget = try nativeInputTarget(
+                args, tool: "mac_key", background: true, consumesScreenshotBaseline: true,
+                policyState: policyState, capturedWindow: window),
+              currentTarget.processIdentifier == target.processIdentifier,
+              let currentTargetIdentity = appAccessPolicyIdentity(currentTarget)?.identity,
+              let dispatchedTargetIdentity = appAccessPolicyIdentity(target)?.identity,
+              currentTargetIdentity == expectedIdentity,
+              dispatchedTargetIdentity == expectedIdentity else {
+            throw deny()
+        }
+
+        let latestPolicy = AppAccessPolicyStore.load()
+        if case .legacy = latestPolicy { return false }
+        guard AppAccessPolicyEnforcement.allows(
+            latestPolicy, bundleIdentifier: expectedIdentity.bundleIdentifier,
+            operations: operations) else {
+            throw deny()
+        }
+        try cancellation.check()
+        return true
     }
 
     private func backgroundShortcutForegroundNote(original: NSRunningApplication, target: NSRunningApplication) -> (note: String, evidence: ForegroundObservation) {
