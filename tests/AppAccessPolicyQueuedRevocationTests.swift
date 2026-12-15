@@ -33,6 +33,18 @@ private enum AppAccessPolicyQueuedRevocationTests {
         let dispatchCount: Int
     }
 
+    private struct WebAccessibilityMutationResult {
+        let policyReadWhileHoldingLock: Bool
+        let entryRouteAllowed: Bool
+        let targetIdentityMatches: Bool
+        let routeMatches: Bool
+        let settersDispatched: Int
+        let flagStatuses: [String]
+        let refusedBeforeSetter: Int?
+        let treeReadCount: Int
+        let failureDetailsPreservePartialAcknowledgement: Bool
+    }
+
     private struct MenuMutationResult {
         let policyReadWhileHoldingLock: Bool
         let processIdentityMatches: Bool
@@ -54,6 +66,53 @@ private enum AppAccessPolicyQueuedRevocationTests {
         let foregroundIdentityMatches: Bool
         let policyAllowsMutation: Bool
         let dispatchCount: Int
+    }
+
+    private struct ForegroundScrollMutationResult {
+        let policyReadWhileHoldingLock: Bool
+        let entryPolicyAllowsMutation: Bool
+        let targetIdentityMatches: Bool
+        let foregroundIdentityMatches: Bool
+        let policyAllowsMutation: Bool
+        let scrollEventCount: Int
+    }
+
+    private struct ForegroundMouseMutationResult {
+        let policyReadWhileHoldingLock: Bool
+        let entryPolicyAllowsMutation: Bool
+        let targetIdentityMatches: Bool
+        let foregroundIdentityMatches: Bool
+        let policyAllowsMutation: Bool
+        let eventCount: Int
+    }
+
+    private struct ForegroundTypeTextMutationResult {
+        let policyReadWhileHoldingLock: Bool
+        let entryPolicyAllowsMutation: Bool
+        let preStagePolicyAllowsMutation: Bool
+        let targetIdentityMatches: Bool
+        let foregroundIdentityMatches: Bool
+        let dispatchPolicyAllowsMutation: Bool
+        let dispatchPolicyUnavailable: Bool
+        let clipboardStaged: Bool
+        let pasteEventCount: Int
+        let priorClipboardRestored: Bool
+        let newerClipboardPreserved: Bool
+    }
+
+    private struct PastePayloadMutationResult {
+        let policyReadWhileHoldingLock: Bool
+        let entryPolicyAllowsMutation: Bool
+        let routeMatches: Bool
+        let targetIdentityMatches: Bool
+        let screenshotWindowIdentityMatches: Bool
+        let foregroundIdentityMatches: Bool
+        let screenshotTokenMatches: Bool
+        let windowIdentityMatches: Bool
+        let preStagePolicyAllowsMutation: Bool
+        let policyUnavailable: Bool
+        let clipboardStageCount: Int
+        let pasteEventCount: Int
     }
 
     private struct VisualKeyMutationResult {
@@ -82,6 +141,75 @@ private enum AppAccessPolicyQueuedRevocationTests {
         var dispatchCount: Int {
             mouseMoveEvents + leftMouseDownEvents + leftMouseUpEvents
         }
+    }
+
+    private struct VisualMouseRightClickMutationResult {
+        let policyReadWhileHoldingLock: Bool
+        let screenshotTokenMatches: Bool
+        let screenshotWindowIDMatches: Bool
+        let targetIdentityMatches: Bool
+        let screenshotWindowIdentityMatches: Bool
+        let foregroundIsKnownOtherApp: Bool
+        let policyAllowsMutation: Bool
+        let tokenConsumed: Bool
+        let mouseMoveEvents: Int
+        let rightMouseDownEvents: Int
+        let rightMouseUpEvents: Int
+
+        var dispatchCount: Int {
+            mouseMoveEvents + rightMouseDownEvents + rightMouseUpEvents
+        }
+    }
+
+    private struct VisualMouseDoubleClickMutationResult {
+        let policyReadWhileHoldingLock: Bool
+        let screenshotTokenMatches: Bool
+        let screenshotWindowIDMatches: Bool
+        let targetIdentityMatches: Bool
+        let screenshotWindowIdentityMatches: Bool
+        let foregroundIsKnownOtherApp: Bool
+        let policyAllowsMutation: Bool
+        let tokenConsumed: Bool
+        let mouseMoveEvents: Int
+        let leftMouseDownEvents: Int
+        let leftMouseUpEvents: Int
+
+        var dispatchCount: Int {
+            mouseMoveEvents + leftMouseDownEvents + leftMouseUpEvents
+        }
+    }
+
+    private struct VisualMouseDragMutationResult {
+        let policyReadWhileHoldingLock: Bool
+        let screenshotTokenMatches: Bool
+        let screenshotWindowIDMatches: Bool
+        let targetIdentityMatches: Bool
+        let screenshotWindowIdentityMatches: Bool
+        let foregroundIsKnownOtherApp: Bool
+        let policyAllowsMutation: Bool
+        let tokenConsumed: Bool
+        let mouseMoveEvents: Int
+        let leftMouseDownEvents: Int
+        let leftMouseDraggedEvents: Int
+        let leftMouseUpEvents: Int
+
+        var dispatchCount: Int {
+            mouseMoveEvents + leftMouseDownEvents + leftMouseDraggedEvents + leftMouseUpEvents
+        }
+    }
+
+    private struct VisualMouseMoveMutationResult {
+        let policyReadWhileHoldingLock: Bool
+        let screenshotTokenMatches: Bool
+        let screenshotWindowIDMatches: Bool
+        let targetIdentityMatches: Bool
+        let screenshotWindowIdentityMatches: Bool
+        let foregroundIsKnownOtherApp: Bool
+        let policyAllowsMutation: Bool
+        let tokenConsumed: Bool
+        let mouseMoveEvents: Int
+
+        var dispatchCount: Int { mouseMoveEvents }
     }
 
     private struct VisualTypeTextMutationResult {
@@ -117,6 +245,45 @@ private enum AppAccessPolicyQueuedRevocationTests {
 
         var dispatchCount: Int { keyDownEvents + keyUpEvents }
         var outcomeUnknownAfterPartialInput: Bool { refusedBeforePair != nil && completedPairs > 0 }
+    }
+
+    private struct WindowedSkyLightKeyboardMutationResult {
+        let policyReadCount: Int
+        let screenshotTokenMatchedBeforeFirstPair: Bool
+        let targetIdentityMatches: Bool
+        let screenshotWindowIdentityMatches: Bool
+        let windowIDMatches: Bool
+        let foregroundPIDMatches: Bool
+        let responderRouteMatches: Bool
+        let policyAllowsMutation: Bool
+        let completedPairs: Int
+        let refusedBeforePair: Int?
+        let tokenConsumptionCount: Int
+        let keyDownEvents: Int
+        let keyUpEvents: Int
+
+        var dispatchCount: Int { keyDownEvents + keyUpEvents }
+        var outcomeUnknownAfterPartialInput: Bool { refusedBeforePair != nil && completedPairs > 0 }
+    }
+
+    private struct SkyLightMouseMutationResult {
+        let policyReadWhileHoldingLock: Bool
+        let exactRouteMatches: Bool
+        let screenshotTokenMatches: Bool
+        let screenshotWindowIDMatches: Bool
+        let targetIdentityMatches: Bool
+        let screenshotWindowIdentityMatches: Bool
+        let foregroundIdentityMatches: Bool
+        let foregroundIsKnownOtherApp: Bool
+        let policyAllowsMutation: Bool
+        let authorizationAllowed: Bool
+        let tokenConsumptionCount: Int
+        let leftMouseDownEvents: Int
+        let leftMouseUpEvents: Int
+        let clickStates: [Int]
+
+        var tokenPreserved: Bool { tokenConsumptionCount == 0 }
+        var dispatchCount: Int { leftMouseDownEvents + leftMouseUpEvents }
     }
 
     static func main() throws {
@@ -252,6 +419,128 @@ private enum AppAccessPolicyQueuedRevocationTests {
         let axRefIdentity = AppAccessPolicyAXProcessIdentity(
             pid: 410, processStartSeconds: 900, processStartMicroseconds: 21,
             bundleIdentifier: targetBundleID)
+
+        guard let webAccessibilityRoute = AppAccessPolicyEnforcement.axObservationRoute(
+            tool: "mac_prepare_web_accessibility"),
+              let webAccessibilityTreeRoute = AppAccessPolicyEnforcement.axObservationRoute(
+                tool: "mac_ui_tree") else {
+            throw TestFailure.missingAXObservationRoute
+        }
+        check("web Accessibility setter route requires observation plus background input, while its tree requires observation",
+              webAccessibilityRoute.requiredOperations == [.observation, .backgroundInput] &&
+                webAccessibilityTreeRoute.requiredOperations == [.observation])
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let webAccessibilityEntryState = AppAccessPolicyStore.load(at: root)
+        check("web Accessibility entry policy authorizes the exact synthetic target",
+              AppAccessPolicyEnforcement.allowsAXObservationRequest(
+                state: webAccessibilityEntryState, route: webAccessibilityRoute,
+                target: .identified(axRefIdentity)))
+
+        let revokedBeforeWebAccessibilitySetter = try runWebAccessibilityMutation(
+            bundleIdentifier: targetBundleID, route: webAccessibilityRoute,
+            treeRoute: webAccessibilityTreeRoute,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity, at: root,
+            afterEntryCheck: { try AppAccessPolicyStore.save(revokedPolicy, at: root) },
+            afterDispatchingSetter: { _ in })
+        check("web Accessibility rechecks a revoked grant before the first flag setter",
+              revokedBeforeWebAccessibilitySetter.policyReadWhileHoldingLock &&
+                revokedBeforeWebAccessibilitySetter.entryRouteAllowed &&
+                revokedBeforeWebAccessibilitySetter.targetIdentityMatches &&
+                revokedBeforeWebAccessibilitySetter.routeMatches &&
+                revokedBeforeWebAccessibilitySetter.settersDispatched == 0 &&
+                revokedBeforeWebAccessibilitySetter.refusedBeforeSetter == 1)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let revokedBetweenWebAccessibilitySetters = try runWebAccessibilityMutation(
+            bundleIdentifier: targetBundleID, route: webAccessibilityRoute,
+            treeRoute: webAccessibilityTreeRoute,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity, at: root,
+            afterEntryCheck: {},
+            afterDispatchingSetter: { setterIndex in
+                if setterIndex == 1 { try AppAccessPolicyStore.save(revokedPolicy, at: root) }
+            })
+        check("web Accessibility preserves the first setter acknowledgement and blocks the second after revocation",
+              revokedBetweenWebAccessibilitySetters.policyReadWhileHoldingLock &&
+                revokedBetweenWebAccessibilitySetters.entryRouteAllowed &&
+                revokedBetweenWebAccessibilitySetters.settersDispatched == 1 &&
+                revokedBetweenWebAccessibilitySetters.flagStatuses == ["accepted", "permission_denied"] &&
+                revokedBetweenWebAccessibilitySetters.refusedBeforeSetter == 2 &&
+                revokedBetweenWebAccessibilitySetters.treeReadCount == 1)
+
+        let observationRevokedPolicy = try AppAccessPolicyEditor.updating(
+            policy: initialPolicy, bundleIdentifier: targetBundleID,
+            operation: .observation, allowed: false)
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let observationRevokedBetweenWebAccessibilitySetters = try runWebAccessibilityMutation(
+            bundleIdentifier: targetBundleID, route: webAccessibilityRoute,
+            treeRoute: webAccessibilityTreeRoute,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity, at: root,
+            afterEntryCheck: {},
+            afterDispatchingSetter: { setterIndex in
+                if setterIndex == 1 { try AppAccessPolicyStore.save(observationRevokedPolicy, at: root) }
+            })
+        check("web Accessibility returns no tree after observation is revoked and retains its accepted first flag",
+              observationRevokedBetweenWebAccessibilitySetters.settersDispatched == 1 &&
+                observationRevokedBetweenWebAccessibilitySetters.flagStatuses == ["accepted", "permission_denied"] &&
+                observationRevokedBetweenWebAccessibilitySetters.treeReadCount == 0 &&
+                observationRevokedBetweenWebAccessibilitySetters.failureDetailsPreservePartialAcknowledgement)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let unavailableWebAccessibility = try runWebAccessibilityMutation(
+            bundleIdentifier: targetBundleID, route: webAccessibilityRoute,
+            treeRoute: webAccessibilityTreeRoute,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity, at: root,
+            afterEntryCheck: { try markPolicyUnavailable(at: root) },
+            afterDispatchingSetter: { _ in })
+        check("web Accessibility policy becoming unavailable after entry blocks setters and tree reads",
+              unavailableWebAccessibility.entryRouteAllowed &&
+                unavailableWebAccessibility.settersDispatched == 0 &&
+                unavailableWebAccessibility.treeReadCount == 0)
+
+        let mismatchedWebAccessibilityIdentities = [
+            AppAccessPolicyAXProcessIdentity(
+                pid: axRefIdentity.pid + 1,
+                processStartSeconds: axRefIdentity.processStartSeconds,
+                processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+                bundleIdentifier: targetBundleID),
+            AppAccessPolicyAXProcessIdentity(
+                pid: axRefIdentity.pid,
+                processStartSeconds: axRefIdentity.processStartSeconds + 1,
+                processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+                bundleIdentifier: targetBundleID),
+            AppAccessPolicyAXProcessIdentity(
+                pid: axRefIdentity.pid,
+                processStartSeconds: axRefIdentity.processStartSeconds,
+                processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+                bundleIdentifier: controlBundleID)
+        ]
+        for (index, mismatchedIdentity) in mismatchedWebAccessibilityIdentities.enumerated() {
+            try AppAccessPolicyStore.save(initialPolicy, at: root)
+            let mismatch = try runWebAccessibilityMutation(
+                bundleIdentifier: targetBundleID, route: webAccessibilityRoute,
+                treeRoute: webAccessibilityTreeRoute,
+                expectedIdentity: axRefIdentity, currentTargetIdentity: mismatchedIdentity, at: root,
+                afterEntryCheck: {}, afterDispatchingSetter: { _ in })
+            let dimension = ["PID", "process-start", "bundle"][index]
+            check("web Accessibility refuses a changed target \(dimension) before either setter",
+                  mismatch.entryRouteAllowed && !mismatch.targetIdentityMatches &&
+                    mismatch.settersDispatched == 0 && mismatch.treeReadCount == 0)
+        }
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let allowedWebAccessibility = try runWebAccessibilityMutation(
+            bundleIdentifier: targetBundleID, route: webAccessibilityRoute,
+            treeRoute: webAccessibilityTreeRoute,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity, at: root,
+            afterEntryCheck: {}, afterDispatchingSetter: { _ in })
+        check("authorized web Accessibility setup retains both setter acknowledgements and reads one tree",
+              allowedWebAccessibility.policyReadWhileHoldingLock &&
+                allowedWebAccessibility.entryRouteAllowed && allowedWebAccessibility.targetIdentityMatches &&
+                allowedWebAccessibility.routeMatches && allowedWebAccessibility.settersDispatched == 2 &&
+                allowedWebAccessibility.flagStatuses == ["accepted", "accepted"] &&
+                allowedWebAccessibility.refusedBeforeSetter == nil &&
+                allowedWebAccessibility.treeReadCount == 1)
+
         try AppAccessPolicyStore.save(initialPolicy, at: root)
         let axEntryState = AppAccessPolicyStore.load(at: root)
         check("AX action is initially authorized for the exact synthetic ref owner",
@@ -531,6 +820,505 @@ private enum AppAccessPolicyQueuedRevocationTests {
                 allowedForegroundKey.foregroundIdentityMatches &&
                 allowedForegroundKey.policyAllowsMutation && allowedForegroundKey.dispatchCount == 2)
 
+        guard let foregroundScrollOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+            tool: "mac_scroll", background: false, consumesScreenshotBaseline: false) else {
+            throw TestFailure.missingNativeInputPolicyMapping
+        }
+        check("foreground mac_scroll route maps to foregroundInput only",
+              foregroundScrollOperations == [.foregroundInput])
+        try AppAccessPolicyStore.save(foregroundKeyAllowedPolicy, at: root)
+        let foregroundScrollEntryState = AppAccessPolicyStore.load(at: root)
+        check("foreground scroll entry grant allows the exact synthetic target identity",
+              AppAccessPolicyEnforcement.allows(
+                foregroundScrollEntryState, bundleIdentifier: targetBundleID,
+                operations: foregroundScrollOperations) &&
+                AppAccessPolicyEnforcement.matchesAXProcessIdentity(axRefIdentity, axRefIdentity))
+
+        try AppAccessPolicyStore.save(revokedForegroundKeyPolicy, at: root)
+        let revokedForegroundScroll = try runForegroundScrollMutation(
+            bundleIdentifier: targetBundleID, operations: foregroundScrollOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentForegroundIdentity: axRefIdentity, at: root)
+        check("revoked foreground scroll grant after entry emits zero scroll events",
+              revokedForegroundScroll.policyReadWhileHoldingLock &&
+                !revokedForegroundScroll.entryPolicyAllowsMutation &&
+                revokedForegroundScroll.targetIdentityMatches &&
+                revokedForegroundScroll.foregroundIdentityMatches &&
+                !revokedForegroundScroll.policyAllowsMutation &&
+                revokedForegroundScroll.scrollEventCount == 0)
+
+        try AppAccessPolicyStore.save(foregroundKeyAllowedPolicy, at: root)
+        let revokedDuringForegroundScrollIdentityCheck = try runForegroundScrollMutation(
+            bundleIdentifier: targetBundleID, operations: foregroundScrollOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentForegroundIdentity: axRefIdentity, at: root,
+            afterIdentityCheck: {
+                try AppAccessPolicyStore.save(revokedForegroundKeyPolicy, at: root)
+            })
+        check("foreground scroll reloads and observes a revoke during identity validation",
+              revokedDuringForegroundScrollIdentityCheck.policyReadWhileHoldingLock &&
+                revokedDuringForegroundScrollIdentityCheck.entryPolicyAllowsMutation &&
+                revokedDuringForegroundScrollIdentityCheck.targetIdentityMatches &&
+                revokedDuringForegroundScrollIdentityCheck.foregroundIdentityMatches &&
+                !revokedDuringForegroundScrollIdentityCheck.policyAllowsMutation &&
+                revokedDuringForegroundScrollIdentityCheck.scrollEventCount == 0)
+
+        try AppAccessPolicyStore.save(foregroundKeyAllowedPolicy, at: root)
+        let reusedForegroundScrollPID = AppAccessPolicyAXProcessIdentity(
+            pid: axRefIdentity.pid, processStartSeconds: axRefIdentity.processStartSeconds + 1,
+            processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+            bundleIdentifier: axRefIdentity.bundleIdentifier)
+        let mismatchedForegroundScrollTarget = try runForegroundScrollMutation(
+            bundleIdentifier: targetBundleID, operations: foregroundScrollOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: reusedForegroundScrollPID,
+            currentForegroundIdentity: axRefIdentity, at: root)
+        check("foreground scroll refuses a target PID reused by a different process start",
+              !mismatchedForegroundScrollTarget.targetIdentityMatches &&
+                mismatchedForegroundScrollTarget.scrollEventCount == 0)
+
+        let changedForegroundScrollPID = AppAccessPolicyAXProcessIdentity(
+            pid: axRefIdentity.pid + 1, processStartSeconds: axRefIdentity.processStartSeconds,
+            processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+            bundleIdentifier: axRefIdentity.bundleIdentifier)
+        let mismatchedForegroundScrollPID = try runForegroundScrollMutation(
+            bundleIdentifier: targetBundleID, operations: foregroundScrollOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: changedForegroundScrollPID,
+            currentForegroundIdentity: axRefIdentity, at: root)
+        check("foreground scroll refuses a different target PID",
+              !mismatchedForegroundScrollPID.targetIdentityMatches &&
+                mismatchedForegroundScrollPID.scrollEventCount == 0)
+
+        let changedForegroundScrollBundle = AppAccessPolicyAXProcessIdentity(
+            pid: axRefIdentity.pid, processStartSeconds: axRefIdentity.processStartSeconds,
+            processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+            bundleIdentifier: controlBundleID)
+        let mismatchedForegroundScrollBundle = try runForegroundScrollMutation(
+            bundleIdentifier: targetBundleID, operations: foregroundScrollOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: changedForegroundScrollBundle,
+            currentForegroundIdentity: axRefIdentity, at: root)
+        check("foreground scroll refuses a target with a different bundle identity",
+              !mismatchedForegroundScrollBundle.targetIdentityMatches &&
+                mismatchedForegroundScrollBundle.scrollEventCount == 0)
+
+        let otherScrollForeground = AppAccessPolicyAXProcessIdentity(
+            pid: axRefIdentity.pid + 1, processStartSeconds: axRefIdentity.processStartSeconds,
+            processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+            bundleIdentifier: controlBundleID)
+        let mismatchedForegroundScroll = try runForegroundScrollMutation(
+            bundleIdentifier: targetBundleID, operations: foregroundScrollOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentForegroundIdentity: otherScrollForeground, at: root)
+        check("foreground scroll refuses when a different process remains in front",
+              mismatchedForegroundScroll.targetIdentityMatches &&
+                !mismatchedForegroundScroll.foregroundIdentityMatches &&
+                mismatchedForegroundScroll.scrollEventCount == 0)
+
+        try AppAccessPolicyStore.save(foregroundKeyAllowedPolicy, at: root)
+        try markPolicyUnavailable(at: root)
+        let foregroundScrollPolicyUnavailable: Bool
+        if case .unavailable = AppAccessPolicyStore.load(at: root) {
+            foregroundScrollPolicyUnavailable = true
+        } else {
+            foregroundScrollPolicyUnavailable = false
+        }
+        let unavailableForegroundScroll = try runForegroundScrollMutation(
+            bundleIdentifier: targetBundleID, operations: foregroundScrollOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentForegroundIdentity: axRefIdentity, at: root)
+        check("unavailable foreground scroll policy emits zero scroll events",
+              foregroundScrollPolicyUnavailable && !unavailableForegroundScroll.policyAllowsMutation &&
+                unavailableForegroundScroll.scrollEventCount == 0)
+
+        try AppAccessPolicyStore.save(foregroundKeyAllowedPolicy, at: root)
+        let allowedForegroundScroll = try runForegroundScrollMutation(
+            bundleIdentifier: targetBundleID, operations: foregroundScrollOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentForegroundIdentity: axRefIdentity, at: root)
+        check("authorized foreground scroll contract emits exactly one scroll event",
+              allowedForegroundScroll.policyReadWhileHoldingLock &&
+                allowedForegroundScroll.entryPolicyAllowsMutation &&
+                allowedForegroundScroll.targetIdentityMatches &&
+                allowedForegroundScroll.foregroundIdentityMatches &&
+                allowedForegroundScroll.policyAllowsMutation &&
+                allowedForegroundScroll.scrollEventCount == 1)
+
+        let foregroundMouseActions: [(action: String, eventCount: Int)] = [
+            ("move", 1), ("click", 2), ("double_click", 4), ("right_click", 2), ("drag", 14)
+        ]
+        for (action, _) in foregroundMouseActions {
+            guard let operations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                tool: "mac_mouse", background: false, consumesScreenshotBaseline: true, action: action) else {
+                throw TestFailure.missingNativeInputPolicyMapping
+            }
+            check("foreground mac_mouse \(action) route maps to observation plus foregroundInput",
+                  operations == [.observation, .foregroundInput])
+        }
+        guard let foregroundMouseOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+            tool: "mac_mouse", background: false, consumesScreenshotBaseline: true, action: "click") else {
+            throw TestFailure.missingNativeInputPolicyMapping
+        }
+
+        try AppAccessPolicyStore.save(foregroundKeyAllowedPolicy, at: root)
+        let revokedDuringForegroundMouseIdentityCheck = try runForegroundMouseMutation(
+            action: "click", bundleIdentifier: targetBundleID, operations: foregroundMouseOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentForegroundIdentity: axRefIdentity, at: root,
+            afterIdentityCheck: { try AppAccessPolicyStore.save(revokedForegroundKeyPolicy, at: root) })
+        check("foreground mouse reloads and observes a revoke after entry identity validation",
+              revokedDuringForegroundMouseIdentityCheck.policyReadWhileHoldingLock &&
+                revokedDuringForegroundMouseIdentityCheck.entryPolicyAllowsMutation &&
+                revokedDuringForegroundMouseIdentityCheck.targetIdentityMatches &&
+                revokedDuringForegroundMouseIdentityCheck.foregroundIdentityMatches &&
+                !revokedDuringForegroundMouseIdentityCheck.policyAllowsMutation &&
+                revokedDuringForegroundMouseIdentityCheck.eventCount == 0)
+
+        try AppAccessPolicyStore.save(foregroundKeyAllowedPolicy, at: root)
+        let unavailableDuringForegroundMouseIdentityCheck = try runForegroundMouseMutation(
+            action: "click", bundleIdentifier: targetBundleID, operations: foregroundMouseOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentForegroundIdentity: axRefIdentity, at: root,
+            afterIdentityCheck: { try markPolicyUnavailable(at: root) })
+        check("foreground mouse refuses when policy becomes unavailable before dispatch",
+              unavailableDuringForegroundMouseIdentityCheck.policyReadWhileHoldingLock &&
+                unavailableDuringForegroundMouseIdentityCheck.entryPolicyAllowsMutation &&
+                !unavailableDuringForegroundMouseIdentityCheck.policyAllowsMutation &&
+                unavailableDuringForegroundMouseIdentityCheck.eventCount == 0)
+
+        try AppAccessPolicyStore.save(foregroundKeyAllowedPolicy, at: root)
+        let reusedForegroundMousePID = AppAccessPolicyAXProcessIdentity(
+            pid: axRefIdentity.pid, processStartSeconds: axRefIdentity.processStartSeconds + 1,
+            processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+            bundleIdentifier: axRefIdentity.bundleIdentifier)
+        let mismatchedForegroundMouseTarget = try runForegroundMouseMutation(
+            action: "click", bundleIdentifier: targetBundleID, operations: foregroundMouseOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: reusedForegroundMousePID,
+            currentForegroundIdentity: axRefIdentity, at: root)
+        check("foreground mouse refuses a target whose PID was reused by another process start",
+              !mismatchedForegroundMouseTarget.targetIdentityMatches &&
+                mismatchedForegroundMouseTarget.eventCount == 0)
+
+        let mismatchedForegroundMouseBundle = AppAccessPolicyAXProcessIdentity(
+            pid: axRefIdentity.pid, processStartSeconds: axRefIdentity.processStartSeconds,
+            processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+            bundleIdentifier: controlBundleID)
+        let changedForegroundMouseTargetBundle = try runForegroundMouseMutation(
+            action: "click", bundleIdentifier: targetBundleID, operations: foregroundMouseOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: mismatchedForegroundMouseBundle,
+            currentForegroundIdentity: axRefIdentity, at: root)
+        check("foreground mouse refuses a target whose bundle identity changed",
+              !changedForegroundMouseTargetBundle.targetIdentityMatches &&
+                changedForegroundMouseTargetBundle.eventCount == 0)
+
+        let otherForegroundMouseIdentity = AppAccessPolicyAXProcessIdentity(
+            pid: axRefIdentity.pid + 1, processStartSeconds: axRefIdentity.processStartSeconds,
+            processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+            bundleIdentifier: controlBundleID)
+        let mismatchedForegroundMouseReceiver = try runForegroundMouseMutation(
+            action: "click", bundleIdentifier: targetBundleID, operations: foregroundMouseOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentForegroundIdentity: otherForegroundMouseIdentity, at: root)
+        check("foreground mouse refuses when another receiver is frontmost",
+              mismatchedForegroundMouseReceiver.targetIdentityMatches &&
+                !mismatchedForegroundMouseReceiver.foregroundIdentityMatches &&
+                mismatchedForegroundMouseReceiver.eventCount == 0)
+
+        try AppAccessPolicyStore.save(foregroundKeyAllowedPolicy, at: root)
+        for (action, expectedEventCount) in foregroundMouseActions {
+            let allowedForegroundMouse = try runForegroundMouseMutation(
+                action: action, bundleIdentifier: targetBundleID, operations: foregroundMouseOperations,
+                expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+                currentForegroundIdentity: axRefIdentity, at: root)
+            check("authorized foreground mouse \(action) dispatches its original event group exactly once",
+                  allowedForegroundMouse.policyReadWhileHoldingLock &&
+                    allowedForegroundMouse.entryPolicyAllowsMutation &&
+                    allowedForegroundMouse.targetIdentityMatches &&
+                    allowedForegroundMouse.foregroundIdentityMatches &&
+                    allowedForegroundMouse.policyAllowsMutation &&
+                    allowedForegroundMouse.eventCount == expectedEventCount)
+        }
+
+        guard let foregroundTypeTextOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+            tool: "mac_type_text", background: false, consumesScreenshotBaseline: false) else {
+            throw TestFailure.missingNativeInputPolicyMapping
+        }
+        check("foreground mac_type_text route maps to foregroundInput only",
+              foregroundTypeTextOperations == [.foregroundInput])
+
+        try AppAccessPolicyStore.save(foregroundKeyAllowedPolicy, at: root)
+        let revokedDuringForegroundTypeTextClipboardStage = try runForegroundTypeTextMutation(
+            bundleIdentifier: targetBundleID, operations: foregroundTypeTextOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentForegroundIdentity: axRefIdentity, at: root,
+            afterClipboardStaging: {
+                try AppAccessPolicyStore.save(revokedForegroundKeyPolicy, at: root)
+                return false
+            })
+        check("foreground type-text revoke during clipboard staging blocks paste and restores the temporary clipboard",
+              revokedDuringForegroundTypeTextClipboardStage.policyReadWhileHoldingLock &&
+                revokedDuringForegroundTypeTextClipboardStage.entryPolicyAllowsMutation &&
+                revokedDuringForegroundTypeTextClipboardStage.preStagePolicyAllowsMutation &&
+                revokedDuringForegroundTypeTextClipboardStage.targetIdentityMatches &&
+                revokedDuringForegroundTypeTextClipboardStage.foregroundIdentityMatches &&
+                !revokedDuringForegroundTypeTextClipboardStage.dispatchPolicyAllowsMutation &&
+                revokedDuringForegroundTypeTextClipboardStage.clipboardStaged &&
+                revokedDuringForegroundTypeTextClipboardStage.pasteEventCount == 0 &&
+                revokedDuringForegroundTypeTextClipboardStage.priorClipboardRestored &&
+                !revokedDuringForegroundTypeTextClipboardStage.newerClipboardPreserved)
+
+        try AppAccessPolicyStore.save(foregroundKeyAllowedPolicy, at: root)
+        let unavailableDuringForegroundTypeTextClipboardStage = try runForegroundTypeTextMutation(
+            bundleIdentifier: targetBundleID, operations: foregroundTypeTextOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentForegroundIdentity: axRefIdentity, at: root,
+            afterClipboardStaging: {
+                try markPolicyUnavailable(at: root)
+                return false
+            })
+        check("foreground type-text policy unavailable during staging blocks paste and restores the temporary clipboard",
+              unavailableDuringForegroundTypeTextClipboardStage.entryPolicyAllowsMutation &&
+                unavailableDuringForegroundTypeTextClipboardStage.preStagePolicyAllowsMutation &&
+                !unavailableDuringForegroundTypeTextClipboardStage.dispatchPolicyAllowsMutation &&
+                unavailableDuringForegroundTypeTextClipboardStage.dispatchPolicyUnavailable &&
+                unavailableDuringForegroundTypeTextClipboardStage.pasteEventCount == 0 &&
+                unavailableDuringForegroundTypeTextClipboardStage.priorClipboardRestored)
+
+        try AppAccessPolicyStore.save(foregroundKeyAllowedPolicy, at: root)
+        let changedDuringForegroundTypeTextClipboardStage = try runForegroundTypeTextMutation(
+            bundleIdentifier: targetBundleID, operations: foregroundTypeTextOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentForegroundIdentity: axRefIdentity, at: root,
+            afterClipboardStaging: {
+                try AppAccessPolicyStore.save(revokedForegroundKeyPolicy, at: root)
+                return true
+            })
+        check("foreground type-text preserves a newer clipboard change when staging-time revoke blocks paste",
+              changedDuringForegroundTypeTextClipboardStage.clipboardStaged &&
+                changedDuringForegroundTypeTextClipboardStage.pasteEventCount == 0 &&
+                !changedDuringForegroundTypeTextClipboardStage.priorClipboardRestored &&
+                changedDuringForegroundTypeTextClipboardStage.newerClipboardPreserved)
+
+        try AppAccessPolicyStore.save(foregroundKeyAllowedPolicy, at: root)
+        let reusedForegroundTypeTextPID = AppAccessPolicyAXProcessIdentity(
+            pid: axRefIdentity.pid, processStartSeconds: axRefIdentity.processStartSeconds + 1,
+            processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+            bundleIdentifier: axRefIdentity.bundleIdentifier)
+        let mismatchedForegroundTypeTextTarget = try runForegroundTypeTextMutation(
+            bundleIdentifier: targetBundleID, operations: foregroundTypeTextOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: reusedForegroundTypeTextPID,
+            currentForegroundIdentity: axRefIdentity, at: root)
+        check("foreground type-text target process-start mismatch refuses before clipboard staging and paste",
+              !mismatchedForegroundTypeTextTarget.targetIdentityMatches &&
+                !mismatchedForegroundTypeTextTarget.clipboardStaged &&
+                mismatchedForegroundTypeTextTarget.pasteEventCount == 0)
+
+        let otherForegroundTypeTextIdentity = AppAccessPolicyAXProcessIdentity(
+            pid: axRefIdentity.pid + 1, processStartSeconds: axRefIdentity.processStartSeconds,
+            processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+            bundleIdentifier: controlBundleID)
+        let mismatchedForegroundTypeTextReceiver = try runForegroundTypeTextMutation(
+            bundleIdentifier: targetBundleID, operations: foregroundTypeTextOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentForegroundIdentity: otherForegroundTypeTextIdentity, at: root)
+        check("foreground type-text frontmost receiver mismatch refuses before clipboard staging and paste",
+              !mismatchedForegroundTypeTextReceiver.foregroundIdentityMatches &&
+                !mismatchedForegroundTypeTextReceiver.clipboardStaged &&
+                mismatchedForegroundTypeTextReceiver.pasteEventCount == 0)
+
+        try AppAccessPolicyStore.save(foregroundKeyAllowedPolicy, at: root)
+        let allowedForegroundTypeText = try runForegroundTypeTextMutation(
+            bundleIdentifier: targetBundleID, operations: foregroundTypeTextOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentForegroundIdentity: axRefIdentity, at: root)
+        check("authorized foreground type-text stages once and dispatches one complete Command-V pair",
+              allowedForegroundTypeText.policyReadWhileHoldingLock &&
+                allowedForegroundTypeText.entryPolicyAllowsMutation &&
+                allowedForegroundTypeText.preStagePolicyAllowsMutation &&
+                allowedForegroundTypeText.targetIdentityMatches &&
+                allowedForegroundTypeText.foregroundIdentityMatches &&
+                allowedForegroundTypeText.dispatchPolicyAllowsMutation &&
+                allowedForegroundTypeText.clipboardStaged &&
+                allowedForegroundTypeText.pasteEventCount == 2 &&
+                allowedForegroundTypeText.priorClipboardRestored &&
+                !allowedForegroundTypeText.newerClipboardPreserved)
+
+        let pasteTools = ["mac_paste_file", "mac_paste_clipboard"]
+        let pasteScreenshotID = "synthetic-paste-payload-shot"
+        let pasteWindowID = 73
+        let pasteTargetIdentity = axRefIdentity
+        let pasteForegroundIdentity = AppAccessPolicyAXProcessIdentity(
+            pid: axRefIdentity.pid + 1, processStartSeconds: axRefIdentity.processStartSeconds + 2,
+            processStartMicroseconds: axRefIdentity.processStartMicroseconds + 1,
+            bundleIdentifier: controlBundleID)
+        let pasteScreenshotWindowIdentity = pasteTargetIdentity
+        for tool in pasteTools {
+            guard let pasteOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                tool: tool, background: true, consumesScreenshotBaseline: true) else {
+                throw TestFailure.missingNativeInputPolicyMapping
+            }
+            check("\(tool) screenshot-bound background route requires observation plus backgroundInput",
+                  pasteOperations == [.observation, .backgroundInput])
+
+            try AppAccessPolicyStore.save(initialPolicy, at: root)
+            let revokedBeforePasteStaging = try runPastePayloadMutation(
+                tool: tool, bundleIdentifier: targetBundleID, operations: pasteOperations,
+                expectedTargetIdentity: pasteTargetIdentity,
+                currentTargetIdentity: pasteTargetIdentity,
+                screenshotWindowIdentity: pasteScreenshotWindowIdentity,
+                expectedForegroundIdentity: pasteForegroundIdentity,
+                currentForegroundIdentity: pasteForegroundIdentity,
+                expectedScreenshotID: pasteScreenshotID, currentScreenshotID: pasteScreenshotID,
+                expectedWindowID: pasteWindowID, currentWindowID: pasteWindowID, at: root,
+                beforeStaging: { try AppAccessPolicyStore.save(revokedPolicy, at: root) })
+            check("\(tool) revoke at the final pre-stage boundary prevents clipboard staging and Command-V",
+                  revokedBeforePasteStaging.policyReadWhileHoldingLock &&
+                    revokedBeforePasteStaging.entryPolicyAllowsMutation &&
+                    revokedBeforePasteStaging.routeMatches &&
+                    revokedBeforePasteStaging.targetIdentityMatches &&
+                    revokedBeforePasteStaging.screenshotWindowIdentityMatches &&
+                    revokedBeforePasteStaging.foregroundIdentityMatches &&
+                    !revokedBeforePasteStaging.preStagePolicyAllowsMutation &&
+                    revokedBeforePasteStaging.clipboardStageCount == 0 &&
+                    revokedBeforePasteStaging.pasteEventCount == 0)
+
+            try AppAccessPolicyStore.save(initialPolicy, at: root)
+            let unavailableBeforePasteStaging = try runPastePayloadMutation(
+                tool: tool, bundleIdentifier: targetBundleID, operations: pasteOperations,
+                expectedTargetIdentity: pasteTargetIdentity,
+                currentTargetIdentity: pasteTargetIdentity,
+                screenshotWindowIdentity: pasteScreenshotWindowIdentity,
+                expectedForegroundIdentity: pasteForegroundIdentity,
+                currentForegroundIdentity: pasteForegroundIdentity,
+                expectedScreenshotID: pasteScreenshotID, currentScreenshotID: pasteScreenshotID,
+                expectedWindowID: pasteWindowID, currentWindowID: pasteWindowID, at: root,
+                beforeStaging: { try markPolicyUnavailable(at: root) })
+            check("\(tool) unavailable final policy prevents clipboard staging and Command-V",
+                  unavailableBeforePasteStaging.entryPolicyAllowsMutation &&
+                    unavailableBeforePasteStaging.policyUnavailable &&
+                    unavailableBeforePasteStaging.clipboardStageCount == 0 &&
+                    unavailableBeforePasteStaging.pasteEventCount == 0)
+        }
+
+        guard let pasteOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+            tool: "mac_paste_file", background: true, consumesScreenshotBaseline: true) else {
+            throw TestFailure.missingNativeInputPolicyMapping
+        }
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let mismatchedPasteTarget = AppAccessPolicyAXProcessIdentity(
+            pid: pasteTargetIdentity.pid, processStartSeconds: pasteTargetIdentity.processStartSeconds + 1,
+            processStartMicroseconds: pasteTargetIdentity.processStartMicroseconds,
+            bundleIdentifier: pasteTargetIdentity.bundleIdentifier)
+        let pasteTargetProcessStartMismatch = try runPastePayloadMutation(
+            tool: "mac_paste_file", bundleIdentifier: targetBundleID, operations: pasteOperations,
+            expectedTargetIdentity: pasteTargetIdentity, currentTargetIdentity: mismatchedPasteTarget,
+            screenshotWindowIdentity: pasteScreenshotWindowIdentity,
+            expectedForegroundIdentity: pasteForegroundIdentity,
+            currentForegroundIdentity: pasteForegroundIdentity,
+            expectedScreenshotID: pasteScreenshotID, currentScreenshotID: pasteScreenshotID,
+            expectedWindowID: pasteWindowID, currentWindowID: pasteWindowID, at: root)
+        check("paste payload target process-start mismatch refuses before clipboard staging",
+              !pasteTargetProcessStartMismatch.targetIdentityMatches &&
+                pasteTargetProcessStartMismatch.clipboardStageCount == 0 &&
+                pasteTargetProcessStartMismatch.pasteEventCount == 0)
+
+        let mismatchedPasteTargetBundle = AppAccessPolicyAXProcessIdentity(
+            pid: pasteTargetIdentity.pid,
+            processStartSeconds: pasteTargetIdentity.processStartSeconds,
+            processStartMicroseconds: pasteTargetIdentity.processStartMicroseconds,
+            bundleIdentifier: controlBundleID)
+        let pasteTargetBundleMismatch = try runPastePayloadMutation(
+            tool: "mac_paste_file", bundleIdentifier: targetBundleID, operations: pasteOperations,
+            expectedTargetIdentity: pasteTargetIdentity, currentTargetIdentity: mismatchedPasteTargetBundle,
+            screenshotWindowIdentity: pasteScreenshotWindowIdentity,
+            expectedForegroundIdentity: pasteForegroundIdentity,
+            currentForegroundIdentity: pasteForegroundIdentity,
+            expectedScreenshotID: pasteScreenshotID, currentScreenshotID: pasteScreenshotID,
+            expectedWindowID: pasteWindowID, currentWindowID: pasteWindowID, at: root)
+        check("paste payload target bundle identity mismatch refuses before clipboard staging",
+              !pasteTargetBundleMismatch.targetIdentityMatches &&
+                pasteTargetBundleMismatch.clipboardStageCount == 0 &&
+                pasteTargetBundleMismatch.pasteEventCount == 0)
+
+        let mismatchedPasteWindow = AppAccessPolicyAXProcessIdentity(
+            pid: pasteTargetIdentity.pid + 3, processStartSeconds: pasteTargetIdentity.processStartSeconds,
+            processStartMicroseconds: pasteTargetIdentity.processStartMicroseconds,
+            bundleIdentifier: pasteTargetIdentity.bundleIdentifier)
+        let pasteScreenshotWindowMismatch = try runPastePayloadMutation(
+            tool: "mac_paste_file", bundleIdentifier: targetBundleID, operations: pasteOperations,
+            expectedTargetIdentity: pasteTargetIdentity, currentTargetIdentity: pasteTargetIdentity,
+            screenshotWindowIdentity: mismatchedPasteWindow,
+            expectedForegroundIdentity: pasteForegroundIdentity,
+            currentForegroundIdentity: pasteForegroundIdentity,
+            expectedScreenshotID: pasteScreenshotID, currentScreenshotID: pasteScreenshotID,
+            expectedWindowID: pasteWindowID, currentWindowID: pasteWindowID, at: root)
+        check("paste payload screenshot-window process identity mismatch refuses before staging",
+              !pasteScreenshotWindowMismatch.screenshotWindowIdentityMatches &&
+                pasteScreenshotWindowMismatch.clipboardStageCount == 0 &&
+                pasteScreenshotWindowMismatch.pasteEventCount == 0)
+
+        let pasteTokenMismatch = try runPastePayloadMutation(
+            tool: "mac_paste_file", bundleIdentifier: targetBundleID, operations: pasteOperations,
+            expectedTargetIdentity: pasteTargetIdentity, currentTargetIdentity: pasteTargetIdentity,
+            screenshotWindowIdentity: pasteScreenshotWindowIdentity,
+            expectedForegroundIdentity: pasteForegroundIdentity,
+            currentForegroundIdentity: pasteForegroundIdentity,
+            expectedScreenshotID: pasteScreenshotID, currentScreenshotID: "stale-paste-shot",
+            expectedWindowID: pasteWindowID, currentWindowID: pasteWindowID, at: root)
+        check("paste payload screenshot token mismatch refuses before staging",
+              !pasteTokenMismatch.screenshotTokenMatches && pasteTokenMismatch.clipboardStageCount == 0 &&
+                pasteTokenMismatch.pasteEventCount == 0)
+
+        let pasteWindowIDMismatch = try runPastePayloadMutation(
+            tool: "mac_paste_clipboard", bundleIdentifier: targetBundleID, operations: pasteOperations,
+            expectedTargetIdentity: pasteTargetIdentity, currentTargetIdentity: pasteTargetIdentity,
+            screenshotWindowIdentity: pasteScreenshotWindowIdentity,
+            expectedForegroundIdentity: pasteForegroundIdentity,
+            currentForegroundIdentity: pasteForegroundIdentity,
+            expectedScreenshotID: pasteScreenshotID, currentScreenshotID: pasteScreenshotID,
+            expectedWindowID: pasteWindowID, currentWindowID: pasteWindowID + 1, at: root)
+        check("paste payload screenshot window ID mismatch refuses before staging",
+              !pasteWindowIDMismatch.windowIdentityMatches && pasteWindowIDMismatch.clipboardStageCount == 0 &&
+                pasteWindowIDMismatch.pasteEventCount == 0)
+
+        let otherPasteForeground = AppAccessPolicyAXProcessIdentity(
+            pid: pasteForegroundIdentity.pid + 1,
+            processStartSeconds: pasteForegroundIdentity.processStartSeconds,
+            processStartMicroseconds: pasteForegroundIdentity.processStartMicroseconds,
+            bundleIdentifier: controlBundleID)
+        let pasteForegroundMismatch = try runPastePayloadMutation(
+            tool: "mac_paste_clipboard", bundleIdentifier: targetBundleID, operations: pasteOperations,
+            expectedTargetIdentity: pasteTargetIdentity, currentTargetIdentity: pasteTargetIdentity,
+            screenshotWindowIdentity: pasteScreenshotWindowIdentity,
+            expectedForegroundIdentity: pasteForegroundIdentity,
+            currentForegroundIdentity: otherPasteForeground,
+            expectedScreenshotID: pasteScreenshotID, currentScreenshotID: pasteScreenshotID,
+            expectedWindowID: pasteWindowID, currentWindowID: pasteWindowID, at: root)
+        check("paste payload captured frontmost identity mismatch refuses before staging",
+              !pasteForegroundMismatch.foregroundIdentityMatches &&
+                pasteForegroundMismatch.clipboardStageCount == 0 && pasteForegroundMismatch.pasteEventCount == 0)
+
+        for tool in pasteTools {
+            try AppAccessPolicyStore.save(initialPolicy, at: root)
+            guard let operations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                tool: tool, background: true, consumesScreenshotBaseline: true) else {
+                throw TestFailure.missingNativeInputPolicyMapping
+            }
+            let allowedPaste = try runPastePayloadMutation(
+                tool: tool, bundleIdentifier: targetBundleID, operations: operations,
+                expectedTargetIdentity: pasteTargetIdentity, currentTargetIdentity: pasteTargetIdentity,
+                screenshotWindowIdentity: pasteScreenshotWindowIdentity,
+                expectedForegroundIdentity: pasteForegroundIdentity,
+                currentForegroundIdentity: pasteForegroundIdentity,
+                expectedScreenshotID: pasteScreenshotID, currentScreenshotID: pasteScreenshotID,
+                expectedWindowID: pasteWindowID, currentWindowID: pasteWindowID, at: root)
+            check("\(tool) authorized pre-stage contract writes once and dispatches one complete Command-V pair",
+                  allowedPaste.policyReadWhileHoldingLock && allowedPaste.entryPolicyAllowsMutation &&
+                    allowedPaste.routeMatches && allowedPaste.targetIdentityMatches &&
+                    allowedPaste.screenshotWindowIdentityMatches && allowedPaste.foregroundIdentityMatches &&
+                    allowedPaste.screenshotTokenMatches && allowedPaste.windowIdentityMatches &&
+                    allowedPaste.preStagePolicyAllowsMutation && allowedPaste.clipboardStageCount == 1 &&
+                    allowedPaste.pasteEventCount == 2)
+        }
+
         guard let visualKeyOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
             tool: "mac_key", background: true, consumesScreenshotBaseline: true) else {
             throw TestFailure.missingNativeInputPolicyMapping
@@ -790,6 +1578,674 @@ private enum AppAccessPolicyQueuedRevocationTests {
                 allowedVisualMouse.policyAllowsMutation && allowedVisualMouse.tokenConsumed &&
                 allowedVisualMouse.mouseMoveEvents == 1 && allowedVisualMouse.leftMouseDownEvents == 1 &&
                 allowedVisualMouse.leftMouseUpEvents == 1 && allowedVisualMouse.dispatchCount == 3)
+
+        // This component contract exercises only policy/store mapping and synthetic dispatch
+        // counters; it never calls the MCP handler, CGEvent, or a real app.
+        guard let visualMouseRightClickOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+            tool: "mac_mouse", background: true, consumesScreenshotBaseline: true,
+            action: "right_click") else {
+            throw TestFailure.missingNativeInputPolicyMapping
+        }
+        check("background screenshot-bound visual mouse right-click maps exactly to observation plus backgroundInput",
+              visualMouseRightClickOperations == [.observation, .backgroundInput])
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let rightClickEntryState = AppAccessPolicyStore.load(at: root)
+        check("visual mouse right-click entry grant allows the exact synthetic target route",
+              AppAccessPolicyEnforcement.allows(
+                rightClickEntryState, bundleIdentifier: targetBundleID,
+                operations: visualMouseRightClickOperations))
+        try AppAccessPolicyStore.save(revokedPolicy, at: root)
+        let revokedVisualMouseRightClick = try runVisualMouseRightClickMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseRightClickOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("revoked visual mouse right-click grant sends zero move/down/up events and preserves the token",
+              revokedVisualMouseRightClick.policyReadWhileHoldingLock &&
+                revokedVisualMouseRightClick.screenshotTokenMatches &&
+                revokedVisualMouseRightClick.screenshotWindowIDMatches &&
+                revokedVisualMouseRightClick.targetIdentityMatches &&
+                revokedVisualMouseRightClick.screenshotWindowIdentityMatches &&
+                !revokedVisualMouseRightClick.policyAllowsMutation &&
+                !revokedVisualMouseRightClick.tokenConsumed &&
+                revokedVisualMouseRightClick.dispatchCount == 0)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let replacedVisualMouseRightClickToken = try runVisualMouseRightClickMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseRightClickOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: "replacement-right-click-shot",
+            foregroundIsKnownOtherApp: true, at: root)
+        check("visual mouse right-click token mismatch sends zero events and preserves token",
+              !replacedVisualMouseRightClickToken.screenshotTokenMatches &&
+                !replacedVisualMouseRightClickToken.tokenConsumed &&
+                replacedVisualMouseRightClickToken.dispatchCount == 0)
+
+        let changedVisualMouseRightClickWindow = try runVisualMouseRightClickMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseRightClickOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            expectedWindowID: 101, currentWindowID: 102,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("visual mouse right-click window ID mismatch sends zero events and preserves token",
+              !changedVisualMouseRightClickWindow.screenshotWindowIDMatches &&
+                !changedVisualMouseRightClickWindow.tokenConsumed &&
+                changedVisualMouseRightClickWindow.dispatchCount == 0)
+
+        let replacedVisualMouseRightClickTarget = try runVisualMouseRightClickMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseRightClickOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: wrongVisualMouseBundle,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("visual mouse right-click target bundle mismatch sends zero events and preserves token",
+              !replacedVisualMouseRightClickTarget.targetIdentityMatches &&
+                !replacedVisualMouseRightClickTarget.tokenConsumed &&
+                replacedVisualMouseRightClickTarget.dispatchCount == 0)
+
+        let replacedVisualMouseRightClickWindowIdentity = try runVisualMouseRightClickMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseRightClickOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: reusedVisualMousePID,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("visual mouse right-click screenshot process identity mismatch sends zero events and preserves token",
+              !replacedVisualMouseRightClickWindowIdentity.screenshotWindowIdentityMatches &&
+                !replacedVisualMouseRightClickWindowIdentity.tokenConsumed &&
+                replacedVisualMouseRightClickWindowIdentity.dispatchCount == 0)
+
+        let unknownVisualMouseRightClickForeground = try runVisualMouseRightClickMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseRightClickOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: false, at: root)
+        check("visual mouse right-click refuses when the foreground is not a known other app",
+              !unknownVisualMouseRightClickForeground.foregroundIsKnownOtherApp &&
+                !unknownVisualMouseRightClickForeground.tokenConsumed &&
+                unknownVisualMouseRightClickForeground.dispatchCount == 0)
+
+        try markPolicyUnavailable(at: root)
+        let unavailableVisualMouseRightClick = try runVisualMouseRightClickMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseRightClickOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("unavailable visual mouse right-click policy sends zero events and preserves token",
+              !unavailableVisualMouseRightClick.policyAllowsMutation &&
+                !unavailableVisualMouseRightClick.tokenConsumed &&
+                unavailableVisualMouseRightClick.dispatchCount == 0)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let allowedVisualMouseRightClick = try runVisualMouseRightClickMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseRightClickOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("authorized visual mouse right-click consumes one token and dispatches move/right-down/right-up once",
+              allowedVisualMouseRightClick.policyReadWhileHoldingLock &&
+                allowedVisualMouseRightClick.screenshotTokenMatches &&
+                allowedVisualMouseRightClick.screenshotWindowIDMatches &&
+                allowedVisualMouseRightClick.targetIdentityMatches &&
+                allowedVisualMouseRightClick.screenshotWindowIdentityMatches &&
+                allowedVisualMouseRightClick.foregroundIsKnownOtherApp &&
+                allowedVisualMouseRightClick.policyAllowsMutation &&
+                allowedVisualMouseRightClick.tokenConsumed &&
+                allowedVisualMouseRightClick.mouseMoveEvents == 1 &&
+                allowedVisualMouseRightClick.rightMouseDownEvents == 1 &&
+                allowedVisualMouseRightClick.rightMouseUpEvents == 1 &&
+                allowedVisualMouseRightClick.dispatchCount == 3)
+
+        guard let visualMouseDoubleClickOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+            tool: "mac_mouse", background: true, consumesScreenshotBaseline: true,
+            action: "double_click") else {
+            throw TestFailure.missingNativeInputPolicyMapping
+        }
+        check("background screenshot-bound visual mouse double-click maps exactly to observation plus backgroundInput",
+              visualMouseDoubleClickOperations == [.observation, .backgroundInput])
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let doubleClickEntryState = AppAccessPolicyStore.load(at: root)
+        check("visual mouse double-click entry grant allows the exact synthetic target route",
+              AppAccessPolicyEnforcement.allows(
+                doubleClickEntryState, bundleIdentifier: targetBundleID,
+                operations: visualMouseDoubleClickOperations) &&
+                AppAccessPolicyEnforcement.matchesAXProcessIdentity(axRefIdentity, axRefIdentity))
+
+        try AppAccessPolicyStore.save(revokedPolicy, at: root)
+        let revokedVisualMouseDoubleClick = try runVisualMouseDoubleClickMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseDoubleClickOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("revoked visual mouse double-click grant sends zero events and preserves the token",
+              revokedVisualMouseDoubleClick.policyReadWhileHoldingLock &&
+                revokedVisualMouseDoubleClick.screenshotTokenMatches &&
+                revokedVisualMouseDoubleClick.screenshotWindowIDMatches &&
+                revokedVisualMouseDoubleClick.targetIdentityMatches &&
+                revokedVisualMouseDoubleClick.screenshotWindowIdentityMatches &&
+                revokedVisualMouseDoubleClick.foregroundIsKnownOtherApp &&
+                !revokedVisualMouseDoubleClick.policyAllowsMutation &&
+                !revokedVisualMouseDoubleClick.tokenConsumed &&
+                revokedVisualMouseDoubleClick.dispatchCount == 0)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let replacedVisualMouseDoubleClickToken = try runVisualMouseDoubleClickMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseDoubleClickOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: "replacement-double-click-shot",
+            foregroundIsKnownOtherApp: true, at: root)
+        check("visual mouse double-click token mismatch sends zero events and preserves the token",
+              !replacedVisualMouseDoubleClickToken.screenshotTokenMatches &&
+                !replacedVisualMouseDoubleClickToken.tokenConsumed &&
+                replacedVisualMouseDoubleClickToken.dispatchCount == 0)
+
+        let changedVisualMouseDoubleClickWindow = try runVisualMouseDoubleClickMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseDoubleClickOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            expectedWindowID: 101, currentWindowID: 102,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("visual mouse double-click window ID mismatch sends zero events and preserves the token",
+              !changedVisualMouseDoubleClickWindow.screenshotWindowIDMatches &&
+                !changedVisualMouseDoubleClickWindow.tokenConsumed &&
+                changedVisualMouseDoubleClickWindow.dispatchCount == 0)
+
+        let mismatchedVisualMouseDoubleClickTarget = try runVisualMouseDoubleClickMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseDoubleClickOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: reusedVisualMousePID,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("visual mouse double-click target process identity mismatch sends zero events and preserves the token",
+              !mismatchedVisualMouseDoubleClickTarget.targetIdentityMatches &&
+                !mismatchedVisualMouseDoubleClickTarget.tokenConsumed &&
+                mismatchedVisualMouseDoubleClickTarget.dispatchCount == 0)
+
+        let mismatchedVisualMouseDoubleClickWindowIdentity = try runVisualMouseDoubleClickMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseDoubleClickOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: reusedVisualMousePID,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("visual mouse double-click screenshot process identity mismatch sends zero events and preserves the token",
+              !mismatchedVisualMouseDoubleClickWindowIdentity.screenshotWindowIdentityMatches &&
+                !mismatchedVisualMouseDoubleClickWindowIdentity.tokenConsumed &&
+                mismatchedVisualMouseDoubleClickWindowIdentity.dispatchCount == 0)
+
+        let unknownVisualMouseDoubleClickForeground = try runVisualMouseDoubleClickMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseDoubleClickOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: false, at: root)
+        check("visual mouse double-click refuses an unknown or target foreground and preserves the token",
+              !unknownVisualMouseDoubleClickForeground.foregroundIsKnownOtherApp &&
+                !unknownVisualMouseDoubleClickForeground.tokenConsumed &&
+                unknownVisualMouseDoubleClickForeground.dispatchCount == 0)
+
+        try markPolicyUnavailable(at: root)
+        let unavailableVisualMouseDoubleClick = try runVisualMouseDoubleClickMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseDoubleClickOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("unavailable visual mouse double-click policy sends zero events and preserves the token",
+              !unavailableVisualMouseDoubleClick.policyAllowsMutation &&
+                !unavailableVisualMouseDoubleClick.tokenConsumed &&
+                unavailableVisualMouseDoubleClick.dispatchCount == 0)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let allowedVisualMouseDoubleClick = try runVisualMouseDoubleClickMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseDoubleClickOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("authorized visual mouse double-click consumes one token and dispatches one move plus exactly two left down/up pairs",
+              allowedVisualMouseDoubleClick.policyReadWhileHoldingLock &&
+                allowedVisualMouseDoubleClick.screenshotTokenMatches &&
+                allowedVisualMouseDoubleClick.screenshotWindowIDMatches &&
+                allowedVisualMouseDoubleClick.targetIdentityMatches &&
+                allowedVisualMouseDoubleClick.screenshotWindowIdentityMatches &&
+                allowedVisualMouseDoubleClick.foregroundIsKnownOtherApp &&
+                allowedVisualMouseDoubleClick.policyAllowsMutation &&
+                allowedVisualMouseDoubleClick.tokenConsumed &&
+                allowedVisualMouseDoubleClick.mouseMoveEvents == 1 &&
+                allowedVisualMouseDoubleClick.leftMouseDownEvents == 2 &&
+                allowedVisualMouseDoubleClick.leftMouseUpEvents == 2 &&
+                allowedVisualMouseDoubleClick.dispatchCount == 5)
+
+        let skyLightMouseScreenshotID = "synthetic-skylight-mouse-capture"
+        let skyLightMouseWindowID = 202
+        let skyLightMouseForegroundIdentity = AppAccessPolicyAXProcessIdentity(
+            pid: 813, processStartSeconds: 410, processStartMicroseconds: 19,
+            bundleIdentifier: controlBundleID)
+        let changedSkyLightMouseForegroundIdentity = AppAccessPolicyAXProcessIdentity(
+            pid: 813, processStartSeconds: 411, processStartMicroseconds: 19,
+            bundleIdentifier: controlBundleID)
+
+        func checkSkyLightMouseRefusal(_ name: String, _ result: SkyLightMouseMutationResult,
+                                       reasonFailed: Bool) {
+            check(name, reasonFailed && !result.authorizationAllowed && result.tokenPreserved &&
+                    result.dispatchCount == 0 && result.leftMouseDownEvents == 0 &&
+                    result.leftMouseUpEvents == 0 && result.clickStates.isEmpty)
+        }
+
+        for action in ["click", "double_click"] {
+            guard let skyLightMouseOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                tool: "mac_mouse", background: true, consumesScreenshotBaseline: true, action: action) else {
+                throw TestFailure.missingNativeInputPolicyMapping
+            }
+            check("background screenshot-bound SkyLight mouse \(action) maps exactly to observation plus backgroundInput",
+                  skyLightMouseOperations == [.observation, .backgroundInput])
+
+            try AppAccessPolicyStore.save(initialPolicy, at: root)
+            let revokedSkyLightMouse = try runSkyLightMouseMutation(
+                action: action, bundleIdentifier: targetBundleID, operations: skyLightMouseOperations,
+                expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+                screenshotWindowIdentity: axRefIdentity,
+                expectedScreenshotID: skyLightMouseScreenshotID,
+                currentScreenshotID: skyLightMouseScreenshotID,
+                expectedWindowID: skyLightMouseWindowID, currentWindowID: skyLightMouseWindowID,
+                expectedForegroundIdentity: skyLightMouseForegroundIdentity,
+                currentForegroundIdentity: skyLightMouseForegroundIdentity, at: root)
+            check("entry SkyLight mouse \(action) grant permits the exact synthetic target route",
+                  revokedSkyLightMouse.exactRouteMatches && revokedSkyLightMouse.targetIdentityMatches &&
+                    revokedSkyLightMouse.screenshotWindowIdentityMatches &&
+                    revokedSkyLightMouse.foregroundIdentityMatches &&
+                    revokedSkyLightMouse.policyAllowsMutation)
+
+            try AppAccessPolicyStore.save(revokedPolicy, at: root)
+            let revoked = try runSkyLightMouseMutation(
+                action: action, bundleIdentifier: targetBundleID, operations: skyLightMouseOperations,
+                expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+                screenshotWindowIdentity: axRefIdentity,
+                expectedScreenshotID: skyLightMouseScreenshotID,
+                currentScreenshotID: skyLightMouseScreenshotID,
+                expectedWindowID: skyLightMouseWindowID, currentWindowID: skyLightMouseWindowID,
+                expectedForegroundIdentity: skyLightMouseForegroundIdentity,
+                currentForegroundIdentity: skyLightMouseForegroundIdentity, at: root)
+            checkSkyLightMouseRefusal("revoked SkyLight mouse \(action) grant preserves its token and sends zero events",
+                                      revoked, reasonFailed: !revoked.policyAllowsMutation)
+
+            try AppAccessPolicyStore.save(initialPolicy, at: root)
+            let replacedToken = try runSkyLightMouseMutation(
+                action: action, bundleIdentifier: targetBundleID, operations: skyLightMouseOperations,
+                expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+                screenshotWindowIdentity: axRefIdentity,
+                expectedScreenshotID: skyLightMouseScreenshotID,
+                currentScreenshotID: "replacement-skylight-mouse-capture",
+                expectedWindowID: skyLightMouseWindowID, currentWindowID: skyLightMouseWindowID,
+                expectedForegroundIdentity: skyLightMouseForegroundIdentity,
+                currentForegroundIdentity: skyLightMouseForegroundIdentity, at: root)
+            checkSkyLightMouseRefusal("SkyLight mouse \(action) token mismatch preserves its token and sends zero events",
+                                      replacedToken, reasonFailed: !replacedToken.screenshotTokenMatches)
+
+            let changedWindow = try runSkyLightMouseMutation(
+                action: action, bundleIdentifier: targetBundleID, operations: skyLightMouseOperations,
+                expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+                screenshotWindowIdentity: axRefIdentity,
+                expectedScreenshotID: skyLightMouseScreenshotID,
+                currentScreenshotID: skyLightMouseScreenshotID,
+                expectedWindowID: skyLightMouseWindowID, currentWindowID: skyLightMouseWindowID + 1,
+                expectedForegroundIdentity: skyLightMouseForegroundIdentity,
+                currentForegroundIdentity: skyLightMouseForegroundIdentity, at: root)
+            checkSkyLightMouseRefusal("SkyLight mouse \(action) window mismatch preserves its token and sends zero events",
+                                      changedWindow, reasonFailed: !changedWindow.screenshotWindowIDMatches)
+
+            let changedTarget = AppAccessPolicyAXProcessIdentity(
+                pid: axRefIdentity.pid + 1, processStartSeconds: axRefIdentity.processStartSeconds,
+                processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+                bundleIdentifier: targetBundleID)
+            let mismatchedTarget = try runSkyLightMouseMutation(
+                action: action, bundleIdentifier: targetBundleID, operations: skyLightMouseOperations,
+                expectedTargetIdentity: axRefIdentity, currentTargetIdentity: changedTarget,
+                screenshotWindowIdentity: axRefIdentity,
+                expectedScreenshotID: skyLightMouseScreenshotID,
+                currentScreenshotID: skyLightMouseScreenshotID,
+                expectedWindowID: skyLightMouseWindowID, currentWindowID: skyLightMouseWindowID,
+                expectedForegroundIdentity: skyLightMouseForegroundIdentity,
+                currentForegroundIdentity: skyLightMouseForegroundIdentity, at: root)
+            checkSkyLightMouseRefusal("SkyLight mouse \(action) target process mismatch preserves its token and sends zero events",
+                                      mismatchedTarget, reasonFailed: !mismatchedTarget.targetIdentityMatches)
+
+            let reusedWindowPID = AppAccessPolicyAXProcessIdentity(
+                pid: axRefIdentity.pid,
+                processStartSeconds: axRefIdentity.processStartSeconds + 1,
+                processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+                bundleIdentifier: targetBundleID)
+            let mismatchedScreenshotWindow = try runSkyLightMouseMutation(
+                action: action, bundleIdentifier: targetBundleID, operations: skyLightMouseOperations,
+                expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+                screenshotWindowIdentity: reusedWindowPID,
+                expectedScreenshotID: skyLightMouseScreenshotID,
+                currentScreenshotID: skyLightMouseScreenshotID,
+                expectedWindowID: skyLightMouseWindowID, currentWindowID: skyLightMouseWindowID,
+                expectedForegroundIdentity: skyLightMouseForegroundIdentity,
+                currentForegroundIdentity: skyLightMouseForegroundIdentity, at: root)
+            checkSkyLightMouseRefusal("SkyLight mouse \(action) screenshot-window identity mismatch preserves its token and sends zero events",
+                                      mismatchedScreenshotWindow,
+                                      reasonFailed: !mismatchedScreenshotWindow.screenshotWindowIdentityMatches)
+
+            let unknownForeground = try runSkyLightMouseMutation(
+                action: action, bundleIdentifier: targetBundleID, operations: skyLightMouseOperations,
+                expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+                screenshotWindowIdentity: axRefIdentity,
+                expectedScreenshotID: skyLightMouseScreenshotID,
+                currentScreenshotID: skyLightMouseScreenshotID,
+                expectedWindowID: skyLightMouseWindowID, currentWindowID: skyLightMouseWindowID,
+                expectedForegroundIdentity: skyLightMouseForegroundIdentity,
+                currentForegroundIdentity: nil, at: root)
+            checkSkyLightMouseRefusal("SkyLight mouse \(action) with unknown foreground preserves its token and sends zero events",
+                                      unknownForeground,
+                                      reasonFailed: !unknownForeground.foregroundIsKnownOtherApp)
+
+            let targetForeground = try runSkyLightMouseMutation(
+                action: action, bundleIdentifier: targetBundleID, operations: skyLightMouseOperations,
+                expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+                screenshotWindowIdentity: axRefIdentity,
+                expectedScreenshotID: skyLightMouseScreenshotID,
+                currentScreenshotID: skyLightMouseScreenshotID,
+                expectedWindowID: skyLightMouseWindowID, currentWindowID: skyLightMouseWindowID,
+                expectedForegroundIdentity: skyLightMouseForegroundIdentity,
+                currentForegroundIdentity: axRefIdentity, at: root)
+            checkSkyLightMouseRefusal("SkyLight mouse \(action) with target foreground preserves its token and sends zero events",
+                                      targetForeground,
+                                      reasonFailed: !targetForeground.foregroundIsKnownOtherApp)
+
+            let changedForeground = try runSkyLightMouseMutation(
+                action: action, bundleIdentifier: targetBundleID, operations: skyLightMouseOperations,
+                expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+                screenshotWindowIdentity: axRefIdentity,
+                expectedScreenshotID: skyLightMouseScreenshotID,
+                currentScreenshotID: skyLightMouseScreenshotID,
+                expectedWindowID: skyLightMouseWindowID, currentWindowID: skyLightMouseWindowID,
+                expectedForegroundIdentity: skyLightMouseForegroundIdentity,
+                currentForegroundIdentity: changedSkyLightMouseForegroundIdentity, at: root)
+            checkSkyLightMouseRefusal("SkyLight mouse \(action) with changed foreground identity preserves its token and sends zero events",
+                                      changedForeground,
+                                      reasonFailed: !changedForeground.foregroundIdentityMatches)
+
+            try markPolicyUnavailable(at: root)
+            let unavailable = try runSkyLightMouseMutation(
+                action: action, bundleIdentifier: targetBundleID, operations: skyLightMouseOperations,
+                expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+                screenshotWindowIdentity: axRefIdentity,
+                expectedScreenshotID: skyLightMouseScreenshotID,
+                currentScreenshotID: skyLightMouseScreenshotID,
+                expectedWindowID: skyLightMouseWindowID, currentWindowID: skyLightMouseWindowID,
+                expectedForegroundIdentity: skyLightMouseForegroundIdentity,
+                currentForegroundIdentity: skyLightMouseForegroundIdentity, at: root)
+            checkSkyLightMouseRefusal("unavailable SkyLight mouse \(action) policy preserves its token and sends zero events",
+                                      unavailable, reasonFailed: !unavailable.policyAllowsMutation)
+
+            try AppAccessPolicyStore.save(initialPolicy, at: root)
+            let authorized = try runSkyLightMouseMutation(
+                action: action, bundleIdentifier: targetBundleID, operations: skyLightMouseOperations,
+                expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+                screenshotWindowIdentity: axRefIdentity,
+                expectedScreenshotID: skyLightMouseScreenshotID,
+                currentScreenshotID: skyLightMouseScreenshotID,
+                expectedWindowID: skyLightMouseWindowID, currentWindowID: skyLightMouseWindowID,
+                expectedForegroundIdentity: skyLightMouseForegroundIdentity,
+                currentForegroundIdentity: skyLightMouseForegroundIdentity, at: root)
+            let expectedPairCount = action == "click" ? 1 : 2
+            let expectedClickStates = action == "click" ? [1] : [1, 2]
+            check("authorized SkyLight mouse \(action) uses the exact route, consumes one token, and sends \(expectedPairCount) complete pair(s)",
+                  authorized.policyReadWhileHoldingLock && authorized.exactRouteMatches &&
+                    authorized.screenshotTokenMatches && authorized.screenshotWindowIDMatches &&
+                    authorized.targetIdentityMatches && authorized.screenshotWindowIdentityMatches &&
+                    authorized.foregroundIdentityMatches && authorized.foregroundIsKnownOtherApp &&
+                    authorized.policyAllowsMutation && authorized.authorizationAllowed &&
+                    authorized.tokenConsumptionCount == 1 &&
+                    authorized.leftMouseDownEvents == expectedPairCount &&
+                    authorized.leftMouseUpEvents == expectedPairCount &&
+                    authorized.clickStates == expectedClickStates &&
+                    authorized.dispatchCount == expectedPairCount * 2)
+        }
+
+        guard let visualMouseDragOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+            tool: "mac_mouse", background: true, consumesScreenshotBaseline: true, action: "drag") else {
+            throw TestFailure.missingNativeInputPolicyMapping
+        }
+        check("background screenshot-bound visual mouse drag maps exactly to observation plus backgroundInput",
+              visualMouseDragOperations == [.observation, .backgroundInput])
+
+        try AppAccessPolicyStore.save(revokedPolicy, at: root)
+        let revokedVisualMouseDrag = try runVisualMouseDragMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseDragOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("revoked visual mouse drag grant sends zero events and preserves the screenshot token",
+              revokedVisualMouseDrag.policyReadWhileHoldingLock &&
+                revokedVisualMouseDrag.screenshotTokenMatches &&
+                revokedVisualMouseDrag.screenshotWindowIDMatches &&
+                revokedVisualMouseDrag.targetIdentityMatches &&
+                revokedVisualMouseDrag.screenshotWindowIdentityMatches &&
+                revokedVisualMouseDrag.foregroundIsKnownOtherApp &&
+                !revokedVisualMouseDrag.policyAllowsMutation &&
+                !revokedVisualMouseDrag.tokenConsumed && revokedVisualMouseDrag.dispatchCount == 0)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let replacedVisualMouseDragToken = try runVisualMouseDragMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseDragOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: "replacement-drag-shot",
+            foregroundIsKnownOtherApp: true, at: root)
+        check("visual mouse drag token mismatch sends zero events and preserves the token",
+              !replacedVisualMouseDragToken.screenshotTokenMatches &&
+                !replacedVisualMouseDragToken.tokenConsumed && replacedVisualMouseDragToken.dispatchCount == 0)
+
+        let changedVisualMouseDragWindow = try runVisualMouseDragMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseDragOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            expectedWindowID: 101, currentWindowID: 102,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("visual mouse drag screenshot window mismatch sends zero events and preserves the token",
+              !changedVisualMouseDragWindow.screenshotWindowIDMatches &&
+                !changedVisualMouseDragWindow.tokenConsumed && changedVisualMouseDragWindow.dispatchCount == 0)
+
+        let mismatchedVisualMouseDragTarget = try runVisualMouseDragMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseDragOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: reusedVisualMousePID,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("visual mouse drag target process identity mismatch sends zero events and preserves the token",
+              !mismatchedVisualMouseDragTarget.targetIdentityMatches &&
+                !mismatchedVisualMouseDragTarget.tokenConsumed && mismatchedVisualMouseDragTarget.dispatchCount == 0)
+
+        let mismatchedVisualMouseDragWindowIdentity = try runVisualMouseDragMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseDragOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: reusedVisualMousePID,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("visual mouse drag screenshot-window process identity mismatch sends zero events and preserves the token",
+              !mismatchedVisualMouseDragWindowIdentity.screenshotWindowIdentityMatches &&
+                !mismatchedVisualMouseDragWindowIdentity.tokenConsumed &&
+                mismatchedVisualMouseDragWindowIdentity.dispatchCount == 0)
+
+        let unknownVisualMouseDragForeground = try runVisualMouseDragMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseDragOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: false, at: root)
+        check("visual mouse drag refuses an unknown or target foreground and preserves the token",
+              !unknownVisualMouseDragForeground.foregroundIsKnownOtherApp &&
+                !unknownVisualMouseDragForeground.tokenConsumed &&
+                unknownVisualMouseDragForeground.dispatchCount == 0)
+
+        try markPolicyUnavailable(at: root)
+        let unavailableVisualMouseDrag = try runVisualMouseDragMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseDragOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("unavailable visual mouse drag policy sends zero events and preserves the token",
+              !unavailableVisualMouseDrag.policyAllowsMutation &&
+                !unavailableVisualMouseDrag.tokenConsumed && unavailableVisualMouseDrag.dispatchCount == 0)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let allowedVisualMouseDrag = try runVisualMouseDragMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseDragOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("authorized visual mouse drag consumes one token and dispatches the exact 15-event drag group",
+              allowedVisualMouseDrag.policyReadWhileHoldingLock &&
+                allowedVisualMouseDrag.screenshotTokenMatches &&
+                allowedVisualMouseDrag.screenshotWindowIDMatches &&
+                allowedVisualMouseDrag.targetIdentityMatches &&
+                allowedVisualMouseDrag.screenshotWindowIdentityMatches &&
+                allowedVisualMouseDrag.foregroundIsKnownOtherApp &&
+                allowedVisualMouseDrag.policyAllowsMutation && allowedVisualMouseDrag.tokenConsumed &&
+                allowedVisualMouseDrag.mouseMoveEvents == 1 &&
+                allowedVisualMouseDrag.leftMouseDownEvents == 1 &&
+                allowedVisualMouseDrag.leftMouseDraggedEvents == 12 &&
+                allowedVisualMouseDrag.leftMouseUpEvents == 1 &&
+                allowedVisualMouseDrag.dispatchCount == 15)
+
+        guard let visualMouseMoveOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+            tool: "mac_mouse", background: true, consumesScreenshotBaseline: true, action: "move") else {
+            throw TestFailure.missingNativeInputPolicyMapping
+        }
+        check("background screenshot-bound visual mouse move maps exactly to observation plus backgroundInput",
+              visualMouseMoveOperations == [.observation, .backgroundInput])
+        // Explicit method=mouse and auto after AXMouseUnavailable share this managed pre-dispatch contract.
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let visualMouseMoveEntryState = AppAccessPolicyStore.load(at: root)
+        check("visual mouse move entry grant allows the exact synthetic target route",
+              AppAccessPolicyEnforcement.allows(
+                visualMouseMoveEntryState, bundleIdentifier: targetBundleID,
+                operations: visualMouseMoveOperations) &&
+                AppAccessPolicyEnforcement.matchesAXProcessIdentity(axRefIdentity, axRefIdentity))
+
+        try AppAccessPolicyStore.save(revokedPolicy, at: root)
+        let revokedVisualMouseMove = try runVisualMouseMoveMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseMoveOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("revoked visual mouse move grant sends zero events and preserves the screenshot token",
+              revokedVisualMouseMove.policyReadWhileHoldingLock &&
+                revokedVisualMouseMove.screenshotTokenMatches &&
+                revokedVisualMouseMove.screenshotWindowIDMatches &&
+                revokedVisualMouseMove.targetIdentityMatches &&
+                revokedVisualMouseMove.screenshotWindowIdentityMatches &&
+                revokedVisualMouseMove.foregroundIsKnownOtherApp &&
+                !revokedVisualMouseMove.policyAllowsMutation &&
+                !revokedVisualMouseMove.tokenConsumed && revokedVisualMouseMove.dispatchCount == 0)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let replacedVisualMouseMoveToken = try runVisualMouseMoveMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseMoveOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: "replacement-visual-mouse-move-shot",
+            foregroundIsKnownOtherApp: true, at: root)
+        check("visual mouse move token mismatch sends zero events and preserves the token",
+              !replacedVisualMouseMoveToken.screenshotTokenMatches &&
+                !replacedVisualMouseMoveToken.tokenConsumed &&
+                replacedVisualMouseMoveToken.dispatchCount == 0)
+
+        let changedVisualMouseMoveWindow = try runVisualMouseMoveMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseMoveOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            expectedWindowID: 101, currentWindowID: 102,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("visual mouse move window ID mismatch sends zero events and preserves the token",
+              !changedVisualMouseMoveWindow.screenshotWindowIDMatches &&
+                !changedVisualMouseMoveWindow.tokenConsumed &&
+                changedVisualMouseMoveWindow.dispatchCount == 0)
+
+        let reusedVisualMouseMovePID = AppAccessPolicyAXProcessIdentity(
+            pid: axRefIdentity.pid, processStartSeconds: axRefIdentity.processStartSeconds + 1,
+            processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+            bundleIdentifier: axRefIdentity.bundleIdentifier)
+        let mismatchedVisualMouseMoveTarget = try runVisualMouseMoveMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseMoveOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: reusedVisualMouseMovePID,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("visual mouse move target process identity mismatch sends zero events and preserves the token",
+              !mismatchedVisualMouseMoveTarget.targetIdentityMatches &&
+                !mismatchedVisualMouseMoveTarget.tokenConsumed &&
+                mismatchedVisualMouseMoveTarget.dispatchCount == 0)
+
+        let mismatchedVisualMouseMoveWindowIdentity = try runVisualMouseMoveMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseMoveOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: reusedVisualMouseMovePID,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("visual mouse move screenshot-window process identity mismatch sends zero events and preserves the token",
+              !mismatchedVisualMouseMoveWindowIdentity.screenshotWindowIdentityMatches &&
+                !mismatchedVisualMouseMoveWindowIdentity.tokenConsumed &&
+                mismatchedVisualMouseMoveWindowIdentity.dispatchCount == 0)
+
+        let unknownVisualMouseMoveForeground = try runVisualMouseMoveMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseMoveOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: false, at: root)
+        check("visual mouse move refuses an unknown or target foreground and preserves the token",
+              !unknownVisualMouseMoveForeground.foregroundIsKnownOtherApp &&
+                !unknownVisualMouseMoveForeground.tokenConsumed &&
+                unknownVisualMouseMoveForeground.dispatchCount == 0)
+
+        try markPolicyUnavailable(at: root)
+        let unavailableVisualMouseMove = try runVisualMouseMoveMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseMoveOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("unavailable visual mouse move policy sends zero events and preserves the token",
+              !unavailableVisualMouseMove.policyAllowsMutation &&
+                !unavailableVisualMouseMove.tokenConsumed &&
+                unavailableVisualMouseMove.dispatchCount == 0)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let allowedVisualMouseMove = try runVisualMouseMoveMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseMoveOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("authorized visual mouse move consumes one token and dispatches exactly one mouseMoved event",
+              allowedVisualMouseMove.policyReadWhileHoldingLock &&
+                allowedVisualMouseMove.screenshotTokenMatches &&
+                allowedVisualMouseMove.screenshotWindowIDMatches &&
+                allowedVisualMouseMove.targetIdentityMatches &&
+                allowedVisualMouseMove.screenshotWindowIdentityMatches &&
+                allowedVisualMouseMove.foregroundIsKnownOtherApp &&
+                allowedVisualMouseMove.policyAllowsMutation && allowedVisualMouseMove.tokenConsumed &&
+                allowedVisualMouseMove.mouseMoveEvents == 1 && allowedVisualMouseMove.dispatchCount == 1)
 
         guard let visualTypeTextOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
             tool: "mac_type_text", background: true, consumesScreenshotBaseline: true) else {
@@ -1096,6 +2552,192 @@ private enum AppAccessPolicyQueuedRevocationTests {
                 allowedSkyLightPairs.keyUpEvents == 3 &&
                 allowedSkyLightPairs.dispatchCount == 6)
 
+        // Windowed SkyLight contracts exercise the local route policy/store component only;
+        // they do not call an MCP handler, CGEvent, SkyLight SPI, or a real app.
+        let windowedSkyKeyOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+            tool: "mac_key", background: true, consumesScreenshotBaseline: true)
+        let windowedSkyTypeTextOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+            tool: "mac_type_text", background: true, consumesScreenshotBaseline: true)
+        guard let windowedSkyKeyOperations, let windowedSkyTypeTextOperations else {
+            throw TestFailure.missingNativeInputPolicyMapping
+        }
+        check("windowed sky_key maps exactly to observation plus backgroundInput",
+              windowedSkyKeyOperations == [.observation, .backgroundInput])
+        check("windowed SkyLight type text maps exactly to observation plus backgroundInput",
+              windowedSkyTypeTextOperations == [.observation, .backgroundInput])
+
+        let windowedScreenshotID = "synthetic-windowed-skylight-capture"
+        let windowedWindowID = 88
+        let windowedForegroundPID = skyLightForegroundIdentity.pid
+        for (tool, operations) in [("mac_key", windowedSkyKeyOperations),
+                                   ("mac_type_text", windowedSkyTypeTextOperations)] {
+            try AppAccessPolicyStore.save(initialPolicy, at: root)
+            check("windowed \(tool) synthetic entry grant is allowed",
+                  AppAccessPolicyEnforcement.allows(
+                    AppAccessPolicyStore.load(at: root), bundleIdentifier: targetBundleID,
+                    operations: operations))
+            try AppAccessPolicyStore.save(revokedPolicy, at: root)
+            let revokedBeforeFirstWindowedPair = try runWindowedSkyLightKeyboardMutation(
+                tool: tool, bundleIdentifier: targetBundleID, operations: operations,
+                expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+                currentWindowIdentity: axRefIdentity,
+                expectedScreenshotID: windowedScreenshotID, currentScreenshotID: windowedScreenshotID,
+                expectedWindowID: windowedWindowID, currentWindowID: windowedWindowID,
+                expectedForegroundPID: windowedForegroundPID, currentForegroundPID: windowedForegroundPID,
+                responderRouteMatches: true, pairCount: 3, at: root,
+                afterCompletingPair: { _ in })
+            check("revoked windowed \(tool) grant before the first pair sends zero events and preserves token",
+                  revokedBeforeFirstWindowedPair.policyReadCount == 1 &&
+                    revokedBeforeFirstWindowedPair.screenshotTokenMatchedBeforeFirstPair &&
+                    !revokedBeforeFirstWindowedPair.policyAllowsMutation &&
+                    revokedBeforeFirstWindowedPair.completedPairs == 0 &&
+                    revokedBeforeFirstWindowedPair.tokenConsumptionCount == 0 &&
+                    revokedBeforeFirstWindowedPair.dispatchCount == 0)
+        }
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let revokedBetweenWindowedPairs = try runWindowedSkyLightKeyboardMutation(
+            tool: "mac_type_text", bundleIdentifier: targetBundleID, operations: windowedSkyTypeTextOperations,
+            expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentWindowIdentity: axRefIdentity,
+            expectedScreenshotID: windowedScreenshotID, currentScreenshotID: windowedScreenshotID,
+            expectedWindowID: windowedWindowID, currentWindowID: windowedWindowID,
+            expectedForegroundPID: windowedForegroundPID, currentForegroundPID: windowedForegroundPID,
+            responderRouteMatches: true, pairCount: 3, at: root,
+            afterCompletingPair: { completedPair in
+                if completedPair == 1 { try AppAccessPolicyStore.save(revokedPolicy, at: root) }
+            })
+        check("windowed SkyLight revoke between pairs blocks next down and finishes previous key-up",
+              revokedBetweenWindowedPairs.policyReadCount == 2 &&
+                revokedBetweenWindowedPairs.refusedBeforePair == 2 &&
+                revokedBetweenWindowedPairs.completedPairs == 1 &&
+                revokedBetweenWindowedPairs.keyDownEvents == 1 &&
+                revokedBetweenWindowedPairs.keyUpEvents == 1 &&
+                revokedBetweenWindowedPairs.tokenConsumptionCount == 1 &&
+                revokedBetweenWindowedPairs.outcomeUnknownAfterPartialInput)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let replacedWindowedToken = try runWindowedSkyLightKeyboardMutation(
+            tool: "mac_key", bundleIdentifier: targetBundleID, operations: windowedSkyKeyOperations,
+            expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentWindowIdentity: axRefIdentity,
+            expectedScreenshotID: windowedScreenshotID, currentScreenshotID: "replacement-windowed-shot",
+            expectedWindowID: windowedWindowID, currentWindowID: windowedWindowID,
+            expectedForegroundPID: windowedForegroundPID, currentForegroundPID: windowedForegroundPID,
+            responderRouteMatches: true, pairCount: 1, at: root,
+            afterCompletingPair: { _ in })
+        check("windowed screenshot token mismatch refuses before consumption and dispatch",
+              !replacedWindowedToken.screenshotTokenMatchedBeforeFirstPair &&
+                replacedWindowedToken.completedPairs == 0 &&
+                replacedWindowedToken.tokenConsumptionCount == 0 &&
+                replacedWindowedToken.dispatchCount == 0)
+
+        let changedWindowedWindowID = try runWindowedSkyLightKeyboardMutation(
+            tool: "mac_key", bundleIdentifier: targetBundleID, operations: windowedSkyKeyOperations,
+            expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentWindowIdentity: axRefIdentity,
+            expectedScreenshotID: windowedScreenshotID, currentScreenshotID: windowedScreenshotID,
+            expectedWindowID: windowedWindowID, currentWindowID: windowedWindowID + 1,
+            expectedForegroundPID: windowedForegroundPID, currentForegroundPID: windowedForegroundPID,
+            responderRouteMatches: true, pairCount: 1, at: root,
+            afterCompletingPair: { _ in })
+        check("windowed screenshot window ID mismatch sends zero events and preserves token",
+              !changedWindowedWindowID.windowIDMatches && changedWindowedWindowID.completedPairs == 0 &&
+                changedWindowedWindowID.tokenConsumptionCount == 0 && changedWindowedWindowID.dispatchCount == 0)
+
+        let reusedWindowedPID = AppAccessPolicyAXProcessIdentity(
+            pid: axRefIdentity.pid, processStartSeconds: axRefIdentity.processStartSeconds + 1,
+            processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+            bundleIdentifier: axRefIdentity.bundleIdentifier)
+        let changedWindowedTarget = try runWindowedSkyLightKeyboardMutation(
+            tool: "mac_type_text", bundleIdentifier: targetBundleID, operations: windowedSkyTypeTextOperations,
+            expectedTargetIdentity: axRefIdentity, currentTargetIdentity: reusedWindowedPID,
+            currentWindowIdentity: axRefIdentity,
+            expectedScreenshotID: windowedScreenshotID, currentScreenshotID: windowedScreenshotID,
+            expectedWindowID: windowedWindowID, currentWindowID: windowedWindowID,
+            expectedForegroundPID: windowedForegroundPID, currentForegroundPID: windowedForegroundPID,
+            responderRouteMatches: true, pairCount: 1, at: root,
+            afterCompletingPair: { _ in })
+        check("windowed target PID reuse/process-start mismatch sends zero events and preserves token",
+              !changedWindowedTarget.targetIdentityMatches && changedWindowedTarget.completedPairs == 0 &&
+                changedWindowedTarget.tokenConsumptionCount == 0 && changedWindowedTarget.dispatchCount == 0)
+
+        let changedWindowedCaptureIdentity = try runWindowedSkyLightKeyboardMutation(
+            tool: "mac_key", bundleIdentifier: targetBundleID, operations: windowedSkyKeyOperations,
+            expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentWindowIdentity: reusedWindowedPID,
+            expectedScreenshotID: windowedScreenshotID, currentScreenshotID: windowedScreenshotID,
+            expectedWindowID: windowedWindowID, currentWindowID: windowedWindowID,
+            expectedForegroundPID: windowedForegroundPID, currentForegroundPID: windowedForegroundPID,
+            responderRouteMatches: true, pairCount: 1, at: root,
+            afterCompletingPair: { _ in })
+        check("windowed capture process identity mismatch sends zero events and preserves token",
+              !changedWindowedCaptureIdentity.screenshotWindowIdentityMatches &&
+                changedWindowedCaptureIdentity.completedPairs == 0 &&
+                changedWindowedCaptureIdentity.tokenConsumptionCount == 0 &&
+                changedWindowedCaptureIdentity.dispatchCount == 0)
+
+        let changedWindowedForeground = try runWindowedSkyLightKeyboardMutation(
+            tool: "mac_key", bundleIdentifier: targetBundleID, operations: windowedSkyKeyOperations,
+            expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentWindowIdentity: axRefIdentity,
+            expectedScreenshotID: windowedScreenshotID, currentScreenshotID: windowedScreenshotID,
+            expectedWindowID: windowedWindowID, currentWindowID: windowedWindowID,
+            expectedForegroundPID: windowedForegroundPID, currentForegroundPID: windowedForegroundPID + 1,
+            responderRouteMatches: true, pairCount: 1, at: root,
+            afterCompletingPair: { _ in })
+        check("windowed expected foreground mismatch sends zero events",
+              !changedWindowedForeground.foregroundPIDMatches && changedWindowedForeground.dispatchCount == 0)
+
+        let changedWindowedResponder = try runWindowedSkyLightKeyboardMutation(
+            tool: "mac_type_text", bundleIdentifier: targetBundleID, operations: windowedSkyTypeTextOperations,
+            expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentWindowIdentity: axRefIdentity,
+            expectedScreenshotID: windowedScreenshotID, currentScreenshotID: windowedScreenshotID,
+            expectedWindowID: windowedWindowID, currentWindowID: windowedWindowID,
+            expectedForegroundPID: windowedForegroundPID, currentForegroundPID: windowedForegroundPID,
+            responderRouteMatches: false, pairCount: 1, at: root,
+            afterCompletingPair: { _ in })
+        check("windowed expected responder mismatch sends zero events",
+              !changedWindowedResponder.responderRouteMatches && changedWindowedResponder.dispatchCount == 0)
+
+        try markPolicyUnavailable(at: root)
+        let unavailableWindowedKeyboard = try runWindowedSkyLightKeyboardMutation(
+            tool: "mac_key", bundleIdentifier: targetBundleID, operations: windowedSkyKeyOperations,
+            expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentWindowIdentity: axRefIdentity,
+            expectedScreenshotID: windowedScreenshotID, currentScreenshotID: windowedScreenshotID,
+            expectedWindowID: windowedWindowID, currentWindowID: windowedWindowID,
+            expectedForegroundPID: windowedForegroundPID, currentForegroundPID: windowedForegroundPID,
+            responderRouteMatches: true, pairCount: 1, at: root,
+            afterCompletingPair: { _ in })
+        check("unavailable windowed SkyLight policy sends zero events and preserves token",
+              !unavailableWindowedKeyboard.policyAllowsMutation &&
+                unavailableWindowedKeyboard.completedPairs == 0 &&
+                unavailableWindowedKeyboard.tokenConsumptionCount == 0 &&
+                unavailableWindowedKeyboard.dispatchCount == 0)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let allowedWindowedPairs = try runWindowedSkyLightKeyboardMutation(
+            tool: "mac_type_text", bundleIdentifier: targetBundleID, operations: windowedSkyTypeTextOperations,
+            expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentWindowIdentity: axRefIdentity,
+            expectedScreenshotID: windowedScreenshotID, currentScreenshotID: windowedScreenshotID,
+            expectedWindowID: windowedWindowID, currentWindowID: windowedWindowID,
+            expectedForegroundPID: windowedForegroundPID, currentForegroundPID: windowedForegroundPID,
+            responderRouteMatches: true, pairCount: 3, at: root,
+            afterCompletingPair: { _ in })
+        check("authorized windowed SkyLight route completes multiple pairs and consumes token once",
+              allowedWindowedPairs.policyReadCount == 3 &&
+                allowedWindowedPairs.screenshotTokenMatchedBeforeFirstPair &&
+                allowedWindowedPairs.targetIdentityMatches &&
+                allowedWindowedPairs.screenshotWindowIdentityMatches &&
+                allowedWindowedPairs.windowIDMatches && allowedWindowedPairs.foregroundPIDMatches &&
+                allowedWindowedPairs.responderRouteMatches && allowedWindowedPairs.policyAllowsMutation &&
+                allowedWindowedPairs.completedPairs == 3 && allowedWindowedPairs.tokenConsumptionCount == 1 &&
+                allowedWindowedPairs.keyDownEvents == 3 && allowedWindowedPairs.keyUpEvents == 3 &&
+                allowedWindowedPairs.dispatchCount == 6)
+
         let allowedControlResult = try runQueuedMutation(
             bundleIdentifier: controlBundleID, operations: mutationOperations, at: root,
             whileRequestQueued: {})
@@ -1166,6 +2808,81 @@ private enum AppAccessPolicyQueuedRevocationTests {
                                    policyReadWhileHoldingLock: policyReadWhileHoldingLock,
                                    policyAllowsMutation: policyAllowsMutation,
                                    dispatchCount: dispatchCount)
+    }
+
+    private static func runWebAccessibilityMutation(
+        bundleIdentifier: String,
+        route: AppAccessPolicyAXObservationRoute,
+        treeRoute: AppAccessPolicyAXObservationRoute,
+        expectedIdentity: AppAccessPolicyAXProcessIdentity,
+        currentTargetIdentity: AppAccessPolicyAXProcessIdentity,
+        at root: URL,
+        afterEntryCheck: () throws -> Void,
+        afterDispatchingSetter: (Int) throws -> Void
+    ) throws -> WebAccessibilityMutationResult {
+        let lock = SharedLock("app-access-web-accessibility-\(UUID().uuidString)")
+        let cancellation = Cancellation()
+        defer { lock.unlock() }
+        guard try lock.lock(timeout: 1, cancellation: cancellation) else {
+            throw TestFailure.couldNotAcquireCurrentOwnerLock
+        }
+
+        let routeMatches = route.requiredOperations == [.observation, .backgroundInput] &&
+            treeRoute.requiredOperations == [.observation]
+        let entryState = AppAccessPolicyStore.load(at: root)
+        let entryRouteAllowed = routeMatches && expectedIdentity.bundleIdentifier == bundleIdentifier &&
+            AppAccessPolicyEnforcement.allowsAXObservationRequest(
+                state: entryState, route: route, target: .identified(expectedIdentity))
+        try afterEntryCheck()
+
+        var policyReadWhileHoldingLock = lock.isHeld
+        var targetIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedIdentity, currentTargetIdentity) &&
+            currentTargetIdentity.bundleIdentifier == bundleIdentifier
+        var settersDispatched = 0
+        var flagStatuses = ["not_attempted", "not_attempted"]
+        var refusedBeforeSetter: Int?
+
+        for setterIndex in 0..<flagStatuses.count {
+            policyReadWhileHoldingLock = policyReadWhileHoldingLock && lock.isHeld
+            let currentPolicy = AppAccessPolicyStore.load(at: root)
+            targetIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+                expectedIdentity, currentTargetIdentity) &&
+                currentTargetIdentity.bundleIdentifier == bundleIdentifier
+            let policyAllowsSetter = AppAccessPolicyEnforcement.allowsAXObservationRequest(
+                state: currentPolicy, route: route, target: .identified(currentTargetIdentity))
+            guard policyReadWhileHoldingLock, routeMatches, targetIdentityMatches,
+                  policyAllowsSetter else {
+                flagStatuses[setterIndex] = "permission_denied"
+                refusedBeforeSetter = setterIndex + 1
+                break
+            }
+
+            // This stands for one accepted AX flag setter; no AX API is called by the test.
+            settersDispatched += 1
+            flagStatuses[setterIndex] = "accepted"
+            try afterDispatchingSetter(setterIndex + 1)
+        }
+
+        policyReadWhileHoldingLock = policyReadWhileHoldingLock && lock.isHeld
+        let treePolicy = AppAccessPolicyStore.load(at: root)
+        let treeAllowed = policyReadWhileHoldingLock && routeMatches && targetIdentityMatches &&
+            AppAccessPolicyEnforcement.allowsAXObservationRequest(
+                state: treePolicy, route: treeRoute, target: .identified(currentTargetIdentity))
+        let treeReadCount = treeAllowed ? 1 : 0
+        let failureDetailsPreservePartialAcknowledgement = treeReadCount == 0 &&
+            flagStatuses.contains("accepted")
+
+        return WebAccessibilityMutationResult(
+            policyReadWhileHoldingLock: policyReadWhileHoldingLock,
+            entryRouteAllowed: entryRouteAllowed,
+            targetIdentityMatches: targetIdentityMatches,
+            routeMatches: routeMatches,
+            settersDispatched: settersDispatched,
+            flagStatuses: flagStatuses,
+            refusedBeforeSetter: refusedBeforeSetter,
+            treeReadCount: treeReadCount,
+            failureDetailsPreservePartialAcknowledgement: failureDetailsPreservePartialAcknowledgement)
     }
 
     private static func runGroupedMutation(bundleIdentifier: String,
@@ -1349,6 +3066,232 @@ private enum AppAccessPolicyQueuedRevocationTests {
                                            dispatchCount: allowed ? 2 : 0)
     }
 
+    private static func runForegroundScrollMutation(bundleIdentifier: String,
+                                                    operations: [AppAccessPolicyOperation],
+                                                    expectedIdentity: AppAccessPolicyAXProcessIdentity,
+                                                    currentTargetIdentity: AppAccessPolicyAXProcessIdentity,
+                                                    currentForegroundIdentity: AppAccessPolicyAXProcessIdentity,
+                                                    at root: URL,
+                                                    afterIdentityCheck: () throws -> Void = {}) throws -> ForegroundScrollMutationResult {
+        let lock = SharedLock("app-access-foreground-scroll-\(UUID().uuidString)")
+        let cancellation = Cancellation()
+        defer { lock.unlock() }
+        guard try lock.lock(timeout: 1, cancellation: cancellation) else {
+            throw TestFailure.couldNotAcquireCurrentOwnerLock
+        }
+
+        let policyReadWhileHoldingLock = lock.isHeld
+        let entryPolicy = AppAccessPolicyStore.load(at: root)
+        let entryPolicyAllowsMutation = AppAccessPolicyEnforcement.allows(
+            entryPolicy, bundleIdentifier: bundleIdentifier, operations: operations)
+        let targetIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedIdentity, currentTargetIdentity) && currentTargetIdentity.bundleIdentifier == bundleIdentifier
+        let foregroundIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedIdentity, currentForegroundIdentity)
+        try afterIdentityCheck()
+        let latestPolicy = AppAccessPolicyStore.load(at: root)
+        let policyAllowsMutation = AppAccessPolicyEnforcement.allows(
+            latestPolicy, bundleIdentifier: bundleIdentifier, operations: operations)
+        let allowed = policyReadWhileHoldingLock && targetIdentityMatches &&
+            foregroundIdentityMatches && entryPolicyAllowsMutation && policyAllowsMutation
+        return ForegroundScrollMutationResult(
+            policyReadWhileHoldingLock: policyReadWhileHoldingLock,
+            entryPolicyAllowsMutation: entryPolicyAllowsMutation,
+            targetIdentityMatches: targetIdentityMatches,
+            foregroundIdentityMatches: foregroundIdentityMatches,
+            policyAllowsMutation: policyAllowsMutation,
+            scrollEventCount: allowed ? 1 : 0)
+    }
+
+    private static func runForegroundMouseMutation(action: String,
+                                                   bundleIdentifier: String,
+                                                   operations: [AppAccessPolicyOperation],
+                                                   expectedIdentity: AppAccessPolicyAXProcessIdentity,
+                                                   currentTargetIdentity: AppAccessPolicyAXProcessIdentity,
+                                                   currentForegroundIdentity: AppAccessPolicyAXProcessIdentity,
+                                                   at root: URL,
+                                                   afterIdentityCheck: () throws -> Void = {}) throws -> ForegroundMouseMutationResult {
+        let lock = SharedLock("app-access-foreground-mouse-\(UUID().uuidString)")
+        let cancellation = Cancellation()
+        defer { lock.unlock() }
+        guard try lock.lock(timeout: 1, cancellation: cancellation) else {
+            throw TestFailure.couldNotAcquireCurrentOwnerLock
+        }
+
+        let policyReadWhileHoldingLock = lock.isHeld
+        let entryPolicy = AppAccessPolicyStore.load(at: root)
+        let entryPolicyAllowsMutation = AppAccessPolicyEnforcement.allows(
+            entryPolicy, bundleIdentifier: bundleIdentifier, operations: operations)
+        let targetIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedIdentity, currentTargetIdentity) && currentTargetIdentity.bundleIdentifier == bundleIdentifier
+        let foregroundIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedIdentity, currentForegroundIdentity)
+        try afterIdentityCheck()
+        let latestPolicy = AppAccessPolicyStore.load(at: root)
+        let policyAllowsMutation = AppAccessPolicyEnforcement.allows(
+            latestPolicy, bundleIdentifier: bundleIdentifier, operations: operations)
+        let eventGroupCount: Int?
+        switch action {
+        case "move": eventGroupCount = 1
+        case "click", "right_click": eventGroupCount = 2
+        case "double_click": eventGroupCount = 4
+        case "drag": eventGroupCount = 14
+        default: eventGroupCount = nil
+        }
+        let allowed = policyReadWhileHoldingLock && entryPolicyAllowsMutation &&
+            targetIdentityMatches && foregroundIdentityMatches && policyAllowsMutation
+        return ForegroundMouseMutationResult(
+            policyReadWhileHoldingLock: policyReadWhileHoldingLock,
+            entryPolicyAllowsMutation: entryPolicyAllowsMutation,
+            targetIdentityMatches: targetIdentityMatches,
+            foregroundIdentityMatches: foregroundIdentityMatches,
+            policyAllowsMutation: policyAllowsMutation,
+            eventCount: allowed ? (eventGroupCount ?? 0) : 0)
+    }
+
+    private static func runForegroundTypeTextMutation(
+        bundleIdentifier: String,
+        operations: [AppAccessPolicyOperation],
+        expectedIdentity: AppAccessPolicyAXProcessIdentity,
+        currentTargetIdentity: AppAccessPolicyAXProcessIdentity,
+        currentForegroundIdentity: AppAccessPolicyAXProcessIdentity,
+        at root: URL,
+        afterClipboardStaging: () throws -> Bool = { false }
+    ) throws -> ForegroundTypeTextMutationResult {
+        let lock = SharedLock("app-access-foreground-type-text-\(UUID().uuidString)")
+        let cancellation = Cancellation()
+        defer { lock.unlock() }
+        guard try lock.lock(timeout: 1, cancellation: cancellation) else {
+            throw TestFailure.couldNotAcquireCurrentOwnerLock
+        }
+
+        let policyReadWhileHoldingLock = lock.isHeld
+        let entryPolicy = AppAccessPolicyStore.load(at: root)
+        let entryPolicyAllowsMutation = AppAccessPolicyEnforcement.allows(
+            entryPolicy, bundleIdentifier: bundleIdentifier, operations: operations)
+        let targetIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedIdentity, currentTargetIdentity) && currentTargetIdentity.bundleIdentifier == bundleIdentifier
+        let foregroundIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedIdentity, currentForegroundIdentity)
+        let preStagePolicy = AppAccessPolicyStore.load(at: root)
+        let preStagePolicyAllowsMutation = AppAccessPolicyEnforcement.allows(
+            preStagePolicy, bundleIdentifier: bundleIdentifier, operations: operations)
+
+        let clipboardStaged = policyReadWhileHoldingLock && entryPolicyAllowsMutation &&
+            preStagePolicyAllowsMutation && targetIdentityMatches && foregroundIdentityMatches
+        var dispatchPolicyAllowsMutation = false
+        var dispatchPolicyUnavailable = false
+        var pasteEventCount = 0
+        var priorClipboardRestored = false
+        var newerClipboardPreserved = false
+
+        if clipboardStaged {
+            let temporaryChangeCount = 8
+            let externalClipboardChange = try afterClipboardStaging()
+            let currentChangeCount = temporaryChangeCount + (externalClipboardChange ? 1 : 0)
+            let dispatchPolicy = AppAccessPolicyStore.load(at: root)
+            if case .unavailable = dispatchPolicy { dispatchPolicyUnavailable = true }
+            dispatchPolicyAllowsMutation = AppAccessPolicyEnforcement.allows(
+                dispatchPolicy, bundleIdentifier: bundleIdentifier, operations: operations)
+            let authorized = targetIdentityMatches && foregroundIdentityMatches &&
+                dispatchPolicyAllowsMutation
+            pasteEventCount = authorized ? 2 : 0
+
+            // Mirrors typeText's change-count guard: restore the saved clipboard only while the
+            // temporary clipboard is still current; preserve any newer external clipboard write.
+            if currentChangeCount == temporaryChangeCount {
+                priorClipboardRestored = true
+            } else {
+                newerClipboardPreserved = true
+            }
+        }
+
+        return ForegroundTypeTextMutationResult(
+            policyReadWhileHoldingLock: policyReadWhileHoldingLock,
+            entryPolicyAllowsMutation: entryPolicyAllowsMutation,
+            preStagePolicyAllowsMutation: preStagePolicyAllowsMutation,
+            targetIdentityMatches: targetIdentityMatches,
+            foregroundIdentityMatches: foregroundIdentityMatches,
+            dispatchPolicyAllowsMutation: dispatchPolicyAllowsMutation,
+            dispatchPolicyUnavailable: dispatchPolicyUnavailable,
+            clipboardStaged: clipboardStaged,
+            pasteEventCount: pasteEventCount,
+            priorClipboardRestored: priorClipboardRestored,
+            newerClipboardPreserved: newerClipboardPreserved)
+    }
+
+    private static func runPastePayloadMutation(
+        tool: String,
+        bundleIdentifier: String,
+        operations: [AppAccessPolicyOperation],
+        expectedTargetIdentity: AppAccessPolicyAXProcessIdentity,
+        currentTargetIdentity: AppAccessPolicyAXProcessIdentity,
+        screenshotWindowIdentity: AppAccessPolicyAXProcessIdentity,
+        expectedForegroundIdentity: AppAccessPolicyAXProcessIdentity,
+        currentForegroundIdentity: AppAccessPolicyAXProcessIdentity,
+        expectedScreenshotID: String,
+        currentScreenshotID: String,
+        expectedWindowID: Int,
+        currentWindowID: Int,
+        at root: URL,
+        beforeStaging: () throws -> Void = {}
+    ) throws -> PastePayloadMutationResult {
+        let lock = SharedLock("app-access-paste-payload-\(UUID().uuidString)")
+        let cancellation = Cancellation()
+        defer { lock.unlock() }
+        guard try lock.lock(timeout: 1, cancellation: cancellation) else {
+            throw TestFailure.couldNotAcquireCurrentOwnerLock
+        }
+
+        let policyReadWhileHoldingLock = lock.isHeld
+        let route = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+            tool: tool, background: true, consumesScreenshotBaseline: true)
+        let routeMatches = route == [.observation, .backgroundInput] && route == operations
+        let entryPolicy = AppAccessPolicyStore.load(at: root)
+        let entryPolicyAllowsMutation = routeMatches && AppAccessPolicyEnforcement.allows(
+            entryPolicy, bundleIdentifier: bundleIdentifier, operations: operations)
+        let targetIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedTargetIdentity, currentTargetIdentity) &&
+            currentTargetIdentity.bundleIdentifier == bundleIdentifier
+        let screenshotWindowIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedTargetIdentity, screenshotWindowIdentity)
+        let foregroundIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedForegroundIdentity, currentForegroundIdentity)
+        let screenshotTokenMatches = expectedScreenshotID == currentScreenshotID
+        let windowIdentityMatches = expectedWindowID == currentWindowID
+
+        try beforeStaging()
+
+        let preStagePolicy = AppAccessPolicyStore.load(at: root)
+        let policyUnavailable: Bool
+        if case .unavailable = preStagePolicy {
+            policyUnavailable = true
+        } else {
+            policyUnavailable = false
+        }
+        let preStagePolicyAllowsMutation = routeMatches && AppAccessPolicyEnforcement.allows(
+            preStagePolicy, bundleIdentifier: bundleIdentifier, operations: operations)
+        let mayStage = policyReadWhileHoldingLock && entryPolicyAllowsMutation && routeMatches &&
+            targetIdentityMatches && screenshotWindowIdentityMatches && foregroundIdentityMatches &&
+            screenshotTokenMatches && windowIdentityMatches && preStagePolicyAllowsMutation
+        let clipboardStageCount = mayStage ? 1 : 0
+        let pasteEventCount = mayStage ? 2 : 0
+
+        return PastePayloadMutationResult(
+            policyReadWhileHoldingLock: policyReadWhileHoldingLock,
+            entryPolicyAllowsMutation: entryPolicyAllowsMutation,
+            routeMatches: routeMatches,
+            targetIdentityMatches: targetIdentityMatches,
+            screenshotWindowIdentityMatches: screenshotWindowIdentityMatches,
+            foregroundIdentityMatches: foregroundIdentityMatches,
+            screenshotTokenMatches: screenshotTokenMatches,
+            windowIdentityMatches: windowIdentityMatches,
+            preStagePolicyAllowsMutation: preStagePolicyAllowsMutation,
+            policyUnavailable: policyUnavailable,
+            clipboardStageCount: clipboardStageCount,
+            pasteEventCount: pasteEventCount)
+    }
+
     private static func runVisualKeyMutation(bundleIdentifier: String,
                                              operations: [AppAccessPolicyOperation],
                                              expectedIdentity: AppAccessPolicyAXProcessIdentity,
@@ -1428,6 +3371,177 @@ private enum AppAccessPolicyQueuedRevocationTests {
             mouseMoveEvents: allowed ? 1 : 0,
             leftMouseDownEvents: allowed ? 1 : 0,
             leftMouseUpEvents: allowed ? 1 : 0)
+    }
+
+    private static func runVisualMouseRightClickMutation(
+        bundleIdentifier: String, operations: [AppAccessPolicyOperation],
+        expectedIdentity: AppAccessPolicyAXProcessIdentity,
+        currentTargetIdentity: AppAccessPolicyAXProcessIdentity,
+        screenshotWindowIdentity: AppAccessPolicyAXProcessIdentity,
+        expectedScreenshotID: String, currentScreenshotID: String,
+        expectedWindowID: Int = 101, currentWindowID: Int = 101,
+        foregroundIsKnownOtherApp: Bool, at root: URL
+    ) throws -> VisualMouseRightClickMutationResult {
+        let lock = SharedLock("app-access-visual-mouse-right-click-\(UUID().uuidString)")
+        let cancellation = Cancellation()
+        defer { lock.unlock() }
+        guard try lock.lock(timeout: 1, cancellation: cancellation) else {
+            throw TestFailure.couldNotAcquireCurrentOwnerLock
+        }
+
+        let policyReadWhileHoldingLock = lock.isHeld
+        let currentPolicy = AppAccessPolicyStore.load(at: root)
+        let screenshotTokenMatches = expectedScreenshotID == currentScreenshotID
+        let screenshotWindowIDMatches = expectedWindowID == currentWindowID
+        let targetIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedIdentity, currentTargetIdentity)
+        let screenshotWindowIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedIdentity, screenshotWindowIdentity)
+        let policyAllowsMutation = AppAccessPolicyEnforcement.allows(
+            currentPolicy, bundleIdentifier: bundleIdentifier, operations: operations)
+        let allowed = policyReadWhileHoldingLock && screenshotTokenMatches && screenshotWindowIDMatches &&
+            targetIdentityMatches && screenshotWindowIdentityMatches && foregroundIsKnownOtherApp &&
+            policyAllowsMutation
+        return VisualMouseRightClickMutationResult(
+            policyReadWhileHoldingLock: policyReadWhileHoldingLock,
+            screenshotTokenMatches: screenshotTokenMatches,
+            screenshotWindowIDMatches: screenshotWindowIDMatches,
+            targetIdentityMatches: targetIdentityMatches,
+            screenshotWindowIdentityMatches: screenshotWindowIdentityMatches,
+            foregroundIsKnownOtherApp: foregroundIsKnownOtherApp,
+            policyAllowsMutation: policyAllowsMutation,
+            tokenConsumed: allowed,
+            mouseMoveEvents: allowed ? 1 : 0,
+            rightMouseDownEvents: allowed ? 1 : 0,
+            rightMouseUpEvents: allowed ? 1 : 0)
+    }
+
+    private static func runVisualMouseDoubleClickMutation(
+        bundleIdentifier: String, operations: [AppAccessPolicyOperation],
+        expectedIdentity: AppAccessPolicyAXProcessIdentity,
+        currentTargetIdentity: AppAccessPolicyAXProcessIdentity,
+        screenshotWindowIdentity: AppAccessPolicyAXProcessIdentity,
+        expectedScreenshotID: String, currentScreenshotID: String,
+        expectedWindowID: Int = 101, currentWindowID: Int = 101,
+        foregroundIsKnownOtherApp: Bool, at root: URL
+    ) throws -> VisualMouseDoubleClickMutationResult {
+        let lock = SharedLock("app-access-visual-mouse-double-click-\(UUID().uuidString)")
+        let cancellation = Cancellation()
+        defer { lock.unlock() }
+        guard try lock.lock(timeout: 1, cancellation: cancellation) else {
+            throw TestFailure.couldNotAcquireCurrentOwnerLock
+        }
+
+        let policyReadWhileHoldingLock = lock.isHeld
+        let currentPolicy = AppAccessPolicyStore.load(at: root)
+        let screenshotTokenMatches = expectedScreenshotID == currentScreenshotID
+        let screenshotWindowIDMatches = expectedWindowID == currentWindowID
+        let targetIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedIdentity, currentTargetIdentity)
+        let screenshotWindowIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedIdentity, screenshotWindowIdentity)
+        let policyAllowsMutation = AppAccessPolicyEnforcement.allows(
+            currentPolicy, bundleIdentifier: bundleIdentifier, operations: operations)
+        let allowed = policyReadWhileHoldingLock && screenshotTokenMatches && screenshotWindowIDMatches &&
+            targetIdentityMatches && screenshotWindowIdentityMatches && foregroundIsKnownOtherApp &&
+            policyAllowsMutation
+        return VisualMouseDoubleClickMutationResult(
+            policyReadWhileHoldingLock: policyReadWhileHoldingLock,
+            screenshotTokenMatches: screenshotTokenMatches,
+            screenshotWindowIDMatches: screenshotWindowIDMatches,
+            targetIdentityMatches: targetIdentityMatches,
+            screenshotWindowIdentityMatches: screenshotWindowIdentityMatches,
+            foregroundIsKnownOtherApp: foregroundIsKnownOtherApp,
+            policyAllowsMutation: policyAllowsMutation,
+            tokenConsumed: allowed,
+            mouseMoveEvents: allowed ? 1 : 0,
+            leftMouseDownEvents: allowed ? 2 : 0,
+            leftMouseUpEvents: allowed ? 2 : 0)
+    }
+
+    private static func runVisualMouseDragMutation(
+        bundleIdentifier: String, operations: [AppAccessPolicyOperation],
+        expectedIdentity: AppAccessPolicyAXProcessIdentity,
+        currentTargetIdentity: AppAccessPolicyAXProcessIdentity,
+        screenshotWindowIdentity: AppAccessPolicyAXProcessIdentity,
+        expectedScreenshotID: String, currentScreenshotID: String,
+        expectedWindowID: Int = 101, currentWindowID: Int = 101,
+        foregroundIsKnownOtherApp: Bool, at root: URL
+    ) throws -> VisualMouseDragMutationResult {
+        let lock = SharedLock("app-access-visual-mouse-drag-\(UUID().uuidString)")
+        let cancellation = Cancellation()
+        defer { lock.unlock() }
+        guard try lock.lock(timeout: 1, cancellation: cancellation) else {
+            throw TestFailure.couldNotAcquireCurrentOwnerLock
+        }
+
+        let policyReadWhileHoldingLock = lock.isHeld
+        let currentPolicy = AppAccessPolicyStore.load(at: root)
+        let screenshotTokenMatches = expectedScreenshotID == currentScreenshotID
+        let screenshotWindowIDMatches = expectedWindowID == currentWindowID
+        let targetIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedIdentity, currentTargetIdentity)
+        let screenshotWindowIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedIdentity, screenshotWindowIdentity)
+        let policyAllowsMutation = AppAccessPolicyEnforcement.allows(
+            currentPolicy, bundleIdentifier: bundleIdentifier, operations: operations)
+        let allowed = policyReadWhileHoldingLock && screenshotTokenMatches && screenshotWindowIDMatches &&
+            targetIdentityMatches && screenshotWindowIdentityMatches && foregroundIsKnownOtherApp &&
+            policyAllowsMutation
+        return VisualMouseDragMutationResult(
+            policyReadWhileHoldingLock: policyReadWhileHoldingLock,
+            screenshotTokenMatches: screenshotTokenMatches,
+            screenshotWindowIDMatches: screenshotWindowIDMatches,
+            targetIdentityMatches: targetIdentityMatches,
+            screenshotWindowIdentityMatches: screenshotWindowIdentityMatches,
+            foregroundIsKnownOtherApp: foregroundIsKnownOtherApp,
+            policyAllowsMutation: policyAllowsMutation,
+            tokenConsumed: allowed,
+            mouseMoveEvents: allowed ? 1 : 0,
+            leftMouseDownEvents: allowed ? 1 : 0,
+            leftMouseDraggedEvents: allowed ? 12 : 0,
+            leftMouseUpEvents: allowed ? 1 : 0)
+    }
+
+    private static func runVisualMouseMoveMutation(
+        bundleIdentifier: String, operations: [AppAccessPolicyOperation],
+        expectedIdentity: AppAccessPolicyAXProcessIdentity,
+        currentTargetIdentity: AppAccessPolicyAXProcessIdentity,
+        screenshotWindowIdentity: AppAccessPolicyAXProcessIdentity,
+        expectedScreenshotID: String, currentScreenshotID: String,
+        expectedWindowID: Int = 101, currentWindowID: Int = 101,
+        foregroundIsKnownOtherApp: Bool, at root: URL
+    ) throws -> VisualMouseMoveMutationResult {
+        let lock = SharedLock("app-access-visual-mouse-move-\(UUID().uuidString)")
+        let cancellation = Cancellation()
+        defer { lock.unlock() }
+        guard try lock.lock(timeout: 1, cancellation: cancellation) else {
+            throw TestFailure.couldNotAcquireCurrentOwnerLock
+        }
+
+        let policyReadWhileHoldingLock = lock.isHeld
+        let currentPolicy = AppAccessPolicyStore.load(at: root)
+        let screenshotTokenMatches = expectedScreenshotID == currentScreenshotID
+        let screenshotWindowIDMatches = expectedWindowID == currentWindowID
+        let targetIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedIdentity, currentTargetIdentity)
+        let screenshotWindowIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedIdentity, screenshotWindowIdentity)
+        let policyAllowsMutation = AppAccessPolicyEnforcement.allows(
+            currentPolicy, bundleIdentifier: bundleIdentifier, operations: operations)
+        let allowed = policyReadWhileHoldingLock && screenshotTokenMatches && screenshotWindowIDMatches &&
+            targetIdentityMatches && screenshotWindowIdentityMatches && foregroundIsKnownOtherApp &&
+            policyAllowsMutation
+        return VisualMouseMoveMutationResult(
+            policyReadWhileHoldingLock: policyReadWhileHoldingLock,
+            screenshotTokenMatches: screenshotTokenMatches,
+            screenshotWindowIDMatches: screenshotWindowIDMatches,
+            targetIdentityMatches: targetIdentityMatches,
+            screenshotWindowIdentityMatches: screenshotWindowIdentityMatches,
+            foregroundIsKnownOtherApp: foregroundIsKnownOtherApp,
+            policyAllowsMutation: policyAllowsMutation,
+            tokenConsumed: allowed,
+            mouseMoveEvents: allowed ? 1 : 0)
     }
 
     private static func runVisualTypeTextMutation(bundleIdentifier: String,
@@ -1581,6 +3695,158 @@ private enum AppAccessPolicyQueuedRevocationTests {
             try afterCompletingPair(completedPairs)
         }
         return result(refusedBeforePair: nil)
+    }
+
+    private static func runWindowedSkyLightKeyboardMutation(
+        tool: String, bundleIdentifier: String, operations: [AppAccessPolicyOperation],
+        expectedTargetIdentity: AppAccessPolicyAXProcessIdentity,
+        currentTargetIdentity: AppAccessPolicyAXProcessIdentity,
+        currentWindowIdentity: AppAccessPolicyAXProcessIdentity,
+        expectedScreenshotID: String, currentScreenshotID: String,
+        expectedWindowID: Int, currentWindowID: Int,
+        expectedForegroundPID: Int32, currentForegroundPID: Int32,
+        responderRouteMatches: Bool, pairCount: Int, at root: URL,
+        afterCompletingPair: (Int) throws -> Void
+    ) throws -> WindowedSkyLightKeyboardMutationResult {
+        guard pairCount > 0 else { throw TestFailure.noEventGroups }
+        let lock = SharedLock("app-access-windowed-skylight-keyboard-\(UUID().uuidString)")
+        let cancellation = Cancellation()
+        defer { lock.unlock() }
+        guard try lock.lock(timeout: 1, cancellation: cancellation) else {
+            throw TestFailure.couldNotAcquireCurrentOwnerLock
+        }
+
+        var policyReadCount = 0
+        var screenshotTokenMatchedBeforeFirstPair = false
+        var targetIdentityMatches = false
+        var screenshotWindowIdentityMatches = false
+        var windowIDMatches = false
+        var foregroundPIDMatches = false
+        var currentResponderRouteMatches = false
+        var policyAllowsMutation = false
+        var completedPairs = 0
+        var tokenConsumptionCount = 0
+        var keyDownEvents = 0
+        var keyUpEvents = 0
+
+        func result(refusedBeforePair: Int?) -> WindowedSkyLightKeyboardMutationResult {
+            WindowedSkyLightKeyboardMutationResult(
+                policyReadCount: policyReadCount,
+                screenshotTokenMatchedBeforeFirstPair: screenshotTokenMatchedBeforeFirstPair,
+                targetIdentityMatches: targetIdentityMatches,
+                screenshotWindowIdentityMatches: screenshotWindowIdentityMatches,
+                windowIDMatches: windowIDMatches,
+                foregroundPIDMatches: foregroundPIDMatches,
+                responderRouteMatches: currentResponderRouteMatches,
+                policyAllowsMutation: policyAllowsMutation,
+                completedPairs: completedPairs,
+                refusedBeforePair: refusedBeforePair,
+                tokenConsumptionCount: tokenConsumptionCount,
+                keyDownEvents: keyDownEvents,
+                keyUpEvents: keyUpEvents)
+        }
+
+        for pairIndex in 1...pairCount {
+            let policyReadWhileHoldingLock = lock.isHeld
+            let currentPolicy = AppAccessPolicyStore.load(at: root)
+            policyReadCount += 1
+            let screenshotIDMatches = expectedScreenshotID == currentScreenshotID
+            targetIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+                expectedTargetIdentity, currentTargetIdentity)
+            screenshotWindowIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+                expectedTargetIdentity, currentWindowIdentity)
+            windowIDMatches = expectedWindowID == currentWindowID
+            foregroundPIDMatches = expectedForegroundPID == currentForegroundPID
+            currentResponderRouteMatches = responderRouteMatches
+            if completedPairs == 0 {
+                screenshotTokenMatchedBeforeFirstPair = screenshotIDMatches && windowIDMatches
+            }
+            policyAllowsMutation = AppAccessPolicyEnforcement.allows(
+                currentPolicy, bundleIdentifier: bundleIdentifier, operations: operations)
+
+            let originalCaptureMatches = completedPairs > 0 || screenshotTokenMatchedBeforeFirstPair
+            let authorized = policyReadWhileHoldingLock && screenshotIDMatches && originalCaptureMatches &&
+                targetIdentityMatches && screenshotWindowIdentityMatches && windowIDMatches &&
+                foregroundPIDMatches && currentResponderRouteMatches && policyAllowsMutation
+            guard authorized else { return result(refusedBeforePair: pairIndex) }
+
+            let firstPair = completedPairs == 0
+            keyDownEvents += 1
+            if firstPair { tokenConsumptionCount += 1 }
+            keyUpEvents += 1
+            completedPairs += 1
+            try afterCompletingPair(completedPairs)
+        }
+        return result(refusedBeforePair: nil)
+    }
+
+    private static func runSkyLightMouseMutation(
+        action: String, bundleIdentifier: String, operations: [AppAccessPolicyOperation],
+        expectedTargetIdentity: AppAccessPolicyAXProcessIdentity,
+        currentTargetIdentity: AppAccessPolicyAXProcessIdentity,
+        screenshotWindowIdentity: AppAccessPolicyAXProcessIdentity,
+        expectedScreenshotID: String, currentScreenshotID: String,
+        expectedWindowID: Int, currentWindowID: Int,
+        expectedForegroundIdentity: AppAccessPolicyAXProcessIdentity,
+        currentForegroundIdentity: AppAccessPolicyAXProcessIdentity?, at root: URL
+    ) throws -> SkyLightMouseMutationResult {
+        guard action == "click" || action == "double_click" else {
+            throw TestFailure.noEventGroups
+        }
+        let lock = SharedLock("app-access-skylight-mouse-\(UUID().uuidString)")
+        let cancellation = Cancellation()
+        defer { lock.unlock() }
+        guard try lock.lock(timeout: 1, cancellation: cancellation) else {
+            throw TestFailure.couldNotAcquireCurrentOwnerLock
+        }
+
+        let policyReadWhileHoldingLock = lock.isHeld
+        let currentPolicy = AppAccessPolicyStore.load(at: root)
+        let mappedOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+            tool: "mac_mouse", background: true, consumesScreenshotBaseline: true, action: action)
+        let exactRouteMatches = mappedOperations == [.observation, .backgroundInput] &&
+            operations == [.observation, .backgroundInput] && mappedOperations == operations
+        let screenshotTokenMatches = expectedScreenshotID == currentScreenshotID
+        let screenshotWindowIDMatches = expectedWindowID == currentWindowID
+        let targetIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedTargetIdentity, currentTargetIdentity)
+        let screenshotWindowIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedTargetIdentity, screenshotWindowIdentity)
+        let foregroundIsKnownOtherApp = currentForegroundIdentity.map { identity in
+            identity.pid > 0 && identity.pid != expectedTargetIdentity.pid &&
+                identity.bundleIdentifier.map(AppAccessPolicy.isValidBundleIdentifier) == true
+        } ?? false
+        let foregroundIdentityMatches: Bool
+        if let currentForegroundIdentity {
+            foregroundIdentityMatches = expectedForegroundIdentity.pid != expectedTargetIdentity.pid &&
+                AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+                    expectedForegroundIdentity, currentForegroundIdentity)
+        } else {
+            foregroundIdentityMatches = false
+        }
+        let policyAllowsMutation = AppAccessPolicyEnforcement.allows(
+            currentPolicy, bundleIdentifier: bundleIdentifier, operations: operations)
+        let authorizationAllowed = policyReadWhileHoldingLock && exactRouteMatches &&
+            screenshotTokenMatches && screenshotWindowIDMatches && targetIdentityMatches &&
+            screenshotWindowIdentityMatches && foregroundIdentityMatches && foregroundIsKnownOtherApp &&
+            policyAllowsMutation
+        let pairCount = action == "click" ? 1 : 2
+        let clickStates = authorizationAllowed ? Array(1...pairCount) : []
+        return SkyLightMouseMutationResult(
+            policyReadWhileHoldingLock: policyReadWhileHoldingLock,
+            exactRouteMatches: exactRouteMatches,
+            screenshotTokenMatches: screenshotTokenMatches,
+            screenshotWindowIDMatches: screenshotWindowIDMatches,
+            targetIdentityMatches: targetIdentityMatches,
+            screenshotWindowIdentityMatches: screenshotWindowIdentityMatches,
+            foregroundIdentityMatches: foregroundIdentityMatches,
+            foregroundIsKnownOtherApp: foregroundIsKnownOtherApp,
+            policyAllowsMutation: policyAllowsMutation,
+            authorizationAllowed: authorizationAllowed,
+            tokenConsumptionCount: authorizationAllowed ? 1 : 0,
+            leftMouseDownEvents: authorizationAllowed ? pairCount : 0,
+            leftMouseUpEvents: authorizationAllowed ? pairCount : 0,
+            clickStates: clickStates)
     }
 
     private static func markPolicyUnavailable(at root: URL) throws {

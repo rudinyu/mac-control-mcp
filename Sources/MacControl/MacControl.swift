@@ -8066,9 +8066,12 @@ private final class MacControlServer: MCPServer {
               before.processIdentifier != target.processIdentifier else {
             throw ToolFailure("The foreground app is unknown or is the named target, so background mouse routing cannot be confirmed; no event was sent and the screenshot_id remains available. Retry only while another app is known to be in front.", .focusLost)
         }
-        if action == "click" {
-            _ = try recheckVisualMouseClickPolicy(args, target: target, window: window,
-                                                  entry: authorizationEntry)
+        if action == "move" || action == "click" || action == "double_click" || action == "right_click" || action == "drag" {
+            _ = try recheckVisualMousePolicy(
+                args, target: target, window: window, entry: authorizationEntry, action: action,
+                actionDescription: action == "move" ? "move" : (action == "right_click" ? "right click" :
+                    (action == "double_click" ? "double click" : (action == "drag" ? "drag" : "click"))),
+                requireKnownBackgroundForeground: action != "click")
         }
         // The UI may change without moving the window. Never reuse these coordinates after any mouse event.
         lastCapture = nil
@@ -8101,6 +8104,8 @@ private final class MacControlServer: MCPServer {
         }
         let (checkedTarget, checkedWindow, capture, foregroundBefore, _, _, _) =
             try skyLightInputTarget(args, requireKeyboardRoute: false, policyTool: "mac_mouse")
+        let expectedTargetIdentity = appAccessPolicyIdentity(target)?.identity
+        let expectedForegroundIdentity = appAccessPolicyIdentity(foregroundBefore)?.identity
         guard checkedTarget.processIdentifier == target.processIdentifier,
               checkedWindow.windowID == window.windowID,
               case .window = capture.coordinates else {
@@ -8144,8 +8149,18 @@ private final class MacControlServer: MCPServer {
         do {
             try cancellation.check()
             let targetFocus = try spi.makeTargetFocus(pid: target.processIdentifier, windowID: window.windowID)
+            let managedAuthorization = try recheckSkyLightMousePolicy(
+                args, action: action, target: target, window: window, capture: capture,
+                expectedTargetIdentity: expectedTargetIdentity,
+                expectedForegroundIdentity: expectedForegroundIdentity)
+            if managedAuthorization {
+                guard consumeVisualScreenshot(args) else {
+                    throw ToolFailure("The exact screenshot authorization changed before the SkyLight click; capture the target window again.", .staleScreenshot)
+                }
+            } else {
+                consumeVisualScreenshot(args)
+            }
             focus = targetFocus
-            consumeVisualScreenshot(args)
             try spi.beginTargetFocus(targetFocus)
             _ = try validateSkyLightInputContext(target, window: window, capture: capture)
             for pair in pairs {
@@ -8192,6 +8207,104 @@ private final class MacControlServer: MCPServer {
                 "window": window.windowRef.map { $0 as Any } ?? NSNull()]
             .merging(foreground.fields) { $1 }
             .merging(["message": "Posted a left-click sequence to the captured window of \(target.localizedName ?? window.appName) through the per-PID SkyLight path. The hardware cursor was not moved. Posting does not confirm receipt or handling; inspect the app before another effect."]) { $1 }
+    }
+
+    /// Rechecks a managed screenshot-bound SkyLight mouse route immediately before consuming its token.
+    /// Legacy keeps the established token and focus sequence; after authorization the complete click
+    /// sequence remains indivisible and follows the existing SkyLight focus restoration path.
+    private func recheckSkyLightMousePolicy(
+        _ args: [String: Any], action: String, target: NSRunningApplication,
+        window: ScreenshotWindowTarget, capture: CaptureSize,
+        expectedTargetIdentity: AppAccessPolicyAXProcessIdentity?,
+        expectedForegroundIdentity: AppAccessPolicyAXProcessIdentity?
+    ) throws -> Bool {
+        let policyState = AppAccessPolicyStore.load()
+        if case .legacy = policyState { return false }
+
+        func deny() -> ToolFailure {
+            ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+        }
+        func staleScreenshot() -> ToolFailure {
+            ToolFailure("The exact screenshot authorization changed before the SkyLight click; capture the target window again.",
+                        .staleScreenshot)
+        }
+
+        guard let screenshotID = args["screenshot_id"] as? String,
+              screenshotID == capture.screenshotID,
+              let currentCapture = lastCapture,
+              currentCapture.screenshotID == capture.screenshotID,
+              currentCapture.focusedPID == capture.focusedPID,
+              currentCapture.focusedProcessStart?.tv_sec == capture.focusedProcessStart?.tv_sec,
+              currentCapture.focusedProcessStart?.tv_usec == capture.focusedProcessStart?.tv_usec,
+              case .window(let capturedWindow, _) = capture.coordinates,
+              case .window(let currentCapturedWindow, _) = currentCapture.coordinates,
+              capturedWindow.pid == window.pid,
+              capturedWindow.processStart.tv_sec == window.processStart.tv_sec,
+              capturedWindow.processStart.tv_usec == window.processStart.tv_usec,
+              capturedWindow.windowID == window.windowID,
+              screenshotFramesMatch(capturedWindow.frame, window.frame),
+              currentCapturedWindow.pid == capturedWindow.pid,
+              currentCapturedWindow.processStart.tv_sec == capturedWindow.processStart.tv_sec,
+              currentCapturedWindow.processStart.tv_usec == capturedWindow.processStart.tv_usec,
+              currentCapturedWindow.windowID == capturedWindow.windowID,
+              screenshotFramesMatch(currentCapturedWindow.frame, capturedWindow.frame),
+              let expectedTargetIdentity,
+              expectedTargetIdentity.pid == Int32(target.processIdentifier),
+              expectedTargetIdentity.pid == Int32(window.pid),
+              expectedTargetIdentity.processStartSeconds == Int64(window.processStart.tv_sec),
+              expectedTargetIdentity.processStartMicroseconds == window.processStart.tv_usec,
+              let capturedForegroundPID = capture.focusedPID,
+              let capturedForegroundStart = capture.focusedProcessStart,
+              let expectedForegroundIdentity,
+              expectedForegroundIdentity.pid == capturedForegroundPID,
+              expectedForegroundIdentity.processStartSeconds == Int64(capturedForegroundStart.tv_sec),
+              expectedForegroundIdentity.processStartMicroseconds == capturedForegroundStart.tv_usec,
+              expectedForegroundIdentity.pid != expectedTargetIdentity.pid,
+              let operations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                tool: "mac_mouse", background: true, consumesScreenshotBaseline: true, action: action),
+              operations == [.observation, .backgroundInput],
+              let currentTarget = try nativeInputTarget(
+                args, tool: "mac_mouse", background: true, consumesScreenshotBaseline: true,
+                policyState: policyState, capturedWindow: window),
+              currentTarget.processIdentifier == target.processIdentifier,
+              appAccessPolicyIdentity(currentTarget)?.identity == expectedTargetIdentity,
+              appAccessPolicyIdentity(target)?.identity == expectedTargetIdentity else {
+            throw staleScreenshot()
+        }
+
+        let screenshotWindowIdentity = AppAccessPolicyAXProcessIdentity(
+            pid: Int32(capturedWindow.pid),
+            processStartSeconds: Int64(capturedWindow.processStart.tv_sec),
+            processStartMicroseconds: capturedWindow.processStart.tv_usec,
+            bundleIdentifier: expectedTargetIdentity.bundleIdentifier)
+        let currentScreenshotWindowIdentity = AppAccessPolicyAXProcessIdentity(
+            pid: Int32(currentCapturedWindow.pid),
+            processStartSeconds: Int64(currentCapturedWindow.processStart.tv_sec),
+            processStartMicroseconds: currentCapturedWindow.processStart.tv_usec,
+            bundleIdentifier: expectedTargetIdentity.bundleIdentifier)
+        guard AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+                expectedTargetIdentity, screenshotWindowIdentity),
+              AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+                expectedTargetIdentity, currentScreenshotWindowIdentity) else {
+            throw staleScreenshot()
+        }
+
+        let latestPolicy = AppAccessPolicyStore.load()
+        if case .legacy = latestPolicy { return false }
+        guard AppAccessPolicyEnforcement.allows(
+            latestPolicy, bundleIdentifier: expectedTargetIdentity.bundleIdentifier,
+            operations: operations) else {
+            throw deny()
+        }
+
+        guard let foreground = frontmostFromWorkspace(), !foreground.isTerminated,
+              foreground.processIdentifier != target.processIdentifier,
+              let foregroundIdentity = appAccessPolicyIdentity(foreground)?.identity,
+              foregroundIdentity == expectedForegroundIdentity else {
+            throw ToolFailure("The foreground app is unknown or changed from the screenshot baseline, so the SkyLight click is refused; the screenshot_id remains available.", .focusLost)
+        }
+        try cancellation.check()
+        return true
     }
 
     private func skyLightImagePoint(_ args: [String: Any], capture: CaptureSize) throws -> CGPoint {
@@ -8255,7 +8368,7 @@ private final class MacControlServer: MCPServer {
         if method == "mouse" {
             guard background else { throw ToolFailure("method=mouse is only available with background:true.") }
             let (visualTarget, window) = try visualInputWindow(args, policyTool: "mac_mouse")
-            let authorizationEntry = action == "click"
+            let authorizationEntry = action == "move" || action == "click" || action == "double_click" || action == "right_click" || action == "drag"
                 ? visualMouseAuthorizationEntry(target: visualTarget, window: window) : nil
             return try backgroundVisualMouse(args, action: action, target: visualTarget, window: window,
                                              authorizationEntry: authorizationEntry)
@@ -8263,7 +8376,7 @@ private final class MacControlServer: MCPServer {
         if background {
             let (visualTarget, window) = try backgroundInputWindow(
                 args, requireScreenshotID: false, policyTool: "mac_mouse")
-            let authorizationEntry = action == "click"
+            let authorizationEntry = action == "move" || action == "click" || action == "double_click" || action == "right_click" || action == "drag"
                 ? visualMouseAuthorizationEntry(target: visualTarget, window: window) : nil
             do {
                 return try backgroundMouse(args, action: action, target: visualTarget)
@@ -8277,6 +8390,12 @@ private final class MacControlServer: MCPServer {
         let capture = lastCapture
         let target = try nativeInputTarget(args, tool: "mac_mouse", background: false,
                                            consumesScreenshotBaseline: true, capturedCapture: capture)
+        let expectedTargetIdentity: AppAccessPolicyAXProcessIdentity?
+        if case .legacy = AppAccessPolicyStore.load() {
+            expectedTargetIdentity = nil
+        } else {
+            expectedTargetIdentity = target.flatMap { appAccessPolicyIdentity($0)?.identity }
+        }
         guard let capture else { throw ToolFailure("Call mac_screenshot before mac_mouse.", .staleScreenshot) }
         try validateScreenshotID(args, required: false)
         try validateDisplayCapture(capture)
@@ -8335,6 +8454,8 @@ private final class MacControlServer: MCPServer {
             events.append(try mouseEvent(.leftMouseUp, at: end))
         default: break
         }
+        try recheckForegroundMousePolicy(args, action: action, target: target,
+                                         capture: capture, expectedIdentity: expectedTargetIdentity)
         for (index, event) in events.enumerated() {
             event.post(tap: .cghidEventTap)
             // Spaces the drag steps out so apps see movement rather than a jump.
@@ -8349,6 +8470,49 @@ private final class MacControlServer: MCPServer {
             .merging(foreground) { $1 }
     }
 
+    /// Rechecks the managed foreground mouse grant and exact receiver before the first event in its group.
+    /// Legacy mode keeps the existing route and event behavior.
+    private func recheckForegroundMousePolicy(_ args: [String: Any],
+                                             action: String,
+                                             target: NSRunningApplication?,
+                                             capture: CaptureSize,
+                                             expectedIdentity: AppAccessPolicyAXProcessIdentity?) throws {
+        let policyState = AppAccessPolicyStore.load()
+        if case .legacy = policyState { return }
+
+        func deny() -> ToolFailure {
+            ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+        }
+
+        guard let expectedIdentity,
+              let target,
+              let operations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                tool: "mac_mouse", background: false, consumesScreenshotBaseline: true, action: action),
+              operations == [.observation, .foregroundInput],
+              let currentTarget = try nativeInputTarget(
+                args, tool: "mac_mouse", background: false, consumesScreenshotBaseline: true,
+                policyState: policyState, capturedCapture: capture, fallbackTarget: target),
+              currentTarget.processIdentifier == target.processIdentifier,
+              let currentTargetIdentity = appAccessPolicyIdentity(currentTarget)?.identity,
+              let dispatchedTargetIdentity = appAccessPolicyIdentity(target)?.identity,
+              let foreground = focusedApp(),
+              let foregroundIdentity = appAccessPolicyIdentity(foreground)?.identity,
+              currentTargetIdentity == expectedIdentity,
+              dispatchedTargetIdentity == expectedIdentity,
+              foregroundIdentity == expectedIdentity else {
+            throw deny()
+        }
+
+        let latestPolicy = AppAccessPolicyStore.load()
+        if case .legacy = latestPolicy { return }
+        guard AppAccessPolicyEnforcement.allows(
+            latestPolicy, bundleIdentifier: expectedIdentity.bundleIdentifier,
+            operations: operations) else {
+            throw deny()
+        }
+        try cancellation.check()
+    }
+
     private func scroll(_ args: [String: Any]) throws -> [String: Any] {
         try requireCurtainOff("scroll input")
         let vertical = try args["vertical"].map { _ in try number(args, "vertical") } ?? 0
@@ -8360,6 +8524,13 @@ private final class MacControlServer: MCPServer {
         }
         let target = try nativeInputTarget(args, tool: "mac_scroll", background: false,
                                            consumesScreenshotBaseline: false)
+        let entryPolicy = AppAccessPolicyStore.load()
+        let expectedTargetIdentity: AppAccessPolicyAXProcessIdentity?
+        if case .legacy = entryPolicy {
+            expectedTargetIdentity = nil
+        } else {
+            expectedTargetIdentity = target.flatMap { appAccessPolicyIdentity($0)?.identity }
+        }
         try requireAccessibility()
         try requireUnlocked()
         if let target { try bringToFront(target) }
@@ -8376,9 +8547,51 @@ private final class MacControlServer: MCPServer {
                                   wheel1: Int32(vertical), wheel2: Int32(horizontal), wheel3: 0) else {
             throw ToolFailure("Could not create a scroll event.", .internalError)
         }
+        try recheckForegroundScrollPolicy(args, target: target, expectedIdentity: expectedTargetIdentity)
         event.post(tap: .cghidEventTap)
         return ["vertical": Int(vertical), "horizontal": Int(horizontal), "app": receiver,
                 "message": target == nil ? "Scrolled." : "Scrolled in \(receiver)."]
+    }
+
+    /// Rechecks the managed foreground scroll grant and exact receiver immediately before its single event.
+    /// Legacy mode keeps the existing route and event behavior.
+    private func recheckForegroundScrollPolicy(_ args: [String: Any],
+                                               target: NSRunningApplication?,
+                                               expectedIdentity: AppAccessPolicyAXProcessIdentity?) throws {
+        let policyState = AppAccessPolicyStore.load()
+        if case .legacy = policyState { return }
+
+        func deny() -> ToolFailure {
+            ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+        }
+
+        guard let expectedIdentity,
+              let target,
+              let operations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                tool: "mac_scroll", background: false, consumesScreenshotBaseline: false),
+              operations == [.foregroundInput],
+              let currentTarget = try nativeInputTarget(
+                args, tool: "mac_scroll", background: false, consumesScreenshotBaseline: false,
+                policyState: policyState, fallbackTarget: target),
+              currentTarget.processIdentifier == target.processIdentifier,
+              let currentTargetIdentity = appAccessPolicyIdentity(currentTarget)?.identity,
+              let dispatchedTargetIdentity = appAccessPolicyIdentity(target)?.identity,
+              let foreground = focusedApp(),
+              let foregroundIdentity = appAccessPolicyIdentity(foreground)?.identity,
+              currentTargetIdentity == expectedIdentity,
+              dispatchedTargetIdentity == expectedIdentity,
+              foregroundIdentity == expectedIdentity else {
+            throw deny()
+        }
+
+        let latestPolicy = AppAccessPolicyStore.load()
+        if case .legacy = latestPolicy { return }
+        guard AppAccessPolicyEnforcement.allows(
+            latestPolicy, bundleIdentifier: expectedIdentity.bundleIdentifier,
+            operations: operations) else {
+            throw deny()
+        }
+        try cancellation.check()
     }
 
     private func typeText(_ args: [String: Any]) throws -> [String: Any] {
@@ -8488,6 +8701,12 @@ private final class MacControlServer: MCPServer {
         let window = try inputWindow(args)
         let target = try nativeInputTarget(args, tool: "mac_type_text", background: false,
                                            consumesScreenshotBaseline: false, fallbackTarget: window?.app)
+        let expectedTargetIdentity: AppAccessPolicyAXProcessIdentity?
+        if case .legacy = AppAccessPolicyStore.load() {
+            expectedTargetIdentity = nil
+        } else {
+            expectedTargetIdentity = target.flatMap { appAccessPolicyIdentity($0)?.identity }
+        }
         try requireAccessibility()
         try requireUnlocked()
         if let target { try bringToFront(target) }
@@ -8515,6 +8734,8 @@ private final class MacControlServer: MCPServer {
               item.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")) else {
             throw ToolFailure("Could not prepare the text for the clipboard.", .internalError)
         }
+        _ = try recheckForegroundTypeTextPolicy(args, target: target,
+                                                expectedIdentity: expectedTargetIdentity)
         pasteboard.clearContents()
         guard pasteboard.writeObjects([item]) else {
             pasteboard.clearContents()
@@ -8534,9 +8755,10 @@ private final class MacControlServer: MCPServer {
             throw ToolFailure("Could not create a paste keyboard event.", .internalError)
         }
         let receiver = try confirmFocus(target, window: window?.element, keyboard: true)
-        let foregroundBefore = focusedApp()
         down.flags = .maskCommand
         up.flags = .maskCommand
+        let foregroundBefore = try recheckForegroundTypeTextPolicy(
+            args, target: target, expectedIdentity: expectedTargetIdentity) ?? focusedApp()
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
         usleep(pasteSettleMicroseconds)
@@ -8545,6 +8767,49 @@ private final class MacControlServer: MCPServer {
                 "background": false, "verified": false, "event_posted": true]
             .merging(foreground.fields) { $1 }
             .merging(["message": "Posted Command-V after placing \(value.count) characters on the clipboard for \(receiver.app). Core Graphics does not confirm that the app received or handled the paste; inspect the field before retrying."]) { $1 }
+    }
+
+    /// Rechecks the managed foreground text grant and exact receiver before clipboard staging or paste dispatch.
+    /// Legacy mode keeps the existing route and clipboard behavior.
+    private func recheckForegroundTypeTextPolicy(_ args: [String: Any],
+                                                 target: NSRunningApplication?,
+                                                 expectedIdentity: AppAccessPolicyAXProcessIdentity?) throws
+        -> NSRunningApplication? {
+        let policyState = AppAccessPolicyStore.load()
+        if case .legacy = policyState { return nil }
+
+        func deny() -> ToolFailure {
+            ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+        }
+
+        guard let expectedIdentity,
+              let target,
+              let operations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                tool: "mac_type_text", background: false, consumesScreenshotBaseline: false),
+              operations == [.foregroundInput],
+              let currentTarget = try nativeInputTarget(
+                args, tool: "mac_type_text", background: false, consumesScreenshotBaseline: false,
+                policyState: policyState, fallbackTarget: target),
+              currentTarget.processIdentifier == target.processIdentifier,
+              let currentTargetIdentity = appAccessPolicyIdentity(currentTarget)?.identity,
+              let dispatchedTargetIdentity = appAccessPolicyIdentity(target)?.identity,
+              let foreground = focusedApp(),
+              let foregroundIdentity = appAccessPolicyIdentity(foreground)?.identity,
+              currentTargetIdentity == expectedIdentity,
+              dispatchedTargetIdentity == expectedIdentity,
+              foregroundIdentity == expectedIdentity else {
+            throw deny()
+        }
+
+        let latestPolicy = AppAccessPolicyStore.load()
+        if case .legacy = latestPolicy { return foreground }
+        guard AppAccessPolicyEnforcement.allows(
+            latestPolicy, bundleIdentifier: expectedIdentity.bundleIdentifier,
+            operations: operations) else {
+            throw deny()
+        }
+        try cancellation.check()
+        return foreground
     }
 
     private func pasteFile(_ args: [String: Any]) throws -> [String: Any] {
@@ -8607,6 +8872,35 @@ private final class MacControlServer: MCPServer {
               foregroundStart.tv_sec == capturedForegroundStart.tv_sec,
               foregroundStart.tv_usec == capturedForegroundStart.tv_usec else {
             throw ToolFailure("The foreground app changed since the screenshot; no clipboard or input was changed.", .staleScreenshot)
+        }
+
+        let entryPolicy = AppAccessPolicyStore.load()
+        let expectedTargetIdentity: AppAccessPolicyAXProcessIdentity?
+        let expectedForegroundIdentity: AppAccessPolicyAXProcessIdentity?
+        switch entryPolicy {
+        case .legacy:
+            expectedTargetIdentity = nil
+            expectedForegroundIdentity = nil
+        case .unavailable:
+            throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+        case .managed:
+            guard let operations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                tool: toolName, background: true, consumesScreenshotBaseline: true),
+                  operations == [.observation, .backgroundInput],
+                  AppAccessPolicyEnforcement.allows(
+                    entryPolicy, bundleIdentifier: target.bundleIdentifier, operations: operations),
+                  let targetIdentity = appAccessPolicyIdentity(target)?.identity,
+                  targetIdentity.pid == Int32(window.pid),
+                  targetIdentity.processStartSeconds == Int64(window.processStart.tv_sec),
+                  targetIdentity.processStartMicroseconds == window.processStart.tv_usec,
+                  let foregroundIdentity = appAccessPolicyIdentity(foregroundBefore)?.identity,
+                  foregroundIdentity.pid == capturedForegroundPID,
+                  foregroundIdentity.processStartSeconds == Int64(capturedForegroundStart.tv_sec),
+                  foregroundIdentity.processStartMicroseconds == capturedForegroundStart.tv_usec else {
+                throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+            }
+            expectedTargetIdentity = targetIdentity
+            expectedForegroundIdentity = foregroundIdentity
         }
 
         let field: BackgroundField?
@@ -8727,6 +9021,10 @@ private final class MacControlServer: MCPServer {
                                                            currentChangeCount: clipboardSnapshot.changeCount) else {
             throw ToolFailure("The clipboard changed while its contents were being saved; no clipboard write or paste was attempted.", .clipboardUnsafe)
         }
+        try recheckPastePayloadPolicyBeforeStaging(
+            args, toolName: toolName, target: target, window: window, capture: capture,
+            expectedTargetIdentity: expectedTargetIdentity,
+            expectedForegroundIdentity: expectedForegroundIdentity)
         guard pasteboard.writeObjects([pasteboardItem]) else {
             throw ToolFailure("The selected payload could not be placed on the clipboard; no paste was attempted.", .clipboardUnsafe)
         }
@@ -8816,6 +9114,114 @@ private final class MacControlServer: MCPServer {
         result["clipboard_restored"] = clipboardRestored
         result["clipboard_change_preserved"] = !mayRestoreClipboard
         return result
+    }
+
+    /// Rechecks the screenshot-bound managed paste grant and exact identities immediately before
+    /// writing the temporary payload. Legacy mode retains its existing clipboard and input flow.
+    private func recheckPastePayloadPolicyBeforeStaging(
+        _ args: [String: Any], toolName: String, target: NSRunningApplication,
+        window: ScreenshotWindowTarget, capture: CaptureSize,
+        expectedTargetIdentity: AppAccessPolicyAXProcessIdentity?,
+        expectedForegroundIdentity: AppAccessPolicyAXProcessIdentity?
+    ) throws {
+        try cancellation.check()
+        let policyState = AppAccessPolicyStore.load()
+        if case .legacy = policyState {
+            try cancellation.check()
+            return
+        }
+
+        func deny() -> ToolFailure {
+            ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+        }
+        func staleScreenshot() -> ToolFailure {
+            ToolFailure("The exact screenshot authorization changed before clipboard staging; no payload was written.",
+                        .staleScreenshot)
+        }
+        func sameWindowIdentity(_ candidate: ScreenshotWindowTarget) -> Bool {
+            candidate.pid == window.pid &&
+                candidate.processStart.tv_sec == window.processStart.tv_sec &&
+                candidate.processStart.tv_usec == window.processStart.tv_usec &&
+                candidate.windowID == window.windowID &&
+                screenshotFramesMatch(candidate.frame, window.frame)
+        }
+
+        guard let expectedTargetIdentity,
+              let expectedForegroundIdentity,
+              let operations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                tool: toolName, background: true, consumesScreenshotBaseline: true),
+              operations == [.observation, .backgroundInput],
+              expectedTargetIdentity.pid == Int32(target.processIdentifier),
+              expectedTargetIdentity.pid == Int32(window.pid),
+              expectedTargetIdentity.processStartSeconds == Int64(window.processStart.tv_sec),
+              expectedTargetIdentity.processStartMicroseconds == window.processStart.tv_usec,
+              expectedForegroundIdentity.pid == capture.focusedPID,
+              expectedForegroundIdentity.processStartSeconds == capture.focusedProcessStart.map { Int64($0.tv_sec) },
+              expectedForegroundIdentity.processStartMicroseconds == capture.focusedProcessStart?.tv_usec else {
+            throw deny()
+        }
+
+        guard let screenshotID = args["screenshot_id"] as? String,
+              screenshotID == capture.screenshotID,
+              let currentCapture = lastCapture,
+              currentCapture.screenshotID == capture.screenshotID,
+              currentCapture.focusedPID == capture.focusedPID,
+              currentCapture.focusedProcessStart?.tv_sec == capture.focusedProcessStart?.tv_sec,
+              currentCapture.focusedProcessStart?.tv_usec == capture.focusedProcessStart?.tv_usec,
+              case .window(let capturedWindow, _) = capture.coordinates,
+              case .window(let currentCapturedWindow, _) = currentCapture.coordinates,
+              sameWindowIdentity(capturedWindow),
+              sameWindowIdentity(currentCapturedWindow) else {
+            throw staleScreenshot()
+        }
+        try validateScreenshotID(args, required: true)
+
+        let currentRoute = try backgroundInputWindow(args, requireScreenshotID: true,
+                                                     policyTool: toolName)
+        guard sameWindowIdentity(currentRoute.window),
+              currentRoute.target.processIdentifier == target.processIdentifier,
+              let currentTargetIdentity = appAccessPolicyIdentity(currentRoute.target)?.identity,
+              let dispatchedTargetIdentity = appAccessPolicyIdentity(target)?.identity,
+              currentTargetIdentity == expectedTargetIdentity,
+              dispatchedTargetIdentity == expectedTargetIdentity else {
+            throw staleScreenshot()
+        }
+
+        let screenshotWindowIdentity = AppAccessPolicyAXProcessIdentity(
+            pid: Int32(capturedWindow.pid),
+            processStartSeconds: Int64(capturedWindow.processStart.tv_sec),
+            processStartMicroseconds: capturedWindow.processStart.tv_usec,
+            bundleIdentifier: expectedTargetIdentity.bundleIdentifier)
+        let currentScreenshotWindowIdentity = AppAccessPolicyAXProcessIdentity(
+            pid: Int32(currentCapturedWindow.pid),
+            processStartSeconds: Int64(currentCapturedWindow.processStart.tv_sec),
+            processStartMicroseconds: currentCapturedWindow.processStart.tv_usec,
+            bundleIdentifier: expectedTargetIdentity.bundleIdentifier)
+        guard AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+                expectedTargetIdentity, screenshotWindowIdentity),
+              AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+                expectedTargetIdentity, currentScreenshotWindowIdentity) else {
+            throw staleScreenshot()
+        }
+
+        guard let currentForeground = frontmostFromWorkspace(), !currentForeground.isTerminated,
+              let currentForegroundIdentity = appAccessPolicyIdentity(currentForeground)?.identity,
+              currentForegroundIdentity == expectedForegroundIdentity else {
+            throw ToolFailure("The foreground app changed since the screenshot; clipboard staging was refused.",
+                              .focusLost)
+        }
+
+        let latestPolicy = AppAccessPolicyStore.load()
+        if case .legacy = latestPolicy {
+            try cancellation.check()
+            return
+        }
+        guard AppAccessPolicyEnforcement.allows(
+            latestPolicy, bundleIdentifier: expectedTargetIdentity.bundleIdentifier,
+            operations: operations) else {
+            throw deny()
+        }
+        try cancellation.check()
     }
 
 
@@ -9737,8 +10143,22 @@ private final class MacControlServer: MCPServer {
                 } else if !sameVisualResponder(pinnedResponder, route.focusedElement) {
                     throw visualKeyboardFailure("The keyboard responder changed after an earlier text chunk; no later text was sent. Inspect the app before retrying.", .focusLost, appName: target.localizedName ?? window.appName)
                 }
-                if expectedRoute == nil {
-                    let firstPair = posted == 0
+                let firstPair = posted == 0
+                if let expectedRoute {
+                    // Window-numbered SkyLight keyboard input keeps its screenshot token until
+                    // the first key-down is posted, but the first pair must still prove that
+                    // the original capture is present. Later pairs recheck route/grants after
+                    // the one-use capture has been consumed.
+                    _ = try recheckVisualInputPolicy(
+                        args, target: target, window: window, tool: "mac_type_text",
+                        expectedScreenshotID: expectedScreenshotID,
+                        expectedIdentity: expectedTargetIdentity,
+                        requireScreenshotBaseline: firstPair,
+                        operation: firstPair ? "the text chunk was sent" : "the next text chunk was sent",
+                        expectedRoute: expectedRoute,
+                        currentForeground: route.foregroundApp,
+                        currentResponder: route.focusedElement)
+                } else {
                     if try recheckVisualInputPolicy(
                         args, target: target, window: window, tool: "mac_type_text",
                         expectedScreenshotID: expectedScreenshotID,
@@ -9803,7 +10223,16 @@ private final class MacControlServer: MCPServer {
         let keys = (modifiers + [keyName]).joined(separator: "+")
         let name = target.localizedName ?? window.appName
         var screenshotConsumedBeforeKeyDown = false
-        if expectedRoute == nil {
+        if let expectedRoute {
+            _ = try recheckVisualInputPolicy(
+                args, target: target, window: window, tool: "mac_key",
+                expectedScreenshotID: expectedScreenshotID,
+                expectedIdentity: expectedTargetIdentity,
+                requireScreenshotBaseline: true, operation: "the key was sent",
+                expectedRoute: expectedRoute,
+                currentForeground: route.foregroundApp,
+                currentResponder: route.focusedElement)
+        } else {
             guard let expectedScreenshotID else {
                 throw visualKeyboardFailure("The visual screenshot ID is missing; no key was sent.", .staleScreenshot, appName: name)
             }
@@ -9926,13 +10355,16 @@ private final class MacControlServer: MCPServer {
         try cancellation.check()
     }
 
-    /// Rechecks the exact screenshot-bound background click route before consuming its token.
+    /// Rechecks a screenshot-bound background button route before consuming its token.
     /// Managed refusal leaves the token available; once authorized, the caller posts the full
-    /// move/down/up group without interruption. Legacy retains the established path.
-    private func recheckVisualMouseClickPolicy(_ args: [String: Any],
-                                               target: NSRunningApplication,
-                                               window: ScreenshotWindowTarget,
-                                               entry: VisualMouseAuthorizationEntry?) throws -> Bool {
+    /// event group without interruption. Legacy retains the established path.
+    private func recheckVisualMousePolicy(_ args: [String: Any],
+                                          target: NSRunningApplication,
+                                          window: ScreenshotWindowTarget,
+                                          entry: VisualMouseAuthorizationEntry?,
+                                          action: String,
+                                          actionDescription: String,
+                                          requireKnownBackgroundForeground: Bool) throws -> Bool {
         let policyState = AppAccessPolicyStore.load()
         if case .legacy = policyState { return false }
 
@@ -9940,7 +10372,7 @@ private final class MacControlServer: MCPServer {
             ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
         }
         func staleScreenshot() -> ToolFailure {
-            ToolFailure("The exact screenshot authorization changed before the mouse click; capture the target window again.",
+            ToolFailure("The exact screenshot authorization changed before the mouse \(actionDescription); capture the target window again.",
                         .staleScreenshot)
         }
 
@@ -9967,7 +10399,7 @@ private final class MacControlServer: MCPServer {
         }
 
         guard let operations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
-            tool: "mac_mouse", background: true, consumesScreenshotBaseline: true),
+            tool: "mac_mouse", background: true, consumesScreenshotBaseline: true, action: action),
               operations == [.observation, .backgroundInput],
               let currentTarget = try nativeInputTarget(
                 args, tool: "mac_mouse", background: true, consumesScreenshotBaseline: true,
@@ -9987,6 +10419,12 @@ private final class MacControlServer: MCPServer {
             operations: operations) else {
             throw deny()
         }
+        if requireKnownBackgroundForeground {
+            guard let foreground = focusedApp(), !foreground.isTerminated,
+                  foreground.processIdentifier != target.processIdentifier else {
+                throw ToolFailure("The foreground app is unknown or is the named target, so background mouse routing cannot be confirmed; no \(actionDescription) event was sent and the screenshot_id remains available.", .focusLost)
+            }
+        }
         try cancellation.check()
         return true
     }
@@ -10001,7 +10439,10 @@ private final class MacControlServer: MCPServer {
                                           expectedScreenshotID: String?,
                                           expectedIdentity: AppAccessPolicyAXProcessIdentity?,
                                           requireScreenshotBaseline: Bool,
-                                          operation: String) throws -> Bool {
+                                          operation: String,
+                                          expectedRoute: VisualKeyboardExpectation? = nil,
+                                          currentForeground: NSRunningApplication? = nil,
+                                          currentResponder: AXUIElement? = nil) throws -> Bool {
         let policyState = AppAccessPolicyStore.load()
         if case .legacy = policyState { return false }
 
@@ -10045,6 +10486,18 @@ private final class MacControlServer: MCPServer {
               currentTargetIdentity == expectedIdentity,
               dispatchedTargetIdentity == expectedIdentity else {
             throw deny()
+        }
+
+        if let expectedRoute {
+            guard expectedRoute.targetPID == target.processIdentifier,
+                  expectedRoute.targetPID == window.pid,
+                  expectedRoute.windowID == window.windowID,
+                  let currentForeground,
+                  !currentForeground.isTerminated,
+                  currentForeground.processIdentifier == expectedRoute.foregroundPID,
+                  sameVisualResponder(expectedRoute.responder, currentResponder) else {
+                throw deny()
+            }
         }
 
         let latestPolicy = AppAccessPolicyStore.load()
@@ -10270,7 +10723,93 @@ private final class MacControlServer: MCPServer {
     // Chromium/Electron apps sometimes expose almost no AX nodes until these per-process flags are requested.
     // Keep this opt-in bounded and scoped to the explicitly named running app; any cannotComplete response
     // stops the sequence so a busy app is not queried repeatedly.
-    private func requestWebAccessibility(_ app: NSRunningApplication) -> WebAccessibilityRequest {
+    private func recheckWebAccessibilityPolicy(args: [String: Any],
+                                               target: ManagedAXPolicyTarget?,
+                                               tool: String,
+                                               expectedOperations: [AppAccessPolicyOperation],
+                                               checkCancellationBeforeReturn: Bool = false) throws {
+        guard let target else { return }
+
+        func deny() -> ToolFailure {
+            ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+        }
+
+        let policyBeforeIdentityCheck = AppAccessPolicyStore.load()
+        switch policyBeforeIdentityCheck {
+        case .legacy:
+            if checkCancellationBeforeReturn { try cancellation.check() }
+            return
+        case .unavailable:
+            throw deny()
+        case .managed:
+            break
+        }
+        guard let route = AppAccessPolicyEnforcement.axObservationRoute(tool: tool),
+              route.requiredOperations == expectedOperations,
+              let currentTarget = try requireAXObservationTarget(
+                args, route: route, state: policyBeforeIdentityCheck,
+                targetOverride: target.application),
+              AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+                target.identity, currentTarget.identity),
+              currentTarget.identity.bundleIdentifier == target.bundleIdentifier else {
+            throw deny()
+        }
+        try requireCurrentManagedAXPolicyTarget(currentTarget)
+
+        // Identity resolution can take time. Reload once more after it so a grant revoked during
+        // that check is visible at the setter/tree boundary.
+        let latestPolicy = AppAccessPolicyStore.load()
+        switch latestPolicy {
+        case .legacy:
+            if checkCancellationBeforeReturn { try cancellation.check() }
+            return
+        case .unavailable:
+            throw deny()
+        case .managed:
+            break
+        }
+        guard let latestRoute = AppAccessPolicyEnforcement.axObservationRoute(tool: tool),
+              latestRoute.requiredOperations == expectedOperations,
+              AppAccessPolicyEnforcement.allowsAXObservationRequest(
+                state: latestPolicy, route: latestRoute,
+                target: .identified(currentTarget.identity)) else {
+            throw deny()
+        }
+        if checkCancellationBeforeReturn { try cancellation.check() }
+        return
+    }
+
+    private func webAccessibilityFailure(_ error: Error,
+                                         request: WebAccessibilityRequest) -> Error {
+        let hasAcknowledgedSetter = ["AXManualAccessibility", "AXEnhancedUserInterface"].contains {
+            (request.report[$0] as? [String: Any])?["status"] as? String == "accepted"
+        }
+        if error is CancelledError {
+            guard hasAcknowledgedSetter else { return error }
+            var report = request.report
+            report["status"] = "cancelled"
+            var failure = ToolFailure(
+                "The request was cancelled after one or more Accessibility flag setters were acknowledged. Their final effect is not confirmed; no rollback or further setter was attempted.",
+                .outcomeUnknown, delivered: true)
+            failure.details["web_accessibility"] = report
+            return failure
+        }
+        let prior = error as? ToolFailure ??
+            ToolFailure("The requested operation could not be completed safely.", .outcomeUnknown)
+        var failure = prior
+        var report = request.report
+        if prior.kind == .permissionDenied {
+            report["status"] = "permission_denied"
+            // Preserve an AXRole already read before this later policy refusal. Reports that
+            // stopped before the role query already carry not_attempted and remain unchanged.
+        }
+        failure.details["web_accessibility"] = report
+        return failure
+    }
+
+    private func requestWebAccessibility(_ args: [String: Any],
+                                         _ app: NSRunningApplication,
+                                         policyTarget: ManagedAXPolicyTarget?) throws -> WebAccessibilityRequest {
         let attributes = ["AXManualAccessibility", "AXEnhancedUserInterface"]
         var flagReports: [String: [String: Any]] = Dictionary(uniqueKeysWithValues: attributes.map {
             ($0, ["status": "not_attempted", "readback": "unknown"])
@@ -10306,6 +10845,34 @@ private final class MacControlServer: MCPServer {
             stoppedBy = "read_error"
             readErrors = 1
         }
+        func stopForPolicy(_ attribute: String) {
+            flagReports[attribute] = ["status": "permission_denied", "readback": flagReports[attribute]?["readback"] ?? "unknown"]
+            status = "permission_denied"
+            stoppedBy = "policy_denied"
+        }
+        func stopForPolicyAfterAcknowledgement() {
+            status = "permission_denied"
+            stoppedBy = "policy_denied"
+        }
+        func cancellationFailureAfterAcknowledgement() -> ToolFailure? {
+            let acknowledged = attributes.contains {
+                flagReports[$0]?["status"] as? String == "accepted"
+            }
+            guard acknowledged else { return nil }
+            status = "cancelled"
+            roleReport = ["status": "not_attempted", "value": NSNull()]
+            let report: [String: Any] = [
+                "status": status,
+                "AXManualAccessibility": flagReports[attributes[0]]!,
+                "AXEnhancedUserInterface": flagReports[attributes[1]]!,
+                "AXRole": roleReport
+            ]
+            var failure = ToolFailure(
+                "The request was cancelled after one or more Accessibility flag setters were acknowledged. Their final effect is not confirmed; no rollback or further setter was attempted.",
+                .outcomeUnknown, delivered: true)
+            failure.details["web_accessibility"] = report
+            return failure
+        }
         func stopForTimeLimit(_ attribute: String) {
             if flagReports[attribute]?["status"] as? String == "not_attempted" {
                 flagReports[attribute] = ["status": "not_attempted", "readback": "unknown"]
@@ -10323,6 +10890,16 @@ private final class MacControlServer: MCPServer {
         for attribute in attributes {
             guard Date() < deadline else { stopForTimeLimit(attribute); break }
             guard currentRunMatches() else { stopForRunChange(attribute); break }
+            do {
+                try recheckWebAccessibilityPolicy(
+                    args: args, target: policyTarget, tool: "mac_ui_tree",
+                    expectedOperations: [.observation])
+            } catch let error as CancelledError {
+                throw error
+            } catch {
+                stopForPolicy(attribute)
+                break
+            }
             var currentValue: CFTypeRef?
             let readError = AXUIElementCopyAttributeValue(element, attribute as CFString, &currentValue)
             var readback = "unknown"
@@ -10355,12 +10932,38 @@ private final class MacControlServer: MCPServer {
             guard Date() < deadline else { stopForTimeLimit(attribute); break }
             guard currentRunMatches() else { stopForRunChange(attribute); break }
 
+            do {
+                try recheckWebAccessibilityPolicy(
+                    args: args, target: policyTarget,
+                    tool: "mac_prepare_web_accessibility",
+                    expectedOperations: [.observation, .backgroundInput],
+                    checkCancellationBeforeReturn: true)
+            } catch let error as CancelledError {
+                if let failure = cancellationFailureAfterAcknowledgement() {
+                    throw failure
+                }
+                throw error
+            } catch {
+                stopForPolicy(attribute)
+                break
+            }
+
             let setError = AXUIElementSetAttributeValue(element, attribute as CFString, kCFBooleanTrue)
             switch setError {
             case .success:
                 flagReports[attribute] = ["status": "accepted", "readback": "unknown"]
                 guard Date() < deadline else { stopForTimeLimit(attribute); break }
                 guard currentRunMatches() else { stopForRunChange(attribute, status: "accepted"); break }
+                do {
+                    try recheckWebAccessibilityPolicy(
+                        args: args, target: policyTarget, tool: "mac_ui_tree",
+                        expectedOperations: [.observation])
+                } catch let error as CancelledError {
+                    throw error
+                } catch {
+                    stopForPolicyAfterAcknowledgement()
+                    break
+                }
                 var readbackValue: CFTypeRef?
                 let readbackError = AXUIElementCopyAttributeValue(element, attribute as CFString, &readbackValue)
                 switch readbackError {
@@ -10400,6 +11003,18 @@ private final class MacControlServer: MCPServer {
                 flagReports[attribute] = ["status": "failed", "readback": readback]
             }
             if stoppedBy != nil { break }
+        }
+
+        if stoppedBy == nil {
+            do {
+                try recheckWebAccessibilityPolicy(
+                    args: args, target: policyTarget, tool: "mac_ui_tree",
+                    expectedOperations: [.observation])
+            } catch let error as CancelledError {
+                throw error
+            } catch {
+                stopForPolicyAfterAcknowledgement()
+            }
         }
 
         if stoppedBy == nil {
@@ -10495,8 +11110,26 @@ private final class MacControlServer: MCPServer {
         try requireUnlocked()
         try requireCurtainOff("web Accessibility setup")
         try requireCurrentManagedAXPolicyTarget(policyTarget)
-        let report = requestWebAccessibility(app)
-        return try uiTree(args, appOverride: app, webAccessibility: report)
+        let report = try requestWebAccessibility(args, app, policyTarget: policyTarget)
+        do {
+            try recheckWebAccessibilityPolicy(args: args, target: policyTarget,
+                                              tool: "mac_ui_tree",
+                                              expectedOperations: [.observation])
+        } catch {
+            throw webAccessibilityFailure(error, request: report)
+        }
+
+        // A failed background-input check can still leave observation authorized. In that case
+        // return the tree and the per-flag partial acknowledgement; uiTree performs its own gate.
+        var treeRequest = report
+        if report.stoppedBy == "policy_denied" {
+            treeRequest.stoppedBy = nil
+        }
+        do {
+            return try uiTree(args, appOverride: app, webAccessibility: treeRequest)
+        } catch {
+            throw webAccessibilityFailure(error, request: report)
+        }
     }
 
     private func menuResolve(_ args: [String: Any]) throws -> [String: Any] {

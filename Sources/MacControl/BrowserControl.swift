@@ -567,7 +567,10 @@ final class BrowserControl {
         return value
     }
 
-    private func currentBrowserProcessIdentity(browserKind: String) -> BrowserProcessIdentityResolution {
+    private func currentBrowserProcessIdentity(
+        browserKind: String,
+        includeProcessStartIdentity: Bool = false
+    ) -> BrowserProcessIdentityResolution {
         guard let expectedBundleIdentifier = AppAccessPolicyEnforcement.browserBundleIdentifier(
             for: browserKind) else { return .missing }
         let applications = NSRunningApplication.runningApplications(
@@ -578,6 +581,14 @@ final class BrowserControl {
               !application.isTerminated,
               application.processIdentifier > 0,
               let bundleIdentifier = application.bundleIdentifier else { return .unavailable }
+        if includeProcessStartIdentity {
+            guard let processStart = processStartTime(application.processIdentifier) else { return .unavailable }
+            return .identifiedProcess(bundleIdentifier: bundleIdentifier,
+                                      pid: application.processIdentifier,
+                                      processStartSeconds: processStart.tv_sec,
+                                      processStartMicroseconds: Int(processStart.tv_usec),
+                                      isRunning: true)
+        }
         return .identified(bundleIdentifier: bundleIdentifier, isRunning: true)
     }
 
@@ -897,7 +908,14 @@ final class BrowserControl {
         let policyState = AppAccessPolicyStore.load()
         let processIdentity: BrowserProcessIdentityResolution?
         if case .managed = policyState {
-            processIdentity = currentBrowserProcessIdentity(browserKind: browser)
+            let needsProcessStartIdentity = (name == "mac_browser_tabs" || name == "mac_browser_snapshot" ||
+                                             name == "mac_browser_download_status" ||
+                                             name == "mac_browser_action" || name == "mac_browser_navigate" ||
+                                             name == "mac_browser_download") &&
+                (browser == "chrome" || browser == "firefox")
+            processIdentity = currentBrowserProcessIdentity(
+                browserKind: browser,
+                includeProcessStartIdentity: needsProcessStartIdentity)
         } else {
             processIdentity = nil
         }
@@ -918,11 +936,105 @@ final class BrowserControl {
 
         let requestCancellation = cancellation
         if name == "mac_browser_action" || name == "mac_browser_navigate" || name == "mac_browser_download" { try cancellation.check() }
-        guard let dispatchedResult = try AppAccessPolicyEnforcement.dispatchBrowserRequestIfAllowed(
-            state: policyState, browserKind: browser, tool: name,
-            processIdentity: processIdentity,
-            dispatch: { try bridge.request(browser: browser, payload: payload, cancellation: requestCancellation) }) else {
-            return policyDenied(name, browser: browser, arguments: arguments)
+        let dispatchedResult: [String: Any]
+        if (name == "mac_browser_tabs" || name == "mac_browser_snapshot" ||
+            name == "mac_browser_download_status"),
+           (browser == "chrome" || browser == "firefox"), case .managed = policyState {
+            guard let processIdentity,
+                  AppAccessPolicyEnforcement.allowsBrowserRequest(
+                    state: policyState, browserKind: browser, tool: name,
+                    processIdentity: processIdentity),
+                  let refreshedResult = try AppAccessPolicyEnforcement.dispatchBrowserObservationWithFreshPolicy(
+                    browserKind: browser, tool: name,
+                    initiallyResolvedIdentity: processIdentity,
+                    resolveCurrentIdentity: {
+                        currentBrowserProcessIdentity(browserKind: browser,
+                                                      includeProcessStartIdentity: true)
+                    },
+                    loadCurrentPolicy: { AppAccessPolicyStore.load() },
+                    dispatch: {
+                        try cancellation.check()
+                        return try bridge.request(browser: browser, payload: payload,
+                                                  cancellation: requestCancellation)
+                    }) else {
+                return policyDenied(name, browser: browser, arguments: arguments)
+            }
+            dispatchedResult = refreshedResult
+        } else if name == "mac_browser_action", (browser == "chrome" || browser == "firefox"),
+           case .managed = policyState {
+            guard let processIdentity,
+                  AppAccessPolicyEnforcement.allowsBrowserRequest(
+                    state: policyState, browserKind: browser, tool: name,
+                    processIdentity: processIdentity),
+                  let refreshedResult = try AppAccessPolicyEnforcement.dispatchBrowserActionWithFreshPolicy(
+                    browserKind: browser,
+                    initiallyResolvedIdentity: processIdentity,
+                    resolveCurrentIdentity: {
+                        currentBrowserProcessIdentity(browserKind: browser,
+                                                      includeProcessStartIdentity: true)
+                    },
+                    loadCurrentPolicy: { AppAccessPolicyStore.load() },
+                    dispatch: {
+                        try cancellation.check()
+                        return try bridge.request(browser: browser, payload: payload,
+                                                  cancellation: requestCancellation)
+                    }) else {
+                return policyDenied(name, browser: browser, arguments: arguments)
+            }
+            dispatchedResult = refreshedResult
+        } else if name == "mac_browser_navigate", (browser == "chrome" || browser == "firefox"),
+                  case .managed = policyState {
+            guard let processIdentity,
+                  AppAccessPolicyEnforcement.allowsBrowserRequest(
+                    state: policyState, browserKind: browser, tool: name,
+                    processIdentity: processIdentity),
+                  let refreshedResult = try AppAccessPolicyEnforcement.dispatchBrowserNavigationWithFreshPolicy(
+                    browserKind: browser,
+                    initiallyResolvedIdentity: processIdentity,
+                    resolveCurrentIdentity: {
+                        currentBrowserProcessIdentity(browserKind: browser,
+                                                      includeProcessStartIdentity: true)
+                    },
+                    loadCurrentPolicy: { AppAccessPolicyStore.load() },
+                    dispatch: {
+                        try cancellation.check()
+                        return try bridge.request(browser: browser, payload: payload,
+                                                  cancellation: requestCancellation)
+                    }) else {
+                return policyDenied(name, browser: browser, arguments: arguments)
+            }
+            dispatchedResult = refreshedResult
+        } else if name == "mac_browser_download", (browser == "chrome" || browser == "firefox"),
+                  case .managed = policyState {
+            guard let processIdentity,
+                  AppAccessPolicyEnforcement.allowsBrowserRequest(
+                    state: policyState, browserKind: browser, tool: name,
+                    processIdentity: processIdentity),
+                  let refreshedResult = try AppAccessPolicyEnforcement.dispatchBrowserDownloadWithFreshPolicy(
+                    browserKind: browser,
+                    initiallyResolvedIdentity: processIdentity,
+                    resolveCurrentIdentity: {
+                        currentBrowserProcessIdentity(browserKind: browser,
+                                                      includeProcessStartIdentity: true)
+                    },
+                    loadCurrentPolicy: { AppAccessPolicyStore.load() },
+                    dispatch: {
+                        try cancellation.check()
+                        return try bridge.request(browser: browser, payload: payload,
+                                                  cancellation: requestCancellation)
+                    }) else {
+                return policyDenied(name, browser: browser, arguments: arguments)
+            }
+            dispatchedResult = refreshedResult
+        } else {
+            guard let result = try AppAccessPolicyEnforcement.dispatchBrowserRequestIfAllowed(
+                state: policyState, browserKind: browser, tool: name,
+                processIdentity: processIdentity,
+                dispatch: { try bridge.request(browser: browser, payload: payload,
+                                               cancellation: requestCancellation) }) else {
+                return policyDenied(name, browser: browser, arguments: arguments)
+            }
+            dispatchedResult = result
         }
         let result = redactBrowserURLs(dispatchedResult)
         if name == "mac_browser_tabs" {
