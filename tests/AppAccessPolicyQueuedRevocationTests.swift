@@ -633,6 +633,46 @@ private enum AppAccessPolicyQueuedRevocationTests {
                 revokedBetweenMenuPresses.dispatchCount == 1 &&
                 revokedBetweenMenuPresses.refusedBeforePress == 2)
 
+        try AppAccessPolicyStore.save(allowedMenuPolicy, at: root)
+        let managedMenuDowngradeBeforeFirstPress = try runMenuMutationGroups(
+            bundleIdentifier: targetBundleID, route: pressTargetRoute,
+            expectedIdentity: axRefIdentity, currentIdentity: axRefIdentity,
+            pressCount: 1, at: root,
+            beforePolicyCheck: { pressIndex in
+                if pressIndex == 1 { try removeManagedPolicy(at: root) }
+            },
+            afterDispatchingPress: { _ in })
+        check("managed menu entry fails closed if policy returns to legacy before the first AXPress",
+              managedMenuDowngradeBeforeFirstPress.policyReadWhileHoldingLock &&
+                !managedMenuDowngradeBeforeFirstPress.policyAllowsMutation &&
+                managedMenuDowngradeBeforeFirstPress.dispatchCount == 0 &&
+                managedMenuDowngradeBeforeFirstPress.refusedBeforePress == 1)
+
+        try AppAccessPolicyStore.save(allowedMenuPolicy, at: root)
+        let managedMenuDowngradeAfterPriorPress = try runMenuMutationGroups(
+            bundleIdentifier: targetBundleID, route: openSubmenusRoute,
+            expectedIdentity: axRefIdentity, currentIdentity: axRefIdentity,
+            pressCount: 3, at: root,
+            afterDispatchingPress: { pressIndex in
+                if pressIndex == 1 { try removeManagedPolicy(at: root) }
+            })
+        check("managed menu entry stops after one submenu AXPress if policy returns to legacy",
+              managedMenuDowngradeAfterPriorPress.policyReadWhileHoldingLock &&
+                !managedMenuDowngradeAfterPriorPress.policyAllowsMutation &&
+                managedMenuDowngradeAfterPriorPress.dispatchCount == 1 &&
+                managedMenuDowngradeAfterPriorPress.refusedBeforePress == 2)
+
+        let legacyMenuEntry = try runMenuMutationGroups(
+            bundleIdentifier: targetBundleID, route: openSubmenusRoute,
+            expectedIdentity: axRefIdentity, currentIdentity: axRefIdentity,
+            pressCount: 1, at: root,
+            afterDispatchingPress: { _ in })
+        check("legacy menu entry preserves its existing AXPress dispatch behavior",
+              legacyMenuEntry.policyReadWhileHoldingLock && legacyMenuEntry.processIdentityMatches &&
+                legacyMenuEntry.policyAllowsMutation && legacyMenuEntry.dispatchCount == 1 &&
+                legacyMenuEntry.refusedBeforePress == nil)
+
+        try AppAccessPolicyStore.save(revokedMenuPolicy, at: root)
         let revokedTargetPress = try runMenuMutationGroups(
             bundleIdentifier: targetBundleID, route: pressTargetRoute,
             expectedIdentity: axRefIdentity, currentIdentity: axRefIdentity,
@@ -2974,6 +3014,7 @@ private enum AppAccessPolicyQueuedRevocationTests {
                                               currentIdentity: AppAccessPolicyAXProcessIdentity,
                                               pressCount: Int,
                                               at root: URL,
+                                              beforePolicyCheck: (Int) throws -> Void = { _ in },
                                               afterDispatchingPress: (Int) throws -> Void) throws -> MenuMutationResult {
         let lock = SharedLock("app-access-menu-mutation-\(UUID().uuidString)")
         let cancellation = Cancellation()
@@ -2983,17 +3024,20 @@ private enum AppAccessPolicyQueuedRevocationTests {
             throw TestFailure.couldNotAcquireCurrentOwnerLock
         }
 
+        let entryState = AppAccessPolicyStore.load(at: root)
         var dispatchCount = 0
         var policyReadWhileHoldingLock = true
         var processIdentityMatches = true
         var policyAllowsMutation = true
         for pressIndex in 1...pressCount {
+            try beforePolicyCheck(pressIndex)
             policyReadWhileHoldingLock = policyReadWhileHoldingLock && lock.isHeld
             let currentPolicy = AppAccessPolicyStore.load(at: root)
             processIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
                 expectedIdentity, currentIdentity) && currentIdentity.bundleIdentifier == bundleIdentifier
-            policyAllowsMutation = AppAccessPolicyEnforcement.allowsAXObservationRequest(
-                state: currentPolicy, route: route, target: .identified(currentIdentity))
+            policyAllowsMutation = AppAccessPolicyEnforcement.allowsAXObservationRequestAfterEntry(
+                entryState: entryState, currentState: currentPolicy,
+                route: route, target: .identified(currentIdentity))
             guard policyReadWhileHoldingLock, processIdentityMatches, policyAllowsMutation else {
                 return MenuMutationResult(policyReadWhileHoldingLock: policyReadWhileHoldingLock,
                                           processIdentityMatches: processIdentityMatches,
@@ -3860,8 +3904,21 @@ private enum AppAccessPolicyQueuedRevocationTests {
         }
     }
 
+    private static func removeManagedPolicy(at root: URL) throws {
+        guard let directory = try CurtainIPCStore.directoryURL(baseDirectory: root, create: false) else {
+            throw TestFailure.missingPolicyDirectory
+        }
+        for fileName in ["app-access-policy.json", "app-access-policy-managed"] {
+            let file = directory.appendingPathComponent(fileName, isDirectory: false)
+            if FileManager.default.fileExists(atPath: file.path) {
+                try FileManager.default.removeItem(at: file)
+            }
+        }
+    }
+
     private enum TestFailure: Error {
         case couldNotAcquireCurrentOwnerLock
+        case missingPolicyDirectory
         case requestWasNotQueued
         case queuedRequestDidNotAcquireLock
         case noEventGroups

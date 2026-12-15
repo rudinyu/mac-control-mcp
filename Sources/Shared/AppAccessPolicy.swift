@@ -467,6 +467,23 @@ enum AppAccessPolicyEnforcement {
         return allows(state, bundleIdentifier: bundleIdentifier, operations: operations)
     }
 
+    /// Revalidates an AX request at a mutation boundary without allowing a managed request to
+    /// silently inherit legacy allow behavior if the policy marker disappears after entry.
+    /// Requests that entered in legacy mode retain the existing legacy behavior while the
+    /// current state remains legacy; any current managed state still requires its live grant.
+    static func allowsAXObservationRequestAfterEntry(entryState: AppAccessPolicyStoreState,
+                                                    currentState: AppAccessPolicyStoreState,
+                                                    route: AppAccessPolicyAXObservationRoute,
+                                                    target: AppAccessPolicyAXTargetResolution,
+                                                    refOwner: AppAccessPolicyAXProcessIdentity? = nil) -> Bool {
+        if case .legacy = currentState {
+            if case .legacy = entryState { return true }
+            return false
+        }
+        return allowsAXObservationRequest(state: currentState, route: route,
+                                          target: target, refOwner: refOwner)
+    }
+
     static func matchesAXProcessIdentity(_ lhs: AppAccessPolicyAXProcessIdentity,
                                          _ rhs: AppAccessPolicyAXProcessIdentity) -> Bool {
         guard let lhsBundle = lhs.bundleIdentifier,
