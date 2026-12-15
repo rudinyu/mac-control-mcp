@@ -120,6 +120,25 @@ private enum AppAccessPolicyQueuedRevocationTests {
         }
     }
 
+    private struct VisualMouseDragMutationResult {
+        let policyReadWhileHoldingLock: Bool
+        let screenshotTokenMatches: Bool
+        let screenshotWindowIDMatches: Bool
+        let targetIdentityMatches: Bool
+        let screenshotWindowIdentityMatches: Bool
+        let foregroundIsKnownOtherApp: Bool
+        let policyAllowsMutation: Bool
+        let tokenConsumed: Bool
+        let mouseMoveEvents: Int
+        let leftMouseDownEvents: Int
+        let leftMouseDraggedEvents: Int
+        let leftMouseUpEvents: Int
+
+        var dispatchCount: Int {
+            mouseMoveEvents + leftMouseDownEvents + leftMouseDraggedEvents + leftMouseUpEvents
+        }
+    }
+
     private struct VisualTypeTextMutationResult {
         let policyReadCount: Int
         let screenshotTokenMatchedBeforeFirstPair: Bool
@@ -1093,6 +1112,116 @@ private enum AppAccessPolicyQueuedRevocationTests {
                 allowedVisualMouseDoubleClick.leftMouseUpEvents == 2 &&
                 allowedVisualMouseDoubleClick.dispatchCount == 5)
 
+        guard let visualMouseDragOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+            tool: "mac_mouse", background: true, consumesScreenshotBaseline: true, action: "drag") else {
+            throw TestFailure.missingNativeInputPolicyMapping
+        }
+        check("background screenshot-bound visual mouse drag maps exactly to observation plus backgroundInput",
+              visualMouseDragOperations == [.observation, .backgroundInput])
+
+        try AppAccessPolicyStore.save(revokedPolicy, at: root)
+        let revokedVisualMouseDrag = try runVisualMouseDragMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseDragOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("revoked visual mouse drag grant sends zero events and preserves the screenshot token",
+              revokedVisualMouseDrag.policyReadWhileHoldingLock &&
+                revokedVisualMouseDrag.screenshotTokenMatches &&
+                revokedVisualMouseDrag.screenshotWindowIDMatches &&
+                revokedVisualMouseDrag.targetIdentityMatches &&
+                revokedVisualMouseDrag.screenshotWindowIdentityMatches &&
+                revokedVisualMouseDrag.foregroundIsKnownOtherApp &&
+                !revokedVisualMouseDrag.policyAllowsMutation &&
+                !revokedVisualMouseDrag.tokenConsumed && revokedVisualMouseDrag.dispatchCount == 0)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let replacedVisualMouseDragToken = try runVisualMouseDragMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseDragOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: "replacement-drag-shot",
+            foregroundIsKnownOtherApp: true, at: root)
+        check("visual mouse drag token mismatch sends zero events and preserves the token",
+              !replacedVisualMouseDragToken.screenshotTokenMatches &&
+                !replacedVisualMouseDragToken.tokenConsumed && replacedVisualMouseDragToken.dispatchCount == 0)
+
+        let changedVisualMouseDragWindow = try runVisualMouseDragMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseDragOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            expectedWindowID: 101, currentWindowID: 102,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("visual mouse drag screenshot window mismatch sends zero events and preserves the token",
+              !changedVisualMouseDragWindow.screenshotWindowIDMatches &&
+                !changedVisualMouseDragWindow.tokenConsumed && changedVisualMouseDragWindow.dispatchCount == 0)
+
+        let mismatchedVisualMouseDragTarget = try runVisualMouseDragMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseDragOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: reusedVisualMousePID,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("visual mouse drag target process identity mismatch sends zero events and preserves the token",
+              !mismatchedVisualMouseDragTarget.targetIdentityMatches &&
+                !mismatchedVisualMouseDragTarget.tokenConsumed && mismatchedVisualMouseDragTarget.dispatchCount == 0)
+
+        let mismatchedVisualMouseDragWindowIdentity = try runVisualMouseDragMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseDragOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: reusedVisualMousePID,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("visual mouse drag screenshot-window process identity mismatch sends zero events and preserves the token",
+              !mismatchedVisualMouseDragWindowIdentity.screenshotWindowIdentityMatches &&
+                !mismatchedVisualMouseDragWindowIdentity.tokenConsumed &&
+                mismatchedVisualMouseDragWindowIdentity.dispatchCount == 0)
+
+        let unknownVisualMouseDragForeground = try runVisualMouseDragMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseDragOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: false, at: root)
+        check("visual mouse drag refuses an unknown or target foreground and preserves the token",
+              !unknownVisualMouseDragForeground.foregroundIsKnownOtherApp &&
+                !unknownVisualMouseDragForeground.tokenConsumed &&
+                unknownVisualMouseDragForeground.dispatchCount == 0)
+
+        try markPolicyUnavailable(at: root)
+        let unavailableVisualMouseDrag = try runVisualMouseDragMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseDragOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("unavailable visual mouse drag policy sends zero events and preserves the token",
+              !unavailableVisualMouseDrag.policyAllowsMutation &&
+                !unavailableVisualMouseDrag.tokenConsumed && unavailableVisualMouseDrag.dispatchCount == 0)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let allowedVisualMouseDrag = try runVisualMouseDragMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseDragOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID, currentScreenshotID: visualMouseScreenshotID,
+            foregroundIsKnownOtherApp: true, at: root)
+        check("authorized visual mouse drag consumes one token and dispatches the exact 15-event drag group",
+              allowedVisualMouseDrag.policyReadWhileHoldingLock &&
+                allowedVisualMouseDrag.screenshotTokenMatches &&
+                allowedVisualMouseDrag.screenshotWindowIDMatches &&
+                allowedVisualMouseDrag.targetIdentityMatches &&
+                allowedVisualMouseDrag.screenshotWindowIdentityMatches &&
+                allowedVisualMouseDrag.foregroundIsKnownOtherApp &&
+                allowedVisualMouseDrag.policyAllowsMutation && allowedVisualMouseDrag.tokenConsumed &&
+                allowedVisualMouseDrag.mouseMoveEvents == 1 &&
+                allowedVisualMouseDrag.leftMouseDownEvents == 1 &&
+                allowedVisualMouseDrag.leftMouseDraggedEvents == 12 &&
+                allowedVisualMouseDrag.leftMouseUpEvents == 1 &&
+                allowedVisualMouseDrag.dispatchCount == 15)
+
         guard let visualTypeTextOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
             tool: "mac_type_text", background: true, consumesScreenshotBaseline: true) else {
             throw TestFailure.missingNativeInputPolicyMapping
@@ -2002,6 +2131,50 @@ private enum AppAccessPolicyQueuedRevocationTests {
             mouseMoveEvents: allowed ? 1 : 0,
             leftMouseDownEvents: allowed ? 2 : 0,
             leftMouseUpEvents: allowed ? 2 : 0)
+    }
+
+    private static func runVisualMouseDragMutation(
+        bundleIdentifier: String, operations: [AppAccessPolicyOperation],
+        expectedIdentity: AppAccessPolicyAXProcessIdentity,
+        currentTargetIdentity: AppAccessPolicyAXProcessIdentity,
+        screenshotWindowIdentity: AppAccessPolicyAXProcessIdentity,
+        expectedScreenshotID: String, currentScreenshotID: String,
+        expectedWindowID: Int = 101, currentWindowID: Int = 101,
+        foregroundIsKnownOtherApp: Bool, at root: URL
+    ) throws -> VisualMouseDragMutationResult {
+        let lock = SharedLock("app-access-visual-mouse-drag-\(UUID().uuidString)")
+        let cancellation = Cancellation()
+        defer { lock.unlock() }
+        guard try lock.lock(timeout: 1, cancellation: cancellation) else {
+            throw TestFailure.couldNotAcquireCurrentOwnerLock
+        }
+
+        let policyReadWhileHoldingLock = lock.isHeld
+        let currentPolicy = AppAccessPolicyStore.load(at: root)
+        let screenshotTokenMatches = expectedScreenshotID == currentScreenshotID
+        let screenshotWindowIDMatches = expectedWindowID == currentWindowID
+        let targetIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedIdentity, currentTargetIdentity)
+        let screenshotWindowIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedIdentity, screenshotWindowIdentity)
+        let policyAllowsMutation = AppAccessPolicyEnforcement.allows(
+            currentPolicy, bundleIdentifier: bundleIdentifier, operations: operations)
+        let allowed = policyReadWhileHoldingLock && screenshotTokenMatches && screenshotWindowIDMatches &&
+            targetIdentityMatches && screenshotWindowIdentityMatches && foregroundIsKnownOtherApp &&
+            policyAllowsMutation
+        return VisualMouseDragMutationResult(
+            policyReadWhileHoldingLock: policyReadWhileHoldingLock,
+            screenshotTokenMatches: screenshotTokenMatches,
+            screenshotWindowIDMatches: screenshotWindowIDMatches,
+            targetIdentityMatches: targetIdentityMatches,
+            screenshotWindowIdentityMatches: screenshotWindowIdentityMatches,
+            foregroundIsKnownOtherApp: foregroundIsKnownOtherApp,
+            policyAllowsMutation: policyAllowsMutation,
+            tokenConsumed: allowed,
+            mouseMoveEvents: allowed ? 1 : 0,
+            leftMouseDownEvents: allowed ? 1 : 0,
+            leftMouseDraggedEvents: allowed ? 12 : 0,
+            leftMouseUpEvents: allowed ? 1 : 0)
     }
 
     private static func runVisualTypeTextMutation(bundleIdentifier: String,
