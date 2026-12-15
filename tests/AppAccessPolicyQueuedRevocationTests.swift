@@ -100,6 +100,21 @@ private enum AppAccessPolicyQueuedRevocationTests {
         let newerClipboardPreserved: Bool
     }
 
+    private struct PastePayloadMutationResult {
+        let policyReadWhileHoldingLock: Bool
+        let entryPolicyAllowsMutation: Bool
+        let routeMatches: Bool
+        let targetIdentityMatches: Bool
+        let screenshotWindowIdentityMatches: Bool
+        let foregroundIdentityMatches: Bool
+        let screenshotTokenMatches: Bool
+        let windowIdentityMatches: Bool
+        let preStagePolicyAllowsMutation: Bool
+        let policyUnavailable: Bool
+        let clipboardStageCount: Int
+        let pasteEventCount: Int
+    }
+
     private struct VisualKeyMutationResult {
         let policyReadWhileHoldingLock: Bool
         let screenshotTokenMatches: Bool
@@ -1125,6 +1140,184 @@ private enum AppAccessPolicyQueuedRevocationTests {
                 allowedForegroundTypeText.pasteEventCount == 2 &&
                 allowedForegroundTypeText.priorClipboardRestored &&
                 !allowedForegroundTypeText.newerClipboardPreserved)
+
+        let pasteTools = ["mac_paste_file", "mac_paste_clipboard"]
+        let pasteScreenshotID = "synthetic-paste-payload-shot"
+        let pasteWindowID = 73
+        let pasteTargetIdentity = axRefIdentity
+        let pasteForegroundIdentity = AppAccessPolicyAXProcessIdentity(
+            pid: axRefIdentity.pid + 1, processStartSeconds: axRefIdentity.processStartSeconds + 2,
+            processStartMicroseconds: axRefIdentity.processStartMicroseconds + 1,
+            bundleIdentifier: controlBundleID)
+        let pasteScreenshotWindowIdentity = pasteTargetIdentity
+        for tool in pasteTools {
+            guard let pasteOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                tool: tool, background: true, consumesScreenshotBaseline: true) else {
+                throw TestFailure.missingNativeInputPolicyMapping
+            }
+            check("\(tool) screenshot-bound background route requires observation plus backgroundInput",
+                  pasteOperations == [.observation, .backgroundInput])
+
+            try AppAccessPolicyStore.save(initialPolicy, at: root)
+            let revokedBeforePasteStaging = try runPastePayloadMutation(
+                tool: tool, bundleIdentifier: targetBundleID, operations: pasteOperations,
+                expectedTargetIdentity: pasteTargetIdentity,
+                currentTargetIdentity: pasteTargetIdentity,
+                screenshotWindowIdentity: pasteScreenshotWindowIdentity,
+                expectedForegroundIdentity: pasteForegroundIdentity,
+                currentForegroundIdentity: pasteForegroundIdentity,
+                expectedScreenshotID: pasteScreenshotID, currentScreenshotID: pasteScreenshotID,
+                expectedWindowID: pasteWindowID, currentWindowID: pasteWindowID, at: root,
+                beforeStaging: { try AppAccessPolicyStore.save(revokedPolicy, at: root) })
+            check("\(tool) revoke at the final pre-stage boundary prevents clipboard staging and Command-V",
+                  revokedBeforePasteStaging.policyReadWhileHoldingLock &&
+                    revokedBeforePasteStaging.entryPolicyAllowsMutation &&
+                    revokedBeforePasteStaging.routeMatches &&
+                    revokedBeforePasteStaging.targetIdentityMatches &&
+                    revokedBeforePasteStaging.screenshotWindowIdentityMatches &&
+                    revokedBeforePasteStaging.foregroundIdentityMatches &&
+                    !revokedBeforePasteStaging.preStagePolicyAllowsMutation &&
+                    revokedBeforePasteStaging.clipboardStageCount == 0 &&
+                    revokedBeforePasteStaging.pasteEventCount == 0)
+
+            try AppAccessPolicyStore.save(initialPolicy, at: root)
+            let unavailableBeforePasteStaging = try runPastePayloadMutation(
+                tool: tool, bundleIdentifier: targetBundleID, operations: pasteOperations,
+                expectedTargetIdentity: pasteTargetIdentity,
+                currentTargetIdentity: pasteTargetIdentity,
+                screenshotWindowIdentity: pasteScreenshotWindowIdentity,
+                expectedForegroundIdentity: pasteForegroundIdentity,
+                currentForegroundIdentity: pasteForegroundIdentity,
+                expectedScreenshotID: pasteScreenshotID, currentScreenshotID: pasteScreenshotID,
+                expectedWindowID: pasteWindowID, currentWindowID: pasteWindowID, at: root,
+                beforeStaging: { try markPolicyUnavailable(at: root) })
+            check("\(tool) unavailable final policy prevents clipboard staging and Command-V",
+                  unavailableBeforePasteStaging.entryPolicyAllowsMutation &&
+                    unavailableBeforePasteStaging.policyUnavailable &&
+                    unavailableBeforePasteStaging.clipboardStageCount == 0 &&
+                    unavailableBeforePasteStaging.pasteEventCount == 0)
+        }
+
+        guard let pasteOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+            tool: "mac_paste_file", background: true, consumesScreenshotBaseline: true) else {
+            throw TestFailure.missingNativeInputPolicyMapping
+        }
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let mismatchedPasteTarget = AppAccessPolicyAXProcessIdentity(
+            pid: pasteTargetIdentity.pid, processStartSeconds: pasteTargetIdentity.processStartSeconds + 1,
+            processStartMicroseconds: pasteTargetIdentity.processStartMicroseconds,
+            bundleIdentifier: pasteTargetIdentity.bundleIdentifier)
+        let pasteTargetProcessStartMismatch = try runPastePayloadMutation(
+            tool: "mac_paste_file", bundleIdentifier: targetBundleID, operations: pasteOperations,
+            expectedTargetIdentity: pasteTargetIdentity, currentTargetIdentity: mismatchedPasteTarget,
+            screenshotWindowIdentity: pasteScreenshotWindowIdentity,
+            expectedForegroundIdentity: pasteForegroundIdentity,
+            currentForegroundIdentity: pasteForegroundIdentity,
+            expectedScreenshotID: pasteScreenshotID, currentScreenshotID: pasteScreenshotID,
+            expectedWindowID: pasteWindowID, currentWindowID: pasteWindowID, at: root)
+        check("paste payload target process-start mismatch refuses before clipboard staging",
+              !pasteTargetProcessStartMismatch.targetIdentityMatches &&
+                pasteTargetProcessStartMismatch.clipboardStageCount == 0 &&
+                pasteTargetProcessStartMismatch.pasteEventCount == 0)
+
+        let mismatchedPasteTargetBundle = AppAccessPolicyAXProcessIdentity(
+            pid: pasteTargetIdentity.pid,
+            processStartSeconds: pasteTargetIdentity.processStartSeconds,
+            processStartMicroseconds: pasteTargetIdentity.processStartMicroseconds,
+            bundleIdentifier: controlBundleID)
+        let pasteTargetBundleMismatch = try runPastePayloadMutation(
+            tool: "mac_paste_file", bundleIdentifier: targetBundleID, operations: pasteOperations,
+            expectedTargetIdentity: pasteTargetIdentity, currentTargetIdentity: mismatchedPasteTargetBundle,
+            screenshotWindowIdentity: pasteScreenshotWindowIdentity,
+            expectedForegroundIdentity: pasteForegroundIdentity,
+            currentForegroundIdentity: pasteForegroundIdentity,
+            expectedScreenshotID: pasteScreenshotID, currentScreenshotID: pasteScreenshotID,
+            expectedWindowID: pasteWindowID, currentWindowID: pasteWindowID, at: root)
+        check("paste payload target bundle identity mismatch refuses before clipboard staging",
+              !pasteTargetBundleMismatch.targetIdentityMatches &&
+                pasteTargetBundleMismatch.clipboardStageCount == 0 &&
+                pasteTargetBundleMismatch.pasteEventCount == 0)
+
+        let mismatchedPasteWindow = AppAccessPolicyAXProcessIdentity(
+            pid: pasteTargetIdentity.pid + 3, processStartSeconds: pasteTargetIdentity.processStartSeconds,
+            processStartMicroseconds: pasteTargetIdentity.processStartMicroseconds,
+            bundleIdentifier: pasteTargetIdentity.bundleIdentifier)
+        let pasteScreenshotWindowMismatch = try runPastePayloadMutation(
+            tool: "mac_paste_file", bundleIdentifier: targetBundleID, operations: pasteOperations,
+            expectedTargetIdentity: pasteTargetIdentity, currentTargetIdentity: pasteTargetIdentity,
+            screenshotWindowIdentity: mismatchedPasteWindow,
+            expectedForegroundIdentity: pasteForegroundIdentity,
+            currentForegroundIdentity: pasteForegroundIdentity,
+            expectedScreenshotID: pasteScreenshotID, currentScreenshotID: pasteScreenshotID,
+            expectedWindowID: pasteWindowID, currentWindowID: pasteWindowID, at: root)
+        check("paste payload screenshot-window process identity mismatch refuses before staging",
+              !pasteScreenshotWindowMismatch.screenshotWindowIdentityMatches &&
+                pasteScreenshotWindowMismatch.clipboardStageCount == 0 &&
+                pasteScreenshotWindowMismatch.pasteEventCount == 0)
+
+        let pasteTokenMismatch = try runPastePayloadMutation(
+            tool: "mac_paste_file", bundleIdentifier: targetBundleID, operations: pasteOperations,
+            expectedTargetIdentity: pasteTargetIdentity, currentTargetIdentity: pasteTargetIdentity,
+            screenshotWindowIdentity: pasteScreenshotWindowIdentity,
+            expectedForegroundIdentity: pasteForegroundIdentity,
+            currentForegroundIdentity: pasteForegroundIdentity,
+            expectedScreenshotID: pasteScreenshotID, currentScreenshotID: "stale-paste-shot",
+            expectedWindowID: pasteWindowID, currentWindowID: pasteWindowID, at: root)
+        check("paste payload screenshot token mismatch refuses before staging",
+              !pasteTokenMismatch.screenshotTokenMatches && pasteTokenMismatch.clipboardStageCount == 0 &&
+                pasteTokenMismatch.pasteEventCount == 0)
+
+        let pasteWindowIDMismatch = try runPastePayloadMutation(
+            tool: "mac_paste_clipboard", bundleIdentifier: targetBundleID, operations: pasteOperations,
+            expectedTargetIdentity: pasteTargetIdentity, currentTargetIdentity: pasteTargetIdentity,
+            screenshotWindowIdentity: pasteScreenshotWindowIdentity,
+            expectedForegroundIdentity: pasteForegroundIdentity,
+            currentForegroundIdentity: pasteForegroundIdentity,
+            expectedScreenshotID: pasteScreenshotID, currentScreenshotID: pasteScreenshotID,
+            expectedWindowID: pasteWindowID, currentWindowID: pasteWindowID + 1, at: root)
+        check("paste payload screenshot window ID mismatch refuses before staging",
+              !pasteWindowIDMismatch.windowIdentityMatches && pasteWindowIDMismatch.clipboardStageCount == 0 &&
+                pasteWindowIDMismatch.pasteEventCount == 0)
+
+        let otherPasteForeground = AppAccessPolicyAXProcessIdentity(
+            pid: pasteForegroundIdentity.pid + 1,
+            processStartSeconds: pasteForegroundIdentity.processStartSeconds,
+            processStartMicroseconds: pasteForegroundIdentity.processStartMicroseconds,
+            bundleIdentifier: controlBundleID)
+        let pasteForegroundMismatch = try runPastePayloadMutation(
+            tool: "mac_paste_clipboard", bundleIdentifier: targetBundleID, operations: pasteOperations,
+            expectedTargetIdentity: pasteTargetIdentity, currentTargetIdentity: pasteTargetIdentity,
+            screenshotWindowIdentity: pasteScreenshotWindowIdentity,
+            expectedForegroundIdentity: pasteForegroundIdentity,
+            currentForegroundIdentity: otherPasteForeground,
+            expectedScreenshotID: pasteScreenshotID, currentScreenshotID: pasteScreenshotID,
+            expectedWindowID: pasteWindowID, currentWindowID: pasteWindowID, at: root)
+        check("paste payload captured frontmost identity mismatch refuses before staging",
+              !pasteForegroundMismatch.foregroundIdentityMatches &&
+                pasteForegroundMismatch.clipboardStageCount == 0 && pasteForegroundMismatch.pasteEventCount == 0)
+
+        for tool in pasteTools {
+            try AppAccessPolicyStore.save(initialPolicy, at: root)
+            guard let operations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                tool: tool, background: true, consumesScreenshotBaseline: true) else {
+                throw TestFailure.missingNativeInputPolicyMapping
+            }
+            let allowedPaste = try runPastePayloadMutation(
+                tool: tool, bundleIdentifier: targetBundleID, operations: operations,
+                expectedTargetIdentity: pasteTargetIdentity, currentTargetIdentity: pasteTargetIdentity,
+                screenshotWindowIdentity: pasteScreenshotWindowIdentity,
+                expectedForegroundIdentity: pasteForegroundIdentity,
+                currentForegroundIdentity: pasteForegroundIdentity,
+                expectedScreenshotID: pasteScreenshotID, currentScreenshotID: pasteScreenshotID,
+                expectedWindowID: pasteWindowID, currentWindowID: pasteWindowID, at: root)
+            check("\(tool) authorized pre-stage contract writes once and dispatches one complete Command-V pair",
+                  allowedPaste.policyReadWhileHoldingLock && allowedPaste.entryPolicyAllowsMutation &&
+                    allowedPaste.routeMatches && allowedPaste.targetIdentityMatches &&
+                    allowedPaste.screenshotWindowIdentityMatches && allowedPaste.foregroundIdentityMatches &&
+                    allowedPaste.screenshotTokenMatches && allowedPaste.windowIdentityMatches &&
+                    allowedPaste.preStagePolicyAllowsMutation && allowedPaste.clipboardStageCount == 1 &&
+                    allowedPaste.pasteEventCount == 2)
+        }
 
         guard let visualKeyOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
             tool: "mac_key", background: true, consumesScreenshotBaseline: true) else {
@@ -3025,6 +3218,78 @@ private enum AppAccessPolicyQueuedRevocationTests {
             pasteEventCount: pasteEventCount,
             priorClipboardRestored: priorClipboardRestored,
             newerClipboardPreserved: newerClipboardPreserved)
+    }
+
+    private static func runPastePayloadMutation(
+        tool: String,
+        bundleIdentifier: String,
+        operations: [AppAccessPolicyOperation],
+        expectedTargetIdentity: AppAccessPolicyAXProcessIdentity,
+        currentTargetIdentity: AppAccessPolicyAXProcessIdentity,
+        screenshotWindowIdentity: AppAccessPolicyAXProcessIdentity,
+        expectedForegroundIdentity: AppAccessPolicyAXProcessIdentity,
+        currentForegroundIdentity: AppAccessPolicyAXProcessIdentity,
+        expectedScreenshotID: String,
+        currentScreenshotID: String,
+        expectedWindowID: Int,
+        currentWindowID: Int,
+        at root: URL,
+        beforeStaging: () throws -> Void = {}
+    ) throws -> PastePayloadMutationResult {
+        let lock = SharedLock("app-access-paste-payload-\(UUID().uuidString)")
+        let cancellation = Cancellation()
+        defer { lock.unlock() }
+        guard try lock.lock(timeout: 1, cancellation: cancellation) else {
+            throw TestFailure.couldNotAcquireCurrentOwnerLock
+        }
+
+        let policyReadWhileHoldingLock = lock.isHeld
+        let route = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+            tool: tool, background: true, consumesScreenshotBaseline: true)
+        let routeMatches = route == [.observation, .backgroundInput] && route == operations
+        let entryPolicy = AppAccessPolicyStore.load(at: root)
+        let entryPolicyAllowsMutation = routeMatches && AppAccessPolicyEnforcement.allows(
+            entryPolicy, bundleIdentifier: bundleIdentifier, operations: operations)
+        let targetIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedTargetIdentity, currentTargetIdentity) &&
+            currentTargetIdentity.bundleIdentifier == bundleIdentifier
+        let screenshotWindowIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedTargetIdentity, screenshotWindowIdentity)
+        let foregroundIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedForegroundIdentity, currentForegroundIdentity)
+        let screenshotTokenMatches = expectedScreenshotID == currentScreenshotID
+        let windowIdentityMatches = expectedWindowID == currentWindowID
+
+        try beforeStaging()
+
+        let preStagePolicy = AppAccessPolicyStore.load(at: root)
+        let policyUnavailable: Bool
+        if case .unavailable = preStagePolicy {
+            policyUnavailable = true
+        } else {
+            policyUnavailable = false
+        }
+        let preStagePolicyAllowsMutation = routeMatches && AppAccessPolicyEnforcement.allows(
+            preStagePolicy, bundleIdentifier: bundleIdentifier, operations: operations)
+        let mayStage = policyReadWhileHoldingLock && entryPolicyAllowsMutation && routeMatches &&
+            targetIdentityMatches && screenshotWindowIdentityMatches && foregroundIdentityMatches &&
+            screenshotTokenMatches && windowIdentityMatches && preStagePolicyAllowsMutation
+        let clipboardStageCount = mayStage ? 1 : 0
+        let pasteEventCount = mayStage ? 2 : 0
+
+        return PastePayloadMutationResult(
+            policyReadWhileHoldingLock: policyReadWhileHoldingLock,
+            entryPolicyAllowsMutation: entryPolicyAllowsMutation,
+            routeMatches: routeMatches,
+            targetIdentityMatches: targetIdentityMatches,
+            screenshotWindowIdentityMatches: screenshotWindowIdentityMatches,
+            foregroundIdentityMatches: foregroundIdentityMatches,
+            screenshotTokenMatches: screenshotTokenMatches,
+            windowIdentityMatches: windowIdentityMatches,
+            preStagePolicyAllowsMutation: preStagePolicyAllowsMutation,
+            policyUnavailable: policyUnavailable,
+            clipboardStageCount: clipboardStageCount,
+            pasteEventCount: pasteEventCount)
     }
 
     private static func runVisualKeyMutation(bundleIdentifier: String,
