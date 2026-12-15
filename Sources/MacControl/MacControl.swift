@@ -8473,6 +8473,13 @@ private final class MacControlServer: MCPServer {
         }
         let target = try nativeInputTarget(args, tool: "mac_scroll", background: false,
                                            consumesScreenshotBaseline: false)
+        let entryPolicy = AppAccessPolicyStore.load()
+        let expectedTargetIdentity: AppAccessPolicyAXProcessIdentity?
+        if case .legacy = entryPolicy {
+            expectedTargetIdentity = nil
+        } else {
+            expectedTargetIdentity = target.flatMap { appAccessPolicyIdentity($0)?.identity }
+        }
         try requireAccessibility()
         try requireUnlocked()
         if let target { try bringToFront(target) }
@@ -8489,9 +8496,51 @@ private final class MacControlServer: MCPServer {
                                   wheel1: Int32(vertical), wheel2: Int32(horizontal), wheel3: 0) else {
             throw ToolFailure("Could not create a scroll event.", .internalError)
         }
+        try recheckForegroundScrollPolicy(args, target: target, expectedIdentity: expectedTargetIdentity)
         event.post(tap: .cghidEventTap)
         return ["vertical": Int(vertical), "horizontal": Int(horizontal), "app": receiver,
                 "message": target == nil ? "Scrolled." : "Scrolled in \(receiver)."]
+    }
+
+    /// Rechecks the managed foreground scroll grant and exact receiver immediately before its single event.
+    /// Legacy mode keeps the existing route and event behavior.
+    private func recheckForegroundScrollPolicy(_ args: [String: Any],
+                                               target: NSRunningApplication?,
+                                               expectedIdentity: AppAccessPolicyAXProcessIdentity?) throws {
+        let policyState = AppAccessPolicyStore.load()
+        if case .legacy = policyState { return }
+
+        func deny() -> ToolFailure {
+            ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+        }
+
+        guard let expectedIdentity,
+              let target,
+              let operations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                tool: "mac_scroll", background: false, consumesScreenshotBaseline: false),
+              operations == [.foregroundInput],
+              let currentTarget = try nativeInputTarget(
+                args, tool: "mac_scroll", background: false, consumesScreenshotBaseline: false,
+                policyState: policyState, fallbackTarget: target),
+              currentTarget.processIdentifier == target.processIdentifier,
+              let currentTargetIdentity = appAccessPolicyIdentity(currentTarget)?.identity,
+              let dispatchedTargetIdentity = appAccessPolicyIdentity(target)?.identity,
+              let foreground = focusedApp(),
+              let foregroundIdentity = appAccessPolicyIdentity(foreground)?.identity,
+              currentTargetIdentity == expectedIdentity,
+              dispatchedTargetIdentity == expectedIdentity,
+              foregroundIdentity == expectedIdentity else {
+            throw deny()
+        }
+
+        let latestPolicy = AppAccessPolicyStore.load()
+        if case .legacy = latestPolicy { return }
+        guard AppAccessPolicyEnforcement.allows(
+            latestPolicy, bundleIdentifier: expectedIdentity.bundleIdentifier,
+            operations: operations) else {
+            throw deny()
+        }
+        try cancellation.check()
     }
 
     private func typeText(_ args: [String: Any]) throws -> [String: Any] {
