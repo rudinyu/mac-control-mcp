@@ -54,6 +54,7 @@ def main() -> int:
 
     initialized = False
     call_count = 0
+    tools_list_count = 0
     for raw_line in sys.stdin.buffer:
         try:
             request = json.loads(raw_line.decode("utf-8"))
@@ -86,6 +87,7 @@ def main() -> int:
         elif method == "notifications/cancelled":
             _record(args.marker, "cancelled")
         elif method == "tools/list":
+            tools_list_count += 1
             params = request.get("params", {})
             _record(args.marker, "list_cursor" if params.get("cursor") is not None else "list")
             if args.mode in {"timeout", "async_cancel", "list_timeout"}:
@@ -129,7 +131,21 @@ def main() -> int:
                 },
             ]
             result: Any = {"tools": tools, "nextCursor": "opaque-synthetic-cursor"}
-            if args.mode == "tools_list_not_array":
+            if args.mode == "tools_list_pages":
+                if params.get("cursor") is None:
+                    result = {"tools": [tools[0]], "nextCursor": "page-two-cursor"}
+                else:
+                    result = {"tools": [tools[1]]}
+            elif args.mode == "tools_list_cursor_cycle":
+                result = {"tools": [], "nextCursor": "cycle-page-cursor"}
+            elif args.mode == "tools_list_duplicate_page":
+                if params.get("cursor") is None:
+                    result = {"tools": [tools[0]], "nextCursor": "duplicate-page-cursor"}
+                else:
+                    result = {"tools": [tools[0]]}
+            elif args.mode == "tools_list_page_cap":
+                result = {"tools": [], "nextCursor": f"cap-page-{tools_list_count}"}
+            elif args.mode == "tools_list_not_array":
                 result["tools"] = "tools-list-payload-sentinel"
             elif args.mode == "tools_list_bad_entry":
                 result["tools"] = ["tools-list-payload-sentinel"]

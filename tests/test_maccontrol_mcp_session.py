@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from clients.maccontrol_mcp_session import (
     MAX_FRAME_BYTES,
+    MAX_TOOL_LIST_PAGES,
     AsyncMacControlMCPSession,
     MCPStdioBusyError,
     MCPStdioClosedError,
@@ -112,6 +113,59 @@ class SyncMCPSessionTests(unittest.TestCase):
             self.assertEqual(second_page.next_cursor, first_page.next_cursor)
             self.assertEqual(call_result["structuredContent"]["sequence"], 1)
             self.assertEqual(_events(marker), ["list", "list_cursor", "call", "eof"])
+
+    def test_list_all_tools_follows_opaque_pages_without_calling_tools(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            marker = str(Path(directory) / "events")
+            with MacControlMCPSession(_argv("tools_list_pages", marker), startup_timeout=1.0) as session:
+                all_tools = session.list_all_tools(timeout=1.0)
+
+            self.assertIsInstance(all_tools, MCPToolsPage)
+            self.assertEqual([tool.name for tool in all_tools.tools], ["echo", "status.read"])
+            self.assertIsNone(all_tools.next_cursor)
+            events = _events(marker)
+            self.assertEqual(events.count("list"), 1)
+            self.assertEqual(events.count("list_cursor"), 1)
+            self.assertNotIn("call", events)
+
+    def test_list_all_tools_rejects_cursor_cycles_and_duplicate_names(self) -> None:
+        cases = (
+            ("tools_list_cursor_cycle", "cycle-page-cursor"),
+            ("tools_list_duplicate_page", "echo"),
+        )
+        for mode, private_value in cases:
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                marker = str(Path(directory) / "events")
+                session = MacControlMCPSession(_argv(mode, marker), startup_timeout=1.0)
+                try:
+                    with self.assertRaises(MCPStdioProtocolError) as caught:
+                        session.list_all_tools()
+                    self.assertTrue(session.poisoned)
+                    self.assertNotIn(private_value, str(caught.exception))
+                    with self.assertRaises(MCPStdioClosedError):
+                        session.list_tools()
+                finally:
+                    session.close()
+                events = _events(marker)
+                self.assertEqual(events.count("list") + events.count("list_cursor"), 2)
+                self.assertNotIn("call", events)
+
+    def test_list_all_tools_enforces_finite_page_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            marker = str(Path(directory) / "events")
+            session = MacControlMCPSession(_argv("tools_list_page_cap", marker), startup_timeout=1.0)
+            try:
+                with self.assertRaises(MCPStdioProtocolError) as caught:
+                    session.list_all_tools()
+                self.assertTrue(session.poisoned)
+                self.assertNotIn("cap-page-", str(caught.exception))
+                with self.assertRaises(MCPStdioClosedError):
+                    session.list_tools()
+            finally:
+                session.close()
+            events = _events(marker)
+            self.assertEqual(events.count("list") + events.count("list_cursor"), MAX_TOOL_LIST_PAGES)
+            self.assertNotIn("call", events)
 
     def test_tools_list_malformed_shapes_fail_closed_without_payloads(self) -> None:
         modes = (
@@ -342,6 +396,65 @@ class AsyncMCPSessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(second_page.next_cursor, first_page.next_cursor)
             self.assertEqual(call_result["structuredContent"]["sequence"], 1)
             self.assertEqual(_events(marker), ["list", "list_cursor", "call", "eof"])
+
+    async def test_list_all_tools_async_follows_opaque_pages_without_calling_tools(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            marker = str(Path(directory) / "events")
+            async with AsyncMacControlMCPSession(
+                _argv("tools_list_pages", marker), startup_timeout=1.0
+            ) as session:
+                all_tools = await session.list_all_tools(timeout=1.0)
+
+            self.assertIsInstance(all_tools, MCPToolsPage)
+            self.assertEqual([tool.name for tool in all_tools.tools], ["echo", "status.read"])
+            self.assertIsNone(all_tools.next_cursor)
+            events = _events(marker)
+            self.assertEqual(events.count("list"), 1)
+            self.assertEqual(events.count("list_cursor"), 1)
+            self.assertNotIn("call", events)
+
+    async def test_list_all_tools_async_rejects_cursor_cycles_and_duplicate_names(self) -> None:
+        cases = (
+            ("tools_list_cursor_cycle", "cycle-page-cursor"),
+            ("tools_list_duplicate_page", "echo"),
+        )
+        for mode, private_value in cases:
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                marker = str(Path(directory) / "events")
+                session = AsyncMacControlMCPSession(_argv(mode, marker), startup_timeout=1.0)
+                await session.start()
+                try:
+                    with self.assertRaises(MCPStdioProtocolError) as caught:
+                        await session.list_all_tools()
+                    self.assertTrue(session.poisoned)
+                    self.assertNotIn(private_value, str(caught.exception))
+                    with self.assertRaises(MCPStdioClosedError):
+                        await session.list_tools()
+                finally:
+                    await session.close()
+                events = _events(marker)
+                self.assertEqual(events.count("list") + events.count("list_cursor"), 2)
+                self.assertNotIn("call", events)
+
+    async def test_list_all_tools_async_enforces_finite_page_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            marker = str(Path(directory) / "events")
+            session = AsyncMacControlMCPSession(
+                _argv("tools_list_page_cap", marker), startup_timeout=1.0
+            )
+            await session.start()
+            try:
+                with self.assertRaises(MCPStdioProtocolError) as caught:
+                    await session.list_all_tools()
+                self.assertTrue(session.poisoned)
+                self.assertNotIn("cap-page-", str(caught.exception))
+                with self.assertRaises(MCPStdioClosedError):
+                    await session.list_tools()
+            finally:
+                await session.close()
+            events = _events(marker)
+            self.assertEqual(events.count("list") + events.count("list_cursor"), MAX_TOOL_LIST_PAGES)
+            self.assertNotIn("call", events)
 
     async def test_tools_list_async_malformed_shapes_fail_closed_without_payloads(self) -> None:
         modes = (

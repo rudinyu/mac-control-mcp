@@ -32,6 +32,8 @@ SUPPORTED_PROTOCOL_VERSIONS = frozenset({
 })
 MAX_FRAME_BYTES = 32 * 1024 * 1024
 MAX_CONFIGURABLE_FRAME_BYTES = 64 * 1024 * 1024
+# Bound aggregate discovery if a server returns an unending cursor chain.
+MAX_TOOL_LIST_PAGES = 100
 DEFAULT_STARTUP_TIMEOUT = 10.0
 DEFAULT_OPERATION_TIMEOUT = 60.0
 DEFAULT_CLOSE_TIMEOUT = 1.0
@@ -464,6 +466,38 @@ class MacControlMCPSession:
         finally:
             self._inflight.release()
 
+    def list_all_tools(self, *, timeout: float | None = None) -> MCPToolsPage:
+        """Fetch all tool pages sequentially; timeout applies to each page request."""
+        tools: list[MCPTool] = []
+        tool_names: set[str] = set()
+        seen_cursors: set[str | None] = set()
+        cursor: str | None = None
+        try:
+            for _ in range(MAX_TOOL_LIST_PAGES):
+                if cursor in seen_cursors:
+                    raise MCPStdioProtocolError("The local MCP server returned a cyclic tools/list cursor.")
+                seen_cursors.add(cursor)
+                page = self.list_tools(cursor, timeout=timeout)
+                for tool in page.tools:
+                    if tool.name in tool_names:
+                        raise MCPStdioProtocolError(
+                            "The local MCP server returned a duplicate tool across tools/list pages."
+                        )
+                    tool_names.add(tool.name)
+                    tools.append(tool)
+                next_cursor = page.next_cursor
+                if next_cursor is None:
+                    return MCPToolsPage(tuple(tools))
+                if next_cursor in seen_cursors:
+                    raise MCPStdioProtocolError("The local MCP server returned a cyclic tools/list cursor.")
+                cursor = next_cursor
+        except MCPStdioProtocolError:
+            self._poisoned = True
+            raise
+
+        self._poisoned = True
+        raise MCPStdioProtocolError("The local MCP server exceeded the tools/list page limit.")
+
     def close(self) -> None:
         if self._closed:
             return
@@ -787,6 +821,38 @@ class AsyncMacControlMCPSession:
             raise
         finally:
             self._inflight.release()
+
+    async def list_all_tools(self, *, timeout: float | None = None) -> MCPToolsPage:
+        """Fetch all tool pages sequentially; timeout applies to each page request."""
+        tools: list[MCPTool] = []
+        tool_names: set[str] = set()
+        seen_cursors: set[str | None] = set()
+        cursor: str | None = None
+        try:
+            for _ in range(MAX_TOOL_LIST_PAGES):
+                if cursor in seen_cursors:
+                    raise MCPStdioProtocolError("The local MCP server returned a cyclic tools/list cursor.")
+                seen_cursors.add(cursor)
+                page = await self.list_tools(cursor, timeout=timeout)
+                for tool in page.tools:
+                    if tool.name in tool_names:
+                        raise MCPStdioProtocolError(
+                            "The local MCP server returned a duplicate tool across tools/list pages."
+                        )
+                    tool_names.add(tool.name)
+                    tools.append(tool)
+                next_cursor = page.next_cursor
+                if next_cursor is None:
+                    return MCPToolsPage(tuple(tools))
+                if next_cursor in seen_cursors:
+                    raise MCPStdioProtocolError("The local MCP server returned a cyclic tools/list cursor.")
+                cursor = next_cursor
+        except MCPStdioProtocolError:
+            self._poisoned = True
+            raise
+
+        self._poisoned = True
+        raise MCPStdioProtocolError("The local MCP server exceeded the tools/list page limit.")
 
     async def close(self) -> None:
         async with self._lifecycle_lock:
