@@ -150,13 +150,13 @@ class BrowserExtensionTests(unittest.TestCase):
         self.assertIn('loadCurrentPolicy: { AppAccessPolicyStore.load() }', browser_control)
         self.assertIn('else if name == "mac_browser_navigate", (browser == "chrome" || browser == "firefox"),', browser_control)
         self.assertIn('dispatchBrowserNavigationWithFreshPolicy(', browser_control)
-        self.assertIn('let needsProcessStartIdentity = (name == "mac_browser_action" || name == "mac_browser_navigate" ||\n                                             name == "mac_browser_download")', browser_control)
+        self.assertIn('let needsProcessStartIdentity = (name == "mac_browser_tabs" || name == "mac_browser_snapshot" ||\n                                             name == "mac_browser_download_status" ||', browser_control)
         self.assertIn('includeProcessStartIdentity: needsProcessStartIdentity', browser_control)
         self.assertIn('currentBrowserProcessIdentity(browserKind: browser,\n                                                      includeProcessStartIdentity: true)', browser_control)
         self.assertIn('processStartTime(application.processIdentifier)', browser_control)
         self.assertIn('processStartSeconds: processStart.tv_sec', browser_control)
         self.assertIn('processStartMicroseconds: Int(processStart.tv_usec)', browser_control)
-        self.assertIn('(tool == "mac_browser_action" || tool == "mac_browser_navigate" ||\n                tool == "mac_browser_download") &&', policy)
+        self.assertIn('(tool == "mac_browser_tabs" || tool == "mac_browser_snapshot" ||\n                tool == "mac_browser_download_status" || tool == "mac_browser_action" ||', policy)
         self.assertIn('browserKind == "chrome" || browserKind == "firefox"', policy)
         self.assertIn('case "mac_browser_navigate", "mac_browser_download":\n            return [.backgroundInput]', policy)
         self.assertIn('let currentIdentity = resolveCurrentIdentity()', policy)
@@ -164,6 +164,35 @@ class BrowserExtensionTests(unittest.TestCase):
         self.assertLess(policy.index('let currentIdentity = resolveCurrentIdentity()'),
                         policy.index('let currentPolicy = loadCurrentPolicy()'))
         self.assertIn('guard case .identifiedProcess = currentIdentity,\n              currentIdentity == initiallyResolvedIdentity else { return nil }', policy)
+
+    def test_managed_chrome_firefox_read_routes_refresh_exact_identity_and_policy(self):
+        browser_control = (ROOT / "Sources/MacControl/BrowserControl.swift").read_text(encoding="utf-8")
+        policy = (ROOT / "Sources/Shared/AppAccessPolicy.swift").read_text(encoding="utf-8")
+        swift_tests = (ROOT / "tests/AppAccessPolicyEnforcementTests.swift").read_text(encoding="utf-8")
+        read_routes = ("mac_browser_tabs", "mac_browser_snapshot", "mac_browser_download_status")
+        read_gate_start = browser_control.index('if (name == "mac_browser_tabs"')
+        read_gate_end = browser_control.index('} else if name == "mac_browser_action"', read_gate_start)
+        managed_read_gate = browser_control[read_gate_start:read_gate_end]
+        helper_start = policy.index("static func dispatchBrowserObservationWithFreshPolicy")
+        helper_end = policy.index("private static func dispatchManagedBrowserRequestWithFreshPolicy", helper_start)
+        observation_helper = policy[helper_start:helper_end]
+        self.assertIn('let observationBrowserRoutes = ["mac_browser_tabs", "mac_browser_snapshot", "mac_browser_download_status"]', swift_tests)
+
+        for route in read_routes:
+            with self.subTest(route=route):
+                self.assertIn(f'"{route}"', managed_read_gate)
+                self.assertIn(f'"{route}"', observation_helper)
+                self.assertIn("dispatchBrowserObservationWithFreshPolicy(", browser_control)
+                self.assertIn('initiallyResolvedIdentity: processIdentity', browser_control)
+                self.assertIn('loadCurrentPolicy: { AppAccessPolicyStore.load() }', browser_control)
+                self.assertIn("requireManagedPolicy: true", policy)
+                self.assertIn("entry observation grant accepts exact process identity", swift_tests)
+                self.assertIn("with fresh grant and identity dispatches exactly once", swift_tests)
+                self.assertIn("blocks observation revoke after identity refresh", swift_tests)
+                self.assertIn("fails closed when policy is unavailable", swift_tests)
+                self.assertIn("fails closed if latest policy returns to legacy", swift_tests)
+                self.assertIn("denies missing, weak, dead, or mismatched identity", swift_tests)
+                self.assertIn("rejects weak entry identity before dispatch", swift_tests)
 
     def test_managed_chrome_firefox_download_refreshes_identity_and_policy_before_bridge(self):
         browser_control = (ROOT / "Sources/MacControl/BrowserControl.swift").read_text(encoding="utf-8")
