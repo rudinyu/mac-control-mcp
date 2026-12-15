@@ -529,6 +529,9 @@ private struct CaptureSize {
     let focusedWindowElement: AXUIElement?
     var redactedRects: [CGRect] = []
     var ocrMarkerRects: [CGRect] = []
+    // Retain only indexed numeric bounds, tied to this exact marked screenshot; never store OCR text here.
+    var numberedOCRCandidateScreenshotID: String?
+    var ocrCandidateBoundsByIndex: [Int: ScreenshotMarkup.PixelRect] = [:]
 }
 
 private struct VisualMouseAuthorizationEntry {
@@ -1623,21 +1626,29 @@ private final class MacControlServer: MCPServer {
             ],
             [
                 "name": "mac_mouse",
-                "description": "Display screenshots use global pointer events. For background windows, auto tries AXPress first for click and falls back to window-targeted mouse only when AX has no usable target or rejects before delivery; other gestures use window-targeted mouse. Unknown outcomes are never retried. method=mouse skips AX and requires the latest screenshot_id. method=sky_click opts into experimental per-window SkyLight left/double-click without moving the cursor; it requires app, background:true, and that screenshot_id. The named visible window and known foreground must remain unchanged; redacted points and stale IDs are refused. event_posted reports a posting attempt, not receipt or handling. Requires Accessibility, macOS event-post authorization, and runtime SkyLight support.",
+                "description": "Display screenshots use global pointer events. For background windows, auto tries AXPress first for click and falls back to window-targeted mouse only when AX has no usable target or explicitly rejects before delivery; other gestures use window-targeted mouse. Unknown outcomes are never retried. method=mouse skips AX and requires the latest screenshot_id. method=sky_click opts into experimental per-window SkyLight for a left click or double-click without moving the cursor; it requires app, background:true, and the latest screenshot_id. The captured window and known foreground must remain unchanged. Redacted points and stale IDs are refused. event_posted reports attempted posting, not receipt or handling. Requires Accessibility, event-post authorization, and runtime SkyLight support.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
-                        "action": ["type": "string", "enum": mouseActions, "description": "What to do at x, y. drag goes from x, y to to_x, to_y."],
-                        "x": ["type": "number", "description": "From the left of the most recent mac_screenshot image, in its units: screen points, or pixels with full_resolution."],
-                        "y": ["type": "number", "description": "From the top of the most recent mac_screenshot image, in the same units."],
+                        "action": ["type": "string", "enum": mouseActions, "description": "What to do at x, y; drag goes from x, y to to_x, to_y. ocr_candidate_index supports click only."],
+                        "x": ["type": "number", "description": "Coordinate form only: from the left of the most recent mac_screenshot image, in its units: screen points, or pixels with full_resolution."],
+                        "y": ["type": "number", "description": "Coordinate form only: from the top of the most recent mac_screenshot image, in the same units."],
                         "to_x": ["type": "number", "description": "For drag: where it ends, in the same units."],
                         "to_y": ["type": "number", "description": "For drag: where it ends, in the same units."],
+                        "ocr_candidate_index": ["type": "integer", "minimum": 1, "maximum": ScreenshotMarkup.maximumTextCandidates,
+                                                "description": "For one background click only: choose a one-based candidate from the exact latest mac_screenshot_markup image created with number_ocr_candidates:true. Use this instead of x/y; the click targets the center of the candidate's original OCR bounds. Requires its screenshot_id. No OCR text is returned by the click."],
                         "app": appProperty("For display screenshots, it is brought to the front before global pointer input and then checked against the screenshot. With background:true, it must match the app owning the latest background window screenshot; no activation or global pointer event is sent."),
                         "background": ["type": "boolean", "description": "Use the captured app window without activating it or posting to the global pointer. A known different app must be in front for window-targeted mouse events. Default false."],
-                        "screenshot_id": ["type": "string", "description": "Optional guard returned by mac_screenshot or mac_screenshot_markup. It must match the latest capture. Required with background:true and method=mouse."],
+                        "screenshot_id": ["type": "string", "description": "Optional guard returned by mac_screenshot or mac_screenshot_markup. It must match the latest capture. Required with background:true and method=mouse, and required for ocr_candidate_index."],
                         "method": ["type": "string", "enum": ["auto", "mouse", "sky_click"], "description": "With background:true, auto tries AXPress first for click and falls back only when AX cannot provide a target or explicitly rejects the press before delivery; other gestures use window-targeted mouse directly. It never retries an unknown outcome. mouse skips AXPress and requires screenshot_id. sky_click explicitly uses SkyLight for a left click or double-click in the exact visible captured window, without moving the hardware cursor; it requires app, background:true, and the latest screenshot_id. A known unchanged app must remain in front. Default auto."]
                     ],
-                    "required": ["action", "x", "y"],
+                    "required": ["action"],
+                    "oneOf": [
+                        ["required": ["x", "y"], "not": ["required": ["ocr_candidate_index"]]],
+                        ["required": ["ocr_candidate_index"],
+                         "not": ["anyOf": [["required": ["x"]], ["required": ["y"]],
+                                           ["required": ["to_x"]], ["required": ["to_y"]]]]]
+                    ],
                     "additionalProperties": false
                 ],
                 "outputSchema": output(["action": string, "app": inputApp,
@@ -5676,6 +5687,18 @@ private final class MacControlServer: MCPServer {
             coordinateCapture.ocrMarkerRects = ScreenshotMarkup.candidateMarkerPixelRects(
                 rendered.candidateMarkerRects
             )
+            coordinateCapture.numberedOCRCandidateScreenshotID = nil
+            coordinateCapture.ocrCandidateBoundsByIndex = [:]
+            if numberTextCandidates {
+                guard let screenshotID, coordinateCapture.screenshotID == screenshotID else {
+                    throw ToolFailure("The numbered OCR candidates could not be bound to the exact screenshot capture.", .internalError)
+                }
+                coordinateCapture.numberedOCRCandidateScreenshotID = screenshotID
+                for candidate in rendered.recognizedTextCandidates {
+                    guard let index = candidate.index else { continue }
+                    coordinateCapture.ocrCandidateBoundsByIndex[index] = candidate.bounds
+                }
+            }
             lastCapture = coordinateCapture
         }
         return toolResult(info, images: [["type": "image", "data": rendered.png.base64EncodedString(), "mimeType": "image/png"]])
@@ -8429,14 +8452,63 @@ private final class MacControlServer: MCPServer {
         return event
     }
 
-    private func mouse(_ args: [String: Any]) throws -> [String: Any] {
+    private func indexedCandidateMouseArguments(_ rawArgs: [String: Any], action: String,
+                                               method: String, background: Bool) throws -> [String: Any] {
+        guard rawArgs.keys.contains("ocr_candidate_index") else { return rawArgs }
+        guard let capture = lastCapture else {
+            throw ToolFailure("ocr_candidate_index requires the exact latest numbered OCR screenshot.", .staleScreenshot)
+        }
+        let screenshotID = rawArgs["screenshot_id"] as? String
+        let captureIdentityMatches: Bool
+        if case .window(let window, _) = capture.coordinates {
+            captureIdentityMatches = capture.screenshotID == screenshotID
+                && capture.numberedOCRCandidateScreenshotID == capture.screenshotID
+                && window.pid > 0 && window.windowID > 0
+                && window.processStart.tv_sec > 0
+                && (0..<1_000_000).contains(window.processStart.tv_usec)
+                && screenshotValidWindowFrame(window.frame)
+        } else {
+            captureIdentityMatches = false
+        }
+        let coordinateArguments = Set(rawArgs.keys.filter { ["x", "y", "to_x", "to_y"].contains($0) })
+        let point: CGPoint
+        do {
+            point = try ScreenshotMarkup.indexedCandidateClickPoint(
+                rawIndex: rawArgs["ocr_candidate_index"], action: action, background: background,
+                method: method, screenshotID: screenshotID,
+                numberedScreenshotID: capture.numberedOCRCandidateScreenshotID,
+                coordinateArgumentsPresent: coordinateArguments,
+                candidateBoundsByIndex: capture.ocrCandidateBoundsByIndex,
+                captureIdentityMatches: captureIdentityMatches,
+                imageWidth: capture.width, imageHeight: capture.height,
+                protectedRects: capture.redactedRects + capture.ocrMarkerRects)
+        } catch let error as IndexedCandidateClickError {
+            let kind: FailureKind
+            switch error {
+            case .screenshotMismatch, .staleCapture:
+                kind = .staleScreenshot
+            case .protectedPoint:
+                kind = .unsupported
+            default:
+                kind = .invalidArgs
+            }
+            throw ToolFailure(error.errorDescription ?? "The numbered OCR candidate was refused before input.", kind)
+        }
+        var resolvedArgs = rawArgs
+        resolvedArgs.removeValue(forKey: "ocr_candidate_index")
+        resolvedArgs["x"] = Double(point.x)
+        resolvedArgs["y"] = Double(point.y)
+        return resolvedArgs
+    }
+
+    private func mouse(_ rawArgs: [String: Any]) throws -> [String: Any] {
         try requireCurtainOff("mouse input")
-        guard let action = args["action"] as? String else { throw ToolFailure("Missing action") }
+        guard let action = rawArgs["action"] as? String else { throw ToolFailure("Missing action") }
         guard mouseActions.contains(action) else {
             throw ToolFailure("Invalid mouse action")
         }
         let method: String
-        if let raw = args["method"] {
+        if let raw = rawArgs["method"] {
             guard let value = raw as? String else { throw ToolFailure("method must be auto, mouse, or sky_click.") }
             method = value
         } else {
@@ -8445,7 +8517,10 @@ private final class MacControlServer: MCPServer {
         guard method == "auto" || method == "mouse" || method == "sky_click" else {
             throw ToolFailure("method must be auto, mouse, or sky_click.")
         }
-        let background = try backgroundFlag(args)
+        let background = try backgroundFlag(rawArgs)
+        // Keep the coordinate path unchanged unless the caller explicitly supplied an OCR candidate index.
+        let args = try indexedCandidateMouseArguments(rawArgs, action: action, method: method,
+                                                      background: background)
         if method == "sky_click" {
             guard background else { throw ToolFailure("method=sky_click requires background:true.") }
             let (visualTarget, window) = try visualInputWindow(args, forSkyLightInput: true,

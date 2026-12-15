@@ -166,9 +166,15 @@ Anthropic `computer_toolset_20260801` 的 `zoom` 可在目前截圖中讀取局�
 
 設為 `include_ocr_candidates: true` 可另外取得 `recognized_text_candidates`。每個候選項目包含辨識文字、Vision 信心值、來源，以及相對於完整回傳影像、由左上角起算的整數像素 `bounds`。Retina 影像會使用 PNG 的實際像素尺寸。每個候選項目的 `screenshot_id` 都和回應相同，`verified` 一律為 false。候選項目只由已遮蔽的最終影像辨識，是未驗證的提示，不能證明文字或控制項正確，也不會授權輸入動作。請先查看影像；若決定操作，仍須使用同一個最新 `screenshot_id` 和影像中可見的位置。既有截圖有效期和遮蔽區點擊、拖曳限制照常生效。這個選項回傳完整影像的座標，不會裁切或放大區域。
 
-另外設為 `number_ocr_candidates: true`（需同時設 `include_ocr_candidates: true` 和 `ocr: true`）會在影像上繪製 1 起算的編號徽章，並依由上到下、再由左到右的順序回傳每個候選項目的 `index` 和 `marker_bounds`。徽章會避開 OCR 文字範圍、遮蔽區和其他徽章；若無法安全放置任一徽章，整個標記截圖會失敗且不發出可用的輸入 token。點擊徽章像素或拖曳穿過徽章會在送出滑鼠事件前被拒絕。編號只協助將可見徽章對應到 OCR 候選，並不代表控制項已驗證或授權點擊。
+另外設為 `number_ocr_candidates: true`（需同時設 `include_ocr_candidates: true` 和 `ocr: true`）會在影像上繪製 1 起算的編號徽章，並依由上到下、再由左到右的順序回傳每個候選項目的 `index` 和 `marker_bounds`。徽章會避開 OCR 文字範圍、遮蔽區和其他徽章；若無法安全放置任一徽章，整個標記截圖會失敗且不發出可用的輸入 token。點擊徽章像素或拖曳穿過徽章會在送出滑鼠事件前被拒絕。編號只協助將可見徽章對應到 OCR 候選，並不代表控制項已驗證。
 
-可直接使用回傳的影像呼叫 `mac_mouse`。請選擇遮蔽區與編號徽章以外的可見位置。拖曳路徑也必須避開這些區域。
+若要點擊某個候選文字，可在同一張背景標記截圖的 `mac_mouse` 呼叫指定 `ocr_candidate_index`。這是明確選擇候選，不會自動點擊，也不會把 OCR 文字當成控制項身分。此參數只接受 `action: "click"`、`background: true`、`method: "auto"` 或 `"mouse"`，且必須帶入該次 `mac_screenshot_markup` 回傳的同一個 `screenshot_id`。索引從 1 起算，點擊位置是候選原始 OCR `bounds` 的中心，不是徽章；它必須單獨使用，不能與 `x`、`y`、`to_x` 或 `to_y` 並用。缺少、過期或未編號的候選、保護區中心及視窗身分變更都會在輸入前拒絕。呼叫結果不回傳 OCR 文字，也不改變截圖一次性授權、遮蔽區與標記保護、焦點和 App policy 檢查；送出結果仍可能未知，請勿盲目重試。
+
+```json
+{"action": "click", "ocr_candidate_index": 2, "app": "TextEdit", "background": true, "method": "mouse", "screenshot_id": "<同一張標記截圖的 ID>"}
+```
+
+若使用座標，仍可直接依回傳影像呼叫 `mac_mouse`；座標形式與候選索引互斥。點擊與拖曳仍會避開遮蔽區與編號徽章。
 
 | 參數 | 型別 | 說明 |
 | --- | --- | --- |
@@ -207,12 +213,15 @@ Anthropic `computer_toolset_20260801` 的 `zoom` 可在目前截圖中讀取局�
 | 參數 | 型別 | 說明 |
 | --- | --- | --- |
 | `action` | 字串，必填 | `move`、`click`、`double_click`、`right_click` 或 `drag` |
-| `x`、`y` | 數字，必填 | 最新截圖裡的位置：螢幕的點，加上 `full_resolution` 時則是像素 |
+| `x`、`y` | 數字 | 最新截圖裡的位置：螢幕的點，加上 `full_resolution` 時則是像素；和 `ocr_candidate_index` 互斥 |
+| `ocr_candidate_index` | 正整數 | 取代 `x`、`y` 的背景單擊位置；只接受同一張最新 `number_ocr_candidates: true` 標記截圖的候選索引 |
 | `to_x`、`to_y` | 數字 | 終點位置，`drag` 時必填 |
 | `app` | 字串 | 要操作的 App。 |
 | `background` | 布林 | 使用該 App 最近一次的背景視窗截圖操作指定位置。 |
 | `screenshot_id` | 字串 | 用來選擇點位的截圖 ID。`method: "mouse"` 必填。 |
 | `method` | 字串 | 背景點擊預設使用 `auto`，優先使用控制項的 AX 按壓動作。`mouse` 將事件送到目標程序。`sky_click` 可在 `screenshot_id` 指定的背景視窗中送出左鍵點擊。 |
+
+每次呼叫必須擇一提供完整的 `x`/`y` 座標組，或 `ocr_candidate_index`；後者僅用於符合上述條件的背景單擊。拖曳仍須在座標形式提供 `to_x`/`to_y`。
 
 ```json
 {"action": "click", "x": 1039, "y": 2097}

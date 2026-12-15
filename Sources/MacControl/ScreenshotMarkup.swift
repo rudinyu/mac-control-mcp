@@ -1,4 +1,5 @@
 import AppKit
+import CoreFoundation
 import CoreText
 import Foundation
 import Vision
@@ -37,6 +38,38 @@ enum ScreenshotMarkupError: LocalizedError {
             return "The marked screenshot could not be encoded as PNG."
         case .recognitionFailed(let message):
             return "Local text recognition failed: \(message)"
+        }
+    }
+}
+
+enum IndexedCandidateClickError: LocalizedError {
+    case invalidScope
+    case coordinateConflict
+    case screenshotMismatch
+    case staleCapture
+    case invalidIndex
+    case candidateUnavailable
+    case invalidBounds
+    case protectedPoint
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidScope:
+            return "ocr_candidate_index requires action=click, background:true, and method=auto or mouse."
+        case .coordinateConflict:
+            return "ocr_candidate_index cannot be combined with x, y, to_x, or to_y."
+        case .screenshotMismatch:
+            return "ocr_candidate_index requires the exact latest numbered mac_screenshot_markup screenshot_id."
+        case .staleCapture:
+            return "The numbered OCR screenshot or captured window identity is stale; capture the window again."
+        case .invalidIndex:
+            return "ocr_candidate_index must be a positive integer."
+        case .candidateUnavailable:
+            return "The requested numbered OCR candidate is unavailable in the exact screenshot."
+        case .invalidBounds:
+            return "The numbered OCR candidate has invalid bounds in the captured image."
+        case .protectedPoint:
+            return "The numbered OCR candidate center intersects a protected screenshot region."
         }
     }
 }
@@ -102,6 +135,59 @@ enum ScreenshotMarkup {
         let y: Int
         let width: Int
         let height: Int
+    }
+
+    /// Resolve only the stored numeric bounds for an explicitly numbered candidate. The caller separately
+    /// revalidates the live PID/process-start/window through the normal background-input path before dispatch.
+    static func indexedCandidateClickPoint(
+        rawIndex: Any?, action: String, background: Bool, method: String,
+        screenshotID: String?, numberedScreenshotID: String?,
+        coordinateArgumentsPresent: Set<String>, candidateBoundsByIndex: [Int: PixelRect],
+        captureIdentityMatches: Bool, imageWidth: Int, imageHeight: Int,
+        protectedRects: [CGRect]
+    ) throws -> CGPoint {
+        guard action == "click", background, method == "auto" || method == "mouse" else {
+            throw IndexedCandidateClickError.invalidScope
+        }
+        guard coordinateArgumentsPresent.isEmpty else {
+            throw IndexedCandidateClickError.coordinateConflict
+        }
+        guard let screenshotID, !screenshotID.isEmpty,
+              numberedScreenshotID == screenshotID else {
+            throw IndexedCandidateClickError.screenshotMismatch
+        }
+        guard captureIdentityMatches, imageWidth > 0, imageHeight > 0 else {
+            throw IndexedCandidateClickError.staleCapture
+        }
+        guard let number = rawIndex as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID() else {
+            throw IndexedCandidateClickError.invalidIndex
+        }
+        let rawValue = number.doubleValue
+        guard rawValue.isFinite, rawValue >= 1, rawValue.rounded(.towardZero) == rawValue,
+              rawValue < Double(Int.max) else {
+            throw IndexedCandidateClickError.invalidIndex
+        }
+        let index = Int(rawValue)
+        guard let bounds = candidateBoundsByIndex[index] else {
+            throw IndexedCandidateClickError.candidateUnavailable
+        }
+        guard bounds.x >= 0, bounds.y >= 0, bounds.width > 0, bounds.height > 0,
+              bounds.x < imageWidth, bounds.y < imageHeight,
+              bounds.width <= imageWidth - bounds.x,
+              bounds.height <= imageHeight - bounds.y else {
+            throw IndexedCandidateClickError.invalidBounds
+        }
+        let point = CGPoint(x: Double(bounds.x) + Double(bounds.width) / 2,
+                            y: Double(bounds.y) + Double(bounds.height) / 2)
+        guard point.x >= 0, point.y >= 0,
+              point.x < CGFloat(imageWidth), point.y < CGFloat(imageHeight) else {
+            throw IndexedCandidateClickError.invalidBounds
+        }
+        guard !pointIntersectsRedaction(point, rects: protectedRects) else {
+            throw IndexedCandidateClickError.protectedPoint
+        }
+        return point
     }
 
     struct TextObservation {
