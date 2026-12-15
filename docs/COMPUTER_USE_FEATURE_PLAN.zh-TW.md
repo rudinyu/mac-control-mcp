@@ -21,7 +21,7 @@
 | SESSION-01 多工作階段並行 | known issue | 每個 stdio 連線的請求依序處理，跨 Helper 的共享鎖也會序列化操作；目前沒有跨客戶端的目標程序並行排程或可見操作提示。 |
 | DIALOG-01 Open／Save 面板 | known issue | `mac_dialog_inspect` 只辨認可證明 owner 關係的直屬 AXSheet；不分類 Open／Save、不讀選取檔名，也不執行面板操作。安全的合成 receiver 與不覆寫驗收仍缺。 |
 | BROWSER-04 網頁上傳 | 部分完成 | `input[type=file]` 只交接到截圖視覺路徑；完整選檔、receiver 收件與內容雜湊驗證尚未完成。 |
-| ADAPTER-02 真實客戶端相容性 | 部分驗證 | 本機 built MacControl server 的同步與 async MCP initialize／tools/list discovery 已通過；另有官方 SDK create surface 的 fake-client callback 測試。真實 SDK／provider／模型／API 與 GUI 相容性仍未驗收。 |
+| ADAPTER-02 真實客戶端相容性 | 部分驗證 | 本機 built MacControl server 的同步與 async MCP initialize／tools/list discovery 已通過；官方 SDK 對本機 `httpx2.MockTransport` 的 sync／async request／response probe 也已通過。真實 provider／模型／API 與 GUI 相容性仍未驗收。 |
 | 實機驗收 | 待最後階段 | 本文件列出的 LINE／WeChat、桌面、瀏覽器與跨程序案例尚未全部實機執行；合成測試不取代實機結果。 |
 
 ## 交付順序
@@ -498,3 +498,5 @@
 **本次本機 MCP tools/list 自動分頁（0.108.49／build 182；2026-12-15）：**同步與 async session 新增 `list_all_tools()`，依序跟隨不透明 cursor，最多讀取 100 頁；`timeout` 對每頁個別生效，沿用既有 in-flight 與 protocol error 行為。cursor 循環、跨頁重複工具名稱或超過頁數上限會 fail closed 並 poison session，錯誤不包含 server cursor、工具名稱或 payload。Fake stdio fixtures 涵蓋 sync／async 多頁成功、cursor cycle、跨頁重名及頁數上限；focused session tests、Python syntax、plist lint、diff check：PASS。沒有呼叫 `tools/call`、provider/API、GUI 或 real-device acceptance。
 
 **本次 official SDK create callbacks（0.108.50／build 183；2026-12-15）：**新增標準函式庫 `clients/maccontrol_provider_sdk.py`，提供同步與 async OpenAI `client.responses.create(**request)` 及 Anthropic `client.messages.create(**request)` callback wrapper。wrapper 不建立 client、匯入 SDK 或在建立時送出請求；保留 request kwargs，將 SDK `model_dump()`／`to_dict()` response object 轉成 loop 使用的 mapping，並原樣傳遞 SDK exception 與 cancellation。fake client 單測涵蓋四種 wrapper、kwargs、response 正規化、例外、async cancellation、錯誤 surface 與建立時零呼叫；focused tests：PASS。沒有安裝或呼叫真實 SDK、讀取憑證、連線 provider／模型/API、呼叫本機 MCP、操作 GUI 或執行 real-device acceptance；真實 SDK/provider/API 相容性維持 **NOT RUN**，不代表第 19 項完成。
+
+**本次官方 SDK MockTransport 測試（0.108.51／build 184；2026-12-16）：**把同步／async OpenAI 與 Anthropic 官方 client 離線 probe 加入 `tests/test_maccontrol_provider_sdk.py`，每個 client 都注入 `httpx2.MockTransport`、synthetic API key、loopback base URL 與 `trust_env=False`；比對精確 outbound JSON，並檢查 Responses `computer_call` 的 type／call_id／`actions[0].type=screenshot` 及 Anthropic `tool_use.toolset_name` 經 SDK model normalization 後保留。離線 probe：PASS，版本為 `openai 3.69.1`、`anthropic 2.21.0`、`httpx2 2.18.1`。本 checkout 的一般 Python 環境未安裝這些 optional packages，focused command `python3 -B tests/test_maccontrol_provider_sdk.py` 結果為 10 tests、6 PASS、4 optional integration SKIP；改用已具備上述版本的臨時驗證環境重跑相同命令後，4 個官方 SDK cases 也 PASS；未為此安裝依賴。未呼叫真實 provider／模型／API，未執行 GUI／device acceptance；Safari 仍排除。
