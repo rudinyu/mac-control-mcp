@@ -8874,6 +8874,35 @@ private final class MacControlServer: MCPServer {
             throw ToolFailure("The foreground app changed since the screenshot; no clipboard or input was changed.", .staleScreenshot)
         }
 
+        let entryPolicy = AppAccessPolicyStore.load()
+        let expectedTargetIdentity: AppAccessPolicyAXProcessIdentity?
+        let expectedForegroundIdentity: AppAccessPolicyAXProcessIdentity?
+        switch entryPolicy {
+        case .legacy:
+            expectedTargetIdentity = nil
+            expectedForegroundIdentity = nil
+        case .unavailable:
+            throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+        case .managed:
+            guard let operations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                tool: toolName, background: true, consumesScreenshotBaseline: true),
+                  operations == [.observation, .backgroundInput],
+                  AppAccessPolicyEnforcement.allows(
+                    entryPolicy, bundleIdentifier: target.bundleIdentifier, operations: operations),
+                  let targetIdentity = appAccessPolicyIdentity(target)?.identity,
+                  targetIdentity.pid == Int32(window.pid),
+                  targetIdentity.processStartSeconds == Int64(window.processStart.tv_sec),
+                  targetIdentity.processStartMicroseconds == window.processStart.tv_usec,
+                  let foregroundIdentity = appAccessPolicyIdentity(foregroundBefore)?.identity,
+                  foregroundIdentity.pid == capturedForegroundPID,
+                  foregroundIdentity.processStartSeconds == Int64(capturedForegroundStart.tv_sec),
+                  foregroundIdentity.processStartMicroseconds == capturedForegroundStart.tv_usec else {
+                throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+            }
+            expectedTargetIdentity = targetIdentity
+            expectedForegroundIdentity = foregroundIdentity
+        }
+
         let field: BackgroundField?
         let initialResponder: AXUIElement?
         if args["field"] != nil {
@@ -8992,6 +9021,10 @@ private final class MacControlServer: MCPServer {
                                                            currentChangeCount: clipboardSnapshot.changeCount) else {
             throw ToolFailure("The clipboard changed while its contents were being saved; no clipboard write or paste was attempted.", .clipboardUnsafe)
         }
+        try recheckPastePayloadPolicyBeforeStaging(
+            args, toolName: toolName, target: target, window: window, capture: capture,
+            expectedTargetIdentity: expectedTargetIdentity,
+            expectedForegroundIdentity: expectedForegroundIdentity)
         guard pasteboard.writeObjects([pasteboardItem]) else {
             throw ToolFailure("The selected payload could not be placed on the clipboard; no paste was attempted.", .clipboardUnsafe)
         }
@@ -9081,6 +9114,114 @@ private final class MacControlServer: MCPServer {
         result["clipboard_restored"] = clipboardRestored
         result["clipboard_change_preserved"] = !mayRestoreClipboard
         return result
+    }
+
+    /// Rechecks the screenshot-bound managed paste grant and exact identities immediately before
+    /// writing the temporary payload. Legacy mode retains its existing clipboard and input flow.
+    private func recheckPastePayloadPolicyBeforeStaging(
+        _ args: [String: Any], toolName: String, target: NSRunningApplication,
+        window: ScreenshotWindowTarget, capture: CaptureSize,
+        expectedTargetIdentity: AppAccessPolicyAXProcessIdentity?,
+        expectedForegroundIdentity: AppAccessPolicyAXProcessIdentity?
+    ) throws {
+        try cancellation.check()
+        let policyState = AppAccessPolicyStore.load()
+        if case .legacy = policyState {
+            try cancellation.check()
+            return
+        }
+
+        func deny() -> ToolFailure {
+            ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+        }
+        func staleScreenshot() -> ToolFailure {
+            ToolFailure("The exact screenshot authorization changed before clipboard staging; no payload was written.",
+                        .staleScreenshot)
+        }
+        func sameWindowIdentity(_ candidate: ScreenshotWindowTarget) -> Bool {
+            candidate.pid == window.pid &&
+                candidate.processStart.tv_sec == window.processStart.tv_sec &&
+                candidate.processStart.tv_usec == window.processStart.tv_usec &&
+                candidate.windowID == window.windowID &&
+                screenshotFramesMatch(candidate.frame, window.frame)
+        }
+
+        guard let expectedTargetIdentity,
+              let expectedForegroundIdentity,
+              let operations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                tool: toolName, background: true, consumesScreenshotBaseline: true),
+              operations == [.observation, .backgroundInput],
+              expectedTargetIdentity.pid == Int32(target.processIdentifier),
+              expectedTargetIdentity.pid == Int32(window.pid),
+              expectedTargetIdentity.processStartSeconds == Int64(window.processStart.tv_sec),
+              expectedTargetIdentity.processStartMicroseconds == window.processStart.tv_usec,
+              expectedForegroundIdentity.pid == capture.focusedPID,
+              expectedForegroundIdentity.processStartSeconds == capture.focusedProcessStart.map { Int64($0.tv_sec) },
+              expectedForegroundIdentity.processStartMicroseconds == capture.focusedProcessStart?.tv_usec else {
+            throw deny()
+        }
+
+        guard let screenshotID = args["screenshot_id"] as? String,
+              screenshotID == capture.screenshotID,
+              let currentCapture = lastCapture,
+              currentCapture.screenshotID == capture.screenshotID,
+              currentCapture.focusedPID == capture.focusedPID,
+              currentCapture.focusedProcessStart?.tv_sec == capture.focusedProcessStart?.tv_sec,
+              currentCapture.focusedProcessStart?.tv_usec == capture.focusedProcessStart?.tv_usec,
+              case .window(let capturedWindow, _) = capture.coordinates,
+              case .window(let currentCapturedWindow, _) = currentCapture.coordinates,
+              sameWindowIdentity(capturedWindow),
+              sameWindowIdentity(currentCapturedWindow) else {
+            throw staleScreenshot()
+        }
+        try validateScreenshotID(args, required: true)
+
+        let currentRoute = try backgroundInputWindow(args, requireScreenshotID: true,
+                                                     policyTool: toolName)
+        guard sameWindowIdentity(currentRoute.window),
+              currentRoute.target.processIdentifier == target.processIdentifier,
+              let currentTargetIdentity = appAccessPolicyIdentity(currentRoute.target)?.identity,
+              let dispatchedTargetIdentity = appAccessPolicyIdentity(target)?.identity,
+              currentTargetIdentity == expectedTargetIdentity,
+              dispatchedTargetIdentity == expectedTargetIdentity else {
+            throw staleScreenshot()
+        }
+
+        let screenshotWindowIdentity = AppAccessPolicyAXProcessIdentity(
+            pid: Int32(capturedWindow.pid),
+            processStartSeconds: Int64(capturedWindow.processStart.tv_sec),
+            processStartMicroseconds: capturedWindow.processStart.tv_usec,
+            bundleIdentifier: expectedTargetIdentity.bundleIdentifier)
+        let currentScreenshotWindowIdentity = AppAccessPolicyAXProcessIdentity(
+            pid: Int32(currentCapturedWindow.pid),
+            processStartSeconds: Int64(currentCapturedWindow.processStart.tv_sec),
+            processStartMicroseconds: currentCapturedWindow.processStart.tv_usec,
+            bundleIdentifier: expectedTargetIdentity.bundleIdentifier)
+        guard AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+                expectedTargetIdentity, screenshotWindowIdentity),
+              AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+                expectedTargetIdentity, currentScreenshotWindowIdentity) else {
+            throw staleScreenshot()
+        }
+
+        guard let currentForeground = frontmostFromWorkspace(), !currentForeground.isTerminated,
+              let currentForegroundIdentity = appAccessPolicyIdentity(currentForeground)?.identity,
+              currentForegroundIdentity == expectedForegroundIdentity else {
+            throw ToolFailure("The foreground app changed since the screenshot; clipboard staging was refused.",
+                              .focusLost)
+        }
+
+        let latestPolicy = AppAccessPolicyStore.load()
+        if case .legacy = latestPolicy {
+            try cancellation.check()
+            return
+        }
+        guard AppAccessPolicyEnforcement.allows(
+            latestPolicy, bundleIdentifier: expectedTargetIdentity.bundleIdentifier,
+            operations: operations) else {
+            throw deny()
+        }
+        try cancellation.check()
     }
 
 
