@@ -306,6 +306,7 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertTrue(tool["annotations"]["readOnlyHint"])
         self.assertEqual(tool["inputSchema"], {"type": "object", "properties": {}, "additionalProperties": False})
         self.assertIn("Safari poller-count registration", tool["description"])
+        self.assertIn("App/helper paths are included but not runtime-verified", tool["description"])
         bridge_schemas = tool["outputSchema"]["properties"]["browser_bridges"]["properties"]
         registration_enum = ["unknown", "no_peer_registered", "peer_registered_unverified"]
         self.assertEqual(
@@ -334,8 +335,14 @@ class MCPProtocolTests(unittest.TestCase):
             "does not mean that a virtual display can be created or restored",
             virtual_display_schema["runtime_class_presence"]["description"],
         )
-        self.assertEqual(virtual_display_schema["implementation_status"]["enum"], ["not_implemented"])
+        self.assertEqual(virtual_display_schema["implementation_status"]["enum"], ["path_present_unverified"])
+        self.assertIn("code paths are included", virtual_display_schema["implementation_status"]["description"])
+        self.assertIn("runtime class presence is the only evidence",
+                      virtual_display_schema["implementation_status"]["description"])
+        self.assertIn("does not mean virtual display operations are usable",
+                      virtual_display_schema["implementation_status"]["description"])
         self.assertEqual(virtual_display_schema["test_status"]["enum"], ["not_tested"])
+        self.assertIn("have not been tested", virtual_display_schema["test_status"]["description"])
         self.assertEqual(
             virtual_display_schema["error_code"]["enum"],
             ["none", "required_runtime_class_unavailable"],
@@ -370,7 +377,7 @@ class MCPProtocolTests(unittest.TestCase):
         virtual_display = report["virtual_display"]
         self.assertIn(virtual_display["runtime_class_presence"], {"all_present", "one_or_more_missing"})
         self.assertEqual(virtual_display["evidence_scope"], "class_presence_only")
-        self.assertEqual(virtual_display["implementation_status"], "not_implemented")
+        self.assertEqual(virtual_display["implementation_status"], "path_present_unverified")
         self.assertEqual(virtual_display["test_status"], "not_tested")
         self.assertIn(virtual_display["error_code"], {"none", "required_runtime_class_unavailable"})
         report_text = json.dumps(virtual_display, sort_keys=True)

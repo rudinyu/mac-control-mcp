@@ -27,10 +27,10 @@ struct CapabilityDiagnosticsTests {
                 && captures?["skylight_window"]?["test_status"] as? String == "not_tested")
 
         let virtualDisplay = matching["virtual_display"] as? [String: Any]
-        check("virtual display report describes class presence without claiming operation support",
+        check("virtual display report distinguishes included paths from runtime verification",
               ["all_present", "one_or_more_missing"].contains(virtualDisplay?["runtime_class_presence"] as? String ?? "")
                 && virtualDisplay?["evidence_scope"] as? String == "class_presence_only"
-                && virtualDisplay?["implementation_status"] as? String == "not_implemented"
+                && virtualDisplay?["implementation_status"] as? String == "path_present_unverified"
                 && virtualDisplay?["test_status"] as? String == "not_tested"
                 && ["none", "required_runtime_class_unavailable"].contains(virtualDisplay?["error_code"] as? String ?? ""))
 
@@ -46,13 +46,15 @@ struct CapabilityDiagnosticsTests {
               ])
                 && checkedVirtualDisplayClasses.count == 4
                 && missingVirtualDisplay?["runtime_class_presence"] as? String == "one_or_more_missing"
+                && missingVirtualDisplay?["implementation_status"] as? String == "path_present_unverified"
+                && missingVirtualDisplay?["test_status"] as? String == "not_tested"
                 && missingVirtualDisplay?["error_code"] as? String == "required_runtime_class_unavailable"
                 && !String(describing: missingClassReport).contains("CGVirtualDisplayMode")
                 && !String(describing: missingClassReport).contains("/System/Library"))
         let allPresentVirtualDisplay = report(virtualDisplayClassExists: { _ in true })["virtual_display"] as? [String: Any]
-        check("class presence alone keeps creation and restoration unimplemented and untested",
+        check("class presence alone does not claim operational availability or test results",
               allPresentVirtualDisplay?["runtime_class_presence"] as? String == "all_present"
-                && allPresentVirtualDisplay?["implementation_status"] as? String == "not_implemented"
+                && allPresentVirtualDisplay?["implementation_status"] as? String == "path_present_unverified"
                 && allPresentVirtualDisplay?["test_status"] as? String == "not_tested"
                 && allPresentVirtualDisplay?["error_code"] as? String == "none")
 
@@ -75,7 +77,8 @@ struct CapabilityDiagnosticsTests {
                 "chrome": .peerRegisteredUnverified,
                 "firefox": .noPeerRegistered,
                 "safari": .peerRegisteredUnverified
-            ])
+            ],
+            virtualDisplayClassExists: { _ in true })
         let evidenceBridges = evidenceReport["browser_bridges"] as? [String: [String: Any]]
         check("registration evidence is additive and never upgrades live connection status",
               evidenceBridges?["chrome"]?["in_memory_registration_evidence"] as? String == "peer_registered_unverified"
@@ -103,7 +106,8 @@ struct CapabilityDiagnosticsTests {
             accessibilityGranted: false,
             screenRecordingGranted: false,
             screenCaptureKitLoadable: false,
-            skyLightCaptureLoadable: false)
+            skyLightCaptureLoadable: false,
+            virtualDisplayClassExists: { _ in true })
         check("unrecognized runtime version text is omitted instead of echoed",
               (invalidVersion["runtime"] as? [String: Any])?["version"] as? String == "unknown"
                 && !String(describing: invalidVersion).contains("/Users/private"))
@@ -180,7 +184,7 @@ struct CapabilityDiagnosticsTests {
     }
 
     private static func report(
-        virtualDisplayClassExists: (String) -> Bool = { NSClassFromString($0) != nil }
+        virtualDisplayClassExists: (String) -> Bool = { _ in true }
     ) -> [String: Any] {
         CapabilityDiagnostics.makeReport(
             runtimeVersion: "0.19.0",
