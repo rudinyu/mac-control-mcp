@@ -556,17 +556,17 @@ enum AppAccessPolicyEnforcement {
         }
     }
 
-    /// Revalidates the two ref-backed AX mutation routes at dispatch time. Legacy requests retain
-    /// their established behavior only while the store remains legacy. A request that entered in
-    /// legacy mode may continue after a policy appears only when the current managed grant covers
-    /// its route and the exact ref owner is still available; missing identity fails closed.
-    static func allowsAXNativeInputAfterEntry(entryState: AppAccessPolicyStoreState,
-                                              currentState: AppAccessPolicyStoreState,
-                                              tool: String,
-                                              background: Bool,
-                                              action: String? = nil,
-                                              targetIdentity: AppAccessPolicyAXProcessIdentity?,
-                                              refOwnerIdentity: AppAccessPolicyAXProcessIdentity?) -> Bool {
+    /// Revalidates an input route at dispatch time. Legacy requests retain their established
+    /// behavior only while the store remains legacy. A request that entered in legacy mode may
+    /// continue after a policy appears only when the current managed grant covers its route and
+    /// the exact target process identity is still available.
+    static func allowsNativeInputAfterEntry(entryState: AppAccessPolicyStoreState,
+                                            currentState: AppAccessPolicyStoreState,
+                                            tool: String,
+                                            background: Bool,
+                                            action: String? = nil,
+                                            targetIdentity: AppAccessPolicyAXProcessIdentity?,
+                                            currentTargetIdentity: AppAccessPolicyAXProcessIdentity?) -> Bool {
         if case .unavailable = entryState { return false }
         guard let operations = requiredNativeInputOperations(
             tool: tool, background: background, consumesScreenshotBaseline: false, action: action) else {
@@ -580,12 +580,27 @@ enum AppAccessPolicyEnforcement {
         case .unavailable:
             return false
         case .managed:
-            guard let targetIdentity, let refOwnerIdentity,
-                  matchesAXProcessIdentity(targetIdentity, refOwnerIdentity),
+            guard let targetIdentity, let currentTargetIdentity,
+                  matchesAXProcessIdentity(targetIdentity, currentTargetIdentity),
                   let bundleIdentifier = targetIdentity.bundleIdentifier,
                   AppAccessPolicy.isValidBundleIdentifier(bundleIdentifier) else { return false }
             return allows(currentState, bundleIdentifier: bundleIdentifier, operations: operations)
         }
+    }
+
+    /// Revalidates the two ref-backed AX mutation routes at dispatch time using the same
+    /// process-identity and entry-mode rules as native keyboard and mouse input.
+    static func allowsAXNativeInputAfterEntry(entryState: AppAccessPolicyStoreState,
+                                              currentState: AppAccessPolicyStoreState,
+                                              tool: String,
+                                              background: Bool,
+                                              action: String? = nil,
+                                              targetIdentity: AppAccessPolicyAXProcessIdentity?,
+                                              refOwnerIdentity: AppAccessPolicyAXProcessIdentity?) -> Bool {
+        allowsNativeInputAfterEntry(entryState: entryState, currentState: currentState,
+                                    tool: tool, background: background, action: action,
+                                    targetIdentity: targetIdentity,
+                                    currentTargetIdentity: refOwnerIdentity)
     }
 
     /// Browser labels are protocol selectors only. Managed authorization uses this fixed mapping

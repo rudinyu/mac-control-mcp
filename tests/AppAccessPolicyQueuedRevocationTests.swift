@@ -60,6 +60,21 @@ private enum AppAccessPolicyQueuedRevocationTests {
         let dispatchCount: Int
     }
 
+    private struct BackgroundAXTypeTextMutationResult {
+        let policyReadCount: Int
+        let policyReadWhileHoldingLock: Bool
+        let routeMatches: Bool
+        let processIdentityMatches: Bool
+        let policyAllowsMutation: Bool
+        let completedPairs: Int
+        let refusedBeforePair: Int?
+        let keyDownEvents: Int
+        let keyUpEvents: Int
+
+        var dispatchCount: Int { keyDownEvents + keyUpEvents }
+        var outcomeUnknownAfterPartialInput: Bool { refusedBeforePair != nil && completedPairs > 0 }
+    }
+
     private struct ForegroundKeyMutationResult {
         let policyReadWhileHoldingLock: Bool
         let targetIdentityMatches: Bool
@@ -941,6 +956,173 @@ private enum AppAccessPolicyQueuedRevocationTests {
               allowedBackgroundKey.policyReadWhileHoldingLock &&
                 allowedBackgroundKey.processIdentityMatches &&
                 allowedBackgroundKey.policyAllowsMutation && allowedBackgroundKey.dispatchCount == 2)
+
+        guard let backgroundAXTextOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+            tool: "mac_type_text", background: true, consumesScreenshotBaseline: false) else {
+            throw TestFailure.missingNativeInputPolicyMapping
+        }
+        check("background AX type text maps to backgroundInput only",
+              backgroundAXTextOperations == [.backgroundInput])
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let managedAXTextEntryState = AppAccessPolicyStore.load(at: root)
+        let downgradedAXText = try runBackgroundAXTypeTextMutation(
+            bundleIdentifier: targetBundleID, operations: backgroundAXTextOperations,
+            entryState: managedAXTextEntryState,
+            expectedIdentity: axRefIdentity, currentIdentity: axRefIdentity,
+            pairCount: 3, at: root,
+            afterCompletingPair: { completedPair in
+                if completedPair == 1 { try removeManagedPolicy(at: root) }
+            })
+        check("managed background AX type text stops before the next pair after downgrade to legacy",
+              downgradedAXText.policyReadCount == 2 &&
+                downgradedAXText.policyReadWhileHoldingLock &&
+                downgradedAXText.routeMatches && downgradedAXText.processIdentityMatches &&
+                !downgradedAXText.policyAllowsMutation && downgradedAXText.completedPairs == 1 &&
+                downgradedAXText.refusedBeforePair == 2 &&
+                downgradedAXText.keyDownEvents == 1 && downgradedAXText.keyUpEvents == 1 &&
+                downgradedAXText.dispatchCount == 2 && downgradedAXText.outcomeUnknownAfterPartialInput)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let managedAXTextUnavailableEntry = AppAccessPolicyStore.load(at: root)
+        let unavailableAXText = try runBackgroundAXTypeTextMutation(
+            bundleIdentifier: targetBundleID, operations: backgroundAXTextOperations,
+            entryState: managedAXTextUnavailableEntry,
+            expectedIdentity: axRefIdentity, currentIdentity: axRefIdentity,
+            pairCount: 3, at: root,
+            afterCompletingPair: { completedPair in
+                if completedPair == 1 { try markPolicyUnavailable(at: root) }
+            })
+        check("managed background AX type text stops before the next pair when policy becomes unavailable",
+              unavailableAXText.policyReadCount == 2 &&
+                unavailableAXText.policyReadWhileHoldingLock &&
+                unavailableAXText.processIdentityMatches && !unavailableAXText.policyAllowsMutation &&
+                unavailableAXText.completedPairs == 1 && unavailableAXText.refusedBeforePair == 2 &&
+                unavailableAXText.keyDownEvents == 1 && unavailableAXText.keyUpEvents == 1 &&
+                unavailableAXText.outcomeUnknownAfterPartialInput)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let managedAXTextRevokeEntry = AppAccessPolicyStore.load(at: root)
+        let revokedAXTextAfterPair = try runBackgroundAXTypeTextMutation(
+            bundleIdentifier: targetBundleID, operations: backgroundAXTextOperations,
+            entryState: managedAXTextRevokeEntry,
+            expectedIdentity: axRefIdentity, currentIdentity: axRefIdentity,
+            pairCount: 3, at: root,
+            afterCompletingPair: { completedPair in
+                if completedPair == 1 { try AppAccessPolicyStore.save(revokedPolicy, at: root) }
+            })
+        check("background AX type text grant revocation prevents every later pair and keeps the prior pair whole",
+              revokedAXTextAfterPair.policyReadCount == 2 &&
+                revokedAXTextAfterPair.policyReadWhileHoldingLock &&
+                !revokedAXTextAfterPair.policyAllowsMutation &&
+                revokedAXTextAfterPair.completedPairs == 1 &&
+                revokedAXTextAfterPair.refusedBeforePair == 2 &&
+                revokedAXTextAfterPair.keyDownEvents == 1 && revokedAXTextAfterPair.keyUpEvents == 1 &&
+                revokedAXTextAfterPair.dispatchCount == 2 &&
+                revokedAXTextAfterPair.outcomeUnknownAfterPartialInput)
+
+        try removeManagedPolicy(at: root)
+        let legacyAXTextEntryState = AppAccessPolicyStore.load(at: root)
+        let legacyAXText = try runBackgroundAXTypeTextMutation(
+            bundleIdentifier: targetBundleID, operations: backgroundAXTextOperations,
+            entryState: legacyAXTextEntryState,
+            expectedIdentity: nil, currentIdentity: nil,
+            pairCount: 2, at: root, afterCompletingPair: { _ in })
+        check("legacy background AX type text retains complete-pair compatibility",
+              legacyAXText.policyReadCount == 2 &&
+                legacyAXText.policyReadWhileHoldingLock && legacyAXText.routeMatches &&
+                legacyAXText.policyAllowsMutation && legacyAXText.completedPairs == 2 &&
+                legacyAXText.refusedBeforePair == nil && legacyAXText.keyDownEvents == 2 &&
+                legacyAXText.keyUpEvents == 2 && legacyAXText.dispatchCount == 4)
+
+        try removeManagedPolicy(at: root)
+        let legacyToManagedTextEntryState = AppAccessPolicyStore.load(at: root)
+        let legacyToManagedAXText = try runBackgroundAXTypeTextMutation(
+            bundleIdentifier: targetBundleID, operations: backgroundAXTextOperations,
+            entryState: legacyToManagedTextEntryState,
+            expectedIdentity: axRefIdentity, currentIdentity: axRefIdentity,
+            pairCount: 2, at: root,
+            beforePolicyRead: { pairIndex in
+                if pairIndex == 1 { try AppAccessPolicyStore.save(initialPolicy, at: root) }
+            }, afterCompletingPair: { _ in })
+        check("legacy background AX type text can continue after policy becomes managed with exact identity and grant",
+              legacyToManagedAXText.policyReadCount == 2 &&
+                legacyToManagedAXText.policyReadWhileHoldingLock &&
+                legacyToManagedAXText.routeMatches && legacyToManagedAXText.processIdentityMatches &&
+                legacyToManagedAXText.policyAllowsMutation &&
+                legacyToManagedAXText.completedPairs == 2 && legacyToManagedAXText.refusedBeforePair == nil &&
+                legacyToManagedAXText.keyDownEvents == 2 && legacyToManagedAXText.keyUpEvents == 2)
+
+        try removeManagedPolicy(at: root)
+        let legacyToManagedRevokedEntryState = AppAccessPolicyStore.load(at: root)
+        let legacyToManagedAXTextRevoked = try runBackgroundAXTypeTextMutation(
+            bundleIdentifier: targetBundleID, operations: backgroundAXTextOperations,
+            entryState: legacyToManagedRevokedEntryState,
+            expectedIdentity: axRefIdentity, currentIdentity: axRefIdentity,
+            pairCount: 2, at: root,
+            beforePolicyRead: { pairIndex in
+                if pairIndex == 1 { try AppAccessPolicyStore.save(revokedPolicy, at: root) }
+            }, afterCompletingPair: { _ in })
+        check("legacy background AX type text refuses before the first pair when the new managed grant is revoked",
+              !legacyToManagedAXTextRevoked.policyAllowsMutation &&
+                legacyToManagedAXTextRevoked.completedPairs == 0 &&
+                legacyToManagedAXTextRevoked.refusedBeforePair == 1 &&
+                legacyToManagedAXTextRevoked.keyDownEvents == 0 &&
+                legacyToManagedAXTextRevoked.keyUpEvents == 0)
+
+        try removeManagedPolicy(at: root)
+        let legacyToManagedMismatchEntryState = AppAccessPolicyStore.load(at: root)
+        let mismatchedAXTextPID = AppAccessPolicyAXProcessIdentity(
+            pid: axRefIdentity.pid, processStartSeconds: axRefIdentity.processStartSeconds + 1,
+            processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+            bundleIdentifier: axRefIdentity.bundleIdentifier)
+        let legacyToManagedAXTextMismatch = try runBackgroundAXTypeTextMutation(
+            bundleIdentifier: targetBundleID, operations: backgroundAXTextOperations,
+            entryState: legacyToManagedMismatchEntryState,
+            expectedIdentity: axRefIdentity, currentIdentity: mismatchedAXTextPID,
+            pairCount: 2, at: root,
+            beforePolicyRead: { pairIndex in
+                if pairIndex == 1 { try AppAccessPolicyStore.save(initialPolicy, at: root) }
+            }, afterCompletingPair: { _ in })
+        check("legacy background AX type text refuses a reused PID with changed process-start identity",
+              !legacyToManagedAXTextMismatch.processIdentityMatches &&
+                !legacyToManagedAXTextMismatch.policyAllowsMutation &&
+                legacyToManagedAXTextMismatch.completedPairs == 0 &&
+                legacyToManagedAXTextMismatch.refusedBeforePair == 1 &&
+                legacyToManagedAXTextMismatch.dispatchCount == 0)
+
+        try removeManagedPolicy(at: root)
+        let legacyToManagedMissingIdentityEntryState = AppAccessPolicyStore.load(at: root)
+        let legacyToManagedAXTextMissingIdentity = try runBackgroundAXTypeTextMutation(
+            bundleIdentifier: targetBundleID, operations: backgroundAXTextOperations,
+            entryState: legacyToManagedMissingIdentityEntryState,
+            expectedIdentity: nil, currentIdentity: nil,
+            pairCount: 2, at: root,
+            beforePolicyRead: { pairIndex in
+                if pairIndex == 1 { try AppAccessPolicyStore.save(initialPolicy, at: root) }
+            }, afterCompletingPair: { _ in })
+        check("legacy background AX type text refuses when the new managed mode cannot resolve target identity",
+              !legacyToManagedAXTextMissingIdentity.processIdentityMatches &&
+                !legacyToManagedAXTextMissingIdentity.policyAllowsMutation &&
+                legacyToManagedAXTextMissingIdentity.completedPairs == 0 &&
+                legacyToManagedAXTextMissingIdentity.refusedBeforePair == 1 &&
+                legacyToManagedAXTextMissingIdentity.dispatchCount == 0)
+
+        try removeManagedPolicy(at: root)
+        let legacyToUnavailableTextEntryState = AppAccessPolicyStore.load(at: root)
+        let legacyToUnavailableAXText = try runBackgroundAXTypeTextMutation(
+            bundleIdentifier: targetBundleID, operations: backgroundAXTextOperations,
+            entryState: legacyToUnavailableTextEntryState,
+            expectedIdentity: axRefIdentity, currentIdentity: axRefIdentity,
+            pairCount: 2, at: root,
+            beforePolicyRead: { pairIndex in
+                if pairIndex == 1 { try markPolicyUnavailable(at: root) }
+            }, afterCompletingPair: { _ in })
+        check("legacy background AX type text fails closed when policy becomes unavailable",
+              !legacyToUnavailableAXText.policyAllowsMutation &&
+                legacyToUnavailableAXText.completedPairs == 0 &&
+                legacyToUnavailableAXText.refusedBeforePair == 1 &&
+                legacyToUnavailableAXText.dispatchCount == 0)
 
         guard let foregroundKeyOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
             tool: "mac_key", background: false, consumesScreenshotBaseline: false) else {
@@ -3292,6 +3474,88 @@ private enum AppAccessPolicyQueuedRevocationTests {
                                            processIdentityMatches: processIdentityMatches,
                                            policyAllowsMutation: policyAllowsMutation,
                                            dispatchCount: allowed ? 2 : 0)
+    }
+
+    private static func runBackgroundAXTypeTextMutation(
+        bundleIdentifier: String,
+        operations: [AppAccessPolicyOperation],
+        entryState: AppAccessPolicyStoreState,
+        expectedIdentity: AppAccessPolicyAXProcessIdentity?,
+        currentIdentity: AppAccessPolicyAXProcessIdentity?,
+        pairCount: Int,
+        at root: URL,
+        beforePolicyRead: (Int) throws -> Void = { _ in },
+        afterCompletingPair: (Int) throws -> Void) throws -> BackgroundAXTypeTextMutationResult {
+        guard pairCount > 0 else { throw TestFailure.noEventGroups }
+        let lock = SharedLock("app-access-background-ax-type-text-\(UUID().uuidString)")
+        let cancellation = Cancellation()
+        defer { lock.unlock() }
+        guard try lock.lock(timeout: 1, cancellation: cancellation) else {
+            throw TestFailure.couldNotAcquireCurrentOwnerLock
+        }
+
+        var policyReadCount = 0
+        var policyReadWhileHoldingLock = true
+        var routeMatches = true
+        var processIdentityMatches = false
+        var policyAllowsMutation = false
+        var completedPairs = 0
+        var keyDownEvents = 0
+        var keyUpEvents = 0
+
+        func result(refusedBeforePair: Int?) -> BackgroundAXTypeTextMutationResult {
+            BackgroundAXTypeTextMutationResult(
+                policyReadCount: policyReadCount,
+                policyReadWhileHoldingLock: policyReadWhileHoldingLock,
+                routeMatches: routeMatches,
+                processIdentityMatches: processIdentityMatches,
+                policyAllowsMutation: policyAllowsMutation,
+                completedPairs: completedPairs,
+                refusedBeforePair: refusedBeforePair,
+                keyDownEvents: keyDownEvents,
+                keyUpEvents: keyUpEvents)
+        }
+
+        for pairIndex in 1...pairCount {
+            try beforePolicyRead(pairIndex)
+            policyReadWhileHoldingLock = policyReadWhileHoldingLock && lock.isHeld
+            let currentPolicy = AppAccessPolicyStore.load(at: root)
+            policyReadCount += 1
+            let mappedOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                tool: "mac_type_text", background: true, consumesScreenshotBaseline: false)
+            routeMatches = mappedOperations == [.backgroundInput] && operations == [.backgroundInput]
+            if let expectedIdentity, let currentIdentity {
+                processIdentityMatches = expectedIdentity.bundleIdentifier == bundleIdentifier &&
+                    currentIdentity.bundleIdentifier == bundleIdentifier &&
+                    AppAccessPolicyEnforcement.matchesAXProcessIdentity(expectedIdentity, currentIdentity)
+            } else {
+                processIdentityMatches = false
+            }
+
+            let currentStateRequiresIdentity: Bool
+            switch currentPolicy {
+            case .legacy:
+                currentStateRequiresIdentity = false
+            case .managed:
+                currentStateRequiresIdentity = true
+            case .unavailable:
+                currentStateRequiresIdentity = true
+            }
+            policyAllowsMutation = AppAccessPolicyEnforcement.allowsNativeInputAfterEntry(
+                entryState: entryState, currentState: currentPolicy,
+                tool: "mac_type_text", background: true,
+                targetIdentity: expectedIdentity, currentTargetIdentity: currentIdentity)
+            let authorized = policyReadWhileHoldingLock && routeMatches &&
+                (!currentStateRequiresIdentity || processIdentityMatches) && policyAllowsMutation
+            guard authorized else { return result(refusedBeforePair: pairIndex) }
+
+            // The fixture records a complete Unicode down/up pair as one indivisible dispatch.
+            keyDownEvents += 1
+            keyUpEvents += 1
+            completedPairs += 1
+            try afterCompletingPair(completedPairs)
+        }
+        return result(refusedBeforePair: nil)
     }
 
     private static func runForegroundKeyMutation(bundleIdentifier: String,

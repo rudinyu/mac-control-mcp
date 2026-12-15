@@ -8635,7 +8635,15 @@ private final class MacControlServer: MCPServer {
         let visual = try visualInputRequested(args)
         if visual { return try visualTypeText(value, args: args) }
         if background {
-            let (target, field, foregroundBefore) = try backgroundTarget(args, policyTool: "mac_type_text")
+            let entryPolicyState = AppAccessPolicyStore.load()
+            let entryTarget = try nativeInputTarget(
+                args, tool: "mac_type_text", background: true,
+                consumesScreenshotBaseline: false, policyState: entryPolicyState)
+            let expectedTargetIdentity = entryTarget.flatMap {
+                appAccessPolicyIdentity($0)?.identity
+            }
+            let (target, field, foregroundBefore) = try backgroundTarget(
+                args, policyTool: "mac_type_text", preauthorizedTarget: entryTarget)
             guard let requiredPolicyOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
                 tool: "mac_type_text", background: true, consumesScreenshotBaseline: false) else {
                 throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
@@ -8672,11 +8680,12 @@ private final class MacControlServer: MCPServer {
                     try cancellation.check()
                     try requireUnlocked()
                     try requireBackgroundFocus(target, field, sent: posted)
-                    // Keep the current named-app grant as close as possible to each indivisible
-                    // Unicode down/up pair. If it changed, stop before beginning another pair.
-                    try requireAppAccessPolicy(AppAccessPolicyStore.load(),
-                                               bundleIdentifier: target.bundleIdentifier,
-                                               operations: requiredPolicyOperations)
+                    // Keep the request-entry policy mode, exact process identity, and current
+                    // grant aligned immediately before each indivisible Unicode down/up pair.
+                    try recheckBackgroundAXTypeTextPolicy(
+                        args, target: target, entryState: entryPolicyState,
+                        expectedIdentity: expectedTargetIdentity,
+                        expectedOperations: requiredPolicyOperations)
                 } catch {
                     throw partialBackgroundFailure(error, eventsPosted: posted)
                 }
@@ -10331,6 +10340,58 @@ private final class MacControlServer: MCPServer {
             latestPolicy, bundleIdentifier: expectedIdentity.bundleIdentifier,
             operations: operations) else {
             throw deny()
+        }
+        try cancellation.check()
+    }
+
+    /// Rechecks the request-entry mode and exact target process before a background AX text pair.
+    /// Legacy/legacy retains its established path; crossing into managed mode requires the current
+    /// backgroundInput grant and the same live PID, process-start, and bundle identity.
+    private func recheckBackgroundAXTypeTextPolicy(
+        _ args: [String: Any],
+        target: NSRunningApplication,
+        entryState: AppAccessPolicyStoreState,
+        expectedIdentity: AppAccessPolicyAXProcessIdentity?,
+        expectedOperations: [AppAccessPolicyOperation]) throws {
+        func deny() -> ToolFailure {
+            ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+        }
+
+        guard expectedOperations == [.backgroundInput],
+              AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                tool: "mac_type_text", background: true,
+                consumesScreenshotBaseline: false) == expectedOperations else {
+            throw deny()
+        }
+
+        let currentState = AppAccessPolicyStore.load()
+        if case .managed = currentState {
+            guard let expectedIdentity,
+                  let currentTarget = try? nativeInputTarget(
+                    args, tool: "mac_type_text", background: true,
+                    consumesScreenshotBaseline: false, policyState: currentState),
+                  currentTarget.processIdentifier == target.processIdentifier,
+                  let currentIdentity = appAccessPolicyIdentity(currentTarget)?.identity,
+                  let dispatchedIdentity = appAccessPolicyIdentity(target)?.identity,
+                  currentIdentity == expectedIdentity,
+                  dispatchedIdentity == expectedIdentity else {
+                throw deny()
+            }
+
+            let latestState = AppAccessPolicyStore.load()
+            guard AppAccessPolicyEnforcement.allowsNativeInputAfterEntry(
+                entryState: entryState, currentState: latestState,
+                tool: "mac_type_text", background: true,
+                targetIdentity: expectedIdentity, currentTargetIdentity: currentIdentity) else {
+                throw deny()
+            }
+        } else {
+            guard AppAccessPolicyEnforcement.allowsNativeInputAfterEntry(
+                entryState: entryState, currentState: currentState,
+                tool: "mac_type_text", background: true,
+                targetIdentity: expectedIdentity, currentTargetIdentity: nil) else {
+                throw deny()
+            }
         }
         try cancellation.check()
     }
