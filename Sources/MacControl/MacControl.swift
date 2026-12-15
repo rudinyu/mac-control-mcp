@@ -9740,7 +9740,8 @@ private final class MacControlServer: MCPServer {
         )
         if shouldUseWindowedSkyLightRoute(keyWindowConfirmed: keyWindowConfirmed, responder: responder) {
             return try runWindowedSkyLightRoute(appName: target.localizedName ?? window.appName) {
-                try visualTypeText(value, args: args, expectedRoute: expectedRoute)
+                try visualTypeText(value, args: args, expectedRoute: expectedRoute,
+                                   entryPolicyState: entryPolicyState)
             }
         }
         var chunks: [String] = []
@@ -9787,7 +9788,8 @@ private final class MacControlServer: MCPServer {
         if shouldUseWindowedSkyLightRoute(keyWindowConfirmed: keyWindowConfirmed, responder: responder) {
             return try runWindowedSkyLightRoute(appName: target.localizedName ?? window.appName) {
                 try visualKey(keyName, code: code, modifiers: modifiers, flags: flags,
-                              args: args, expectedRoute: expectedRoute)
+                              args: args, expectedRoute: expectedRoute,
+                              entryPolicyState: entryPolicyState)
             }
         }
         guard let characters = visualKeyCharacters(keyName, code: code, flags: flags) else {
@@ -10145,8 +10147,10 @@ private final class MacControlServer: MCPServer {
     }
 
     private func visualTypeText(_ value: String, args: [String: Any],
-                                expectedRoute: VisualKeyboardExpectation? = nil) throws -> [String: Any] {
-        let entryPolicyState = expectedRoute == nil ? AppAccessPolicyStore.load() : nil
+                                expectedRoute: VisualKeyboardExpectation? = nil,
+                                entryPolicyState: AppAccessPolicyStoreState? = nil) throws -> [String: Any] {
+        let requestEntryPolicyState = entryPolicyState ??
+            (expectedRoute == nil ? AppAccessPolicyStore.load() : nil)
         var chunks: [String] = []
         var chunk = ""
         for character in value {
@@ -10213,7 +10217,8 @@ private final class MacControlServer: MCPServer {
                         operation: firstPair ? "the text chunk was sent" : "the next text chunk was sent",
                         expectedRoute: expectedRoute,
                         currentForeground: route.foregroundApp,
-                        currentResponder: route.focusedElement)
+                        currentResponder: route.focusedElement,
+                        entryPolicyState: requestEntryPolicyState)
                 } else {
                     _ = try recheckVisualInputPolicy(
                         args, target: target, window: window, tool: "mac_type_text",
@@ -10221,7 +10226,7 @@ private final class MacControlServer: MCPServer {
                         expectedIdentity: expectedTargetIdentity,
                         requireScreenshotBaseline: firstPair,
                         operation: firstPair ? "the text chunk was sent" : "the next text chunk was sent",
-                        entryPolicyState: entryPolicyState)
+                        entryPolicyState: requestEntryPolicyState)
                     if firstPair {
                         // Legacy and managed visual input both claim the one-use screenshot
                         // before down. A stale-token refusal must not leave an unmatched down.
@@ -10253,8 +10258,10 @@ private final class MacControlServer: MCPServer {
 
     private func visualKey(_ keyName: String, code: CGKeyCode, modifiers: [String], flags: CGEventFlags,
                            args: [String: Any],
-                           expectedRoute: VisualKeyboardExpectation? = nil) throws -> [String: Any] {
-        let entryPolicyState = expectedRoute == nil ? AppAccessPolicyStore.load() : nil
+                           expectedRoute: VisualKeyboardExpectation? = nil,
+                           entryPolicyState: AppAccessPolicyStoreState? = nil) throws -> [String: Any] {
+        let requestEntryPolicyState = entryPolicyState ??
+            (expectedRoute == nil ? AppAccessPolicyStore.load() : nil)
         let expectedScreenshotID = args["screenshot_id"] as? String
         let (target, window, foregroundBefore, initialResponder) = try visualBackgroundTarget(
             args, policyTool: "mac_key", expectedRoute: expectedRoute)
@@ -10281,6 +10288,7 @@ private final class MacControlServer: MCPServer {
         }
         let keys = (modifiers + [keyName]).joined(separator: "+")
         let name = target.localizedName ?? window.appName
+        var consumeScreenshotAfterKeyDown = false
         if let expectedRoute {
             _ = try recheckVisualInputPolicy(
                 args, target: target, window: window, tool: "mac_key",
@@ -10290,7 +10298,8 @@ private final class MacControlServer: MCPServer {
                 expectedRoute: expectedRoute,
                 currentForeground: route.foregroundApp,
                 currentResponder: route.focusedElement,
-                entryPolicyState: entryPolicyState)
+                entryPolicyState: requestEntryPolicyState)
+            consumeScreenshotAfterKeyDown = true
         } else {
             guard let expectedScreenshotID else {
                 throw visualKeyboardFailure("The visual screenshot ID is missing; no key was sent.", .staleScreenshot, appName: name)
@@ -10300,7 +10309,7 @@ private final class MacControlServer: MCPServer {
                 expectedScreenshotID: expectedScreenshotID,
                 expectedIdentity: expectedTargetIdentity,
                 requireScreenshotBaseline: true, operation: "the key was sent",
-                entryPolicyState: entryPolicyState)
+                entryPolicyState: requestEntryPolicyState)
             // Claim the one-use screenshot before down in both managed and legacy modes so
             // a stale-token failure cannot leave the key pair half sent.
             guard consumeVisualScreenshot(args) else {
@@ -10308,9 +10317,20 @@ private final class MacControlServer: MCPServer {
             }
         }
         down.event.postToPid(target.processIdentifier)
+        let screenshotConsumptionSucceeded = consumeScreenshotAfterKeyDown
+            ? consumeVisualScreenshot(args) : true
         usleep(backgroundKeyMicroseconds)
         up.event.postToPid(target.processIdentifier)
         usleep(backgroundSettleMicroseconds)
+        guard screenshotConsumptionSucceeded else {
+            var failure = visualKeyboardFailure(
+                "The key-down was posted and its key-up completed, but the screenshot token could not be consumed. Inspect the app before trying another action.",
+                .outcomeUnknown, appName: name)
+            failure.details["event_posted"] = true
+            failure.details["events_posted"] = 2
+            failure.details["verified"] = false
+            throw failure
+        }
         let foreground = ForegroundObservation(before: foregroundBefore, after: frontmostFromWorkspace())
         return ["keys": keys, "app": name, "window": window.title ?? NSNull(), "background": true,
                 "verified": false, "event_posted": true]
