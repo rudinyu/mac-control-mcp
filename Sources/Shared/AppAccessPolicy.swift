@@ -578,7 +578,8 @@ enum AppAccessPolicyEnforcement {
             return false
         case .managed:
             guard let processIdentity else { return false }
-            if (tool == "mac_browser_action" || tool == "mac_browser_navigate") &&
+            if (tool == "mac_browser_action" || tool == "mac_browser_navigate" ||
+                tool == "mac_browser_download") &&
                 (browserKind == "chrome" || browserKind == "firefox") {
                 guard case .identifiedProcess(let bundleIdentifier, _, _, _, let isRunning) = processIdentity,
                       isRunning, bundleIdentifier == expectedBundleIdentifier else { return false }
@@ -645,6 +646,22 @@ enum AppAccessPolicyEnforcement {
             dispatch: dispatch)
     }
 
+    /// Downloads require the same fresh process identity check as other managed browser mutations.
+    static func dispatchBrowserDownloadWithFreshPolicy<T>(
+        browserKind: String,
+        initiallyResolvedIdentity: BrowserProcessIdentityResolution,
+        resolveCurrentIdentity: () -> BrowserProcessIdentityResolution?,
+        loadCurrentPolicy: () -> AppAccessPolicyStoreState,
+        dispatch: () throws -> T
+    ) rethrows -> T? {
+        try dispatchManagedBrowserRequestWithFreshPolicy(
+            browserKind: browserKind, tool: "mac_browser_download",
+            initiallyResolvedIdentity: initiallyResolvedIdentity,
+            resolveCurrentIdentity: resolveCurrentIdentity,
+            loadCurrentPolicy: loadCurrentPolicy,
+            dispatch: dispatch)
+    }
+
     private static func dispatchManagedBrowserRequestWithFreshPolicy<T>(
         browserKind: String,
         tool: String,
@@ -654,7 +671,8 @@ enum AppAccessPolicyEnforcement {
         dispatch: () throws -> T
     ) rethrows -> T? {
         guard (browserKind == "chrome" || browserKind == "firefox"),
-              (tool == "mac_browser_action" || tool == "mac_browser_navigate"),
+              (tool == "mac_browser_action" || tool == "mac_browser_navigate" ||
+               tool == "mac_browser_download"),
               case .identifiedProcess = initiallyResolvedIdentity else { return nil }
 
         let currentIdentity = resolveCurrentIdentity()

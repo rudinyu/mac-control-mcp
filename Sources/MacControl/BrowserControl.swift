@@ -908,7 +908,8 @@ final class BrowserControl {
         let policyState = AppAccessPolicyStore.load()
         let processIdentity: BrowserProcessIdentityResolution?
         if case .managed = policyState {
-            let needsProcessStartIdentity = (name == "mac_browser_action" || name == "mac_browser_navigate") &&
+            let needsProcessStartIdentity = (name == "mac_browser_action" || name == "mac_browser_navigate" ||
+                                             name == "mac_browser_download") &&
                 (browser == "chrome" || browser == "firefox")
             processIdentity = currentBrowserProcessIdentity(
                 browserKind: browser,
@@ -963,6 +964,28 @@ final class BrowserControl {
                     state: policyState, browserKind: browser, tool: name,
                     processIdentity: processIdentity),
                   let refreshedResult = try AppAccessPolicyEnforcement.dispatchBrowserNavigationWithFreshPolicy(
+                    browserKind: browser,
+                    initiallyResolvedIdentity: processIdentity,
+                    resolveCurrentIdentity: {
+                        currentBrowserProcessIdentity(browserKind: browser,
+                                                      includeProcessStartIdentity: true)
+                    },
+                    loadCurrentPolicy: { AppAccessPolicyStore.load() },
+                    dispatch: {
+                        try cancellation.check()
+                        return try bridge.request(browser: browser, payload: payload,
+                                                  cancellation: requestCancellation)
+                    }) else {
+                return policyDenied(name, browser: browser, arguments: arguments)
+            }
+            dispatchedResult = refreshedResult
+        } else if name == "mac_browser_download", (browser == "chrome" || browser == "firefox"),
+                  case .managed = policyState {
+            guard let processIdentity,
+                  AppAccessPolicyEnforcement.allowsBrowserRequest(
+                    state: policyState, browserKind: browser, tool: name,
+                    processIdentity: processIdentity),
+                  let refreshedResult = try AppAccessPolicyEnforcement.dispatchBrowserDownloadWithFreshPolicy(
                     browserKind: browser,
                     initiallyResolvedIdentity: processIdentity,
                     resolveCurrentIdentity: {

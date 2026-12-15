@@ -150,13 +150,13 @@ class BrowserExtensionTests(unittest.TestCase):
         self.assertIn('loadCurrentPolicy: { AppAccessPolicyStore.load() }', browser_control)
         self.assertIn('else if name == "mac_browser_navigate", (browser == "chrome" || browser == "firefox"),', browser_control)
         self.assertIn('dispatchBrowserNavigationWithFreshPolicy(', browser_control)
-        self.assertIn('let needsProcessStartIdentity = (name == "mac_browser_action" || name == "mac_browser_navigate")', browser_control)
+        self.assertIn('let needsProcessStartIdentity = (name == "mac_browser_action" || name == "mac_browser_navigate" ||\n                                             name == "mac_browser_download")', browser_control)
         self.assertIn('includeProcessStartIdentity: needsProcessStartIdentity', browser_control)
         self.assertIn('currentBrowserProcessIdentity(browserKind: browser,\n                                                      includeProcessStartIdentity: true)', browser_control)
         self.assertIn('processStartTime(application.processIdentifier)', browser_control)
         self.assertIn('processStartSeconds: processStart.tv_sec', browser_control)
         self.assertIn('processStartMicroseconds: Int(processStart.tv_usec)', browser_control)
-        self.assertIn('(tool == "mac_browser_action" || tool == "mac_browser_navigate") &&', policy)
+        self.assertIn('(tool == "mac_browser_action" || tool == "mac_browser_navigate" ||\n                tool == "mac_browser_download") &&', policy)
         self.assertIn('browserKind == "chrome" || browserKind == "firefox"', policy)
         self.assertIn('case "mac_browser_navigate", "mac_browser_download":\n            return [.backgroundInput]', policy)
         self.assertIn('let currentIdentity = resolveCurrentIdentity()', policy)
@@ -164,6 +164,21 @@ class BrowserExtensionTests(unittest.TestCase):
         self.assertLess(policy.index('let currentIdentity = resolveCurrentIdentity()'),
                         policy.index('let currentPolicy = loadCurrentPolicy()'))
         self.assertIn('guard case .identifiedProcess = currentIdentity,\n              currentIdentity == initiallyResolvedIdentity else { return nil }', policy)
+
+    def test_managed_chrome_firefox_download_refreshes_identity_and_policy_before_bridge(self):
+        browser_control = (ROOT / "Sources/MacControl/BrowserControl.swift").read_text(encoding="utf-8")
+        policy = (ROOT / "Sources/Shared/AppAccessPolicy.swift").read_text(encoding="utf-8")
+        self.assertIn('else if name == "mac_browser_download", (browser == "chrome" || browser == "firefox"),', browser_control)
+        self.assertIn('AppAccessPolicyEnforcement.dispatchBrowserDownloadWithFreshPolicy(', browser_control)
+        self.assertIn('static func dispatchBrowserDownloadWithFreshPolicy<T>(', policy)
+        self.assertIn('browserKind: browserKind, tool: "mac_browser_download",', policy)
+        self.assertIn('case "mac_browser_navigate", "mac_browser_download":\n            return [.backgroundInput]', policy)
+        unsupported_branch = browser_control[browser_control.index('if unsupportedSafariDownload {'):
+                                             browser_control.index('let requestCancellation = cancellation')]
+        self.assertIn('unsupportedDownload(browser: browser, tabID:', unsupported_branch)
+        self.assertNotIn('dispatchBrowserDownloadWithFreshPolicy', unsupported_branch)
+        self.assertIn('name == "mac_browser_download_status"', browser_control)
+        self.assertIn('"mac_browser_download_status"', policy)
 
     def test_navigation_is_authorized_same_tab_only_and_never_reads_content(self):
         core = (EXTENSION / "shared/background-core.js").read_text(encoding="utf-8")
