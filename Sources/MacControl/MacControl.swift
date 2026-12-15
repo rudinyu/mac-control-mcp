@@ -8907,6 +8907,7 @@ private final class MacControlServer: MCPServer {
         let window = try inputWindow(args)
         let target = try nativeInputTarget(args, tool: "mac_key", background: false,
                                            consumesScreenshotBaseline: false, fallbackTarget: window?.app)
+        let targetIdentity = target.flatMap { appAccessPolicyIdentity($0)?.identity }
         try requireAccessibility()
         try requireUnlocked()
         if let target { try bringToFront(target) }
@@ -8918,6 +8919,7 @@ private final class MacControlServer: MCPServer {
         let foregroundBefore = focusedApp()
         down.flags = flags
         up.flags = flags
+        try recheckForegroundKeyPolicy(args, target: target, expectedIdentity: targetIdentity)
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
         let foreground = ForegroundObservation(before: foregroundBefore, after: focusedApp())
@@ -9713,6 +9715,47 @@ private final class MacControlServer: MCPServer {
               let dispatchedTargetIdentity = appAccessPolicyIdentity(target)?.identity,
               currentIdentity == expectedIdentity,
               dispatchedTargetIdentity == expectedIdentity else {
+            throw deny()
+        }
+
+        let latestPolicy = AppAccessPolicyStore.load()
+        if case .legacy = latestPolicy { return }
+        guard AppAccessPolicyEnforcement.allows(
+            latestPolicy, bundleIdentifier: expectedIdentity.bundleIdentifier,
+            operations: operations) else {
+            throw deny()
+        }
+        try cancellation.check()
+    }
+
+    /// Rechecks the named foreground process and its foregroundInput grant immediately before
+    /// dispatching a global key pair. Once key-down starts, the matching key-up is not interrupted.
+    private func recheckForegroundKeyPolicy(_ args: [String: Any],
+                                            target: NSRunningApplication?,
+                                            expectedIdentity: AppAccessPolicyAXProcessIdentity?) throws {
+        let policyState = AppAccessPolicyStore.load()
+        if case .legacy = policyState { return }
+
+        func deny() -> ToolFailure {
+            ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+        }
+
+        guard let expectedIdentity,
+              let target,
+              let operations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                tool: "mac_key", background: false, consumesScreenshotBaseline: false),
+              operations == [.foregroundInput],
+              let currentTarget = try nativeInputTarget(
+                args, tool: "mac_key", background: false, consumesScreenshotBaseline: false,
+                policyState: policyState, fallbackTarget: target),
+              currentTarget.processIdentifier == target.processIdentifier,
+              let currentTargetIdentity = appAccessPolicyIdentity(currentTarget)?.identity,
+              let dispatchedTargetIdentity = appAccessPolicyIdentity(target)?.identity,
+              let foreground = focusedApp(),
+              let foregroundIdentity = appAccessPolicyIdentity(foreground)?.identity,
+              currentTargetIdentity == expectedIdentity,
+              dispatchedTargetIdentity == expectedIdentity,
+              foregroundIdentity == expectedIdentity else {
             throw deny()
         }
 

@@ -48,6 +48,14 @@ private enum AppAccessPolicyQueuedRevocationTests {
         let dispatchCount: Int
     }
 
+    private struct ForegroundKeyMutationResult {
+        let policyReadWhileHoldingLock: Bool
+        let targetIdentityMatches: Bool
+        let foregroundIdentityMatches: Bool
+        let policyAllowsMutation: Bool
+        let dispatchCount: Int
+    }
+
     static func main() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("mac-control-policy-queue-\(UUID().uuidString)", isDirectory: true)
@@ -80,6 +88,12 @@ private enum AppAccessPolicyQueuedRevocationTests {
             operation: .foregroundInput, allowed: true)
         let revokedMenuPolicy = try AppAccessPolicyEditor.updating(
             policy: allowedMenuPolicy, bundleIdentifier: targetBundleID,
+            operation: .foregroundInput, allowed: false)
+        let foregroundKeyAllowedPolicy = try AppAccessPolicyEditor.updating(
+            policy: initialPolicy, bundleIdentifier: targetBundleID,
+            operation: .foregroundInput, allowed: true)
+        let revokedForegroundKeyPolicy = try AppAccessPolicyEditor.updating(
+            policy: foregroundKeyAllowedPolicy, bundleIdentifier: targetBundleID,
             operation: .foregroundInput, allowed: false)
         let revokedResult = try runQueuedMutation(
             bundleIdentifier: targetBundleID, operations: mutationOperations, at: root,
@@ -362,6 +376,105 @@ private enum AppAccessPolicyQueuedRevocationTests {
                 allowedBackgroundKey.processIdentityMatches &&
                 allowedBackgroundKey.policyAllowsMutation && allowedBackgroundKey.dispatchCount == 2)
 
+        guard let foregroundKeyOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+            tool: "mac_key", background: false, consumesScreenshotBaseline: false) else {
+            throw TestFailure.missingNativeInputPolicyMapping
+        }
+        check("foreground native key route maps to foregroundInput only",
+              foregroundKeyOperations == [.foregroundInput])
+        try AppAccessPolicyStore.save(foregroundKeyAllowedPolicy, at: root)
+        let foregroundKeyEntryState = AppAccessPolicyStore.load(at: root)
+        check("foreground key entry grant allows the exact synthetic target identity",
+              AppAccessPolicyEnforcement.allows(
+                foregroundKeyEntryState, bundleIdentifier: targetBundleID,
+                operations: foregroundKeyOperations) &&
+                AppAccessPolicyEnforcement.matchesAXProcessIdentity(axRefIdentity, axRefIdentity))
+
+        try AppAccessPolicyStore.save(revokedForegroundKeyPolicy, at: root)
+        let revokedForegroundKey = try runForegroundKeyMutation(
+            bundleIdentifier: targetBundleID, operations: foregroundKeyOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentForegroundIdentity: axRefIdentity, at: root)
+        check("revoked foreground key grant after entry prevents both key events",
+              revokedForegroundKey.policyReadWhileHoldingLock &&
+                revokedForegroundKey.targetIdentityMatches &&
+                revokedForegroundKey.foregroundIdentityMatches &&
+                !revokedForegroundKey.policyAllowsMutation && revokedForegroundKey.dispatchCount == 0)
+
+        try AppAccessPolicyStore.save(foregroundKeyAllowedPolicy, at: root)
+        let reusedForegroundKeyPID = AppAccessPolicyAXProcessIdentity(
+            pid: axRefIdentity.pid, processStartSeconds: axRefIdentity.processStartSeconds + 1,
+            processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+            bundleIdentifier: axRefIdentity.bundleIdentifier)
+        let mismatchedForegroundKey = try runForegroundKeyMutation(
+            bundleIdentifier: targetBundleID, operations: foregroundKeyOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: reusedForegroundKeyPID,
+            currentForegroundIdentity: reusedForegroundKeyPID, at: root)
+        check("foreground key route with reused PID and changed process-start sends zero events",
+              mismatchedForegroundKey.policyReadWhileHoldingLock &&
+                !mismatchedForegroundKey.targetIdentityMatches &&
+                !mismatchedForegroundKey.foregroundIdentityMatches &&
+                mismatchedForegroundKey.dispatchCount == 0)
+
+        let otherForegroundIdentity = AppAccessPolicyAXProcessIdentity(
+            pid: axRefIdentity.pid + 1, processStartSeconds: axRefIdentity.processStartSeconds,
+            processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+            bundleIdentifier: controlBundleID)
+        let changedForegroundKey = try runForegroundKeyMutation(
+            bundleIdentifier: targetBundleID, operations: foregroundKeyOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentForegroundIdentity: otherForegroundIdentity, at: root)
+        check("foreground key route refuses dispatch when another process has focus",
+              changedForegroundKey.targetIdentityMatches &&
+                !changedForegroundKey.foregroundIdentityMatches && changedForegroundKey.dispatchCount == 0)
+
+        let wrongBundleForegroundIdentity = AppAccessPolicyAXProcessIdentity(
+            pid: axRefIdentity.pid, processStartSeconds: axRefIdentity.processStartSeconds,
+            processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+            bundleIdentifier: controlBundleID)
+        let wrongBundleForegroundKey = try runForegroundKeyMutation(
+            bundleIdentifier: targetBundleID, operations: foregroundKeyOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: wrongBundleForegroundIdentity,
+            currentForegroundIdentity: wrongBundleForegroundIdentity, at: root)
+        check("foreground key route with matching PID/start but a different bundle sends zero events",
+              !wrongBundleForegroundKey.targetIdentityMatches &&
+                !wrongBundleForegroundKey.foregroundIdentityMatches &&
+                wrongBundleForegroundKey.dispatchCount == 0)
+
+        try AppAccessPolicyStore.save(foregroundKeyAllowedPolicy, at: root)
+        guard let policyDirectory = try CurtainIPCStore.directoryURL(baseDirectory: root, create: false) else {
+            throw CurtainPrivateFile.error(ENOENT, path: root.path)
+        }
+        let policyFile = policyDirectory.appendingPathComponent("app-access-policy.json", isDirectory: false)
+        try Data("malformed managed policy".utf8).write(to: policyFile, options: .atomic)
+        guard chmod(policyFile.path, mode_t(0o600)) == 0 else {
+            throw CurtainPrivateFile.error(errno, path: policyFile.path)
+        }
+        let policyBecameUnavailable: Bool
+        if case .unavailable = AppAccessPolicyStore.load(at: root) {
+            policyBecameUnavailable = true
+        } else {
+            policyBecameUnavailable = false
+        }
+        let unavailableForegroundKey = try runForegroundKeyMutation(
+            bundleIdentifier: targetBundleID, operations: foregroundKeyOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentForegroundIdentity: axRefIdentity, at: root)
+        check("unavailable foreground key policy refuses both key events",
+              policyBecameUnavailable && !unavailableForegroundKey.policyAllowsMutation &&
+                unavailableForegroundKey.dispatchCount == 0)
+
+        try AppAccessPolicyStore.save(foregroundKeyAllowedPolicy, at: root)
+        let allowedForegroundKey = try runForegroundKeyMutation(
+            bundleIdentifier: targetBundleID, operations: foregroundKeyOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentForegroundIdentity: axRefIdentity, at: root)
+        check("authorized foreground key contract emits one complete down/up pair",
+              allowedForegroundKey.policyReadWhileHoldingLock &&
+                allowedForegroundKey.targetIdentityMatches &&
+                allowedForegroundKey.foregroundIdentityMatches &&
+                allowedForegroundKey.policyAllowsMutation && allowedForegroundKey.dispatchCount == 2)
+
         let allowedControlResult = try runQueuedMutation(
             bundleIdentifier: controlBundleID, operations: mutationOperations, at: root,
             whileRequestQueued: {})
@@ -581,6 +694,36 @@ private enum AppAccessPolicyQueuedRevocationTests {
         let allowed = policyReadWhileHoldingLock && processIdentityMatches && policyAllowsMutation
         return BackgroundKeyMutationResult(policyReadWhileHoldingLock: policyReadWhileHoldingLock,
                                            processIdentityMatches: processIdentityMatches,
+                                           policyAllowsMutation: policyAllowsMutation,
+                                           dispatchCount: allowed ? 2 : 0)
+    }
+
+    private static func runForegroundKeyMutation(bundleIdentifier: String,
+                                                 operations: [AppAccessPolicyOperation],
+                                                 expectedIdentity: AppAccessPolicyAXProcessIdentity,
+                                                 currentTargetIdentity: AppAccessPolicyAXProcessIdentity,
+                                                 currentForegroundIdentity: AppAccessPolicyAXProcessIdentity,
+                                                 at root: URL) throws -> ForegroundKeyMutationResult {
+        let lock = SharedLock("app-access-foreground-key-\(UUID().uuidString)")
+        let cancellation = Cancellation()
+        defer { lock.unlock() }
+        guard try lock.lock(timeout: 1, cancellation: cancellation) else {
+            throw TestFailure.couldNotAcquireCurrentOwnerLock
+        }
+
+        let policyReadWhileHoldingLock = lock.isHeld
+        let currentPolicy = AppAccessPolicyStore.load(at: root)
+        let targetIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedIdentity, currentTargetIdentity)
+        let foregroundIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedIdentity, currentForegroundIdentity)
+        let policyAllowsMutation = AppAccessPolicyEnforcement.allows(
+            currentPolicy, bundleIdentifier: bundleIdentifier, operations: operations)
+        let allowed = policyReadWhileHoldingLock && targetIdentityMatches &&
+            foregroundIdentityMatches && policyAllowsMutation
+        return ForegroundKeyMutationResult(policyReadWhileHoldingLock: policyReadWhileHoldingLock,
+                                           targetIdentityMatches: targetIdentityMatches,
+                                           foregroundIdentityMatches: foregroundIdentityMatches,
                                            policyAllowsMutation: policyAllowsMutation,
                                            dispatchCount: allowed ? 2 : 0)
     }
