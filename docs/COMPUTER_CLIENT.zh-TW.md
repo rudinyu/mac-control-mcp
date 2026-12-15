@@ -145,6 +145,17 @@ OpenAI action 中其他 click buttons，以及上表未明列支援 modifier 的
 
 事件不包含 App／視窗識別、provider call/tool ID、座標、修飾鍵、鍵名、輸入文字、URL、截圖 ID、JPEG／OCR、回應本文、例外類別／文字／物件，也不回報 delivery 或 verification。時間軸只在記憶體保存；呼叫端可自行使用 `to_json()` 匯出，`replay()` 只檢視已消毒事件且不派送任何 transport。既有 browser-only v1 JSON 仍可匯入；未修改的 v1 輸入匯出仍保留 v1，新增記錄時升級至 v2。記錄器已滿或記錄過程拋錯時會略過該筆，adapter 的 dispatch、token 消耗、錯誤處理及回傳圖片維持原有行為。此選項不會額外呼叫 provider API 或增加桌面輸入。
 
+若 caller 明確要從先前匯出的 JSON 檔案離線檢視，可使用 `clients.maccontrol_operation_timeline_io.import_operation_timeline_json(source)`。source 必須由 caller 提供；helper 以 `O_NOFOLLOW` 開啟 read-only 檔案，若平台沒有此旗標則 fail closed，並以 `O_NONBLOCK` 避免 FIFO 開啟時等待。只接受 regular file，最多讀取 `MAX_JSON_BYTES + 1` bytes，再交給 `OperationTimeline.from_json(bytes)` 做既有嚴格 schema 驗證；symlink、非 regular file、超量、格式錯誤或非 UTF-8 輸入都會拒絕，錯誤不回顯檔案內容。
+
+匯入只回傳新的 in-memory `OperationTimeline`；之後呼叫 `replay()` 仍只是離線讀取事件。helper 不建立 runner／transport、不派送 action、不開啟 HTML 或 browser，也不寫入或刪除任何檔案；沒有自動載入路徑。檔案不會被鎖定，另一個同 UID 程序仍可能在讀取期間修改已開啟的檔案內容；單次匯入只會驗證實際讀到且不超過 byte limit 的 bytes。
+
+```python
+from clients.maccontrol_operation_timeline_io import import_operation_timeline_json
+
+offline_timeline = import_operation_timeline_json(caller_selected_json_path)
+events = tuple(event.as_dict() for event in offline_timeline.replay())
+```
+
 若程式直接呼叫原生 MCP 工具，可用同步包裝器 `NativeMCPTimelineTransport` 包住同一個 caller-owned transport：
 
 ```python

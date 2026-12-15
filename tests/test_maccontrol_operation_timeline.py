@@ -13,6 +13,7 @@ import tempfile
 import unittest
 from collections.abc import Iterator, Mapping
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -30,8 +31,10 @@ from clients.maccontrol_operation_timeline import (
 )
 from clients.maccontrol_operation_timeline_io import (
     OperationTimelineExportError,
+    OperationTimelineImportError,
     export_operation_timeline_html,
     export_operation_timeline_json,
+    import_operation_timeline_json,
 )
 from clients.maccontrol_timeline_transport import (
     NATIVE_MCP_TOOL_ALLOWLIST,
@@ -76,6 +79,148 @@ class _ActionLookupCancelledMapping(Mapping[str, object]):
 
 
 class OperationTimelineTests(unittest.TestCase):
+    def test_file_import_round_trips_bytes_and_replay_stays_offline_and_read_only(self) -> None:
+        self.assertEqual(tuple(inspect.signature(import_operation_timeline_json).parameters), ("source",))
+        timeline = OperationTimeline()
+        timeline.record_browser_call(
+            call_kind="action",
+            step_kind="action",
+            action="fill_text",
+            duration_ms=12,
+            state="transport_returned",
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "timeline.json"
+            export_operation_timeline_json(timeline, source)
+            original_bytes = source.read_bytes()
+            original_identity = source.stat()
+            original_names = {item.name for item in Path(directory).iterdir()}
+
+            with patch(
+                "clients.maccontrol_operation_timeline_io.OperationTimeline.from_json",
+                wraps=OperationTimeline.from_json,
+            ) as parse_json, patch(
+                "clients.maccontrol_timeline_transport.NativeMCPTimelineTransport.__init__",
+                side_effect=AssertionError("offline import and replay must not create a transport"),
+            ) as create_transport, patch(
+                "clients.maccontrol_timeline_transport.NativeMCPTimelineTransport.__call__",
+                side_effect=AssertionError("offline replay must not dispatch a transport"),
+            ) as dispatch_transport:
+                restored = import_operation_timeline_json(source)
+                replayed = tuple(restored.replay())
+
+            parse_json.assert_called_once()
+            self.assertIsInstance(parse_json.call_args.args[0], bytes)
+            create_transport.assert_not_called()
+            dispatch_transport.assert_not_called()
+            self.assertEqual(restored.to_json(), timeline.to_json())
+            self.assertEqual([item.as_dict() for item in replayed], [
+                item.as_dict() for item in timeline.replay()
+            ])
+            self.assertEqual(source.read_bytes(), original_bytes)
+            self.assertEqual(source.stat().st_ino, original_identity.st_ino)
+            self.assertEqual({item.name for item in Path(directory).iterdir()}, original_names)
+
+    def test_file_import_rejects_symlinks_and_non_regular_files_without_blocking_on_fifo(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            regular = root / "valid.json"
+            regular.write_bytes(OperationTimeline().to_json().encode("utf-8"))
+            symlink = root / "linked.json"
+            symlink.symlink_to(regular)
+            with self.assertRaisesRegex(OperationTimelineImportError, "symlink"):
+                import_operation_timeline_json(symlink)
+
+            with self.assertRaisesRegex(OperationTimelineImportError, "regular file"):
+                import_operation_timeline_json(root)
+
+            fifo = root / "timeline.fifo"
+            os.mkfifo(fifo)
+            real_open = os.open
+            opened_flags: list[int] = []
+
+            def require_nonblocking_open(path: str | os.PathLike[str], flags: int, *args: object,
+                                         **kwargs: object) -> int:
+                if Path(path) == fifo:
+                    opened_flags.append(flags)
+                    self.assertTrue(flags & os.O_NONBLOCK)
+                return real_open(path, flags, *args, **kwargs)
+
+            with patch(
+                "clients.maccontrol_operation_timeline_io.os.open",
+                side_effect=require_nonblocking_open,
+            ):
+                with self.assertRaisesRegex(OperationTimelineImportError, "regular file"):
+                    import_operation_timeline_json(fifo)
+            self.assertEqual(len(opened_flags), 1)
+
+    def test_file_import_fails_closed_without_o_nofollow(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "timeline.json"
+            source.write_bytes(OperationTimeline().to_json().encode("utf-8"))
+            with patch("clients.maccontrol_operation_timeline_io.os.O_NOFOLLOW", None), patch(
+                "clients.maccontrol_operation_timeline_io.os.open"
+            ) as open_source:
+                with self.assertRaisesRegex(OperationTimelineImportError, "cannot safely reject"):
+                    import_operation_timeline_json(source)
+            open_source.assert_not_called()
+
+    def test_file_import_bounds_reads_to_json_limit_plus_one(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            oversized = Path(directory) / "oversized.json"
+            oversized.write_bytes(b"x" * (MAX_JSON_BYTES + 1))
+            with patch("clients.maccontrol_operation_timeline_io.os.read") as read_source:
+                with self.assertRaisesRegex(ValueError, "byte limit"):
+                    import_operation_timeline_json(oversized)
+            read_source.assert_not_called()
+
+            changing = Path(directory) / "changing.json"
+            changing.write_bytes(b"initial")
+            real_fstat = os.fstat
+            bytes_read = 0
+
+            def report_empty_file(descriptor: int) -> SimpleNamespace:
+                actual = real_fstat(descriptor)
+                return SimpleNamespace(st_mode=actual.st_mode, st_size=0)
+
+            def grow_while_reading(descriptor: int, count: int) -> bytes:
+                nonlocal bytes_read
+                bytes_read += count
+                return b"x" * count
+
+            with patch(
+                "clients.maccontrol_operation_timeline_io.os.fstat",
+                side_effect=report_empty_file,
+            ), patch(
+                "clients.maccontrol_operation_timeline_io.os.read",
+                side_effect=grow_while_reading,
+            ):
+                with self.assertRaisesRegex(ValueError, "byte limit"):
+                    import_operation_timeline_json(changing)
+            self.assertEqual(bytes_read, MAX_JSON_BYTES + 1)
+
+    def test_file_import_bounds_errors_and_never_echoes_source_contents(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "invalid.json"
+            invalid_schema = json.dumps({
+                "schema": SCHEMA,
+                "version": SCHEMA_VERSION,
+                "events": [],
+                "private": "PRIVATE_FILE_CONTENT_SENTINEL",
+            }).encode("utf-8")
+            for payload in (
+                b"{PRIVATE_FILE_CONTENT_SENTINEL",
+                b"\xffPRIVATE_FILE_CONTENT_SENTINEL",
+                invalid_schema,
+            ):
+                with self.subTest(payload=payload[:4]):
+                    source.write_bytes(payload)
+                    with self.assertRaisesRegex(ValueError, "JSON file is invalid") as caught:
+                        import_operation_timeline_json(source)
+                    self.assertNotIn("PRIVATE_FILE_CONTENT_SENTINEL", str(caught.exception))
+                    self.assertIsNone(caught.exception.__cause__)
+
     def test_file_export_writes_sanitized_json_with_private_mode_only_when_called(self) -> None:
         timeline = OperationTimeline()
         timeline.record_browser_call(

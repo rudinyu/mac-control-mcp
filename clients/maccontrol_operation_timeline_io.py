@@ -19,6 +19,10 @@ class OperationTimelineExportError(RuntimeError):
     """An export failed and cleanup or publication needs caller attention."""
 
 
+class OperationTimelineImportError(RuntimeError):
+    """A timeline file could not be safely opened or read."""
+
+
 def export_operation_timeline_json(
     timeline: OperationTimeline,
     target: str | os.PathLike[str],
@@ -38,6 +42,52 @@ def export_operation_timeline_json(
         raise ValueError("operation timeline export exceeds the JSON byte limit")
 
     return _publish_payload(encoded, absolute_target, target_name, "JSON")
+
+
+def import_operation_timeline_json(
+    source: str | os.PathLike[str],
+) -> OperationTimeline:
+    """Read and validate one local JSON file for offline timeline review.
+
+    The caller must provide the source path. Symlinks and non-regular files are
+    rejected, and at most ``MAX_JSON_BYTES + 1`` bytes are read. Import only
+    constructs the in-memory timeline; it does not create a transport, dispatch
+    actions, or write or delete any file.
+    """
+
+    absolute_source = _resolve_source(source)
+    nofollow = getattr(os, "O_NOFOLLOW", None)
+    if nofollow is None:
+        raise OperationTimelineImportError("this platform cannot safely reject timeline-file symlinks")
+
+    flags = os.O_RDONLY | nofollow | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+    try:
+        descriptor = os.open(absolute_source, flags)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise OperationTimelineImportError("timeline import refuses a symlink") from None
+        raise OperationTimelineImportError("could not safely open the timeline JSON file") from None
+
+    try:
+        try:
+            metadata = os.fstat(descriptor)
+        except OSError:
+            raise OperationTimelineImportError("could not inspect the timeline JSON file") from None
+        if not stat.S_ISREG(metadata.st_mode):
+            raise OperationTimelineImportError("timeline import requires a regular file")
+        if metadata.st_size > MAX_JSON_BYTES:
+            raise ValueError("operation timeline JSON exceeds the byte limit")
+
+        payload = _read_bounded(descriptor)
+        if len(payload) > MAX_JSON_BYTES:
+            raise ValueError("operation timeline JSON exceeds the byte limit")
+        try:
+            return OperationTimeline.from_json(payload)
+        except (TypeError, ValueError):
+            # Do not expose source text or parser details through file-import errors.
+            raise ValueError("operation timeline JSON file is invalid") from None
+    finally:
+        os.close(descriptor)
 
 
 def export_operation_timeline_html(
@@ -75,6 +125,37 @@ def _resolve_target(target: str | os.PathLike[str]) -> tuple[Path, str]:
     if not target_name or target_name in {".", ".."}:
         raise ValueError("target must name a file")
     return absolute_target, target_name
+
+
+def _resolve_source(source: str | os.PathLike[str]) -> Path:
+    try:
+        raw_source = os.fspath(source)
+    except TypeError as error:
+        raise TypeError("source must be a filesystem path") from error
+    if type(raw_source) is not str:
+        raise TypeError("source must be a text filesystem path")
+    if not raw_source or "\x00" in raw_source:
+        raise ValueError("source must be a non-empty filesystem path")
+
+    absolute_source = Path(os.path.abspath(raw_source))
+    if not absolute_source.name or absolute_source.name in {".", ".."}:
+        raise ValueError("source must name a file")
+    return absolute_source
+
+
+def _read_bounded(descriptor: int) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while total <= MAX_JSON_BYTES:
+        try:
+            chunk = os.read(descriptor, min(16_384, MAX_JSON_BYTES + 1 - total))
+        except OSError:
+            raise OperationTimelineImportError("could not read the timeline JSON file") from None
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks)
 
 
 def _publish_payload(
