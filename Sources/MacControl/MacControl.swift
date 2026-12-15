@@ -2785,6 +2785,14 @@ private final class MacControlServer: MCPServer {
             action: action, background: background) else {
             throw ToolFailure("action is not supported by the local computer-use policy mapping.", .invalidArgs)
         }
+        let requestEntryPolicyState: AppAccessPolicyStoreState?
+        if requiredPolicyOperations.contains(.backgroundInput)
+            || requiredPolicyOperations.contains(.foregroundInput) {
+            // Capture input policy before resolving the screenshot session or target process.
+            requestEntryPolicyState = AppAccessPolicyStore.load()
+        } else {
+            requestEntryPolicyState = nil
+        }
         let fullResolution = try markupBoolean(args["full_resolution"], name: "full_resolution", defaultValue: false)
         let requestedWindowID = try computerUseWindowID(args["window_id"])
         let skyLightClick = try ComputerUseSkyClickPolicy.isRequested(args["method"],
@@ -2903,8 +2911,17 @@ private final class MacControlServer: MCPServer {
             throw ToolFailure("background, full_resolution, or window_id conflicts with the screenshot token. Capture again using the intended exact window and mode; no input was sent.", .staleScreenshot)
         }
 
-        try requireAppAccessPolicy(AppAccessPolicyStore.load(), bundleIdentifier: target.bundleIdentifier,
-                                   operations: requiredPolicyOperations)
+        if let requestEntryPolicyState {
+            let keyboard = action == "type" || action == "key"
+            try ComputerUseScreen.validate(surface, for: target, points: [], keyboard: keyboard)
+            try requireComputerUseInputPolicyAfterEntry(
+                entryPolicyState: requestEntryPolicyState, action: action, background: background,
+                requiredPolicyOperations: requiredPolicyOperations, target: target, session: session,
+                screenTargetValidated: true)
+        } else {
+            try requireAppAccessPolicy(AppAccessPolicyStore.load(), bundleIdentifier: target.bundleIdentifier,
+                                       operations: requiredPolicyOperations)
+        }
 
         try computerUseRejectUnusedArguments(args, allowed: computerUseAllowedArguments(for: action))
         if action == "wait_region", let request = regionWaitRequest,
@@ -2935,9 +2952,13 @@ private final class MacControlServer: MCPServer {
             return try computerUseZoom(region: region, appQuery: appQuery,
                                        target: target, session: session)
         }
+        guard let requestEntryPolicyState else {
+            throw ToolFailure("The computer-use input policy entry state is unavailable.", .internalError)
+        }
         return try computerUseAction(action, args: args, target: target, session: session,
                                      skyLightClick: skyLightClick,
                                      requiredPolicyOperations: requiredPolicyOperations,
+                                     entryPolicyState: requestEntryPolicyState,
                                      holdMilliseconds: holdMilliseconds,
                                      repeatCount: keyRepeatCount,
                                      resolvedMultiKeys: resolvedMultiKeys,
@@ -4073,8 +4094,39 @@ private final class MacControlServer: MCPServer {
         return (groups, "\(description)\(holdDetail)")
     }
 
+    private func requireComputerUseInputPolicyAfterEntry(
+        entryPolicyState: AppAccessPolicyStoreState,
+        action: String,
+        background: Bool,
+        requiredPolicyOperations: [AppAccessPolicyOperation],
+        target: NSRunningApplication,
+        session: ComputerUseSession,
+        screenTargetValidated: Bool
+    ) throws {
+        let surface = session.frame.surface
+        let expectedTargetIdentity = AppAccessPolicyAXProcessIdentity(
+            pid: Int32(surface.pid),
+            processStartSeconds: Int64(surface.processStart.tv_sec),
+            processStartMicroseconds: Int32(surface.processStart.tv_usec),
+            bundleIdentifier: target.bundleIdentifier)
+        let currentTargetIdentity = appAccessPolicyIdentity(target)?.identity
+        guard AppAccessPolicyEnforcement.allowsComputerUseInputAfterEntry(
+            entryState: entryPolicyState,
+            currentState: AppAccessPolicyStore.load(),
+            action: action,
+            background: background,
+            requiredOperations: requiredPolicyOperations,
+            expectedTargetIdentity: expectedTargetIdentity,
+            currentTargetIdentity: currentTargetIdentity,
+            screenTargetValidated: screenTargetValidated) else {
+            throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+        }
+    }
+
     private func computerUseValidate(_ group: ComputerUseEventGroup, target: NSRunningApplication,
                                      session: ComputerUseSession,
+                                     action: String,
+                                     entryPolicyState: AppAccessPolicyStoreState,
                                      requiredPolicyOperations: [AppAccessPolicyOperation]) throws {
         let surface = session.frame.surface
         try cancellation.check()
@@ -4100,14 +4152,17 @@ private final class MacControlServer: MCPServer {
         }
         // Re-read the managed grant at each safe event-group boundary. A held down/up pair
         // remains indivisible; a failed safety check during its hold uses best-effort release.
-        try requireAppAccessPolicy(AppAccessPolicyStore.load(),
-                                   bundleIdentifier: target.bundleIdentifier,
-                                   operations: requiredPolicyOperations)
+        try requireComputerUseInputPolicyAfterEntry(
+            entryPolicyState: entryPolicyState, action: action, background: surface.background,
+            requiredPolicyOperations: requiredPolicyOperations, target: target, session: session,
+            screenTargetValidated: true)
     }
 
     private func computerUseValidateSkyLightClick(_ group: ComputerUseEventGroup,
                                                    target: NSRunningApplication,
                                                    session: ComputerUseSession,
+                                                   action: String,
+                                                   entryPolicyState: AppAccessPolicyStoreState,
                                                    requiredPolicyOperations: [AppAccessPolicyOperation]) throws {
         guard session.frame.surface.background else {
             throw ToolFailure("method=sky_click requires the captured background window; no mouse event was sent.")
@@ -4121,7 +4176,8 @@ private final class MacControlServer: MCPServer {
         guard SkyLightInputSPI.shared.mouseCapability.isAvailable else {
             throw ToolFailure("method=sky_click is unavailable: \(SkyLightInputSPI.shared.mouseCapability.unavailableReason); no mouse event was sent.", .unsupported)
         }
-        try computerUseValidate(group, target: target, session: session,
+        try computerUseValidate(group, target: target, session: session, action: action,
+                                entryPolicyState: entryPolicyState,
                                 requiredPolicyOperations: requiredPolicyOperations)
     }
 
@@ -4129,6 +4185,7 @@ private final class MacControlServer: MCPServer {
                                                action: String, actionDetail: String,
                                                target: NSRunningApplication,
                                                session: ComputerUseSession,
+                                               entryPolicyState: AppAccessPolicyStoreState,
                                                requiredPolicyOperations: [AppAccessPolicyOperation]) throws -> Int {
         let surface = session.frame.surface
         let group = ComputerUseEventGroup(events: [], points: [plan.point.global], keyboard: false,
@@ -4142,6 +4199,7 @@ private final class MacControlServer: MCPServer {
         // The private route uses only the screenshot-bound image, process, and native window identity.
         // It deliberately does not resolve an AX element at the click point.
         try computerUseValidateSkyLightClick(group, target: target, session: session,
+                                             action: action, entryPolicyState: entryPolicyState,
                                              requiredPolicyOperations: requiredPolicyOperations)
         let clickGroupID = Int64(ProcessInfo.processInfo.systemUptime * 1_000_000_000) % 1_000_000_000
         var pairs: [(down: CGEvent, up: CGEvent)] = []
@@ -4172,6 +4230,7 @@ private final class MacControlServer: MCPServer {
             for pair in pairs {
                 try cancellation.check()
                 try computerUseValidateSkyLightClick(group, target: target, session: session,
+                                                     action: action, entryPolicyState: entryPolicyState,
                                                      requiredPolicyOperations: requiredPolicyOperations)
                 try spi.requirePostEventAccess()
                 try spi.postMouseEvent(pair.down, to: target.processIdentifier)
@@ -4185,16 +4244,19 @@ private final class MacControlServer: MCPServer {
             // Check Secure Event Input while the target-only focus is still in place, before
             // restoring it. A click that focused a secure field must not authorize follow-up keys.
             try computerUseValidateSkyLightClick(group, target: target, session: session,
+                                                 action: action, entryPolicyState: entryPolicyState,
                                                  requiredPolicyOperations: requiredPolicyOperations)
             try restoreSkyLightTargetFocus(focus)
             activeFocus = nil
             try computerUseValidateSkyLightClick(group, target: target, session: session,
+                                                 action: action, entryPolicyState: entryPolicyState,
                                                  requiredPolicyOperations: requiredPolicyOperations)
         } catch {
             if let activeFocus {
                 do {
                     try restoreSkyLightTargetFocus(activeFocus)
                     try computerUseValidateSkyLightClick(group, target: target, session: session,
+                                                         action: action, entryPolicyState: entryPolicyState,
                                                          requiredPolicyOperations: requiredPolicyOperations)
                 } catch {
                     restorationError = error
@@ -4634,6 +4696,7 @@ private final class MacControlServer: MCPServer {
     private func computerUseAction(_ action: String, args: [String: Any], target: NSRunningApplication,
                                    session: ComputerUseSession, skyLightClick: Bool,
                                    requiredPolicyOperations: [AppAccessPolicyOperation],
+                                   entryPolicyState: AppAccessPolicyStoreState,
                                    holdMilliseconds: Int,
                                    repeatCount: Int,
                                    resolvedMultiKeys: [ComputerUseResolvedKey]?,
@@ -4918,6 +4981,7 @@ private final class MacControlServer: MCPServer {
             posted = try computerUsePostSkyLightClick(skyClickPlan, action: action,
                                                       actionDetail: actionDetail,
                                                       target: target, session: session,
+                                                      entryPolicyState: entryPolicyState,
                                                       requiredPolicyOperations: requiredPolicyOperations)
         } else {
             var heldInputIsActive = false
@@ -4927,6 +4991,7 @@ private final class MacControlServer: MCPServer {
                 do {
                     if !holdRecentlyValidated {
                         try computerUseValidate(group, target: target, session: session,
+                                                action: action, entryPolicyState: entryPolicyState,
                                                 requiredPolicyOperations: requiredPolicyOperations)
                     }
                     holdRecentlyValidated = false
@@ -4943,6 +5008,7 @@ private final class MacControlServer: MCPServer {
                     if let holdMilliseconds = group.holdMilliseconds {
                         try ComputerUseInputHold.wait(holdMilliseconds, validate: {
                             try computerUseValidate(group, target: target, session: session,
+                                                    action: action, entryPolicyState: entryPolicyState,
                                                     requiredPolicyOperations: requiredPolicyOperations)
                         })
                         // The wait's final validation precedes at most one 25 ms sleep;

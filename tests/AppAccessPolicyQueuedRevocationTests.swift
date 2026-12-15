@@ -19,6 +19,45 @@ private enum AppAccessPolicyQueuedRevocationTests {
         let dispatchCount: Int
     }
 
+    private enum ComputerUseInputRoute {
+        case backgroundEventGroups
+        case foregroundEventGroups
+        case skyLightClick
+
+        var action: String {
+            switch self {
+            case .backgroundEventGroups, .foregroundEventGroups: "type"
+            case .skyLightClick: "click"
+            }
+        }
+
+        var background: Bool {
+            switch self {
+            case .backgroundEventGroups, .skyLightClick: true
+            case .foregroundEventGroups: false
+            }
+        }
+
+        var label: String {
+            "\(background ? "background" : "foreground") \(action)"
+        }
+    }
+
+    private struct ComputerUseInputMutationResult {
+        let policyReadCount: Int
+        let initialGateAllowed: Bool
+        let screenTargetIdentityMatches: Bool
+        let policyAllowsMutation: Bool
+        let completedGroups: Int
+        let refusedBeforeGroup: Int?
+        let tokenInvalidationCount: Int
+        let keyDownEvents: Int
+        let keyUpEvents: Int
+
+        var dispatchCount: Int { keyDownEvents + keyUpEvents }
+        var outcomeUnknownAfterPartialInput: Bool { refusedBeforeGroup != nil && completedGroups > 0 }
+    }
+
     private struct AXActionMutationResult {
         let policyReadWhileHoldingLock: Bool
         let refOwnerMatches: Bool
@@ -476,6 +515,180 @@ private enum AppAccessPolicyQueuedRevocationTests {
         let axRefIdentity = AppAccessPolicyAXProcessIdentity(
             pid: 410, processStartSeconds: 900, processStartMicroseconds: 21,
             bundleIdentifier: targetBundleID)
+
+        for route in [ComputerUseInputRoute.backgroundEventGroups,
+                      .foregroundEventGroups, .skyLightClick] {
+            let routeAllowedPolicy = route.background ? initialPolicy : foregroundKeyAllowedPolicy
+            let operations = AppAccessPolicyEnforcement.requiredComputerUseOperations(
+                action: route.action, background: route.background) ?? []
+            check("computer-use \(route.label) maps its exact observation/input route",
+                  operations == [.observation, route.background ? .backgroundInput : .foregroundInput])
+
+            try AppAccessPolicyStore.save(routeAllowedPolicy, at: root)
+            let managedComputerUseEntry = AppAccessPolicyStore.load(at: root)
+            let downgradedAtInitialGate = try runComputerUseInputMutation(
+                route: route, entryPolicyState: managedComputerUseEntry, operations: operations,
+                expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+                pairCount: 3, at: root,
+                beforeInitialGate: { try removeManagedPolicy(at: root) })
+            check("managed computer-use \(route.label) entry rejects legacy at the initial input gate and preserves token",
+                  !downgradedAtInitialGate.initialGateAllowed &&
+                    downgradedAtInitialGate.completedGroups == 0 &&
+                    downgradedAtInitialGate.dispatchCount == 0 &&
+                    downgradedAtInitialGate.tokenInvalidationCount == 0)
+
+            try AppAccessPolicyStore.save(routeAllowedPolicy, at: root)
+            let managedBeforeFirstGroupEntry = AppAccessPolicyStore.load(at: root)
+            let downgradedBeforeFirstGroup = try runComputerUseInputMutation(
+                route: route, entryPolicyState: managedBeforeFirstGroupEntry, operations: operations,
+                expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+                pairCount: 3, at: root,
+                beforeGroup: { group in if group == 1 { try removeManagedPolicy(at: root) } })
+            check("managed computer-use \(route.label) downgrade before its first safety group posts zero events",
+                  downgradedBeforeFirstGroup.initialGateAllowed &&
+                    downgradedBeforeFirstGroup.refusedBeforeGroup == 1 &&
+                    downgradedBeforeFirstGroup.completedGroups == 0 &&
+                    downgradedBeforeFirstGroup.dispatchCount == 0 &&
+                    downgradedBeforeFirstGroup.tokenInvalidationCount == 1)
+
+            try AppAccessPolicyStore.save(routeAllowedPolicy, at: root)
+            let managedAfterOneGroupEntry = AppAccessPolicyStore.load(at: root)
+            let downgradedAfterOneGroup = try runComputerUseInputMutation(
+                route: route, entryPolicyState: managedAfterOneGroupEntry, operations: operations,
+                expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+                pairCount: 3, at: root,
+                afterGroup: { group in if group == 1 { try removeManagedPolicy(at: root) } })
+            check("managed computer-use \(route.label) downgrade after one group completes its pair and reports unknown",
+                  downgradedAfterOneGroup.initialGateAllowed &&
+                    downgradedAfterOneGroup.refusedBeforeGroup == 2 &&
+                    downgradedAfterOneGroup.completedGroups == 1 &&
+                    downgradedAfterOneGroup.keyDownEvents == 1 &&
+                    downgradedAfterOneGroup.keyUpEvents == 1 &&
+                    downgradedAfterOneGroup.dispatchCount == 2 &&
+                    downgradedAfterOneGroup.tokenInvalidationCount == 1 &&
+                    downgradedAfterOneGroup.outcomeUnknownAfterPartialInput)
+
+            try AppAccessPolicyStore.save(routeAllowedPolicy, at: root)
+            let managedUnavailableEntry = AppAccessPolicyStore.load(at: root)
+            let unavailableAtGroup = try runComputerUseInputMutation(
+                route: route, entryPolicyState: managedUnavailableEntry, operations: operations,
+                expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+                pairCount: 2, at: root,
+                beforeGroup: { group in if group == 1 { try markPolicyUnavailable(at: root) } })
+            check("managed computer-use \(route.label) refuses unavailable policy before the next pair",
+                  unavailableAtGroup.refusedBeforeGroup == 1 &&
+                    unavailableAtGroup.completedGroups == 0 &&
+                    unavailableAtGroup.dispatchCount == 0)
+
+            try AppAccessPolicyStore.save(routeAllowedPolicy, at: root)
+            let managedRevocationEntry = AppAccessPolicyStore.load(at: root)
+            let routeRevokedPolicy = route.background ? revokedPolicy : revokedForegroundKeyPolicy
+            let revokedAfterOneGroup = try runComputerUseInputMutation(
+                route: route, entryPolicyState: managedRevocationEntry, operations: operations,
+                expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+                pairCount: 3, at: root,
+                afterGroup: { group in if group == 1 { try AppAccessPolicyStore.save(routeRevokedPolicy, at: root) } })
+            check("managed computer-use \(route.label) grant revocation blocks later groups with a complete prior pair",
+                  revokedAfterOneGroup.refusedBeforeGroup == 2 &&
+                    revokedAfterOneGroup.completedGroups == 1 &&
+                    revokedAfterOneGroup.keyDownEvents == 1 &&
+                    revokedAfterOneGroup.keyUpEvents == 1 &&
+                    revokedAfterOneGroup.dispatchCount == 2 &&
+                    revokedAfterOneGroup.outcomeUnknownAfterPartialInput)
+
+            try AppAccessPolicyStore.save(routeAllowedPolicy, at: root)
+            let managedObservationEntry = AppAccessPolicyStore.load(at: root)
+            let observationRevoked = try runComputerUseInputMutation(
+                route: route, entryPolicyState: managedObservationEntry, operations: operations,
+                expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+                pairCount: 2, at: root,
+                beforeGroup: { group in if group == 1 { try AppAccessPolicyStore.save(revokedObservationPolicy, at: root) } })
+            check("managed computer-use \(route.label) exact route refuses a revoked observation grant",
+                  observationRevoked.refusedBeforeGroup == 1 &&
+                    observationRevoked.completedGroups == 0 &&
+                    observationRevoked.dispatchCount == 0)
+
+            try removeManagedPolicy(at: root)
+            let legacyComputerUseEntry = AppAccessPolicyStore.load(at: root)
+            let legacyCompatibility = try runComputerUseInputMutation(
+                route: route, entryPolicyState: legacyComputerUseEntry, operations: operations,
+                expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+                pairCount: 2, at: root)
+            check("legacy computer-use \(route.label) policy behavior completes pairs and invalidates token once",
+                  legacyCompatibility.initialGateAllowed && legacyCompatibility.policyAllowsMutation &&
+                    legacyCompatibility.completedGroups == 2 &&
+                    legacyCompatibility.keyDownEvents == 2 && legacyCompatibility.keyUpEvents == 2 &&
+                    legacyCompatibility.dispatchCount == 4 &&
+                    legacyCompatibility.tokenInvalidationCount == 1)
+
+            try removeManagedPolicy(at: root)
+            let legacyToManagedEntry = AppAccessPolicyStore.load(at: root)
+            let legacyToManagedAllowed = try runComputerUseInputMutation(
+                route: route, entryPolicyState: legacyToManagedEntry, operations: operations,
+                expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+                pairCount: 2, at: root,
+                beforeGroup: { group in if group == 1 { try AppAccessPolicyStore.save(routeAllowedPolicy, at: root) } })
+            check("legacy computer-use \(route.label) entry continues only with the exact managed route grant and validated identity",
+                  legacyToManagedAllowed.policyAllowsMutation &&
+                    legacyToManagedAllowed.screenTargetIdentityMatches &&
+                    legacyToManagedAllowed.completedGroups == 2 &&
+                    legacyToManagedAllowed.dispatchCount == 4)
+
+            try removeManagedPolicy(at: root)
+            let legacyToManagedRevokedEntry = AppAccessPolicyStore.load(at: root)
+            let legacyToManagedRevoked = try runComputerUseInputMutation(
+                route: route, entryPolicyState: legacyToManagedRevokedEntry, operations: operations,
+                expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+                pairCount: 2, at: root,
+                beforeGroup: { group in if group == 1 { try AppAccessPolicyStore.save(routeRevokedPolicy, at: root) } })
+            check("legacy computer-use \(route.label) entry cannot inherit a revoked managed grant",
+                  legacyToManagedRevoked.refusedBeforeGroup == 1 &&
+                    legacyToManagedRevoked.completedGroups == 0 &&
+                    legacyToManagedRevoked.dispatchCount == 0)
+
+            let reusedProcessIdentity = AppAccessPolicyAXProcessIdentity(
+                pid: axRefIdentity.pid,
+                processStartSeconds: axRefIdentity.processStartSeconds + 1,
+                processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+                bundleIdentifier: axRefIdentity.bundleIdentifier)
+            try removeManagedPolicy(at: root)
+            let legacyToManagedMismatchEntry = AppAccessPolicyStore.load(at: root)
+            let legacyToManagedMismatch = try runComputerUseInputMutation(
+                route: route, entryPolicyState: legacyToManagedMismatchEntry, operations: operations,
+                expectedTargetIdentity: axRefIdentity, currentTargetIdentity: reusedProcessIdentity,
+                pairCount: 2, at: root,
+                beforeGroup: { group in if group == 1 { try AppAccessPolicyStore.save(routeAllowedPolicy, at: root) } })
+            check("legacy computer-use \(route.label) entry rejects a reused PID/process-start identity",
+                  !legacyToManagedMismatch.screenTargetIdentityMatches &&
+                    legacyToManagedMismatch.refusedBeforeGroup == 1 &&
+                    legacyToManagedMismatch.completedGroups == 0 &&
+                    legacyToManagedMismatch.dispatchCount == 0)
+
+            try removeManagedPolicy(at: root)
+            let legacyToManagedMissingIdentityEntry = AppAccessPolicyStore.load(at: root)
+            let legacyToManagedMissingIdentity = try runComputerUseInputMutation(
+                route: route, entryPolicyState: legacyToManagedMissingIdentityEntry, operations: operations,
+                expectedTargetIdentity: axRefIdentity, currentTargetIdentity: nil,
+                pairCount: 2, at: root,
+                beforeGroup: { group in if group == 1 { try AppAccessPolicyStore.save(routeAllowedPolicy, at: root) } })
+            check("legacy computer-use \(route.label) entry rejects a missing live target identity",
+                  legacyToManagedMissingIdentity.refusedBeforeGroup == 1 &&
+                    legacyToManagedMissingIdentity.completedGroups == 0 &&
+                    legacyToManagedMissingIdentity.dispatchCount == 0)
+
+            try removeManagedPolicy(at: root)
+            let unvalidatedSurfaceEntry = AppAccessPolicyStore.load(at: root)
+            let unvalidatedSurface = try runComputerUseInputMutation(
+                route: route, entryPolicyState: unvalidatedSurfaceEntry, operations: operations,
+                expectedTargetIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+                screenTargetValidated: false, pairCount: 2, at: root,
+                beforeGroup: { group in if group == 1 { try AppAccessPolicyStore.save(routeAllowedPolicy, at: root) } })
+            check("computer-use \(route.label) refuses a target whose screenshot PID/process/window validation did not succeed",
+                  !unvalidatedSurface.initialGateAllowed &&
+                    unvalidatedSurface.completedGroups == 0 &&
+                    unvalidatedSurface.dispatchCount == 0 &&
+                    unvalidatedSurface.tokenInvalidationCount == 0)
+        }
 
         guard let webAccessibilityRoute = AppAccessPolicyEnforcement.axObservationRoute(
             tool: "mac_prepare_web_accessibility"),
@@ -4258,6 +4471,108 @@ private enum AppAccessPolicyQueuedRevocationTests {
         return EventGroupRevocationResult(completedGroups: completedGroups,
                                          refusedBeforeGroup: nil,
                                          dispatchCount: dispatchCount)
+    }
+
+    private static func runComputerUseInputMutation(
+        route: ComputerUseInputRoute,
+        entryPolicyState: AppAccessPolicyStoreState,
+        operations: [AppAccessPolicyOperation],
+        expectedTargetIdentity: AppAccessPolicyAXProcessIdentity?,
+        currentTargetIdentity: AppAccessPolicyAXProcessIdentity?,
+        screenTargetValidated: Bool = true,
+        pairCount: Int,
+        at root: URL,
+        beforeInitialGate: () throws -> Void = {},
+        afterInitialGate: () throws -> Void = {},
+        beforeGroup: (Int) throws -> Void = { _ in },
+        afterGroup: (Int) throws -> Void = { _ in }
+    ) throws -> ComputerUseInputMutationResult {
+        guard pairCount > 0 else { throw TestFailure.noEventGroups }
+        let lock = SharedLock("app-access-computer-use-input-\(UUID().uuidString)")
+        let cancellation = Cancellation()
+        defer { lock.unlock() }
+        guard try lock.lock(timeout: 1, cancellation: cancellation) else {
+            throw TestFailure.couldNotAcquireCurrentOwnerLock
+        }
+
+        var policyReadCount = 0
+        var screenTargetIdentityMatches = false
+        var policyAllowsMutation = false
+        var completedGroups = 0
+        var tokenInvalidationCount = 0
+        var keyDownEvents = 0
+        var keyUpEvents = 0
+        var initialGateAllowed = false
+
+        func authorize() -> Bool {
+            let policyReadWhileHoldingLock = lock.isHeld
+            let currentState = AppAccessPolicyStore.load(at: root)
+            policyReadCount += 1
+            if let expectedTargetIdentity, let currentTargetIdentity {
+                screenTargetIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+                    expectedTargetIdentity, currentTargetIdentity)
+            } else {
+                screenTargetIdentityMatches = false
+            }
+            policyAllowsMutation = policyReadWhileHoldingLock &&
+                AppAccessPolicyEnforcement.allowsComputerUseInputAfterEntry(
+                    entryState: entryPolicyState,
+                    currentState: currentState,
+                    action: route.action,
+                    background: route.background,
+                    requiredOperations: operations,
+                    expectedTargetIdentity: expectedTargetIdentity,
+                    currentTargetIdentity: currentTargetIdentity,
+                    screenTargetValidated: screenTargetValidated)
+            return policyAllowsMutation
+        }
+
+        func result(refusedBeforeGroup: Int?) -> ComputerUseInputMutationResult {
+            ComputerUseInputMutationResult(
+                policyReadCount: policyReadCount,
+                initialGateAllowed: initialGateAllowed,
+                screenTargetIdentityMatches: screenTargetIdentityMatches,
+                policyAllowsMutation: policyAllowsMutation,
+                completedGroups: completedGroups,
+                refusedBeforeGroup: refusedBeforeGroup,
+                tokenInvalidationCount: tokenInvalidationCount,
+                keyDownEvents: keyDownEvents,
+                keyUpEvents: keyUpEvents)
+        }
+
+        try beforeInitialGate()
+        initialGateAllowed = authorize()
+        guard initialGateAllowed else { return result(refusedBeforeGroup: 0) }
+        try afterInitialGate()
+
+        if case .skyLightClick = route {
+            // Mirrors the pre-focus safety check, followed by one-use token invalidation before
+            // temporary focus setup. Pair checks below occur after that existing boundary.
+            guard authorize() else { return result(refusedBeforeGroup: 0) }
+            tokenInvalidationCount = 1
+        }
+
+        for groupIndex in 1...pairCount {
+            try beforeGroup(groupIndex)
+            guard authorize() else {
+                // The general route clears sessions in its validation catch. The SkyLight route
+                // already consumed this screenshot before focus setup.
+                switch route {
+                case .backgroundEventGroups, .foregroundEventGroups:
+                    tokenInvalidationCount = 1
+                case .skyLightClick:
+                    break
+                }
+                return result(refusedBeforeGroup: groupIndex)
+            }
+            if tokenInvalidationCount == 0 { tokenInvalidationCount = 1 }
+            // Each synthetic group is one indivisible down/up pair. No gate runs between them.
+            keyDownEvents += 1
+            keyUpEvents += 1
+            completedGroups += 1
+            try afterGroup(completedGroups)
+        }
+        return result(refusedBeforeGroup: nil)
     }
 
     private static func runAXActionMutation(entryState: AppAccessPolicyStoreState,
