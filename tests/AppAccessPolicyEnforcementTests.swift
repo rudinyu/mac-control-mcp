@@ -758,7 +758,8 @@ private enum AppAccessPolicyEnforcementTests {
         var browserDispatches = 0
         var allBrowserRoutesDispatched = true
         for route in browserRoutes {
-            let routeIdentity = (route == "mac_browser_action" || route == "mac_browser_navigate")
+            let routeIdentity = (route == "mac_browser_action" || route == "mac_browser_navigate" ||
+                                 route == "mac_browser_download")
                 ? liveChromeProcess : liveChrome
             let result = AppAccessPolicyEnforcement.dispatchBrowserRequestIfAllowed(
                 state: browserManaged, browserKind: "chrome", tool: route,
@@ -797,6 +798,16 @@ private enum AppAccessPolicyEnforcementTests {
                 })
             check("managed \(browserKind) navigation denies weak bundle-only identity before dispatch",
                   weakNavigation == nil && weakNavigationDispatches == 0)
+
+            var weakDownloadDispatches = 0
+            let weakDownload = AppAccessPolicyEnforcement.dispatchBrowserRequestIfAllowed(
+                state: browserManaged, browserKind: browserKind, tool: "mac_browser_download",
+                processIdentity: weakIdentity, dispatch: {
+                    weakDownloadDispatches += 1
+                    return "dispatched"
+                })
+            check("managed \(browserKind) download denies weak bundle-only identity before dispatch",
+                  weakDownload == nil && weakDownloadDispatches == 0)
 
             let revokedPolicy = AppAccessPolicyStoreState.managed(try AppAccessPolicyEditor.updating(
                 policy: browserPolicy, bundleIdentifier: bundleIdentifier,
@@ -1019,6 +1030,123 @@ private enum AppAccessPolicyEnforcementTests {
             check("managed \(browserKind) navigation with stable identity and background-only grant dispatches once",
                   allowedNavigation == "dispatched" && navigationDispatches == 1 &&
                     navigationRefreshOrder == ["identity", "policy"])
+
+            let downloadPolicy = try AppAccessPolicy(grantsByBundleIdentifier: [
+                bundleIdentifier: AppAccessPolicyGrants(
+                    observation: false, backgroundInput: true, foregroundInput: false)
+            ])
+            let downloadManaged = AppAccessPolicyStoreState.managed(downloadPolicy)
+            let revokedDownloadPolicy = AppAccessPolicyStoreState.managed(
+                try AppAccessPolicyEditor.updating(
+                    policy: downloadPolicy, bundleIdentifier: bundleIdentifier,
+                    operation: .backgroundInput, allowed: false))
+            check("managed \(browserKind) download entry grant needs only background input",
+                  AppAccessPolicyEnforcement.requiredBrowserOperations(tool: "mac_browser_download") == [.backgroundInput] &&
+                    AppAccessPolicyEnforcement.allowsBrowserRequest(
+                        state: downloadManaged, browserKind: browserKind,
+                        tool: "mac_browser_download", processIdentity: initialIdentity))
+
+            var downloadFinalPolicy: AppAccessPolicyStoreState = downloadManaged
+            var downloadRefreshOrder: [String] = []
+            var revokedDownloadDispatches = 0
+            let revokedDownload = AppAccessPolicyEnforcement.dispatchBrowserDownloadWithFreshPolicy(
+                browserKind: browserKind,
+                initiallyResolvedIdentity: initialIdentity,
+                resolveCurrentIdentity: {
+                    downloadRefreshOrder.append("identity")
+                    downloadFinalPolicy = revokedDownloadPolicy
+                    return initialIdentity
+                },
+                loadCurrentPolicy: {
+                    downloadRefreshOrder.append("policy")
+                    return downloadFinalPolicy
+                },
+                dispatch: {
+                    revokedDownloadDispatches += 1
+                    return "dispatched"
+                })
+            check("managed \(browserKind) download blocks background-input revoke after entry grant",
+                  revokedDownload == nil && revokedDownloadDispatches == 0 &&
+                    downloadRefreshOrder == ["identity", "policy"])
+
+            downloadFinalPolicy = .unavailable
+            downloadRefreshOrder.removeAll()
+            var unavailableDownloadDispatches = 0
+            let unavailableDownload = AppAccessPolicyEnforcement.dispatchBrowserDownloadWithFreshPolicy(
+                browserKind: browserKind,
+                initiallyResolvedIdentity: initialIdentity,
+                resolveCurrentIdentity: {
+                    downloadRefreshOrder.append("identity")
+                    return initialIdentity
+                },
+                loadCurrentPolicy: {
+                    downloadRefreshOrder.append("policy")
+                    return downloadFinalPolicy
+                },
+                dispatch: {
+                    unavailableDownloadDispatches += 1
+                    return "dispatched"
+                })
+            check("managed \(browserKind) download fails closed when refreshed policy is unavailable",
+                  unavailableDownload == nil && unavailableDownloadDispatches == 0 &&
+                    downloadRefreshOrder == ["identity", "policy"])
+
+            let changedDownloadIdentities: [BrowserProcessIdentityResolution?] = [
+                .missing, .ambiguous, .unavailable, nil,
+                .identified(bundleIdentifier: bundleIdentifier, isRunning: true),
+                .identifiedProcess(bundleIdentifier: otherBundleIdentifier, pid: processPID,
+                                   processStartSeconds: processStartSeconds,
+                                   processStartMicroseconds: processStartMicroseconds, isRunning: true),
+                .identifiedProcess(bundleIdentifier: bundleIdentifier, pid: processPID + 1,
+                                   processStartSeconds: processStartSeconds,
+                                   processStartMicroseconds: processStartMicroseconds, isRunning: true),
+                .identifiedProcess(bundleIdentifier: bundleIdentifier, pid: processPID,
+                                   processStartSeconds: processStartSeconds + 1,
+                                   processStartMicroseconds: processStartMicroseconds, isRunning: true),
+                .identifiedProcess(bundleIdentifier: bundleIdentifier, pid: processPID,
+                                   processStartSeconds: processStartSeconds,
+                                   processStartMicroseconds: processStartMicroseconds + 1, isRunning: true),
+                .identifiedProcess(bundleIdentifier: bundleIdentifier, pid: processPID,
+                                   processStartSeconds: processStartSeconds,
+                                   processStartMicroseconds: processStartMicroseconds, isRunning: false)
+            ]
+            var allChangedDownloadIdentitiesDenied = true
+            var changedDownloadDispatches = 0
+            for changedIdentity in changedDownloadIdentities {
+                let result = AppAccessPolicyEnforcement.dispatchBrowserDownloadWithFreshPolicy(
+                    browserKind: browserKind,
+                    initiallyResolvedIdentity: initialIdentity,
+                    resolveCurrentIdentity: { changedIdentity },
+                    loadCurrentPolicy: { downloadManaged },
+                    dispatch: {
+                        changedDownloadDispatches += 1
+                        return "dispatched"
+                    })
+                allChangedDownloadIdentitiesDenied = allChangedDownloadIdentitiesDenied && result == nil
+            }
+            check("managed \(browserKind) download denies missing, ambiguous, weak, or replaced identity",
+                  allChangedDownloadIdentitiesDenied && changedDownloadDispatches == 0)
+
+            var allowedDownloadDispatches = 0
+            var allowedDownloadRefreshOrder: [String] = []
+            let allowedDownload = AppAccessPolicyEnforcement.dispatchBrowserDownloadWithFreshPolicy(
+                browserKind: browserKind,
+                initiallyResolvedIdentity: initialIdentity,
+                resolveCurrentIdentity: {
+                    allowedDownloadRefreshOrder.append("identity")
+                    return initialIdentity
+                },
+                loadCurrentPolicy: {
+                    allowedDownloadRefreshOrder.append("policy")
+                    return downloadManaged
+                },
+                dispatch: {
+                    allowedDownloadDispatches += 1
+                    return "dispatched"
+                })
+            check("managed \(browserKind) download with stable identity and background-only grant dispatches once",
+                  allowedDownload == "dispatched" && allowedDownloadDispatches == 1 &&
+                    allowedDownloadRefreshOrder == ["identity", "policy"])
         }
 
         var excludedSafariIdentityResolutions = 0
@@ -1061,6 +1189,15 @@ private enum AppAccessPolicyEnforcementTests {
             })
         check("managed Safari navigation keeps its existing bundle-only gate",
               safariNavigation == "dispatched" && safariNavigationDispatches == 1)
+        check("managed Safari download remains eligible for its existing unsupported response policy check",
+              AppAccessPolicyEnforcement.allowsBrowserRequest(
+                state: browserManaged, browserKind: "safari", tool: "mac_browser_download",
+                processIdentity: .identified(bundleIdentifier: "com.apple.Safari", isRunning: true)))
+        check("managed download status remains observation-only and accepts its existing weak identity gate",
+              AppAccessPolicyEnforcement.requiredBrowserOperations(tool: "mac_browser_download_status") == [.observation] &&
+                AppAccessPolicyEnforcement.allowsBrowserRequest(
+                    state: browserManaged, browserKind: "chrome", tool: "mac_browser_download_status",
+                    processIdentity: liveChrome))
 
         let deniedBrowserIdentities: [BrowserProcessIdentityResolution?] = [
             .missing, .unavailable, .ambiguous,
