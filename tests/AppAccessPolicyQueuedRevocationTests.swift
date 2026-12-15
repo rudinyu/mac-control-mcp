@@ -67,6 +67,23 @@ private enum AppAccessPolicyQueuedRevocationTests {
         let dispatchCount: Int
     }
 
+    private struct VisualMouseClickMutationResult {
+        let policyReadWhileHoldingLock: Bool
+        let screenshotTokenMatches: Bool
+        let screenshotWindowIDMatches: Bool
+        let targetIdentityMatches: Bool
+        let screenshotWindowIdentityMatches: Bool
+        let policyAllowsMutation: Bool
+        let tokenConsumed: Bool
+        let mouseMoveEvents: Int
+        let leftMouseDownEvents: Int
+        let leftMouseUpEvents: Int
+
+        var dispatchCount: Int {
+            mouseMoveEvents + leftMouseDownEvents + leftMouseUpEvents
+        }
+    }
+
     static func main() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("mac-control-policy-queue-\(UUID().uuidString)", isDirectory: true)
@@ -600,6 +617,145 @@ private enum AppAccessPolicyQueuedRevocationTests {
                 allowedVisualKey.policyAllowsMutation && allowedVisualKey.tokenConsumed &&
                 allowedVisualKey.dispatchCount == 2)
 
+        guard let visualMouseOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+            tool: "mac_mouse", background: true, consumesScreenshotBaseline: true, action: "click") else {
+            throw TestFailure.missingNativeInputPolicyMapping
+        }
+        check("background screenshot-bound visual mouse click maps exactly to observation plus backgroundInput",
+              visualMouseOperations == [.observation, .backgroundInput])
+        let visualMouseScreenshotID = "synthetic-visual-mouse-shot"
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let visualMouseEntryState = AppAccessPolicyStore.load(at: root)
+        check("visual mouse click entry grants allow the exact synthetic target and screenshot window",
+              AppAccessPolicyEnforcement.allows(
+                visualMouseEntryState, bundleIdentifier: targetBundleID,
+                operations: visualMouseOperations) &&
+                AppAccessPolicyEnforcement.matchesAXProcessIdentity(axRefIdentity, axRefIdentity))
+
+        try AppAccessPolicyStore.save(revokedPolicy, at: root)
+        let revokedVisualMouse = try runVisualMouseClickMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID,
+            currentScreenshotID: visualMouseScreenshotID, at: root)
+        check("revoked visual mouse grant sends zero move/down/up events and preserves the token",
+              revokedVisualMouse.policyReadWhileHoldingLock &&
+                revokedVisualMouse.screenshotTokenMatches && revokedVisualMouse.targetIdentityMatches &&
+                revokedVisualMouse.screenshotWindowIdentityMatches &&
+                !revokedVisualMouse.policyAllowsMutation && !revokedVisualMouse.tokenConsumed &&
+                revokedVisualMouse.dispatchCount == 0 && revokedVisualMouse.mouseMoveEvents == 0 &&
+                revokedVisualMouse.leftMouseDownEvents == 0 && revokedVisualMouse.leftMouseUpEvents == 0)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let reusedVisualMousePID = AppAccessPolicyAXProcessIdentity(
+            pid: axRefIdentity.pid, processStartSeconds: axRefIdentity.processStartSeconds + 1,
+            processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+            bundleIdentifier: axRefIdentity.bundleIdentifier)
+        let staleVisualMouseWindow = try runVisualMouseClickMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: reusedVisualMousePID,
+            expectedScreenshotID: visualMouseScreenshotID,
+            currentScreenshotID: visualMouseScreenshotID, at: root)
+        check("visual mouse click with a reused-PID screenshot window sends zero events and preserves the token",
+              !staleVisualMouseWindow.screenshotWindowIdentityMatches &&
+                !staleVisualMouseWindow.tokenConsumed && staleVisualMouseWindow.dispatchCount == 0)
+
+        let changedVisualMousePID = AppAccessPolicyAXProcessIdentity(
+            pid: axRefIdentity.pid + 1, processStartSeconds: axRefIdentity.processStartSeconds,
+            processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+            bundleIdentifier: axRefIdentity.bundleIdentifier)
+        let mismatchedVisualMousePID = try runVisualMouseClickMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: changedVisualMousePID,
+            screenshotWindowIdentity: changedVisualMousePID,
+            expectedScreenshotID: visualMouseScreenshotID,
+            currentScreenshotID: visualMouseScreenshotID, at: root)
+        check("visual mouse click with a different target/window PID sends zero events and preserves the token",
+              !mismatchedVisualMousePID.targetIdentityMatches &&
+                !mismatchedVisualMousePID.screenshotWindowIdentityMatches &&
+                !mismatchedVisualMousePID.tokenConsumed && mismatchedVisualMousePID.dispatchCount == 0)
+
+        let wrongVisualMouseBundle = AppAccessPolicyAXProcessIdentity(
+            pid: axRefIdentity.pid, processStartSeconds: axRefIdentity.processStartSeconds,
+            processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+            bundleIdentifier: controlBundleID)
+        let mismatchedVisualMouseTarget = try runVisualMouseClickMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: wrongVisualMouseBundle,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID,
+            currentScreenshotID: visualMouseScreenshotID, at: root)
+        check("visual mouse click with a different target bundle sends zero events and preserves the token",
+              !mismatchedVisualMouseTarget.targetIdentityMatches &&
+                !mismatchedVisualMouseTarget.tokenConsumed && mismatchedVisualMouseTarget.dispatchCount == 0)
+
+        let mismatchedVisualMouseWindowBundle = try runVisualMouseClickMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: wrongVisualMouseBundle,
+            expectedScreenshotID: visualMouseScreenshotID,
+            currentScreenshotID: visualMouseScreenshotID, at: root)
+        check("visual mouse click with a different screenshot-window bundle sends zero events and preserves the token",
+              !mismatchedVisualMouseWindowBundle.screenshotWindowIdentityMatches &&
+                !mismatchedVisualMouseWindowBundle.tokenConsumed &&
+                mismatchedVisualMouseWindowBundle.dispatchCount == 0)
+
+        let mismatchedVisualMouseToken = try runVisualMouseClickMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID,
+            currentScreenshotID: "replacement-visual-mouse-shot", at: root)
+        check("visual mouse click with a replaced screenshot token sends zero events and preserves the token",
+              !mismatchedVisualMouseToken.screenshotTokenMatches &&
+                !mismatchedVisualMouseToken.tokenConsumed && mismatchedVisualMouseToken.dispatchCount == 0)
+
+        let mismatchedVisualMouseWindow = try runVisualMouseClickMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID,
+            currentScreenshotID: visualMouseScreenshotID,
+            expectedWindowID: 101, currentWindowID: 102, at: root)
+        check("visual mouse click with a changed window ID sends zero events and preserves the token",
+              !mismatchedVisualMouseWindow.screenshotWindowIDMatches &&
+                !mismatchedVisualMouseWindow.tokenConsumed && mismatchedVisualMouseWindow.dispatchCount == 0)
+
+        try markPolicyUnavailable(at: root)
+        let visualMousePolicyUnavailable: Bool
+        if case .unavailable = AppAccessPolicyStore.load(at: root) {
+            visualMousePolicyUnavailable = true
+        } else {
+            visualMousePolicyUnavailable = false
+        }
+        let unavailableVisualMouse = try runVisualMouseClickMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID,
+            currentScreenshotID: visualMouseScreenshotID, at: root)
+        check("unavailable visual mouse policy sends zero events and preserves the token",
+              visualMousePolicyUnavailable && !unavailableVisualMouse.policyAllowsMutation &&
+                !unavailableVisualMouse.tokenConsumed &&
+                unavailableVisualMouse.dispatchCount == 0)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let allowedVisualMouse = try runVisualMouseClickMutation(
+            bundleIdentifier: targetBundleID, operations: visualMouseOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            screenshotWindowIdentity: axRefIdentity,
+            expectedScreenshotID: visualMouseScreenshotID,
+            currentScreenshotID: visualMouseScreenshotID, at: root)
+        check("authorized visual mouse click consumes one token and dispatches move/down/up exactly once",
+              allowedVisualMouse.policyReadWhileHoldingLock &&
+                allowedVisualMouse.screenshotTokenMatches && allowedVisualMouse.screenshotWindowIDMatches &&
+                allowedVisualMouse.targetIdentityMatches && allowedVisualMouse.screenshotWindowIdentityMatches &&
+                allowedVisualMouse.policyAllowsMutation && allowedVisualMouse.tokenConsumed &&
+                allowedVisualMouse.mouseMoveEvents == 1 && allowedVisualMouse.leftMouseDownEvents == 1 &&
+                allowedVisualMouse.leftMouseUpEvents == 1 && allowedVisualMouse.dispatchCount == 3)
+
         let allowedControlResult = try runQueuedMutation(
             bundleIdentifier: controlBundleID, operations: mutationOperations, at: root,
             whileRequestQueued: {})
@@ -890,6 +1046,48 @@ private enum AppAccessPolicyQueuedRevocationTests {
                                        policyAllowsMutation: policyAllowsMutation,
                                        tokenConsumed: allowed,
                                        dispatchCount: allowed ? 2 : 0)
+    }
+
+    private static func runVisualMouseClickMutation(bundleIdentifier: String,
+                                                    operations: [AppAccessPolicyOperation],
+                                                    expectedIdentity: AppAccessPolicyAXProcessIdentity,
+                                                    currentTargetIdentity: AppAccessPolicyAXProcessIdentity,
+                                                    screenshotWindowIdentity: AppAccessPolicyAXProcessIdentity,
+                                                    expectedScreenshotID: String,
+                                                    currentScreenshotID: String,
+                                                    expectedWindowID: Int = 101,
+                                                    currentWindowID: Int = 101,
+                                                    at root: URL) throws -> VisualMouseClickMutationResult {
+        let lock = SharedLock("app-access-visual-mouse-click-\(UUID().uuidString)")
+        let cancellation = Cancellation()
+        defer { lock.unlock() }
+        guard try lock.lock(timeout: 1, cancellation: cancellation) else {
+            throw TestFailure.couldNotAcquireCurrentOwnerLock
+        }
+
+        let policyReadWhileHoldingLock = lock.isHeld
+        let currentPolicy = AppAccessPolicyStore.load(at: root)
+        let screenshotTokenMatches = expectedScreenshotID == currentScreenshotID
+        let screenshotWindowIDMatches = expectedWindowID == currentWindowID
+        let targetIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedIdentity, currentTargetIdentity)
+        let screenshotWindowIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedIdentity, screenshotWindowIdentity)
+        let policyAllowsMutation = AppAccessPolicyEnforcement.allows(
+            currentPolicy, bundleIdentifier: bundleIdentifier, operations: operations)
+        let allowed = policyReadWhileHoldingLock && screenshotTokenMatches && screenshotWindowIDMatches &&
+            targetIdentityMatches && screenshotWindowIdentityMatches && policyAllowsMutation
+        return VisualMouseClickMutationResult(
+            policyReadWhileHoldingLock: policyReadWhileHoldingLock,
+            screenshotTokenMatches: screenshotTokenMatches,
+            screenshotWindowIDMatches: screenshotWindowIDMatches,
+            targetIdentityMatches: targetIdentityMatches,
+            screenshotWindowIdentityMatches: screenshotWindowIdentityMatches,
+            policyAllowsMutation: policyAllowsMutation,
+            tokenConsumed: allowed,
+            mouseMoveEvents: allowed ? 1 : 0,
+            leftMouseDownEvents: allowed ? 1 : 0,
+            leftMouseUpEvents: allowed ? 1 : 0)
     }
 
     private static func markPolicyUnavailable(at root: URL) throws {
