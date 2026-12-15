@@ -10582,7 +10582,93 @@ private final class MacControlServer: MCPServer {
     // Chromium/Electron apps sometimes expose almost no AX nodes until these per-process flags are requested.
     // Keep this opt-in bounded and scoped to the explicitly named running app; any cannotComplete response
     // stops the sequence so a busy app is not queried repeatedly.
-    private func requestWebAccessibility(_ app: NSRunningApplication) -> WebAccessibilityRequest {
+    private func recheckWebAccessibilityPolicy(args: [String: Any],
+                                               target: ManagedAXPolicyTarget?,
+                                               tool: String,
+                                               expectedOperations: [AppAccessPolicyOperation],
+                                               checkCancellationBeforeReturn: Bool = false) throws {
+        guard let target else { return }
+
+        func deny() -> ToolFailure {
+            ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+        }
+
+        let policyBeforeIdentityCheck = AppAccessPolicyStore.load()
+        switch policyBeforeIdentityCheck {
+        case .legacy:
+            if checkCancellationBeforeReturn { try cancellation.check() }
+            return
+        case .unavailable:
+            throw deny()
+        case .managed:
+            break
+        }
+        guard let route = AppAccessPolicyEnforcement.axObservationRoute(tool: tool),
+              route.requiredOperations == expectedOperations,
+              let currentTarget = try requireAXObservationTarget(
+                args, route: route, state: policyBeforeIdentityCheck,
+                targetOverride: target.application),
+              AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+                target.identity, currentTarget.identity),
+              currentTarget.identity.bundleIdentifier == target.bundleIdentifier else {
+            throw deny()
+        }
+        try requireCurrentManagedAXPolicyTarget(currentTarget)
+
+        // Identity resolution can take time. Reload once more after it so a grant revoked during
+        // that check is visible at the setter/tree boundary.
+        let latestPolicy = AppAccessPolicyStore.load()
+        switch latestPolicy {
+        case .legacy:
+            if checkCancellationBeforeReturn { try cancellation.check() }
+            return
+        case .unavailable:
+            throw deny()
+        case .managed:
+            break
+        }
+        guard let latestRoute = AppAccessPolicyEnforcement.axObservationRoute(tool: tool),
+              latestRoute.requiredOperations == expectedOperations,
+              AppAccessPolicyEnforcement.allowsAXObservationRequest(
+                state: latestPolicy, route: latestRoute,
+                target: .identified(currentTarget.identity)) else {
+            throw deny()
+        }
+        if checkCancellationBeforeReturn { try cancellation.check() }
+        return
+    }
+
+    private func webAccessibilityFailure(_ error: Error,
+                                         request: WebAccessibilityRequest) -> Error {
+        let hasAcknowledgedSetter = ["AXManualAccessibility", "AXEnhancedUserInterface"].contains {
+            (request.report[$0] as? [String: Any])?["status"] as? String == "accepted"
+        }
+        if error is CancelledError {
+            guard hasAcknowledgedSetter else { return error }
+            var report = request.report
+            report["status"] = "cancelled"
+            var failure = ToolFailure(
+                "The request was cancelled after one or more Accessibility flag setters were acknowledged. Their final effect is not confirmed; no rollback or further setter was attempted.",
+                .outcomeUnknown, delivered: true)
+            failure.details["web_accessibility"] = report
+            return failure
+        }
+        let prior = error as? ToolFailure ??
+            ToolFailure("The requested operation could not be completed safely.", .outcomeUnknown)
+        var failure = prior
+        var report = request.report
+        if prior.kind == .permissionDenied {
+            report["status"] = "permission_denied"
+            // Preserve an AXRole already read before this later policy refusal. Reports that
+            // stopped before the role query already carry not_attempted and remain unchanged.
+        }
+        failure.details["web_accessibility"] = report
+        return failure
+    }
+
+    private func requestWebAccessibility(_ args: [String: Any],
+                                         _ app: NSRunningApplication,
+                                         policyTarget: ManagedAXPolicyTarget?) throws -> WebAccessibilityRequest {
         let attributes = ["AXManualAccessibility", "AXEnhancedUserInterface"]
         var flagReports: [String: [String: Any]] = Dictionary(uniqueKeysWithValues: attributes.map {
             ($0, ["status": "not_attempted", "readback": "unknown"])
@@ -10618,6 +10704,34 @@ private final class MacControlServer: MCPServer {
             stoppedBy = "read_error"
             readErrors = 1
         }
+        func stopForPolicy(_ attribute: String) {
+            flagReports[attribute] = ["status": "permission_denied", "readback": flagReports[attribute]?["readback"] ?? "unknown"]
+            status = "permission_denied"
+            stoppedBy = "policy_denied"
+        }
+        func stopForPolicyAfterAcknowledgement() {
+            status = "permission_denied"
+            stoppedBy = "policy_denied"
+        }
+        func cancellationFailureAfterAcknowledgement() -> ToolFailure? {
+            let acknowledged = attributes.contains {
+                flagReports[$0]?["status"] as? String == "accepted"
+            }
+            guard acknowledged else { return nil }
+            status = "cancelled"
+            roleReport = ["status": "not_attempted", "value": NSNull()]
+            let report: [String: Any] = [
+                "status": status,
+                "AXManualAccessibility": flagReports[attributes[0]]!,
+                "AXEnhancedUserInterface": flagReports[attributes[1]]!,
+                "AXRole": roleReport
+            ]
+            var failure = ToolFailure(
+                "The request was cancelled after one or more Accessibility flag setters were acknowledged. Their final effect is not confirmed; no rollback or further setter was attempted.",
+                .outcomeUnknown, delivered: true)
+            failure.details["web_accessibility"] = report
+            return failure
+        }
         func stopForTimeLimit(_ attribute: String) {
             if flagReports[attribute]?["status"] as? String == "not_attempted" {
                 flagReports[attribute] = ["status": "not_attempted", "readback": "unknown"]
@@ -10635,6 +10749,16 @@ private final class MacControlServer: MCPServer {
         for attribute in attributes {
             guard Date() < deadline else { stopForTimeLimit(attribute); break }
             guard currentRunMatches() else { stopForRunChange(attribute); break }
+            do {
+                try recheckWebAccessibilityPolicy(
+                    args: args, target: policyTarget, tool: "mac_ui_tree",
+                    expectedOperations: [.observation])
+            } catch let error as CancelledError {
+                throw error
+            } catch {
+                stopForPolicy(attribute)
+                break
+            }
             var currentValue: CFTypeRef?
             let readError = AXUIElementCopyAttributeValue(element, attribute as CFString, &currentValue)
             var readback = "unknown"
@@ -10667,12 +10791,38 @@ private final class MacControlServer: MCPServer {
             guard Date() < deadline else { stopForTimeLimit(attribute); break }
             guard currentRunMatches() else { stopForRunChange(attribute); break }
 
+            do {
+                try recheckWebAccessibilityPolicy(
+                    args: args, target: policyTarget,
+                    tool: "mac_prepare_web_accessibility",
+                    expectedOperations: [.observation, .backgroundInput],
+                    checkCancellationBeforeReturn: true)
+            } catch let error as CancelledError {
+                if let failure = cancellationFailureAfterAcknowledgement() {
+                    throw failure
+                }
+                throw error
+            } catch {
+                stopForPolicy(attribute)
+                break
+            }
+
             let setError = AXUIElementSetAttributeValue(element, attribute as CFString, kCFBooleanTrue)
             switch setError {
             case .success:
                 flagReports[attribute] = ["status": "accepted", "readback": "unknown"]
                 guard Date() < deadline else { stopForTimeLimit(attribute); break }
                 guard currentRunMatches() else { stopForRunChange(attribute, status: "accepted"); break }
+                do {
+                    try recheckWebAccessibilityPolicy(
+                        args: args, target: policyTarget, tool: "mac_ui_tree",
+                        expectedOperations: [.observation])
+                } catch let error as CancelledError {
+                    throw error
+                } catch {
+                    stopForPolicyAfterAcknowledgement()
+                    break
+                }
                 var readbackValue: CFTypeRef?
                 let readbackError = AXUIElementCopyAttributeValue(element, attribute as CFString, &readbackValue)
                 switch readbackError {
@@ -10712,6 +10862,18 @@ private final class MacControlServer: MCPServer {
                 flagReports[attribute] = ["status": "failed", "readback": readback]
             }
             if stoppedBy != nil { break }
+        }
+
+        if stoppedBy == nil {
+            do {
+                try recheckWebAccessibilityPolicy(
+                    args: args, target: policyTarget, tool: "mac_ui_tree",
+                    expectedOperations: [.observation])
+            } catch let error as CancelledError {
+                throw error
+            } catch {
+                stopForPolicyAfterAcknowledgement()
+            }
         }
 
         if stoppedBy == nil {
@@ -10807,8 +10969,26 @@ private final class MacControlServer: MCPServer {
         try requireUnlocked()
         try requireCurtainOff("web Accessibility setup")
         try requireCurrentManagedAXPolicyTarget(policyTarget)
-        let report = requestWebAccessibility(app)
-        return try uiTree(args, appOverride: app, webAccessibility: report)
+        let report = try requestWebAccessibility(args, app, policyTarget: policyTarget)
+        do {
+            try recheckWebAccessibilityPolicy(args: args, target: policyTarget,
+                                              tool: "mac_ui_tree",
+                                              expectedOperations: [.observation])
+        } catch {
+            throw webAccessibilityFailure(error, request: report)
+        }
+
+        // A failed background-input check can still leave observation authorized. In that case
+        // return the tree and the per-flag partial acknowledgement; uiTree performs its own gate.
+        var treeRequest = report
+        if report.stoppedBy == "policy_denied" {
+            treeRequest.stoppedBy = nil
+        }
+        do {
+            return try uiTree(args, appOverride: app, webAccessibility: treeRequest)
+        } catch {
+            throw webAccessibilityFailure(error, request: report)
+        }
     }
 
     private func menuResolve(_ args: [String: Any]) throws -> [String: Any] {
