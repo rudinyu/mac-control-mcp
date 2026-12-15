@@ -518,6 +518,43 @@ enum AppAccessPolicyEnforcement {
         }
     }
 
+    /// Rechecks a screenshot-bound computer-use input route against the policy that was active
+    /// when the request began. Managed requests never inherit the legacy allow path, while a
+    /// legacy request may enter managed mode only after its validated screenshot target still
+    /// resolves to the same process identity and the mapped route grants remain active.
+    static func allowsComputerUseInputAfterEntry(
+        entryState: AppAccessPolicyStoreState,
+        currentState: AppAccessPolicyStoreState,
+        action: String,
+        background: Bool,
+        requiredOperations: [AppAccessPolicyOperation],
+        expectedTargetIdentity: AppAccessPolicyAXProcessIdentity?,
+        currentTargetIdentity: AppAccessPolicyAXProcessIdentity?,
+        screenTargetValidated: Bool
+    ) -> Bool {
+        guard screenTargetValidated,
+              let operations = requiredComputerUseOperations(action: action, background: background),
+              operations == requiredOperations,
+              operations.contains(background ? .backgroundInput : .foregroundInput) else {
+            return false
+        }
+        if case .unavailable = entryState { return false }
+
+        switch currentState {
+        case .legacy:
+            if case .legacy = entryState { return true }
+            return false
+        case .unavailable:
+            return false
+        case .managed:
+            guard let expectedTargetIdentity, let currentTargetIdentity,
+                  matchesAXProcessIdentity(expectedTargetIdentity, currentTargetIdentity),
+                  let bundleIdentifier = expectedTargetIdentity.bundleIdentifier,
+                  AppAccessPolicy.isValidBundleIdentifier(bundleIdentifier) else { return false }
+            return allows(currentState, bundleIdentifier: bundleIdentifier, operations: operations)
+        }
+    }
+
     /// Returns the grants required by a native input route. Screenshot-bound background routes
     /// need both an observation grant and background input; AX/process-targeted background routes
     /// need only background input. Foreground routes need foreground input; screenshot-bound
