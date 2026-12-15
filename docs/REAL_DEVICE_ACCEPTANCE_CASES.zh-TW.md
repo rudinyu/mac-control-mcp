@@ -210,6 +210,15 @@
 - **停止／安全條件：**選點前後視窗、前景、尺寸或幾何變更即停止並重新觀察；不可拿 display 座標當 window 座標。
 - **證據欄位：**capture method／尺寸／coordinate-space、candidate count bucket、人工選定布林值、index／marker_bounds 對應布林值、badge click／drag refusal、receiver click count、stale-token rejection、foreground/pointer changed。
 
+### VIS-02：以 OCR 候選索引執行背景單擊
+
+- **狀態：READY（限合成 AppKit 視窗）；本次結果：NOT RUN。**對應 `mac_mouse.ocr_candidate_index`；實機操作仍保留到最後驗收階段。
+- **環境與前置條件：**使用專案的背景 AppKit fixture，建立帶有兩個可辨識文字候選的按鈕；按鈕接收端只記錄 click 次數和固定 marker，不記文字或座標。解鎖桌面，確認 Accessibility、Screen Recording 及必要 event-post 權限已由操作者預先授予；測試不修改權限，也不使用 LINE／WeChat 或真實對話。
+- **操作步驟：**先確認另一個已知 App 在前景，以 `background:true` 呼叫 `mac_screenshot_markup`，設定 `include_ocr_candidates:true`、`number_ocr_candidates:true` 和 `ocr:true`。核對畫面徽章與候選 index，選定落在按鈕原始 OCR bounds 中心的候選。用同一張截圖的 `screenshot_id` 呼叫 `mac_mouse`，一次以 `method=mouse`、另一次重新擷取後以 `method=auto` 測試；兩次均只傳 `ocr_candidate_index`，不傳 x/y。每個負向案例使用新截圖，分別測錯誤／過期 ID、未編號索引、0／小數／布林索引、座標欄位衝突、非 click action、`background:false`、`sky_click`；受保護中心點若合成視窗能穩定產生該條件則測試，否則記為 SKIP（離線 resolver fixture 已覆蓋）。
+- **通過／失敗判準：**`method=mouse` 的事件位置必須對應 OCR 原 bounds 中心而非徽章；`method=auto` 只要求成功點擊合成按鈕，並依實際路由記錄 AXPress 或滑鼠結果，不要求 AXPress 回報滑鼠座標。兩種 method 的 receiver click 計數各恰為 1，輸入後舊 ID 必須拒絕。負向案例均在 AX／滑鼠事件送達前拒絕，receiver 計數維持 0。記錄前景與實體游標是否改變；MacControl 不得主動啟用目標 App 或移動實體游標。若 fixture 自行切到前景，停止後續輸入並將該次標為 App 行為，不視為背景未切換證據。不得盲目重試 outcome unknown。
+- **停止／安全條件：**視窗程序／window ID／幾何、前景基線或截圖尺寸改變時立即停止並重新觀察；任何拒絕案例若 receiver 計數增加、游標移動或輸入結果不明，停止整組測試，不再嘗試相同動作。全程不使用顯示器座標、真實 App 或真實使用者內容。
+- **證據欄位：**OS／fixture／server 版本、capture method／尺寸、候選數量 bucket、index-to-bounds-center 布林值、`mouse`／`auto` 固定結果 enum、receiver click counts、拒絕案例 enum、舊 ID 拒絕布林值、foreground／pointer changed、cleanup 結果。不得保存截圖、OCR 文字、實際 index、bounds、screenshot ID、PID 或 window ID。
+
 ### REGION-01：合成區域文字／像素差異與有界等待
 
 - **狀態：BLOCKED（GUI fixture 曾在進入 wait 前因遮擋／尺寸無法證明而安全 SKIP）；本次結果：NOT RUN。**入口：[`tests/test_region_wait_gui.py`](../tests/test_region_wait_gui.py)。
