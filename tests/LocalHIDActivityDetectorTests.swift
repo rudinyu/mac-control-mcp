@@ -7,6 +7,7 @@ struct LocalHIDActivityDetectorTests {
     static func main() {
         staleStartupActivityDoesNotPause()
         newKeyboardActivityIsDetected()
+        flagsChangedAgeContributesToKeyboardActivity()
         newMouseActivityIsDetected()
         noActivityAndRepeatedPollingRemainQuiet()
         smallSamplingDriftDoesNotPause()
@@ -46,6 +47,27 @@ struct LocalHIDActivityDetectorTests {
                 sample: LocalHIDActivitySample(keyboardAge: 0.1, mouseAge: 3.5),
                 at: 20.5
             ) == .keyboardActivity
+        )
+    }
+
+    private static func flagsChangedAgeContributesToKeyboardActivity() {
+        var readEventKinds: [LocalHIDKeyboardEventKind] = []
+        let keyboardAge = LocalHIDActivitySample.minimumKeyboardAge { eventKind in
+            readEventKinds.append(eventKind)
+            return eventKind == .flagsChanged ? 0.05 : 3
+        }
+        check("keyboard sampling includes modifier-only flagsChanged events", readEventKinds.contains(.flagsChanged))
+        check("a recent flagsChanged age contributes to the keyboard sample", keyboardAge == 0.05)
+
+        var detector = LocalHIDActivityDetector()
+        check(
+            "modifier-only keyboard baseline is accepted",
+            detector.start(sample: LocalHIDActivitySample(keyboardAge: 3, mouseAge: 1), at: 22)
+        )
+        check(
+            "a flagsChanged-only age reset is detected as keyboard activity",
+            detector.observe(sample: LocalHIDActivitySample(keyboardAge: keyboardAge, mouseAge: 1.5), at: 22.5)
+                == .keyboardActivity
         )
     }
 
