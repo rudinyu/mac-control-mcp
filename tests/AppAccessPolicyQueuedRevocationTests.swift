@@ -74,6 +74,20 @@ private enum AppAccessPolicyQueuedRevocationTests {
         let eventCount: Int
     }
 
+    private struct ForegroundTypeTextMutationResult {
+        let policyReadWhileHoldingLock: Bool
+        let entryPolicyAllowsMutation: Bool
+        let preStagePolicyAllowsMutation: Bool
+        let targetIdentityMatches: Bool
+        let foregroundIdentityMatches: Bool
+        let dispatchPolicyAllowsMutation: Bool
+        let dispatchPolicyUnavailable: Bool
+        let clipboardStaged: Bool
+        let pasteEventCount: Int
+        let priorClipboardRestored: Bool
+        let newerClipboardPreserved: Bool
+    }
+
     private struct VisualKeyMutationResult {
         let policyReadWhileHoldingLock: Bool
         let screenshotTokenMatches: Bool
@@ -873,6 +887,110 @@ private enum AppAccessPolicyQueuedRevocationTests {
                     allowedForegroundMouse.policyAllowsMutation &&
                     allowedForegroundMouse.eventCount == expectedEventCount)
         }
+
+        guard let foregroundTypeTextOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+            tool: "mac_type_text", background: false, consumesScreenshotBaseline: false) else {
+            throw TestFailure.missingNativeInputPolicyMapping
+        }
+        check("foreground mac_type_text route maps to foregroundInput only",
+              foregroundTypeTextOperations == [.foregroundInput])
+
+        try AppAccessPolicyStore.save(foregroundKeyAllowedPolicy, at: root)
+        let revokedDuringForegroundTypeTextClipboardStage = try runForegroundTypeTextMutation(
+            bundleIdentifier: targetBundleID, operations: foregroundTypeTextOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentForegroundIdentity: axRefIdentity, at: root,
+            afterClipboardStaging: {
+                try AppAccessPolicyStore.save(revokedForegroundKeyPolicy, at: root)
+                return false
+            })
+        check("foreground type-text revoke during clipboard staging blocks paste and restores the temporary clipboard",
+              revokedDuringForegroundTypeTextClipboardStage.policyReadWhileHoldingLock &&
+                revokedDuringForegroundTypeTextClipboardStage.entryPolicyAllowsMutation &&
+                revokedDuringForegroundTypeTextClipboardStage.preStagePolicyAllowsMutation &&
+                revokedDuringForegroundTypeTextClipboardStage.targetIdentityMatches &&
+                revokedDuringForegroundTypeTextClipboardStage.foregroundIdentityMatches &&
+                !revokedDuringForegroundTypeTextClipboardStage.dispatchPolicyAllowsMutation &&
+                revokedDuringForegroundTypeTextClipboardStage.clipboardStaged &&
+                revokedDuringForegroundTypeTextClipboardStage.pasteEventCount == 0 &&
+                revokedDuringForegroundTypeTextClipboardStage.priorClipboardRestored &&
+                !revokedDuringForegroundTypeTextClipboardStage.newerClipboardPreserved)
+
+        try AppAccessPolicyStore.save(foregroundKeyAllowedPolicy, at: root)
+        let unavailableDuringForegroundTypeTextClipboardStage = try runForegroundTypeTextMutation(
+            bundleIdentifier: targetBundleID, operations: foregroundTypeTextOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentForegroundIdentity: axRefIdentity, at: root,
+            afterClipboardStaging: {
+                try markPolicyUnavailable(at: root)
+                return false
+            })
+        check("foreground type-text policy unavailable during staging blocks paste and restores the temporary clipboard",
+              unavailableDuringForegroundTypeTextClipboardStage.entryPolicyAllowsMutation &&
+                unavailableDuringForegroundTypeTextClipboardStage.preStagePolicyAllowsMutation &&
+                !unavailableDuringForegroundTypeTextClipboardStage.dispatchPolicyAllowsMutation &&
+                unavailableDuringForegroundTypeTextClipboardStage.dispatchPolicyUnavailable &&
+                unavailableDuringForegroundTypeTextClipboardStage.pasteEventCount == 0 &&
+                unavailableDuringForegroundTypeTextClipboardStage.priorClipboardRestored)
+
+        try AppAccessPolicyStore.save(foregroundKeyAllowedPolicy, at: root)
+        let changedDuringForegroundTypeTextClipboardStage = try runForegroundTypeTextMutation(
+            bundleIdentifier: targetBundleID, operations: foregroundTypeTextOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentForegroundIdentity: axRefIdentity, at: root,
+            afterClipboardStaging: {
+                try AppAccessPolicyStore.save(revokedForegroundKeyPolicy, at: root)
+                return true
+            })
+        check("foreground type-text preserves a newer clipboard change when staging-time revoke blocks paste",
+              changedDuringForegroundTypeTextClipboardStage.clipboardStaged &&
+                changedDuringForegroundTypeTextClipboardStage.pasteEventCount == 0 &&
+                !changedDuringForegroundTypeTextClipboardStage.priorClipboardRestored &&
+                changedDuringForegroundTypeTextClipboardStage.newerClipboardPreserved)
+
+        try AppAccessPolicyStore.save(foregroundKeyAllowedPolicy, at: root)
+        let reusedForegroundTypeTextPID = AppAccessPolicyAXProcessIdentity(
+            pid: axRefIdentity.pid, processStartSeconds: axRefIdentity.processStartSeconds + 1,
+            processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+            bundleIdentifier: axRefIdentity.bundleIdentifier)
+        let mismatchedForegroundTypeTextTarget = try runForegroundTypeTextMutation(
+            bundleIdentifier: targetBundleID, operations: foregroundTypeTextOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: reusedForegroundTypeTextPID,
+            currentForegroundIdentity: axRefIdentity, at: root)
+        check("foreground type-text target process-start mismatch refuses before clipboard staging and paste",
+              !mismatchedForegroundTypeTextTarget.targetIdentityMatches &&
+                !mismatchedForegroundTypeTextTarget.clipboardStaged &&
+                mismatchedForegroundTypeTextTarget.pasteEventCount == 0)
+
+        let otherForegroundTypeTextIdentity = AppAccessPolicyAXProcessIdentity(
+            pid: axRefIdentity.pid + 1, processStartSeconds: axRefIdentity.processStartSeconds,
+            processStartMicroseconds: axRefIdentity.processStartMicroseconds,
+            bundleIdentifier: controlBundleID)
+        let mismatchedForegroundTypeTextReceiver = try runForegroundTypeTextMutation(
+            bundleIdentifier: targetBundleID, operations: foregroundTypeTextOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentForegroundIdentity: otherForegroundTypeTextIdentity, at: root)
+        check("foreground type-text frontmost receiver mismatch refuses before clipboard staging and paste",
+              !mismatchedForegroundTypeTextReceiver.foregroundIdentityMatches &&
+                !mismatchedForegroundTypeTextReceiver.clipboardStaged &&
+                mismatchedForegroundTypeTextReceiver.pasteEventCount == 0)
+
+        try AppAccessPolicyStore.save(foregroundKeyAllowedPolicy, at: root)
+        let allowedForegroundTypeText = try runForegroundTypeTextMutation(
+            bundleIdentifier: targetBundleID, operations: foregroundTypeTextOperations,
+            expectedIdentity: axRefIdentity, currentTargetIdentity: axRefIdentity,
+            currentForegroundIdentity: axRefIdentity, at: root)
+        check("authorized foreground type-text stages once and dispatches one complete Command-V pair",
+              allowedForegroundTypeText.policyReadWhileHoldingLock &&
+                allowedForegroundTypeText.entryPolicyAllowsMutation &&
+                allowedForegroundTypeText.preStagePolicyAllowsMutation &&
+                allowedForegroundTypeText.targetIdentityMatches &&
+                allowedForegroundTypeText.foregroundIdentityMatches &&
+                allowedForegroundTypeText.dispatchPolicyAllowsMutation &&
+                allowedForegroundTypeText.clipboardStaged &&
+                allowedForegroundTypeText.pasteEventCount == 2 &&
+                allowedForegroundTypeText.priorClipboardRestored &&
+                !allowedForegroundTypeText.newerClipboardPreserved)
 
         guard let visualKeyOperations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
             tool: "mac_key", background: true, consumesScreenshotBaseline: true) else {
@@ -2627,6 +2745,77 @@ private enum AppAccessPolicyQueuedRevocationTests {
             foregroundIdentityMatches: foregroundIdentityMatches,
             policyAllowsMutation: policyAllowsMutation,
             eventCount: allowed ? (eventGroupCount ?? 0) : 0)
+    }
+
+    private static func runForegroundTypeTextMutation(
+        bundleIdentifier: String,
+        operations: [AppAccessPolicyOperation],
+        expectedIdentity: AppAccessPolicyAXProcessIdentity,
+        currentTargetIdentity: AppAccessPolicyAXProcessIdentity,
+        currentForegroundIdentity: AppAccessPolicyAXProcessIdentity,
+        at root: URL,
+        afterClipboardStaging: () throws -> Bool = { false }
+    ) throws -> ForegroundTypeTextMutationResult {
+        let lock = SharedLock("app-access-foreground-type-text-\(UUID().uuidString)")
+        let cancellation = Cancellation()
+        defer { lock.unlock() }
+        guard try lock.lock(timeout: 1, cancellation: cancellation) else {
+            throw TestFailure.couldNotAcquireCurrentOwnerLock
+        }
+
+        let policyReadWhileHoldingLock = lock.isHeld
+        let entryPolicy = AppAccessPolicyStore.load(at: root)
+        let entryPolicyAllowsMutation = AppAccessPolicyEnforcement.allows(
+            entryPolicy, bundleIdentifier: bundleIdentifier, operations: operations)
+        let targetIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedIdentity, currentTargetIdentity) && currentTargetIdentity.bundleIdentifier == bundleIdentifier
+        let foregroundIdentityMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+            expectedIdentity, currentForegroundIdentity)
+        let preStagePolicy = AppAccessPolicyStore.load(at: root)
+        let preStagePolicyAllowsMutation = AppAccessPolicyEnforcement.allows(
+            preStagePolicy, bundleIdentifier: bundleIdentifier, operations: operations)
+
+        let clipboardStaged = policyReadWhileHoldingLock && entryPolicyAllowsMutation &&
+            preStagePolicyAllowsMutation && targetIdentityMatches && foregroundIdentityMatches
+        var dispatchPolicyAllowsMutation = false
+        var dispatchPolicyUnavailable = false
+        var pasteEventCount = 0
+        var priorClipboardRestored = false
+        var newerClipboardPreserved = false
+
+        if clipboardStaged {
+            let temporaryChangeCount = 8
+            let externalClipboardChange = try afterClipboardStaging()
+            let currentChangeCount = temporaryChangeCount + (externalClipboardChange ? 1 : 0)
+            let dispatchPolicy = AppAccessPolicyStore.load(at: root)
+            if case .unavailable = dispatchPolicy { dispatchPolicyUnavailable = true }
+            dispatchPolicyAllowsMutation = AppAccessPolicyEnforcement.allows(
+                dispatchPolicy, bundleIdentifier: bundleIdentifier, operations: operations)
+            let authorized = targetIdentityMatches && foregroundIdentityMatches &&
+                dispatchPolicyAllowsMutation
+            pasteEventCount = authorized ? 2 : 0
+
+            // Mirrors typeText's change-count guard: restore the saved clipboard only while the
+            // temporary clipboard is still current; preserve any newer external clipboard write.
+            if currentChangeCount == temporaryChangeCount {
+                priorClipboardRestored = true
+            } else {
+                newerClipboardPreserved = true
+            }
+        }
+
+        return ForegroundTypeTextMutationResult(
+            policyReadWhileHoldingLock: policyReadWhileHoldingLock,
+            entryPolicyAllowsMutation: entryPolicyAllowsMutation,
+            preStagePolicyAllowsMutation: preStagePolicyAllowsMutation,
+            targetIdentityMatches: targetIdentityMatches,
+            foregroundIdentityMatches: foregroundIdentityMatches,
+            dispatchPolicyAllowsMutation: dispatchPolicyAllowsMutation,
+            dispatchPolicyUnavailable: dispatchPolicyUnavailable,
+            clipboardStaged: clipboardStaged,
+            pasteEventCount: pasteEventCount,
+            priorClipboardRestored: priorClipboardRestored,
+            newerClipboardPreserved: newerClipboardPreserved)
     }
 
     private static func runVisualKeyMutation(bundleIdentifier: String,

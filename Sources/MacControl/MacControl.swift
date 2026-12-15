@@ -8701,6 +8701,12 @@ private final class MacControlServer: MCPServer {
         let window = try inputWindow(args)
         let target = try nativeInputTarget(args, tool: "mac_type_text", background: false,
                                            consumesScreenshotBaseline: false, fallbackTarget: window?.app)
+        let expectedTargetIdentity: AppAccessPolicyAXProcessIdentity?
+        if case .legacy = AppAccessPolicyStore.load() {
+            expectedTargetIdentity = nil
+        } else {
+            expectedTargetIdentity = target.flatMap { appAccessPolicyIdentity($0)?.identity }
+        }
         try requireAccessibility()
         try requireUnlocked()
         if let target { try bringToFront(target) }
@@ -8728,6 +8734,8 @@ private final class MacControlServer: MCPServer {
               item.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")) else {
             throw ToolFailure("Could not prepare the text for the clipboard.", .internalError)
         }
+        _ = try recheckForegroundTypeTextPolicy(args, target: target,
+                                                expectedIdentity: expectedTargetIdentity)
         pasteboard.clearContents()
         guard pasteboard.writeObjects([item]) else {
             pasteboard.clearContents()
@@ -8747,9 +8755,10 @@ private final class MacControlServer: MCPServer {
             throw ToolFailure("Could not create a paste keyboard event.", .internalError)
         }
         let receiver = try confirmFocus(target, window: window?.element, keyboard: true)
-        let foregroundBefore = focusedApp()
         down.flags = .maskCommand
         up.flags = .maskCommand
+        let foregroundBefore = try recheckForegroundTypeTextPolicy(
+            args, target: target, expectedIdentity: expectedTargetIdentity) ?? focusedApp()
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
         usleep(pasteSettleMicroseconds)
@@ -8758,6 +8767,49 @@ private final class MacControlServer: MCPServer {
                 "background": false, "verified": false, "event_posted": true]
             .merging(foreground.fields) { $1 }
             .merging(["message": "Posted Command-V after placing \(value.count) characters on the clipboard for \(receiver.app). Core Graphics does not confirm that the app received or handled the paste; inspect the field before retrying."]) { $1 }
+    }
+
+    /// Rechecks the managed foreground text grant and exact receiver before clipboard staging or paste dispatch.
+    /// Legacy mode keeps the existing route and clipboard behavior.
+    private func recheckForegroundTypeTextPolicy(_ args: [String: Any],
+                                                 target: NSRunningApplication?,
+                                                 expectedIdentity: AppAccessPolicyAXProcessIdentity?) throws
+        -> NSRunningApplication? {
+        let policyState = AppAccessPolicyStore.load()
+        if case .legacy = policyState { return nil }
+
+        func deny() -> ToolFailure {
+            ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+        }
+
+        guard let expectedIdentity,
+              let target,
+              let operations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                tool: "mac_type_text", background: false, consumesScreenshotBaseline: false),
+              operations == [.foregroundInput],
+              let currentTarget = try nativeInputTarget(
+                args, tool: "mac_type_text", background: false, consumesScreenshotBaseline: false,
+                policyState: policyState, fallbackTarget: target),
+              currentTarget.processIdentifier == target.processIdentifier,
+              let currentTargetIdentity = appAccessPolicyIdentity(currentTarget)?.identity,
+              let dispatchedTargetIdentity = appAccessPolicyIdentity(target)?.identity,
+              let foreground = focusedApp(),
+              let foregroundIdentity = appAccessPolicyIdentity(foreground)?.identity,
+              currentTargetIdentity == expectedIdentity,
+              dispatchedTargetIdentity == expectedIdentity,
+              foregroundIdentity == expectedIdentity else {
+            throw deny()
+        }
+
+        let latestPolicy = AppAccessPolicyStore.load()
+        if case .legacy = latestPolicy { return foreground }
+        guard AppAccessPolicyEnforcement.allows(
+            latestPolicy, bundleIdentifier: expectedIdentity.bundleIdentifier,
+            operations: operations) else {
+            throw deny()
+        }
+        try cancellation.check()
+        return foreground
     }
 
     private func pasteFile(_ args: [String: Any]) throws -> [String: Any] {
