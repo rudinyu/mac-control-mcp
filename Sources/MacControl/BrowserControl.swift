@@ -1026,6 +1026,24 @@ final class BrowserControl {
                 return policyDenied(name, browser: browser, arguments: arguments)
             }
             dispatchedResult = refreshedResult
+        } else if (browser == "chrome" || browser == "firefox"), case .legacy = policyState {
+            guard let result = try AppAccessPolicyEnforcement.dispatchBrowserRequestAfterLegacyEntryWithFreshPolicy(
+                entryState: policyState,
+                browserKind: browser,
+                tool: name,
+                resolveCurrentIdentity: {
+                    currentBrowserProcessIdentity(browserKind: browser,
+                                                  includeProcessStartIdentity: true)
+                },
+                loadCurrentPolicy: { AppAccessPolicyStore.load() },
+                dispatch: {
+                    try cancellation.check()
+                    return try bridge.request(browser: browser, payload: payload,
+                                              cancellation: requestCancellation)
+                }) else {
+                return policyDenied(name, browser: browser, arguments: arguments)
+            }
+            dispatchedResult = result
         } else {
             guard let result = try AppAccessPolicyEnforcement.dispatchBrowserRequestIfAllowed(
                 state: policyState, browserKind: browser, tool: name,
