@@ -63,6 +63,23 @@ def _navigation_response(
     return {"isError": False, "structuredContent": evidence, "content": []}
 
 
+def _action_evidence(**overrides: Any) -> dict[str, Any]:
+    evidence: dict[str, Any] = {
+        "browser": "chrome",
+        "connected": True,
+        "user_action_required": False,
+        "busy": False,
+        "tab_id": 17,
+        "action": "click",
+        "delivered": False,
+        "outcome_unknown": False,
+        "verified": False,
+        "message": "SYNTHETIC_ACTION_RESPONSE_SECRET",
+    }
+    evidence.update(overrides)
+    return evidence
+
+
 class FakeClock:
     def __init__(self) -> None:
         self.now = 0.0
@@ -856,6 +873,110 @@ class BrowserWorkflowTests(unittest.TestCase):
         self.assertEqual(result["stop_reason"], "stale_ref")
         self.assertEqual(result["steps"][0]["state"], "stale_ref")
         self.assertEqual(len(fake.action_calls), 1)
+
+    def test_visual_fallback_signal_is_preserved_and_stops_without_another_call(self) -> None:
+        fake = FakeBrowserMCP()
+        fake.action_result = _action_evidence(
+            fallback="computer_use_visual",
+            message="PRIVATE_RESPONSE_MESSAGE_SENTINEL",
+            path="/private/PRIVATE_RESPONSE_PATH_SENTINEL",
+            file_name="PRIVATE_RESPONSE_FILENAME_SENTINEL",
+            bytes="PRIVATE_RESPONSE_BYTES_SENTINEL",
+        )
+        runner = self.make_runner(fake)
+        runner.register(BrowserWorkflow(
+            "visual_fallback", "chrome", 17,
+            (
+                WorkflowStep.act("upload", role="textbox", label="Search", action="click"),
+                WorkflowStep.act("must_not_run", role="textbox", label="Search", action="click"),
+            ),
+        ))
+
+        report = runner.run("visual_fallback").as_dict()
+
+        self.assertEqual(report["state"], "stopped")
+        self.assertEqual(report["stop_reason"], "visual_fallback_required")
+        self.assertEqual(report["steps"][0]["state"], "visual_fallback_required")
+        self.assertEqual(report["steps"][0]["fallback"], "computer_use_visual")
+        self.assertEqual(report["steps"][0]["delivered"], False)
+        self.assertEqual(report["steps"][0]["verified"], False)
+        self.assertEqual(report["steps"][1]["state"], "not_run")
+        self.assertEqual([name for name, _, _ in fake.calls], [
+            "mac_browser_snapshot", "mac_browser_action",
+        ])
+        self.assertEqual(fake.snapshot_count, 1)
+        self.assertEqual(len(fake.action_calls), 1)
+        serialized = json.dumps(report)
+        for secret in (
+            "PRIVATE_RESPONSE_MESSAGE_SENTINEL",
+            "PRIVATE_RESPONSE_PATH_SENTINEL",
+            "PRIVATE_RESPONSE_FILENAME_SENTINEL",
+            "PRIVATE_RESPONSE_BYTES_SENTINEL",
+        ):
+            self.assertNotIn(secret, serialized)
+
+    def test_action_without_fallback_remains_not_delivered(self) -> None:
+        fake = FakeBrowserMCP()
+        fake.action_result = _action_evidence(message="Action was not delivered.")
+        runner = self.make_runner(fake)
+        runner.register(BrowserWorkflow(
+            "ordinary_not_delivered", "chrome", 17,
+            (
+                WorkflowStep.act("first", role="textbox", label="Search", action="click"),
+                WorkflowStep.act("must_not_run", role="textbox", label="Search", action="click"),
+            ),
+        ))
+
+        report = runner.run("ordinary_not_delivered").as_dict()
+
+        self.assertEqual(report["stop_reason"], "not_delivered")
+        self.assertEqual(report["steps"][0]["state"], "not_delivered")
+        self.assertNotIn("fallback", report["steps"][0])
+        self.assertEqual(report["steps"][1]["state"], "not_run")
+        self.assertEqual([name for name, _, _ in fake.calls], [
+            "mac_browser_snapshot", "mac_browser_action",
+        ])
+
+    def test_invalid_or_inconsistent_fallback_evidence_fails_closed(self) -> None:
+        for scenario in ("invalid_enum", "delivered_true", "unknown_true", "verified_true", "non_click"):
+            with self.subTest(scenario=scenario):
+                changes: dict[str, Any] = {"fallback": "computer_use_visual"}
+                step_action = "fill_text" if scenario == "non_click" else "click"
+                if scenario == "invalid_enum":
+                    changes["fallback"] = "unsupported_fallback"
+                elif scenario == "delivered_true":
+                    changes["delivered"] = True
+                elif scenario == "unknown_true":
+                    changes["outcome_unknown"] = True
+                elif scenario == "verified_true":
+                    changes["verified"] = True
+                else:
+                    changes["action"] = step_action
+                fake = FakeBrowserMCP()
+                fake.action_result = _action_evidence(**changes)
+                runner = self.make_runner(fake)
+                runner.register(BrowserWorkflow(
+                    f"invalid_fallback_{scenario}", "chrome", 17,
+                    (
+                        WorkflowStep.act(
+                            "first", role="textbox", label="Search", action=step_action,
+                            text="NONCLICK_TEST_INPUT_SENTINEL" if scenario == "non_click" else None,
+                        ),
+                        WorkflowStep.act("must_not_run", role="textbox", label="Search", action="click"),
+                    ),
+                ))
+
+                report = runner.run(f"invalid_fallback_{scenario}").as_dict()
+
+                self.assertEqual(report["stop_reason"], "outcome_unknown")
+                self.assertEqual(report["steps"][0]["state"], "outcome_unknown")
+                self.assertIsNone(report["steps"][0]["delivered"])
+                self.assertNotIn("fallback", report["steps"][0])
+                self.assertEqual(report["steps"][1]["state"], "not_run")
+                self.assertEqual([name for name, _, _ in fake.calls], [
+                    "mac_browser_snapshot", "mac_browser_action",
+                ])
+                self.assertNotIn("NONCLICK_TEST_INPUT_SENTINEL", json.dumps(report))
 
     def test_invalid_definition_is_rejected_before_any_transport_call(self) -> None:
         fake = FakeBrowserMCP()
@@ -3227,6 +3348,110 @@ class AsyncBrowserWorkflowTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("ASYNC_ACTION_TIMEOUT_SECRET", timeline.to_json())
                 self.assertNotIn("ASYNC_ACTION_ERROR_SECRET", timeline.to_json())
                 self.assertNotIn("ASYNC_UNKNOWN_ACTION_SECRET", timeline.to_json())
+
+    async def test_async_visual_fallback_signal_is_preserved_and_stops_without_another_call(self) -> None:
+        fake = FakeBrowserMCP()
+        fake.action_result = _action_evidence(
+            fallback="computer_use_visual",
+            message="ASYNC_PRIVATE_RESPONSE_MESSAGE_SENTINEL",
+            path="/private/ASYNC_PRIVATE_RESPONSE_PATH_SENTINEL",
+            file_name="ASYNC_PRIVATE_RESPONSE_FILENAME_SENTINEL",
+            bytes="ASYNC_PRIVATE_RESPONSE_BYTES_SENTINEL",
+        )
+        runner, transport, _ = self.make_runner(fake)
+        runner.register(BrowserWorkflow(
+            "async_visual_fallback", "chrome", 17,
+            (
+                WorkflowStep.act("upload", role="textbox", label="Search", action="click"),
+                WorkflowStep.act("must_not_run", role="textbox", label="Search", action="click"),
+            ),
+        ))
+
+        report = (await runner.run("async_visual_fallback")).as_dict()
+
+        self.assertEqual(report["state"], "stopped")
+        self.assertEqual(report["stop_reason"], "visual_fallback_required")
+        self.assertEqual(report["steps"][0]["state"], "visual_fallback_required")
+        self.assertEqual(report["steps"][0]["fallback"], "computer_use_visual")
+        self.assertEqual(report["steps"][0]["delivered"], False)
+        self.assertEqual(report["steps"][0]["verified"], False)
+        self.assertEqual(report["steps"][1]["state"], "not_run")
+        self.assertEqual([name for name, _, _ in transport.calls], [
+            "mac_browser_snapshot", "mac_browser_action",
+        ])
+        self.assertEqual(fake.snapshot_count, 1)
+        self.assertEqual(len(fake.action_calls), 1)
+        serialized = json.dumps(report)
+        for secret in (
+            "ASYNC_PRIVATE_RESPONSE_MESSAGE_SENTINEL",
+            "ASYNC_PRIVATE_RESPONSE_PATH_SENTINEL",
+            "ASYNC_PRIVATE_RESPONSE_FILENAME_SENTINEL",
+            "ASYNC_PRIVATE_RESPONSE_BYTES_SENTINEL",
+        ):
+            self.assertNotIn(secret, serialized)
+
+    async def test_async_action_without_fallback_remains_not_delivered(self) -> None:
+        fake = FakeBrowserMCP()
+        fake.action_result = _action_evidence(message="Action was not delivered.")
+        runner, transport, _ = self.make_runner(fake)
+        runner.register(BrowserWorkflow(
+            "async_ordinary_not_delivered", "chrome", 17,
+            (
+                WorkflowStep.act("first", role="textbox", label="Search", action="click"),
+                WorkflowStep.act("must_not_run", role="textbox", label="Search", action="click"),
+            ),
+        ))
+
+        report = (await runner.run("async_ordinary_not_delivered")).as_dict()
+
+        self.assertEqual(report["stop_reason"], "not_delivered")
+        self.assertEqual(report["steps"][0]["state"], "not_delivered")
+        self.assertNotIn("fallback", report["steps"][0])
+        self.assertEqual(report["steps"][1]["state"], "not_run")
+        self.assertEqual([name for name, _, _ in transport.calls], [
+            "mac_browser_snapshot", "mac_browser_action",
+        ])
+
+    async def test_async_invalid_or_inconsistent_fallback_evidence_fails_closed(self) -> None:
+        for scenario in ("invalid_enum", "delivered_true", "unknown_true", "verified_true", "non_click"):
+            with self.subTest(scenario=scenario):
+                changes: dict[str, Any] = {"fallback": "computer_use_visual"}
+                step_action = "fill_text" if scenario == "non_click" else "click"
+                if scenario == "invalid_enum":
+                    changes["fallback"] = "unsupported_fallback"
+                elif scenario == "delivered_true":
+                    changes["delivered"] = True
+                elif scenario == "unknown_true":
+                    changes["outcome_unknown"] = True
+                elif scenario == "verified_true":
+                    changes["verified"] = True
+                else:
+                    changes["action"] = step_action
+                fake = FakeBrowserMCP()
+                fake.action_result = _action_evidence(**changes)
+                runner, transport, _ = self.make_runner(fake)
+                runner.register(BrowserWorkflow(
+                    f"async_invalid_fallback_{scenario}", "chrome", 17,
+                    (
+                        WorkflowStep.act(
+                            "first", role="textbox", label="Search", action=step_action,
+                            text="ASYNC_NONCLICK_TEST_INPUT_SENTINEL" if scenario == "non_click" else None,
+                        ),
+                        WorkflowStep.act("must_not_run", role="textbox", label="Search", action="click"),
+                    ),
+                ))
+
+                report = (await runner.run(f"async_invalid_fallback_{scenario}")).as_dict()
+
+                self.assertEqual(report["stop_reason"], "outcome_unknown")
+                self.assertEqual(report["steps"][0]["state"], "outcome_unknown")
+                self.assertIsNone(report["steps"][0]["delivered"])
+                self.assertNotIn("fallback", report["steps"][0])
+                self.assertEqual(report["steps"][1]["state"], "not_run")
+                self.assertEqual([name for name, _, _ in transport.calls], [
+                    "mac_browser_snapshot", "mac_browser_action",
+                ])
+                self.assertNotIn("ASYNC_NONCLICK_TEST_INPUT_SENTINEL", json.dumps(report))
 
     async def test_task_cancellation_is_reraised_recorded_and_stops_dispatch(self) -> None:
         fake = FakeBrowserMCP()

@@ -54,6 +54,7 @@ _VISIBLE_CONTENT_TYPES = {"heading", "paragraph", "list_item", "table_cell"}
 _WORKFLOW_JSON_SCHEMA = "maccontrol.browser-workflow"
 _WORKFLOW_JSON_VERSION = 1
 _MAX_WORKFLOW_JSON_BYTES = 65_536
+_VISUAL_FALLBACK = "computer_use_visual"
 
 
 class ToolsCallTransport(Protocol):
@@ -238,6 +239,7 @@ class StepEvidence:
     observed: bool | None = None
     observation_count: int | None = None
     snapshot_diff: dict[str, list[dict[str, Any]]] | None = None
+    fallback: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {"step_id": self.step_id, "state": self.state}
@@ -249,6 +251,8 @@ class StepEvidence:
             result["delivered"] = None
         if self.verified is not None:
             result["verified"] = self.verified
+        if type(self.fallback) is str and self.fallback == _VISUAL_FALLBACK:
+            result["fallback"] = self.fallback
         if self.observed is not None:
             result["observed"] = self.observed
         if self.observation_count is not None:
@@ -719,7 +723,7 @@ class BrowserWorkflowRunner:
                     record.verified = None
                     stop_reason = "outcome_unknown"
                     break
-                delivered, verified, outcome_unknown, stale = parsed
+                delivered, verified, outcome_unknown, stale, fallback = parsed
                 record.delivered = delivered
                 record.verified = verified
                 if outcome_unknown or delivered is None:
@@ -727,7 +731,11 @@ class BrowserWorkflowRunner:
                     stop_reason = "outcome_unknown"
                     break
                 if not delivered:
-                    record.state = "stale_ref" if stale else "not_delivered"
+                    if fallback == _VISUAL_FALLBACK:
+                        record.fallback = fallback
+                        record.state = "visual_fallback_required"
+                    else:
+                        record.state = "stale_ref" if stale else "not_delivered"
                     stop_reason = record.state
                     break
                 if verified:
@@ -1052,7 +1060,7 @@ class BrowserWorkflowRunner:
     @staticmethod
     def _parse_action(
         response: Mapping[str, Any], workflow: BrowserWorkflow, step: WorkflowStep
-    ) -> tuple[bool | None, bool, bool, bool] | None:
+    ) -> tuple[bool | None, bool, bool, bool, str | None] | None:
         if response.get("isError") is True:
             return None
         evidence = response.get("structuredContent")
@@ -1075,11 +1083,20 @@ class BrowserWorkflowRunner:
         outcome_unknown_raw = evidence.get("outcome_unknown")
         if type(outcome_unknown_raw) is not bool:
             return None
+        fallback: str | None = None
+        if "fallback" in evidence:
+            fallback_raw = evidence["fallback"]
+            if (type(fallback_raw) is not str or fallback_raw != _VISUAL_FALLBACK or
+                    step.action != "click"):
+                return None
+            if delivered is not False or outcome_unknown_raw is not False or verified_raw is not False:
+                return None
+            fallback = fallback_raw
         message = evidence.get("message")
         stale = isinstance(message, str) and any(
             marker in message.lower() for marker in ("stale", "snapshot ref", "snapshot reference", "changed")
         )
-        return delivered, verified_raw, outcome_unknown_raw, stale
+        return delivered, verified_raw, outcome_unknown_raw, stale, fallback
 
     @staticmethod
     def _matching_items(items: Sequence[Any], locator: Locator | None) -> list[Mapping[str, Any]]:
@@ -1868,7 +1885,7 @@ class AsyncBrowserWorkflowRunner(BrowserWorkflowRunner):
                     record.verified = None
                     stop_reason = "outcome_unknown"
                     break
-                delivered, verified, outcome_unknown, stale = parsed
+                delivered, verified, outcome_unknown, stale, fallback = parsed
                 record.delivered = delivered
                 record.verified = verified
                 if outcome_unknown or delivered is None:
@@ -1876,7 +1893,11 @@ class AsyncBrowserWorkflowRunner(BrowserWorkflowRunner):
                     stop_reason = "outcome_unknown"
                     break
                 if not delivered:
-                    record.state = "stale_ref" if stale else "not_delivered"
+                    if fallback == _VISUAL_FALLBACK:
+                        record.fallback = fallback
+                        record.state = "visual_fallback_required"
+                    else:
+                        record.state = "stale_ref" if stale else "not_delivered"
                     stop_reason = record.state
                     break
                 if verified:

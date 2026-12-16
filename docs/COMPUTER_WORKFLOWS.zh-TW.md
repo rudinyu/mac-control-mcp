@@ -138,7 +138,9 @@ restored_definition = BrowserWorkflow.from_json(definition_json, tab_id=current_
 
 ## 停止與輸出
 
-runner 回傳每個 step 的最後狀態，以及 `last_confirmed_step_id`。頂層 `state: "completed"` 只表示定義中的步驟都已執行完；若最後一步是 mutation，step 仍可能是 `dispatched_unverified`，且不會更新 `last_confirmed_step_id`。這不代表頁面效果已確認。結果只保留流程／step 識別字、狀態、命中數、可用時的 `delivered`／`verified` 布林值和 `observed`，以及 snapshot-change wait 的 `observation_count`；不包含 locator label、填入值、頁面文字、網址或原始錯誤訊息。`dispatched_unverified` 表示工具確認已送出，但沒有確認頁面效果。
+runner 回傳每個 step 的最後狀態，以及 `last_confirmed_step_id`。頂層 `state: "completed"` 只表示定義中的步驟都已執行完；若最後一步是 mutation，step 仍可能是 `dispatched_unverified`，且不會更新 `last_confirmed_step_id`。這不代表頁面效果已確認。結果只保留流程／step 識別字、狀態、命中數、可用時的 `delivered`／`verified` 布林值和 `observed`，以及 snapshot-change wait 的 `observation_count`；檔案輸入點交接時另可含固定 enum `fallback: "computer_use_visual"`。不包含 locator label、填入值、頁面文字、網址或原始錯誤訊息。`dispatched_unverified` 表示工具確認已送出，但沒有確認頁面效果。
+
+若 `mac_browser_action` 的 `click` 回應同時明確表示 `delivered:false`、`outcome_unknown:false`、`verified:false`，並帶固定 `fallback: "computer_use_visual"`，該 step 會以 `state: "visual_fallback_required"` 停止，結果的 `stop_reason` 也會是 `visual_fallback_required`。這只表示工具在 DOM 派送前拒絕點擊 `input[type=file]` 並提供視覺交接；runner 不會自動重試 click、再取 snapshot、開啟選檔器或送出任何檔案。呼叫端可檢查此固定訊號，再自行判斷是否另開一段 `mac_computer_use` 新截圖流程；每個新畫面只授權一次動作，動作後須檢查回傳畫面。無效或互相矛盾的 fallback 證據會停止為 `outcome_unknown`，不會回報交接 enum。交接不代表已選檔、上傳或驗證接收端。
 
 取消、逾時、bridge／owner 不可用、snapshot 無效、ref 過期、零命中或多重命中都會停止流程。`run(..., cancelled=...)` 接受呼叫端的取消檢查函式，runner 在工具呼叫前後與 polling 間隔檢查；同步 transport 本身必須遵守收到的 `timeout`。async transport 也必須自行遵守每次收到的 `timeout`，配合 task cancellation 並傳出 `CancelledError`；runner 無法強制終止忽略期限或取消的 transport。async runner 也接受相同的取消檢查函式；若呼叫端取消正在等待的 task，runner 會記錄 in-flight transport 的中斷並原樣傳出 `CancelledError`，不會派送下一步。動作或導覽呼叫開始後若 transport timeout、回覆格式錯誤、`delivered:null` 或 `outcome_unknown:true`，該 step 標為 `outcome_unknown`；runner 絕不重送。先用新的 snapshot 檢查頁面，再由 caller 決定後續步驟。取消若發生於 mutation dispatch 後，MCP server 也可能抑制結果；此時 caller 應先重新觀察，不能盲目重試。
 
