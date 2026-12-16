@@ -53,7 +53,7 @@
 - **停止／安全條件：**搜尋欄不是空白、出現多個同名欄位、讀回不完整或前景改變時停止且不清理使用者資料。
 - **證據欄位：**OS/App 版本、role/label gate 布林值、write/readback/cleanup 狀態、輸入及送出計數、foreground/pointer changed。
 
-  **本次實際結果：**WeChat 的 AX tree 沒有可確認的 `Search` 欄位，`mac_window list` 回報零視窗；背景遮蔽截圖請求未產生影像。曾對搜尋相關選單項目呼叫一次 AX `press`，回報 delivered 但未驗證；後續 AX tree 仍沒有搜尋欄。沒有使用滑鼠、鍵盤或文字輸入，也沒有開啟聊天室或傳送訊息。因無法確認搜尋欄及畫面位置，依安全條件停止，不能據此判定 WeChat 本身不支援背景操作。
+  **本次實際結果：**WeChat 的 AX tree 沒有可確認的 `Search` 欄位，`mac_window list` 回報零視窗；背景遮蔽與原始截圖呼叫都未產生影像。目前連線的 Codex MCP 工具清單沒有 `mac_computer_use`，因此較新的視覺路徑無法呼叫。曾對搜尋相關選單項目呼叫一次 AX `press`，回報 delivered 但未驗證；後續 AX tree 仍沒有搜尋欄。沒有使用滑鼠、鍵盤或文字輸入，也沒有開啟聊天室或傳送訊息。因無法確認搜尋欄及畫面位置，依安全條件停止，不能據此判定 WeChat 本身不支援背景操作。
 
 ### CHAT-VIS-01：WeChat 畫面 OCR 診斷，只觀察不輸入
 
