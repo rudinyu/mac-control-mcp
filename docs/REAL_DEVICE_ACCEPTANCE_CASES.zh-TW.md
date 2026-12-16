@@ -291,8 +291,9 @@
 
 ### DIALOG-01：開啟／儲存 panel 綁定與檔名驗證
 
-- **狀態：KNOWN ISSUE（完整綁定 file-dialog 流程尚未交付；驗收程序已具體化）；本次結果：NOT RUN。**現有 `mac_dialog_inspect` 僅做唯讀 owner-sheet 偵測，不分辨 Open／Save、不核對目標項目，也不執行面板操作。沒有實作前只能記 `N/A: not_implemented`，不可把下列程序的準備完成寫成通過。
-- **已知阻擋：**尚無合成 receiver 能以可重跑方式證明原生 Open／Save panel 的 owner、面板類型、選取目標、接收結果、取消零寫入及同名檔不覆寫。證據缺口補齊前維持 unsupported。
+- **狀態：KNOWN ISSUE（完整綁定 file-dialog 流程尚未交付；本機 test-only receiver contract harness 已加入）；本次本機 contract 結果：PASS；原生 panel／GUI／實機結果：NOT RUN。**現有 `mac_dialog_inspect` 僅做唯讀 owner-sheet 偵測，不分辨 Open／Save、不核對 panel selection，也不執行面板操作。下列原生 panel 流程仍未實作，只能記 `N/A: not_implemented`，不可把 contract harness 或驗收程序準備完成寫成原生 dialog 通過。
+- **已知阻擋：**新的 CI receiver harness 只驗證已注入的 exact fixture URL、取消零寫入及對既有 sentinel 的 exclusive-create refusal；它不建立原生 panel，也不能證明 panel owner、Open／Save 類型、OS file selection、派送或 receiver effect。原生證據缺口補齊前仍維持 unsupported。
+- **本機 contract harness：**`tests/DialogFileReceiverIntegration.swift` 在每次執行時建立由本程序擁有、權限為 0700 且有唯一 identity marker 的 UUID 暫存根目錄；只在該目錄建立 target／decoy／sentinel。Receiver 僅接受唯一且精確等於 target 的 URL；拒絕 decoy／多選；cancel 前後比較完整目錄內容且確認 write count 為零；對 sentinel 使用 `O_EXCL | O_NOFOLLOW`，確認拒絕後 bytes、目錄 manifest 與 write count 不變。清理前重新核對 root identity、權限、marker、預期檔案清單與檔案 inode；任何差異就拒絕遞迴清理。此測試由預設 `scripts/ci.sh` 執行，不啟動 AppKit／GUI、MCP server、Open／Save panel、第三方 App 或 TCC 流程。
 - **環境與前置條件：**使用本次新建、唯一且可清理的測試根目錄，以及專案自有的合成 receiver App；只建立內容為固定測試 bytes 的合成輸入檔與輸出 sentinel，不使用最近項目或使用者文件。MacControl server、receiver 和 GUI fixture 必須位於同一個已解鎖登入 desktop；依序確認 server 的 display、Screen Recording、Accessibility 與 Screen Curtain 狀態，以及 fixture 所需的 process-level Accessibility trust。若任何狀態無法確認，或需要變更 TCC／權限，於啟動 fixture 或面板前 `SKIP`。執行時由操作者明確確認閒置。
 - **Open panel 操作步驟：**
   1. Receiver 從唯一合成 owner window 開啟原生 Open panel；只在這個測試根目錄放置一個合成輸入檔，並以 receiver 端預先設定的隨機內容摘要作為目標識別，不把路徑或檔名寫入測試 log。
