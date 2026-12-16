@@ -4,14 +4,19 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import base64
+import binascii
 import inspect
 import json
 import os
+import random
 import stat
 import sys
 import tempfile
 import unittest
+import zlib
 from collections.abc import Iterator, Mapping
+from dataclasses import FrozenInstanceError
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -22,12 +27,20 @@ from clients.maccontrol_operation_timeline import (
     MAX_EVENTS,
     MAX_HTML_BYTES,
     MAX_JSON_BYTES,
+    MAX_MASK_RECTANGLES,
+    MAX_FRAME_DIMENSION,
+    MAX_TIMELINE_FRAMES,
+    MAX_TOTAL_FRAME_BYTES,
     NATIVE_MCP_OPERATIONS,
     NATIVE_MCP_OPERATION_KINDS,
     OperationTimeline,
     SCHEMA,
     SCHEMA_VERSION,
     TimelineEvent,
+    TimelineFrame,
+    _apply_opaque_masks,
+    _decode_png_rgba,
+    _encode_png_rgba,
 )
 from clients.maccontrol_operation_timeline_io import (
     OperationTimelineExportError,
@@ -58,7 +71,22 @@ def _valid_payload() -> dict[str, object]:
                 "state": "transport_returned",
             }
         ],
+        "frames": [],
     }
+
+
+def _replace_png_idat(png_bytes: bytes, compressed_data: bytes) -> bytes:
+    idat_start = 8 + 25
+    original_length = int.from_bytes(png_bytes[idat_start:idat_start + 4], "big")
+    original_end = idat_start + 12 + original_length
+    checksum = binascii.crc32(b"IDAT" + compressed_data) & 0xFFFFFFFF
+    replacement = (
+        len(compressed_data).to_bytes(4, "big")
+        + b"IDAT"
+        + compressed_data
+        + checksum.to_bytes(4, "big")
+    )
+    return png_bytes[:idat_start] + replacement + png_bytes[original_end:]
 
 
 class _ActionLookupCancelledMapping(Mapping[str, object]):
@@ -566,7 +594,7 @@ class OperationTimelineTests(unittest.TestCase):
         self.assertEqual(restored.to_json(), legacy_export)
         self.assertEqual(next(restored.replay()).operation_path, "browser_dom")
 
-    def test_appending_to_v1_upgrades_to_v3_without_inventing_legacy_failure_kind(self) -> None:
+    def test_appending_to_v1_upgrades_to_v4_without_inventing_legacy_failure_kind(self) -> None:
         legacy_export = (
             '{"events":[{"action":"click","call_kind":"action",'
             '"duration_ms":2,"operation_path":"browser_dom","sequence":1,'
@@ -582,16 +610,33 @@ class OperationTimelineTests(unittest.TestCase):
         )
 
         payload = json.loads(restored.to_json())
-        self.assertEqual(payload["version"], 3)
+        self.assertEqual(payload["version"], 4)
         self.assertEqual(payload["legacy_v1_event_count"], 1)
         self.assertNotIn("failure_kind", payload["events"][0])
         self.assertEqual(payload["events"][1]["failure_kind"], "timeout")
         self.assertEqual(OperationTimeline.from_json(restored.to_json()).to_json(), restored.to_json())
-
         invalid_legacy_marker = json.loads(restored.to_json())
         invalid_legacy_marker["legacy_v1_event_count"] = 2
         with self.assertRaises(ValueError):
             OperationTimeline.from_json(json.dumps(invalid_legacy_marker))
+
+    def test_unmodified_v3_import_remains_byte_stable(self) -> None:
+        v3_payload = {
+            "schema": SCHEMA,
+            "version": 3,
+            "events": [{
+                "sequence": 1,
+                "operation_path": "computer_use_visual",
+                "call_kind": "action",
+                "step_kind": "action",
+                "action": "screenshot",
+                "duration_ms": 2,
+                "state": "transport_returned",
+                "result_classification": "no_delivery_evidence",
+            }],
+        }
+        v3_json = json.dumps(v3_payload, sort_keys=True, separators=(",", ":"))
+        self.assertEqual(OperationTimeline.from_json(v3_json).to_json(), v3_json)
 
     def test_v2_import_is_strict_and_round_trips_in_the_original_schema(self) -> None:
         v2_payload = {
@@ -1470,7 +1515,10 @@ class OperationTimelineTests(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom) and node.module:
                 imported_roots.add(node.module.split(".", 1)[0])
         self.assertTrue(
-            imported_roots <= {"__future__", "html", "json", "collections", "dataclasses", "types", "typing"}
+            imported_roots <= {
+                "__future__", "base64", "binascii", "html", "json", "struct", "zlib",
+                "collections", "dataclasses", "types", "typing",
+            }
         )
 
     def test_import_rejects_invalid_envelopes_events_and_duplicate_keys(self) -> None:
@@ -1563,6 +1611,235 @@ class OperationTimelineTests(unittest.TestCase):
             )
         timeline.clear()
         self.assertEqual(len(timeline), 0)
+
+
+class RedactedTimelineFrameTests(unittest.TestCase):
+    @staticmethod
+    def _timeline_with_events(count: int = 1) -> OperationTimeline:
+        timeline = OperationTimeline()
+        for _ in range(count):
+            timeline.record_browser_call(
+                call_kind="snapshot",
+                step_kind="readback",
+                duration_ms=0,
+                state="transport_returned",
+            )
+        return timeline
+
+    def test_public_frame_constructor_and_serializer_reject_unmasked_png(self) -> None:
+        masks = ((0, 0, 1, 1),)
+        unmasked_png = _encode_png_rgba(1, 1, b"\x11\x22\x33\xff")
+        with self.assertRaisesRegex(ValueError, "not fully masked"):
+            TimelineFrame(1, 1, 1, masks, unmasked_png)
+        with self.assertRaisesRegex(ValueError, "event sequence"):
+            TimelineFrame(MAX_EVENTS + 1, 1, 1, masks, _encode_png_rgba(1, 1, b"\x00\x00\x00\xff"))
+
+        valid_frame = TimelineFrame(1, 1, 1, masks, _encode_png_rgba(1, 1, b"\x00\x00\x00\xff"))
+        object.__setattr__(valid_frame, "png_bytes", unmasked_png)
+        with self.assertRaisesRegex(ValueError, "not fully masked"):
+            valid_frame.as_dict()
+
+    def test_explicit_masks_change_only_the_rectangle_before_png_encoding(self) -> None:
+        width, height = 4, 3
+        source = bytes(channel for index in range(width * height) for channel in (
+            index, index + 1, index + 2, index + 3,
+        ))
+        rectangle = (1, 1, 2, 1)
+        masked = _apply_opaque_masks(source, width, height, (rectangle,))
+
+        for pixel in range(width * height):
+            start = pixel * 4
+            x, y = pixel % width, pixel // width
+            if 1 <= x < 3 and y == 1:
+                self.assertEqual(masked[start:start + 4], b"\x00\x00\x00\xff")
+            else:
+                self.assertEqual(masked[start:start + 4], source[start:start + 4])
+
+        timeline = self._timeline_with_events()
+        frame = timeline.attach_redacted_frame(
+            1,
+            width=width,
+            height=height,
+            rgba_pixels=source,
+            mask_rectangles=(rectangle,),
+        )
+        self.assertEqual(_decode_png_rgba(frame.png_bytes), (width, height, masked))
+
+    def test_malformed_dimensions_masks_and_pixel_lengths_reject(self) -> None:
+        timeline = self._timeline_with_events()
+        pixels = b"\x10\x20\x30\xff"
+        valid = {
+            "event_sequence": 1,
+            "width": 1,
+            "height": 1,
+            "rgba_pixels": pixels,
+            "mask_rectangles": ((0, 0, 1, 1),),
+        }
+        malformed = (
+            {**valid, "width": True},
+            {**valid, "width": 0},
+            {**valid, "width": MAX_FRAME_DIMENSION + 1},
+            {**valid, "width": 2_001, "height": 2_000, "rgba_pixels": b""},
+            {**valid, "height": 0},
+            {**valid, "rgba_pixels": b""},
+            {**valid, "rgba_pixels": bytearray(pixels)},
+            {**valid, "mask_rectangles": ()},
+            {**valid, "mask_rectangles": ((0, 0, 1, 1),) * (MAX_MASK_RECTANGLES + 1)},
+            {**valid, "mask_rectangles": ((0, 0, 2, 1),)},
+            {**valid, "mask_rectangles": ((-1, 0, 1, 1),)},
+            {**valid, "mask_rectangles": ((0, 0, True, 1),)},
+            {**valid, "mask_rectangles": ((0, 0, 1),)},
+        )
+        for arguments in malformed:
+            event_sequence = arguments["event_sequence"]
+            with self.subTest(arguments=arguments), self.assertRaises(ValueError):
+                timeline.attach_redacted_frame(
+                    event_sequence,
+                    width=arguments["width"],
+                    height=arguments["height"],
+                    rgba_pixels=arguments["rgba_pixels"],
+                    mask_rectangles=arguments["mask_rectangles"],
+                )
+        self.assertEqual(timeline.frames, ())
+
+    def test_missing_event_duplicate_association_and_frame_count_fail_closed(self) -> None:
+        timeline = self._timeline_with_events(MAX_TIMELINE_FRAMES + 1)
+        arguments = {
+            "width": 1,
+            "height": 1,
+            "rgba_pixels": b"\x01\x02\x03\xff",
+            "mask_rectangles": ((0, 0, 1, 1),),
+        }
+        with self.assertRaises(ValueError):
+            timeline.attach_redacted_frame(MAX_TIMELINE_FRAMES + 2, **arguments)
+        timeline.attach_redacted_frame(1, **arguments)
+        with self.assertRaises(ValueError):
+            timeline.attach_redacted_frame(1, **arguments)
+        for sequence in range(2, MAX_TIMELINE_FRAMES + 1):
+            timeline.attach_redacted_frame(sequence, **arguments)
+        with self.assertRaises(OverflowError):
+            timeline.attach_redacted_frame(MAX_TIMELINE_FRAMES + 1, **arguments)
+
+    def test_per_frame_and_aggregate_png_byte_limits_fail_closed(self) -> None:
+        per_frame_timeline = self._timeline_with_events()
+        wide_pixels = random.Random(1).randbytes(800 * 800 * 4)
+        with self.assertRaisesRegex(ValueError, "per-frame byte limit"):
+            per_frame_timeline.attach_redacted_frame(
+                1,
+                width=800,
+                height=800,
+                rgba_pixels=wide_pixels,
+                mask_rectangles=((0, 0, 1, 1),),
+            )
+        self.assertEqual(len(per_frame_timeline.frames), 0)
+
+        aggregate_timeline = self._timeline_with_events(3)
+        for sequence in (1, 2):
+            aggregate_timeline.attach_redacted_frame(
+                sequence,
+                width=600,
+                height=600,
+                rgba_pixels=random.Random(sequence).randbytes(600 * 600 * 4),
+                mask_rectangles=((0, 0, 1, 1),),
+            )
+        self.assertLessEqual(sum(len(frame.png_bytes) for frame in aggregate_timeline.frames), MAX_TOTAL_FRAME_BYTES)
+        with self.assertRaisesRegex(ValueError, "aggregate byte limit"):
+            aggregate_timeline.attach_redacted_frame(
+                3,
+                width=600,
+                height=600,
+                rgba_pixels=random.Random(3).randbytes(600 * 600 * 4),
+                mask_rectangles=((0, 0, 1, 1),),
+            )
+        self.assertEqual(len(aggregate_timeline.frames), 2)
+
+    def test_v4_json_html_round_trip_and_masked_sentinel_privacy(self) -> None:
+        sentinel = b"PRIV"
+        source = sentinel + b"KEEP"
+        timeline = self._timeline_with_events()
+        frame = timeline.attach_redacted_frame(
+            1,
+            width=2,
+            height=1,
+            rgba_pixels=source,
+            mask_rectangles=((0, 0, 1, 1),),
+        )
+        _, _, masked_pixels = _decode_png_rgba(frame.png_bytes)
+        self.assertEqual(masked_pixels, b"\x00\x00\x00\xffKEEP")
+        exported = timeline.to_json()
+        self.assertNotIn(sentinel.decode("ascii"), exported)
+        restored = OperationTimeline.from_json(exported)
+        self.assertEqual(restored.to_json(), exported)
+        self.assertEqual(restored.frames[0].png_bytes, frame.png_bytes)
+        self.assertEqual(restored.frames[0].mask_rectangles, ((0, 0, 1, 1),))
+        self.assertFalse(hasattr(restored.frames[0], "rgba_pixels"))
+        with self.assertRaises(FrozenInstanceError):
+            restored.frames[0].width = 99
+        with self.assertRaises(AttributeError):
+            restored.frames.append(frame)
+
+        rendered = restored.to_html()
+        self.assertIn("data:image/png;base64," + base64.b64encode(frame.png_bytes).decode("ascii"), rendered)
+        self.assertIn('alt="Redacted screenshot frame"', rendered)
+        self.assertNotIn("<script", rendered.lower())
+        self.assertNotIn(sentinel.decode("ascii"), rendered)
+        with patch("clients.maccontrol_operation_timeline.MAX_JSON_BYTES", len(exported.encode("utf-8")) - 1):
+            with self.assertRaisesRegex(ValueError, "JSON byte limit"):
+                restored.to_json()
+        with patch("clients.maccontrol_operation_timeline.MAX_HTML_BYTES", len(rendered.encode("utf-8")) - 1):
+            with self.assertRaisesRegex(ValueError, "HTML byte limit"):
+                restored.to_html()
+
+    def test_v4_import_rejects_tampered_png_and_unmasked_declared_rectangle(self) -> None:
+        timeline = self._timeline_with_events()
+        frame = timeline.attach_redacted_frame(
+            1,
+            width=2,
+            height=1,
+            rgba_pixels=b"\x01\x02\x03\xff\x04\x05\x06\xff",
+            mask_rectangles=((0, 0, 1, 1),),
+        )
+        payload = json.loads(timeline.to_json())
+        tampered_png = bytearray(frame.png_bytes)
+        tampered_png[-1] ^= 1
+        payload["frames"][0]["png_base64"] = base64.b64encode(tampered_png).decode("ascii")
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            OperationTimeline.from_json(json.dumps(payload))
+
+        payload = json.loads(timeline.to_json())
+        payload["frames"][0]["png_base64"] = "%%%"
+        with self.assertRaisesRegex(ValueError, "PNG encoding"):
+            OperationTimeline.from_json(json.dumps(payload))
+
+        scanline_data = b"\x00\x00\x00\x00\xff\x04\x05\x06\xff"
+        for compressed_data in (
+            zlib.compress(scanline_data + b"extra"),
+            zlib.compress(scanline_data)[:-1],
+        ):
+            payload = json.loads(timeline.to_json())
+            altered_png = _replace_png_idat(frame.png_bytes, compressed_data)
+            payload["frames"][0]["png_base64"] = base64.b64encode(altered_png).decode("ascii")
+            with self.subTest(compressed_length=len(compressed_data)), self.assertRaises(ValueError):
+                OperationTimeline.from_json(json.dumps(payload))
+
+        payload = json.loads(timeline.to_json())
+        payload["frames"][0]["mask_rectangles"] = [[1, 0, 1, 1]]
+        with self.assertRaisesRegex(ValueError, "masked"):
+            OperationTimeline.from_json(json.dumps(payload))
+
+    def test_clear_removes_frames_and_v4_export_contains_no_image(self) -> None:
+        timeline = self._timeline_with_events()
+        timeline.attach_redacted_frame(
+            1,
+            width=1,
+            height=1,
+            rgba_pixels=b"\x01\x02\x03\xff",
+            mask_rectangles=((0, 0, 1, 1),),
+        )
+        timeline.clear()
+        self.assertEqual(len(timeline), 0)
+        self.assertEqual(timeline.frames, ())
+        self.assertEqual(json.loads(timeline.to_json())["frames"], [])
 
 
 class AsyncNativeMCPTimelineTransportTests(unittest.IsolatedAsyncioTestCase):
