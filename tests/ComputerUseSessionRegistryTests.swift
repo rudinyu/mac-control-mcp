@@ -15,6 +15,7 @@ enum ComputerUseSessionRegistryTests {
         backgroundInputInvalidatesOnlyTheSameProcessIdentity()
         evictionAndByteBudget()
         expiry()
+        statusSnapshot()
         print("ComputerUseSessionRegistryTests: all checks passed")
     }
 
@@ -101,5 +102,37 @@ enum ComputerUseSessionRegistryTests {
               "session expires at its deadline")
         check(registry.count == 0 && registry.estimatedBytes == 0,
               "expiry must release its retained image budget")
+    }
+
+    private static func statusSnapshot() {
+        var registry = ComputerUseSessionRegistry<String>(maximumCount: 3, lifetime: 5,
+                                                          maximumEstimatedBytes: 100)
+        check(registry.register("private-session-value", screenshotID: "private-token",
+                                estimatedBytes: 40, now: 10), "status fixture should register")
+        check(registry.register("another-private-value", screenshotID: "another-token",
+                                estimatedBytes: 25, now: 11), "second status fixture should register")
+
+        let live = registry.status(now: 14.999)
+        check(live == ComputerUseSessionRegistryStatus(
+            retainedObservations: 2,
+            estimatedImageBytes: 65,
+            maximumObservations: 3,
+            maximumEstimatedImageBytes: 100,
+            maximumAgeSeconds: 5
+        ), "status should report only bounded counts, bytes, and configured limits")
+
+        let json = live.json
+        check(json["scope"] as? String == "responding_helper",
+              "status scope should identify only the responding Helper")
+        check(Set(json.keys) == Set([
+            "scope", "retained_observations", "estimated_image_bytes",
+            "maximum_observations", "maximum_estimated_image_bytes", "maximum_age_seconds"
+        ]), "status must omit screenshot tokens and retained session values")
+
+        let afterExpiry = registry.status(now: 16)
+        check(afterExpiry.retainedObservations == 0 && afterExpiry.estimatedImageBytes == 0,
+              "status should prune expired sessions before reporting counts")
+        check(registry.count == 0 && registry.estimatedBytes == 0,
+              "status expiry pruning should release retained image accounting")
     }
 }

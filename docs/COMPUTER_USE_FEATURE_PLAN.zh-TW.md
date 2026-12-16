@@ -18,7 +18,7 @@
 | --- | --- | --- |
 | VDISP-01 虛擬顯示器 | 程式路徑已包含，runtime 未驗證 | 診斷只查 runtime class presence；實際建立、搬移、截圖完整度、復原與取消尚未在目標 macOS 驗收。 |
 | HANDOFF-01 自動讓出控制 | 部分完成／known issue | 本機新版依 `.hidSystemState` 的 `keyDown`、修飾鍵 `flagsChanged` 及滑鼠事件年齡偵測新活動並自動暫停代理輸入；啟動時先建立基準，暫停後只由選單列明確交還控制。真實鍵鼠／GUI 驗收、依 App 切換調整及自動續做仍未完成。 |
-| SESSION-01 多工作階段並行 | known issue | 每個 stdio 連線的請求依序處理，跨 Helper 的共享鎖也會序列化操作；目前沒有跨客戶端的目標程序並行排程或可見操作提示。 |
+| SESSION-01 多工作階段並行 | 部分完成／known issue | `mac_status` 會回報回應中的 Helper 自己保留的未到期 computer-use 截圖觀察數與估算影像位元組；不含 token 或目標身分。每個 stdio 連線的請求依序處理，跨 Helper 的共享鎖也會序列化操作；跨客戶端目標程序排程及操作期間可見提示仍未實作。 |
 | DIALOG-01 Open／Save 面板 | known issue | `mac_dialog_inspect` 只辨認可證明 owner 關係的直屬 AXSheet；不分類 Open／Save、不讀選取檔名，也不執行面板操作。安全的合成 receiver 與不覆寫驗收仍缺。 |
 | BROWSER-04 網頁上傳 | 部分完成 | `input[type=file]` 只交接到截圖視覺路徑；完整選檔、receiver 收件與內容雜湊驗證尚未完成。 |
 | ADAPTER-02 真實客戶端相容性 | 部分驗證 | 本機 built MacControl server 的同步與 async MCP initialize／tools/list discovery 已通過；官方 SDK 對本機 `httpx2.MockTransport` 的 sync／async request／response probe 也已通過。真實 provider／模型／API 與 GUI 相容性仍未驗收。 |
@@ -183,6 +183,8 @@
 先讓同一 MCP 連線能分別保留不同視窗的觀察，再讓不同連線在確定互不影響的目標程序上並行背景操作。現有跨程序輸入鎖仍用於全域鍵鼠、前景切換、顯示器配置與簾幕。共享同一個 App 鍵盤焦點的視窗以程序為單位排隊。新舊 Helper 同時執行時，使用雙方都能遵守的鎖定方式。[既有跨程序鎖](../Sources/MacControl/SharedLock.swift) · [Codex 背景並行操作](https://openai.com/index/codex-for-almost-everything/)
 
 **本機 token registry 切片（0.108.4/build 137）：**`mac_computer_use` 以有界記憶體 registry 保留最多 6 個背景視窗觀察；每個 token 最長 60 秒，保留的截圖像素估算總量不超過 384 MiB。觀察另一個視窗會保留仍未過期的獨立 token；重新觀察同一 PID／啟動身分／window ID 會替換該視窗舊 token。token 仍只可使用一次；背景輸入會清除相同 PID／process-start 的 token（同程序共用焦點），並保留其他程序的 token；前景輸入、其他 native input、交接、簾幕轉換、display move／restore 沿用全域失效。離線 registry 測試涵蓋註冊、查找、消耗、容量／位元組淘汰、到期、視窗隔離及背景輸入的程序身分失效範圍。這沒有讓同一 MCP 連線內的請求並行，也沒有完成不同連線、共享焦點排程或可見提示；第 7 項整體仍未完成。
+
+**本次 SESSION-01 Helper-local observation status（0.108.54／build 187；2026-12-16）：**`mac_status` 新增 `computer_use_observations`，回報當前回應 Helper 的未到期 computer-use 截圖觀察數、估算 image bytes，以及該 registry 的 count／byte／age 上限；查詢時先清除已到期項目。狀態明確標記 `scope=responding_helper`，不回報 token、目標 App 或視窗，也不是跨 client／Helper 總數。純 registry tests 覆蓋摘要數值、到期清理與不輸出 session/token；MCP status schema／runtime shape contract 已由完整本機 `scripts/ci.sh` 驗證：PASS；protocol suite 47 項、2 項環境條件 Skip。此切片只提供本 Helper 的記憶體觀察摘要，仍沒有跨 client 的目標程序並行排程或操作期間可見提示；SESSION-01 仍未完成。沒有操作 GUI／裝置或真實 App。
 
 **驗收時**讓兩個客戶端分別輸入不同文字，同時驗證目標、次數和實體游標，再讓兩者競爭同一 App，確認輸入依序送達。一個客戶端改變視窗後，另一個客戶端必須重新觀察該視窗。跨連線借用截圖 ID、程序重啟及鎖定中的全域操作都要有明確結果。可選的目標視窗提示只顯示操作者與位置，不取得焦點、不攔截點擊，亦不出現在用來判位的截圖中。
 

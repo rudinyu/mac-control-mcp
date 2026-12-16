@@ -33,6 +33,18 @@ struct ComputerUseSessionRegistry<Value> {
     var count: Int { entries.count }
     var estimatedBytes: Int { retainedEstimatedBytes }
 
+    /// Returns a privacy-bounded snapshot for this helper and drops expired observations first.
+    mutating func status(now: TimeInterval) -> ComputerUseSessionRegistryStatus {
+        if now.isFinite { purgeExpired(now: now) }
+        return ComputerUseSessionRegistryStatus(
+            retainedObservations: entries.count,
+            estimatedImageBytes: retainedEstimatedBytes,
+            maximumObservations: maximumCount,
+            maximumEstimatedImageBytes: maximumEstimatedBytes,
+            maximumAgeSeconds: lifetime
+        )
+    }
+
     /// Registers a fresh token, evicting expired and oldest entries as needed. Returns false for
     /// malformed input or a single image that exceeds the retained-image budget.
     @discardableResult
@@ -106,6 +118,25 @@ struct ComputerUseSessionRegistry<Value> {
             return entry.expiresAt <= now
         }
         for id in expiredIDs { remove(id) }
+    }
+}
+
+struct ComputerUseSessionRegistryStatus: Equatable {
+    let retainedObservations: Int
+    let estimatedImageBytes: Int
+    let maximumObservations: Int
+    let maximumEstimatedImageBytes: Int
+    let maximumAgeSeconds: TimeInterval
+
+    var json: [String: Any] {
+        [
+            "scope": "responding_helper",
+            "retained_observations": retainedObservations,
+            "estimated_image_bytes": estimatedImageBytes,
+            "maximum_observations": maximumObservations,
+            "maximum_estimated_image_bytes": maximumEstimatedImageBytes,
+            "maximum_age_seconds": maximumAgeSeconds,
+        ]
     }
 }
 

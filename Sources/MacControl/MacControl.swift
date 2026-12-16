@@ -1127,7 +1127,7 @@ private final class MacControlServer: MCPServer {
             ],
             [
                 "name": "mac_status",
-                "description": "Report macOS Screen Recording and Accessibility permission, whether the screen is locked, the frontmost app, and the displays. Call this before controlling the Mac. While screen_locked is true, mouse and keyboard tools refuse to send input.",
+                "description": "Report macOS Screen Recording and Accessibility permission, whether the screen is locked, the frontmost app, the displays, and this responding Helper's retained computer-use screenshot observation count and estimated image bytes. The observation counts are local to this Helper, not a cross-client total; tokens and target identities are omitted. Call this before controlling the Mac. While screen_locked is true, mouse and keyboard tools refuse to send input.",
                 "inputSchema": ["type": "object", "properties": [:], "additionalProperties": false],
                 "outputSchema": output([
                     "screen_recording": boolean, "accessibility": boolean, "display_available": boolean,
@@ -1140,8 +1140,19 @@ private final class MacControlServer: MCPServer {
                                            "required": ["index", "id", "main", "x", "y", "width", "height"]]],
                     "last_screenshot": ["type": ["object", "null"], "properties": ["width": integer, "height": integer],
                                         "description": "The image size of the last mac_screenshot."],
+                    "computer_use_observations": strictObject([
+                        "scope": ["type": "string", "enum": ["responding_helper"],
+                                  "description": "Counts only the observations retained by this responding Helper."],
+                        "retained_observations": integer,
+                        "estimated_image_bytes": integer,
+                        "maximum_observations": integer,
+                        "maximum_estimated_image_bytes": integer,
+                        "maximum_age_seconds": number
+                    ], required: ["scope", "retained_observations", "estimated_image_bytes",
+                                 "maximum_observations", "maximum_estimated_image_bytes",
+                                 "maximum_age_seconds"]),
                     "cursor_display": point, "cursor_screenshot": point
-                ], required: ["screen_recording", "accessibility", "display_available", "screen_locked", "curtain_state", "main_display", "displays"]),
+                ], required: ["screen_recording", "accessibility", "display_available", "screen_locked", "curtain_state", "main_display", "displays", "computer_use_observations"]),
                 "annotations": readsOnly
             ],
             [
@@ -2658,6 +2669,9 @@ private final class MacControlServer: MCPServer {
             "main_display": ["x": bounds.origin.x, "y": bounds.origin.y, "width": bounds.width, "height": bounds.height],
             "last_screenshot": lastCapture.map { ["width": $0.width, "height": $0.height] } ?? NSNull()
         ]
+        info["computer_use_observations"] = computerUseSessions.status(
+            now: ProcessInfo.processInfo.systemUptime
+        ).json
         let blockReason = inputBlockReason()
         info["screen_locked"] = blockReason != nil
         info["screen_locked_reason"] = blockReason ?? NSNull()
