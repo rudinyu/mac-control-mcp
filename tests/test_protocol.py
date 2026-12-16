@@ -190,6 +190,11 @@ class MCPProtocolTests(unittest.TestCase):
         check_tool_descriptions(self, listed)
         check_output_schemas(self, listed)
         browser_snapshot = listed_by_name["mac_browser_snapshot"]
+        snapshot_item = browser_snapshot["outputSchema"]["properties"]["items"]["items"]
+        self.assertEqual(snapshot_item["type"], "object")
+        self.assertEqual(snapshot_item["properties"]["file_selected"]["type"], "boolean")
+        self.assertNotIn("file_selected", snapshot_item["required"])
+        self.assertIn("file list is non-empty", snapshot_item["properties"]["file_selected"]["description"])
         browser_cursor = browser_snapshot["inputSchema"]["properties"]["content_cursor"]
         self.assertEqual(browser_cursor["type"], "string")
         self.assertEqual(browser_cursor["maxLength"], 52)

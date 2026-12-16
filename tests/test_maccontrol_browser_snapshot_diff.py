@@ -87,7 +87,37 @@ class BrowserSnapshotDiffTests(unittest.TestCase):
         })
         for item in (*diff["added"], *diff["removed"]):
             self.assertNotIn("ref", item)
-            self.assertTrue(set(item) <= {"role", "text", "tag", "type", "disabled", "checked"})
+            self.assertTrue(set(item) <= {
+                "role", "text", "tag", "type", "disabled", "checked", "file_selected",
+            })
+
+    def test_file_selected_boolean_transitions_are_safe_semantic_changes(self) -> None:
+        item_before = _item(
+            "button", "Upload a file", "input", "mc-FILEBEFORE", type="file", disabled=False,
+            file_selected=False,
+        )
+        item_after = _item(
+            "button", "Upload a file", "input", "mc-FILEAFTER", type="file", disabled=False,
+            file_selected=True,
+        )
+
+        diff = diff_browser_snapshots(_snapshot([item_before]), _snapshot([item_after]))
+
+        self.assertEqual(diff, {
+            "added": [{
+                "role": "button", "text": "Upload a file", "tag": "input", "type": "file",
+                "disabled": False, "file_selected": True,
+            }],
+            "removed": [{
+                "role": "button", "text": "Upload a file", "tag": "input", "type": "file",
+                "disabled": False, "file_selected": False,
+            }],
+        })
+        old_snapshot_item = _item("button", "Upload a file", "input", "mc-OLDCLIENT", type="file")
+        self.assertEqual(
+            diff_browser_snapshots(_snapshot([old_snapshot_item]), _snapshot([old_snapshot_item])),
+            {"added": [], "removed": []},
+        )
 
     def test_multiset_counts_duplicates_and_ignores_order(self) -> None:
         first = _item("button", "Duplicate", "button", "mc-DUPLICATE1", disabled=False)
@@ -180,6 +210,12 @@ class BrowserSnapshotDiffTests(unittest.TestCase):
             _snapshot(items=[_item("button", "x", "button", "mc-VALID000", disabled=1)]),
             _snapshot(items=[_item("checkbox", "x", "input", "mc-VALID000",
                                    type="text", checked=True)]),
+            _snapshot(items=[_item("button", "x", "input", "mc-VALID000",
+                                   type="file", file_selected="true")]),
+            _snapshot(items=[_item("textbox", "x", "input", "mc-VALID000",
+                                   type="text", file_selected=True)]),
+            _snapshot(items=[_item("button", "x", "button", "mc-VALID000", file_selected=True)]),
+            _snapshot(items=[_item("button", "x", "input", "mc-VALID000", file_selected=False)]),
         ))
 
         for malformed in invalid_cases:

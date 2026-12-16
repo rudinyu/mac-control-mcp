@@ -1679,7 +1679,9 @@ class BrowserWorkflowTests(unittest.TestCase):
         self.assertEqual(fake.snapshot_count, 3)
         for group in expected_diff.values():
             for item in group:
-                self.assertLessEqual(set(item), {"role", "text", "tag", "type", "disabled", "checked"})
+                self.assertLessEqual(set(item), {
+                    "role", "text", "tag", "type", "disabled", "checked", "file_selected",
+                })
                 self.assertNotIn("ref", item)
         result_json = json.dumps(result.as_dict(), sort_keys=True)
         timeline_json = timeline.to_json()
@@ -1700,6 +1702,54 @@ class BrowserWorkflowTests(unittest.TestCase):
         self.assertNotIn("snapshot_diff", timeline_json)
         self.assertNotIn("SYNC_DIFF_ADDED_SECRET", timeline_json)
         self.assertNotIn("SYNC_DIFF_REMOVED_SECRET", timeline_json)
+
+    def test_wait_for_snapshot_change_detects_file_selection_without_file_data(self) -> None:
+        control = {
+            "role": "button", "text": "Upload a file", "tag": "input", "type": "file",
+            "disabled": False,
+        }
+        fake = FakeBrowserMCP()
+        fake.snapshot_items_sequence = [
+            [{**control, "file_selected": False}],
+            [{**control, "file_selected": True}],
+            [{**control, "file_selected": True}],
+        ]
+        fake.page_url = "https://FILE_SELECTION_URL_SECRET.invalid/form"
+        fake.page_title = "FILE_SELECTION_TITLE_SECRET"
+        fake.extra_snapshot_evidence["message"] = "FILE_SELECTION_MESSAGE_SECRET"
+        timeline = OperationTimeline()
+        runner = self.make_runner(fake, timeline=timeline)
+        runner.register(BrowserWorkflow(
+            "sync_file_selection", "chrome", 17,
+            (WorkflowStep.wait_for_snapshot_change(
+                "wait", timeout_ms=1_000, poll_interval_ms=25, include_diff=True,
+            ),),
+        ))
+
+        result = runner.run("sync_file_selection")
+
+        self.assertEqual(result.state, "completed")
+        self.assertEqual(result.steps[0].as_dict(), {
+            "step_id": "wait", "state": "observed", "observed": True,
+            "observation_count": 3,
+            "snapshot_diff": {
+                "added": [{**control, "file_selected": True}],
+                "removed": [{**control, "file_selected": False}],
+            },
+        })
+        self.assertEqual(fake.snapshot_count, 3)
+        self.assertEqual(fake.action_calls, [])
+        result_json = json.dumps(result.as_dict(), sort_keys=True)
+        timeline_json = timeline.to_json()
+        for secret in (
+            "FILE_SELECTION_URL_SECRET", "FILE_SELECTION_TITLE_SECRET", "FILE_SELECTION_MESSAGE_SECRET",
+            *fake.snapshot_refs,
+        ):
+            self.assertNotIn(secret, result_json)
+            self.assertNotIn(secret, timeline_json)
+        self.assertNotIn("file_selected", timeline_json)
+        self.assertEqual(result.steps[0].snapshot_diff["added"][0]["file_selected"], True)
+        self.assertEqual(result.steps[0].snapshot_diff["removed"][0]["file_selected"], False)
 
     def test_wait_for_snapshot_change_default_and_explicit_false_preserve_legacy_result(self) -> None:
         reports: list[dict[str, Any]] = []
@@ -1762,7 +1812,8 @@ class BrowserWorkflowTests(unittest.TestCase):
     def test_wait_for_snapshot_change_stops_on_cycle_timeout_invalid_snapshot_and_limit(self) -> None:
         for scenario in (
             "cycle", "timeout", "truncated", "malformed", "schema", "identity",
-            "transport_error", "helper_shape", "cancelled", "limit",
+            "transport_error", "helper_shape", "file_selected_type", "file_selected_non_file",
+            "cancelled", "limit",
         ):
             with self.subTest(scenario=scenario):
                 fake = FakeBrowserMCP()
@@ -1791,6 +1842,16 @@ class BrowserWorkflowTests(unittest.TestCase):
                     # The runner accepts this optional metadata as absent, but the diff helper
                     # intentionally requires the exact complete snapshot shape.
                     fake.omit_snapshot_title = True
+                elif scenario == "file_selected_type":
+                    fake.extra_snapshot_evidence["items"] = [{
+                        "role": "button", "text": "FILE_SELECTION_SCHEMA_SECRET", "tag": "input",
+                        "type": "file", "file_selected": "true", "ref": "mc-0000000000000000",
+                    }]
+                elif scenario == "file_selected_non_file":
+                    fake.extra_snapshot_evidence["items"] = [{
+                        "role": "textbox", "text": "FILE_SELECTION_SCHEMA_SECRET", "tag": "input",
+                        "type": "text", "file_selected": True, "ref": "mc-0000000000000000",
+                    }]
                 elif scenario in {"limit", "timeout"}:
                     fake.snapshot_items_sequence = [fake.snapshot_items_sequence[0]]
                 clock = FakeClock()
@@ -1816,6 +1877,8 @@ class BrowserWorkflowTests(unittest.TestCase):
                     "identity": ("snapshot_unavailable", "failed", 1, 0),
                     "transport_error": ("transport_error", "failed", 2, 1),
                     "helper_shape": ("snapshot_unavailable", "failed", 3, 3),
+                    "file_selected_type": ("snapshot_unavailable", "failed", 1, 0),
+                    "file_selected_non_file": ("snapshot_unavailable", "failed", 1, 0),
                     "cancelled": ("cancelled", "cancelled", 1, 0),
                     "limit": ("observation_limit", "observation_limit", _MAX_SNAPSHOT_CHANGE_OBSERVATIONS,
                               _MAX_SNAPSHOT_CHANGE_OBSERVATIONS),
@@ -4256,7 +4319,9 @@ class AsyncBrowserWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(clock.now, 0.05)
         for group in expected_diff.values():
             for item in group:
-                self.assertLessEqual(set(item), {"role", "text", "tag", "type", "disabled", "checked"})
+                self.assertLessEqual(set(item), {
+                    "role", "text", "tag", "type", "disabled", "checked", "file_selected",
+                })
                 self.assertNotIn("ref", item)
         result_json = json.dumps(result.as_dict(), sort_keys=True)
         timeline_json = timeline.to_json()
@@ -4277,6 +4342,56 @@ class AsyncBrowserWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("snapshot_diff", timeline_json)
         self.assertNotIn("ASYNC_DIFF_ADDED_SECRET", timeline_json)
         self.assertNotIn("ASYNC_DIFF_REMOVED_SECRET", timeline_json)
+
+    async def test_async_wait_for_snapshot_change_detects_file_selection_state_transition(self) -> None:
+        control = {
+            "role": "button", "text": "Upload a file", "tag": "input", "type": "file",
+            "disabled": False,
+        }
+        fake = FakeBrowserMCP()
+        fake.snapshot_items_sequence = [
+            [{**control, "file_selected": True}],
+            [{**control, "file_selected": False}],
+            [{**control, "file_selected": False}],
+        ]
+        fake.page_url = "https://ASYNC_FILE_SELECTION_URL_SECRET.invalid/form"
+        fake.page_title = "ASYNC_FILE_SELECTION_TITLE_SECRET"
+        fake.extra_snapshot_evidence["message"] = "ASYNC_FILE_SELECTION_MESSAGE_SECRET"
+        timeline = OperationTimeline()
+        runner, transport, clock = self.make_runner(fake, timeline=timeline)
+        runner.register(BrowserWorkflow(
+            "async_file_selection", "firefox", 52,
+            (WorkflowStep.wait_for_snapshot_change(
+                "wait", timeout_ms=1_000, poll_interval_ms=25, include_diff=True,
+            ),),
+        ))
+
+        result = await runner.run("async_file_selection")
+
+        self.assertEqual(result.state, "completed")
+        self.assertEqual(result.steps[0].as_dict(), {
+            "step_id": "wait", "state": "observed", "observed": True,
+            "observation_count": 3,
+            "snapshot_diff": {
+                "added": [{**control, "file_selected": False}],
+                "removed": [{**control, "file_selected": True}],
+            },
+        })
+        self.assertEqual(fake.snapshot_count, 3)
+        self.assertEqual(len(fake.action_calls), 0)
+        self.assertEqual([name for name, _, _ in transport.calls], [
+            "mac_browser_snapshot", "mac_browser_snapshot", "mac_browser_snapshot",
+        ])
+        self.assertEqual(clock.now, 0.05)
+        result_json = json.dumps(result.as_dict(), sort_keys=True)
+        timeline_json = timeline.to_json()
+        for secret in (
+            "ASYNC_FILE_SELECTION_URL_SECRET", "ASYNC_FILE_SELECTION_TITLE_SECRET",
+            "ASYNC_FILE_SELECTION_MESSAGE_SECRET", *fake.snapshot_refs,
+        ):
+            self.assertNotIn(secret, result_json)
+            self.assertNotIn(secret, timeline_json)
+        self.assertNotIn("file_selected", timeline_json)
 
     async def test_async_wait_for_snapshot_change_omits_diff_for_ref_only_and_order_only_changes(self) -> None:
         first = {"role": "button", "text": "ASYNC_ORDER_FIRST_SECRET", "tag": "button"}
@@ -4309,7 +4424,7 @@ class AsyncBrowserWorkflowTests(unittest.IsolatedAsyncioTestCase):
     async def test_async_wait_for_snapshot_change_fails_closed_and_propagates_task_cancellation(self) -> None:
         for scenario in (
             "cycle", "timeout", "truncated", "malformed", "schema", "transport_error",
-            "helper_shape", "cancelled", "limit",
+            "helper_shape", "file_selected_type", "file_selected_non_file", "cancelled", "limit",
         ):
             with self.subTest(scenario=scenario):
                 fake = FakeBrowserMCP()
@@ -4333,6 +4448,16 @@ class AsyncBrowserWorkflowTests(unittest.IsolatedAsyncioTestCase):
                     fake.raise_snapshot_at_count = 2
                 elif scenario == "helper_shape":
                     fake.omit_snapshot_title = True
+                elif scenario == "file_selected_type":
+                    fake.extra_snapshot_evidence["items"] = [{
+                        "role": "button", "text": "ASYNC_FILE_SELECTION_SCHEMA_SECRET", "tag": "input",
+                        "type": "file", "file_selected": 1, "ref": "mc-0000000000000000",
+                    }]
+                elif scenario == "file_selected_non_file":
+                    fake.extra_snapshot_evidence["items"] = [{
+                        "role": "textbox", "text": "ASYNC_FILE_SELECTION_SCHEMA_SECRET", "tag": "input",
+                        "type": "text", "file_selected": False, "ref": "mc-0000000000000000",
+                    }]
                 timeline = OperationTimeline()
                 runner, transport, _ = self.make_runner(fake, timeline=timeline)
                 timeout_ms = 50 if scenario == "timeout" else 30_000
@@ -4354,6 +4479,8 @@ class AsyncBrowserWorkflowTests(unittest.IsolatedAsyncioTestCase):
                     "schema": ("snapshot_unavailable", 1, 0),
                     "transport_error": ("transport_error", 2, 1),
                     "helper_shape": ("snapshot_unavailable", 3, 3),
+                    "file_selected_type": ("snapshot_unavailable", 1, 0),
+                    "file_selected_non_file": ("snapshot_unavailable", 1, 0),
                     "cancelled": ("cancelled", 1, 0),
                     "limit": ("observation_limit", _MAX_SNAPSHOT_CHANGE_OBSERVATIONS,
                               _MAX_SNAPSHOT_CHANGE_OBSERVATIONS),
