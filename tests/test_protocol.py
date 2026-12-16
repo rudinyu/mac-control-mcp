@@ -149,6 +149,31 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertIn("process-targeted key events", instructions)
         self.assertIn("may be unavailable", instructions)
         self.assertIn("call mac_prepare_web_accessibility for that named app", instructions)
+        self.assertIn("AX cannot locate or operate a visible control", instructions)
+        self.assertIn("prefer mac_computer_use", instructions)
+        self.assertIn("exact target app and action=screenshot, background:true", instructions)
+        self.assertIn("fresh, unexpired screenshot_id", instructions)
+        self.assertIn(
+            "one mac_computer_use action at a time against the same app/window and background:true",
+            instructions,
+        )
+        self.assertIn("Inspect the returned image before any next action", instructions)
+        self.assertIn("never reuse a stale ID", instructions)
+        self.assertIn(
+            "mac_computer_use screenshot IDs are distinct from mac_screenshot/mac_screenshot_markup IDs used by mac_mouse",
+            instructions,
+        )
+        self.assertIn("secure-input, protected-authentication, and password protections", instructions)
+        self.assertIn("never blindly retry an action whose outcome may be unknown", instructions)
+        self.assertIn("as a secondary fallback only when mac_computer_use is unavailable", instructions)
+        self.assertIn("mac_mouse background:true, method=mouse", instructions)
+        self.assertIn("mac_computer_use action=type or action=key with the latest fresh screenshot_id", instructions)
+        self.assertIn("inspect its returned image before continuing", instructions)
+        self.assertIn("before each legacy input, capture and inspect a fresh screenshot", instructions)
+        self.assertIn("only for one legacy mac_mouse, mac_key, or mac_type_text action", instructions)
+        self.assertIn("same app and background:true", instructions)
+        self.assertIn("obtain a new legacy screenshot_id for it", instructions)
+        self.assertIn("Never pass a mac_computer_use screenshot_id to legacy mac_mouse/mac_key/mac_type_text", instructions)
 
         listed = self.request("tools/list")["result"]["tools"]
         listed_by_name = {tool["name"]: tool for tool in listed}

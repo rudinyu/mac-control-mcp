@@ -59,6 +59,8 @@
 
 為既有 `code`、`delivered`、`verified`、`retry` 增加選用的結構化原因、證據來源和下一步。AX 找不到控制項或確定未送出動作時，客戶端依提示擷取同一視窗，從新圖選點，看到目標欄位取得焦點後才打字。若 AX 動作可能已生效，先從圖上確認結果。擷取與輸入各自檢查 macOS 權限，使用前景模式要另外明確選擇。[既有錯誤語意](../Sources/MacControl/Failure.swift)
 
+**AX fallback 指示（2026-12-16）：**MCP 初始化指示要求 AX 找不到或無法操作可見控制項時，優先以確切目標 App 呼叫 `mac_computer_use` 的 `action=screenshot`、`background:true`；先檢查影像，再用同一 App／視窗／模式及最新的 `screenshot_id` 一次執行一個動作，並在下一個動作前檢查回傳影像。後續打字與按鍵也留在 `mac_computer_use action=type`／`action=key`，使用最新的該工具 `screenshot_id`；這些 token 不可交給 legacy `mac_mouse`、`mac_key` 或 `mac_type_text`。次要 legacy 路徑每次輸入前都要另取新鮮的 `mac_screenshot`／`mac_screenshot_markup`，該 ID 只用於一次對應 legacy 工具呼叫。`MCPProtocolTests.test_01_initialize_and_tools` 固定這份 server instruction contract。先完成本機 protocol contract 與合成 AppKit fixture，再進行 LINE／WeChat acceptance；real-device acceptance 保留在最後階段。
+
 客戶端應能區分「只有縮圖」「AX 不完整但像素可用」「已送出部分事件」和「已從目標欄位讀回」。對延遲更新的自繪介面，可在有上限的時間內重新觀察指定區域。畫面變化只代表該區域更新，確認文字寫入或訊息送出仍須找到預期文字或狀態。
 
 **驗收**涵蓋 AX 超時但截圖可用、縮圖但 AX 可用、視窗在兩次讀取間移動，以及事件送出後畫面延遲。一旦結果為未知，下一步只能先觀察。用會延遲顯示 Enter 計數的合成視窗，確認整個流程只送出一次 Enter。舊客戶端照原有欄位和錯誤碼處理。
