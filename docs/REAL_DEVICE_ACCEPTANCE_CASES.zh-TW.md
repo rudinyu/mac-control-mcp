@@ -205,7 +205,7 @@
 
 - **狀態：NOT RUN（0.108.57/build 190）。**production resolver 從 AX ref PID／bundle 或 local screenshot-session surface PID 取得 target app localized name；本機 `OperationPromptTests` 合成 policy contract 確認顯示值只能是 resolver 回傳的名稱，且 ref／screenshot token／window title／文字／檔案路徑不會作為提示 fallback。owner-only atomic slot reservation 的 8-process test 已連續 5 次通過。另有雙 `MacControlMCPSession` synthetic stdio fixture 驗證 production prompt IPC records 的跨 process client／target attribution 與 call-scoped 清理；這沒有展示 AppKit 提示，也不驗證 production MacControl handler 或 ScreenCaptureKit 畫面。實機驗收仍須在一般登入桌面使用兩個獨立合成 MCP client／Helper process，各自帶入含控制字元、空白及超長值的 `initialize.clientInfo.name`，對隔離 fixture app 呼叫背景與桌面操作。確認提示只顯示清理後的 client 名稱、fixture app 名稱及「背景／桌面」位置；缺失／清理後為空時顯示本地化 fallback；不顯示 UUID、window title、對話、輸入或檔案內容。
 - **非互動與 capture 檢查：**提示可見期間，確認 Helper 與 target app 均不被啟用、前景視窗及實體指標不變、提示不取得鍵盤焦點且點擊可穿透；對 full-display 與 display-crop 截圖確認 prompt window 明確由 ScreenCaptureKit filter 排除。不要用 `.sharingType = .none` 作為排除證據。
-- **生命週期與並行：**逐一確認正常回傳、fixture 取消、fixture 失敗、stdin 關閉與 SIGTERM 後提示及該 Helper 專屬 IPC record 清除；同時啟動時兩個 prompt 都可見且各自 retire 不刪除另一個 record。硬崩潰不會執行 cleanup；60 秒後 stale record 會在下次提示讀取時忽略並清除，沒有後續提示時檔案可能持續存在。這些步驟不傳送訊息、不操作 LINE／WeChat 或其他真實對話、不觸發 TCC／改權限；單一 prompt window UI 的實機驗收目前仍未執行。
+- **生命週期與並行：**逐一確認正常回傳、fixture 取消、fixture 失敗、stdin 關閉與 SIGTERM 後提示及該 Helper 專屬 IPC record 清除；同時啟動時兩個 prompt 都可見且各自 retire 不刪除另一個 record。只用合成 client／fixture Helper 模擬硬崩潰，讓另一個 Helper 保持執行但不再呼叫 prompt，等待至少 80 秒；以私有 runtime 測試檢查過期 record 已被週期 reaper 清除，並確認仍 active 的 record 保留。另停止所有 Helper，確認孤兒檔會留在 private runtime directory，直到下一次 Helper 啟動時的清理；沒有永久背景 daemon。這些步驟不傳送訊息、不操作 LINE／WeChat 或其他真實對話、不觸發 TCC／改權限；單一 prompt window UI 的實機驗收目前仍未執行。
 
 ### VIS-01：標記截圖、人工選點與一次性 token
 
