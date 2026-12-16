@@ -266,18 +266,45 @@ private struct MenuPathAppKitIntegration {
         let fixture = AppKitMenuFixture()
         let root = AppKitMenuNode.menu(fixture.menuBar)
         let reader = AppKitMenuPathReader(fixture: fixture)
-        let result = MenuPathResolver().resolve(["File", "Export"], from: root, using: reader)
+        let resolver = MenuPathResolver()
+        let result = resolver.resolve(["File", "Export"], from: root, using: reader)
+        let moreResult = resolver.resolve(["File", "More"], from: root, using: reader)
         guard case .success(let path) = result,
               path.steps.map(\.component) == ["File", "Export"],
               path.steps.last?.role == "AXMenuItem",
               let target = path.target,
               case .item(let leaf) = target,
-              leaf === fixture.exportItem,
-              MenuPathTargetPressPolicy.isEligible(role: path.steps.last?.role ?? "",
-                                                   childrenComplete: true,
-                                                   childRoles: [],
-                                                   pressActionAvailable: leaf.action != nil) else {
-            throw FixtureFailure("The exact File → Export AppKit leaf was not eligible for the synthetic selected-leaf case.")
+              leaf === fixture.exportItem else {
+            throw FixtureFailure("The exact File → Export AppKit leaf did not resolve for the synthetic selected-leaf case.")
+        }
+        guard case .success(let morePath) = moreResult,
+              morePath.steps.map(\.component) == ["File", "More"],
+              morePath.steps.last?.role == "AXMenuItem",
+              let moreTarget = morePath.target,
+              case .item(let moreItem) = moreTarget,
+              moreItem === fixture.moreItem else {
+            throw FixtureFailure("The exact File → More AppKit submenu item did not resolve.")
+        }
+
+        let exportChildren = try observedChildRoles(of: leaf, using: reader)
+        let moreChildren = try observedChildRoles(of: moreItem, using: reader)
+        let exportEligible = MenuPathTargetPressPolicy.isEligible(
+            role: path.steps.last?.role ?? "",
+            childrenComplete: exportChildren.complete,
+            childRoles: exportChildren.roles,
+            pressActionAvailable: leaf.action != nil)
+        let moreEligible = MenuPathTargetPressPolicy.isEligible(
+            role: morePath.steps.last?.role ?? "",
+            childrenComplete: moreChildren.complete,
+            childRoles: moreChildren.roles,
+            pressActionAvailable: moreItem.action != nil)
+        guard exportChildren.complete,
+              exportChildren.roles == [],
+              moreChildren.complete,
+              moreChildren.roles == ["AXMenu"],
+              exportEligible,
+              !moreEligible else {
+            throw FixtureFailure("Target press eligibility did not use the AppKit fixture's observed Export and More child roles.")
         }
 
         var evidence = MenuPathTargetPressEvidence()
@@ -298,6 +325,28 @@ private struct MenuPathAppKitIntegration {
               fixture.actions.acknowledgements == [ObjectIdentifier(fixture.exportItem)],
               fixture.actions.effects == [ObjectIdentifier(fixture.exportItem): 1] else {
             throw FixtureFailure("The selected Export leaf did not preserve one attempt, one acknowledgement, and one unknown-outcome effect.")
+        }
+    }
+
+    private static func observedChildRoles(of item: NSMenuItem,
+                                           using reader: AppKitMenuPathReader) throws -> (complete: Bool, roles: [String]?) {
+        let context = MenuPathReadContext(check: {}, remaining: { UInt64.max })
+        switch try reader.children(of: .item(item),
+                                   maximumCount: MenuPathLimits().maximumChildrenPerNode,
+                                   context: context) {
+        case .complete(let children):
+            var roles: [String] = []
+            for child in children {
+                switch try reader.role(of: child, context: context) {
+                case .value(let role?):
+                    roles.append(role)
+                case .value(nil), .unavailable:
+                    return (true, nil)
+                }
+            }
+            return (true, roles)
+        case .incomplete, .exceededLimit:
+            return (false, nil)
         }
     }
 }
