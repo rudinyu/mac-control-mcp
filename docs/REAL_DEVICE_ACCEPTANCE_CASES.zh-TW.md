@@ -354,13 +354,14 @@
 
 - **狀態：部分完成（安全視覺交接已交付；receiver-backed upload 尚未實作）。本機離線零派送／隱私合約 PASS（`tests/test_browser_extension.py` 26/26）；synthetic upload receiver 合約 PASS（`tests/test_synthetic_upload_receiver.py` 9/9）。真實瀏覽器、原生選檔器與瀏覽器端到端 receiver/hash 驗收仍 NOT RUN。**
 - **視覺交接離線合約：**合成 DOM fixture 核對 `input[type=file]` 的 `click` 在 DOM click 前回 `delivered:false`、`outcome_unknown:false`、`verified:false`、`fallback:"computer_use_visual"`，且不讀取或回傳本機路徑、檔名或 bytes sentinel；Swift contract fixture 只接受 `action=click`、固定 fallback enum，且三個狀態值都是精確 JSON boolean false。MCP schema 僅列出固定 fallback enum。這不是選檔或上傳通過紀錄。
+- **選檔狀態離線合約：**新版 snapshot 可在 `input[type=file]` 回傳選填的 exact boolean `file_selected`，只表示 file list 是否非空。`browser_content_fixture.js`、`test_browser_extension.py`、browser workflow 與 snapshot-diff fixtures 驗證 true／false 轉換、舊版欄位省略、錯型／非 file input fail closed，且不讀取 File 物件或回傳檔名、路徑、MIME、大小、數量、bytes／內容。選取狀態不代表已送出或 receiver 收件。
 - **本機 MCP probe：**`MCPProtocolTests.test_01_initialize_and_tools` 因 sandbox server 回報 `screen_locked=true`、`display_available=false`、Curtain fault 而安全 SKIP；沒有切換桌面或啟動 GUI。
 - **合成 receiver fixture：**只綁定 `127.0.0.1` 的 ephemeral port，使用每次新建的隨機 endpoint token；整個 multipart request body 上限為 64 KiB，且只接受一個 `file` part，只在記憶體中計數與計算 SHA-256，不寫入檔案。離線 receiver 測試直接送合成 multipart bytes，只證明單一 request 的 hash/count 合約及取消時零 request，不代表瀏覽器選檔／上傳整合或端到端 receiver/hash 驗收已通過。
 - **環境與前置條件：**完整 browser upload acceptance 尚待 upload API 可用；不得用一般網站或使用者檔案試探 input 欄位。
-- **操作步驟：**目前不啟動瀏覽器、不選檔、不注入 file input、不操作原生 file chooser。未來 API 可用時，先以 `mac_computer_use` 對瀏覽器取得新截圖，再以該截圖錨定的視覺 UI 開啟原生選檔器，只選使用者指定的合成 fixture，並在隔離 profile 對 local receiver 核對 hash。
-- **通過／失敗判準：**本切片只驗過離線 zero-dispatch／privacy contract 與 receiver 的單一合成 multipart hash/count 合約；完整 BROWSER-04 必須再證明瀏覽器實際送達指定合成檔且 receiver hash 相符，取消選檔時接收端 bytes 為零。
+- **操作步驟：**此案例目前不啟動瀏覽器、不選檔、不注入 file input、不操作原生 file chooser。未來以隔離 profile 和本機 receiver 執行時，先用最新截圖確認瀏覽器目標；`click` 回報固定視覺交接後，使用相同瀏覽器 `app`、`background:false` 的 `mac_computer_use` 新截圖和前景視覺輸入開啟原生選檔器。AX 無法確認位置時，依該張新圖以 mouse／keyboard 操作；每個動作後檢查回傳畫面，下一動作只使用最新 `screenshot_id`。先取消一次並重新 snapshot，核對新版擴充功能回報 `file_selected:false`；再重新開啟選檔器，只選使用者指定的合成 fixture，關閉面板後再 snapshot，核對唯一 file input 的 `file_selected:true`。最後只向本機 receiver 送出一次表單，獨立核對收到的內容 hash。
+- **通過／失敗判準：**取消時 `file_selected:false` 且 receiver request／bytes 為零；選擇 fixture 後只觀察到 `file_selected:true`，仍須由 receiver 的單次請求與預期 hash 證明上傳成功。測試輸出不包含檔名、路徑、MIME、大小、檔案數或內容；選取布林值不能當成上傳成功證據。
 - **停止／安全條件：**禁止讀取或上傳使用者路徑、cookie、真實文件；不可把 `mac_paste_file` 說成 browser upload。
-- **證據欄位：**implementation status、local receiver count/hash、cancelled-before-send、browser profile enum；不記檔名或路徑。
+- **證據欄位：**implementation／extension build、`file_selected` 布林值或缺欄狀態、local receiver count/hash、cancelled-before-send、browser profile enum；不記檔名或路徑。
 
 ### WORKFLOW-01：在真實 MCP session 上跑本機合成表單流程
 
