@@ -8,7 +8,11 @@ or verification.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
+import struct
+import zlib
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from html import escape
@@ -19,12 +23,20 @@ from typing import Any
 SCHEMA = "maccontrol.operation-timeline"
 LEGACY_SCHEMA_VERSION = 1
 PREVIOUS_SCHEMA_VERSION = 2
-SCHEMA_VERSION = 3
-_SUPPORTED_SCHEMA_VERSIONS = frozenset({LEGACY_SCHEMA_VERSION, PREVIOUS_SCHEMA_VERSION, SCHEMA_VERSION})
+SCHEMA_VERSION = 4
+_SUPPORTED_SCHEMA_VERSIONS = frozenset({1, 2, 3, SCHEMA_VERSION})
 MAX_EVENTS = 256
-MAX_JSON_BYTES = 65_536
-MAX_HTML_BYTES = 262_144
+MAX_JSON_BYTES = 6 * 1_024 * 1_024
+MAX_HTML_BYTES = 8 * 1_024 * 1_024
 MAX_DURATION_MS = 86_400_000
+MAX_FRAME_DIMENSION = 4_096
+MAX_FRAME_PIXELS = 4_000_000
+MAX_TIMELINE_FRAMES = 16
+MAX_MASK_RECTANGLES = 64
+MAX_FRAME_PNG_BYTES = 2 * 1_024 * 1_024
+MAX_TOTAL_FRAME_BYTES = 4 * 1_024 * 1_024
+_MASK_RGBA = b"\x00\x00\x00\xff"
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 _BROWSER_OPERATION_PATH = "browser_dom"
 _COMPUTER_OPERATION_PATH = "computer_use_visual"
@@ -77,6 +89,7 @@ _BASE_FIELDS = frozenset({"sequence", "operation_path", "call_kind", "step_kind"
 _OPTIONAL_FIELDS = frozenset({"action", "failure_kind"})
 _V3_OPTIONAL_FIELDS = _OPTIONAL_FIELDS | frozenset({"result_classification", "tool_reported_delivery"})
 _ENVELOPE_FIELDS = frozenset({"schema", "version", "events"})
+_V4_ENVELOPE_FIELDS = frozenset({"schema", "version", "events", "frames"})
 _LEGACY_V1_EVENT_COUNT_FIELD = "legacy_v1_event_count"
 _HTML_PREFIX = """<!doctype html>
 <html lang="en">
@@ -101,6 +114,7 @@ h1 { margin-top: 0; }
 .event-details div { min-width: 0; }
 .event-details dt { color: #59677c; font-size: .8rem; }
 .event-details dd { margin: .1rem 0 0; overflow-wrap: anywhere; font-family: ui-monospace, monospace; }
+.redacted-frame { display: block; max-width: 100%; height: auto; margin-top: 1rem; border: 1px solid #dbe2ec; }
 .empty { padding: 1rem; background: #fff; border: 1px solid #dbe2ec; border-radius: .5rem; }
 @media (max-width: 40rem) { body { padding: 1rem; } }
 </style>
@@ -108,7 +122,7 @@ h1 { margin-top: 0; }
 <body>
 <main>
 <h1>Operation timeline</h1>
-<p class="notice">Metadata only. Tool-reported status does not establish actual delivery or verification.</p>
+<p class="notice">Redacted frames and metadata. Tool-reported status does not establish actual delivery or verification.</p>
 """
 _HTML_SUFFIX = """</main>
 </body>
@@ -153,13 +167,50 @@ class TimelineEvent:
         return result
 
 
+@dataclass(frozen=True)
+class TimelineFrame:
+    """Immutable review record containing only an encoded, redacted PNG."""
+
+    event_sequence: int
+    width: int
+    height: int
+    mask_rectangles: tuple[tuple[int, int, int, int], ...]
+    png_bytes: bytes
+
+    def __post_init__(self) -> None:
+        if type(self.event_sequence) is not int or not 1 <= self.event_sequence <= MAX_EVENTS:
+            raise ValueError("frame event sequence is outside the supported bounds")
+        _validate_dimensions(self.width, self.height)
+        if (type(self.mask_rectangles) is not tuple or
+                any(type(rectangle) is not tuple for rectangle in self.mask_rectangles)):
+            raise TypeError("frame mask rectangles must be immutable tuples")
+        _validate_mask_rectangles(self.mask_rectangles, self.width, self.height)
+        if type(self.png_bytes) is not bytes:
+            raise TypeError("frame PNG must be immutable bytes")
+        if not 1 <= len(self.png_bytes) <= MAX_FRAME_PNG_BYTES:
+            raise ValueError("frame PNG is outside the supported byte bounds")
+        _validate_frame_pixels(
+            self.width,
+            self.height,
+            self.mask_rectangles,
+            self.png_bytes,
+        )
+
+    def as_dict(self) -> dict[str, Any]:
+        """Return a fresh JSON-safe representation of this validated frame."""
+
+        _validate_frame_record(self, self.event_sequence)
+        return _frame_as_dict(self)
+
+
 class OperationTimeline:
     """A bounded, opt-in in-memory timeline with deterministic JSON export/import."""
 
-    __slots__ = ("_events", "_version", "_legacy_v1_event_count")
+    __slots__ = ("_events", "_frames", "_version", "_legacy_v1_event_count")
 
     def __init__(self) -> None:
         self._events: list[TimelineEvent] = []
+        self._frames: list[TimelineFrame] = []
         self._version = SCHEMA_VERSION
         self._legacy_v1_event_count = 0
 
@@ -268,10 +319,58 @@ class OperationTimeline:
 
         return iter(tuple(self._events))
 
+    @property
+    def frames(self) -> tuple[TimelineFrame, ...]:
+        """Return an immutable snapshot of validated redacted frame records."""
+
+        return tuple(sorted(self._frames, key=lambda frame: frame.event_sequence))
+
+    def attach_redacted_frame(
+        self,
+        event_sequence: int,
+        *,
+        width: int,
+        height: int,
+        rgba_pixels: bytes,
+        mask_rectangles: tuple[tuple[int, int, int, int], ...],
+    ) -> TimelineFrame:
+        """Mask caller-supplied RGBA pixels before retaining only a PNG.
+
+        Each rectangle is ``(x, y, width, height)`` in pixels and is filled
+        with opaque black. This method never captures a screen or scans results.
+        """
+
+        if type(event_sequence) is not int or not 1 <= event_sequence <= len(self._events):
+            raise ValueError("frame event sequence does not identify an existing event")
+        if any(frame.event_sequence == event_sequence for frame in self._frames):
+            raise ValueError("a frame is already associated with this event")
+        if len(self._frames) >= MAX_TIMELINE_FRAMES:
+            raise OverflowError("operation timeline frame limit reached")
+
+        _validate_dimensions(width, height)
+        masks = _validate_mask_rectangles(mask_rectangles, width, height)
+        if type(rgba_pixels) is not bytes or len(rgba_pixels) != width * height * 4:
+            raise ValueError("RGBA pixel buffer has an invalid type or length")
+
+        masked = _apply_opaque_masks(rgba_pixels, width, height, masks)
+        png_bytes = _encode_png_rgba(width, height, masked)
+        if len(png_bytes) > MAX_FRAME_PNG_BYTES:
+            raise ValueError("redacted PNG exceeds the per-frame byte limit")
+        if sum(len(frame.png_bytes) for frame in self._frames) + len(png_bytes) > MAX_TOTAL_FRAME_BYTES:
+            raise ValueError("redacted frames exceed the aggregate byte limit")
+
+        frame = TimelineFrame(event_sequence, width, height, masks, png_bytes)
+        if self._version == LEGACY_SCHEMA_VERSION:
+            self._legacy_v1_event_count = len(self._events)
+        self._frames.append(frame)
+        self._version = SCHEMA_VERSION
+        return frame
+
     def clear(self) -> None:
         """Clear only this in-memory timeline."""
 
         self._events.clear()
+        self._frames.clear()
         self._legacy_v1_event_count = 0
 
     def to_json(self) -> str:
@@ -282,7 +381,12 @@ class OperationTimeline:
             "version": self._version,
             "events": [event.as_dict() for event in self._events],
         }
-        if self._version in {PREVIOUS_SCHEMA_VERSION, SCHEMA_VERSION} and self._legacy_v1_event_count:
+        if self._version == SCHEMA_VERSION:
+            payload["frames"] = [
+                _frame_as_dict(frame)
+                for frame in _validate_frame_collection(self._frames, len(self._events))
+            ]
+        if self._version in {2, 3, SCHEMA_VERSION} and self._legacy_v1_event_count:
             payload[_LEGACY_V1_EVENT_COUNT_FIELD] = self._legacy_v1_event_count
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
         if len(encoded.encode("utf-8")) > MAX_JSON_BYTES:
@@ -293,6 +397,7 @@ class OperationTimeline:
         """Render a bounded static HTML view of validated, allowlisted metadata."""
 
         events = tuple(self._events)
+        frames = _validate_frame_collection(self._frames, len(events))
         if len(events) > MAX_EVENTS:
             raise ValueError("operation timeline event list is invalid or too large")
 
@@ -354,6 +459,16 @@ class OperationTimeline:
                     )
                     append(f'    <div><dt>Tool-reported delivery</dt><dd>{delivery}</dd></div>\n')
                 append('  </dl>\n')
+                for frame in frames:
+                    if frame.event_sequence != expected_sequence:
+                        continue
+                    encoded_png = base64.b64encode(frame.png_bytes).decode("ascii")
+                    append(
+                        '  <img class="redacted-frame" '
+                        f'width="{frame.width}" height="{frame.height}" '
+                        f'src="data:image/png;base64,{encoded_png}" '
+                        'alt="Redacted screenshot frame">\n'
+                    )
                 append('</li>\n')
             append('</ol>\n')
         append(_HTML_SUFFIX)
@@ -392,9 +507,15 @@ class OperationTimeline:
         if not isinstance(payload, Mapping):
             raise ValueError("operation timeline JSON has an unsupported envelope")
         schema_version = payload.get("version")
-        allowed_envelopes = {_ENVELOPE_FIELDS}
-        if type(schema_version) is int and schema_version in {PREVIOUS_SCHEMA_VERSION, SCHEMA_VERSION}:
-            allowed_envelopes.add(_ENVELOPE_FIELDS | {_LEGACY_V1_EVENT_COUNT_FIELD})
+        if schema_version == SCHEMA_VERSION:
+            allowed_envelopes = {
+                _V4_ENVELOPE_FIELDS,
+                _V4_ENVELOPE_FIELDS | {_LEGACY_V1_EVENT_COUNT_FIELD},
+            }
+        else:
+            allowed_envelopes = {_ENVELOPE_FIELDS}
+            if type(schema_version) is int and schema_version in {2, 3}:
+                allowed_envelopes.add(_ENVELOPE_FIELDS | {_LEGACY_V1_EVENT_COUNT_FIELD})
         if frozenset(payload) not in allowed_envelopes:
             raise ValueError("operation timeline JSON has an unsupported envelope")
         if (payload.get("schema") != SCHEMA or type(schema_version) is not int or
@@ -422,7 +543,235 @@ class OperationTimeline:
                 allow_legacy_unclassified=expected_sequence <= timeline._legacy_v1_event_count,
             )
             timeline._events.append(event)
+        if schema_version == SCHEMA_VERSION:
+            timeline._frames = _frames_from_mappings(payload.get("frames"), len(timeline._events))
         return timeline
+
+
+def _validate_dimensions(width: int, height: int) -> None:
+    if (type(width) is not int or type(height) is not int or
+            not 1 <= width <= MAX_FRAME_DIMENSION or
+            not 1 <= height <= MAX_FRAME_DIMENSION or
+            width * height > MAX_FRAME_PIXELS):
+        raise ValueError("frame dimensions are outside the supported bounds")
+
+
+def _validate_mask_rectangles(
+    mask_rectangles: tuple[tuple[int, int, int, int], ...] | list[tuple[int, int, int, int]],
+    width: int,
+    height: int,
+) -> tuple[tuple[int, int, int, int], ...]:
+    if type(mask_rectangles) not in {tuple, list}:
+        raise ValueError("mask rectangles must be a bounded list or tuple")
+    if not 1 <= len(mask_rectangles) <= MAX_MASK_RECTANGLES:
+        raise ValueError("mask rectangle count is outside the supported bounds")
+    validated: list[tuple[int, int, int, int]] = []
+    for rectangle in mask_rectangles:
+        if type(rectangle) not in {tuple, list} or len(rectangle) != 4:
+            raise ValueError("each mask rectangle must contain four integers")
+        x, y, rect_width, rect_height = rectangle
+        if any(type(value) is not int for value in rectangle):
+            raise ValueError("mask rectangle values must be integers")
+        if (x < 0 or y < 0 or rect_width < 1 or rect_height < 1 or
+                x + rect_width > width or y + rect_height > height):
+            raise ValueError("mask rectangle is outside the frame")
+        validated.append((x, y, rect_width, rect_height))
+    return tuple(validated)
+
+
+def _apply_opaque_masks(
+    rgba_pixels: bytes,
+    width: int,
+    height: int,
+    mask_rectangles: tuple[tuple[int, int, int, int], ...],
+) -> bytes:
+    """Return a masked copy; callers retain only the encoded PNG result."""
+
+    masked = bytearray(rgba_pixels)
+    for x, y, rect_width, rect_height in mask_rectangles:
+        mask_row = _MASK_RGBA * rect_width
+        for row in range(y, y + rect_height):
+            start = (row * width + x) * 4
+            masked[start:start + len(mask_row)] = mask_row
+    return bytes(masked)
+
+
+def _png_chunk(kind: bytes, data: bytes) -> bytes:
+    return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+
+def _encode_png_rgba(width: int, height: int, rgba_pixels: bytes) -> bytes:
+    if type(rgba_pixels) is not bytes or len(rgba_pixels) != width * height * 4:
+        raise ValueError("RGBA pixel buffer has an invalid type or length")
+    scanlines = b"".join(
+        b"\x00" + rgba_pixels[row * width * 4:(row + 1) * width * 4]
+        for row in range(height)
+    )
+    header = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    return (
+        _PNG_SIGNATURE
+        + _png_chunk(b"IHDR", header)
+        + _png_chunk(b"IDAT", zlib.compress(scanlines, level=9))
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+def _decode_png_rgba(png_bytes: bytes) -> tuple[int, int, bytes]:
+    """Validate the minimal PNG form emitted here and return its RGBA pixels."""
+
+    if (type(png_bytes) is not bytes or not 45 <= len(png_bytes) <= MAX_FRAME_PNG_BYTES or
+            not png_bytes.startswith(_PNG_SIGNATURE)):
+        raise ValueError("redacted PNG has an invalid signature or size")
+    cursor = len(_PNG_SIGNATURE)
+    chunks: list[tuple[bytes, bytes]] = []
+    expected_chunk_kinds = (b"IHDR", b"IDAT", b"IEND")
+    while cursor < len(png_bytes):
+        if len(chunks) >= len(expected_chunk_kinds):
+            raise ValueError("redacted PNG chunk structure is unsupported")
+        if len(png_bytes) - cursor < 12:
+            raise ValueError("redacted PNG has a truncated chunk")
+        chunk_length = struct.unpack_from(">I", png_bytes, cursor)[0]
+        chunk_end = cursor + 12 + chunk_length
+        if chunk_end > len(png_bytes):
+            raise ValueError("redacted PNG chunk exceeds its bounds")
+        kind = png_bytes[cursor + 4:cursor + 8]
+        if kind != expected_chunk_kinds[len(chunks)]:
+            raise ValueError("redacted PNG chunk structure is unsupported")
+        data = png_bytes[cursor + 8:cursor + 8 + chunk_length]
+        if ((kind == b"IHDR" and chunk_length != 13) or
+                (kind == b"IEND" and chunk_length != 0)):
+            raise ValueError("redacted PNG header or end chunk is invalid")
+        expected_crc = struct.unpack_from(">I", png_bytes, cursor + 8 + chunk_length)[0]
+        if zlib.crc32(kind + data) & 0xFFFFFFFF != expected_crc:
+            raise ValueError("redacted PNG chunk checksum is invalid")
+        chunks.append((kind, data))
+        cursor = chunk_end
+    if cursor != len(png_bytes) or len(chunks) != len(expected_chunk_kinds):
+        raise ValueError("redacted PNG chunk structure is unsupported")
+    if len(chunks[0][1]) != 13 or chunks[2][1] != b"":
+        raise ValueError("redacted PNG header or end chunk is invalid")
+    width, height, bit_depth, color_type, compression, filtering, interlace = struct.unpack(
+        ">IIBBBBB", chunks[0][1]
+    )
+    _validate_dimensions(width, height)
+    if (bit_depth, color_type, compression, filtering, interlace) != (8, 6, 0, 0, 0):
+        raise ValueError("redacted PNG format is unsupported")
+    expected_size = height * (width * 4 + 1)
+    decoder = zlib.decompressobj()
+    try:
+        scanlines = decoder.decompress(chunks[1][1], expected_size + 1)
+        if len(scanlines) > expected_size or decoder.unconsumed_tail:
+            raise ValueError("redacted PNG pixel data exceeds its bounds")
+    except zlib.error as exc:
+        raise ValueError("redacted PNG pixel data is invalid") from exc
+    if (len(scanlines) != expected_size or not decoder.eof or
+            decoder.unconsumed_tail or decoder.unused_data or
+            any(scanlines[row * (width * 4 + 1)] != 0 for row in range(height))):
+        raise ValueError("redacted PNG pixel data has an invalid shape")
+    rgba_pixels = b"".join(
+        scanlines[row * (width * 4 + 1) + 1:(row + 1) * (width * 4 + 1)]
+        for row in range(height)
+    )
+    return width, height, rgba_pixels
+
+
+def _frame_as_dict(frame: TimelineFrame) -> dict[str, Any]:
+    return {
+        "event_sequence": frame.event_sequence,
+        "width": frame.width,
+        "height": frame.height,
+        "mask_rectangles": [list(rectangle) for rectangle in frame.mask_rectangles],
+        "png_base64": base64.b64encode(frame.png_bytes).decode("ascii"),
+    }
+
+
+def _validate_frame_pixels(
+    width: int,
+    height: int,
+    mask_rectangles: tuple[tuple[int, int, int, int], ...],
+    png_bytes: bytes,
+) -> None:
+    decoded_width, decoded_height, rgba_pixels = _decode_png_rgba(png_bytes)
+    if (decoded_width, decoded_height) != (width, height):
+        raise ValueError("redacted PNG dimensions do not match the frame record")
+    for x, y, rect_width, rect_height in mask_rectangles:
+        expected_mask_row = _MASK_RGBA * rect_width
+        for row in range(y, y + rect_height):
+            start = (row * decoded_width + x) * 4
+            if rgba_pixels[start:start + len(expected_mask_row)] != expected_mask_row:
+                raise ValueError("declared mask rectangle is not fully masked")
+
+
+def _validate_frame_record(frame: TimelineFrame, event_count: int) -> TimelineFrame:
+    if type(frame) is not TimelineFrame:
+        raise ValueError("timeline frame record is invalid")
+    if type(frame.event_sequence) is not int or not 1 <= frame.event_sequence <= event_count:
+        raise ValueError("frame event sequence does not identify an existing event")
+    _validate_dimensions(frame.width, frame.height)
+    masks = _validate_mask_rectangles(frame.mask_rectangles, frame.width, frame.height)
+    if type(frame.png_bytes) is not bytes or len(frame.png_bytes) > MAX_FRAME_PNG_BYTES:
+        raise ValueError("redacted PNG exceeds the per-frame byte limit")
+    _validate_frame_pixels(frame.width, frame.height, masks, frame.png_bytes)
+    return frame
+
+
+def _validate_frame_collection(
+    frames: list[TimelineFrame] | tuple[TimelineFrame, ...],
+    event_count: int,
+) -> tuple[TimelineFrame, ...]:
+    if len(frames) > MAX_TIMELINE_FRAMES:
+        raise ValueError("operation timeline frame list is invalid or too large")
+    validated = tuple(sorted(
+        (_validate_frame_record(frame, event_count) for frame in frames),
+        key=lambda frame: frame.event_sequence,
+    ))
+    if len({frame.event_sequence for frame in validated}) != len(validated):
+        raise ValueError("timeline frame event association is duplicated")
+    if sum(len(frame.png_bytes) for frame in validated) > MAX_TOTAL_FRAME_BYTES:
+        raise ValueError("redacted frames exceed the aggregate byte limit")
+    return validated
+
+
+def _frames_from_mappings(raw_frames: Any, event_count: int) -> list[TimelineFrame]:
+    if type(raw_frames) is not list or len(raw_frames) > MAX_TIMELINE_FRAMES:
+        raise ValueError("operation timeline frame list is invalid or too large")
+    frames: list[TimelineFrame] = []
+    previous_sequence = 0
+    aggregate_bytes = 0
+    for raw_frame in raw_frames:
+        if type(raw_frame) is not dict or set(raw_frame) != {
+            "event_sequence", "width", "height", "mask_rectangles", "png_base64",
+        }:
+            raise ValueError("timeline frame has an unsupported shape")
+        event_sequence = raw_frame["event_sequence"]
+        width = raw_frame["width"]
+        height = raw_frame["height"]
+        if type(event_sequence) is not int or event_sequence <= previous_sequence:
+            raise ValueError("timeline frame sequence must be unique and ordered")
+        if event_sequence > event_count:
+            raise ValueError("frame event sequence does not identify an existing event")
+        previous_sequence = event_sequence
+        _validate_dimensions(width, height)
+        raw_masks = raw_frame["mask_rectangles"]
+        if type(raw_masks) is not list:
+            raise ValueError("timeline frame mask list is invalid")
+        masks = _validate_mask_rectangles(raw_masks, width, height)
+        encoded_png = raw_frame["png_base64"]
+        max_base64_length = 4 * ((MAX_FRAME_PNG_BYTES + 2) // 3)
+        if type(encoded_png) is not str or not 1 <= len(encoded_png) <= max_base64_length:
+            raise ValueError("timeline frame PNG encoding exceeds its bounds")
+        try:
+            png_bytes = base64.b64decode(encoded_png, validate=True)
+        except (ValueError, binascii.Error) as exc:
+            raise ValueError("timeline frame PNG encoding is invalid") from exc
+        if base64.b64encode(png_bytes).decode("ascii") != encoded_png:
+            raise ValueError("timeline frame PNG encoding is not canonical")
+        frame = TimelineFrame(event_sequence, width, height, masks, png_bytes)
+        aggregate_bytes += len(frame.png_bytes)
+        if aggregate_bytes > MAX_TOTAL_FRAME_BYTES:
+            raise ValueError("redacted frames exceed the aggregate byte limit")
+        frames.append(frame)
+    return frames
 
 
 def _make_event(
@@ -520,7 +869,7 @@ def _event_from_mapping(
     if not isinstance(raw_event, Mapping):
         raise ValueError("timeline event must be an object")
     keys = set(raw_event)
-    if schema_version == SCHEMA_VERSION:
+    if schema_version >= 3:
         optional_fields = _V3_OPTIONAL_FIELDS
     elif schema_version == PREVIOUS_SCHEMA_VERSION:
         optional_fields = _OPTIONAL_FIELDS

@@ -151,9 +151,21 @@ OpenAI action 中其他 click buttons，以及上表未明列支援 modifier 的
 
 ## 選用的本機操作時間軸
 
-`OpenAIComputerAdapter`、`AnthropicComputerAdapter` 和兩個 async counterpart 都接受 `timeline=OperationTimeline()`；省略時不記錄。Adapter 每次實際呼叫 transport 後，只記固定 `computer_use_visual` 路徑、`screenshot`／`zoom`／`click`／`double_click`／`right_click`／`middle_click`／`drag`／`move`／`scroll`／`type`／`key` enum、耗時毫秒，以及 `transport_returned` 或 `transport_raised`。直接呼叫原生 `mac_computer_use` 時，timeline wrapper 只查看頂層 `action` 值；僅在它是既有固定 computer-use enum（包括 `wait_region`）時，才以 `computer_use_visual` 路徑記錄該 enum。缺少／格式錯誤／未知 action 仍原樣透傳一次、不記錄。事件不含 ROI、OCR 文字、`include_text_diff`、`text_changed`、screenshot ID 或任何其他參數。時間軸 schema v3 保留舊版相容性；只有 transport 拋錯時才記固定 `failure_kind`：`timeout`、`transport_error` 或 `interrupted`。目前 adapter 不支援的動作不會被派送，也不會產生事件。
+`OpenAIComputerAdapter`、`AnthropicComputerAdapter` 和兩個 async counterpart 都接受 `timeline=OperationTimeline()`；省略時不記錄。Adapter 每次實際呼叫 transport 後，只記固定 `computer_use_visual` 路徑、`screenshot`／`zoom`／`click`／`double_click`／`right_click`／`middle_click`／`drag`／`move`／`scroll`／`type`／`key` enum、耗時毫秒，以及 `transport_returned` 或 `transport_raised`。直接呼叫原生 `mac_computer_use` 時，timeline wrapper 只查看頂層 `action` 值；僅在它是既有固定 computer-use enum（包括 `wait_region`）時，才以 `computer_use_visual` 路徑記錄該 enum。缺少／格式錯誤／未知 action 仍原樣透傳一次、不記錄。事件不含 ROI、OCR 文字、`include_text_diff`、`text_changed`、screenshot ID 或任何其他參數。時間軸 schema v4 保留 v1／v2／v3 嚴格匯入；舊版未修改匯出時保留原 schema 和 legacy v1 prefix marker。只有 transport 拋錯時才記固定 `failure_kind`：`timeout`、`transport_error` 或 `interrupted`。目前 adapter 不支援的動作不會被派送，也不會產生事件。
 
-事件不包含 App／視窗識別、provider call/tool ID、座標、修飾鍵、鍵名、輸入文字、URL、截圖 ID、JPEG／OCR、回應本文、例外類別／文字／物件。原生 MCP wrapper 只會從已允許工具的回傳結果辨認固定 `result_classification`：`tool_reported_error`、`tool_reported_delivery` 或 `no_delivery_evidence`；有明確 delivery 值時另記 `delivered_true`／`delivered_false`／`delivered_unknown`。這些值標示工具回報的內容，不證明實際效果或完成驗證。時間軸只在記憶體保存；呼叫端可自行使用 `to_json()` 匯出，`replay()` 只檢視已消毒事件且不派送任何 transport。v1／v2 JSON 仍可嚴格匯入；未修改的輸入匯出保留原版本，新增記錄時升級至 v3。記錄器已滿或記錄過程拋錯時會略過該筆，adapter 的 dispatch、token 消耗、錯誤處理及回傳圖片維持原有行為。此選項不會額外呼叫 provider API 或增加桌面輸入。
+事件不包含 App／視窗識別、provider call/tool ID、座標、修飾鍵、鍵名、輸入文字、URL、截圖 ID、JPEG／OCR、回應本文、例外類別／文字／物件。原生 MCP wrapper 只會從已允許工具的回傳結果辨認固定 `result_classification`：`tool_reported_error`、`tool_reported_delivery` 或 `no_delivery_evidence`；有明確 delivery 值時另記 `delivered_true`／`delivered_false`／`delivered_unknown`。這些值標示工具回報的內容，不證明實際效果或完成驗證。時間軸只在記憶體保存；呼叫端可自行使用 `to_json()` 匯出，`replay()` 只檢視已消毒事件且不派送任何 transport。未修改的 v1／v2／v3 JSON 匯入後保留原版本與原有欄位；新增事件或 frame 時升級至 v4。記錄器已滿或記錄過程拋錯時會略過該筆，adapter 的 dispatch、token 消耗、錯誤處理及回傳圖片維持原有行為。此選項不會額外呼叫 provider API 或增加桌面輸入。
+
+只有 caller 明確呼叫 `OperationTimeline.attach_redacted_frame(...)` 才會加入 frame；caller 必須提供既有 event sequence、RGBA bytes、寬高和以像素表示的 `(x, y, width, height)` 遮罩矩形，每個 event 最多關聯一張 frame，且每 frame 必須提供 1–64 個矩形。每個矩形在 PNG 編碼前固定填成不透明黑色。程式不自動擷取畫面、不掃描工具結果，也不保留 caller 的 raw RGBA buffer；timeline 只保存不可變的 frame review record 與遮罩後 PNG bytes。限制為每邊最多 4,096 像素、每 frame 最多 4,000,000 pixels／2 MiB PNG、每個時間軸最多 16 個 frame／4 MiB PNG。v4 JSON 只匯出 PNG 的 base64、尺寸、event sequence 和矩形；匯入會限制結構及大小、檢查 PNG chunk/checksum/像素形狀，並確認所宣告的矩形在解碼後仍是固定的不透明黑色。HTML 是靜態、無 JavaScript 的檢視頁，只嵌入已驗證 PNG，固定使用 `Redacted screenshot frame` alt 文字。JSON 限 6 MiB、HTML 限 8 MiB，超出即拒絕。這是 caller 管理像素與遮罩的本機合成資料路徑；尚未接上實際 screenshot 擷取或在真實裝置／live source 驗證遮罩位置。
+
+```python
+frame = timeline.attach_redacted_frame(
+    event_sequence=event.sequence,
+    width=image_width,
+    height=image_height,
+    rgba_pixels=caller_supplied_rgba_bytes,
+    mask_rectangles=((left, top, mask_width, mask_height),),
+)
+```
 
 若 caller 明確要從先前匯出的 JSON 檔案離線檢視，可使用 `clients.maccontrol_operation_timeline_io.import_operation_timeline_json(source)`。source 必須由 caller 提供；helper 以 `O_NOFOLLOW` 開啟 read-only 檔案，若平台沒有此旗標則 fail closed，並以 `O_NONBLOCK` 避免 FIFO 開啟時等待。只接受 regular file，最多讀取 `MAX_JSON_BYTES + 1` bytes，再交給 `OperationTimeline.from_json(bytes)` 做既有嚴格 schema 驗證；symlink、非 regular file、超量、格式錯誤或非 UTF-8 輸入都會拒絕，錯誤不回顯檔案內容。
 
@@ -196,7 +208,7 @@ Async wrapper 只 `await` 一次並原樣轉交工具名稱、arguments 物件�
 
 ## 驗證狀態與限制
 
-`python3 -B tests/test_computer_client.py` 使用合成 JPEG marker 與 fake MCP transport，離線檢查 provider 參數和 mouse modifier 映射、Anthropic zoom sync／async 區域驗證、crop 與完整 token 尺寸分離、hold_key key/chord 映射和整數毫秒界線、錯誤 duration 預派送拒絕、唯讀 evidence、失敗／取消時 token 作廢、輸入座標仍限於完整視窗尺寸、錯誤 chord／zoom 欄位在 dispatch 前拒絕、target pinning、OpenAI 與 Anthropic sync／async 1–16 action 批次的 click→type token 更新、空／17 項超限／中途 observation／後續格式錯誤的整批預驗證拒絕、ID 檢查、timeout stop/halt/no retry、keyboard readiness、partial result 的最後成功截圖、尺寸變更時停止座標派送、async cancellation 傳播、provider result shape，以及兩 provider adapter 的 timeline 隱私／記錄器行為。`ComputerUseZoomTests.swift` 覆蓋 half-open pixel mapping、邊界與無效區域、實際 crop 尺寸、Anthropic JPEG 上限與比例。`test_protocol.py` 檢查 MCP schema 的 zoom action、region 和分離的 JPEG 尺寸欄位。這些是離線合成測試；未呼叫 provider API，也未操作真實 GUI 或視窗。`python3 -B tests/test_maccontrol_browser_workflow.py` 覆蓋 browser workflow transport 行為。`python3 -B tests/test_maccontrol_operation_timeline.py` 驗證 browser-only v1 和 native MCP v2 byte-stable round-trip、v3 升級、computer-use／native MCP enum（含 `wait_region`）、工具回傳結果分類的有限 allowlist 與隱私、HTML 標籤及 replay 不派送。真實 macOS MCP session 的 transport 仍由呼叫端供應；此切片沒有完成第 19 項或實機 hold_key／zoom／batch 驗收。
+`python3 -B tests/test_computer_client.py` 使用合成 JPEG marker 與 fake MCP transport，離線檢查 provider 參數和 mouse modifier 映射、Anthropic zoom sync／async 區域驗證、crop 與完整 token 尺寸分離、hold_key key/chord 映射和整數毫秒界線、錯誤 duration 預派送拒絕、唯讀 evidence、失敗／取消時 token 作廢、輸入座標仍限於完整視窗尺寸、錯誤 chord／zoom 欄位在 dispatch 前拒絕、target pinning、OpenAI 與 Anthropic sync／async 1–16 action 批次的 click→type token 更新、空／17 項超限／中途 observation／後續格式錯誤的整批預驗證拒絕、ID 檢查、timeout stop/halt/no retry、keyboard readiness、partial result 的最後成功截圖、尺寸變更時停止座標派送、async cancellation 傳播、provider result shape，以及兩 provider adapter 的 timeline 隱私／記錄器行為。`ComputerUseZoomTests.swift` 覆蓋 half-open pixel mapping、邊界與無效區域、實際 crop 尺寸、Anthropic JPEG 上限與比例。`test_protocol.py` 檢查 MCP schema 的 zoom action、region 和分離的 JPEG 尺寸欄位。這些是離線合成測試；未呼叫 provider API，也未操作真實 GUI 或視窗。`python3 -B tests/test_maccontrol_browser_workflow.py` 覆蓋 browser workflow transport 行為。`python3 -B tests/test_maccontrol_operation_timeline.py` 驗證 v1／v2／v3 byte-stable round-trip、legacy v1 prefix marker、v4 upgrade 和合成 RGBA mask／PNG JSON／HTML import/export、size limits 與 clear；並檢查 computer-use／native MCP enum（含 `wait_region`）、工具回傳結果分類的有限 allowlist 與隱私、HTML 標籤及 replay 不派送。合成像素測試不代表真實截圖來源或實機遮罩驗收；真實 macOS MCP session 的 transport 仍由呼叫端供應，這也沒有完成第 19 項或實機 hold_key／zoom／batch 驗收。
 
 ## 官方 schema 來源
 
