@@ -8,6 +8,7 @@ import Foundation
 final class SharedLock: @unchecked Sendable {
     private let path: String
     private var descriptor: Int32 = -1
+    private var access: SharedLockAccess?
     // The recording lock is released from the recording process's termination handler, on another thread.
     private let guardLock = NSLock()
 
@@ -33,10 +34,24 @@ final class SharedLock: @unchecked Sendable {
         return descriptor >= 0
     }
 
-    // Takes the lock if no other server holds it. Throws only when the lock file cannot be used.
+    // Takes the exclusive lock if no other server holds it. Throws only when the lock file cannot be used.
     func tryLock() throws -> Bool {
+        try tryLock(access: .exclusive)
+    }
+
+    // Takes a shared lock that remains compatible with readers but blocks older exclusive Helpers.
+    func trySharedLock() throws -> Bool {
+        try tryLock(access: .shared)
+    }
+
+    private func tryLock(access requestedAccess: SharedLockAccess) throws -> Bool {
         guardLock.lock(); defer { guardLock.unlock() }
-        if descriptor >= 0 { return true }
+        if descriptor >= 0 {
+            guard access == requestedAccess else {
+                throw ToolFailure("A held shared lock cannot change between shared and exclusive access.", .internalError)
+            }
+            return true
+        }
         let opened = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard opened >= 0 else {
             throw ToolFailure("Could not open \(path) to coordinate with other mac-control servers: \(String(cString: strerror(errno))).", .internalError)
@@ -47,19 +62,30 @@ final class SharedLock: @unchecked Sendable {
             close(opened)
             throw ToolFailure("\(path) belongs to another user, so mac-control cannot coordinate with your other servers. Remove it and try again.", .setup)
         }
-        guard flock(opened, LOCK_EX | LOCK_NB) == 0 else {
+        guard flock(opened, requestedAccess.flockOperation | LOCK_NB) == 0 else {
             close(opened)
             return false
         }
         descriptor = opened
+        access = requestedAccess
         return true
     }
 
-    // Waits up to timeout for the lock, checking for cancellation, and returns whether it was taken.
+    // Waits up to timeout for the exclusive lock, checking for cancellation.
     func lock(timeout: TimeInterval, cancellation: Cancellation) throws -> Bool {
+        try lock(timeout: timeout, cancellation: cancellation, access: .exclusive)
+    }
+
+    // Waits up to timeout for shared access, checking for cancellation.
+    func lockShared(timeout: TimeInterval, cancellation: Cancellation) throws -> Bool {
+        try lock(timeout: timeout, cancellation: cancellation, access: .shared)
+    }
+
+    private func lock(timeout: TimeInterval, cancellation: Cancellation,
+                      access requestedAccess: SharedLockAccess) throws -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         while true {
-            if try tryLock() { return true }
+            if try tryLock(access: requestedAccess) { return true }
             try cancellation.check()
             if Date() >= deadline { return false }
             usleep(50_000)
@@ -71,5 +97,18 @@ final class SharedLock: @unchecked Sendable {
         guard descriptor >= 0 else { return }
         close(descriptor)
         descriptor = -1
+        access = nil
+    }
+}
+
+private enum SharedLockAccess: Equatable {
+    case shared
+    case exclusive
+
+    var flockOperation: Int32 {
+        switch self {
+        case .shared: return LOCK_SH
+        case .exclusive: return LOCK_EX
+        }
     }
 }

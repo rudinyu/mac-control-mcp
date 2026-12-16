@@ -19,10 +19,12 @@ private func check(_ name: String, _ passed: Bool, _ detail: @autoclosure () -> 
 // Apps by PID, with when each started; an app that quits is removed.
 private final class FakeProcesses {
     var starts: [pid_t: timeval] = [:]
+    var bundles: [pid_t: String] = [:]
     func launch(_ pid: pid_t, at second: Int) { starts[pid] = timeval(tv_sec: second, tv_usec: 0) }
     // Snapshots hold only three refs here, so tests can fill them.
     func registry() -> RefRegistry {
         RefRegistry(processStart: { self.starts[$0] }, isRunning: { self.starts[$0] != nil }, appName: { self.starts[$0] == nil ? nil : "App \($0)" },
+                    appBundleIdentifier: { self.bundles[$0] },
                     refLimit: 3)
     }
 }
@@ -194,6 +196,33 @@ private enum RefRegistryTests {
               "\(handoffRefs.lookup(oldHandoffRef))")
         guard let afterHandoff = handoffRefs.owner(100) else { exit(1) }
         check("a fresh Accessibility read starts a new snapshot", afterHandoff.snapshot != beforeHandoff.snapshot)
+
+        let generationProcesses = FakeProcesses()
+        generationProcesses.launch(800, at: 1)
+        generationProcesses.bundles[800] = "org.example.generation-fixture"
+        let generationRefs = generationProcesses.registry()
+        let identity = TargetProcessIdentity(bundleIdentifier: "org.example.generation-fixture", pid: 800,
+                                             processStartSeconds: 1, processStartMicroseconds: 0)!
+        var targetGeneration = TargetProcessGenerationValue(instanceID: UUID().uuidString, value: 0)
+        let globalEpoch = TargetProcessGenerationValue(instanceID: UUID().uuidString, value: 0)
+        generationRefs.setGenerationStampProvider { pid, start, bundle in
+            guard pid == 800, start.tv_sec == 1, bundle == identity.bundleIdentifier else { return nil }
+            return TargetProcessObservationStamp(
+                globalEpoch: globalEpoch,
+                targets: [TargetProcessBoundGeneration(identity: identity, generation: targetGeneration)])
+        }
+        guard let beforeMutation = generationRefs.owner(800) else {
+            check("a target observation receives a generation-stamped owner", false)
+            exit(1)
+        }
+        let generationRef = generationRefs.ref(for: element(55), role: "AXButton", owner: beforeMutation)
+        check("AX refs retain their owner generation stamp",
+              found(generationRefs.lookup(generationRef))?.generationStamp == beforeMutation.generationStamp)
+        targetGeneration = TargetProcessGenerationValue(instanceID: targetGeneration.instanceID, value: 1)
+        guard let afterMutation = generationRefs.owner(800) else { exit(1) }
+        check("a new generation retires the old helper-local AX snapshot",
+              afterMutation.snapshot != beforeMutation.snapshot
+                && retiredReason(generationRefs.lookup(generationRef)) == .generationChanged)
 
         if failures > 0 {
             print("\(failures) ref registry test(s) failed")

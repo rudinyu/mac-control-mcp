@@ -70,10 +70,20 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/Shared/JSON.swift" "$project_dir/Sources/Shared/Cancellation.swift" "$project_dir/tests/SharedLockTests.swift" \
   -o "$project_dir/.build/shared-lock-tests"
 swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/Sources/MacControl/SharedLock.swift" "$project_dir/Sources/MacControl/TargetProcessScheduler.swift" \
+  "$project_dir/Sources/MacControl/Failure.swift" "$project_dir/Sources/Shared/JSON.swift" \
+  "$project_dir/Sources/Shared/Cancellation.swift" \
+  "$project_dir/Sources/MacControl/ComputerUseSessionRegistry.swift" \
+  "$project_dir/tests/TargetProcessSchedulerTests.swift" \
+  -o "$project_dir/.build/target-process-scheduler-tests"
+swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/MacControl/RecordingScript.swift" "$project_dir/tests/RecordingScriptTests.swift" \
   -o "$project_dir/.build/recording-script-tests"
 swiftc -module-cache-path "$cache" -parse-as-library \
-  "$project_dir/Sources/MacControl/RefRegistry.swift" "$project_dir/tests/RefRegistryTests.swift" \
+  "$project_dir/Sources/MacControl/SharedLock.swift" "$project_dir/Sources/MacControl/TargetProcessScheduler.swift" \
+  "$project_dir/Sources/MacControl/Failure.swift" "$project_dir/Sources/Shared/JSON.swift" \
+  "$project_dir/Sources/Shared/Cancellation.swift" "$project_dir/Sources/MacControl/RefRegistry.swift" \
+  "$project_dir/tests/RefRegistryTests.swift" \
   -o "$project_dir/.build/ref-registry-tests"
 (
   set -f; IFS=$line_break
@@ -190,7 +200,9 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/MacControl/ComputerUseObservation.swift" "$project_dir/tests/ComputerUseObservationAcceptanceTests.swift" \
   -o "$project_dir/.build/computer-use-observation-acceptance-tests"
 swiftc -module-cache-path "$cache" -parse-as-library \
-  "$project_dir/Sources/MacControl/ComputerUseSessionRegistry.swift" \
+  "$project_dir/Sources/MacControl/SharedLock.swift" "$project_dir/Sources/MacControl/TargetProcessScheduler.swift" \
+  "$project_dir/Sources/MacControl/Failure.swift" "$project_dir/Sources/Shared/JSON.swift" \
+  "$project_dir/Sources/Shared/Cancellation.swift" "$project_dir/Sources/MacControl/ComputerUseSessionRegistry.swift" \
   "$project_dir/tests/ComputerUseSessionRegistryTests.swift" \
   -o "$project_dir/.build/computer-use-session-registry-tests"
 swiftc -module-cache-path "$cache" -parse-as-library \
@@ -250,6 +262,7 @@ swiftc -module-cache-path "$cache" -parse-as-library \
 "$project_dir/.build/computer-use-session-registry-tests"
 "$project_dir/.build/browser-native-wire-tests"
 "$project_dir/.build/shared-lock-tests"
+"$project_dir/.build/target-process-scheduler-tests"
 "$project_dir/.build/recording-script-tests"
 sh "$project_dir/scripts/check-localization.sh"
 "$project_dir/.build/container-runtime-tests"

@@ -11,6 +11,7 @@ struct AXRef {
     let processStart: timeval
     let bundleIdentifier: String?
     let role: String
+    let generationStamp: TargetProcessObservationStamp?
 }
 
 // The app and snapshot new refs belong to.
@@ -19,6 +20,7 @@ struct AXOwner {
     let start: timeval
     let bundleIdentifier: String?
     let snapshot: String
+    let generationStamp: TargetProcessObservationStamp?
 }
 
 // A ref is "<snapshot>.<element>", such as k3f9q2.12. Snapshot IDs are random, so a ref from before the
@@ -55,6 +57,7 @@ enum RetireReason: Equatable, CustomStringConvertible {
     case replaced(by: String, app: String)
     case earlierRun(app: String)
     case userHandoff
+    case generationChanged
     case quit
 
     var description: String {
@@ -62,6 +65,7 @@ enum RetireReason: Equatable, CustomStringConvertible {
         case .replaced(let snapshot, let app): return "was replaced by snapshot \(snapshot) of \(app) after giving out its limit of refs; read mac_ui_tree again"
         case .earlierRun(let app): return "belongs to an earlier run of \(app), which has since quit or relaunched"
         case .userHandoff: return "was invalidated when the user took control; read mac_ui_tree again"
+        case .generationChanged: return "was invalidated after the app changed; read mac_ui_tree again"
         case .quit: return "belongs to an app that has quit"
         }
     }
@@ -94,6 +98,7 @@ final class RefRegistry {
     private let appName: (pid_t) -> String?
     private let appBundleIdentifier: (pid_t) -> String?
     private let refLimit: Int
+    private var generationStampProvider: ((pid_t, timeval, String?) -> TargetProcessObservationStamp?)?
 
     // The process checks can be replaced, so tests can relaunch and quit apps, and the limit lowered.
     init(processStart: @escaping (pid_t) -> timeval? = processStartTime,
@@ -108,12 +113,19 @@ final class RefRegistry {
         self.refLimit = refLimit
     }
 
+    /// Installed only while the server holds the observation's target/global lease.
+    func setGenerationStampProvider(_ provider: ((pid_t, timeval, String?) -> TargetProcessObservationStamp?)?) {
+        generationStampProvider = provider
+    }
+
     // The owner for new refs in an app: its current snapshot, or a new one when the app has none, relaunched, or
     // filled its current one. Without the start time a ref could not tell a relaunched app apart, so there are
     // then no refs.
     func owner(_ pid: pid_t) -> AXOwner? {
         guard let start = processStart(pid) else { return nil }
         let bundleIdentifier = appBundleIdentifier(pid)
+        let generationStamp = generationStampProvider?(pid, start, bundleIdentifier)
+        guard generationStampProvider == nil || generationStamp != nil else { return nil }
         // Release the refs of apps that have quit, so a long session does not keep their elements.
         let quit = apps.keys.filter { $0 != pid && !isRunning($0) }
         for other in quit {
@@ -123,6 +135,7 @@ final class RefRegistry {
         }
         let current = apps[pid]
         if let current, sameStart(current.start, start), current.bundleIdentifier == bundleIdentifier,
+           current.generationStamp == generationStamp,
            counts[current.snapshot, default: 0] < refLimit {
             if !quit.isEmpty { drop { quit.contains($0.pid) } }
             return current
@@ -131,10 +144,15 @@ final class RefRegistry {
         let name = appName(pid) ?? "the app"
         if let current {
             let sameProcess = sameStart(current.start, start) && current.bundleIdentifier == bundleIdentifier
-            retire(current.snapshot, sameProcess ? .replaced(by: snapshot, app: name) : .earlierRun(app: name))
+            let reason: RetireReason = sameProcess
+                ? (current.generationStamp == generationStamp
+                    ? .replaced(by: snapshot, app: name) : .generationChanged)
+                : .earlierRun(app: name)
+            retire(current.snapshot, reason)
         }
         drop { $0.pid == pid || quit.contains($0.pid) }
-        let owner = AXOwner(pid: pid, start: start, bundleIdentifier: bundleIdentifier, snapshot: snapshot)
+        let owner = AXOwner(pid: pid, start: start, bundleIdentifier: bundleIdentifier,
+                            snapshot: snapshot, generationStamp: generationStamp)
         apps[pid] = owner
         counts = counts.filter { count in apps.values.contains { $0.snapshot == count.key } }
         return owner
@@ -157,7 +175,8 @@ final class RefRegistry {
         counts[owner.snapshot, default: 0] += 1
         let name = prefix + String(counts[owner.snapshot]!)
         refs[name] = AXRef(element: element, pid: owner.pid, processStart: owner.start,
-                           bundleIdentifier: owner.bundleIdentifier, role: role)
+                           bundleIdentifier: owner.bundleIdentifier, role: role,
+                           generationStamp: owner.generationStamp)
         byHash[hash, default: []].append(name)
         return name
     }
@@ -202,6 +221,15 @@ final class RefRegistry {
         byHash.removeAll()
         apps.removeAll()
         counts.removeAll()
+    }
+
+    /// Retires only the app snapshot whose generation changed while an observation was in flight.
+    func invalidateProcess(_ pid: pid_t, reason: RetireReason = .generationChanged) {
+        if let owner = apps.removeValue(forKey: pid) {
+            counts[owner.snapshot] = nil
+            retire(owner.snapshot, reason)
+        }
+        drop { $0.pid == pid }
     }
 
     private func drop(where gone: (AXRef) -> Bool) {

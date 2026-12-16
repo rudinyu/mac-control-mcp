@@ -527,6 +527,7 @@ private struct CaptureSize {
     let focusedProcessStart: timeval?
     let windowFrame: CGRect?
     let focusedWindowElement: AXUIElement?
+    let generationStamp: TargetProcessObservationStamp
     var redactedRects: [CGRect] = []
     var ocrMarkerRects: [CGRect] = []
     // Retain only indexed numeric bounds, tied to this exact marked screenshot; never store OCR text here.
@@ -553,6 +554,8 @@ private struct ComputerUseSession {
     let appQuery: String
     let frame: ComputerUseScreen.Frame
     let keyboardReady: Bool
+    let targetIdentity: TargetProcessIdentity
+    let generationStamp: TargetProcessObservationStamp
 
     var screenshotIdentity: ComputerUseScreenshotIdentity {
         let surface = frame.surface
@@ -598,6 +601,8 @@ private struct ComputerUseRegionFinalization {
     let screenshotID: String?
     let estimatedImageBytes: Int?
     let frame: ComputerUseScreen.Frame
+    let targetIdentity: TargetProcessIdentity?
+    let generationStamp: TargetProcessObservationStamp?
     let response: [String: Any]
 }
 
@@ -799,7 +804,7 @@ private let computerUseActions = ["screenshot", "zoom", "wait_region", "click", 
 private let windowActions = ["list", "focus", "move", "resize", "minimize", "restore"]
 private let keyModifiers = ["cmd", "shift", "alt", "ctrl"]
 // Tools that send input or perform a bounded per-app mutation, and how long another server's operation is serialized.
-private let inputTools: Set<String> = ["mac_mouse", "mac_scroll", "mac_type_text", "mac_paste_file", "mac_paste_clipboard", "mac_key", "mac_ax_action", "mac_ax_select_text", "mac_browser_action", "mac_browser_navigate", "mac_browser_download", "mac_screenshot", "mac_computer_use", "mac_agent_display", "mac_record_start", "mac_request_screen_recording", "mac_launch_app", "mac_prepare_web_accessibility"]
+private let inputTools: Set<String> = ["mac_mouse", "mac_scroll", "mac_type_text", "mac_paste_file", "mac_paste_clipboard", "mac_key", "mac_ax_action", "mac_ax_select_text", "mac_browser_action", "mac_browser_navigate", "mac_browser_download", "mac_screenshot", "mac_computer_use", "mac_agent_display", "mac_record_start", "mac_record_stop", "mac_request_screen_recording", "mac_launch_app", "mac_prepare_web_accessibility", "mac_curtain_enable"]
 private let appLaunchWaitSeconds: TimeInterval = 10
 private let inputLockSeconds: TimeInterval = 10
 // MacControl.app, whose screen-saver-level windows are the Screen Curtain's panels.
@@ -951,6 +956,10 @@ private final class MacControlServer: MCPServer {
     private let browserControl = BrowserControl()
     // Shared with the other mac-control servers of this user, which other clients start.
     private let inputLock = SharedLock("input")
+    private let targetProcessScheduler = TargetProcessScheduler()
+    // The one connection is single-threaded; this pins app-name handlers to the process that owns the lease.
+    private var activeTargetProcessIdentity: TargetProcessIdentity?
+    private var activeObservationStamp: TargetProcessObservationStamp?
     // The running call's cancellation; calls run one at a time.
     private var cancellation = Cancellation()
     // The app this server runs under, such as the terminal, Claude, or Codex: the nearest parent process with a
@@ -2046,17 +2055,7 @@ private final class MacControlServer: MCPServer {
            inputTools.contains(name) || name == "mac_screenshot_markup"
             || (name == "mac_window" && args["action"] as? String != "list")
             || mutatingMenuOperation {
-            computerUseSessions.removeAll()
             releaseComputerUseOcclusionKeepAlive()
-        }
-        if name == "mac_computer_use", args["action"] as? String == "screenshot" {
-            // Background screenshots are independent observations. A visible-desktop capture can
-            // activate or change the foreground target, so it still invalidates every old token.
-            if args["background"] as? Bool == false { computerUseSessions.removeAll() }
-        }
-        if name == "mac_agent_display", ["move", "restore"].contains(args["action"] as? String ?? "") {
-            lastCapture = nil
-            computerUseSessions.removeAll()
         }
         let curtainState = curtainCheck()
         let curtainPhase = curtainState.phase
@@ -2095,14 +2094,46 @@ private final class MacControlServer: MCPServer {
         }
         // Input and the opt-in app mutation are serialized across server instances; every mac_window action but
         // list changes a window, and a call without a valid action is locked to be safe.
-        let requiresMutationLock = inputTools.contains(name) || handoffObservationScope != nil || mutatingMenuOperation
-            || (name == "mac_window" && args["action"] as? String != "list")
+        let lockPlan = TargetProcessOperationLockPlan.make(
+            tool: name, arguments: args, isInputTool: inputTools.contains(name),
+            hasObservationScope: handoffObservationScope != nil,
+            mutatingMenuOperation: mutatingMenuOperation)
+        let requiresMutationLock = lockPlan.requiresLock
+        let targetRoute = lockPlan.targetRoute
+        let targetIdentity = targetRoute.flatMap(resolveScheduledTargetIdentity)
+        let plannedMutationScope = TargetProcessRoutePolicy.mutationScope(
+            tool: name, arguments: args, mutatingMenuOperation: mutatingMenuOperation)
+        let mutationScope: TargetProcessGenerationMutationScope =
+            plannedMutationScope == .target && targetIdentity == nil ? .global : plannedMutationScope
+        let previousTargetIdentity = activeTargetProcessIdentity
+        let previousObservationStamp = activeObservationStamp
+        var targetLease: TargetProcessLockLease?
+        var globalLockHeld = false
+        activeObservationStamp = nil
+        defer {
+            activeTargetProcessIdentity = previousTargetIdentity
+            activeObservationStamp = previousObservationStamp
+            refs.setGenerationStampProvider(nil)
+            targetLease?.release()
+            if globalLockHeld { inputLock.unlock() }
+        }
         if requiresMutationLock {
-            if let regionWaitContext {
+            if let targetRoute, let targetIdentity {
+                guard let lease = try targetProcessScheduler.acquire(
+                    targetIdentity, timeout: inputLockSeconds, cancellation: cancellation) else {
+                    throw ToolFailure("Another mac-control server is using this app or the shared input channel. Try again.", .busy)
+                }
+                targetLease = lease
+                guard scheduledTargetStillMatches(targetRoute, identity: targetIdentity) else {
+                    throw ToolFailure("The target process changed while waiting for its shared operation lease. Refresh the app observation; no handler ran.", .staleRef)
+                }
+                activeTargetProcessIdentity = targetIdentity
+            } else if let regionWaitContext {
                 do {
                     guard try computerUseWaitRegionLock(deadline: regionWaitContext.deadline) else {
                         throw ToolFailure("The region wait expired while waiting for the shared input lock; no screenshot token was issued.", .timeout)
                     }
+                    globalLockHeld = true
                 } catch let cancellationError as CancelledError {
                     computerUseWaitRegionExpireQueuedToken(arguments: args)
                     throw cancellationError
@@ -2114,9 +2145,16 @@ private final class MacControlServer: MCPServer {
                 guard try inputLock.lock(timeout: inputLockSeconds, cancellation: cancellation) else {
                     throw ToolFailure("Another mac-control server, started by another client, has been sending input for \(Int(inputLockSeconds)) seconds; nothing was sent. Try again.", .busy)
                 }
+                globalLockHeld = true
             }
+            try cancellation.check()
         }
-        defer { if requiresMutationLock { inputLock.unlock() } }
+        if requiresMutationLock {
+            let stampBeforeMutation = try targetIdentity.map {
+                try targetProcessScheduler.generations.observationStamp(for: $0)
+            } ?? targetProcessScheduler.generations.observationStamp()
+            try validatePriorObservations(args, tool: name, under: stampBeforeMutation)
+        }
         if requiresMutationLock {
             let handoff: UserHandoffState
             do {
@@ -2141,6 +2179,26 @@ private final class MacControlServer: MCPServer {
                                                                    tabID: args["tab_id"] as? Int) else {
                     throw ToolFailure("The local user-control handoff changed the target baseline. Request a fresh observation for this input path before sending input.", .staleScreenshot)
                 }
+            }
+        }
+        if requiresMutationLock {
+            switch mutationScope {
+            case .none:
+                break
+            case .target:
+                guard let targetIdentity else {
+                    throw ToolFailure("The target process identity was not stable; no action was dispatched.", .staleRef)
+                }
+                try targetProcessScheduler.generations.advanceTargetGeneration(for: targetIdentity)
+            case .global:
+                try targetProcessScheduler.generations.advanceGlobalEpoch()
+            }
+            activeObservationStamp = try targetIdentity.map {
+                try targetProcessScheduler.generations.observationStamp(for: $0)
+            } ?? targetProcessScheduler.generations.observationStamp()
+            refs.setGenerationStampProvider { [weak self] pid, start, bundleID in
+                self?.generationStampForRef(pid: pid, processStart: start,
+                                            bundleIdentifier: bundleID)
             }
         }
         let result = try { () throws -> [String: Any] in
@@ -3009,7 +3067,173 @@ private final class MacControlServer: MCPServer {
         return failure
     }
 
+    private func resolveScheduledTargetIdentity(_ candidate: TargetProcessRouteCandidate) -> TargetProcessIdentity? {
+        switch candidate {
+        case .appQuery(let query, let pid):
+            let applications = regularApps().compactMap { application -> TargetProcessAppDescriptor? in
+                guard let identity = processIdentityForScheduling(application) else { return nil }
+                return TargetProcessAppDescriptor(identity: identity, localizedName: application.localizedName)
+            }
+            return TargetProcessIdentityResolver.unique(query: query, pid: pid, from: applications)
+        case .accessibilityRef(let reference):
+            guard case .found(let ref) = refs.lookup(reference),
+                  refs.confirmCurrentRun(ref),
+                  let app = NSRunningApplication(processIdentifier: ref.pid),
+                  let identity = processIdentityForScheduling(app),
+                  identity.matches(bundleIdentifier: ref.bundleIdentifier,
+                                   pid: Int32(ref.pid),
+                                   processStartSeconds: Int64(ref.processStart.tv_sec),
+                                   processStartMicroseconds: ref.processStart.tv_usec) else { return nil }
+            return identity
+        }
+    }
+
+    private func processIdentityForScheduling(_ application: NSRunningApplication) -> TargetProcessIdentity? {
+        guard let resolved = appAccessPolicyIdentity(application)?.identity,
+              let bundleIdentifier = resolved.bundleIdentifier else { return nil }
+        return TargetProcessIdentity(bundleIdentifier: bundleIdentifier, pid: resolved.pid,
+                                     processStartSeconds: resolved.processStartSeconds,
+                                     processStartMicroseconds: resolved.processStartMicroseconds)
+    }
+
+    private func processIdentity(pid: pid_t, processStart: timeval,
+                                  bundleIdentifier: String?) -> TargetProcessIdentity? {
+        TargetProcessIdentity(bundleIdentifier: bundleIdentifier, pid: Int32(pid),
+                              processStartSeconds: Int64(processStart.tv_sec),
+                              processStartMicroseconds: processStart.tv_usec)
+    }
+
+    private func generationStampForRef(pid: pid_t, processStart: timeval,
+                                       bundleIdentifier: String?) -> TargetProcessObservationStamp? {
+        guard activeObservationStamp != nil,
+              let identity = processIdentity(pid: pid, processStart: processStart,
+                                             bundleIdentifier: bundleIdentifier),
+              activeTargetProcessIdentity == nil || activeTargetProcessIdentity == identity else { return nil }
+        return try? targetProcessScheduler.generations.observationStamp(for: identity)
+    }
+
+    private func captureGenerationStamp(for identity: TargetProcessIdentity?,
+                                        includeAllRunningApps: Bool) throws -> TargetProcessObservationStamp {
+        guard activeObservationStamp != nil else {
+            throw ToolFailure("No shared operation lease protects this observation; no screenshot token was issued.", .staleScreenshot)
+        }
+        if includeAllRunningApps {
+            let applications = regularApps()
+            let identities = applications.compactMap(processIdentityForScheduling)
+            guard identities.count == applications.count else {
+                throw ToolFailure("A stable process identity could not be recorded for every running app; no screenshot token was issued.", .staleScreenshot)
+            }
+            return try targetProcessScheduler.generations.observationStamp(
+                for: identity, including: identities)
+        }
+        guard let identity else {
+            throw ToolFailure("A stable target process identity could not be recorded; no screenshot token was issued.", .staleScreenshot)
+        }
+        return try targetProcessScheduler.generations.observationStamp(for: identity)
+    }
+
+    private func observationStampIsCurrent(_ stamp: TargetProcessObservationStamp) throws -> Bool {
+        guard try targetProcessScheduler.generations.isCurrent(stamp) else { return false }
+        return stamp.targets.allSatisfy { currentScheduledApplication($0.identity) != nil }
+    }
+
+    private func validatePriorObservations(_ arguments: [String: Any], tool: String,
+                                           under currentStamp: TargetProcessObservationStamp) throws {
+        // `window` and `field` are input AX refs for screenshot/window selection and background input.
+        // Only request arguments reach this method; response fields are not inspected here.
+        let referenceKeys = ["ref", "root", "owner_window_ref", "window_ref", "window", "field"]
+        for key in referenceKeys {
+            guard let reference = arguments[key] as? String,
+                  case .found(let ref) = refs.lookup(reference) else { continue }
+            guard let stamp = ref.generationStamp,
+                  let identity = processIdentity(pid: ref.pid, processStart: ref.processStart,
+                                                bundleIdentifier: ref.bundleIdentifier),
+                  stamp.globalEpoch == currentStamp.globalEpoch,
+                  try TargetProcessObservationPolicy.accepts(
+                    stamp, for: identity, using: targetProcessScheduler.generations),
+                  try observationStampIsCurrent(stamp) else {
+                refs.forget(reference)
+                throw ToolFailure("This Accessibility ref was observed before the target app changed. Read a fresh AX observation; no action was dispatched.", .staleRef)
+            }
+        }
+
+        let screenshotID = arguments["screenshot_id"] as? String
+        if let screenshotID {
+            let now = ProcessInfo.processInfo.systemUptime
+            if computerUseSessions.contains(screenshotID, now: now) {
+                guard let session = computerUseSessions.lookup(
+                    screenshotID, now: now,
+                    isGenerationCurrent: { [weak self] stamp in
+                        guard let self else { return false }
+                        return (try? self.observationStampIsCurrent(stamp)) == true
+                    }) else {
+                    throw ToolFailure("This screenshot session is stale because its target app changed or relaunched. Capture a fresh screenshot before acting.", .staleScreenshot)
+                }
+                guard try TargetProcessObservationPolicy.accepts(
+                        session.generationStamp, for: session.targetIdentity,
+                        using: targetProcessScheduler.generations),
+                      try observationStampIsCurrent(session.generationStamp),
+                      session.generationStamp.globalEpoch == currentStamp.globalEpoch,
+                      currentScheduledApplication(session.targetIdentity, query: session.appQuery) != nil else {
+                    computerUseSessions.remove(screenshotID)
+                    throw ToolFailure("This screenshot session is stale because its target app changed or relaunched. Capture a fresh screenshot before acting.", .staleScreenshot)
+                }
+            }
+        }
+        if let capture = lastCapture,
+           TargetProcessObservationPolicy.shouldValidateLastCapture(
+               tool: tool, requestScreenshotID: screenshotID,
+               captureScreenshotID: capture.screenshotID),
+           !(try observationStampIsCurrent(capture.generationStamp)) {
+            lastCapture = nil
+            throw ToolFailure("This screenshot is stale because a target process changed after capture. Capture a fresh screenshot before acting.", .staleScreenshot)
+        }
+    }
+
+    private func currentScheduledApplication(_ identity: TargetProcessIdentity,
+                                            query: String? = nil) -> NSRunningApplication? {
+        guard let application = NSRunningApplication(processIdentifier: pid_t(identity.pid)),
+              !application.isTerminated,
+              application.activationPolicy == .regular,
+              processIdentityForScheduling(application) == identity else { return nil }
+        if let query {
+            let matchesBundle = application.bundleIdentifier?.caseInsensitiveCompare(query) == .orderedSame
+            let matchesName = application.localizedName?.caseInsensitiveCompare(query) == .orderedSame
+            guard matchesBundle || matchesName else { return nil }
+        }
+        return application
+    }
+
+    private func scheduledTargetStillMatches(_ candidate: TargetProcessRouteCandidate,
+                                             identity: TargetProcessIdentity) -> Bool {
+        guard currentScheduledApplication(identity) != nil else { return false }
+        switch candidate {
+        case .appQuery(let query, let pid):
+            guard pid == nil || pid == identity.pid,
+                  currentScheduledApplication(identity, query: query) != nil else { return false }
+            // A name that became ambiguous while waiting no longer identifies this process uniquely.
+            return resolveScheduledTargetIdentity(candidate) == identity
+        case .accessibilityRef:
+            return resolveScheduledTargetIdentity(candidate) == identity
+        }
+    }
+
+    private func pinnedScheduledApplication(query: String) throws -> NSRunningApplication {
+        guard let identity = activeTargetProcessIdentity,
+              let application = currentScheduledApplication(identity, query: query) else {
+            throw ToolFailure("The process pinned by the operation lease is no longer the exact named app. No action was sent.", .staleRef)
+        }
+        return application
+    }
+
     private func computerUseTargetApp(_ query: String, pid requestedPID: pid_t? = nil) throws -> NSRunningApplication {
+        if let identity = activeTargetProcessIdentity {
+            guard requestedPID == nil || requestedPID == pid_t(identity.pid),
+                  let application = currentScheduledApplication(identity, query: query) else {
+                throw ToolFailure("The process pinned by the operation lease no longer matches the requested app and PID.", .staleScreenshot)
+            }
+            return application
+        }
         if let requestedPID {
             guard let app = NSRunningApplication(processIdentifier: requestedPID),
                   !app.isTerminated, app.activationPolicy == .regular else {
@@ -3563,9 +3787,21 @@ private final class MacControlServer: MCPServer {
         let canRetainSession = estimatedImageBytes.map {
             $0 <= ComputerUseSessionRegistryLimits.maximumEstimatedBytes
         } ?? false
-        let screenshotID = issueScreenshotID && canRetainSession
-            ? (preparedScreenshotID ?? UUID().uuidString.lowercased()) : nil
         let surface = frame.surface
+        let targetIdentity = processIdentityForScheduling(app)
+        let surfaceStart = surface.processStart
+        let targetIdentityMatchesSurface = targetIdentity.map {
+            $0.pid == Int32(surface.pid)
+                && $0.processStartSeconds == Int64(surfaceStart.tv_sec)
+                && $0.processStartMicroseconds == surfaceStart.tv_usec
+        } == true
+        let generationStamp: TargetProcessObservationStamp? = targetIdentityMatchesSurface
+            ? try captureGenerationStamp(for: targetIdentity,
+                                         includeAllRunningApps: !surface.background)
+            : nil
+        let screenshotID = issueScreenshotID && canRetainSession
+            && generationStamp != nil
+            ? (preparedScreenshotID ?? UUID().uuidString.lowercased()) : nil
         let name = app.localizedName ?? appQuery
         let foreground = ForegroundObservation(before: before, after: after)
         let observation = (accessibility != nil || captureError != nil)
@@ -3664,12 +3900,16 @@ private final class MacControlServer: MCPServer {
                     && existingSurface.processStart.tv_usec == surface.processStart.tv_usec
                     && existingSurface.windowID == surface.windowID
             }
-            if let screenshotID, let estimatedImageBytes {
+            if let screenshotID, let estimatedImageBytes,
+               let targetIdentity, let generationStamp {
                 let registered = computerUseSessions.register(
                     ComputerUseSession(screenshotID: screenshotID, appQuery: appQuery,
-                                       frame: frame, keyboardReady: keyboardReady),
+                                       frame: frame, keyboardReady: keyboardReady,
+                                       targetIdentity: targetIdentity,
+                                       generationStamp: generationStamp),
                     screenshotID: screenshotID, estimatedBytes: estimatedImageBytes,
-                    now: ProcessInfo.processInfo.systemUptime)
+                    now: ProcessInfo.processInfo.systemUptime,
+                    generationStamp: generationStamp)
                 assert(registered, "a validated screenshot session must fit its preflighted registry budget")
             }
         }
@@ -4567,7 +4807,20 @@ private final class MacControlServer: MCPServer {
             let canRetainSession = estimatedImageBytes.map {
                 $0 <= ComputerUseSessionRegistryLimits.maximumEstimatedBytes
             } ?? false
-            let screenshotID = canRetainSession ? UUID().uuidString.lowercased() : nil
+            let targetIdentity = self.processIdentityForScheduling(target)
+            let surface = finalSample.frame.surface
+            let surfaceStart = surface.processStart
+            let targetIdentityMatchesSurface = targetIdentity.map {
+                $0.pid == Int32(surface.pid)
+                    && $0.processStartSeconds == Int64(surfaceStart.tv_sec)
+                    && $0.processStartMicroseconds == surfaceStart.tv_usec
+            } == true
+            let generationStamp = targetIdentityMatchesSurface
+                ? try self.captureGenerationStamp(for: targetIdentity,
+                                                  includeAllRunningApps: !surface.background)
+                : nil
+            let screenshotID = canRetainSession && generationStamp != nil
+                ? UUID().uuidString.lowercased() : nil
             let response = try self.computerUseResponse(
                 action: "wait_region", appQuery: appQuery, app: target,
                 frame: finalSample.frame, keyboardReady: false, eventPosted: false,
@@ -4591,6 +4844,8 @@ private final class MacControlServer: MCPServer {
             return ComputerUseRegionFinalization(screenshotID: screenshotID,
                                                  estimatedImageBytes: estimatedImageBytes,
                                                  frame: finalSample.frame,
+                                                 targetIdentity: targetIdentity,
+                                                 generationStamp: generationStamp,
                                                  response: response)
         }
         try ComputerUseWaitTokenCommit.perform(validate: {
@@ -4598,12 +4853,17 @@ private final class MacControlServer: MCPServer {
             try deadline.check(message: "The bounded region wait expired; no screenshot token was issued.")
         }, issue: {
             guard let screenshotID = finalization.screenshotID,
-                  let estimatedBytes = finalization.estimatedImageBytes else { return }
+                  let estimatedBytes = finalization.estimatedImageBytes,
+                  let targetIdentity = finalization.targetIdentity,
+                  let generationStamp = finalization.generationStamp else { return }
             _ = self.computerUseSessions.register(
                 ComputerUseSession(screenshotID: screenshotID, appQuery: appQuery,
-                                   frame: finalization.frame, keyboardReady: false),
+                                   frame: finalization.frame, keyboardReady: false,
+                                   targetIdentity: targetIdentity,
+                                   generationStamp: generationStamp),
                 screenshotID: screenshotID, estimatedBytes: estimatedBytes,
-                now: ProcessInfo.processInfo.systemUptime)
+                now: ProcessInfo.processInfo.systemUptime,
+                generationStamp: generationStamp)
         }, rollback: {
             if let screenshotID = finalization.screenshotID {
                 self.computerUseSessions.remove(screenshotID)
@@ -5621,10 +5881,7 @@ private final class MacControlServer: MCPServer {
         guard !numberTextCandidates || includeTextCandidates else {
             throw ToolFailure("number_ocr_candidates requires include_ocr_candidates:true and ocr:true.")
         }
-        guard try inputLock.lock(timeout: inputLockSeconds, cancellation: cancellation) else {
-            throw ToolFailure("Another mac-control server, started by another client, has been sending input for \(Int(inputLockSeconds)) seconds; nothing was captured. Try again.", .busy)
-        }
-        defer { inputLock.unlock() }
+        // callTool holds either the legacy exclusive lock or the process-targeted lease for this capture.
         let capture = try captureScreenshot(args, rememberForInput: false)
         guard let source = capture.image.cgImage else {
             throw ToolFailure("The screenshot could not be read for annotation.", .internalError)
@@ -5811,13 +6068,22 @@ private final class MacControlServer: MCPServer {
                 throw ToolFailure("The background window screenshot could not be encoded.", .internalError)
             }
             let screenshotID = UUID().uuidString
+            guard let targetApplication = NSRunningApplication(processIdentifier: capturedTarget.pid),
+                  let targetIdentity = processIdentityForScheduling(targetApplication),
+                  targetIdentity.processStartSeconds == Int64(capturedTarget.processStart.tv_sec),
+                  targetIdentity.processStartMicroseconds == capturedTarget.processStart.tv_usec else {
+                throw ToolFailure("The screenshot target process changed before its observation could be stamped; no input token was issued.", .staleScreenshot)
+            }
+            let generationStamp = try captureGenerationStamp(for: targetIdentity,
+                                                             includeAllRunningApps: false)
             let coordinateCapture = CaptureSize(screenshotID: screenshotID,
                                                 width: image.pixelsWide, height: image.pixelsHigh,
                                                 coordinates: .window(capturedTarget, topology: topology),
                                                 focusedPID: frontSteady ? before?.processIdentifier : nil,
                                                 focusedProcessStart: frontSteady ? beforeStart : nil,
                                                 windowFrame: selected.frame,
-                                                focusedWindowElement: nil)
+                                                focusedWindowElement: nil,
+                                                generationStamp: generationStamp)
             if rememberForInput { lastCapture = coordinateCapture }
             let changed = !frontSteady
             let units = fullResolution ? "pixels" : "screen points"
@@ -5890,12 +6156,14 @@ private final class MacControlServer: MCPServer {
         let topologySteady = displayGeometryList() == topology
         let screenshotID = UUID().uuidString
         let coordinateCapture = topologySteady
-            ? CaptureSize(screenshotID: screenshotID, width: image.pixelsWide, height: image.pixelsHigh,
-                          coordinates: .display(id: chosen, bounds: bounds, topology: topology),
-                          focusedPID: steady ? focused?.processIdentifier : nil,
-                          focusedProcessStart: steady ? focused.flatMap { processStartTime($0.processIdentifier) } : nil,
-                          windowFrame: steady ? frame : nil,
-                          focusedWindowElement: steady ? focusedWindowElement : nil)
+            ? try CaptureSize(screenshotID: screenshotID, width: image.pixelsWide, height: image.pixelsHigh,
+                              coordinates: .display(id: chosen, bounds: bounds, topology: topology),
+                              focusedPID: steady ? focused?.processIdentifier : nil,
+                              focusedProcessStart: steady ? focused.flatMap { processStartTime($0.processIdentifier) } : nil,
+                              windowFrame: steady ? frame : nil,
+                              focusedWindowElement: steady ? focusedWindowElement : nil,
+                              generationStamp: captureGenerationStamp(for: nil,
+                                                                     includeAllRunningApps: true))
             : nil
         if rememberForInput {
             lastCapture = coordinateCapture
@@ -7348,6 +7616,9 @@ private final class MacControlServer: MCPServer {
         guard let raw = args["app"] else { return nil }
         guard let query = (raw as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !query.isEmpty else {
             throw ToolFailure("app must be a non-empty app name or bundle ID.")
+        }
+        if activeTargetProcessIdentity != nil {
+            return try pinnedScheduledApplication(query: query)
         }
         // Only regular apps (those with a Dock icon) can be brought to the front and take keyboard input.
         let apps = regularApps()
@@ -12992,6 +13263,7 @@ private final class MacControlServer: MCPServer {
     private struct SearchScope {
         let app: NSRunningApplication?
         let pid: pid_t
+        let identity: TargetProcessIdentity?
         let root: AXRef?
         let menuBar: Bool
     }
@@ -13010,7 +13282,10 @@ private final class MacControlServer: MCPServer {
             let ref = try resolveRef(args, key: "root", outcome: "nothing was searched",
                                      exactTarget: targetOverride,
                                      verifyOwnerPID: verifyRefOwnerPID)
-            return SearchScope(app: NSRunningApplication(processIdentifier: ref.pid), pid: ref.pid, root: ref, menuBar: false)
+            return SearchScope(app: NSRunningApplication(processIdentifier: ref.pid), pid: ref.pid,
+                               identity: processIdentity(pid: ref.pid, processStart: ref.processStart,
+                                                        bundleIdentifier: ref.bundleIdentifier),
+                               root: ref, menuBar: false)
         }
         let app: NSRunningApplication
         if let targetOverride {
@@ -13019,7 +13294,8 @@ private final class MacControlServer: MCPServer {
         } else {
             app = try appToRead(args)
         }
-        return SearchScope(app: app, pid: app.processIdentifier, root: nil, menuBar: menuBar)
+        return SearchScope(app: app, pid: app.processIdentifier,
+                           identity: processIdentityForScheduling(app), root: nil, menuBar: menuBar)
     }
 
     // Every match gets a ref, even one with no action of its own, so it can be read below or waited on.
@@ -13344,6 +13620,71 @@ private final class MacControlServer: MCPServer {
         return result
     }
 
+    private struct WaitPollObservation {
+        let result: SearchResult
+        let matches: [[String: Any]]
+        let snapshot: String?
+    }
+
+    private func waitPollObservation(scope: SearchScope, query: SearchQuery,
+                                     policyTarget: ManagedAXPolicyTarget?,
+                                     deadline: Date) throws -> WaitPollObservation? {
+        guard let expectedIdentity = scope.identity,
+              let application = NSRunningApplication(processIdentifier: scope.pid),
+              TargetProcessObservationPolicy.matchesPinnedProcess(
+                expectedIdentity, current: processIdentityForScheduling(application)) else {
+            throw ToolFailure("The app process identity could not be verified while waiting.", .staleRef)
+        }
+        let identity = expectedIdentity
+        let timeout = min(0.25, max(0.01, deadline.timeIntervalSinceNow))
+        guard let lease = try targetProcessScheduler.acquire(identity, timeout: timeout,
+                                                              cancellation: cancellation) else { return nil }
+        let previousIdentity = activeTargetProcessIdentity
+        let previousStamp = activeObservationStamp
+        defer {
+            refs.setGenerationStampProvider(nil)
+            activeTargetProcessIdentity = previousIdentity
+            activeObservationStamp = previousStamp
+            lease.release()
+        }
+        guard currentScheduledApplication(identity) != nil else {
+            throw ToolFailure("The app process changed while waiting.", .staleRef)
+        }
+        let stamp = try targetProcessScheduler.generations.observationStamp(for: identity)
+        if let root = scope.root {
+            guard let rootStamp = root.generationStamp,
+                  rootStamp.includes(identity), rootStamp.globalEpoch == stamp.globalEpoch,
+                  try observationStampIsCurrent(rootStamp) else {
+                throw ToolFailure("The root ref is stale; read a fresh mac_ui_tree before waiting.", .staleRef)
+            }
+        }
+        activeTargetProcessIdentity = identity
+        activeObservationStamp = stamp
+        refs.setGenerationStampProvider { [weak self] pid, start, bundleID in
+            self?.generationStampForRef(pid: pid, processStart: start,
+                                        bundleIdentifier: bundleID)
+        }
+        try requireCurrentManagedAXPolicyTarget(policyTarget)
+        try requireManagedAXPolicyOwnerSnapshot(policyTarget, pid: scope.pid)
+        if let root = scope.root {
+            var rootRole: CFTypeRef?
+            if case .invalidUIElement = AXUIElementCopyAttributeValue(
+                root.element, kAXRoleAttribute as CFString, &rootRole) {
+                throw ToolFailure("The root element went away while waiting. Call mac_ui_tree again.", .staleRef)
+            }
+        }
+        let result = search(scope, query, limit: 20, deadline: deadline)
+        let matches = result.found.isEmpty ? [] : try describeMatches(
+            result.found, pid: scope.pid, policyTarget: policyTarget)
+        guard try targetProcessScheduler.generations.isCurrent(stamp),
+              currentScheduledApplication(identity) != nil else {
+            refs.invalidateProcess(scope.pid)
+            return nil
+        }
+        return WaitPollObservation(result: result, matches: matches,
+                                   snapshot: refs.snapshot(of: scope.pid))
+    }
+
     private func wait(_ args: [String: Any]) throws -> [String: Any] {
         let query = try searchQuery(args)
         let state = args["state"] as? String ?? "present"
@@ -13360,8 +13701,20 @@ private final class MacControlServer: MCPServer {
         let policyTarget = try requireAXObservationTarget(
             args, route: policyRoute, state: appAccessPolicy,
             referenceKey: args["root"] == nil ? nil : "root")
-        let scope = try searchScope(args, targetOverride: policyTarget?.application,
+        let scope: SearchScope
+        if let rootName = args["root"] as? String {
+            guard case .found(let root) = refs.lookup(rootName), refs.confirmCurrentRun(root),
+                  let app = NSRunningApplication(processIdentifier: root.pid) else {
+                throw ToolFailure("root must be a current ref from mac_ui_tree.", .staleRef)
+            }
+            scope = SearchScope(app: app, pid: root.pid,
+                                identity: processIdentity(pid: root.pid, processStart: root.processStart,
+                                                          bundleIdentifier: root.bundleIdentifier),
+                                root: root, menuBar: false)
+        } else {
+            scope = try searchScope(args, targetOverride: policyTarget?.application,
                                     verifyRefOwnerPID: policyTarget != nil)
+        }
         let started = Date()
         let deadline = started.addingTimeInterval(seconds)
         var sawIncomplete = false
@@ -13369,27 +13722,23 @@ private final class MacControlServer: MCPServer {
         var sawReadError = false
         repeat {
             try cancellation.check()
-            try requireCurrentManagedAXPolicyTarget(policyTarget)
-            try requireManagedAXPolicyOwnerSnapshot(policyTarget, pid: scope.pid)
-            var rootRole: CFTypeRef?
-            if let root = scope.root, case .invalidUIElement = AXUIElementCopyAttributeValue(root.element, kAXRoleAttribute as CFString, &rootRole) {
-                throw ToolFailure("The root element went away while waiting. Call mac_ui_tree again.", .staleRef)
+            guard let observation = try waitPollObservation(scope: scope, query: query,
+                                                            policyTarget: policyTarget,
+                                                            deadline: deadline) else {
+                RunLoop.current.run(until: min(deadline, Date().addingTimeInterval(0.05)))
+                continue
             }
-            // Windows and the menu bar are looked up on every try, so a dialog that opens in a new window is found.
-            let result = search(scope, query, limit: 20, deadline: deadline)
+            let result = observation.result
             if state == "present", !result.found.isEmpty {
-                let matches = try describeMatches(result.found, pid: scope.pid,
-                                                  policyTarget: policyTarget)
                 return ["app": scope.app?.localizedName ?? "Unknown", "state": state,
                         "waited_seconds": (Date().timeIntervalSince(started) * 10).rounded() / 10,
-                        "snapshot": refs.snapshot(of: scope.pid) ?? NSNull(), "matches": matches]
+                        "snapshot": observation.snapshot ?? NSNull(), "matches": observation.matches]
             }
             // An element is only gone when the whole search finished without finding it.
             if state == "absent", AXWindowDiscovery.confirmsAbsent(matchCount: result.found.count, complete: result.complete) {
                 return ["app": scope.app?.localizedName ?? "Unknown", "state": state,
                         "waited_seconds": (Date().timeIntervalSince(started) * 10).rounded() / 10]
             }
-            try cancellation.check()
             sawIncomplete = sawIncomplete || !result.complete
             unanswered = result.stoppedBy == "app_not_answering"
             sawReadError = sawReadError || result.stoppedBy == "read_error"
