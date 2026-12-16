@@ -237,7 +237,7 @@
 
 **驗收**讓搜尋結果先出舊列再換成新列，並在無關區域持續播放動畫。等待應在指定區域出現預期文字並穩定後完成。另測永久載入、A／B 兩畫面循環、清單捲到底與已關閉的視窗。全部有時間或次數上限，逾時後保留已知的動作結果。
 
-目前 `mac_computer_use` 的 `wait_region` 可等待區域像素穩定；`require_change: true` 仍要求像素異於被消耗的截圖，A→B→A 不會成功。此增量新增可選 `expected_text`：只對指定截圖像素 ROI 執行本機 Vision OCR，文字採 Unicode 相容正規化、空白合併、忽略大小寫與變音符號的子字串比對；需文字出現且像素穩定才成功，`require_change` 同時存在時仍必須像素改變。輸出最多含 `expected_text_observed` 布林值，不含辨識全文；空白或超過 256 個 Unicode scalar 的輸入拒絕，OCR 錯誤 fail closed，不發新截圖 token。省略文字條件時維持原本 pixel-only 行為。既有合成視窗實機曾驗證目標區變更並穩定、區域外持續動畫、新舊截圖 ID 及持續變動時的有界停止；背景 GUI opt-in 也曾測過舊列保持不變逾時與延遲換新後穩定，未移動滑鼠或切換前景。本增量只執行離線合成測試，沒有做新的 GUI 或真實 App 驗收；OCR ROI、繁中／英文匹配與穩定條件由單元測試覆蓋。browser workflow 已提供同步／非同步穩定 DOM snapshot diff opt-in（PR #77），但第 9 項仍未完成視覺像素差異／項目清單、更多循環情境與真實 App 驗收。[實測紀錄](APP_COMPATIBILITY_HARNESS.zh-TW.md)
+目前 `mac_computer_use` 的 `wait_region` 可等待區域像素穩定，並可選擇要求本機 Vision 在指定 ROI 觀察到 `expected_text`、回報文字差異，或計算像素差異。`include_pixel_diff: true` 會回傳精確的整體變更像素數、半開 bounds，以及最多 64 個依畫面順序排列的 8 連通變更區域；超出上限或暫存預算時會明確標示區域清單截斷，不回傳像素或 OCR 文字。以上視覺像素差異與區域清單已由 0.86.0／0.94.0 增量實作，並有合成像素與 protocol 測試。`require_change: true` 要求當前像素異於被消耗的截圖；若畫面回到原狀（包含 A→B→A），不會成功。browser workflow 另有同步／非同步穩定 DOM snapshot diff opt-in（PR #77）。第 9 項尚待擴充循環與無進展情境驗證，以及真實 App 驗收；本段所述像素差異功能不再列為缺項。[實測紀錄](APP_COMPATIBILITY_HARNESS.zh-TW.md)
 
 本增量（0.40.0/build 65）為 `wait_region` 停止錯誤加入 `error.region_wait`：包含引擎的精確 `stop_reason`、限制在 0–1024 的 `observation_count`／`stable_observation_count`，以及 `needs_fresh_observation`。因此呼叫端可分辨 hard timeout、no progress、state cycle 與 observation limit；資料不含 OCR 文字、像素或 fingerprint。既有 `TIMEOUT`、`STALE_SCREENSHOT`、`ACTION_UNSUPPORTED` 分類與 retry 語意不變，等待失敗不發新截圖 token。此增量只做離線 stop-reason mapping 測試，未做新的 GUI 或真實 App 驗收。
 
