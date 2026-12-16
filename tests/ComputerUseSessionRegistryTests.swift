@@ -13,6 +13,7 @@ enum ComputerUseSessionRegistryTests {
     static func main() {
         registrationLookupConsumeAndIsolation()
         backgroundInputInvalidatesOnlyTheSameProcessIdentity()
+        staleGenerationLookupRetiresOnlyTheRequestedToken()
         evictionAndByteBudget()
         expiry()
         statusSnapshot()
@@ -65,6 +66,33 @@ enum ComputerUseSessionRegistryTests {
               "a reused PID with a different process start must remain isolated")
         check(registry.lookup("unrelated-process", now: 4)?.pid == 52,
               "background input must preserve tokens for unrelated processes")
+    }
+
+    private static func staleGenerationLookupRetiresOnlyTheRequestedToken() {
+        let first = TargetProcessIdentity(bundleIdentifier: "org.example.first", pid: 41,
+                                         processStartSeconds: 100, processStartMicroseconds: 1)!
+        let second = TargetProcessIdentity(bundleIdentifier: "org.example.second", pid: 52,
+                                          processStartSeconds: 300, processStartMicroseconds: 1)!
+        let epoch = TargetProcessGenerationValue(instanceID: "00000000-0000-0000-0000-000000000001", value: 1)
+        let firstStamp = TargetProcessObservationStamp(globalEpoch: epoch, targets: [
+            TargetProcessBoundGeneration(identity: first,
+                                         generation: TargetProcessGenerationValue(instanceID: "00000000-0000-0000-0000-000000000002", value: 1))
+        ])
+        let secondStamp = TargetProcessObservationStamp(globalEpoch: epoch, targets: [
+            TargetProcessBoundGeneration(identity: second,
+                                         generation: TargetProcessGenerationValue(instanceID: "00000000-0000-0000-0000-000000000003", value: 1))
+        ])
+        var registry = ComputerUseSessionRegistry<String>()
+        check(registry.register("first", screenshotID: "first-token", estimatedBytes: 1,
+                                now: 0, generationStamp: firstStamp), "register generation-bound first token")
+        check(registry.register("second", screenshotID: "second-token", estimatedBytes: 1,
+                                now: 1, generationStamp: secondStamp), "register generation-bound second token")
+        let staleRejected = registry.lookup("first-token", now: 2,
+                                            isGenerationCurrent: { _ in false }) == nil
+        let unrelatedKept = registry.lookup("second-token", now: 2,
+                                            isGenerationCurrent: { $0.includes(second) }) == "second"
+        check(staleRejected && unrelatedKept && registry.count == 1,
+              "generation-aware lookup retires a stale screenshot token without clearing an unrelated process")
     }
 
     private static func evictionAndByteBudget() {
@@ -127,7 +155,7 @@ enum ComputerUseSessionRegistryTests {
         check(Set(json.keys) == Set([
             "scope", "retained_observations", "estimated_image_bytes",
             "maximum_observations", "maximum_estimated_image_bytes", "maximum_age_seconds"
-        ]), "status must omit screenshot tokens and retained session values")
+        ]), "status must omit screenshot tokens, target generations, and cross-Helper counts")
 
         let afterExpiry = registry.status(now: 16)
         check(afterExpiry.retainedObservations == 0 && afterExpiry.estimatedImageBytes == 0,

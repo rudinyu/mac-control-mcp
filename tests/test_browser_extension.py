@@ -416,6 +416,8 @@ class BrowserExtensionTests(unittest.TestCase):
             ROOT / "Sources/MacControl/BrowserControl.swift",
             ROOT / "Sources/MacControl/CapabilityDiagnostics.swift",
             ROOT / "Sources/MacControl/Failure.swift",
+            ROOT / "Sources/MacControl/SharedLock.swift",
+            ROOT / "Sources/MacControl/TargetProcessScheduler.swift",
             ROOT / "Sources/MacControl/RefRegistry.swift",
             ROOT / "Sources/Shared/BrowserNativeWire.swift",
             ROOT / "Sources/Shared/Cancellation.swift",

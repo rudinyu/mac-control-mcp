@@ -8,6 +8,7 @@ import Foundation
 struct ComputerUseSessionRegistry<Value> {
     private struct Entry {
         let value: Value
+        let generationStamp: TargetProcessObservationStamp?
         let expiresAt: TimeInterval
         let estimatedBytes: Int
     }
@@ -49,7 +50,8 @@ struct ComputerUseSessionRegistry<Value> {
     /// malformed input or a single image that exceeds the retained-image budget.
     @discardableResult
     mutating func register(_ value: Value, screenshotID: String, estimatedBytes: Int,
-                           now: TimeInterval) -> Bool {
+                           now: TimeInterval,
+                           generationStamp: TargetProcessObservationStamp? = nil) -> Bool {
         guard now.isFinite, !screenshotID.isEmpty, estimatedBytes >= 0,
               estimatedBytes <= maximumEstimatedBytes else { return false }
         purgeExpired(now: now)
@@ -63,7 +65,8 @@ struct ComputerUseSessionRegistry<Value> {
             remove(oldest)
         }
 
-        entries[screenshotID] = Entry(value: value, expiresAt: expiresAt,
+        entries[screenshotID] = Entry(value: value, generationStamp: generationStamp,
+                                      expiresAt: expiresAt,
                                       estimatedBytes: estimatedBytes)
         insertionOrder.append(screenshotID)
         retainedEstimatedBytes += estimatedBytes
@@ -75,6 +78,19 @@ struct ComputerUseSessionRegistry<Value> {
         guard now.isFinite else { return nil }
         purgeExpired(now: now)
         return entries[screenshotID]?.value
+    }
+
+    /// A generation-aware lookup retires a token as soon as its observation is stale.
+    mutating func lookup(_ screenshotID: String, now: TimeInterval,
+                         isGenerationCurrent: (TargetProcessObservationStamp) -> Bool) -> Value? {
+        guard now.isFinite else { return nil }
+        purgeExpired(now: now)
+        guard let entry = entries[screenshotID], let stamp = entry.generationStamp,
+              isGenerationCurrent(stamp) else {
+            remove(screenshotID)
+            return nil
+        }
+        return entry.value
     }
 
     mutating func contains(_ screenshotID: String, now: TimeInterval) -> Bool {

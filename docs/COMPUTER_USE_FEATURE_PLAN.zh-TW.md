@@ -10,7 +10,7 @@
 
 **LINE、WeChat 最先需要改善的是背景畫面。** LINE 26.6.0 和 WeChat 4.2.1 的搜尋欄均已通過背景 AX 寫入、讀回與清空。WeChat 同一扇視窗曾回傳完整的 2582 × 1280 像素，切換幕前調度配置後只剩 268 × 212。LINE 也曾只回傳 214 × 222。現版會比對原始視窗尺寸，只提供完整影像的座標。這兩款 App 在縮圖情境下的純畫面輸入仍待驗證。[App 相容性紀錄](USAGE.zh-TW.md#app-相容性) · [視窗擷取實作](../Sources/MacControl/ComputerUseScreen.swift)
 
-## 尚未完成項目與 known issues（2026-12-15）
+## 尚未完成項目與 known issues（2026-12-16）
 
 以下是目前仍未達到完成驗收標準的部分。詳細步驟見[實機與整合驗收案例](REAL_DEVICE_ACCEPTANCE_CASES.zh-TW.md)；實機操作保留到最後階段，Safari 則依使用者指示排除。
 
@@ -18,7 +18,7 @@
 | --- | --- | --- |
 | VDISP-01 虛擬顯示器 | 程式路徑已包含，runtime 未驗證 | 診斷只查 runtime class presence；實際建立、搬移、截圖完整度、復原與取消尚未在目標 macOS 驗收。 |
 | HANDOFF-01 自動讓出控制 | 部分完成／known issue | 本機新版依 `.hidSystemState` 的 `keyDown`、修飾鍵 `flagsChanged` 及滑鼠事件年齡偵測新活動並自動暫停代理輸入；啟動時先建立基準，暫停後只由選單列明確交還控制。真實鍵鼠／GUI 驗收、依 App 切換調整及自動續做仍未完成。 |
-| SESSION-01 多工作階段並行 | 部分完成／known issue | `mac_status` 會回報回應中的 Helper 自己保留的未到期 computer-use 截圖觀察數與估算影像位元組；不含 token 或目標身分。每個 stdio 連線的請求依序處理，跨 Helper 的共享鎖也會序列化操作；跨客戶端目標程序排程及操作期間可見提示仍未實作。 |
+| SESSION-01 多工作階段並行 | 部分完成／known issue | `mac_status` 回報當前 Helper 自己保留的未到期觀察摘要。新 Helper 可讓不同程序的背景 AX／唯讀觀察和指定截圖並行；共用同一 PID/process-start 的不同視窗仍序列化。新 Helper 的 target-specific 截圖與 AX refs 綁定持久 generation；global epoch 或同程序 mutation 會使舊觀察在派送前失效。舊 Helper 的 exclusive input flock 仍互通，但舊版 mutation 不會遞增 generation。全域輸入與視窗／顯示器等跨 App 操作維持 exclusive；跨客戶端可見提示與實機驗收仍未完成。 |
 | DIALOG-01 Open／Save 面板 | known issue | `mac_dialog_inspect` 只辨認可證明 owner 關係的直屬 AXSheet；不分類 Open／Save、不讀選取檔名，也不執行面板操作。安全的合成 receiver 與不覆寫驗收仍缺。 |
 | BROWSER-04 網頁上傳 | 部分完成 | `input[type=file]` 只交接到截圖視覺路徑；完整選檔、receiver 收件與內容雜湊驗證尚未完成。 |
 | ADAPTER-02 真實客戶端相容性 | 部分驗證 | 本機 built MacControl server 的同步與 async MCP initialize／tools/list discovery 已通過；官方 SDK 對本機 `httpx2.MockTransport` 的 sync／async request／response probe 也已通過。真實 provider／模型／API 與 GUI 相容性仍未驗收。 |
@@ -185,6 +185,10 @@
 **本機 token registry 切片（0.108.4/build 137）：**`mac_computer_use` 以有界記憶體 registry 保留最多 6 個背景視窗觀察；每個 token 最長 60 秒，保留的截圖像素估算總量不超過 384 MiB。觀察另一個視窗會保留仍未過期的獨立 token；重新觀察同一 PID／啟動身分／window ID 會替換該視窗舊 token。token 仍只可使用一次；背景輸入會清除相同 PID／process-start 的 token（同程序共用焦點），並保留其他程序的 token；前景輸入、其他 native input、交接、簾幕轉換、display move／restore 沿用全域失效。離線 registry 測試涵蓋註冊、查找、消耗、容量／位元組淘汰、到期、視窗隔離及背景輸入的程序身分失效範圍。這沒有讓同一 MCP 連線內的請求並行，也沒有完成不同連線、共享焦點排程或可見提示；第 7 項整體仍未完成。
 
 **本次 SESSION-01 Helper-local observation status（0.108.54／build 187；2026-12-16）：**`mac_status` 新增 `computer_use_observations`，回報當前回應 Helper 的未到期 computer-use 截圖觀察數、估算 image bytes，以及該 registry 的 count／byte／age 上限；查詢時先清除已到期項目。狀態明確標記 `scope=responding_helper`，不回報 token、目標 App 或視窗，也不是跨 client／Helper 總數。純 registry tests 覆蓋摘要數值、到期清理與不輸出 session/token；MCP status schema／runtime shape contract 已由完整本機 `scripts/ci.sh` 驗證：PASS；protocol suite 47 項、2 項環境條件 Skip。此切片只提供本 Helper 的記憶體觀察摘要，仍沒有跨 client 的目標程序並行排程或操作期間可見提示；SESSION-01 仍未完成。沒有操作 GUI／裝置或真實 App。
+
+**本次 SESSION-01 跨 Helper 目標程序排程（0.108.55／build 188；2026-12-16）：**新 Helper 對可證明目標程序的背景 AX tree/find/dialog、唯讀 menu resolve、明確背景截圖／標記截圖、computer-use screenshot、exact-ref AX action／文字選取，先對舊 `input` flock 取 shared lease，再對 bundle ID、PID、process-start sec/usec 取 exclusive lease。同程序不同視窗共用一把 lock；身份缺漏、同名程序歧義或未知路由回到 global exclusive。前景操作、CGEvent／實體指標、剪貼簿、browser bridge、display/window 變更、launch、recording、curtain 與 menu mutation 都仍 global exclusive。等鎖後會重驗 live process identity，並把 app query pin 到 lease 的 PID；取消、timeout、錯誤與 Helper 結束會釋放 flock。合成獨立子程序測試涵蓋跨程序並行、同程序序列化、舊 Helper 相容、global 排除、cancel／timeout／exit cleanup、PID reuse 與 route fail-closed；完整 `scripts/ci.sh` 的 server build 與前段 regression tests 通過，最後在 App SwiftUI `@State` macro plugin 載入時受 `sandbox_apply: Operation not permitted` 阻擋（`SwiftUIMacros.StateMacro` 回傳 malformed response），未完成。此切片不含提示，不取代 GUI、裝置或實機驗收。
+
+**本次 SESSION-01 跨 Helper observation generation（0.108.56／build 189；2026-12-16）：**Helper-local `CaptureSize`、computer-use token、AX owner/ref 都帶 global epoch 與精確 bundle ID／PID／process-start 對應的 target generation；display-wide 截圖另外記錄當下所有 regular app 的 generation。target mutation 在派送前遞增該程序 generation；global／前景／跨 App mutation 在派送前遞增 global epoch。使用舊 token/ref 時，在 lease 內重驗程序身分與 generation，不符即拒絕；新 observation 使用 mutation 後的 generation。`mac_wait` 不持鎖輪詢：每次 AX poll 取得短 target lease，在同一 lease 內比對讀取前後 generation，鎖外等待。generation metadata 使用 owner-only、拒絕 symlink／錯誤 owner／寬鬆權限的檔案；損壞、缺失或不可讀時 fail closed。獨立 synthetic process tests 覆蓋 target isolation、global invalidation、stale token/ref、cancel、PID reuse、metadata missing/corrupt/unsafe 及舊 Helper flock 相容。Focused scheduler／registry tests：PASS；MacControl server compile：exit 0（Xcode sysctl macro 載入輸出 sandbox denial warning）；本切片未跑完整 `scripts/ci.sh`，未操作 GUI／TCC／真實 App。舊 Helper 仍可互斥，但不會發布 generation，因此強 stale-observation 保證只涵蓋已升級並重啟的 Helpers；操作提示與實機驗收仍未完成。
 
 **驗收時**讓兩個客戶端分別輸入不同文字，同時驗證目標、次數和實體游標，再讓兩者競爭同一 App，確認輸入依序送達。一個客戶端改變視窗後，另一個客戶端必須重新觀察該視窗。跨連線借用截圖 ID、程序重啟及鎖定中的全域操作都要有明確結果。可選的目標視窗提示只顯示操作者與位置，不取得焦點、不攔截點擊，亦不出現在用來判位的截圖中。
 
