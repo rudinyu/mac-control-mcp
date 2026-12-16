@@ -81,6 +81,10 @@ private struct AppKitMenuPathReader: MenuPathNodeReader {
         case .item(let item):
             guard let submenu = item.submenu else { return .complete([]) }
             if flattenSubmenuItems {
+                if hideCollapsedSubmenus,
+                   !fixture.actions.expandedSubmenuIdentities.contains(ObjectIdentifier(submenu)) {
+                    return .complete([])
+                }
                 let items = submenu.items
                 guard items.count <= maximumCount else {
                     return .exceededLimit(observedAtLeast: items.count)
@@ -171,8 +175,9 @@ private struct MenuPathAppKitIntegration {
         try testMenuPathResolverAgainstInMemoryAppKitMenus()
         try testMenuPathResolverAgainstFlattenedAppKitSubmenuItems()
         try testSubmenuOpeningDispatchesOnlySelectedIntermediateItems()
+        try testSubmenuOpeningWithDirectAppKitMenuItems()
         try testLeafAttemptAcknowledgementAndUnknownOutcomeHaveOneEffect()
-        print("MenuPathAppKitIntegration passed: exact in-memory NSMenu paths with wrapped and direct submenu items, read-only default, selected intermediate dispatch, selected leaf dispatch, and one-effect unknown outcome were verified. No AX/MCP handler, Accessibility API, GUI, or real app was used.")
+        print("MenuPathAppKitIntegration passed: exact in-memory NSMenu paths with wrapped and direct submenu items, collapsed-to-expanded direct children, read-only default, selected intermediate dispatch, selected leaf dispatch, and one-effect unknown outcome were verified. No AX/MCP handler, Accessibility API, GUI, or real app was used.")
     }
 
     private static func testMenuPathResolverAgainstInMemoryAppKitMenus() throws {
@@ -294,6 +299,104 @@ private struct MenuPathAppKitIntegration {
               fixture.actions.effects == [ObjectIdentifier(fixture.fileItem): 1,
                                           ObjectIdentifier(fixture.moreItem): 1] else {
             throw FixtureFailure("Opening File → More → Recent did not dispatch exactly the selected intermediate items.")
+        }
+    }
+
+    private static func testSubmenuOpeningWithDirectAppKitMenuItems() throws {
+        let fixture = AppKitMenuFixture()
+        let root = AppKitMenuNode.menu(fixture.menuBar)
+        let reader = AppKitMenuPathReader(fixture: fixture,
+                                          hideCollapsedSubmenus: true,
+                                          flattenSubmenuItems: true)
+        let resolver = MenuPathResolver()
+        let path = ["File", "More", "Recent"]
+
+        let initiallyHidden = resolver.resolve(path, from: root, using: reader)
+        guard case .failure(let initialFailure) = initiallyHidden,
+              initialFailure.issue == .noMatch,
+              initialFailure.resolvedPrefix.map(\.component) == ["File"],
+              initialFailure.resolvedPrefix.map(\.identity) == [ObjectIdentifier(fixture.fileItem)],
+              fixture.actions.attempts.isEmpty,
+              fixture.actions.acknowledgements.isEmpty,
+              fixture.actions.effects.isEmpty else {
+            throw FixtureFailure("The direct AppKit submenu path was visible before its parent menu item opened.")
+        }
+
+        func resolvePrefix(_ prefix: [String]) throws -> MenuPathPrefixState<ObjectIdentifier> {
+            let resolved = resolver.resolve(prefix, from: root, using: reader)
+            switch resolved {
+            case .success(let resolvedPath):
+                return .resolved(zip(resolvedPath.steps, resolvedPath.identities).map { step, identity in
+                    MenuPathResolvedPrefixComponent(component: step.component,
+                                                    identity: identity,
+                                                    role: step.role)
+                })
+            case .failure(let failure) where failure.issue == .noMatch:
+                let resolvedPrefix = failure.resolvedPrefix.compactMap { entry -> MenuPathResolvedPrefixComponent<ObjectIdentifier>? in
+                    guard let role = reader.role(for: entry.identity) else { return nil }
+                    return MenuPathResolvedPrefixComponent(component: entry.component,
+                                                           identity: entry.identity,
+                                                           role: role)
+                }
+                guard resolvedPrefix.count == failure.resolvedPrefix.count else {
+                    throw FixtureFailure("The direct AppKit submenu fixture lost an identity from a resolved prefix.")
+                }
+                return .missing(stepIndex: failure.stepIndex, resolvedPrefix: resolvedPrefix)
+            case .failure(let failure):
+                throw FixtureFailure("The direct AppKit submenu fixture failed to resolve a prefix: \(failure.issue).")
+            }
+        }
+
+        var observedAfterExpansion: [[String]] = []
+        let result = try MenuPathSubmenuOpener().open(
+            path,
+            resolvePrefix: resolvePrefix,
+            canOpen: { identity in
+                guard let item = fixture.item(for: identity), let submenu = item.submenu else { return false }
+                return item.action != nil
+                    && !fixture.actions.expandedSubmenuIdentities.contains(ObjectIdentifier(submenu))
+            },
+            press: { identity in
+                guard let item = fixture.item(for: identity), fixture.actions.dispatch(item) else {
+                    throw FixtureFailure("The selected direct AppKit submenu parent did not accept its synthetic action.")
+                }
+
+                let expandedPath = resolver.resolve(path, from: root, using: reader)
+                switch (item, expandedPath) {
+                case (fixture.fileItem, .failure(let failure))
+                    where failure.issue == .noMatch
+                        && failure.resolvedPrefix.map(\.component) == ["File", "More"]
+                        && failure.resolvedPrefix.map(\.identity) == [ObjectIdentifier(fixture.fileItem),
+                                                                        ObjectIdentifier(fixture.moreItem)]:
+                    observedAfterExpansion.append(failure.resolvedPrefix.map(\.component))
+                case (fixture.moreItem, .success(let expanded))
+                    where expanded.steps.map(\.component) == path
+                        && expanded.steps.map(\.role) == ["AXMenuBarItem", "AXMenuItem", "AXMenuItem"]
+                        && expanded.identities == [ObjectIdentifier(fixture.fileItem),
+                                                    ObjectIdentifier(fixture.moreItem),
+                                                    ObjectIdentifier(fixture.recentItem)]
+                        && expanded.target.map({
+                            if case .item(let target) = $0 { return target === fixture.recentItem }
+                            return false
+                        }) == true:
+                    observedAfterExpansion.append(expanded.steps.map(\.component))
+                default:
+                    throw FixtureFailure("Opening a direct AppKit submenu did not expose exactly the next expected path prefix.")
+                }
+            }
+        )
+
+        let expectedAttempts = [ObjectIdentifier(fixture.fileItem), ObjectIdentifier(fixture.moreItem)]
+        guard observedAfterExpansion == [["File", "More"], path],
+              result.pressAttempts == expectedAttempts,
+              result.finalIdentities == [ObjectIdentifier(fixture.fileItem),
+                                         ObjectIdentifier(fixture.moreItem),
+                                         ObjectIdentifier(fixture.recentItem)],
+              fixture.actions.attempts == expectedAttempts,
+              fixture.actions.acknowledgements == expectedAttempts,
+              fixture.actions.effects == [ObjectIdentifier(fixture.fileItem): 1,
+                                           ObjectIdentifier(fixture.moreItem): 1] else {
+            throw FixtureFailure("The direct AppKit path did not open only File and More before resolving the exact Recent leaf.")
         }
     }
 
