@@ -118,6 +118,8 @@ enum OperationPromptPresentationPolicy {
 /// server processes cannot overwrite one another. The directory inherits CurtainIPCStore's verified runtime root.
 enum OperationPromptIPCStore {
     static let lifetimeSeconds: TimeInterval = 60
+    static let maximumOverviewRecordFiles = 128
+    private static let maximumOverviewDirectoryEntries = 256
     private static let directoryName = "operation-prompts"
     private static let filePrefix = "prompt-"
     private static let lockFileName = ".registry.lock"
@@ -197,6 +199,27 @@ enum OperationPromptIPCStore {
         }
     }
 
+    /// A read-only, nonblocking snapshot for MacControl.app's menu. A missing runtime directory or a busy
+    /// registry lock returns nil so the UI cannot mistake an unavailable registry for zero active operations.
+    /// The read is bounded by maximumRecordFiles and never creates a directory or lock file.
+    static func readOnlyActiveRecords(at baseDirectory: URL? = nil,
+                                      now: TimeInterval? = nil,
+                                      maximumRecordFiles: Int) throws -> [OperationPromptRecord]? {
+        guard maximumRecordFiles > 0, maximumRecordFiles <= Self.maximumOverviewRecordFiles,
+              now?.isFinite != false else {
+            throw CurtainPrivateFile.error(EINVAL, path: "operation prompt overview limits")
+        }
+        guard let directory = try directoryURL(baseDirectory: baseDirectory, create: false) else { return nil }
+        let timestamp = now ?? Date().timeIntervalSince1970
+        guard timestamp.isFinite else { throw CurtainPrivateFile.error(EINVAL, path: "operation prompt timestamp") }
+        return try withRegistryReadLockIfAvailable(in: directory) {
+            try readActiveRecords(in: directory, now: timestamp,
+                                  maximumRecordFiles: maximumRecordFiles,
+                                  maximumDirectoryEntries: maximumOverviewDirectoryEntries,
+                                  pruneExpired: false)
+        }
+    }
+
     /// Removes expired registrations without returning their contents. If another Helper is using the
     /// registry, this tick skips cleanup and lets a later startup or timer tick retry.
     static func pruneExpiredRecords(at baseDirectory: URL? = nil,
@@ -220,10 +243,43 @@ enum OperationPromptIPCStore {
     }
 
     private static func readActiveRecords(in directory: URL,
-                                          now: TimeInterval) throws -> [OperationPromptRecord] {
-        let urls = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-            .filter { $0.lastPathComponent.hasPrefix(filePrefix) && $0.pathExtension == "json" }
-            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+                                          now: TimeInterval,
+                                          maximumRecordFiles: Int? = nil,
+                                          maximumDirectoryEntries: Int? = nil,
+                                          pruneExpired: Bool = true) throws -> [OperationPromptRecord] {
+        let urls: [URL]
+        if let maximumDirectoryEntries {
+            var enumerationError: Error?
+            guard let enumerator = FileManager.default.enumerator(
+                at: directory, includingPropertiesForKeys: nil,
+                options: [.skipsSubdirectoryDescendants, .skipsPackageDescendants],
+                errorHandler: { _, error in enumerationError = error; return false }) else {
+                throw CurtainPrivateFile.error(EIO, path: directory.path)
+            }
+            var visitedEntries = 0
+            var matchingURLs: [URL] = []
+            while let url = enumerator.nextObject() as? URL {
+                visitedEntries += 1
+                if visitedEntries > maximumDirectoryEntries {
+                    throw CurtainPrivateFile.error(EFBIG, path: directory.path)
+                }
+                if url.lastPathComponent.hasPrefix(filePrefix) && url.pathExtension == "json" {
+                    matchingURLs.append(url)
+                    if let maximumRecordFiles, matchingURLs.count > maximumRecordFiles {
+                        throw CurtainPrivateFile.error(EFBIG, path: directory.path)
+                    }
+                }
+            }
+            if let enumerationError { throw enumerationError }
+            urls = matchingURLs.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        } else {
+            urls = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+                .filter { $0.lastPathComponent.hasPrefix(filePrefix) && $0.pathExtension == "json" }
+                .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        }
+        if let maximumRecordFiles, urls.count > maximumRecordFiles {
+            throw CurtainPrivateFile.error(EFBIG, path: directory.path)
+        }
         var active: [OperationPromptRecord] = []
         for url in urls {
             guard let data = try CurtainPrivateFile.read(url, maxBytes: maximumFileBytes),
@@ -237,7 +293,7 @@ enum OperationPromptIPCStore {
             let age = now - record.updatedAt
             guard age.isFinite else { throw CurtainPrivateFile.error(EINVAL, path: url.path) }
             if abs(age) > lifetimeSeconds {
-                try retireUnlocked(record.instanceID, in: directory)
+                if pruneExpired { try retireUnlocked(record.instanceID, in: directory) }
             } else {
                 active.append(record)
             }
@@ -301,6 +357,30 @@ enum OperationPromptIPCStore {
         try withRegistryLock(in: directory, nonblocking: true, body)
     }
 
+    private static func withRegistryReadLockIfAvailable<T>(in directory: URL,
+                                                           _ body: () throws -> T) throws -> T? {
+        let url = directory.appendingPathComponent(lockFileName, isDirectory: false)
+        let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard descriptor >= 0 else {
+            if errno == ENOENT { return nil }
+            throw CurtainPrivateFile.error(errno, path: url.path)
+        }
+        defer { _ = close(descriptor) }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0 else { throw CurtainPrivateFile.error(errno, path: url.path) }
+        guard info.st_uid == geteuid(), (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+              (info.st_mode & mode_t(0o777)) == mode_t(0o600) else {
+            throw CurtainPrivateFile.error(EACCES, path: url.path)
+        }
+        guard flock(descriptor, LOCK_SH | LOCK_NB) == 0 else {
+            let code = errno
+            if code == EWOULDBLOCK || code == EAGAIN { return nil }
+            throw CurtainPrivateFile.error(code, path: url.path)
+        }
+        defer { _ = flock(descriptor, LOCK_UN) }
+        return try body()
+    }
+
     private static func withRegistryLock<T>(in directory: URL,
                                             nonblocking: Bool,
                                             _ body: () throws -> T) throws -> T? {
@@ -343,6 +423,54 @@ enum OperationPromptIPCStore {
 
     private static func fileURL(for id: UUID, in directory: URL) -> URL {
         directory.appendingPathComponent(filePrefix + id.uuidString.lowercased() + ".json", isDirectory: false)
+    }
+}
+
+/// Display-only projection for MacControl.app. These values intentionally omit all registry identifiers.
+struct OperationPromptOverviewEntry: Equatable {
+    let clientName: String
+    let targetApp: String
+    let location: OperationPromptLocation
+}
+
+enum OperationPromptOverviewPresentation: Equatable {
+    case unavailable
+    case available(activeCount: Int, entries: [OperationPromptOverviewEntry], omittedCount: Int)
+}
+
+enum OperationPromptOverviewPolicy {
+    static let maximumVisibleEntries = 6
+    static let maximumRegistryFiles = OperationPromptIPCStore.maximumOverviewRecordFiles
+
+    static func read(at baseDirectory: URL? = nil,
+                     now: TimeInterval? = nil) -> OperationPromptOverviewPresentation {
+        do {
+            guard let records = try OperationPromptIPCStore.readOnlyActiveRecords(
+                at: baseDirectory, now: now, maximumRecordFiles: maximumRegistryFiles) else {
+                return .unavailable
+            }
+            return presentation(for: records)
+        } catch {
+            return .unavailable
+        }
+    }
+
+    static func presentation(for records: [OperationPromptRecord]) -> OperationPromptOverviewPresentation {
+        let entries = records.map { record in
+            OperationPromptOverviewEntry(
+                clientName: OperationPromptPresentationPolicy.sanitizedName(
+                    record.context.clientName, fallback: OperationPromptPresentationPolicy.fallbackClientName),
+                targetApp: OperationPromptPresentationPolicy.sanitizedName(
+                    record.context.targetApp, fallback: OperationPromptPresentationPolicy.fallbackTargetApp),
+                location: record.context.location)
+        }.sorted { lhs, rhs in
+            if lhs.clientName != rhs.clientName { return lhs.clientName < rhs.clientName }
+            if lhs.targetApp != rhs.targetApp { return lhs.targetApp < rhs.targetApp }
+            return lhs.location.rawValue < rhs.location.rawValue
+        }
+        let visibleEntries = Array(entries.prefix(maximumVisibleEntries))
+        return .available(activeCount: entries.count, entries: visibleEntries,
+                          omittedCount: entries.count - visibleEntries.count)
     }
 }
 

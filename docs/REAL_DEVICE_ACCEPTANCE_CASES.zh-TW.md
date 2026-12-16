@@ -201,6 +201,11 @@
 - **停止／安全條件：**不得以同一 MCP session 的順序測試宣稱工作階段隔離或並行驗收。提示意外取得焦點、跨視窗派送、receiver 計數不一致或前景／游標變更時立即停止；不將任何輸入送到真實 App。
 - **證據欄位：**implementation status/build、匿名 client/session enum、fixture/window 隔離結果、dispatch／receiver 順序與計數、跨 client token 拒絕、提示可見／焦點／capture 排除布林值、foreground/pointer changed、cleanup。
 
+**本次跨 Helper 選單列操作概覽（2026-12-16）：**`OperationPromptTests` 的合成暫存目錄測試覆蓋多 Helper 聚合、app-neutral runtime 路徑與 Application Support decoy 排除、最多 6 筆的顯示上限及 overflow count、60 秒 expiry、missing／corrupt registry fail-closed、逾期記錄唯讀保留、presentation 欄位不含 UUID／PID／window ID：PASS。`swiftc -frontend -parse` 檢查 App Swift sources：PASS。完整隔離快照 `scripts/ci.sh` 首次在 Codex sandbox 的 SwiftUI macro expansion 遇到 `sandbox_apply: Operation not permitted`；相同 toolchain 與專案路徑在 host-permitted context 重跑後，完整本機 CI：PASS，protocol tests 47 passed／2 environment skips。選單 GUI、真實 Helper／App、TCC 與 real-device acceptance：NOT RUN。
+
+- **後續一般登入桌面的選單驗收：**以兩個隔離 synthetic Helper 在合成 fixture 執行操作，打開 MacControl.app 選單及按「Refresh Active Operations」；確認總數對應有效登記、最多顯示 6 筆且額外數量正確，每列僅顯示清理後 client 名稱、target app 名稱和背景／桌面位置。確認缺少／忙碌／損壞 registry 時是「無法讀取」，不顯示 0；UUID、PID、slot、window ID、路徑、refs、screenshot IDs 及 request content 不得出現。確認選單開啟與明確刷新可更新內容，沒有背景輪詢。
+- **測試資料邊界：**missing／corrupt registry 與 Application Support decoy 只以離線 synthetic temp-directory tests 驗證；不得破壞或修改登入使用者的 runtime registry 或任何 App 的 Application Support。
+
 ### PROMPT-01：Helper 操作時可見提示
 
 - **狀態：NOT RUN（0.108.57/build 190）。**production resolver 從 AX ref PID／bundle 或 local screenshot-session surface PID 取得 target app localized name；本機 `OperationPromptTests` 合成 policy contract 確認顯示值只能是 resolver 回傳的名稱，且 ref／screenshot token／window title／文字／檔案路徑不會作為提示 fallback。owner-only atomic slot reservation 的 8-process test 已連續 5 次通過。另有雙 `MacControlMCPSession` synthetic stdio fixture 驗證 production prompt IPC records 的跨 process client／target attribution 與 call-scoped 清理；這沒有展示 AppKit 提示，也不驗證 production MacControl handler 或 ScreenCaptureKit 畫面。實機驗收仍須在一般登入桌面使用兩個獨立合成 MCP client／Helper process，各自帶入含控制字元、空白及超長值的 `initialize.clientInfo.name`，對隔離 fixture app 呼叫背景與桌面操作。確認提示只顯示清理後的 client 名稱、fixture app 名稱及「背景／桌面」位置；缺失／清理後為空時顯示本地化 fallback；不顯示 UUID、window title、對話、輸入或檔案內容。
