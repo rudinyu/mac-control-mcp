@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -19,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_maccontrol_mcp_transport_e2e import (
     APP_NAME,
     WINDOW_ID,
+    _call_summary as _stdio_fixture_call_summary,
     _argv as _stdio_fixture_argv,
     _events as _stdio_fixture_events,
 )
@@ -29,17 +31,25 @@ from clients.maccontrol_provider_sdk import (
     make_async_openai_responses_callback,
     make_openai_responses_callback,
 )
-from clients.maccontrol_anthropic_loop import run_anthropic_messages_loop_async
+from clients.maccontrol_anthropic_loop import (
+    run_anthropic_messages_loop,
+    run_anthropic_messages_loop_async,
+)
 from clients.maccontrol_computer import (
     ANTHROPIC_TOOLSET,
+    AnthropicComputerAdapter,
     AsyncAnthropicComputerAdapter,
+    AsyncOpenAIComputerAdapter,
     OpenAIComputerAdapter,
 )
 from clients.maccontrol_mcp_session import (
     AsyncMacControlMCPSession,
     MacControlMCPSession,
 )
-from clients.maccontrol_openai_loop import run_openai_responses_loop
+from clients.maccontrol_openai_loop import (
+    run_openai_responses_loop,
+    run_openai_responses_loop_async,
+)
 
 
 HAS_HTTPX2 = importlib.util.find_spec("httpx2") is not None
@@ -369,6 +379,115 @@ class AsyncOfflineOpenAISDKMockTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(call["call_id"], "call_offline_fixture")
         self.assertEqual(call["actions"], [{"type": "screenshot"}])
 
+    @unittest.skipUnless(HAS_HTTPX2 and HAS_OPENAI, "optional openai/httpx2 packages are not installed")
+    async def test_official_async_client_runs_bounded_loop_through_local_stdio_fixture(self) -> None:
+        import httpx2
+        from openai import AsyncOpenAI
+
+        received: list[dict[str, Any]] = []
+        responses = [
+            _openai_loop_tool_response("response-screen", "call-screen", {"type": "screenshot"}),
+            _openai_loop_tool_response(
+                "response-click",
+                "call-click",
+                {"type": "click", "button": "left", "x": 5, "y": 7},
+            ),
+            _openai_loop_final_response("response-final"),
+        ]
+
+        def handle_request(request: Any) -> Any:
+            self.assertEqual(request.method, "POST")
+            self.assertEqual(request.url.host, "127.0.0.1")
+            self.assertEqual(request.url.path, "/v1/responses")
+            received.append(json.loads(request.content))
+            return httpx2.Response(200, json=responses.pop(0), request=request)
+
+        http_client = httpx2.AsyncClient(
+            transport=httpx2.MockTransport(handle_request),
+            trust_env=False,
+        )
+        client = AsyncOpenAI(
+            api_key="sk-test-placeholder",
+            base_url="http://127.0.0.1:1/v1",
+            http_client=http_client,
+            max_retries=0,
+        )
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                marker = str(Path(directory) / "events")
+                exchange_methods: list[str] = []
+                call_summaries: list[tuple[Any, ...]] = []
+                original_exchange = AsyncMacControlMCPSession._exchange
+                session = AsyncMacControlMCPSession(
+                    _stdio_fixture_argv(marker),
+                    startup_timeout=2.0,
+                    operation_timeout=2.0,
+                    close_timeout=2.0,
+                )
+                child = None
+
+                async def track_exchange(
+                    current_session: AsyncMacControlMCPSession,
+                    method: str,
+                    params: Mapping[str, Any],
+                    timeout: float,
+                ) -> dict[str, Any]:
+                    exchange_methods.append(method)
+                    if method == "tools/call":
+                        call_summaries.append(_stdio_fixture_call_summary(params))
+                    return await original_exchange(current_session, method, params, timeout)
+
+                with mock.patch.object(AsyncMacControlMCPSession, "_exchange", track_exchange):
+                    try:
+                        async with session:
+                            child = session._process
+                            result = await run_openai_responses_loop_async(
+                                make_async_openai_responses_callback(client),
+                                AsyncOpenAIComputerAdapter(
+                                    session, app=APP_NAME, window_id=WINDOW_ID, timeout=2.0
+                                ),
+                                _openai_loop_initial_request(),
+                                max_model_turns=3,
+                                max_computer_calls=2,
+                            )
+                    finally:
+                        await session.close()
+
+                self.assertIsNotNone(child)
+                self.assertEqual(await child.wait(), 0)
+                self.assertTrue(result.completed)
+                self.assertEqual((result.model_turns, result.computer_calls), (3, 2))
+                self.assertEqual(responses, [])
+                self.assertEqual(len(received), 3)
+                self.assertEqual(received[0], _openai_loop_initial_request())
+                self.assertEqual(
+                    [request.get("previous_response_id") for request in received],
+                    [None, "response-screen", "response-click"],
+                )
+                for request, call_id in zip(received[1:], ("call-screen", "call-click")):
+                    self.assertEqual(request["model"], _openai_loop_initial_request()["model"])
+                    self.assertEqual(request["tools"], _openai_loop_initial_request()["tools"])
+                    self.assertEqual(len(request["input"]), 1)
+                    output = request["input"][0]
+                    self.assertEqual(output["type"], "computer_call_output")
+                    self.assertEqual(output["call_id"], call_id)
+                    self.assertEqual(output["output"]["type"], "computer_screenshot")
+                    self.assertTrue(output["output"]["image_url"].startswith("data:image/jpeg;base64,"))
+                self.assertEqual(exchange_methods, ["initialize", "tools/call", "tools/call"])
+                self.assertEqual(call_summaries, [
+                    ("screenshot", True, True, True, True, True, True, True),
+                    ("click", True, True, True, True, True, True, True),
+                ])
+                self.assertEqual(_stdio_fixture_events(marker), [
+                    "initialize",
+                    "notifications/initialized",
+                    "tools/call",
+                    "tools/call",
+                    "eof",
+                ])
+        finally:
+            await client.close()
+
 
 class OfflineAnthropicSDKMockTransportTests(unittest.TestCase):
     @unittest.skipUnless(HAS_HTTPX2 and HAS_ANTHROPIC, "optional anthropic/httpx2 packages are not installed")
@@ -413,6 +532,130 @@ class OfflineAnthropicSDKMockTransportTests(unittest.TestCase):
         self.assertEqual(tool_use["name"], "screenshot")
         self.assertEqual(tool_use["toolset_name"], "computer")
         self.assertEqual(tool_use["input"], {})
+
+    @unittest.skipUnless(HAS_HTTPX2 and HAS_ANTHROPIC, "optional anthropic/httpx2 packages are not installed")
+    def test_official_client_runs_bounded_loop_through_local_stdio_fixture(self) -> None:
+        import httpx2
+        from anthropic import Anthropic
+
+        received: list[dict[str, Any]] = []
+        responses = [
+            _anthropic_loop_tool_response("message-screen", "tool-screen", "screenshot", {}),
+            _anthropic_loop_tool_response(
+                "message-click", "tool-click", "left_click", {"coordinate": [5, 7]}
+            ),
+            _anthropic_loop_final_response("message-final"),
+        ]
+
+        def handle_request(request: Any) -> Any:
+            self.assertEqual(request.method, "POST")
+            self.assertEqual(request.url.host, "127.0.0.1")
+            self.assertEqual(request.url.path, "/v1/messages")
+            received.append(json.loads(request.content))
+            return httpx2.Response(200, json=responses.pop(0), request=request)
+
+        http_client = httpx2.Client(
+            transport=httpx2.MockTransport(handle_request),
+            trust_env=False,
+        )
+        client = Anthropic(
+            api_key="sk-test-placeholder",
+            base_url="http://127.0.0.1",
+            http_client=http_client,
+            max_retries=0,
+        )
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                marker = str(Path(directory) / "events")
+                exchange_methods: list[str] = []
+                call_summaries: list[tuple[Any, ...]] = []
+                original_exchange = MacControlMCPSession._exchange
+
+                def track_exchange(
+                    session: MacControlMCPSession,
+                    method: str,
+                    params: Mapping[str, Any],
+                    timeout: float,
+                ) -> dict[str, Any]:
+                    exchange_methods.append(method)
+                    if method == "tools/call":
+                        call_summaries.append(_stdio_fixture_call_summary(params))
+                    return original_exchange(session, method, params, timeout)
+
+                with mock.patch.object(MacControlMCPSession, "_exchange", track_exchange):
+                    session = MacControlMCPSession(
+                        _stdio_fixture_argv(marker),
+                        startup_timeout=2.0,
+                        operation_timeout=2.0,
+                        close_timeout=2.0,
+                    )
+                    child = session._process
+                    try:
+                        result = run_anthropic_messages_loop(
+                            make_anthropic_messages_callback(client),
+                            AnthropicComputerAdapter(
+                                session, app=APP_NAME, window_id=WINDOW_ID, timeout=2.0
+                            ),
+                            _anthropic_loop_initial_request(),
+                            max_model_turns=3,
+                            max_computer_blocks=2,
+                        )
+                    finally:
+                        session.close()
+
+                self.assertEqual(child.wait(timeout=2.0), 0)
+                self.assertTrue(result.completed)
+                self.assertEqual((result.model_turns, result.computer_blocks), (3, 2))
+                self.assertEqual(responses, [])
+                self.assertEqual(len(received), 3)
+                initial_request = _anthropic_loop_initial_request()
+                self.assertEqual(received[0], initial_request)
+                for request in received:
+                    self.assertEqual(request["model"], initial_request["model"])
+                    self.assertEqual(request["max_tokens"], initial_request["max_tokens"])
+                    self.assertEqual(request["tools"], initial_request["tools"])
+                expected_tool_uses = (
+                    {
+                        "type": "tool_use",
+                        "id": "tool-screen",
+                        "name": "screenshot",
+                        "toolset_name": "computer",
+                        "input": {},
+                        "caller": None,
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": "tool-click",
+                        "name": "left_click",
+                        "toolset_name": "computer",
+                        "input": {"coordinate": [5, 7]},
+                        "caller": None,
+                    },
+                )
+                for request, tool_use in zip(received[1:], expected_tool_uses):
+                    self.assertEqual(request["messages"][0], initial_request["messages"][0])
+                    self.assertEqual(request["messages"][-2], {"role": "assistant", "content": [tool_use]})
+                    user_content = request["messages"][-1]
+                    self.assertEqual(user_content["role"], "user")
+                    self.assertEqual(len(user_content["content"]), 1)
+                    tool_result = user_content["content"][0]
+                    self.assertEqual(tool_result["type"], "tool_result")
+                    self.assertEqual(tool_result["tool_use_id"], tool_use["id"])
+                    self.assertEqual(tool_result["toolset_name"], "computer")
+                self.assertEqual(exchange_methods, ["initialize", "tools/call", "tools/call"])
+                self.assertEqual(call_summaries, [
+                    ("screenshot", True, True, True, True, True, True, True),
+                    ("click", True, True, True, True, True, True, True),
+                ])
+                self.assertEqual(_stdio_fixture_events(marker), [
+                    "initialize",
+                    "notifications/initialized",
+                    "tools/call",
+                    "tools/call",
+                    "eof",
+                ])
+        finally:
+            client.close()
 
 
 class AsyncOfflineAnthropicSDKMockTransportTests(unittest.IsolatedAsyncioTestCase):
