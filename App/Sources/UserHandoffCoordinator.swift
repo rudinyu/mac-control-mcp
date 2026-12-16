@@ -1,4 +1,5 @@
 import Combine
+import AppKit
 import Foundation
 import ApplicationServices
 
@@ -17,6 +18,7 @@ final class UserHandoffCoordinator: ObservableObject {
     private var hasStarted = false
     private var acknowledgedPauseLock: SharedLock?
     private var localHIDActivityDetector = LocalHIDActivityDetector()
+    private var frontmostApplicationChangeDetector = FrontmostApplicationChangeDetector()
     private var localHIDActivityTimer: Timer?
 
     var shouldPreventTermination: Bool {
@@ -28,12 +30,15 @@ final class UserHandoffCoordinator: ObservableObject {
     func start() {
         guard !hasStarted else { return }
         hasStarted = true
-        let baselineAvailable = establishLocalHIDActivityBaseline()
+        let hidBaselineAvailable = establishLocalHIDActivityBaseline()
+        let frontmostApplicationBaselineAvailable = establishFrontmostApplicationBaseline()
         do {
             let state = try UserHandoffStateStore.read()
             isPaused = state.isPaused
-            if !baselineAvailable {
+            if !hidBaselineAvailable {
                 change(to: true, issueAfterSuccess: localHIDMonitoringUnavailableMessage)
+            } else if !frontmostApplicationBaselineAvailable {
+                change(to: true, issueAfterSuccess: frontmostApplicationMonitoringUnavailableMessage)
             } else if state.isPaused {
                 change(to: true)
             } else {
@@ -61,6 +66,10 @@ final class UserHandoffCoordinator: ObservableObject {
         guard isPaused, !isChanging else { return }
         guard establishLocalHIDActivityBaseline() else {
             problem = localHIDMonitoringUnavailableMessage
+            return
+        }
+        guard establishFrontmostApplicationBaseline() else {
+            problem = frontmostApplicationMonitoringUnavailableMessage
             return
         }
         startLocalHIDActivityTimer()
@@ -161,14 +170,18 @@ final class UserHandoffCoordinator: ObservableObject {
         )
     }
 
+    private func establishFrontmostApplicationBaseline() -> Bool {
+        frontmostApplicationChangeDetector.start(identity: currentFrontmostApplicationIdentity())
+    }
+
     private func startLocalHIDActivityTimer() {
         guard localHIDActivityTimer == nil else { return }
         localHIDActivityTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.watchForLocalHIDActivity() }
+            Task { @MainActor in self?.watchForLocalInputAndFrontmostApplication() }
         }
     }
 
-    private func watchForLocalHIDActivity() {
+    private func watchForLocalInputAndFrontmostApplication() {
         guard !isPaused, !isChanging else { return }
         let result = localHIDActivityDetector.observe(
             sample: currentLocalHIDActivitySample(),
@@ -176,12 +189,32 @@ final class UserHandoffCoordinator: ObservableObject {
         )
         switch result {
         case .noActivity:
-            return
+            break
         case .keyboardActivity, .mouseActivity:
             change(to: true)
+            return
         case .unavailable:
             change(to: true, issueAfterSuccess: localHIDMonitoringUnavailableMessage)
+            return
         }
+
+        switch frontmostApplicationChangeDetector.observe(identity: currentFrontmostApplicationIdentity()) {
+        case .unchanged:
+            return
+        case .changed:
+            change(to: true, issueAfterSuccess: frontmostApplicationChangedMessage)
+        case .unavailable:
+            change(to: true, issueAfterSuccess: frontmostApplicationMonitoringUnavailableMessage)
+        }
+    }
+
+    private func currentFrontmostApplicationIdentity() -> FrontmostApplicationIdentity? {
+        guard let application = NSWorkspace.shared.frontmostApplication else { return nil }
+        return FrontmostApplicationIdentity(
+            bundleIdentifier: application.bundleIdentifier,
+            processIdentifier: application.processIdentifier,
+            processStartTime: application.launchDate?.timeIntervalSince1970
+        )
     }
 
     private func currentLocalHIDActivitySample() -> LocalHIDActivitySample {
@@ -220,6 +253,14 @@ final class UserHandoffCoordinator: ObservableObject {
 
     private var localHIDMonitoringUnavailableMessage: String {
         String(localized: "MacControl could not monitor local keyboard and mouse activity. Agent input is blocked until you return control.")
+    }
+
+    private var frontmostApplicationMonitoringUnavailableMessage: String {
+        String(localized: "MacControl could not verify the frontmost application. Agent input is blocked until you return control.")
+    }
+
+    private var frontmostApplicationChangedMessage: String {
+        String(localized: "MacControl paused because the frontmost application changed. Return control to continue.")
     }
 }
 

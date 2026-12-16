@@ -7,6 +7,7 @@ Sources/MacControl/ScreenshotMarkup.swift
 Sources/Shared/CurtainState.swift
 Sources/Shared/OperationPrompt.swift
 Sources/Shared/LocalHIDActivityDetector.swift
+Sources/Shared/FrontmostApplicationChangeDetector.swift
 Sources/Shared/AppAccessPolicy.swift
 Sources/Shared/AgentDisplayPlacement.swift
 Sources/Shared/Cancellation.swift
@@ -23,6 +24,7 @@ App/Sources/RuntimePlan.swift
 App/Sources/SetupLogic.swift
 App/Sources/UserHandoffCoordinator.swift
 Sources/Shared/LocalHIDActivityDetector.swift
+Sources/Shared/FrontmostApplicationChangeDetector.swift
 Sources/Shared/CurtainState.swift
 Sources/Shared/AgentDisplayPlacement.swift
 Sources/Shared/Cancellation.swift
