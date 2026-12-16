@@ -347,7 +347,7 @@
 
 ### BROWSER-04：網頁檔案上傳
 
-- **狀態：部分完成（安全視覺交接已交付；receiver-backed upload 尚未實作）。本次離線零派送／隱私合約 PASS（`tests/test_browser_extension.py` 21/21）；本機 synthetic upload receiver fixture 已建立。真實瀏覽器、原生選檔器與瀏覽器端到端 receiver/hash 驗收仍 NOT RUN。**
+- **狀態：部分完成（安全視覺交接已交付；receiver-backed upload 尚未實作）。本機離線零派送／隱私合約 PASS（`tests/test_browser_extension.py` 26/26）；synthetic upload receiver 合約 PASS（`tests/test_synthetic_upload_receiver.py` 9/9）。真實瀏覽器、原生選檔器與瀏覽器端到端 receiver/hash 驗收仍 NOT RUN。**
 - **視覺交接離線合約：**合成 DOM fixture 核對 `input[type=file]` 的 `click` 在 DOM click 前回 `delivered:false`、`outcome_unknown:false`、`verified:false`、`fallback:"computer_use_visual"`，且不讀取或回傳本機路徑、檔名或 bytes sentinel；Swift contract fixture 只接受 `action=click`、固定 fallback enum，且三個狀態值都是精確 JSON boolean false。MCP schema 僅列出固定 fallback enum。這不是選檔或上傳通過紀錄。
 - **本機 MCP probe：**`MCPProtocolTests.test_01_initialize_and_tools` 因 sandbox server 回報 `screen_locked=true`、`display_available=false`、Curtain fault 而安全 SKIP；沒有切換桌面或啟動 GUI。
 - **合成 receiver fixture：**只綁定 `127.0.0.1` 的 ephemeral port，使用每次新建的隨機 endpoint token；整個 multipart request body 上限為 64 KiB，且只接受一個 `file` part，只在記憶體中計數與計算 SHA-256，不寫入檔案。離線 receiver 測試直接送合成 multipart bytes，只證明單一 request 的 hash/count 合約及取消時零 request，不代表瀏覽器選檔／上傳整合或端到端 receiver/hash 驗收已通過。
