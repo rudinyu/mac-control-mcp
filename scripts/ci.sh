@@ -122,6 +122,11 @@ swiftc -module-cache-path "$cache" -parse-as-library \
 swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/tests/DialogInspectIntegration.swift" \
   -o "$project_dir/.build/dialog-inspect-integration"
+# Exercise the file receiver contract only with a fresh private temporary fixture root; this does not open a GUI panel.
+swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/tests/DialogFileReceiverIntegration.swift" \
+  -o "$project_dir/.build/dialog-file-receiver-integration"
+"$project_dir/.build/dialog-file-receiver-integration"
 # The read-only AX fixture is opt-in; default CI never launches a desktop child.
 python3 -B "$project_dir/tests/test_menu_path_ax_integration.py" \
   "$project_dir/.build/menu-path-ax-integration"
