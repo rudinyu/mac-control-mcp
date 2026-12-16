@@ -35,6 +35,7 @@ MAX_TIMELINE_FRAMES = 16
 MAX_MASK_RECTANGLES = 64
 MAX_FRAME_PNG_BYTES = 2 * 1_024 * 1_024
 MAX_TOTAL_FRAME_BYTES = 4 * 1_024 * 1_024
+_MAX_SOURCE_PNG_CHUNKS = 4_096
 _MASK_RGBA = b"\x00\x00\x00\xff"
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
@@ -366,6 +367,31 @@ class OperationTimeline:
         self._version = SCHEMA_VERSION
         return frame
 
+    def attach_redacted_png_frame(
+        self,
+        event_sequence: int,
+        *,
+        png_bytes: bytes,
+        mask_rectangles: tuple[tuple[int, int, int, int], ...],
+    ) -> TimelineFrame:
+        """Decode a caller-supplied supported PNG, mask it, and retain only canonical output.
+
+        Input is limited to non-interlaced 8-bit RGB/RGBA PNGs with IHDR, one or
+        more consecutive IDAT chunks, IEND, and optional discard-only tEXt
+        metadata. No source chunks or bytes are retained. Other image formats
+        and PNG chunk forms are rejected; this method never captures or scans
+        a tool result.
+        """
+
+        width, height, rgba_pixels = _decode_source_png_rgba(png_bytes)
+        return self.attach_redacted_frame(
+            event_sequence,
+            width=width,
+            height=height,
+            rgba_pixels=rgba_pixels,
+            mask_rectangles=mask_rectangles,
+        )
+
     def clear(self) -> None:
         """Clear only this in-memory timeline."""
 
@@ -673,6 +699,245 @@ def _decode_png_rgba(png_bytes: bytes) -> tuple[int, int, bytes]:
         for row in range(height)
     )
     return width, height, rgba_pixels
+
+
+def _valid_png_chunk_type(kind: bytes) -> bool:
+    return (len(kind) == 4 and
+            all(65 <= byte <= 90 or 97 <= byte <= 122 for byte in kind) and
+            not (kind[2] & 0x20))
+
+
+def _validate_discardable_text_chunk(data: bytes) -> None:
+    separator = data.find(b"\x00", 0, 80)
+    if separator < 1 or separator > 79:
+        raise ValueError("source PNG text chunk is invalid")
+    keyword = data[:separator]
+    if (keyword[0] == 0x20 or keyword[-1] == 0x20 or b"  " in keyword or
+            any(byte < 0x20 or byte == 0x7F for byte in keyword)):
+        raise ValueError("source PNG text chunk is invalid")
+
+
+def _validate_discardable_exif_chunk(data: bytes) -> None:
+    """Validate a bounded classic TIFF eXIf chunk and reject pixel rotation."""
+
+    if len(data) < 14:
+        raise ValueError("source PNG eXIf chunk is invalid")
+    if data[:2] == b"II":
+        byte_order = "<"
+    elif data[:2] == b"MM":
+        byte_order = ">"
+    else:
+        raise ValueError("source PNG eXIf byte order is invalid")
+    if struct.unpack_from(byte_order + "H", data, 2)[0] != 42:
+        raise ValueError("source PNG eXIf TIFF header is invalid")
+
+    field_sizes = {
+        1: 1,   # BYTE
+        2: 1,   # ASCII
+        3: 2,   # SHORT
+        4: 4,   # LONG
+        5: 8,   # RATIONAL
+        6: 1,   # SBYTE
+        7: 1,   # UNDEFINED
+        8: 2,   # SSHORT
+        9: 4,   # SLONG
+        10: 8,  # SRATIONAL
+        11: 4,  # FLOAT
+        12: 8,  # DOUBLE
+        13: 4,  # IFD
+    }
+    ifd_offset = struct.unpack_from(byte_order + "I", data, 4)[0]
+    if ifd_offset == 0:
+        raise ValueError("source PNG eXIf directory is missing")
+    seen_ifds: set[int] = set()
+    orientation_seen = False
+    while ifd_offset != 0:
+        if (ifd_offset < 8 or ifd_offset in seen_ifds or
+                len(seen_ifds) >= 256 or ifd_offset + 2 > len(data)):
+            raise ValueError("source PNG eXIf directory offset is invalid")
+        seen_ifds.add(ifd_offset)
+        entry_count = struct.unpack_from(byte_order + "H", data, ifd_offset)[0]
+        entries_start = ifd_offset + 2
+        entries_end = entries_start + entry_count * 12
+        if entries_end + 4 > len(data):
+            raise ValueError("source PNG eXIf directory is truncated")
+
+        for entry_index in range(entry_count):
+            entry_offset = entries_start + entry_index * 12
+            tag, field_type = struct.unpack_from(byte_order + "HH", data, entry_offset)
+            value_count = struct.unpack_from(byte_order + "I", data, entry_offset + 4)[0]
+            field_size = field_sizes.get(field_type)
+            if field_size is None or value_count == 0:
+                raise ValueError("source PNG eXIf field is invalid")
+            value_size = field_size * value_count
+            if value_size > 4:
+                value_offset = struct.unpack_from(byte_order + "I", data, entry_offset + 8)[0]
+                if (value_offset < 8 or value_offset + value_size > len(data)):
+                    raise ValueError("source PNG eXIf value exceeds its bounds")
+
+            if tag == 0x0112:
+                if orientation_seen or field_type != 3 or value_count != 1:
+                    raise ValueError("source PNG eXIf orientation field is invalid")
+                orientation_seen = True
+                if struct.unpack_from(byte_order + "H", data, entry_offset + 8)[0] != 1:
+                    raise ValueError("source PNG eXIf orientation transform is unsupported")
+
+        ifd_offset = struct.unpack_from(byte_order + "I", data, entries_end)[0]
+
+
+def _paeth_predictor(left: int, above: int, upper_left: int) -> int:
+    estimate = left + above - upper_left
+    left_distance = abs(estimate - left)
+    above_distance = abs(estimate - above)
+    upper_left_distance = abs(estimate - upper_left)
+    if left_distance <= above_distance and left_distance <= upper_left_distance:
+        return left
+    if above_distance <= upper_left_distance:
+        return above
+    return upper_left
+
+
+def _decode_source_png_rgba(png_bytes: bytes) -> tuple[int, int, bytes]:
+    """Decode a bounded RGB/RGBA PNG subset without retaining source metadata."""
+
+    if (type(png_bytes) is not bytes or
+            not len(_PNG_SIGNATURE) + 12 <= len(png_bytes) <= MAX_FRAME_PNG_BYTES or
+            not png_bytes.startswith(_PNG_SIGNATURE)):
+        raise ValueError("source PNG has an invalid signature or size")
+
+    cursor = len(_PNG_SIGNATURE)
+    chunk_count = 0
+    saw_header = False
+    saw_idat = False
+    idat_closed = False
+    saw_end = False
+    saw_srgb = False
+    saw_exif = False
+    width = height = color_type = None
+    compressed = bytearray()
+
+    while cursor < len(png_bytes):
+        chunk_count += 1
+        if chunk_count > _MAX_SOURCE_PNG_CHUNKS:
+            raise ValueError("source PNG has too many chunks")
+        if len(png_bytes) - cursor < 12:
+            raise ValueError("source PNG has a truncated chunk")
+        chunk_length = struct.unpack_from(">I", png_bytes, cursor)[0]
+        chunk_end = cursor + 12 + chunk_length
+        if chunk_end > len(png_bytes):
+            raise ValueError("source PNG chunk exceeds its bounds")
+        kind = png_bytes[cursor + 4:cursor + 8]
+        if not _valid_png_chunk_type(kind):
+            raise ValueError("source PNG chunk type is invalid")
+        data_start = cursor + 8
+        data_end = data_start + chunk_length
+        data = png_bytes[data_start:data_end]
+        expected_crc = struct.unpack_from(">I", png_bytes, data_end)[0]
+        if zlib.crc32(kind + data) & 0xFFFFFFFF != expected_crc:
+            raise ValueError("source PNG chunk checksum is invalid")
+
+        if not saw_header:
+            if kind != b"IHDR" or chunk_length != 13:
+                raise ValueError("source PNG header or chunk order is invalid")
+            width, height, bit_depth, color_type, compression, filtering, interlace = struct.unpack(
+                ">IIBBBBB", data
+            )
+            _validate_dimensions(width, height)
+            if (bit_depth, color_type, compression, filtering, interlace) not in {
+                (8, 2, 0, 0, 0),
+                (8, 6, 0, 0, 0),
+            }:
+                raise ValueError("source PNG format is unsupported")
+            saw_header = True
+        elif kind == b"IDAT":
+            if idat_closed:
+                raise ValueError("source PNG IDAT chunks are not consecutive")
+            saw_idat = True
+            if len(compressed) + chunk_length > MAX_FRAME_PNG_BYTES:
+                raise ValueError("source PNG compressed data exceeds its bounds")
+            compressed.extend(data)
+        elif kind == b"tEXt":
+            if saw_idat:
+                idat_closed = True
+            _validate_discardable_text_chunk(data)
+        elif kind == b"sRGB":
+            if saw_idat or idat_closed or saw_srgb or len(data) != 1 or data[0] > 3:
+                raise ValueError("source PNG sRGB chunk is invalid or out of order")
+            saw_srgb = True
+        elif kind == b"eXIf":
+            if saw_idat or idat_closed or saw_exif:
+                raise ValueError("source PNG eXIf chunk is invalid or out of order")
+            _validate_discardable_exif_chunk(data)
+            saw_exif = True
+        elif kind == b"IEND":
+            if not saw_idat or chunk_length != 0:
+                raise ValueError("source PNG end chunk or order is invalid")
+            saw_end = True
+            cursor = chunk_end
+            if cursor != len(png_bytes):
+                raise ValueError("source PNG has trailing data")
+            break
+        else:
+            # Other color transforms and unknown ancillary/critical chunks are
+            # rejected instead of silently changing pixel interpretation.
+            raise ValueError("source PNG chunk form is unsupported")
+        cursor = chunk_end
+
+    if not saw_header or not saw_idat or not saw_end or width is None or height is None or color_type is None:
+        raise ValueError("source PNG structure is incomplete")
+
+    bytes_per_pixel = 3 if color_type == 2 else 4
+    stride = width * bytes_per_pixel
+    expected_size = height * (stride + 1)
+    decoder = zlib.decompressobj()
+    try:
+        scanlines = decoder.decompress(bytes(compressed), expected_size + 1)
+    except zlib.error as exc:
+        raise ValueError("source PNG pixel data is invalid") from exc
+    if (len(scanlines) != expected_size or not decoder.eof or
+            decoder.unconsumed_tail or decoder.unused_data):
+        raise ValueError("source PNG pixel data has an invalid size or stream")
+
+    rgba_pixels = bytearray(width * height * 4)
+    previous = bytearray(stride)
+    source_offset = 0
+    for row_index in range(height):
+        filter_type = scanlines[source_offset]
+        source_offset += 1
+        if filter_type > 4:
+            raise ValueError("source PNG uses an unsupported row filter")
+        filtered_row = scanlines[source_offset:source_offset + stride]
+        source_offset += stride
+        if filter_type == 0:
+            row = bytearray(filtered_row)
+        else:
+            row = bytearray(stride)
+            for index, filtered_byte in enumerate(filtered_row):
+                left = row[index - bytes_per_pixel] if index >= bytes_per_pixel else 0
+                above = previous[index]
+                upper_left = previous[index - bytes_per_pixel] if index >= bytes_per_pixel else 0
+                if filter_type == 1:
+                    predictor = left
+                elif filter_type == 2:
+                    predictor = above
+                elif filter_type == 3:
+                    predictor = (left + above) // 2
+                else:
+                    predictor = _paeth_predictor(left, above, upper_left)
+                row[index] = (filtered_byte + predictor) & 0xFF
+
+        row_start = row_index * width * 4
+        if color_type == 6:
+            rgba_pixels[row_start:row_start + stride] = row
+        else:
+            for pixel_index in range(width):
+                rgb_start = pixel_index * 3
+                rgba_start = row_start + pixel_index * 4
+                rgba_pixels[rgba_start:rgba_start + 3] = row[rgb_start:rgb_start + 3]
+                rgba_pixels[rgba_start + 3] = 0xFF
+        previous = row
+
+    return width, height, bytes(rgba_pixels)
 
 
 def _frame_as_dict(frame: TimelineFrame) -> dict[str, Any]:

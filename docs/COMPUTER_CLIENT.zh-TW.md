@@ -157,12 +157,24 @@ OpenAI action 中其他 click buttons，以及上表未明列支援 modifier 的
 
 只有 caller 明確呼叫 `OperationTimeline.attach_redacted_frame(...)` 才會加入 frame；caller 必須提供既有 event sequence、RGBA bytes、寬高和以像素表示的 `(x, y, width, height)` 遮罩矩形，每個 event 最多關聯一張 frame，且每 frame 必須提供 1–64 個矩形。每個矩形在 PNG 編碼前固定填成不透明黑色。程式不自動擷取畫面、不掃描工具結果，也不保留 caller 的 raw RGBA buffer；timeline 只保存不可變的 frame review record 與遮罩後 PNG bytes。限制為每邊最多 4,096 像素、每 frame 最多 4,000,000 pixels／2 MiB PNG、每個時間軸最多 16 個 frame／4 MiB PNG。v4 JSON 只匯出 PNG 的 base64、尺寸、event sequence 和矩形；匯入會限制結構及大小、檢查 PNG chunk/checksum/像素形狀，並確認所宣告的矩形在解碼後仍是固定的不透明黑色。HTML 是靜態、無 JavaScript 的檢視頁，只嵌入已驗證 PNG，固定使用 `Redacted screenshot frame` alt 文字。JSON 限 6 MiB、HTML 限 8 MiB，超出即拒絕。這是 caller 管理像素與遮罩的本機合成資料路徑；尚未接上實際 screenshot 擷取或在真實裝置／live source 驗證遮罩位置。
 
+caller 若已有 PNG bytes，也可明確呼叫 `OperationTimeline.attach_redacted_png_frame(...)`。輸入最多 2 MiB，只接受 non-interlaced 8-bit RGB/RGBA PNG，結構限於 `IHDR`、連續 `IDAT`、`IEND`、可丟棄的 `tEXt`，以及至多一個、必須位於 `IDAT` 前的 `sRGB` 和 `eXIf`。`sRGB` 必須恰為一個 byte，rendering intent 為 0–3；`eXIf` 只接受有界 classic TIFF，檢查 chunk CRC、TIFF byte order／目錄／欄位範圍，Orientation tag 必須缺席或為 SHORT/count=1/value=1，其他方向值和 malformed TIFF 都拒絕。`tEXt`、`sRGB`、`eXIf` 都不會保留。其他 ancillary／critical chunks、色彩型別、bit depth、interlace 或壓縮形式都會拒絕。方法先解碼成 bounded RGBA，再使用相同遮罩流程；輸出只保留 canonical、metadata-free PNG，不保留來源 PNG 或 metadata。這也支援 AppKit PNG 常見的 `IHDR,sRGB,eXIf,IDAT,IEND` chunk 順序。
+
+格式邊界：`mac_screenshot_markup` 的 image block 是 PNG；一般 `mac_screenshot` 與 `mac_computer_use` image blocks 是 JPEG。PNG 方法不接受 JPEG，也不會從 MCP response 自動擷取或掃描圖片；caller 必須自行明確提供支援的 PNG bytes。live screenshot source integration、真實畫面遮罩位置和實機隱私仍未完成。
+
 ```python
 frame = timeline.attach_redacted_frame(
     event_sequence=event.sequence,
     width=image_width,
     height=image_height,
     rgba_pixels=caller_supplied_rgba_bytes,
+    mask_rectangles=((left, top, mask_width, mask_height),),
+)
+```
+
+```python
+frame = timeline.attach_redacted_png_frame(
+    event.sequence,
+    png_bytes=caller_supplied_png_bytes,
     mask_rectangles=((left, top, mask_width, mask_height),),
 )
 ```
