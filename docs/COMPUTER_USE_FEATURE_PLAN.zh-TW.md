@@ -8,9 +8,9 @@
 
 **Safari 範圍（2026-12-15）：**依使用者指示，後續不要求新增 Safari 專屬 browser 功能或實機驗收；既有 Safari 程式碼與目前不支援的能力維持現況，不列為本計畫完成條件。
 
-**LINE、WeChat 最先需要改善的是背景畫面。** LINE 26.6.0 和 WeChat 4.2.1 的搜尋欄均已通過背景 AX 寫入、讀回與清空。WeChat 同一扇視窗曾回傳完整的 2582 × 1280 像素，切換幕前調度配置後只剩 268 × 212。LINE 也曾只回傳 214 × 222。現版會比對原始視窗尺寸，只提供完整影像的座標。這兩款 App 在縮圖情境下的純畫面輸入仍待驗證。[App 相容性紀錄](USAGE.zh-TW.md#app-相容性) · [視窗擷取實作](../Sources/MacControl/ComputerUseScreen.swift)
+**LINE、WeChat 最先需要改善的是背景畫面。**既有相容性紀錄中，LINE 26.6.0 和 WeChat 4.2.1 的搜尋欄曾通過背景 AX 寫入、讀回與清空。WeChat 同一扇視窗曾回傳完整的 2582 × 1280 像素，切換幕前調度配置後只剩 268 × 212。LINE 也曾只回傳 214 × 222。現版會比對原始視窗尺寸，只提供完整影像的座標。這兩款 App 在縮圖情境下的純畫面輸入仍待驗證。[App 相容性紀錄](USAGE.zh-TW.md#app-相容性) · [視窗擷取實作](../Sources/MacControl/ComputerUseScreen.swift)
 
-## 尚未完成項目與 known issues（2026-12-16）
+## 尚未完成項目與 known issues（2026-12-17）
 
 以下是目前仍未達到完成驗收標準的部分。詳細步驟見[實機與整合驗收案例](REAL_DEVICE_ACCEPTANCE_CASES.zh-TW.md)；實機操作保留到最後階段，Safari 則依使用者指示排除。
 
@@ -23,7 +23,7 @@
 | BROWSER-04 網頁上傳 | 部分完成／known issue | `input[type=file]` 的固定視覺交接訊號已由 browser workflow 保留並使流程停止；之後的 snapshot 可選擇性回報 exact boolean `file_selected`，只證明 file list 非空，不回傳檔案數或資料，也不證明已上傳。browser-to-native chooser-to-receiver 端到端路徑仍未完成。完整收件與內容雜湊驗證須在合成網站以使用者指定的測試檔驗收；在此之前不得宣稱已上傳，也不得操作使用者檔案或外部網站。Safari 依使用者指示排除。 |
 | TIMELINE-01 時間軸畫面遮蔽 | 部分完成／known issue | 已有明確 opt-in 的 caller-supplied RGBA、受限 PNG frame 與 `attach_redacted_mcp_image_block(...)` API；另有預設關閉的 sync／async native MCP 選項，僅在成功的 `mac_screenshot_markup` 回應中，使用明確非空 normalized `redactions`、相符的正整數尺寸與唯一 bounded canonical PNG image block 建立 redacted frame，並關聯該次 recorder 回傳的 event sequence。遮罩在 PNG 編碼前固定填成不透明黑色，僅保留 canonical metadata-free masked PNG。PNG ingress 僅接受 bounded non-interlaced 8-bit RGB/RGBA 與允許的結構／metadata chunks；`sRGB` intent 限 0–3，eXIf Orientation 僅接受缺席或等於 1，兩者都會丟棄。v4 JSON／靜態 HTML、遮罩驗證、byte/frame/pixel 上限、匯入匯出與 clear 有離線 fixture。不會預設擷取 screenshot；真實來源遮罩位置、實機隱私和使用者體驗仍未驗收。 |
 | ADAPTER-02 真實客戶端相容性 | 四路徑本機 SDK 測試已補齊／provider known issue | 官方 SDK MockTransport probe 及 bounded loop → local stdio fixture 測試涵蓋 OpenAI／Anthropic × sync／async 四種路徑；官方 SDK 為 optional dependencies，未安裝時相應測試會 skip。真實 provider／模型／API 相容性需要憑證及額外 API／workspace credits；依使用者無付費 API 限制不呼叫。GUI/provider acceptance 尚未驗收。 |
-| 實機驗收 | 待最後階段 | 本文件列出的 LINE／WeChat、桌面、瀏覽器與跨程序案例尚未全部實機執行；合成測試不取代實機結果。 |
+| 實機驗收 | 部分執行（2026-12-17） | LINE 長探測讀回前綴；短合成標記背景 AX 精確讀回並清空，但 AX tree 截斷、欄位唯一性與游標未驗證，背景截圖也無可用影像。WeChat 未找到可確認的搜尋欄或 AX 視窗，背景遮蔽截圖未產生影像，依安全條件記 SKIP。其餘 LINE／WeChat 視覺路徑、桌面、瀏覽器與跨程序案例仍未全部執行；合成測試不取代實機結果。詳見[實機驗收紀錄](REAL_DEVICE_ACCEPTANCE_CASES.zh-TW.md)。 |
 
 ## 交付順序
 

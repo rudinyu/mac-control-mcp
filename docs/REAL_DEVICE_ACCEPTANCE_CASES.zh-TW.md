@@ -35,21 +35,25 @@
 
 ### CHAT-LINE-01：LINE 搜尋欄背景 AX 寫入、讀回與清理
 
-- **狀態：READY；本次結果：NOT RUN。**既有入口：[`tests/test_app_compatibility.py`](../tests/test_app_compatibility.py)、[LINE／WeChat 相容性 harness](APP_COMPATIBILITY_HARNESS.zh-TW.md)。
+- **狀態：READY；本次結果：PARTIAL PASS（2026-12-17；直接 MacControl 工具探測，未執行列出的 harness）。**既有入口：[`tests/test_app_compatibility.py`](../tests/test_app_compatibility.py)、[LINE／WeChat 相容性 harness](APP_COMPATIBILITY_HARNESS.zh-TW.md)。
 - **環境與前置條件：**ACC-PRE-01 通過；LINE 已由使用者開啟且留在背景；指定唯一主視窗；搜尋欄為空；能讀到 LINE 與 macOS 版本。
 - **操作步驟：**以 `MACCONTROL_RUN_APP_COMPATIBILITY=1 python3 -B tests/test_app_compatibility.py line --route ax --window-state covered-same-space --mcp-server "$PWD/.build/mac-control-mcp"` 執行。確認 harness 唯一解析搜尋欄後，僅寫入短的合成標記，使用新 AX tree 獨立讀回，再只在值仍符合本次標記條件時清除並讀回空值。
 - **通過／失敗判準：**搜尋欄角色／標籤唯一、寫入後讀回精確標記、清理後為空；`send_count=0`、`enter_count=0`、前景及游標未變。歧義、讀回不符或清理後非空為 `FAIL`，不可重試輸入。
 - **停止／安全條件：**若原搜尋欄非空、視窗不唯一、App 版本不明或使用者切換前景，不觸碰欄位；清理時若目前內容不再是本次標記，不覆寫、不清除。
 - **證據欄位：**OS/App 版本、AX route、目標唯一布林值、write/readback/cleanup 狀態、send／Enter 計數、foreground/pointer changed、cleanup verified。
 
+  **本次實際結果：**較長的初始合成探測只讀回前綴並已清除；之後以短合成標記重測，背景 `set_value` 成功，獨立 AX tree 精確讀回，清除後再次確認空值。AX tree 在 element limit 截斷，不能證明搜尋欄唯一；背景截圖未產生可用影像，因此沒有進行視覺鍵鼠操作。操作前後前景均為 DeskIn；沒有按鍵、滑鼠、Enter、Return 或送出操作，也沒有開啟聊天室或傳送訊息。游標狀態未量測，故整案仍為部分驗收。
+
 ### CHAT-WECHAT-01：WeChat `Search` 搜尋欄背景 AX 驗收
 
-- **狀態：READY；本次結果：NOT RUN。**
+- **狀態：READY；本次結果：SKIP（2026-12-17；`target_unavailable`）。**
 - **環境與前置條件：**同 CHAT-LINE-01；WeChat 搜尋欄為空且唯一，驗證角色可為 `AXTextArea`，標籤須符合 `Search`。
 - **操作步驟：**以 `MACCONTROL_RUN_APP_COMPATIBILITY=1 python3 -B tests/test_app_compatibility.py wechat --route ax --window-state covered-same-space --mcp-server "$PWD/.build/mac-control-mcp"` 執行；只暫時寫入及讀回合成標記，再按 harness 條件清理。
 - **通過／失敗判準：**`Search` label、角色、空值與欄位 ref 一致；讀回與清理成功，且訊息／Enter 計數為零。不得將聊天輸入框誤認為搜尋欄。
 - **停止／安全條件：**搜尋欄不是空白、出現多個同名欄位、讀回不完整或前景改變時停止且不清理使用者資料。
 - **證據欄位：**OS/App 版本、role/label gate 布林值、write/readback/cleanup 狀態、輸入及送出計數、foreground/pointer changed。
+
+  **本次實際結果：**WeChat 的 AX tree 沒有可確認的 `Search` 欄位，`mac_window list` 回報零視窗；背景遮蔽截圖請求未產生影像。曾對搜尋相關選單項目呼叫一次 AX `press`，回報 delivered 但未驗證；後續 AX tree 仍沒有搜尋欄。沒有使用滑鼠、鍵盤或文字輸入，也沒有開啟聊天室或傳送訊息。因無法確認搜尋欄及畫面位置，依安全條件停止，不能據此判定 WeChat 本身不支援背景操作。
 
 ### CHAT-VIS-01：WeChat 畫面 OCR 診斷，只觀察不輸入
 
