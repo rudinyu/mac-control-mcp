@@ -382,16 +382,16 @@
 
 ### TL-01：本機 transport timeline 與離線 replay 不派送
 
-- **狀態：PASS（離線 synthetic/fake transport 與 redacted-frame contract，70 項測試）；live MCP session、live screenshot source 與實機結果仍 NOT RUN。**本機執行 `python3 -B tests/test_maccontrol_operation_timeline.py` 70 項全數通過，覆蓋 versioned JSON、v1/v2/v3 相容、v4 合成 RGBA 遮罩與 frame JSON/HTML 匯入匯出、clear、allowlisted metadata、sanitized replay 與 replay 零派送；沒有呼叫 provider/API、真實 browser 或 GUI。這只證明 caller-supplied pixel contract，不驗證實際 screenshot 或遮罩座標。
-- **環境與前置條件：**只用本機合成 MCP response 和測試自行建立的 RGBA bytes；不接 live screenshot source、不使用 provider SDK/API。
-- **操作步驟：**啟用 `OperationTimeline`；以合成 transport 建立固定 action event；明確傳入合成 RGBA bytes、尺寸及像素 mask rectangle，確認先遮罩再編碼；檢查 JSON 匯入／匯出、HTML frame、clear 和 `replay()`。
-- **通過／失敗判準：**masked PNG 只關聯既有 event；mask 像素在匯出／匯入後仍是固定不透明黑色，大小與數量上限 fail closed；v1/v2/v3 未修改 round-trip 保持相容；重播只回傳 sanitized events，transport call count 不增加。
-- **停止／安全條件：**本項只用 synthetic pixels；不得擷取或保存 real screenshot、OCR、頁面內容、app/window/tab IDs、ref 或原始 exception。Live source、native UI 和 real-device acceptance 保留後續另行授權驗收。
+- **狀態：PASS（離線 synthetic/fake transport 與 redacted-frame contract，74 項測試）；live MCP session、live screenshot source 與實機結果仍 NOT RUN。**本機執行 `python3 -B tests/test_maccontrol_operation_timeline.py` 74 項全數通過，覆蓋 versioned JSON、v1/v2/v3 相容、v4 RGBA 與 bounded RGB/RGBA PNG 遮罩、五種 row filters、tEXt／sRGB／eXIf metadata stripping、orientation absent/1 規則、frame JSON/HTML 匯入匯出、clear、allowlisted metadata、sanitized replay 與 replay 零派送；沒有呼叫 provider/API、真實 browser 或 GUI。這只證明 caller-supplied pixel contract，不驗證實際 screenshot 或遮罩座標。
+- **環境與前置條件：**只用本機合成 MCP response、RGBA bytes 與受限格式 PNG bytes；不接 live screenshot source、不使用 provider SDK/API。
+- **操作步驟：**啟用 `OperationTimeline`；以合成 transport 建立固定 action event；明確傳入 RGBA bytes 或受限 RGB/RGBA PNG、像素 mask rectangle，確認先遮罩再輸出 canonical PNG；檢查 JSON 匯入／匯出、HTML frame、clear 和 `replay()`。
+- **通過／失敗判準：**輸出 masked PNG 只關聯既有 event，且不含 source ancillary metadata；`sRGB` 僅接受 intent 0–3，eXIf Orientation 僅接受 absent/1，其餘方向值或 malformed TIFF fail closed；mask 像素在匯出／匯入後仍是固定不透明黑色，大小與數量上限 fail closed；v1/v2/v3 未修改 round-trip 保持相容；重播只回傳 sanitized events，transport call count 不增加。
+- **停止／安全條件：**本項只用 synthetic pixels；不得擷取或保存 real screenshot、OCR、頁面內容、app/window/tab IDs、ref、source PNG metadata 或原始 exception。Live source、native UI 和 real-device acceptance 保留後續另行授權驗收。
 - **證據欄位：**schema version、event/frame count、mask/pixel/PNG/JSON limits、enum allowlist check、replay dispatch count delta。
 
 ### TL-02：含遮蔽畫面的完整視覺 timeline UI
 
-- **狀態：PARTIAL（已實作 metadata 靜態 HTML renderer，並能嵌入經驗證的 masked PNG；70 項本機時間軸單元測試通過）。Live screenshot 擷取、native UI 與真機 acceptance 仍 NOT IMPLEMENTED／NOT RUN。**`OperationTimeline.to_html()` 只輸出有界、自包含、無 JavaScript HTML；若 timeline 有 caller 明確附加且驗證通過的 frame，會嵌入其 masked PNG，不讀取 raw pixels 或自動擷取。
+- **狀態：PARTIAL（已實作 metadata 靜態 HTML renderer，並能嵌入經驗證的 masked PNG；74 項本機時間軸單元測試通過）。Live screenshot 擷取、native UI 與真機 acceptance 仍 NOT IMPLEMENTED／NOT RUN。**`OperationTimeline.to_html()` 只輸出有界、自包含、無 JavaScript HTML；若 timeline 有 caller 明確附加且驗證通過的 frame，會嵌入其 masked PNG，不讀取 raw pixels 或自動擷取。
 - **環境與前置條件：**只以合成 RGBA fixture 驗證 mask 和 renderer。完整案例仍待產品提供 live capture source、遮蔽政策、保存期限、刪除操作及可驗收的 native UI。
 - **操作步驟：**目前只在本機合成 fixture 上驗證靜態 metadata＋masked PNG HTML；不擷取桌面或 real screenshot。完整實機案例待 live source 和 native UI ready 後另行執行。
 - **通過／失敗判準：**已完成子切片符合 allowlist、escaping、輸出上限、無 script／外部資源，並只嵌入已驗證的 masked PNG；完整 TL-02 仍記 `N/A: not_implemented`，未來另驗收 live capture、遮罩位置、預覽、匯出、刪除與 replay 零 dispatch。

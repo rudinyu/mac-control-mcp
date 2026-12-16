@@ -11,6 +11,7 @@ import json
 import os
 import random
 import stat
+import struct
 import sys
 import tempfile
 import unittest
@@ -25,6 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from clients.maccontrol_operation_timeline import (
     MAX_EVENTS,
+    MAX_FRAME_PNG_BYTES,
     MAX_HTML_BYTES,
     MAX_JSON_BYTES,
     MAX_MASK_RECTANGLES,
@@ -87,6 +89,140 @@ def _replace_png_idat(png_bytes: bytes, compressed_data: bytes) -> bytes:
         + checksum.to_bytes(4, "big")
     )
     return png_bytes[:idat_start] + replacement + png_bytes[original_end:]
+
+
+def _test_png_chunk(kind: bytes, data: bytes) -> bytes:
+    return (len(data).to_bytes(4, "big") + kind + data
+            + (binascii.crc32(kind + data) & 0xFFFFFFFF).to_bytes(4, "big"))
+
+
+def _test_exif_payload(
+    orientation: int | None = None,
+    *,
+    byte_order: str = "II",
+    description: bytes | None = None,
+) -> bytes:
+    endian = "<" if byte_order == "II" else ">"
+    entries: list[bytes] = []
+    description_offset = 8 + 2 + 12 * (int(description is not None) + int(orientation is not None)) + 4
+    if description is not None:
+        entries.append(
+            struct.pack(endian + "HHI", 0x010E, 2, len(description))
+            + struct.pack(endian + "I", description_offset)
+        )
+    if orientation is not None:
+        entries.append(
+            struct.pack(endian + "HHI", 0x0112, 3, 1)
+            + struct.pack(endian + "H", orientation)
+            + b"\x00\x00"
+        )
+    return (
+        byte_order.encode("ascii")
+        + struct.pack(endian + "HIH", 42, 8, len(entries))
+        + b"".join(entries)
+        + struct.pack(endian + "I", 0)
+        + (description or b"")
+    )
+
+
+def _test_paeth(left: int, above: int, upper_left: int) -> int:
+    estimate = left + above - upper_left
+    distances = (abs(estimate - left), abs(estimate - above), abs(estimate - upper_left))
+    return (left, above, upper_left)[distances.index(min(distances))]
+
+
+def _source_png(
+    width: int,
+    height: int,
+    *,
+    color_type: int,
+    pixels: bytes,
+    filter_types: tuple[int, ...] | None = None,
+    text_before_idat: tuple[bytes, ...] = (),
+    text_after_idat: tuple[bytes, ...] = (),
+    idat_split: int | None = None,
+    bit_depth: int = 8,
+    interlace: int = 0,
+    srgb_data: bytes | None = None,
+    exif_data: bytes | None = None,
+    compressed_override: bytes | None = None,
+) -> bytes:
+    bytes_per_pixel = 3 if color_type == 2 else 4
+    stride = width * bytes_per_pixel
+    if len(pixels) != stride * height:
+        raise ValueError("test pixel size does not match its dimensions")
+    filters = filter_types or tuple(0 for _ in range(height))
+    if len(filters) != height:
+        raise ValueError("test filter count does not match its height")
+    scanlines = bytearray()
+    previous = bytes(stride)
+    for row_index, filter_type in enumerate(filters):
+        row = pixels[row_index * stride:(row_index + 1) * stride]
+        filtered = bytearray(stride)
+        for index, sample in enumerate(row):
+            left = row[index - bytes_per_pixel] if index >= bytes_per_pixel else 0
+            above = previous[index]
+            upper_left = previous[index - bytes_per_pixel] if index >= bytes_per_pixel else 0
+            if filter_type == 0:
+                predictor = 0
+            elif filter_type == 1:
+                predictor = left
+            elif filter_type == 2:
+                predictor = above
+            elif filter_type == 3:
+                predictor = (left + above) // 2
+            elif filter_type == 4:
+                predictor = _test_paeth(left, above, upper_left)
+            else:
+                predictor = 0
+            filtered[index] = (sample - predictor) & 0xFF
+        scanlines.append(filter_type)
+        scanlines.extend(filtered)
+        previous = row
+
+    compressed = (compressed_override if compressed_override is not None
+                  else zlib.compress(bytes(scanlines)))
+    header = struct.pack(
+        ">IIBBBBB", width, height, bit_depth, color_type, 0, 0, interlace
+    )
+    chunks = [_test_png_chunk(b"IHDR", header)]
+    chunks.extend(_test_png_chunk(b"tEXt", text) for text in text_before_idat)
+    if srgb_data is not None:
+        chunks.append(_test_png_chunk(b"sRGB", srgb_data))
+    if exif_data is not None:
+        chunks.append(_test_png_chunk(b"eXIf", exif_data))
+    if idat_split is None:
+        chunks.append(_test_png_chunk(b"IDAT", compressed))
+    else:
+        chunks.extend(
+            _test_png_chunk(b"IDAT", compressed[offset:offset + idat_split])
+            for offset in range(0, len(compressed), idat_split)
+        )
+    chunks.extend(_test_png_chunk(b"tEXt", text) for text in text_after_idat)
+    chunks.append(_test_png_chunk(b"IEND", b""))
+    return b"\x89PNG\r\n\x1a\n" + b"".join(chunks)
+
+
+def _test_png_chunk_types(png_bytes: bytes) -> tuple[bytes, ...]:
+    cursor = 8
+    kinds: list[bytes] = []
+    while cursor < len(png_bytes):
+        length = int.from_bytes(png_bytes[cursor:cursor + 4], "big")
+        kinds.append(png_bytes[cursor + 4:cursor + 8])
+        cursor += 12 + length
+    return tuple(kinds)
+
+
+def _test_png_idat_data(png_bytes: bytes) -> bytes:
+    cursor = 8
+    data = bytearray()
+    while cursor < len(png_bytes):
+        length = int.from_bytes(png_bytes[cursor:cursor + 4], "big")
+        kind = png_bytes[cursor + 4:cursor + 8]
+        if kind == b"IDAT":
+            data.extend(png_bytes[cursor + 8:cursor + 8 + length])
+        cursor += 12 + length
+    return bytes(data)
 
 
 class _ActionLookupCancelledMapping(Mapping[str, object]):
@@ -1664,6 +1800,276 @@ class RedactedTimelineFrameTests(unittest.TestCase):
             mask_rectangles=(rectangle,),
         )
         self.assertEqual(_decode_png_rgba(frame.png_bytes), (width, height, masked))
+
+    def test_caller_png_ingestion_decodes_rgb_rgba_filters_and_split_idat(self) -> None:
+        width, height = 4, 5
+        masks = ((1, 1, 1, 2),)
+        filter_types = (0, 1, 2, 3, 4)
+        for color_type, channels in ((2, 3), (6, 4)):
+            source_pixels = bytes(
+                (index * 31 + color_type * 7) & 0xFF
+                for index in range(width * height * channels)
+            )
+            source_png = _source_png(
+                width,
+                height,
+                color_type=color_type,
+                pixels=source_pixels,
+                filter_types=filter_types,
+                idat_split=7,
+            )
+            if color_type == 2:
+                rgba_pixels = b"".join(
+                    source_pixels[offset:offset + 3] + b"\xff"
+                    for offset in range(0, len(source_pixels), 3)
+                )
+            else:
+                rgba_pixels = source_pixels
+            expected_pixels = _apply_opaque_masks(rgba_pixels, width, height, masks)
+
+            timeline = self._timeline_with_events()
+            frame = timeline.attach_redacted_png_frame(
+                1,
+                png_bytes=source_png,
+                mask_rectangles=masks,
+            )
+
+            self.assertEqual((frame.width, frame.height), (width, height))
+            self.assertEqual(frame.mask_rectangles, masks)
+            self.assertEqual(_decode_png_rgba(frame.png_bytes), (width, height, expected_pixels))
+            self.assertEqual(_test_png_chunk_types(frame.png_bytes), (b"IHDR", b"IDAT", b"IEND"))
+            exported = timeline.to_json()
+            self.assertEqual(json.loads(exported)["version"], SCHEMA_VERSION)
+            restored = OperationTimeline.from_json(exported)
+            self.assertEqual(restored.to_json(), exported)
+            self.assertEqual(restored.frames[0].png_bytes, frame.png_bytes)
+
+    def test_caller_png_ingestion_strips_text_metadata_and_masked_pixel_sentinel(self) -> None:
+        pixel_sentinel = b"PIXEL_SECRET_SENTINEL"
+        metadata_sentinel = b"PNG_METADATA_SENTINEL"
+        width = 8
+        source_pixels = pixel_sentinel + b"\x19" * (width * 4 - len(pixel_sentinel))
+        source_png = _source_png(
+            width,
+            1,
+            color_type=6,
+            pixels=source_pixels,
+            text_after_idat=(b"Comment\x00" + metadata_sentinel,),
+        )
+        self.assertIn(pixel_sentinel, zlib.decompress(_test_png_idat_data(source_png)))
+        self.assertIn(metadata_sentinel, source_png)
+
+        timeline = self._timeline_with_events()
+        frame = timeline.attach_redacted_png_frame(
+            1,
+            png_bytes=source_png,
+            mask_rectangles=((0, 0, width, 1),),
+        )
+        expected_black = b"\x00\x00\x00\xff" * width
+        self.assertEqual(_decode_png_rgba(frame.png_bytes), (width, 1, expected_black))
+        self.assertEqual(_test_png_chunk_types(frame.png_bytes), (b"IHDR", b"IDAT", b"IEND"))
+        for output in (frame.png_bytes, timeline.to_json(), timeline.to_html()):
+            self.assertNotIn(pixel_sentinel, output if isinstance(output, bytes) else output.encode("utf-8"))
+            self.assertNotIn(metadata_sentinel, output if isinstance(output, bytes) else output.encode("utf-8"))
+
+    def test_caller_png_ingestion_accepts_and_discards_appkit_srgb_exif_chunks(self) -> None:
+        width, height = 2, 2
+        pixels = bytes(range(width * height * 4))
+        exif_sentinel = b"EXIF_METADATA_SENTINEL\x00"
+        appkit_form = _source_png(
+            width,
+            height,
+            color_type=6,
+            pixels=pixels,
+            srgb_data=b"\x00",
+            exif_data=_test_exif_payload(description=exif_sentinel),
+        )
+        self.assertEqual(
+            _test_png_chunk_types(appkit_form),
+            (b"IHDR", b"sRGB", b"eXIf", b"IDAT", b"IEND"),
+        )
+        self.assertIn(exif_sentinel, appkit_form)
+
+        accepted_metadata = (
+            (bytes((intent,)), _test_exif_payload())
+            for intent in range(4)
+        )
+        accepted_exif = (
+            (b"\x00", _test_exif_payload(1, byte_order="II")),
+            (b"\x03", _test_exif_payload(1, byte_order="MM")),
+        )
+        for srgb_data, exif_data in (*accepted_metadata, *accepted_exif):
+            source_png = _source_png(
+                width,
+                height,
+                color_type=6,
+                pixels=pixels,
+                srgb_data=srgb_data,
+                exif_data=exif_data,
+            )
+            timeline = self._timeline_with_events()
+            frame = timeline.attach_redacted_png_frame(
+                1,
+                png_bytes=source_png,
+                mask_rectangles=((0, 0, 1, 1),),
+            )
+            expected = _apply_opaque_masks(pixels, width, height, ((0, 0, 1, 1),))
+            self.assertEqual(_decode_png_rgba(frame.png_bytes), (width, height, expected))
+            self.assertEqual(_test_png_chunk_types(frame.png_bytes), (b"IHDR", b"IDAT", b"IEND"))
+
+        timeline = self._timeline_with_events()
+        frame = timeline.attach_redacted_png_frame(
+            1,
+            png_bytes=appkit_form,
+            mask_rectangles=((0, 0, 1, 1),),
+        )
+        for output in (frame.png_bytes, timeline.to_json(), timeline.to_html()):
+            encoded = output if isinstance(output, bytes) else output.encode("utf-8")
+            self.assertNotIn(exif_sentinel, encoded)
+            self.assertNotIn(b"sRGB", encoded)
+            self.assertNotIn(b"eXIf", encoded)
+
+        bad_exif_magic = bytearray(_test_exif_payload())
+        bad_exif_magic[2:4] = b"\x00\x00"
+        bad_exif_offset = bytearray(_test_exif_payload())
+        struct.pack_into("<I", bad_exif_offset, 4, 0xFFFFFFFF)
+        bad_exif_orientation_type = bytearray(_test_exif_payload(1))
+        struct.pack_into("<H", bad_exif_orientation_type, 12, 4)
+        bad_exif_orientation_value = _test_exif_payload(6)
+        bad_exif_next_ifd = bytearray(_test_exif_payload())
+        struct.pack_into("<I", bad_exif_next_ifd, 10, 0xFFFFFFFF)
+        scanlines = b"\x00" + pixels[:8] + b"\x00" + pixels[8:]
+        header = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+        idat = _test_png_chunk(b"IDAT", zlib.compress(scanlines))
+        late_srgb = (
+            b"\x89PNG\r\n\x1a\n" + _test_png_chunk(b"IHDR", header)
+            + idat + _test_png_chunk(b"sRGB", b"\x00")
+            + _test_png_chunk(b"IEND", b"")
+        )
+        late_exif = (
+            b"\x89PNG\r\n\x1a\n" + _test_png_chunk(b"IHDR", header)
+            + idat + _test_png_chunk(b"eXIf", _test_exif_payload())
+            + _test_png_chunk(b"IEND", b"")
+        )
+        rejected = (
+            _source_png(width, height, color_type=6, pixels=pixels, srgb_data=b""),
+            _source_png(width, height, color_type=6, pixels=pixels, srgb_data=b"\x04"),
+            _source_png(width, height, color_type=6, pixels=pixels, exif_data=bad_exif_magic),
+            _source_png(width, height, color_type=6, pixels=pixels, exif_data=bad_exif_offset),
+            _source_png(
+                width, height, color_type=6, pixels=pixels,
+                exif_data=bad_exif_orientation_type,
+            ),
+            _source_png(
+                width, height, color_type=6, pixels=pixels,
+                exif_data=bad_exif_orientation_value,
+            ),
+            _source_png(width, height, color_type=6, pixels=pixels, exif_data=bad_exif_next_ifd),
+            late_srgb,
+            late_exif,
+        )
+        for invalid in rejected:
+            timeline = self._timeline_with_events()
+            with self.subTest(size=len(invalid)), self.assertRaises(ValueError):
+                timeline.attach_redacted_png_frame(
+                    1,
+                    png_bytes=invalid,
+                    mask_rectangles=((0, 0, 1, 1),),
+                )
+            self.assertEqual(timeline.frames, ())
+
+    def test_caller_png_ingestion_rejects_malformed_oversized_and_unsupported_pngs(self) -> None:
+        width, height = 2, 1
+        pixels = b"\x01\x02\x03\xff\x04\x05\x06\xff"
+        valid = _source_png(width, height, color_type=6, pixels=pixels)
+
+        bad_crc = bytearray(valid)
+        cursor = 8
+        while cursor < len(bad_crc):
+            length = int.from_bytes(bad_crc[cursor:cursor + 4], "big")
+            kind = bad_crc[cursor + 4:cursor + 8]
+            if kind == b"IDAT":
+                bad_crc[cursor + 8 + length] ^= 0x01
+                break
+            cursor += 12 + length
+
+        scanline = b"\x00" + pixels
+        header = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+        compressed = zlib.compress(scanline)
+        unknown_critical = (
+            b"\x89PNG\r\n\x1a\n" + _test_png_chunk(b"IHDR", header)
+            + _test_png_chunk(b"ABCD", b"") + _test_png_chunk(b"IDAT", compressed)
+            + _test_png_chunk(b"IEND", b"")
+        )
+        unknown_ancillary = (
+            b"\x89PNG\r\n\x1a\n" + _test_png_chunk(b"IHDR", header)
+            + _test_png_chunk(b"pHYs", b"\x00" * 9) + _test_png_chunk(b"IDAT", compressed)
+            + _test_png_chunk(b"IEND", b"")
+        )
+        split = len(compressed) // 2
+        nonconsecutive_idat = (
+            b"\x89PNG\r\n\x1a\n" + _test_png_chunk(b"IHDR", header)
+            + _test_png_chunk(b"IDAT", compressed[:split])
+            + _test_png_chunk(b"tEXt", b"Comment\x00metadata")
+            + _test_png_chunk(b"IDAT", compressed[split:])
+            + _test_png_chunk(b"IEND", b"")
+        )
+        bad_filter = _source_png(
+            width, height, color_type=6, pixels=pixels,
+            compressed_override=zlib.compress(b"\x05" + pixels),
+        )
+        extra_decoded_data = _source_png(
+            width, height, color_type=6, pixels=pixels,
+            compressed_override=zlib.compress(scanline + b"extra"),
+        )
+        truncated_stream = _source_png(
+            width, height, color_type=6, pixels=pixels,
+            compressed_override=zlib.compress(scanline)[:-1],
+        )
+        malformed_text = _source_png(
+            width, height, color_type=6, pixels=pixels,
+            text_before_idat=(b"no-keyword-separator",),
+        )
+        malformed_text_keyword = _source_png(
+            width, height, color_type=6, pixels=pixels,
+            text_before_idat=(b"Bad  Keyword\x00text",),
+        )
+        unsupported_headers = tuple(
+            _source_png(
+                width, height, color_type=6, pixels=pixels,
+                bit_depth=bit_depth, interlace=interlace,
+            )
+            for bit_depth, interlace in ((16, 0), (8, 1))
+        ) + tuple(
+            _source_png(width, height, color_type=color_type, pixels=pixels)
+            for color_type in (0, 3)
+        )
+
+        invalid_inputs: tuple[object, ...] = (
+            bytearray(valid),
+            valid + b"trailing",
+            valid[:-1],
+            bytes(bad_crc),
+            unknown_critical,
+            unknown_ancillary,
+            nonconsecutive_idat,
+            bad_filter,
+            extra_decoded_data,
+            truncated_stream,
+            malformed_text,
+            malformed_text_keyword,
+            *unsupported_headers,
+            valid + b"\x00" * (MAX_FRAME_PNG_BYTES + 1 - len(valid)),
+        )
+        for invalid in invalid_inputs:
+            timeline = self._timeline_with_events()
+            with self.subTest(input_type=type(invalid).__name__, size=len(invalid)), self.assertRaises(ValueError):
+                timeline.attach_redacted_png_frame(
+                    1,
+                    png_bytes=invalid,  # type: ignore[arg-type]
+                    mask_rectangles=((0, 0, 1, 1),),
+                )
+            self.assertEqual(timeline.frames, ())
 
     def test_malformed_dimensions_masks_and_pixel_lengths_reject(self) -> None:
         timeline = self._timeline_with_events()
