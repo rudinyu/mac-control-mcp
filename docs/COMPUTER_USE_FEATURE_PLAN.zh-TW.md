@@ -377,7 +377,7 @@
 
 目前支援快捷鍵、起終點拖曳、帶修飾鍵的截圖綁定左鍵／右鍵點擊與拖曳及捲動、經過多個中間路點的拖曳，以及左鍵 click 和鍵盤「修飾鍵＋單鍵或 2–4 普通鍵」的限時按住。`type` 是逐字 Unicode 輸入，使用成對文字事件，不代表可持續按住的實體單鍵；文字按住列為 known issue，需先定義接收端行為，目前維持逐字輸入。按住操作須在取消、失焦或工作階段結束時釋放代理已按下的鍵或按鈕。[現有視窗與路徑核對](../Sources/MacControl/ComputerUseScreen.swift) · [Claude API 的按住與修飾鍵](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool) · [Cua 拖曳事件](https://cua.ai/docs/cua-driver/reference/mcp-tools/pointer-cursor-and-browser)
 
-**Known issue — Anthropic 分開的 mouse-down/up 與游標位置：**`left_mouse_down`、`left_mouse_up` 和 `cursor_position` 目前明確停用。分開呼叫 down/up 時，模型停止、client 取消或連線中斷可能發生在 down 之後，無法保證後續 up 一定送達；跨呼叫保留按住狀態也沒有可靠的結束與清理界線。`cursor_position` 則可能描述實體游標，而背景視窗操作的座標屬於另一個截圖座標空間，兩者不能安全互換。現有單次 `left_click_drag` 和有界 `hold_ms` 不受影響；若要支援分開的 down/up，需先有可取消且保證 best-effort release 的單次操作生命週期。
+**本次 bounded first slice（0.113.0／build 199）：**同步與 async Anthropic adapter 支援 `computer_toolset_20260801` 分段左鍵手勢。只有同一 instance 最近一次成功 `mouse_move` 可建立虛擬游標；`left_mouse_down`、後續最多 33 個 `mouse_move` 座標及 matching `left_mouse_up` 間只保留有界的記憶體狀態。Down 和各路點不呼叫 MCP；matching up 才使用當前 screenshot token 派送一次完整 click 或 drag，最多 32 個中間 waypoint。狀態有固定 5 秒期限；孤立／重複 down/up、錯誤輸入、超限、取消、逾時、不相容插入動作，以及 screenshot／目標／token／尺寸變更都 fail closed、清除狀態且不重送部分手勢。批次預驗證及有序執行遵守同一限制。座標與手勢狀態不進 timeline、MCP evidence、provider output 或磁碟。`cursor_position` 仍明確停用：它描述的實體游標不能安全映射為背景視窗截圖座標。離線 fake sync／async 測試已涵蓋分段 click／drag、batch、失敗與取消；本機合成 AppKit receiver／真實裝置驗收尚未執行，這個 slice 不代表第 17 項完整驗收。
 
 **驗收**在合成清單核對 Shift 多選的範圍，在畫布核對經過三個標記點的一條連續筆畫。途中取消後，下一次正常點擊不得延續拖曳或 Shift。背景測試另核對實體游標及前景 App。
 

@@ -430,12 +430,12 @@
 
 ### ADAPTER-01：OpenAI／Claude 格式的本機合成 request mapping
 
-- **狀態：READY FOR OPT-IN（本機 OpenAI／Anthropic adapter 與 AppKit receiver runner 已接通）；本次結果：SKIP（缺少明確 idle 確認，未啟動 MCP server 或 fixture）。**入口：[本機 adapter runner](../tests/test_computer_client_gui.py)。
+- **狀態：READY FOR OPT-IN；本次結果：NOT RUN（本次只執行離線 fake tests，未啟動 MCP server、GUI 或 AppKit fixture）。**入口：[本機 adapter runner](../tests/test_computer_client_gui.py)。
 - **環境與前置條件：**使用隔離的 UUID-scoped `BackgroundInputFixture` 和本機 MCP session，以手寫 provider-shaped JSON 驗證；不安裝 SDK、不設定 API key、不連 provider 網路。執行需設定 `MACCONTROL_RUN_ADAPTER_GUI=1`、`MACCONTROL_ADAPTER_GUI_USER_IDLE=1` 和 `MAC_CONTROL_SERVER`，並由該 server 確認桌面解鎖、display、既有 Screen Recording／Accessibility、Screen Curtain off、已知前景與穩定游標；缺少或無法確認任何條件時，fixture 不會登記或啟動。
-- **操作步驟：**OpenAI adapter 取得合成視窗 screenshot，以新 token 做一次 Shift-click 並檢查它回傳的新 screenshot；Anthropic adapter 再取得 screenshot，以新 token 做一次普通 click 並檢查回傳的新 screenshot。獨立 pixel inspector 與 receiver receipt 核對兩次操作。Malformed input、stale token、unsupported action 與 transport timeout 由既有離線 adapter tests 覆蓋。
-- **通過／失敗判準：**必須只有兩次 receiver click、mouse down/up 計數各為 2、modifier mask 依序為 Shift 與無修飾鍵；兩 adapter 都消耗各自最新 screenshot token 並回傳不同的新圖。全程前景與實體游標不變；MacControl 對輸入仍回報 posted/unverified，不將 transport return 當成 UI 已驗證。
+- **操作步驟：**OpenAI adapter 取得合成視窗 screenshot，以新 token 做一次 Shift-click 並檢查它回傳的新 screenshot。Anthropic adapter 先以成功的 `mouse_move` 設定虛擬游標，在 matching `left_mouse_up` 前依序送 `left_mouse_down` 和零至多個 `mouse_move`；receiver 在 up 前不得收到 click／drag 事件。另以至少三個 `mouse_move` 點（前兩點為中間 waypoint，最後一點為終點）做一次 segmented drag；matching up 後檢查只 dispatch 一個完整 drag、路徑順序正確且回傳新 screenshot。確認 toolset 仍停用 `cursor_position`。獨立 pixel inspector 與 receiver receipt 核對操作。Malformed input、orphan／duplicate gesture、stale token、waypoint limit、取消、timeout 與 no-retry 由離線 adapter tests 覆蓋。
+- **通過／失敗判準：**OpenAI 收到一次 Shift-click；Anthropic 的未完成 down／move 階段為零 receiver 輸入，完成後只出現預期的一次 click 或 drag，mouse down/up 計數與 waypoint 順序完全符合該完整手勢，且 matching up 消耗當前 screenshot token 並回傳不同的新圖。`cursor_position` 必須保持 disabled。全程前景與實體游標不變；MacControl 對輸入仍回報 posted/unverified，不將 transport return 當成 UI 已驗證。
 - **停止／安全條件：**沒有 idle 確認、MCP preflight 不安全或 Launch Services 無法解析唯一暫存 bundle 時立即 skip，並清理已登記／啟動的唯一 fixture；不請求或變更 TCC。若 MCP 在 fixture 啟動後失聯，只在 macOS 回報的 executable path 與 UUID 暫存 fixture 完全相符時才送終止訊號；無法確認時不送訊號並回報清理未驗證。macOS 的 PID path check 與 POSIX signal 之間仍有極短 TOCTOU 競態，沒有可用的原子 PID signal handle。禁止真實 provider API、帳戶、憑證、遠端 endpoint 或第三方 App。
-- **證據欄位：**guard／preflight 結果、是否啟動 fixture、adapter action enum、MacControl dispatch 數、receiver event count、Shift/plain modifier mask match、新圖尺寸、前景／游標變更與 cleanup；不記 screenshot、token、provider call/tool IDs 或 payload。離線 `tests/test_computer_client.py` 本次 124 tests 通過；live adapter-to-AppKit acceptance 因 idle 確認缺失未執行。
+- **證據欄位：**guard／preflight 結果、是否啟動 fixture、adapter action enum、MacControl dispatch 數、up 前 receiver event count、click／drag／waypoint 數量與順序 match、modifier mask match、新圖尺寸、`cursor_position` disabled、前景／游標變更與 cleanup；不記 screenshot、token、provider call/tool IDs、座標或 payload。離線 `tests/test_computer_client.py` 本次 135 tests 通過；live adapter-to-AppKit acceptance 為 NOT RUN。
 
 ### ADAPTER-02：OpenAI／Claude SDK、MCP session、模型迴圈與 API 相容性
 

@@ -7,6 +7,7 @@ import base64
 import json
 import sys
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Mapping
 from unittest.mock import patch
@@ -25,6 +26,7 @@ from clients.maccontrol_computer import (
     OpenAIComputerBatchError,
     StaleScreenshotError,
     UnsupportedActionError,
+    _MAX_DRAG_WAYPOINTS,
     _jpeg_dimensions,
 )
 from clients.maccontrol_operation_timeline import MAX_EVENTS, OperationTimeline
@@ -1271,15 +1273,19 @@ class AnthropicAdapterTests(unittest.TestCase):
         self.assertIn("middle_click", self.adapter.supported_actions)
         self.assertIn("triple_click", self.adapter.supported_actions)
         self.assertIn("mouse_move", self.adapter.supported_actions)
+        self.assertIn("left_mouse_down", self.adapter.supported_actions)
+        self.assertIn("left_mouse_up", self.adapter.supported_actions)
         self.assertIn("zoom", self.adapter.supported_actions)
         self.assertIn("wait", self.adapter.supported_actions)
         self.assertIn("hold_key", self.adapter.supported_actions)
         self.assertEqual(
             set(definition["configs"]),
             {
-                "left_mouse_down", "left_mouse_up", "cursor_position",
+                "cursor_position",
             },
         )
+        self.assertNotIn("left_mouse_down", definition["configs"])
+        self.assertNotIn("left_mouse_up", definition["configs"])
         self.assertNotIn("zoom", definition["configs"])
         self.assertNotIn("left_click_drag", definition["configs"])
         self.assertNotIn("middle_click", definition["configs"])
@@ -1528,6 +1534,325 @@ class AnthropicAdapterTests(unittest.TestCase):
                 )
                 self.assertTrue(result.provider_output[0]["is_error"])
         self.assertEqual(len(self.fake.calls), calls_before)
+
+    def test_segmented_left_mouse_gesture_stages_then_dispatches_one_click_or_drag(self) -> None:
+        for gesture, moves, expected_action, expected_path in (
+            ("click", (), "click", None),
+            ("drag", ((20, 30), (31, 41)), "drag", [{"x": 20, "y": 30}]),
+        ):
+            with self.subTest(gesture=gesture):
+                fake = FakeMCPTransport()
+                timeline = OperationTimeline()
+                adapter = AnthropicComputerAdapter(fake, app="TestApp", window_id=55, timeline=timeline)
+                adapter.handle_response(_anthropic_response(_anthropic_call(f"{gesture}-screen", "screenshot", {})))
+                adapter.handle_response(
+                    _anthropic_response(_anthropic_call(f"{gesture}-cursor", "mouse_move", {"coordinate": [10, 20]}))
+                )
+                gesture_token = adapter._screenshot.screenshot_id
+                calls_before_down = len(fake.calls)
+
+                down = adapter.handle_response(
+                    _anthropic_response(_anthropic_call(f"{gesture}-down", "left_mouse_down", {}))
+                )
+                self.assertEqual(len(fake.calls), calls_before_down)
+                self.assertEqual(down.mcp_evidence, {})
+                self.assertEqual(down.provider_output[0]["content"], [{"type": "text", "text": "No mouse input was sent."}])
+
+                for index, point in enumerate(moves):
+                    staged = adapter.handle_response(
+                        _anthropic_response(
+                            _anthropic_call(f"{gesture}-move-{index}", "mouse_move", {"coordinate": list(point)})
+                        )
+                    )
+                    self.assertEqual(len(fake.calls), calls_before_down)
+                    self.assertEqual(staged.mcp_evidence, {})
+                    self.assertNotIn("is_error", staged.provider_output[0])
+
+                completed = adapter.handle_response(
+                    _anthropic_response(_anthropic_call(f"{gesture}-up", "left_mouse_up", {}))
+                )
+                self.assertEqual(len(fake.calls), calls_before_down + 1)
+                arguments = fake.calls[-1][1]
+                self.assertEqual(arguments["action"], expected_action)
+                self.assertEqual(arguments["screenshot_id"], gesture_token)
+                self.assertEqual((arguments["x"], arguments["y"]), (10, 20))
+                if expected_action == "drag":
+                    self.assertEqual((arguments["to_x"], arguments["to_y"]), (31, 41))
+                    self.assertEqual(arguments["path"], expected_path)
+                else:
+                    self.assertNotIn("path", arguments)
+                    self.assertNotIn("to_x", arguments)
+                self.assertNotIn("is_error", completed.provider_output[0])
+                self.assertTrue(completed.mcp_evidence["event_posted"])
+                self.assertEqual([event.action for event in timeline.replay()], ["screenshot", "move", expected_action])
+                serialized = timeline.to_json()
+                self.assertNotIn(gesture_token, serialized)
+                self.assertNotIn('"coordinate"', serialized)
+
+    def test_segmented_gesture_stage_clears_state_on_unexpected_base_exception(self) -> None:
+        class InjectedBaseException(BaseException):
+            pass
+
+        fake = FakeMCPTransport()
+        adapter = AnthropicComputerAdapter(fake, app="TestApp", window_id=55)
+        adapter.handle_response(_anthropic_response(_anthropic_call("interrupt-screen", "screenshot", {})))
+        adapter.handle_response(
+            _anthropic_response(_anthropic_call("interrupt-cursor", "mouse_move", {"coordinate": [10, 20]}))
+        )
+        calls_before = len(fake.calls)
+        with patch.object(adapter, "_tool_result", side_effect=InjectedBaseException("synthetic interrupt")):
+            with self.assertRaises(InjectedBaseException):
+                adapter.handle_response(
+                    _anthropic_response(_anthropic_call("interrupt-down", "left_mouse_down", {}))
+                )
+        self.assertEqual(len(fake.calls), calls_before)
+        self.assertIsNone(adapter._pending_mouse_gesture)
+        self.assertIsNone(adapter._virtual_cursor)
+
+    def test_segmented_left_mouse_gesture_rejects_invalid_state_and_batch_without_dispatch(self) -> None:
+        # A physical start position is never queried: a successful virtual move is required.
+        no_cursor_fake = FakeMCPTransport()
+        no_cursor = AnthropicComputerAdapter(no_cursor_fake, app="TestApp", window_id=55)
+        no_cursor.handle_response(_anthropic_response(_anthropic_call("no-cursor-screen", "screenshot", {})))
+        rejected = no_cursor.handle_response(
+            _anthropic_response(_anthropic_call("no-cursor-down", "left_mouse_down", {}))
+        )
+        self.assertTrue(rejected.provider_output[0]["is_error"])
+        self.assertEqual([call[1]["action"] for call in no_cursor_fake.calls], ["screenshot"])
+
+        for failure in ("orphan-up", "duplicate-down", "interposed-click", "bad-move", "bad-down-shape", "bad-up-shape", "expired", "stale-token", "stale-target", "stale-size", "too-many"):
+            with self.subTest(failure=failure):
+                fake = FakeMCPTransport()
+                adapter = AnthropicComputerAdapter(fake, app="TestApp", window_id=55)
+                adapter.handle_response(_anthropic_response(_anthropic_call(f"{failure}-screen", "screenshot", {})))
+                adapter.handle_response(_anthropic_response(_anthropic_call(f"{failure}-cursor", "mouse_move", {"coordinate": [10, 20]})))
+                calls_before = len(fake.calls)
+                if failure == "orphan-up":
+                    result = adapter.handle_response(_anthropic_response(_anthropic_call(f"{failure}-action", "left_mouse_up", {})))
+                elif failure == "bad-down-shape":
+                    result = adapter.handle_response(_anthropic_response(_anthropic_call(f"{failure}-action", "left_mouse_down", {"coordinate": [1, 2]})))
+                else:
+                    adapter.handle_response(_anthropic_response(_anthropic_call(f"{failure}-down", "left_mouse_down", {})))
+                    if failure == "duplicate-down":
+                        result = adapter.handle_response(_anthropic_response(_anthropic_call(f"{failure}-action", "left_mouse_down", {})))
+                    elif failure == "interposed-click":
+                        result = adapter.handle_response(_anthropic_response(_anthropic_call(f"{failure}-action", "left_click", {"coordinate": [1, 2]})))
+                    elif failure == "bad-move":
+                        result = adapter.handle_response(_anthropic_response(_anthropic_call(f"{failure}-action", "mouse_move", {"coordinate": [640, 2]})))
+                    elif failure == "bad-up-shape":
+                        result = adapter.handle_response(_anthropic_response(_anthropic_call(f"{failure}-action", "left_mouse_up", {"coordinate": [1, 2]})))
+                    elif failure == "expired":
+                        adapter._pending_mouse_gesture.expires_at = 0
+                        result = adapter.handle_response(_anthropic_response(_anthropic_call(f"{failure}-action", "left_mouse_up", {})))
+                    elif failure.startswith("stale-"):
+                        current = adapter._screenshot
+                        if failure == "stale-token":
+                            adapter._screenshot = replace(current, screenshot_id="unexpected-token")
+                        elif failure == "stale-target":
+                            adapter._target = replace(adapter._target, pid=9999)
+                        else:
+                            adapter._screenshot = replace(current, width=current.width + 1)
+                        result = adapter.handle_response(_anthropic_response(_anthropic_call(f"{failure}-action", "left_mouse_up", {})))
+                    else:
+                        result = None
+                        for index in range(_MAX_DRAG_WAYPOINTS + 2):
+                            result = adapter.handle_response(
+                                _anthropic_response(
+                                    _anthropic_call(f"{failure}-move-{index}", "mouse_move", {"coordinate": [index + 1, 30]})
+                                )
+                            )
+                self.assertIsNotNone(result)
+                self.assertTrue(result.provider_output[0]["is_error"])
+                self.assertIsNone(adapter._pending_mouse_gesture)
+                self.assertEqual(len(fake.calls), calls_before)
+
+        fake = FakeMCPTransport()
+        adapter = AnthropicComputerAdapter(fake, app="TestApp", window_id=55)
+        adapter.handle_response(_anthropic_response(_anthropic_call("unknown-screen", "screenshot", {})))
+        adapter.handle_response(_anthropic_response(_anthropic_call("unknown-cursor", "mouse_move", {"coordinate": [10, 20]})))
+        calls_before = len(fake.calls)
+        adapter.handle_response(_anthropic_response(_anthropic_call("unknown-down", "left_mouse_down", {})))
+        fake.raise_next = TimeoutError("synthetic unknown gesture outcome")
+        failed = adapter.handle_response(_anthropic_response(_anthropic_call("unknown-up", "left_mouse_up", {})))
+        self.assertTrue(failed.provider_output[0]["is_error"])
+        self.assertIn("Do not resend it", failed.provider_output[0]["content"][0]["text"])
+        self.assertIsNone(adapter._pending_mouse_gesture)
+        after_failure = len(fake.calls)
+        self.assertEqual(after_failure, calls_before + 1)
+        orphan = adapter.handle_response(_anthropic_response(_anthropic_call("unknown-retry", "left_mouse_up", {})))
+        self.assertTrue(orphan.provider_output[0]["is_error"])
+        self.assertEqual(len(fake.calls), after_failure)
+
+        interposed = AnthropicComputerAdapter(FakeMCPTransport(), app="TestApp", window_id=55)
+        interposed.handle_response(_anthropic_response(_anthropic_call("text-screen", "screenshot", {})))
+        interposed.handle_response(_anthropic_response(_anthropic_call("text-cursor", "mouse_move", {"coordinate": [10, 20]})))
+        interposed.handle_response(_anthropic_response(_anthropic_call("text-down", "left_mouse_down", {})))
+        empty = interposed.handle_response({"stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]})
+        self.assertEqual(empty.provider_output, [])
+        self.assertIsNone(interposed._pending_mouse_gesture)
+
+        mixed_fake = FakeMCPTransport()
+        mixed = AnthropicComputerAdapter(mixed_fake, app="TestApp", window_id=55)
+        mixed.handle_response(_anthropic_response(_anthropic_call("mixed-screen", "screenshot", {})))
+        mixed.handle_response(_anthropic_response(_anthropic_call("mixed-cursor", "mouse_move", {"coordinate": [10, 20]})))
+        mixed.handle_response(_anthropic_response(_anthropic_call("mixed-down", "left_mouse_down", {})))
+        before_mixed = len(mixed_fake.calls)
+        mixed_result = mixed.handle_response(
+            {
+                "stop_reason": "tool_use",
+                "content": [
+                    _anthropic_call("mixed-computer-move", "mouse_move", {"coordinate": [20, 30]}),
+                    {"type": "tool_use", "id": "mixed-other-tool", "toolset_name": "browser", "name": "search", "input": {}},
+                ],
+            }
+        )
+        self.assertTrue(mixed_result.provider_output[0]["is_error"])
+        self.assertIsNone(mixed._pending_mouse_gesture)
+        self.assertEqual(len(mixed_fake.calls), before_mixed)
+
+        fake = FakeMCPTransport()
+        adapter = AnthropicComputerAdapter(fake, app="TestApp", window_id=55)
+        adapter.handle_response(_anthropic_response(_anthropic_call("batch-screen", "screenshot", {})))
+        adapter.handle_response(_anthropic_response(_anthropic_call("batch-cursor", "mouse_move", {"coordinate": [10, 20]})))
+        before_batch = len(fake.calls)
+        adapter.handle_response(_anthropic_response(_anthropic_call("batch-down", "left_mouse_down", {})))
+        duplicate = adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call("batch-duplicate", "left_mouse_down", {}),
+                _anthropic_call("batch-duplicate", "left_mouse_up", {}),
+            )
+        )
+        self.assertTrue(all(item["is_error"] for item in duplicate.provider_output))
+        self.assertTrue(duplicate.mcp_evidence["batch"]["prevalidation_failed"])
+        self.assertIsNone(adapter._pending_mouse_gesture)
+        self.assertEqual(len(fake.calls), before_batch)
+
+    def test_segmented_left_mouse_batch_dispatches_only_the_completed_gesture(self) -> None:
+        fake = FakeMCPTransport()
+        adapter = AnthropicComputerAdapter(fake, app="TestApp", window_id=55)
+        adapter.handle_response(_anthropic_response(_anthropic_call("batch-gesture-screen", "screenshot", {})))
+        adapter.handle_response(_anthropic_response(_anthropic_call("batch-gesture-cursor", "mouse_move", {"coordinate": [10, 20]})))
+        calls_before = len(fake.calls)
+        result = adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call("batch-gesture-down", "left_mouse_down", {}),
+                _anthropic_call("batch-gesture-move", "mouse_move", {"coordinate": [21, 31]}),
+                _anthropic_call("batch-gesture-end", "mouse_move", {"coordinate": [32, 42]}),
+                _anthropic_call("batch-gesture-up", "left_mouse_up", {}),
+            )
+        )
+        self.assertEqual(len(fake.calls), calls_before + 1)
+        self.assertEqual(fake.calls[-1][1]["action"], "drag")
+        self.assertEqual((fake.calls[-1][1]["x"], fake.calls[-1][1]["y"]), (10, 20))
+        self.assertEqual((fake.calls[-1][1]["to_x"], fake.calls[-1][1]["to_y"]), (32, 42))
+        self.assertEqual(fake.calls[-1][1]["path"], [{"x": 21, "y": 31}])
+        self.assertEqual(result.mcp_evidence["batch"]["completed_actions"], 1)
+
+    def test_batch_prevalidates_cursor_invalidated_by_an_earlier_click(self) -> None:
+        fake = FakeMCPTransport()
+        adapter = AnthropicComputerAdapter(fake, app="TestApp", window_id=55)
+        adapter.handle_response(_anthropic_response(_anthropic_call("cursor-prevalidate-screen", "screenshot", {})))
+        adapter.handle_response(
+            _anthropic_response(_anthropic_call("cursor-prevalidate-move", "mouse_move", {"coordinate": [10, 20]}))
+        )
+        calls_before = len(fake.calls)
+
+        rejected = adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call("cursor-prevalidate-click", "left_click", {"coordinate": [30, 40]}),
+                _anthropic_call("cursor-prevalidate-down", "left_mouse_down", {}),
+                _anthropic_call("cursor-prevalidate-up", "left_mouse_up", {}),
+            )
+        )
+
+        self.assertTrue(all(item["is_error"] for item in rejected.provider_output))
+        self.assertTrue(rejected.mcp_evidence["batch"]["prevalidation_failed"])
+        self.assertEqual(rejected.mcp_evidence["batch"]["failed_action_index"], 2)
+        self.assertEqual(rejected.mcp_evidence["batch"]["completed_actions"], 0)
+        self.assertIsNone(adapter._pending_mouse_gesture)
+        self.assertEqual(len(fake.calls), calls_before)
+
+    def test_batch_mouse_move_restores_cursor_after_a_click(self) -> None:
+        fake = FakeMCPTransport()
+        adapter = AnthropicComputerAdapter(fake, app="TestApp", window_id=55)
+        adapter.handle_response(_anthropic_response(_anthropic_call("cursor-restore-screen", "screenshot", {})))
+        adapter.handle_response(
+            _anthropic_response(_anthropic_call("cursor-restore-initial-move", "mouse_move", {"coordinate": [10, 20]}))
+        )
+        calls_before = len(fake.calls)
+
+        result = adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call("cursor-restore-click", "left_click", {"coordinate": [30, 40]}),
+                _anthropic_call("cursor-restore-move", "mouse_move", {"coordinate": [50, 60]}),
+                _anthropic_call("cursor-restore-down", "left_mouse_down", {}),
+                _anthropic_call("cursor-restore-drag-move", "mouse_move", {"coordinate": [70, 80]}),
+                _anthropic_call("cursor-restore-up", "left_mouse_up", {}),
+            )
+        )
+
+        self.assertFalse(any(item.get("is_error") for item in result.provider_output))
+        self.assertEqual(
+            [call[1]["action"] for call in fake.calls[calls_before:]],
+            ["click", "move", "drag"],
+        )
+        self.assertEqual((fake.calls[-1][1]["x"], fake.calls[-1][1]["y"]), (50, 60))
+        self.assertEqual((fake.calls[-1][1]["to_x"], fake.calls[-1][1]["to_y"]), (70, 80))
+        self.assertEqual(result.mcp_evidence["batch"]["completed_actions"], 3)
+
+    def test_mixed_tool_response_rejects_new_gesture_and_does_not_retain_move_cursor(self) -> None:
+        external = {"type": "tool_use", "id": "mixed-external", "toolset_name": "browser", "name": "search", "input": {}}
+
+        fake = FakeMCPTransport()
+        adapter = AnthropicComputerAdapter(fake, app="TestApp", window_id=55)
+        adapter.handle_response(_anthropic_response(_anthropic_call("mixed-new-screen", "screenshot", {})))
+        adapter.handle_response(_anthropic_response(_anthropic_call("mixed-new-cursor", "mouse_move", {"coordinate": [10, 20]})))
+        before = len(fake.calls)
+        rejected = adapter.handle_response(
+            {"stop_reason": "tool_use", "content": [
+                _anthropic_call("mixed-new-down", "left_mouse_down", {}),
+                external,
+            ]}
+        )
+        self.assertTrue(rejected.provider_output[0]["is_error"])
+        self.assertIsNone(adapter._pending_mouse_gesture)
+        self.assertEqual(len(fake.calls), before)
+
+        batch_fake = FakeMCPTransport()
+        batch_adapter = AnthropicComputerAdapter(batch_fake, app="TestApp", window_id=55)
+        batch_adapter.handle_response(_anthropic_response(_anthropic_call("mixed-batch-screen", "screenshot", {})))
+        batch_adapter.handle_response(_anthropic_response(_anthropic_call("mixed-batch-cursor", "mouse_move", {"coordinate": [10, 20]})))
+        before_batch = len(batch_fake.calls)
+        batch_rejected = batch_adapter.handle_response(
+            {"stop_reason": "tool_use", "content": [
+                _anthropic_call("mixed-batch-move", "mouse_move", {"coordinate": [20, 30]}),
+                _anthropic_call("mixed-batch-down", "left_mouse_down", {}),
+                {**external, "id": "mixed-batch-external"},
+            ]}
+        )
+        self.assertTrue(all(item["is_error"] for item in batch_rejected.provider_output))
+        self.assertEqual(len(batch_fake.calls), before_batch)
+        self.assertIsNone(batch_adapter._pending_mouse_gesture)
+
+        move_fake = FakeMCPTransport()
+        move_adapter = AnthropicComputerAdapter(move_fake, app="TestApp", window_id=55)
+        move_adapter.handle_response(_anthropic_response(_anthropic_call("mixed-move-screen", "screenshot", {})))
+        before_move = len(move_fake.calls)
+        moved = move_adapter.handle_response(
+            {"stop_reason": "tool_use", "content": [
+                _anthropic_call("mixed-standalone-move", "mouse_move", {"coordinate": [30, 40]}),
+                {**external, "id": "mixed-move-external"},
+            ]}
+        )
+        self.assertNotIn("is_error", moved.provider_output[0])
+        self.assertEqual(len(move_fake.calls), before_move + 1)
+        self.assertEqual(move_fake.calls[-1][1]["action"], "move")
+        self.assertIsNone(move_adapter._virtual_cursor)
+        later_down = move_adapter.handle_response(
+            _anthropic_response(_anthropic_call("mixed-move-later-down", "left_mouse_down", {}))
+        )
+        self.assertTrue(later_down.provider_output[0]["is_error"])
+        self.assertEqual(len(move_fake.calls), before_move + 1)
 
     def test_middle_click_maps_screenshot_coordinates_modifiers_and_timeline(self) -> None:
         timeline = OperationTimeline()
@@ -4231,6 +4556,304 @@ class AsyncComputerAdapterTests(unittest.IsolatedAsyncioTestCase):
             '"x":', '"y":', '"coordinate"',
         ):
             self.assertNotIn(secret, exported)
+
+    async def test_async_segmented_left_mouse_gesture_stages_then_dispatches_one_drag(self) -> None:
+        fake = FakeMCPTransport()
+        transport = AsyncFakeMCPTransport(fake)
+        timeline = OperationTimeline()
+        adapter = AsyncAnthropicComputerAdapter(transport, app="TestApp", window_id=55, timeline=timeline)
+        await adapter.handle_response(_anthropic_response(_anthropic_call("async-gesture-screen", "screenshot", {})))
+        await adapter.handle_response(
+            _anthropic_response(_anthropic_call("async-gesture-cursor", "mouse_move", {"coordinate": [10, 20]}))
+        )
+        gesture_token = adapter._screenshot.screenshot_id
+        calls_before = len(transport.calls)
+        down = await adapter.handle_response(
+            _anthropic_response(_anthropic_call("async-gesture-down", "left_mouse_down", {}))
+        )
+        self.assertEqual(len(transport.calls), calls_before)
+        self.assertEqual(down.mcp_evidence, {})
+        staged = await adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call("async-gesture-move-1", "mouse_move", {"coordinate": [20, 30]}),
+            )
+        )
+        self.assertEqual(len(transport.calls), calls_before)
+        self.assertNotIn("is_error", staged.provider_output[0])
+        await adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call("async-gesture-move-2", "mouse_move", {"coordinate": [31, 41]}),
+            )
+        )
+        self.assertEqual(len(transport.calls), calls_before)
+        result = await adapter.handle_response(
+            _anthropic_response(_anthropic_call("async-gesture-up", "left_mouse_up", {}))
+        )
+        self.assertEqual(len(transport.calls), calls_before + 1)
+        arguments = transport.calls[-1][1]
+        self.assertEqual(arguments["action"], "drag")
+        self.assertEqual(arguments["screenshot_id"], gesture_token)
+        self.assertEqual((arguments["x"], arguments["y"], arguments["to_x"], arguments["to_y"]), (10, 20, 31, 41))
+        self.assertEqual(arguments["path"], [{"x": 20, "y": 30}])
+        self.assertNotIn("is_error", result.provider_output[0])
+        self.assertEqual([event.action for event in timeline.replay()], ["screenshot", "move", "drag"])
+        self.assertNotIn(gesture_token, timeline.to_json())
+
+    async def test_async_segmented_gesture_batch_and_cancellation_fail_closed(self) -> None:
+        fake = FakeMCPTransport()
+        transport = AsyncFakeMCPTransport(fake)
+        adapter = AsyncAnthropicComputerAdapter(transport, app="TestApp", window_id=55)
+        await adapter.handle_response(_anthropic_response(_anthropic_call("async-batch-gesture-screen", "screenshot", {})))
+        await adapter.handle_response(
+            _anthropic_response(_anthropic_call("async-batch-gesture-cursor", "mouse_move", {"coordinate": [10, 20]}))
+        )
+        before = len(transport.calls)
+        batch = await adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call("async-batch-gesture-down", "left_mouse_down", {}),
+                _anthropic_call("async-batch-gesture-move", "mouse_move", {"coordinate": [30, 40]}),
+                _anthropic_call("async-batch-gesture-up", "left_mouse_up", {}),
+            )
+        )
+        self.assertEqual(len(transport.calls), before + 1)
+        self.assertEqual(transport.calls[-1][1]["action"], "drag")
+        self.assertEqual(batch.mcp_evidence["batch"]["completed_actions"], 1)
+
+        prevalidation_fake = FakeMCPTransport()
+        prevalidation_transport = AsyncFakeMCPTransport(prevalidation_fake)
+        prevalidation_adapter = AsyncAnthropicComputerAdapter(
+            prevalidation_transport, app="TestApp", window_id=55
+        )
+        await prevalidation_adapter.handle_response(
+            _anthropic_response(_anthropic_call("async-prevalidate-screen", "screenshot", {}))
+        )
+        await prevalidation_adapter.handle_response(
+            _anthropic_response(_anthropic_call("async-prevalidate-cursor", "mouse_move", {"coordinate": [10, 20]}))
+        )
+        prevalidation_calls = len(prevalidation_transport.calls)
+        await prevalidation_adapter.handle_response(
+            _anthropic_response(_anthropic_call("async-prevalidate-down", "left_mouse_down", {}))
+        )
+        rejected_batch = await prevalidation_adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call("async-prevalidate-duplicate", "left_mouse_down", {}),
+                _anthropic_call("async-prevalidate-duplicate", "left_mouse_up", {}),
+            )
+        )
+        self.assertTrue(all(item["is_error"] for item in rejected_batch.provider_output))
+        self.assertTrue(rejected_batch.mcp_evidence["batch"]["prevalidation_failed"])
+        self.assertIsNone(prevalidation_adapter._pending_mouse_gesture)
+        self.assertEqual(len(prevalidation_transport.calls), prevalidation_calls)
+
+        class BlockingTransport:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, Mapping[str, Any], float]] = []
+                self.started = asyncio.Event()
+
+            async def __call__(self, name: str, arguments: Mapping[str, Any], *, timeout: float) -> Mapping[str, Any]:
+                self.calls.append((name, arguments, timeout))
+                if arguments["action"] == "click":
+                    self.started.set()
+                    await asyncio.Event().wait()
+                return fake(name, arguments, timeout=timeout)
+
+        blocking = BlockingTransport()
+        cancelled_adapter = AsyncAnthropicComputerAdapter(blocking, app="TestApp", window_id=55)
+        await cancelled_adapter.handle_response(_anthropic_response(_anthropic_call("cancel-screen", "screenshot", {})))
+        await cancelled_adapter.handle_response(
+            _anthropic_response(_anthropic_call("cancel-cursor", "mouse_move", {"coordinate": [10, 20]}))
+        )
+        await cancelled_adapter.handle_response(
+            _anthropic_response(_anthropic_call("cancel-down", "left_mouse_down", {}))
+        )
+        up_task = asyncio.create_task(
+            cancelled_adapter.handle_response(_anthropic_response(_anthropic_call("cancel-up", "left_mouse_up", {})))
+        )
+        await blocking.started.wait()
+        up_task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await up_task
+        self.assertIsNone(cancelled_adapter._pending_mouse_gesture)
+        calls_after_cancel = len(blocking.calls)
+        orphan = await cancelled_adapter.handle_response(
+            _anthropic_response(_anthropic_call("cancel-orphan-up", "left_mouse_up", {}))
+        )
+        self.assertTrue(orphan.provider_output[0]["is_error"])
+        self.assertEqual(len(blocking.calls), calls_after_cancel)
+
+        timeout_fake = FakeMCPTransport()
+
+        class TimeoutOnGestureTransport:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, Mapping[str, Any], float]] = []
+
+            async def __call__(self, name: str, arguments: Mapping[str, Any], *, timeout: float) -> Mapping[str, Any]:
+                self.calls.append((name, arguments, timeout))
+                if arguments["action"] == "click":
+                    raise TimeoutError("synthetic unknown staged-up outcome")
+                return timeout_fake(name, arguments, timeout=timeout)
+
+        timeout_transport = TimeoutOnGestureTransport()
+        timeout_adapter = AsyncAnthropicComputerAdapter(timeout_transport, app="TestApp", window_id=55)
+        await timeout_adapter.handle_response(
+            _anthropic_response(_anthropic_call("async-timeout-screen", "screenshot", {}))
+        )
+        await timeout_adapter.handle_response(
+            _anthropic_response(_anthropic_call("async-timeout-cursor", "mouse_move", {"coordinate": [10, 20]}))
+        )
+        await timeout_adapter.handle_response(
+            _anthropic_response(_anthropic_call("async-timeout-down", "left_mouse_down", {}))
+        )
+        timed_out = await timeout_adapter.handle_response(
+            _anthropic_response(_anthropic_call("async-timeout-up", "left_mouse_up", {}))
+        )
+        self.assertTrue(timed_out.provider_output[0]["is_error"])
+        self.assertIn("Do not resend it", timed_out.provider_output[0]["content"][0]["text"])
+        calls_after_timeout = len(timeout_transport.calls)
+        self.assertEqual(calls_after_timeout, 3)
+        self.assertIsNone(timeout_adapter._pending_mouse_gesture)
+        orphan_timeout_up = await timeout_adapter.handle_response(
+            _anthropic_response(_anthropic_call("async-timeout-orphan", "left_mouse_up", {}))
+        )
+        self.assertTrue(orphan_timeout_up.provider_output[0]["is_error"])
+        self.assertEqual(len(timeout_transport.calls), calls_after_timeout)
+
+        text_fake = FakeMCPTransport()
+        text_adapter = AsyncAnthropicComputerAdapter(
+            AsyncFakeMCPTransport(text_fake), app="TestApp", window_id=55
+        )
+        await text_adapter.handle_response(
+            _anthropic_response(_anthropic_call("async-text-screen", "screenshot", {}))
+        )
+        await text_adapter.handle_response(
+            _anthropic_response(_anthropic_call("async-text-cursor", "mouse_move", {"coordinate": [10, 20]}))
+        )
+        await text_adapter.handle_response(
+            _anthropic_response(_anthropic_call("async-text-down", "left_mouse_down", {}))
+        )
+        empty = await text_adapter.handle_response(
+            {"stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]}
+        )
+        self.assertEqual(empty.provider_output, [])
+        self.assertIsNone(text_adapter._pending_mouse_gesture)
+
+        mixed_fake = FakeMCPTransport()
+        mixed_transport = AsyncFakeMCPTransport(mixed_fake)
+        mixed_adapter = AsyncAnthropicComputerAdapter(mixed_transport, app="TestApp", window_id=55)
+        await mixed_adapter.handle_response(
+            _anthropic_response(_anthropic_call("async-mixed-screen", "screenshot", {}))
+        )
+        await mixed_adapter.handle_response(
+            _anthropic_response(_anthropic_call("async-mixed-cursor", "mouse_move", {"coordinate": [10, 20]}))
+        )
+        await mixed_adapter.handle_response(
+            _anthropic_response(_anthropic_call("async-mixed-down", "left_mouse_down", {}))
+        )
+        mixed_before = len(mixed_transport.calls)
+        mixed_result = await mixed_adapter.handle_response(
+            {
+                "stop_reason": "tool_use",
+                "content": [
+                    _anthropic_call("async-mixed-computer-move", "mouse_move", {"coordinate": [20, 30]}),
+                    {"type": "tool_use", "id": "async-mixed-other-tool", "toolset_name": "browser", "name": "search", "input": {}},
+                ],
+            }
+        )
+        self.assertTrue(mixed_result.provider_output[0]["is_error"])
+        self.assertIsNone(mixed_adapter._pending_mouse_gesture)
+        self.assertEqual(len(mixed_transport.calls), mixed_before)
+
+    async def test_async_batch_prevalidates_cursor_invalidated_by_an_earlier_click(self) -> None:
+        fake = FakeMCPTransport()
+        transport = AsyncFakeMCPTransport(fake)
+        adapter = AsyncAnthropicComputerAdapter(transport, app="TestApp", window_id=55)
+        await adapter.handle_response(
+            _anthropic_response(_anthropic_call("async-cursor-prevalidate-screen", "screenshot", {}))
+        )
+        await adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call("async-cursor-prevalidate-move", "mouse_move", {"coordinate": [10, 20]})
+            )
+        )
+        calls_before = len(transport.calls)
+
+        rejected = await adapter.handle_response(
+            _anthropic_response(
+                _anthropic_call("async-cursor-prevalidate-click", "left_click", {"coordinate": [30, 40]}),
+                _anthropic_call("async-cursor-prevalidate-down", "left_mouse_down", {}),
+                _anthropic_call("async-cursor-prevalidate-up", "left_mouse_up", {}),
+            )
+        )
+
+        self.assertTrue(all(item["is_error"] for item in rejected.provider_output))
+        self.assertTrue(rejected.mcp_evidence["batch"]["prevalidation_failed"])
+        self.assertEqual(rejected.mcp_evidence["batch"]["failed_action_index"], 2)
+        self.assertEqual(rejected.mcp_evidence["batch"]["completed_actions"], 0)
+        self.assertIsNone(adapter._pending_mouse_gesture)
+        self.assertEqual(len(transport.calls), calls_before)
+
+    async def test_async_mixed_tool_response_rejects_new_gesture_and_clears_move_cursor(self) -> None:
+        external = {"type": "tool_use", "id": "async-mixed-external", "toolset_name": "browser", "name": "search", "input": {}}
+
+        fake = FakeMCPTransport()
+        transport = AsyncFakeMCPTransport(fake)
+        adapter = AsyncAnthropicComputerAdapter(transport, app="TestApp", window_id=55)
+        await adapter.handle_response(_anthropic_response(_anthropic_call("async-mixed-new-screen", "screenshot", {})))
+        await adapter.handle_response(_anthropic_response(_anthropic_call("async-mixed-new-cursor", "mouse_move", {"coordinate": [10, 20]})))
+        before = len(transport.calls)
+        rejected = await adapter.handle_response(
+            {"stop_reason": "tool_use", "content": [
+                _anthropic_call("async-mixed-new-down", "left_mouse_down", {}),
+                external,
+            ]}
+        )
+        self.assertTrue(rejected.provider_output[0]["is_error"])
+        self.assertIsNone(adapter._pending_mouse_gesture)
+        self.assertEqual(len(transport.calls), before)
+
+        batch_fake = FakeMCPTransport()
+        batch_transport = AsyncFakeMCPTransport(batch_fake)
+        batch_adapter = AsyncAnthropicComputerAdapter(batch_transport, app="TestApp", window_id=55)
+        await batch_adapter.handle_response(
+            _anthropic_response(_anthropic_call("async-mixed-batch-screen", "screenshot", {}))
+        )
+        await batch_adapter.handle_response(
+            _anthropic_response(_anthropic_call("async-mixed-batch-cursor", "mouse_move", {"coordinate": [10, 20]}))
+        )
+        before_batch = len(batch_transport.calls)
+        batch_rejected = await batch_adapter.handle_response(
+            {"stop_reason": "tool_use", "content": [
+                _anthropic_call("async-mixed-batch-move", "mouse_move", {"coordinate": [20, 30]}),
+                _anthropic_call("async-mixed-batch-down", "left_mouse_down", {}),
+                {**external, "id": "async-mixed-batch-external"},
+            ]}
+        )
+        self.assertTrue(all(item["is_error"] for item in batch_rejected.provider_output))
+        self.assertEqual(len(batch_transport.calls), before_batch)
+        self.assertIsNone(batch_adapter._pending_mouse_gesture)
+
+        move_fake = FakeMCPTransport()
+        move_transport = AsyncFakeMCPTransport(move_fake)
+        move_adapter = AsyncAnthropicComputerAdapter(move_transport, app="TestApp", window_id=55)
+        await move_adapter.handle_response(
+            _anthropic_response(_anthropic_call("async-mixed-move-screen", "screenshot", {}))
+        )
+        before_move = len(move_transport.calls)
+        moved = await move_adapter.handle_response(
+            {"stop_reason": "tool_use", "content": [
+                _anthropic_call("async-mixed-standalone-move", "mouse_move", {"coordinate": [30, 40]}),
+                {**external, "id": "async-mixed-move-external"},
+            ]}
+        )
+        self.assertNotIn("is_error", moved.provider_output[0])
+        self.assertEqual(len(move_transport.calls), before_move + 1)
+        self.assertEqual(move_transport.calls[-1][1]["action"], "move")
+        self.assertIsNone(move_adapter._virtual_cursor)
+        later_down = await move_adapter.handle_response(
+            _anthropic_response(_anthropic_call("async-mixed-move-later-down", "left_mouse_down", {}))
+        )
+        self.assertTrue(later_down.provider_output[0]["is_error"])
+        self.assertEqual(len(move_transport.calls), before_move + 1)
 
     async def test_anthropic_triple_click_maps_coordinates_modifiers_and_timeline(self) -> None:
         fake = FakeMCPTransport()
