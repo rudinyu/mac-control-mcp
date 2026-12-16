@@ -2011,6 +2011,7 @@ private final class MacControlServer: MCPServer {
     }
 
     func retireOperationPromptForExit() {
+        OperationPromptPresenter.shared.stopRegistrationReaper()
         OperationPromptPresenter.shared.retireRegistrationForExit()
     }
 
@@ -14750,6 +14751,7 @@ private enum Main {
             let restored = MacControlServer().restoreAgentDisplayWindows(localRecoveryConfirmed: true)
             exit(restored ? 0 : 1)
         default:
+            OperationPromptPresenter.shared.startRegistrationReaper()
             // Recover an interrupted keep-alive before any screenshot request can fail on an occluded window.
             _ = WindowOcclusionKeepAlive.shared.recoverAbandonedState()
             // Ask on normal MCP startup so a desktop client can use screen tools immediately.

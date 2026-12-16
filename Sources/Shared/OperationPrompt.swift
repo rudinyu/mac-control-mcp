@@ -197,6 +197,23 @@ enum OperationPromptIPCStore {
         }
     }
 
+    /// Removes expired registrations without returning their contents. If another Helper is using the
+    /// registry, this tick skips cleanup and lets a later startup or timer tick retry.
+    static func pruneExpiredRecords(at baseDirectory: URL? = nil,
+                                    now: TimeInterval? = nil) throws {
+        guard now?.isFinite != false else {
+            throw CurtainPrivateFile.error(EINVAL, path: "operation prompt timestamp")
+        }
+        guard let directory = try directoryURL(baseDirectory: baseDirectory, create: false) else { return }
+        _ = try withRegistryLockIfAvailable(in: directory) {
+            let timestamp = now ?? Date().timeIntervalSince1970
+            guard timestamp.isFinite else {
+                throw CurtainPrivateFile.error(EINVAL, path: "operation prompt timestamp")
+            }
+            _ = try readActiveRecords(in: directory, now: timestamp)
+        }
+    }
+
     static func retire(_ instanceID: UUID, at baseDirectory: URL? = nil) throws {
         guard let directory = try directoryURL(baseDirectory: baseDirectory, create: false) else { return }
         try withRegistryLock(in: directory) { try retireUnlocked(instanceID, in: directory) }
@@ -273,6 +290,20 @@ enum OperationPromptIPCStore {
     }
 
     private static func withRegistryLock<T>(in directory: URL, _ body: () throws -> T) throws -> T {
+        guard let result = try withRegistryLock(in: directory, nonblocking: false, body) else {
+            throw CurtainPrivateFile.error(EIO, path: lockFileName)
+        }
+        return result
+    }
+
+    private static func withRegistryLockIfAvailable<T>(in directory: URL,
+                                                       _ body: () throws -> T) throws -> T? {
+        try withRegistryLock(in: directory, nonblocking: true, body)
+    }
+
+    private static func withRegistryLock<T>(in directory: URL,
+                                            nonblocking: Bool,
+                                            _ body: () throws -> T) throws -> T? {
         let url = directory.appendingPathComponent(lockFileName, isDirectory: false)
         let descriptor = open(url.path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
         guard descriptor >= 0 else { throw CurtainPrivateFile.error(errno, path: url.path) }
@@ -283,7 +314,12 @@ enum OperationPromptIPCStore {
               (info.st_mode & mode_t(0o777)) == mode_t(0o600) else {
             throw CurtainPrivateFile.error(EACCES, path: url.path)
         }
-        guard flock(descriptor, LOCK_EX) == 0 else { throw CurtainPrivateFile.error(errno, path: url.path) }
+        let lockMode = nonblocking ? LOCK_EX | LOCK_NB : LOCK_EX
+        guard flock(descriptor, lockMode) == 0 else {
+            let code = errno
+            if nonblocking && (code == EWOULDBLOCK || code == EAGAIN) { return nil }
+            throw CurtainPrivateFile.error(code, path: url.path)
+        }
         defer { _ = flock(descriptor, LOCK_UN) }
         return try body()
     }

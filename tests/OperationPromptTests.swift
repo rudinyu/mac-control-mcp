@@ -8,10 +8,15 @@ private struct OperationPromptTests {
             try runReservationChild(arguments: CommandLine.arguments)
             return
         }
+        if CommandLine.arguments.count == 4, CommandLine.arguments[1] == "--prune-prompt-records" {
+            try runPromptRegistryReaperChild(arguments: CommandLine.arguments)
+            return
+        }
         testClientNameSanitizationAndFallback()
         testPresentationContextAndCapturePolicy()
         try testConcurrentProcessReservationAndRetirement()
         try testFailedPresentationRetiresReservation()
+        try testReaperSkipsBusyRegistryLock()
         try testExpiredRecordsAndSymlinkRejection()
         print("OperationPromptTests: all checks passed")
     }
@@ -188,20 +193,39 @@ private struct OperationPromptTests {
                                                                                 location: .desktop),
                                                 at: root, now: 10)
         try OperationPromptIPCStore.setWindowID(500, for: expiredID, at: root, now: 10)
-        let active = try OperationPromptIPCStore.activeRecords(at: root, now: 100)
-        check(active.isEmpty,
-              "stale records expire after Helper termination")
+        let activeID = UUID()
+        _ = try OperationPromptIPCStore.reserve(instanceID: activeID, processID: getpid(),
+                                                context: OperationPromptContext(clientName: "Current", targetApp: "App",
+                                                                                location: .background),
+                                                at: root, now: 90)
 
         guard let runtime = try CurtainIPCStore.directoryURL(baseDirectory: root, create: false) else {
             fatalError("test runtime directory was not created")
         }
         let prompts = runtime.appendingPathComponent("operation-prompts", isDirectory: true)
+        let expiredFile = prompts.appendingPathComponent("prompt-\(expiredID.uuidString.lowercased()).json")
+        let activeFile = prompts.appendingPathComponent("prompt-\(activeID.uuidString.lowercased()).json")
+        try OperationPromptIPCStore.pruneExpiredRecords(at: root, now: 100)
+        check(!FileManager.default.fileExists(atPath: expiredFile.path),
+              "the explicit reaper API removes a stale record without a prompt call")
+        check(FileManager.default.fileExists(atPath: activeFile.path),
+              "the explicit reaper API preserves an active record")
+        let active = try OperationPromptIPCStore.activeRecords(at: root, now: 100)
+        check(active.map(\.instanceID) == [activeID],
+              "active record enumeration retains only the current Helper registration")
+
         let maliciousID = UUID()
         let link = prompts.appendingPathComponent("prompt-\(maliciousID.uuidString.lowercased()).json")
         let linkResult = "/dev/null".withCString { source in
             link.path.withCString { destination in symlink(source, destination) }
         }
         guard linkResult == 0 else { throw CurtainPrivateFile.error(errno, path: link.path) }
+        do {
+            try OperationPromptIPCStore.pruneExpiredRecords(at: root, now: 101)
+            fatalError("the reaper must reject symlinked operation prompt records")
+        } catch let error as NSError {
+            check(error.domain == NSPOSIXErrorDomain, "reaper symlink rejection uses the private-file error path")
+        }
         do {
             _ = try OperationPromptIPCStore.activeRecords(at: root, now: 101)
             fatalError("symlinked operation prompt records must be rejected")
@@ -227,6 +251,57 @@ private struct OperationPromptTests {
         let active = try OperationPromptIPCStore.activeRecords(at: root)
         check(active.isEmpty,
               "presentation failure cleanup retires its prior slot reservation")
+    }
+
+    private static func testReaperSkipsBusyRegistryLock() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let expiredID = UUID()
+        _ = try OperationPromptIPCStore.reserve(instanceID: expiredID, processID: getpid(),
+                                                context: OperationPromptContext(clientName: "Old", targetApp: "App",
+                                                                                location: .desktop),
+                                                at: root, now: 10)
+        guard let runtime = try CurtainIPCStore.directoryURL(baseDirectory: root, create: false) else {
+            fatalError("test runtime directory was not created")
+        }
+        let prompts = runtime.appendingPathComponent("operation-prompts", isDirectory: true)
+        let expiredFile = prompts.appendingPathComponent("prompt-\(expiredID.uuidString.lowercased()).json")
+        let lockFile = prompts.appendingPathComponent(".registry.lock")
+        var lockDescriptor = open(lockFile.path, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
+        guard lockDescriptor >= 0 else { throw CurtainPrivateFile.error(errno, path: lockFile.path) }
+        defer {
+            if lockDescriptor >= 0 {
+                _ = flock(lockDescriptor, LOCK_UN)
+                _ = close(lockDescriptor)
+            }
+        }
+        guard flock(lockDescriptor, LOCK_EX) == 0 else {
+            throw CurtainPrivateFile.error(errno, path: lockFile.path)
+        }
+
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
+        child.arguments = ["--prune-prompt-records", root.path, "100"]
+        child.standardOutput = FileHandle.nullDevice
+        child.standardError = FileHandle.nullDevice
+        try child.run()
+        let completedWithoutBlocking = waitForChild(child, timeout: 3)
+        if !completedWithoutBlocking { terminateAndWait(child) }
+        let childStatus = child.terminationStatus
+        let recordRemainedWhileLocked = FileManager.default.fileExists(atPath: expiredFile.path)
+
+        _ = flock(lockDescriptor, LOCK_UN)
+        _ = close(lockDescriptor)
+        lockDescriptor = -1
+        try OperationPromptIPCStore.pruneExpiredRecords(at: root, now: 100)
+        let recordRemovedAfterUnlock = !FileManager.default.fileExists(atPath: expiredFile.path)
+
+        check(completedWithoutBlocking && childStatus == 0,
+              "a reaper tick skips a busy registry lock without blocking")
+        check(recordRemainedWhileLocked,
+              "a reaper tick does not remove records while another Helper owns the registry lock")
+        check(recordRemovedAfterUnlock,
+              "a later reaper pass removes the expired record after the lock is released")
     }
 
     private static func temporaryDirectory() throws -> URL {
@@ -257,6 +332,34 @@ private struct OperationPromptTests {
             throw CurtainPrivateFile.error(ETIMEDOUT, path: "synthetic prompt release barrier")
         }
         try OperationPromptIPCStore.retire(id, at: root)
+    }
+
+    private static func runPromptRegistryReaperChild(arguments: [String]) throws {
+        let root = URL(fileURLWithPath: arguments[2], isDirectory: true)
+        guard let now = Double(arguments[3]), now.isFinite else {
+            throw CurtainPrivateFile.error(EINVAL, path: "synthetic prompt reaper time")
+        }
+        try OperationPromptIPCStore.pruneExpiredRecords(at: root, now: now)
+    }
+
+    private static func waitForChild(_ child: Process, timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while child.isRunning && Date() < deadline { usleep(10_000) }
+        guard !child.isRunning else { return false }
+        child.waitUntilExit()
+        return true
+    }
+
+    private static func terminateAndWait(_ child: Process) {
+        guard child.isRunning else {
+            child.waitUntilExit()
+            return
+        }
+        child.terminate()
+        if !waitForChild(child, timeout: 1) {
+            _ = kill(child.processIdentifier, SIGKILL)
+            child.waitUntilExit()
+        }
     }
 
     private static func childFailureDetails(_ children: [Process], stderr: [Pipe]) -> String {
