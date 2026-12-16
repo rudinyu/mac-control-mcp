@@ -88,6 +88,8 @@ for table in "$project_dir"/App/Localization/*.json; do
   language=$(basename "$table" .json)
   mkdir -p "$app/Contents/Resources/$language.lproj"
   plutil -convert binary1 -o "$app/Contents/Resources/$language.lproj/Localizable.strings" "$table"
+  mkdir -p "$helper/Contents/Resources/$language.lproj"
+  plutil -convert binary1 -o "$helper/Contents/Resources/$language.lproj/Localizable.strings" "$table"
 done
 rm -rf "$out/obj"
 

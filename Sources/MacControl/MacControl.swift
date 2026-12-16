@@ -901,6 +901,7 @@ private let axMessagingTimeout: Float = 2
 
 private final class MacControlServer: MCPServer {
     let name = "mac-control"
+    private var operationPromptClientName = OperationPromptPresenter.localizedUnknownClientName
     private let occlusionKeepAliveOwnerID = UUID()
     private var occlusionKeepAliveWasUsed = false
     let instructions = "Use mac_status first. If Accessibility has no usable tree for a named app while OS Accessibility permission is granted, use mac_computer_use with action=screenshot; optionally set include_accessibility=true for a bounded AX tree paired only when process, window ID, and position match. If AX succeeds without pixels, the result has no screenshot_id. Inspect the image, then perform one action with that screenshot's unexpired screenshot_id; every action returns a fresh image and one-use ID. Up to six background-window observations can remain available independently for 60 seconds within a bounded image-memory budget; another window's screenshot does not invalidate them. A foreground capture or existing global safety invalidation clears them. Default background:true preserves the real foreground app and pointer. Use background:false only when deliberately choosing visible desktop input on the screenshot call, and repeat that mode with every action. Typing and keys require a visual click in that same window and are refused during Secure Event Input or for protected authentication apps. AX-less visual input does not inspect control password roles; a third-party secure field may be unidentifiable if it does not enable Secure Event Input. For other named-app work, use mac_find or mac_ui_tree without activating it, then mac_ax_action with the same app and background:true. To select exact text or place a caret in an already focused native text field, use mac_ax_select_text with its current ref and the exact expected full field text; it never changes field contents or focus. If a Chromium/Electron app has a sparse Accessibility tree, call mac_prepare_web_accessibility for that named app, then inspect its returned tree. If Accessibility cannot find or operate a visible control through the legacy path, call mac_screenshot or mac_screenshot_markup with app and background:true, inspect the returned image, and use its screenshot_id with mac_mouse background:true, method=mouse, at the visible control's image coordinates. mac_mouse method=sky_click is an explicit experimental SkyLight route for a left click or double-click in that exact visible background window; it requires its exact fresh screenshot_id, app, and background:true. mac_computer_use action=click or action=double_click may separately set method=sky_click to use that tool’s exact one-use screenshot_id and process/window identity without AX point lookup; it requires background:true and leaves the physical cursor in place. The two tools’ screenshot IDs are not interchangeable. This route refuses protected authentication processes, active Secure Event Input, changed foreground, and unavailable SkyLight SPI. It does no per-control AX lookup, so third-party password fields may be unidentifiable if they do not enable Secure Event Input. Capture and inspect a fresh background screenshot after the click before typing. Then use mac_key or mac_type_text with background:true, the same app, and that fresh screenshot_id. key_method=auto keeps existing AX/process routing. Explicit key_method=sky_key uses a temporary target-only key-window state and ordinary process-targeted key events for a non-secure text field or focused AXGroup in the captured window. For an AXGroup or AX-less custom editor with only a proven sole window, it uses the existing window-numbered process route and reports key_method=windowed unless the AX window positively confirms key focus. It is limited to editing keys and does not support menu shortcuts. Secure Event Input must be off. The real foreground app must be known and unchanged from the screenshot. SkyLight input requires runtime SPI support and macOS event-post authorization and may be unavailable. Posting is not receipt confirmation; each visual screenshot authorizes only one input attempt. Default visual keyboard input and key_method=windowed consume the screenshot on the first key post; sky_key consumes it when the target-only focus attempt begins. Never use a display screenshot ID or reuse an older ID. SkyLight keyboard results have verified=false; inspect the app before another effect and do not blindly repeat Enter, Return, or a call whose retry is \"check\", since it may have happened. Protected authentication UI, hidden/minimized windows, and stale scope are refused. The AX-less visual route cannot confirm a per-control password role; inspect the target type before sending sensitive keys. Default display screenshots use display coordinates. Never use a window screenshot's coordinates as desktop coordinates. A failed call also returns JSON with code, delivered, and retry; follow retry, and check the app before repeating an action whose retry is \"check\", since it may have happened. A mac_ax_action result says whether it was verified; when verified is false, read the app before relying on the result. Ask the user before irreversible actions."
@@ -1953,9 +1954,97 @@ private final class MacControlServer: MCPServer {
     func answer(tool name: String, arguments: [String: Any], cancellation: Cancellation) -> [String: Any] {
         self.cancellation = cancellation
         do {
+            if tools.contains(where: { $0["name"] as? String == name }),
+               let context = OperationPromptPresentationPolicy.context(
+                toolName: name, arguments: arguments, clientName: operationPromptClientName,
+                targetApp: operationPromptTargetApp(arguments),
+                desktopName: OperationPromptPresenter.localizedDesktopName) {
+                do {
+                    try OperationPromptPresenter.shared.present(context)
+                } catch {
+                    throw ToolFailure("The visible operation prompt could not be shown, so the operation was not performed.", .setup)
+                }
+                defer { OperationPromptPresenter.shared.clear() }
+                return try callTool(name, arguments)
+            }
             return try callTool(name, arguments)
         } catch {
             return failureResult(error)
+        }
+    }
+
+    func initialized(_ params: [String: Any]) {
+        operationPromptClientName = OperationPromptPresentationPolicy.clientName(
+            initializeParams: params,
+            fallback: OperationPromptPresenter.localizedUnknownClientName)
+    }
+
+    func retireOperationPromptForExit() {
+        OperationPromptPresenter.shared.retireRegistrationForExit()
+    }
+
+    private func operationPromptTargetApp(_ arguments: [String: Any]) -> String? {
+        OperationPromptPresentationPolicy.resolvedTargetApp(
+            arguments: arguments,
+            resolveExplicitTarget: { [weak self] target in self?.operationPromptLocalizedName(for: target) },
+            resolveReference: { [weak self] reference in
+                guard let self, case .found(let ref) = self.refs.lookup(reference) else { return nil }
+                return self.operationPromptLocalizedName(pid: ref.pid, processStart: ref.processStart,
+                                                         bundleIdentifier: ref.bundleIdentifier)
+            },
+            resolveScreenshot: { [weak self] screenshotID in
+                self?.operationPromptScreenshotTargetName(screenshotID: screenshotID)
+            })
+    }
+
+    private func operationPromptLocalizedName(for target: String) -> String? {
+        let query = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return nil }
+        if let application = NSWorkspace.shared.runningApplications.first(where: {
+            !$0.isTerminated && ($0.bundleIdentifier == query
+                || $0.localizedName?.localizedCaseInsensitiveCompare(query) == .orderedSame)
+        }) {
+            return application.localizedName
+        }
+        guard let applicationURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: query),
+              let bundle = Bundle(url: applicationURL) else { return nil }
+        return (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+            ?? (bundle.object(forInfoDictionaryKey: "CFBundleName") as? String)
+    }
+
+    private func operationPromptLocalizedName(pid: pid_t, processStart expectedStart: timeval,
+                                              bundleIdentifier expectedBundleIdentifier: String?) -> String? {
+        guard pid > 0, pid != getpid(),
+              let application = NSRunningApplication(processIdentifier: pid), !application.isTerminated,
+              application.bundleIdentifier != OperationPromptWindowPolicy.helperBundleIdentifier,
+              expectedBundleIdentifier != OperationPromptWindowPolicy.helperBundleIdentifier,
+              let currentStart = processStartTime(pid),
+              currentStart.tv_sec == expectedStart.tv_sec, currentStart.tv_usec == expectedStart.tv_usec,
+              expectedBundleIdentifier.map({ application.bundleIdentifier == $0 }) ?? true else { return nil }
+        if let localizedName = application.localizedName { return localizedName }
+        guard let bundleIdentifier = application.bundleIdentifier,
+              let applicationURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier),
+              let bundle = Bundle(url: applicationURL) else { return nil }
+        return (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+            ?? (bundle.object(forInfoDictionaryKey: "CFBundleName") as? String)
+    }
+
+    private func operationPromptScreenshotTargetName(screenshotID: String) -> String? {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let session = computerUseSessions.lookup(screenshotID, now: now) {
+            let surface = session.frame.surface
+            return operationPromptLocalizedName(pid: surface.pid, processStart: surface.processStart,
+                                                bundleIdentifier: nil)
+        }
+        guard let capture = lastCapture, capture.screenshotID == screenshotID else { return nil }
+        switch capture.coordinates {
+        case .window(let target, _):
+            return operationPromptLocalizedName(pid: target.pid, processStart: target.processStart,
+                                                bundleIdentifier: nil)
+        case .display:
+            guard let pid = capture.focusedPID, let processStart = capture.focusedProcessStart else { return nil }
+            return operationPromptLocalizedName(pid: pid, processStart: processStart,
+                                                bundleIdentifier: nil)
         }
     }
 
@@ -6512,6 +6601,10 @@ private final class MacControlServer: MCPServer {
                 throw ToolFailure("Could not determine the Retina scale for this offscreen window; retry with full_resolution:false.", .unsupported)
             }
         }
+        guard !OperationPromptWindowPolicy.excludesCaptureWindow(
+            bundleIdentifier: target.screenWindow.owningApplication?.bundleIdentifier) else {
+            throw ToolFailure("MacControlHelper prompt windows are excluded from capture.", .unsupported)
+        }
         let filter = SCContentFilter(desktopIndependentWindow: target.screenWindow)
         let pointPixelScale: CGFloat
         if #available(macOS 14.0, *) {
@@ -7276,23 +7369,34 @@ private final class MacControlServer: MCPServer {
     }
 
     private func captureMainDisplay() throws -> (NSBitmapImageRep, Data) {
-        let path = FileManager.default.temporaryDirectory.appendingPathComponent("mac-control-\(UUID().uuidString).jpg")
-        defer { try? FileManager.default.removeItem(at: path) }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-        process.arguments = ["-x", "-m", "-t", "jpg", path.path]
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        do { try process.run() } catch {
-            throw ToolFailure("Could not start screencapture: \(error.localizedDescription)", .setup)
+        let image = try awaitCapture { () async throws -> CGImage in
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() })
+                    ?? content.displays.first else {
+                throw ToolFailure("No display is available for a screenshot.", .setup)
+            }
+            let promptWindows = OperationPromptWindowPolicy.excludedWindows(from: content.windows) {
+                $0.owningApplication?.bundleIdentifier
+            }
+            let mode = CGDisplayCopyDisplayMode(display.displayID)
+            let pixelWidth = mode?.pixelWidth ?? Int(CGDisplayPixelsWide(display.displayID))
+            let pixelHeight = mode?.pixelHeight ?? Int(CGDisplayPixelsHigh(display.displayID))
+            guard pixelWidth > 0, pixelHeight > 0 else {
+                throw ToolFailure("The main display's native pixel dimensions are unavailable; no screenshot was captured.", .setup)
+            }
+            let configuration = SCStreamConfiguration()
+            configuration.width = pixelWidth
+            configuration.height = pixelHeight
+            configuration.showsCursor = false
+            return try await SCScreenshotManager.captureImage(
+                contentFilter: SCContentFilter(display: display, excludingWindows: promptWindows),
+                configuration: configuration)
         }
-        process.waitUntilExit()
-        guard process.terminationStatus == 0,
-              let data = try? Data(contentsOf: path),
-              let captured = NSBitmapImageRep(data: data) else {
-            throw ToolFailure("Screen capture failed. Check Screen Recording permission and that this process runs in a logged-in Mac desktop session.", .setup)
+        let representation = NSBitmapImageRep(cgImage: image)
+        guard let data = representation.representation(using: .jpeg, properties: [.compressionFactor: 0.8]) else {
+            throw ToolFailure("The screenshot could not be encoded.", .internalError)
         }
-        return (captured, data)
+        return (representation, data)
     }
 
     // Captures a display with ScreenCaptureKit, leaving out MacControl.app's curtain panels, at full resolution
@@ -7309,13 +7413,23 @@ private final class MacControlServer: MCPServer {
             let panels = content.windows.filter {
                 $0.owningApplication?.bundleIdentifier == curtainAppBundleID && $0.windowLayer == level
             }
+            let excluded = content.windows.filter {
+                ($0.owningApplication?.bundleIdentifier == curtainAppBundleID && $0.windowLayer == level)
+                    || OperationPromptWindowPolicy.excludesCaptureWindow(
+                        bundleIdentifier: $0.owningApplication?.bundleIdentifier)
+            }
             let configuration = SCStreamConfiguration()
             let mode = CGDisplayCopyDisplayMode(id)
-            configuration.width = fullResolution ? (mode?.pixelWidth ?? display.width) : display.width
-            configuration.height = fullResolution ? (mode?.pixelHeight ?? display.height) : display.height
+            let pixelWidth = mode?.pixelWidth ?? Int(CGDisplayPixelsWide(id))
+            let pixelHeight = mode?.pixelHeight ?? Int(CGDisplayPixelsHigh(id))
+            guard pixelWidth > 0, pixelHeight > 0 else {
+                throw ToolFailure("The display's native pixel dimensions are unavailable; no screenshot was captured.", .setup)
+            }
+            configuration.width = fullResolution ? pixelWidth : display.width
+            configuration.height = fullResolution ? pixelHeight : display.height
             configuration.showsCursor = false
             let image = try await SCScreenshotManager.captureImage(
-                contentFilter: SCContentFilter(display: display, excludingWindows: panels), configuration: configuration)
+                contentFilter: SCContentFilter(display: display, excludingWindows: excluded), configuration: configuration)
             return (image, panels.count)
         }
         let (image, panelCount) = result
@@ -14546,12 +14660,15 @@ private func requestScreenRecordingAccessWithScreenCaptureKit() async -> Bool {
     do {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard let display = content.displays.first else { return false }
+        let promptWindows = OperationPromptWindowPolicy.excludedWindows(from: content.windows) {
+            $0.owningApplication?.bundleIdentifier
+        }
         let configuration = SCStreamConfiguration()
         configuration.width = 1
         configuration.height = 1
         configuration.showsCursor = false
         let image = try await SCScreenshotManager.captureImage(
-            contentFilter: SCContentFilter(display: display, excludingWindows: []), configuration: configuration)
+            contentFilter: SCContentFilter(display: display, excludingWindows: promptWindows), configuration: configuration)
         return image.width > 0 && image.height > 0 && CGPreflightScreenCaptureAccess()
     } catch {
         return false
@@ -14624,6 +14741,7 @@ private enum Main {
                 source.setEventHandler {
                     stopRunningRecording()
                     WindowOcclusionKeepAlive.shared.releaseAll()
+                    server.retireOperationPromptForExit()
                     server.restoreParkedAgentWindowsOnSessionEnd()
                     signal(number, SIG_DFL)
                     raise(number)
@@ -14632,6 +14750,7 @@ private enum Main {
                 source.resume()
             }
             server.serve()
+            server.retireOperationPromptForExit()
             server.restoreParkedAgentWindowsOnSessionEnd()
             let pid = runningRecordingPID
             stopRunningRecording()

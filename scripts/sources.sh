@@ -5,6 +5,7 @@
 app_sandbox_sources="Sources/MacExec/ProcessRunner.swift
 Sources/MacControl/ScreenshotMarkup.swift
 Sources/Shared/CurtainState.swift
+Sources/Shared/OperationPrompt.swift
 Sources/Shared/LocalHIDActivityDetector.swift
 Sources/Shared/AppAccessPolicy.swift
 Sources/Shared/AgentDisplayPlacement.swift

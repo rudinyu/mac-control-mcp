@@ -201,6 +201,12 @@
 - **停止／安全條件：**不得以同一 MCP session 的順序測試宣稱工作階段隔離或並行驗收。提示意外取得焦點、跨視窗派送、receiver 計數不一致或前景／游標變更時立即停止；不將任何輸入送到真實 App。
 - **證據欄位：**implementation status/build、匿名 client/session enum、fixture/window 隔離結果、dispatch／receiver 順序與計數、跨 client token 拒絕、提示可見／焦點／capture 排除布林值、foreground/pointer changed、cleanup。
 
+### PROMPT-01：Helper 操作時可見提示
+
+- **狀態：NOT RUN（0.108.57/build 190）。**production resolver 從 AX ref PID／bundle 或 local screenshot-session surface PID 取得 target app localized name；本機 `OperationPromptTests` 合成 policy contract 確認顯示值只能是 resolver 回傳的名稱，且 ref／screenshot token／window title／文字／檔案路徑不會作為提示 fallback。owner-only atomic slot reservation 的 8-process test 已連續 5 次通過。實機驗收仍須在一般登入桌面使用兩個獨立合成 MCP client／Helper process，各自帶入含控制字元、空白及超長值的 `initialize.clientInfo.name`，對隔離 fixture app 呼叫背景與桌面操作。確認提示只顯示清理後的 client 名稱、fixture app 名稱及「背景／桌面」位置；缺失／清理後為空時顯示本地化 fallback；不顯示 UUID、window title、對話、輸入或檔案內容。
+- **非互動與 capture 檢查：**提示可見期間，確認 Helper 與 target app 均不被啟用、前景視窗及實體指標不變、提示不取得鍵盤焦點且點擊可穿透；對 full-display 與 display-crop 截圖確認 prompt window 明確由 ScreenCaptureKit filter 排除。不要用 `.sharingType = .none` 作為排除證據。
+- **生命週期與並行：**逐一確認正常回傳、fixture 取消、fixture 失敗、stdin 關閉與 SIGTERM 後提示及該 Helper 專屬 IPC record 清除；同時啟動時兩個 prompt 都可見且各自 retire 不刪除另一個 record。硬崩潰不會執行 cleanup；60 秒後 stale record 會在下次提示讀取時忽略並清除，沒有後續提示時檔案可能持續存在。這些步驟不傳送訊息、不操作 LINE／WeChat 或其他真實對話、不觸發 TCC／改權限；單一 prompt window UI 的實機驗收目前仍未執行。
+
 ### VIS-01：標記截圖、人工選點與一次性 token
 
 - **狀態：READY（限合成視窗）；本次結果：NOT RUN。**

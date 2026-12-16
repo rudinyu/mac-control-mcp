@@ -1433,7 +1433,7 @@ class MCPProtocolTests(unittest.TestCase):
             ("mac_wait", {"text": "Save", "state": "gone"}, "state must be"),
             ("mac_wait", {"text": "Save", "timeout_seconds": 31}, "timeout_seconds must be"),
             ("mac_wait", {"text": "Save", "timeout_seconds": 0.1}, "timeout_seconds must be"),
-            ("mac_wait", {"role": "button", "root": "zzzzzz.1"}, "Unknown or expired ref"),
+            ("mac_wait", {"role": "button", "root": "zzzzzz.1"}, "root must be a current ref from mac_ui_tree."),
             ("mac_ui_tree", {"root": "zzzzzz.1"}, "replaced long ago; nothing was read"),
             ("mac_ui_tree", {"root": ""}, "root must be a ref"),
         ]:

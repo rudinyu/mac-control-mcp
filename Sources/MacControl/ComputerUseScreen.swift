@@ -523,8 +523,9 @@ enum ComputerUseScreen {
                                           cancellation: cancellation) { () async throws -> CGImage in
                 guard let app = NSRunningApplication(processIdentifier: ownerPID),
                       !app.isTerminated, !app.isHidden,
+                      !OperationPromptWindowPolicy.excludesCaptureWindow(bundleIdentifier: app.bundleIdentifier),
                       let currentStart = processStartTime(ownerPID), sameStart(currentStart, targetStart) else {
-                    throw ToolFailure("The target app quit, relaunched, or became hidden before ScreenCaptureKit captured its window.", .staleScreenshot)
+                    throw ToolFailure("The target app is unavailable for a safe ScreenCaptureKit capture; no image was returned.", .staleScreenshot)
                 }
                 let content = try await SCShareableContent.excludingDesktopWindows(true,
                                                                                    onScreenWindowsOnly: false)
@@ -591,7 +592,10 @@ enum ComputerUseScreen {
             guard matches.count == 1, let scDisplay = matches.first else {
                 throw ToolFailure("ScreenCaptureKit no longer exposes the selected display.", .staleScreenshot)
             }
-            let filter = SCContentFilter(display: scDisplay, excludingWindows: [])
+            let promptWindows = OperationPromptWindowPolicy.excludedWindows(from: content.windows) {
+                $0.owningApplication?.bundleIdentifier
+            }
+            let filter = SCContentFilter(display: scDisplay, excludingWindows: promptWindows)
             let configuration = SCStreamConfiguration()
             configuration.width = width
             configuration.height = height
