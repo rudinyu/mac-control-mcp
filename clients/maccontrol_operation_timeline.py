@@ -34,6 +34,7 @@ MAX_FRAME_PIXELS = 4_000_000
 MAX_TIMELINE_FRAMES = 16
 MAX_MASK_RECTANGLES = 64
 MAX_FRAME_PNG_BYTES = 2 * 1_024 * 1_024
+MAX_MCP_IMAGE_BLOCK_BASE64_CHARS = ((MAX_FRAME_PNG_BYTES + 2) // 3) * 4
 MAX_TOTAL_FRAME_BYTES = 4 * 1_024 * 1_024
 _MAX_SOURCE_PNG_CHUNKS = 4_096
 _MASK_RGBA = b"\x00\x00\x00\xff"
@@ -389,6 +390,72 @@ class OperationTimeline:
             width=width,
             height=height,
             rgba_pixels=rgba_pixels,
+            mask_rectangles=mask_rectangles,
+        )
+
+    def attach_redacted_mcp_image_block(
+        self,
+        event_sequence: int,
+        *,
+        image_block: object,
+        mask_rectangles: tuple[tuple[int, int, int, int], ...],
+    ) -> TimelineFrame:
+        """Mask one caller-selected MCP-style PNG image block and retain only its redacted PNG.
+
+        ``image_block`` may be an SDK-style object exposing ``type``,
+        ``mimeType``, and ``data`` attributes, or a mapping containing exactly
+        those three keys. The type and MIME must be ``image`` and
+        ``image/png``. Base64 input is bounded and strictly validated before it
+        is delegated to :meth:`attach_redacted_png_frame`; no tool result is
+        searched and no block metadata or source bytes are retained.
+        """
+
+        fields = ("type", "mimeType", "data")
+        if isinstance(image_block, Mapping):
+            try:
+                if len(image_block) != len(fields) or frozenset(image_block) != frozenset(fields):
+                    raise ValueError("MCP image block mapping must contain exactly type, mimeType, and data")
+                block_type, mime_type, encoded_data = (
+                    image_block["type"],
+                    image_block["mimeType"],
+                    image_block["data"],
+                )
+            except KeyError as exc:
+                raise ValueError("MCP image block mapping is missing a required field") from exc
+        else:
+            try:
+                block_type, mime_type, encoded_data = (
+                    getattr(image_block, "type"),
+                    getattr(image_block, "mimeType"),
+                    getattr(image_block, "data"),
+                )
+            except AttributeError as exc:
+                raise TypeError("MCP image block must expose type, mimeType, and data") from exc
+
+        if block_type != "image":
+            raise ValueError("MCP image block type must be image")
+        if mime_type != "image/png":
+            raise ValueError("MCP image block MIME type must be image/png")
+        if type(encoded_data) is not str:
+            raise TypeError("MCP image block data must be a base64 string")
+        if not encoded_data or len(encoded_data) > MAX_MCP_IMAGE_BLOCK_BASE64_CHARS:
+            raise ValueError("MCP image block base64 data exceeds the supported size bounds")
+        try:
+            base64_data = encoded_data.encode("ascii")
+        except UnicodeEncodeError as exc:
+            raise ValueError("MCP image block data must use standard ASCII base64") from exc
+        try:
+            png_bytes = base64.b64decode(base64_data, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError("MCP image block data is not valid base64") from exc
+        if base64.b64encode(png_bytes) != base64_data:
+            raise ValueError("MCP image block data must use canonical padded base64")
+        if not 1 <= len(png_bytes) <= MAX_FRAME_PNG_BYTES:
+            raise ValueError("MCP image block PNG exceeds the supported byte bounds")
+
+        return self.attach_redacted_png_frame(
+            event_sequence,
+            png_bytes=png_bytes,
             mask_rectangles=mask_rectangles,
         )
 
