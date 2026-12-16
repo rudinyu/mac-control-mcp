@@ -566,7 +566,7 @@ class OperationTimelineTests(unittest.TestCase):
         self.assertEqual(restored.to_json(), legacy_export)
         self.assertEqual(next(restored.replay()).operation_path, "browser_dom")
 
-    def test_appending_to_v1_upgrades_to_v2_without_inventing_legacy_failure_kind(self) -> None:
+    def test_appending_to_v1_upgrades_to_v3_without_inventing_legacy_failure_kind(self) -> None:
         legacy_export = (
             '{"events":[{"action":"click","call_kind":"action",'
             '"duration_ms":2,"operation_path":"browser_dom","sequence":1,'
@@ -582,7 +582,7 @@ class OperationTimelineTests(unittest.TestCase):
         )
 
         payload = json.loads(restored.to_json())
-        self.assertEqual(payload["version"], 2)
+        self.assertEqual(payload["version"], 3)
         self.assertEqual(payload["legacy_v1_event_count"], 1)
         self.assertNotIn("failure_kind", payload["events"][0])
         self.assertEqual(payload["events"][1]["failure_kind"], "timeout")
@@ -592,6 +592,59 @@ class OperationTimelineTests(unittest.TestCase):
         invalid_legacy_marker["legacy_v1_event_count"] = 2
         with self.assertRaises(ValueError):
             OperationTimeline.from_json(json.dumps(invalid_legacy_marker))
+
+    def test_v2_import_is_strict_and_round_trips_in_the_original_schema(self) -> None:
+        v2_payload = {
+            "schema": SCHEMA,
+            "version": 2,
+            "events": [
+                {
+                    "sequence": 1,
+                    "operation_path": "browser_dom",
+                    "call_kind": "action",
+                    "step_kind": "action",
+                    "action": "click",
+                    "duration_ms": 2,
+                    "state": "transport_returned",
+                },
+            ],
+        }
+        v2_json = json.dumps(v2_payload, sort_keys=True, separators=(",", ":"))
+        self.assertEqual(OperationTimeline.from_json(v2_json).to_json(), v2_json)
+
+        v2_with_legacy_prefix = {
+            "schema": SCHEMA,
+            "version": 2,
+            "legacy_v1_event_count": 1,
+            "events": [
+                {
+                    "sequence": 1,
+                    "operation_path": "browser_dom",
+                    "call_kind": "action",
+                    "step_kind": "action",
+                    "action": "click",
+                    "duration_ms": 2,
+                    "state": "transport_raised",
+                },
+                {
+                    "sequence": 2,
+                    "operation_path": "browser_dom",
+                    "call_kind": "action",
+                    "step_kind": "action",
+                    "action": "fill_text",
+                    "duration_ms": 3,
+                    "state": "transport_raised",
+                    "failure_kind": "timeout",
+                },
+            ],
+        }
+        legacy_v2_json = json.dumps(v2_with_legacy_prefix, sort_keys=True, separators=(",", ":"))
+        self.assertEqual(OperationTimeline.from_json(legacy_v2_json).to_json(), legacy_v2_json)
+
+        invalid_v2 = json.loads(v2_json)
+        invalid_v2["events"][0]["result_classification"] = "tool_reported_error"
+        with self.assertRaises(ValueError):
+            OperationTimeline.from_json(json.dumps(invalid_v2))
 
     def test_visual_computer_use_events_have_fixed_path_and_action_enums(self) -> None:
         timeline = OperationTimeline()
@@ -820,6 +873,46 @@ class OperationTimelineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             OperationTimeline.from_json(json.dumps(invalid_input_kind))
 
+    def test_result_classification_schema_accepts_only_consistent_fixed_enums(self) -> None:
+        timeline = OperationTimeline()
+        event = timeline.record_native_mcp_call(
+            tool_name="mac_ax_action",
+            duration_ms=1,
+            state="transport_returned",
+            result_classification="tool_reported_error",
+            tool_reported_delivery="delivered_false",
+        )
+        self.assertEqual(event.result_classification, "tool_reported_error")
+        self.assertEqual(event.tool_reported_delivery, "delivered_false")
+        serialized = timeline.to_json()
+        self.assertEqual(OperationTimeline.from_json(serialized).to_json(), serialized)
+
+        invalid_fields = (
+            {"result_classification": "raw_error_message"},
+            {"result_classification": "tool_reported_delivery"},
+            {"result_classification": "no_delivery_evidence", "tool_reported_delivery": "delivered_false"},
+            {"tool_reported_delivery": "delivered_false"},
+            {"tool_reported_delivery": "true"},
+        )
+        for fields in invalid_fields:
+            invalid = json.loads(serialized)
+            invalid["events"][0].pop("result_classification", None)
+            invalid["events"][0].pop("tool_reported_delivery", None)
+            invalid["events"][0].update(fields)
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                OperationTimeline.from_json(json.dumps(invalid))
+
+        invalid_state = json.loads(serialized)
+        invalid_state["events"][0]["state"] = "transport_raised"
+        invalid_state["events"][0]["failure_kind"] = "transport_error"
+        with self.assertRaises(ValueError):
+            OperationTimeline.from_json(json.dumps(invalid_state))
+
+        false_legacy_prefix = json.loads(serialized)
+        false_legacy_prefix["legacy_v1_event_count"] = 1
+        with self.assertRaises(ValueError):
+            OperationTimeline.from_json(json.dumps(false_legacy_prefix))
+
     def test_native_transport_forwards_exact_allowlisted_calls_and_redacts_payloads(self) -> None:
         timeline = OperationTimeline()
         response = {
@@ -887,6 +980,94 @@ class OperationTimelineTests(unittest.TestCase):
         self.assertNotIn("delivered", exported)
         self.assertNotIn("verified", exported)
 
+    def test_sync_tool_result_classification_is_bounded_and_privacy_safe(self) -> None:
+        error_text = json.dumps({
+            "error": {
+                "code": "ERROR_CODE_SENTINEL",
+                "message": "ERROR_MESSAGE_SENTINEL",
+                "delivered": False,
+            },
+        })
+        duplicate_error_text = '{"error":{"delivered":true,"delivered":false}}'
+        oversized_error_text = json.dumps({
+            "error": {"message": "OVERSIZED_ERROR_TEXT_SENTINEL" * 300, "delivered": True},
+        })
+        responses = [
+            {
+                "isError": True,
+                "structuredContent": {"delivered": True},
+                "content": [{"type": "text", "text": error_text}],
+                "body": "ERROR_BODY_SENTINEL",
+                "image": "ERROR_IMAGE_SENTINEL",
+            },
+            {
+                "isError": False,
+                "structuredContent": {"delivered": True, "private": "STRUCTURED_PRIVATE_SENTINEL"},
+                "content": [{"type": "image", "data": "SUCCESS_IMAGE_SENTINEL"}],
+            },
+            {"isError": False, "structuredContent": {"delivered": "unknown"}},
+            {"isError": False, "body": "NO_DELIVERY_EVIDENCE_SENTINEL"},
+            {"isError": "true", "structuredContent": {"delivered": False}},
+            {"isError": True, "content": [{"type": "text", "text": duplicate_error_text}]},
+            {"isError": True, "content": [{"type": "text", "text": oversized_error_text}]},
+            {
+                "isError": True,
+                "content": [
+                    {"type": "text", "text": error_text},
+                    {"type": "text", "text": error_text},
+                ],
+            },
+        ]
+        timeline = OperationTimeline()
+        calls: list[tuple[object, object, object]] = []
+        index = 0
+
+        def transport(name: str, arguments: object, *, timeout: object) -> object:
+            nonlocal index
+            calls.append((name, arguments, timeout))
+            response = responses[index]
+            index += 1
+            return response
+
+        wrapped = NativeMCPTimelineTransport(transport, timeline)
+        args = {"app": "CLASSIFICATION_APP_SENTINEL", "text": "CLASSIFICATION_INPUT_SENTINEL"}
+        for response in responses:
+            actual = wrapped("mac_ax_action", args, timeout=7.5)
+            self.assertIs(actual, response)
+
+        events = tuple(timeline.replay())
+        self.assertEqual(len(calls), len(responses))
+        self.assertEqual(
+            [event.result_classification for event in events],
+            [
+                "tool_reported_error", "tool_reported_delivery", "tool_reported_delivery",
+                "no_delivery_evidence", "no_delivery_evidence", "tool_reported_error",
+                "tool_reported_error", "tool_reported_error",
+            ],
+        )
+        self.assertEqual(
+            [event.tool_reported_delivery for event in events],
+            ["delivered_false", "delivered_true", "delivered_unknown", None, None, None, None, None],
+        )
+        self.assertTrue(all(event.state == "transport_returned" for event in events))
+        self.assertTrue(all(event.failure_kind is None for event in events))
+        exported = timeline.to_json()
+        rendered = timeline.to_html()
+        for safe_value in (
+            "tool_reported_error", "tool_reported_delivery", "no_delivery_evidence",
+            "delivered_false", "delivered_true", "Tool-reported result", "Tool-reported delivery",
+        ):
+            self.assertIn(safe_value, exported if safe_value.startswith(("tool_", "no_", "delivered_")) else rendered)
+        for secret in (
+            "ERROR_CODE_SENTINEL", "ERROR_MESSAGE_SENTINEL", "ERROR_BODY_SENTINEL",
+            "ERROR_IMAGE_SENTINEL", "STRUCTURED_PRIVATE_SENTINEL", "SUCCESS_IMAGE_SENTINEL",
+            "NO_DELIVERY_EVIDENCE_SENTINEL", "OVERSIZED_ERROR_TEXT_SENTINEL",
+            "CLASSIFICATION_APP_SENTINEL", "CLASSIFICATION_INPUT_SENTINEL",
+        ):
+            self.assertNotIn(secret, exported)
+            self.assertNotIn(secret, rendered)
+        self.assertEqual(OperationTimeline.from_json(exported).to_json(), exported)
+
     def test_native_transport_passes_unknown_tools_without_recording(self) -> None:
         timeline = OperationTimeline()
         arguments = {"text": "UNKNOWN_TOOL_SECRET"}
@@ -948,7 +1129,9 @@ class OperationTimelineTests(unittest.TestCase):
                 self.assertIsNone(event.failure_kind)
                 self.assertEqual(set(event.as_dict()), {
                     "sequence", "operation_path", "call_kind", "step_kind", "action", "duration_ms", "state",
+                    "result_classification",
                 })
+                self.assertEqual(event.result_classification, "tool_reported_error")
                 exported = timeline.to_json()
                 self.assertEqual(OperationTimeline.from_json(exported).to_json(), exported)
                 for secret in (
@@ -1486,6 +1669,87 @@ class AsyncNativeMCPTimelineTransportTests(unittest.IsolatedAsyncioTestCase):
             "ASYNC_SCREENSHOT_ID_SENTINEL", "ASYNC_OCR_SENTINEL", "include_text_diff",
         ):
             self.assertNotIn(secret, exported)
+
+    async def test_async_tool_error_and_delivery_classification_stays_separate_from_transport(self) -> None:
+        error_response = {
+            "isError": True,
+            "structuredContent": {"delivered": True},
+            "content": [{
+                "type": "text",
+                "text": json.dumps({
+                    "error": {
+                        "code": "ASYNC_ERROR_CODE_SENTINEL",
+                        "message": "ASYNC_ERROR_MESSAGE_SENTINEL",
+                        "delivered": "unknown",
+                    },
+                }),
+            }],
+            "body": "ASYNC_ERROR_BODY_SENTINEL",
+        }
+        success_response = {
+            "isError": False,
+            "structuredContent": {"delivered": False, "private": "ASYNC_STRUCTURED_SECRET"},
+            "content": [{"type": "image", "data": "ASYNC_IMAGE_SECRET"}],
+        }
+        unknown_response = {"isError": False, "structuredContent": {"delivered": "unknown"}}
+        no_evidence_response = {"isError": False, "body": "ASYNC_NO_EVIDENCE_SECRET"}
+        responses = [error_response, success_response, unknown_response, no_evidence_response]
+        calls: list[tuple[object, object, object]] = []
+        timeline = OperationTimeline()
+        index = 0
+
+        async def transport(name: str, arguments: object, *, timeout: object) -> object:
+            nonlocal index
+            calls.append((name, arguments, timeout))
+            response = responses[index]
+            index += 1
+            return response
+
+        wrapped = AsyncNativeMCPTimelineTransport(transport, timeline)
+        first_args = {"action": "wait_region", "expected_text": "ASYNC_EXPECTED_TEXT_SECRET"}
+        second_args = {"text": "ASYNC_INPUT_SECRET"}
+        third_args = {"text": "ASYNC_INPUT_SECRET"}
+        fourth_args = {"text": "ASYNC_INPUT_SECRET"}
+        for name, arguments, response in (
+            ("mac_computer_use", first_args, error_response),
+            ("mac_ax_action", second_args, success_response),
+            ("mac_ax_action", third_args, unknown_response),
+            ("mac_ax_action", fourth_args, no_evidence_response),
+        ):
+            actual = await wrapped(name, arguments, timeout=8.25)
+            self.assertIs(actual, response)
+
+        self.assertEqual(len(calls), 4)
+        for actual, expected in zip(calls, (
+            ("mac_computer_use", first_args, 8.25),
+            ("mac_ax_action", second_args, 8.25),
+            ("mac_ax_action", third_args, 8.25),
+            ("mac_ax_action", fourth_args, 8.25),
+        )):
+            self.assertEqual(actual[0], expected[0])
+            self.assertIs(actual[1], expected[1])
+            self.assertEqual(actual[2], expected[2])
+
+        events = tuple(timeline.replay())
+        self.assertEqual([event.result_classification for event in events], [
+            "tool_reported_error", "tool_reported_delivery", "tool_reported_delivery", "no_delivery_evidence",
+        ])
+        self.assertEqual([event.tool_reported_delivery for event in events], [
+            "delivered_unknown", "delivered_false", "delivered_unknown", None,
+        ])
+        self.assertEqual([event.operation_path for event in events], [
+            "computer_use_visual", "native_mcp", "native_mcp", "native_mcp",
+        ])
+        self.assertTrue(all(event.state == "transport_returned" for event in events))
+        self.assertTrue(all(event.failure_kind is None for event in events))
+        exported = timeline.to_json()
+        for secret in (
+            "ASYNC_ERROR_CODE_SENTINEL", "ASYNC_ERROR_MESSAGE_SENTINEL", "ASYNC_ERROR_BODY_SENTINEL",
+            "ASYNC_STRUCTURED_SECRET", "ASYNC_IMAGE_SECRET", "ASYNC_NO_EVIDENCE_SECRET",
+            "ASYNC_EXPECTED_TEXT_SECRET", "ASYNC_INPUT_SECRET",
+        ):
+            self.assertNotIn(secret, exported)
+        self.assertEqual(OperationTimeline.from_json(exported).to_json(), exported)
 
     async def test_direct_computer_use_unknown_or_malformed_action_is_awaited_unrecorded(self) -> None:
         invalid_arguments = (

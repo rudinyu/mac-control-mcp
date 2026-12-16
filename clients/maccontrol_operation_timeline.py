@@ -1,9 +1,9 @@
 """Privacy-safe, in-memory events for offline browser, computer-use, and MCP review.
 
 This module intentionally has no browser, transport, input, filesystem, or network
-dependency. Events describe only fixed operation/action enums, duration, whether the
-injected local transport returned or raised, and a fixed failure category when raised;
-they do not claim delivery or verification.
+dependency. Events describe fixed operation/action enums, duration, transport state,
+and narrowly allowlisted tool-reported result metadata; they do not claim actual effect
+or verification.
 """
 
 from __future__ import annotations
@@ -18,8 +18,9 @@ from typing import Any
 
 SCHEMA = "maccontrol.operation-timeline"
 LEGACY_SCHEMA_VERSION = 1
-SCHEMA_VERSION = 2
-_SUPPORTED_SCHEMA_VERSIONS = frozenset({LEGACY_SCHEMA_VERSION, SCHEMA_VERSION})
+PREVIOUS_SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+_SUPPORTED_SCHEMA_VERSIONS = frozenset({LEGACY_SCHEMA_VERSION, PREVIOUS_SCHEMA_VERSION, SCHEMA_VERSION})
 MAX_EVENTS = 256
 MAX_JSON_BYTES = 65_536
 MAX_HTML_BYTES = 262_144
@@ -58,8 +59,23 @@ NATIVE_MCP_OPERATION_KINDS = MappingProxyType({
 NATIVE_MCP_OPERATIONS = frozenset(NATIVE_MCP_OPERATION_KINDS)
 _STATES = frozenset({"transport_returned", "transport_raised"})
 _FAILURE_KINDS = frozenset({"timeout", "transport_error", "interrupted"})
+_RESULT_CLASSIFICATIONS = frozenset({
+    "tool_reported_error", "tool_reported_delivery", "no_delivery_evidence",
+})
+_TOOL_REPORTED_DELIVERIES = frozenset({"delivered_true", "delivered_false", "delivered_unknown"})
+_RESULT_CLASSIFICATION_LABELS = MappingProxyType({
+    "tool_reported_error": "Tool-reported error",
+    "tool_reported_delivery": "Tool-reported delivery status",
+    "no_delivery_evidence": "No delivery evidence",
+})
+_TOOL_REPORTED_DELIVERY_LABELS = MappingProxyType({
+    "delivered_true": "delivered=true",
+    "delivered_false": "delivered=false",
+    "delivered_unknown": "delivered=unknown",
+})
 _BASE_FIELDS = frozenset({"sequence", "operation_path", "call_kind", "step_kind", "duration_ms", "state"})
 _OPTIONAL_FIELDS = frozenset({"action", "failure_kind"})
+_V3_OPTIONAL_FIELDS = _OPTIONAL_FIELDS | frozenset({"result_classification", "tool_reported_delivery"})
 _ENVELOPE_FIELDS = frozenset({"schema", "version", "events"})
 _LEGACY_V1_EVENT_COUNT_FIELD = "legacy_v1_event_count"
 _HTML_PREFIX = """<!doctype html>
@@ -92,7 +108,7 @@ h1 { margin-top: 0; }
 <body>
 <main>
 <h1>Operation timeline</h1>
-<p class="notice">Metadata only. Transport status does not establish delivery or verification.</p>
+<p class="notice">Metadata only. Tool-reported status does not establish actual delivery or verification.</p>
 """
 _HTML_SUFFIX = """</main>
 </body>
@@ -112,6 +128,8 @@ class TimelineEvent:
     action: str | None = None
     operation_path: str = _BROWSER_OPERATION_PATH
     failure_kind: str | None = None
+    result_classification: str | None = None
+    tool_reported_delivery: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         """Return a fresh allowlisted representation suitable for offline display."""
@@ -128,6 +146,10 @@ class TimelineEvent:
             result["action"] = self.action
         if self.failure_kind is not None:
             result["failure_kind"] = self.failure_kind
+        if self.result_classification is not None:
+            result["result_classification"] = self.result_classification
+        if self.tool_reported_delivery is not None:
+            result["tool_reported_delivery"] = self.tool_reported_delivery
         return result
 
 
@@ -179,6 +201,8 @@ class OperationTimeline:
         duration_ms: int,
         state: str,
         failure_kind: str | None = None,
+        result_classification: str | None = None,
+        tool_reported_delivery: str | None = None,
     ) -> TimelineEvent:
         """Append one fixed-enum visual computer-use transport outcome."""
 
@@ -194,6 +218,8 @@ class OperationTimeline:
             action=action,
             failure_kind=failure_kind,
             require_failure_kind=True,
+            result_classification=result_classification,
+            tool_reported_delivery=tool_reported_delivery,
         )
         self._append_event(event)
         return event
@@ -205,6 +231,8 @@ class OperationTimeline:
         duration_ms: int,
         state: str,
         failure_kind: str | None = None,
+        result_classification: str | None = None,
+        tool_reported_delivery: str | None = None,
     ) -> TimelineEvent:
         """Append one fixed-enum direct native MCP transport outcome."""
 
@@ -223,6 +251,8 @@ class OperationTimeline:
             action=tool_name,
             failure_kind=failure_kind,
             require_failure_kind=True,
+            result_classification=result_classification,
+            tool_reported_delivery=tool_reported_delivery,
         )
         self._append_event(event)
         return event
@@ -252,7 +282,7 @@ class OperationTimeline:
             "version": self._version,
             "events": [event.as_dict() for event in self._events],
         }
-        if self._version == SCHEMA_VERSION and self._legacy_v1_event_count:
+        if self._version in {PREVIOUS_SCHEMA_VERSION, SCHEMA_VERSION} and self._legacy_v1_event_count:
             payload[_LEGACY_V1_EVENT_COUNT_FIELD] = self._legacy_v1_event_count
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
         if len(encoded.encode("utf-8")) > MAX_JSON_BYTES:
@@ -313,6 +343,16 @@ class OperationTimeline:
                 if validated.failure_kind is not None:
                     failure_kind = _escape_html_text(validated.failure_kind)
                     append(f'    <div><dt>Failure kind</dt><dd>{failure_kind}</dd></div>\n')
+                if validated.result_classification is not None:
+                    classification = _escape_html_text(
+                        _RESULT_CLASSIFICATION_LABELS[validated.result_classification]
+                    )
+                    append(f'    <div><dt>Tool-reported result</dt><dd>{classification}</dd></div>\n')
+                if validated.tool_reported_delivery is not None:
+                    delivery = _escape_html_text(
+                        _TOOL_REPORTED_DELIVERY_LABELS[validated.tool_reported_delivery]
+                    )
+                    append(f'    <div><dt>Tool-reported delivery</dt><dd>{delivery}</dd></div>\n')
                 append('  </dl>\n')
                 append('</li>\n')
             append('</ol>\n')
@@ -353,7 +393,7 @@ class OperationTimeline:
             raise ValueError("operation timeline JSON has an unsupported envelope")
         schema_version = payload.get("version")
         allowed_envelopes = {_ENVELOPE_FIELDS}
-        if type(schema_version) is int and schema_version == SCHEMA_VERSION:
+        if type(schema_version) is int and schema_version in {PREVIOUS_SCHEMA_VERSION, SCHEMA_VERSION}:
             allowed_envelopes.add(_ENVELOPE_FIELDS | {_LEGACY_V1_EVENT_COUNT_FIELD})
         if frozenset(payload) not in allowed_envelopes:
             raise ValueError("operation timeline JSON has an unsupported envelope")
@@ -396,6 +436,8 @@ def _make_event(
     action: str | None,
     failure_kind: str | None,
     require_failure_kind: bool = False,
+    result_classification: str | None = None,
+    tool_reported_delivery: str | None = None,
 ) -> TimelineEvent:
     if type(sequence) is not int or not 1 <= sequence <= MAX_EVENTS:
         raise ValueError("sequence is outside the supported range")
@@ -420,6 +462,22 @@ def _make_event(
             raise ValueError("failure_kind is only valid for raised transports")
     elif require_failure_kind and state == "transport_raised":
         raise ValueError("raised transports require a fixed failure_kind")
+    if result_classification is not None:
+        if type(result_classification) is not str or result_classification not in _RESULT_CLASSIFICATIONS:
+            raise ValueError("result_classification is unsupported")
+        if operation_path not in {_COMPUTER_OPERATION_PATH, _NATIVE_MCP_OPERATION_PATH}:
+            raise ValueError("tool result classification is unsupported for this operation path")
+        if state != "transport_returned":
+            raise ValueError("tool result classification is only valid for returned transports")
+    if tool_reported_delivery is not None:
+        if type(tool_reported_delivery) is not str or tool_reported_delivery not in _TOOL_REPORTED_DELIVERIES:
+            raise ValueError("tool_reported_delivery is unsupported")
+        if result_classification not in {"tool_reported_error", "tool_reported_delivery"}:
+            raise ValueError("tool_reported_delivery requires tool-reported result evidence")
+    if result_classification == "tool_reported_delivery" and tool_reported_delivery is None:
+        raise ValueError("tool-reported delivery classification requires a delivery value")
+    if result_classification == "no_delivery_evidence" and tool_reported_delivery is not None:
+        raise ValueError("delivery evidence conflicts with the no-evidence classification")
     if operation_path == _BROWSER_OPERATION_PATH:
         if call_kind == "action" and step_kind not in {"action", "navigate"}:
             raise ValueError("action calls must belong to action steps")
@@ -447,6 +505,8 @@ def _make_event(
         action=action,
         operation_path=operation_path,
         failure_kind=failure_kind,
+        result_classification=result_classification,
+        tool_reported_delivery=tool_reported_delivery,
     )
 
 
@@ -460,7 +520,12 @@ def _event_from_mapping(
     if not isinstance(raw_event, Mapping):
         raise ValueError("timeline event must be an object")
     keys = set(raw_event)
-    optional_fields = _OPTIONAL_FIELDS if schema_version == SCHEMA_VERSION else frozenset({"action"})
+    if schema_version == SCHEMA_VERSION:
+        optional_fields = _V3_OPTIONAL_FIELDS
+    elif schema_version == PREVIOUS_SCHEMA_VERSION:
+        optional_fields = _OPTIONAL_FIELDS
+    else:
+        optional_fields = frozenset({"action"})
     if not _BASE_FIELDS <= keys or keys - (_BASE_FIELDS | optional_fields):
         raise ValueError("timeline event has an unsupported shape")
     for key in ("sequence", "duration_ms"):
@@ -475,8 +540,13 @@ def _event_from_mapping(
         raise ValueError("timeline action must be a string enum")
     if "failure_kind" in raw_event and type(raw_event["failure_kind"]) is not str:
         raise ValueError("timeline failure_kind must be a string enum")
-    if allow_legacy_unclassified and "failure_kind" in raw_event:
-        raise ValueError("legacy v1 events cannot contain failure_kind")
+    for key in ("result_classification", "tool_reported_delivery"):
+        if key in raw_event and type(raw_event[key]) is not str:
+            raise ValueError(f"timeline {key} must be a string enum")
+    if allow_legacy_unclassified and (
+        {"failure_kind", "result_classification", "tool_reported_delivery"} & keys
+    ):
+        raise ValueError("legacy v1 events cannot contain fields added by newer schemas")
     return _make_event(
         sequence=raw_event["sequence"],
         operation_path=raw_event["operation_path"],
@@ -486,7 +556,9 @@ def _event_from_mapping(
         state=raw_event["state"],
         action=raw_event.get("action"),
         failure_kind=raw_event.get("failure_kind"),
-        require_failure_kind=(schema_version == SCHEMA_VERSION and not allow_legacy_unclassified),
+        require_failure_kind=(schema_version >= PREVIOUS_SCHEMA_VERSION and not allow_legacy_unclassified),
+        result_classification=raw_event.get("result_classification"),
+        tool_reported_delivery=raw_event.get("tool_reported_delivery"),
     )
 
 
