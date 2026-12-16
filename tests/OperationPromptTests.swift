@@ -1,0 +1,272 @@
+import Darwin
+import Foundation
+
+@main
+private struct OperationPromptTests {
+    static func main() throws {
+        if CommandLine.arguments.count == 6, CommandLine.arguments[1] == "--reserve-prompt" {
+            try runReservationChild(arguments: CommandLine.arguments)
+            return
+        }
+        testClientNameSanitizationAndFallback()
+        testPresentationContextAndCapturePolicy()
+        try testConcurrentProcessReservationAndRetirement()
+        try testFailedPresentationRetiresReservation()
+        try testExpiredRecordsAndSymlinkRejection()
+        print("OperationPromptTests: all checks passed")
+    }
+
+    private static func testClientNameSanitizationAndFallback() {
+        let cleaned = OperationPromptPresentationPolicy.sanitizedName(
+            "  Codex\n\u{0000} desktop\t ", fallback: "Unknown")
+        check(cleaned == "Codex desktop", "control characters are stripped before display")
+        check(OperationPromptPresentationPolicy.sanitizedName(" \n\t", fallback: "Fallback") == "Fallback",
+              "empty names use a localized fallback")
+        let longName = String(repeating: "A", count: 100)
+        check(OperationPromptPresentationPolicy.sanitizedName(longName, fallback: "Fallback").count == 64,
+              "display name length is capped")
+        check(OperationPromptPresentationPolicy.clientName(
+            initializeParams: ["clientInfo": ["name": "Agent\u{0007} One"]], fallback: "Fallback") == "Agent One",
+              "initialize clientInfo.name is treated as untrusted display text")
+    }
+
+    private static func testPresentationContextAndCapturePolicy() {
+        let background = OperationPromptPresentationPolicy.context(
+            toolName: "mac_mouse", arguments: ["app": "Safari", "background": true],
+            clientName: "Codex", targetApp: "Safari")
+        check(background == OperationPromptContext(clientName: "Codex", targetApp: "Safari", location: .background),
+              "background prompt shows only client, target app, and coarse location")
+        let defaultComputerUse = OperationPromptPresentationPolicy.context(
+            toolName: "mac_computer_use", arguments: ["app": "Safari"], clientName: "Codex",
+            targetApp: "Safari")
+        check(defaultComputerUse?.location == .background,
+              "computer-use prompt matches its default background mode")
+        let defaultLaunch = OperationPromptPresentationPolicy.context(
+            toolName: "mac_launch_app", arguments: ["bundle_id": "com.example.Fixture"],
+            clientName: "Codex", targetApp: "Fixture App")
+        check(defaultLaunch?.location == .background,
+              "app launch prompt matches its default background launch")
+        let foregroundLaunch = OperationPromptPresentationPolicy.context(
+            toolName: "mac_launch_app", arguments: ["bundle_id": "com.example.Fixture", "background": false],
+            clientName: "Codex", targetApp: "Fixture App")
+        check(foregroundLaunch?.location == .desktop,
+              "explicit foreground launch overrides its background default")
+        let namedAXAction = OperationPromptPresentationPolicy.context(
+            toolName: "mac_ax_action", arguments: ["app": "Fixture App", "action": "press"],
+            clientName: "Codex", targetApp: "Fixture App")
+        check(namedAXAction?.location == .background,
+              "app-named AX actions default to the background route")
+        let unnamedAXAction = OperationPromptPresentationPolicy.context(
+            toolName: "mac_ax_action", arguments: ["action": "press"],
+            clientName: "Codex", targetApp: "Fixture App")
+        check(unnamedAXAction?.location == .desktop,
+              "AX action without app defaults to foreground")
+        for action in ["focus", "raise"] {
+            let deliberateAXAction = OperationPromptPresentationPolicy.context(
+                toolName: "mac_ax_action", arguments: ["app": "Fixture App", "action": action],
+                clientName: "Codex", targetApp: "Fixture App")
+            check(deliberateAXAction?.location == .desktop,
+                  "AX \(action) prompt matches its deliberate foreground default")
+        }
+        let desktop = OperationPromptPresentationPolicy.context(
+            toolName: "mac_screenshot", arguments: ["window": "secret window title"],
+            clientName: "Claude", desktopName: "Desktop")
+        check(desktop == OperationPromptContext(clientName: "Claude", targetApp: "Desktop", location: .desktop),
+              "window title and content are not copied into the prompt")
+        check(OperationPromptPresentationPolicy.context(toolName: "mac_status", arguments: [:], clientName: "Codex") == nil,
+              "status polling does not show an operation prompt")
+        let referenceTarget = OperationPromptPresentationPolicy.resolvedTargetApp(
+            arguments: ["ref": "k3f9q2.12", "window_title": "Private title",
+                        "text": "Private chat", "file_path": "/private/secret.txt"],
+            resolveExplicitTarget: { _ in nil },
+            resolveReference: { $0 == "k3f9q2.12" ? "Fixture Browser" : nil },
+            resolveScreenshot: { _ in nil })
+        check(referenceTarget == "Fixture Browser",
+              "AX reference attribution uses only its trusted resolved process name")
+        let screenshotTarget = OperationPromptPresentationPolicy.resolvedTargetApp(
+            arguments: ["screenshot_id": "opaque-local-token", "window": "Private window title",
+                        "text": "Private chat", "file_path": "/private/secret.txt"],
+            resolveExplicitTarget: { _ in nil },
+            resolveReference: { _ in nil },
+            resolveScreenshot: { $0 == "opaque-local-token" ? "Fixture Editor" : nil })
+        check(screenshotTarget == "Fixture Editor",
+              "screenshot attribution uses the local session's trusted process name")
+        let unresolvedTarget = OperationPromptPresentationPolicy.resolvedTargetApp(
+            arguments: ["screenshot_id": "opaque-local-token", "window_title": "Private title",
+                        "text": "Private chat", "file_path": "/private/secret.txt"],
+            resolveExplicitTarget: { _ in nil },
+            resolveReference: { _ in nil },
+            resolveScreenshot: { _ in nil })
+        check(unresolvedTarget == nil
+              && OperationPromptPresentationPolicy.context(
+                toolName: "mac_mouse", arguments: ["screenshot_id": "opaque-local-token",
+                                                    "window_title": "Private title"],
+                clientName: "Codex", targetApp: unresolvedTarget)?.targetApp == "Desktop",
+              "unresolved refs, tokens, titles, text, and file paths fall back to Desktop")
+        check(OperationPromptWindowPolicy.ignoresMouseEvents
+              && !OperationPromptWindowPolicy.canBecomeKey
+              && !OperationPromptWindowPolicy.canBecomeMain
+              && OperationPromptWindowPolicy.usesNonactivatingPanelStyle,
+              "prompt windows pass clicks through and cannot take keyboard focus")
+        let windows = [SyntheticWindow(id: 1, bundleIdentifier: OperationPromptWindowPolicy.helperBundleIdentifier),
+                       SyntheticWindow(id: 2, bundleIdentifier: "com.apple.Safari"),
+                       SyntheticWindow(id: 3, bundleIdentifier: OperationPromptWindowPolicy.helperBundleIdentifier)]
+        let excluded = OperationPromptWindowPolicy.excludedWindows(from: windows, bundleIdentifier: \.bundleIdentifier)
+        check(excluded.map(\.id) == [1, 3]
+              && OperationPromptWindowPolicy.excludesCaptureWindow(
+                bundleIdentifier: OperationPromptWindowPolicy.helperBundleIdentifier)
+              && !OperationPromptWindowPolicy.excludesCaptureWindow(bundleIdentifier: "com.apple.Safari"),
+              "display-capture policy filters only Helper windows")
+    }
+
+    private static func testConcurrentProcessReservationAndRetirement() throws {
+        let root = try temporaryDirectory()
+        let release = root.appendingPathComponent("release-children")
+        let count = 8
+        var children: [Process] = []
+        var childStderr: [Pipe] = []
+        defer {
+            try? Data().write(to: release)
+            for child in children where child.isRunning { child.terminate() }
+            for child in children where child.isRunning { child.waitUntilExit() }
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        for index in 0..<count {
+            let child = Process()
+            child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
+            child.arguments = ["--reserve-prompt", root.path, release.path,
+                               root.appendingPathComponent("slot-\(index)").path, UUID().uuidString]
+            child.standardOutput = FileHandle.nullDevice
+            let stderr = Pipe()
+            child.standardError = stderr
+            try child.run()
+            children.append(child)
+            childStderr.append(stderr)
+        }
+
+        let slotFiles = (0..<count).map { root.appendingPathComponent("slot-\($0)") }
+        let deadline = Date().addingTimeInterval(30)
+        while Date() < deadline && !slotFiles.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) {
+            if children.contains(where: { !$0.isRunning }) { break }
+            usleep(10_000)
+        }
+        guard slotFiles.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) else {
+            try? Data().write(to: release)
+            for child in children { child.waitUntilExit() }
+            check(false, "concurrent Helper reservation failed: \(childFailureDetails(children, stderr: childStderr))")
+            return
+        }
+        let slots = try slotFiles.map { try Int(String(contentsOf: $0, encoding: .utf8)) }
+        check(Set(slots) == Set(0..<count), "atomic IPC reservation assigns distinct visible prompt slots")
+        let active = try OperationPromptIPCStore.activeRecords(at: root)
+        check(active.count == count && Set(active.map(\.slot)) == Set(0..<count)
+              && active.allSatisfy { $0.windowID != nil },
+              "each process owns a distinct registered prompt window")
+
+        try Data().write(to: release)
+        for child in children { child.waitUntilExit() }
+        check(children.allSatisfy { $0.terminationStatus == 0 },
+              "each Helper retires its own IPC record on completion: \(childFailureDetails(children, stderr: childStderr))")
+        let cleared = try OperationPromptIPCStore.activeRecords(at: root)
+        check(cleared.isEmpty,
+              "all concurrent registrations clear after their Helpers return")
+    }
+
+    private static func testExpiredRecordsAndSymlinkRejection() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let expiredID = UUID()
+        _ = try OperationPromptIPCStore.reserve(instanceID: expiredID, processID: getpid(),
+                                                context: OperationPromptContext(clientName: "Old", targetApp: "App",
+                                                                                location: .desktop),
+                                                at: root, now: 10)
+        try OperationPromptIPCStore.setWindowID(500, for: expiredID, at: root, now: 10)
+        let active = try OperationPromptIPCStore.activeRecords(at: root, now: 100)
+        check(active.isEmpty,
+              "stale records expire after Helper termination")
+
+        guard let runtime = try CurtainIPCStore.directoryURL(baseDirectory: root, create: false) else {
+            fatalError("test runtime directory was not created")
+        }
+        let prompts = runtime.appendingPathComponent("operation-prompts", isDirectory: true)
+        let maliciousID = UUID()
+        let link = prompts.appendingPathComponent("prompt-\(maliciousID.uuidString.lowercased()).json")
+        let linkResult = "/dev/null".withCString { source in
+            link.path.withCString { destination in symlink(source, destination) }
+        }
+        guard linkResult == 0 else { throw CurtainPrivateFile.error(errno, path: link.path) }
+        do {
+            _ = try OperationPromptIPCStore.activeRecords(at: root, now: 101)
+            fatalError("symlinked operation prompt records must be rejected")
+        } catch let error as NSError {
+            check(error.domain == NSPOSIXErrorDomain, "symlink rejection uses the private-file error path")
+        }
+    }
+
+    private static func testFailedPresentationRetiresReservation() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let id = UUID()
+        _ = try OperationPromptIPCStore.reserve(
+            instanceID: id, processID: getpid(),
+            context: OperationPromptContext(clientName: "Synthetic client", targetApp: "Fixture App",
+                                            location: .desktop), at: root)
+        do {
+            try OperationPromptIPCStore.setWindowID(0, for: id, at: root)
+            fatalError("invalid window registration should fail presentation setup")
+        } catch {
+            try OperationPromptIPCStore.retire(id, at: root)
+        }
+        let active = try OperationPromptIPCStore.activeRecords(at: root)
+        check(active.isEmpty,
+              "presentation failure cleanup retires its prior slot reservation")
+    }
+
+    private static func temporaryDirectory() throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("operation-prompt-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        try CurtainPrivateFile.verifyDirectory(url, permissions: 0o700)
+        return url
+    }
+
+    private static func runReservationChild(arguments: [String]) throws {
+        let root = URL(fileURLWithPath: arguments[2], isDirectory: true)
+        let release = URL(fileURLWithPath: arguments[3])
+        let result = URL(fileURLWithPath: arguments[4])
+        guard let id = UUID(uuidString: arguments[5]) else {
+            throw CurtainPrivateFile.error(EINVAL, path: "synthetic prompt ID")
+        }
+        let reservation = try OperationPromptIPCStore.reserve(
+            instanceID: id, processID: getpid(),
+            context: OperationPromptContext(clientName: "Synthetic client", targetApp: "Fixture App",
+                                            location: .background), at: root)
+        try OperationPromptIPCStore.setWindowID(UInt32(100 + reservation.slot), for: id, at: root)
+        try String(reservation.slot).write(to: result, atomically: true, encoding: .utf8)
+        let deadline = Date().addingTimeInterval(30)
+        while !FileManager.default.fileExists(atPath: release.path), Date() < deadline { usleep(10_000) }
+        guard FileManager.default.fileExists(atPath: release.path) else {
+            throw CurtainPrivateFile.error(ETIMEDOUT, path: "synthetic prompt release barrier")
+        }
+        try OperationPromptIPCStore.retire(id, at: root)
+    }
+
+    private static func childFailureDetails(_ children: [Process], stderr: [Pipe]) -> String {
+        children.enumerated().map { index, child in
+            let output = stderr[index].fileHandleForReading.readDataToEndOfFile()
+            let message = String(data: output, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return "child[\(index)] status=\(child.terminationStatus) stderr=\(message)"
+        }.joined(separator: "; ")
+    }
+
+    private struct SyntheticWindow {
+        let id: Int
+        let bundleIdentifier: String?
+    }
+
+    private static func check(_ condition: @autoclosure () -> Bool, _ message: String) {
+        if !condition() { fatalError("OperationPromptTests: \(message)") }
+    }
+}

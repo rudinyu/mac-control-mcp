@@ -18,6 +18,10 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   -o "$project_dir/.build/session-lock-tests"
 swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/Shared/CurtainState.swift" "$project_dir/Sources/Shared/AgentDisplayPlacement.swift" \
+  "$project_dir/Sources/Shared/OperationPrompt.swift" "$project_dir/tests/OperationPromptTests.swift" \
+  -o "$project_dir/.build/operation-prompt-tests"
+swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/Sources/Shared/CurtainState.swift" "$project_dir/Sources/Shared/AgentDisplayPlacement.swift" \
   "$project_dir/tests/CurtainStateTests.swift" \
   -o "$project_dir/.build/curtain-state-tests"
 swiftc -module-cache-path "$cache" -parse-as-library \
@@ -229,6 +233,7 @@ swiftc -module-cache-path "$cache" -parse-as-library \
 "$project_dir/.build/text-selection-tests"
 "$project_dir/.build/terminal-text-tests"
 "$project_dir/.build/session-lock-tests"
+"$project_dir/.build/operation-prompt-tests"
 "$project_dir/.build/curtain-state-tests"
 "$project_dir/.build/app-access-policy-tests"
 "$project_dir/.build/app-access-policy-enforcement-tests"

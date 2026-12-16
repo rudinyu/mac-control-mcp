@@ -15,6 +15,7 @@ swiftc -parse-as-library -module-cache-path "$project_dir/.build/module-cache" -
   "$project_dir/Sources/MacExec/ProcessRunner.swift" \
   "$project_dir/Sources/Shared/Cancellation.swift" \
   "$project_dir/Sources/Shared/CurtainState.swift" \
+  "$project_dir/Sources/Shared/OperationPrompt.swift" \
   "$project_dir/Sources/Shared/LocalHIDActivityDetector.swift" \
   "$project_dir/Sources/Shared/AppAccessPolicy.swift" \
   "$project_dir/Sources/Shared/AgentDisplayPlacement.swift" \
@@ -22,6 +23,7 @@ swiftc -parse-as-library -module-cache-path "$project_dir/.build/module-cache" -
   "$project_dir/Sources/MacControl/Failure.swift" \
   "$project_dir/Sources/MacControl/ScreenshotMarkup.swift" \
   "$project_dir/Sources/MacControl/SharedLock.swift" \
+  "$project_dir/Sources/MacControl/OperationPromptPresenter.swift" \
   "$project_dir/Sources/MacExec/ContainerRuntime.swift" \
   "$project_dir/Sources/MacExec/PathGuard.swift"
 python3 "$project_dir/tests/check_localization.py" "$out" "$project_dir"/App/Localization/*.json

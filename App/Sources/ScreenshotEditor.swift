@@ -460,11 +460,14 @@ final class ScreenshotEditorModel: NSObject, ObservableObject, NSWindowDelegate 
             }
             let ownWindows = content.windows.filter {
                 $0.owningApplication?.bundleIdentifier == Bundle.main.bundleIdentifier
+                    || OperationPromptWindowPolicy.excludesCaptureWindow(
+                        bundleIdentifier: $0.owningApplication?.bundleIdentifier)
             }
             let configuration = SCStreamConfiguration()
             let mode = CGDisplayCopyDisplayMode(display.displayID)
-            configuration.width = mode?.pixelWidth ?? display.width
-            configuration.height = mode?.pixelHeight ?? display.height
+            configuration.width = mode?.pixelWidth ?? Int(CGDisplayPixelsWide(display.displayID))
+            configuration.height = mode?.pixelHeight ?? Int(CGDisplayPixelsHigh(display.displayID))
+            guard configuration.width > 0, configuration.height > 0 else { throw ScreenshotEditorError.noDisplay }
             configuration.showsCursor = false
             return try await SCScreenshotManager.captureImage(
                 contentFilter: SCContentFilter(display: display, excludingWindows: ownWindows),
