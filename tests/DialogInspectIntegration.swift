@@ -470,11 +470,26 @@ private struct DialogInspectIntegration {
             ])
             let wantedSurface = expectedStatus == "found" ? "sheet" : "none"
             let wantedOwner = expectedStatus == "found"
-            guard Set(summary.keys) == Set(["status", "surface_kind", "owner_match"]),
+            let expectedKeys: Set<String> = expectedStatus == "found"
+                ? ["status", "surface_kind", "owner_match", "fallback", "guidance"]
+                : ["status", "surface_kind", "owner_match"]
+            guard Set(summary.keys) == expectedKeys,
                   summary["status"] as? String == expectedStatus,
                   summary["surface_kind"] as? String == wantedSurface,
                   summary["owner_match"] as? Bool == wantedOwner else {
                 throw FixtureFailure("mac_dialog_inspect returned an unexpected bounded summary for the synthetic \(withSheet ? "sheet" : "no-sheet") case.")
+            }
+            if expectedStatus == "found" {
+                let guidance = "For a found owner-bound direct sheet only, call mac_computer_use with the same app, action=screenshot, and background:false. Inspect the returned image only for visual positioning, then use its fresh screenshot_id for one visible desktop action with the same app and background:false, using coordinates from that image when the action requires them. Inspect every returned image before the next action and use only its fresh screenshot_id; never reuse an AX ref or screenshot ID. This requires foreground interaction. Do not read sheet contents or perform file operations. Owner verification proves association only, not panel kind or action effect."
+                guard summary["fallback"] as? String == "computer_use_visual",
+                      summary["guidance"] as? String == guidance,
+                      !guidance.contains(fixture.title), !guidance.contains(discoveredRef),
+                      !guidance.contains("/Users/"), !guidance.contains("/private/"),
+                      !guidance.contains("mac_key"), !guidance.contains("mac_mouse") else {
+                    throw FixtureFailure("mac_dialog_inspect did not return only fixed visual guidance for the verified sheet.")
+                }
+            } else if summary["fallback"] != nil || summary["guidance"] != nil {
+                throw FixtureFailure("mac_dialog_inspect offered a visual fallback without a verified direct owner-bound sheet.")
             }
             try desktop.assertUnchanged(stage: "after mac_dialog_inspect")
             let afterInspectStatus = try client.callTool("mac_status", arguments: [:])

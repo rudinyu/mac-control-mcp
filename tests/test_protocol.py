@@ -1299,15 +1299,58 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertFalse(schema["additionalProperties"])
         output = tool["outputSchema"]
         self.assertFalse(output["additionalProperties"])
-        self.assertEqual(set(output["properties"]), {"status", "surface_kind", "owner_match"})
+        self.assertEqual(set(output["properties"]), {"status", "surface_kind", "owner_match", "fallback", "guidance"})
+        self.assertEqual(output["required"], ["status", "surface_kind", "owner_match"])
         self.assertEqual(output["properties"]["status"]["enum"], ["found", "none", "unknown", "unavailable"])
         self.assertEqual(output["properties"]["surface_kind"]["enum"], ["sheet", "none", "unknown"])
         self.assertEqual(output["properties"]["owner_match"]["type"], ["boolean", "null"])
+        self.assertNotIn("fallback", output["required"])
+        self.assertNotIn("guidance", output["required"])
+        self.assertEqual(output["properties"]["fallback"]["enum"], ["computer_use_visual"])
+        guidance = output["properties"]["guidance"]["enum"]
+        expected_guidance = (
+            "For a found owner-bound direct sheet only, call mac_computer_use with the same app, "
+            "action=screenshot, and background:false. Inspect the returned image only for visual "
+            "positioning, then use its fresh screenshot_id for one visible desktop action with the "
+            "same app and background:false, using coordinates from that image when the action "
+            "requires them. Inspect every returned image before the next action and use only its "
+            "fresh screenshot_id; never reuse an AX ref or screenshot ID. This requires foreground "
+            "interaction. Do not read sheet contents or perform file operations. Owner verification "
+            "proves association only, not panel kind or action effect."
+        )
+        self.assertEqual(guidance, [expected_guidance])
+        guidance_text = guidance[0]
+        self.assertIn("mac_computer_use", guidance_text)
+        self.assertIn("action=screenshot", guidance_text)
+        self.assertIn("background:false", guidance_text)
+        self.assertIn("fresh screenshot_id", guidance_text)
+        self.assertIn("one visible desktop action", guidance_text)
+        self.assertIn("foreground interaction", guidance_text)
+        self.assertNotIn("mac_key", guidance_text)
+        self.assertNotIn("mac_mouse", guidance_text)
+        self.assertIn("present only for status=found", output["properties"]["fallback"]["description"].lower())
         self.assertTrue(tool["annotations"]["readOnlyHint"])
-        self.assertIn("direct AXChildren", tool["description"])
-        self.assertIn("does not read titles", tool["description"].lower())
-        self.assertIn("unprovable panels are unknown", tool["description"])
-        self.assertIn("cross-process AXSheet", tool["description"])
+        description = tool["description"]
+        self.assertLessEqual(len(description), 800)
+        self.assertIn("direct AXChildren", description)
+        self.assertIn("cross-process sheet only if", description)
+        self.assertIn("AXParent CFEqual matches the owner", description)
+        self.assertIn("stable around the read", description)
+        self.assertIn("do not read panel contents", description.lower())
+        self.assertIn("classify open vs save", description.lower())
+        self.assertIn("unprovable panels are unknown", description)
+        self.assertIn("fixed foreground guidance", description)
+        self.assertIn("mac_computer_use", description)
+        self.assertIn("action=screenshot", description)
+        self.assertIn("background:false", description)
+        self.assertIn("fresh screenshot_id", description)
+        self.assertIn("at most one foreground action", description)
+        self.assertIn("inspect each returned image", description)
+        self.assertIn("Never reuse AX refs or screenshot IDs", description)
+        self.assertIn("perform file operations", description)
+        self.assertIn("Accessibility required", description)
+        self.assertIn("does not activate the app", description)
+        self.assertNotIn("mac_key", description)
         self.assertIn("AXParent", tool["description"])
         self.assertIn("process-start identity", tool["description"])
 

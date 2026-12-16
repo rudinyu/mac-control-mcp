@@ -1392,7 +1392,7 @@ private final class MacControlServer: MCPServer {
             ],
             [
                 "name": "mac_dialog_inspect",
-                "description": "Read-only first slice: inspect only the direct AXChildren of the exact current AXWindow ref. A same-process AXSheet is accepted when directly attached; a cross-process AXSheet child is accepted only when its AXParent is CFEqual to that exact owner and its process-start identity is readable and unchanged before/after the parent read. The owner identity, role, and direct-child list are rechecked. Does not read titles, descriptions, values, identifiers, filenames, or sheet contents; does not classify open versus save. Indirect or unprovable panels are unknown/out of scope. Requires Accessibility and does not activate the app.",
+                "description": "Read-only: inspect direct AXChildren of the exact AXWindow ref. Same-process AXSheet must be direct; accept a cross-process sheet only if its AXParent CFEqual matches the owner and child process-start identity is readable and stable around the read. Recheck owner, role, children. Do not read panel contents or classify Open vs Save. Only a verified owner-bound sheet gets fixed foreground guidance: call mac_computer_use with the same app, action=screenshot, background:false; use each fresh screenshot_id for at most one foreground action, using image coordinates when needed, and inspect each returned image before continuing. Never reuse AX refs or screenshot IDs or perform file operations. Indirect/unprovable panels are unknown. Accessibility required; inspection does not activate the app.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
@@ -1405,7 +1405,11 @@ private final class MacControlServer: MCPServer {
                 "outputSchema": strictObject([
                     "status": ["type": "string", "enum": ["found", "none", "unknown", "unavailable"]],
                     "surface_kind": ["type": "string", "enum": ["sheet", "none", "unknown"]],
-                    "owner_match": ["type": ["boolean", "null"], "description": "True only for one direct same-process AXSheet; false when a complete stable read finds none; null when ownership or the read is uncertain."]
+                    "owner_match": ["type": ["boolean", "null"], "description": "True only for one direct same-process AXSheet; false when a complete stable read finds none; null when ownership or the read is uncertain."],
+                    "fallback": ["type": "string", "enum": [AXDialogInspectSummary.visualFallbackKind],
+                                 "description": "Present only for status=found, after the direct sheet is owner-bound and verified."],
+                    "guidance": ["type": "string", "enum": [AXDialogInspectSummary.visualFallbackGuidance],
+                                 "description": "Fixed screenshot-bound visual handoff guidance; present only for status=found. Contains no panel content, path, or ref."]
                 ], required: ["status", "surface_kind", "owner_match"]),
                 "annotations": readsOnly
             ],
@@ -1954,6 +1958,7 @@ private final class MacControlServer: MCPServer {
     func answer(tool name: String, arguments: [String: Any], cancellation: Cancellation) -> [String: Any] {
         self.cancellation = cancellation
         do {
+            try validateToolArgumentNames(name, arguments)
             if tools.contains(where: { $0["name"] as? String == name }),
                let context = OperationPromptPresentationPolicy.context(
                 toolName: name, arguments: arguments, clientName: operationPromptClientName,
@@ -1970,6 +1975,32 @@ private final class MacControlServer: MCPServer {
             return try callTool(name, arguments)
         } catch {
             return failureResult(error)
+        }
+    }
+
+    private func validateToolArgumentNames(_ name: String, _ args: [String: Any]) throws {
+        // Reject unknown keys before answer() can present a visible operation prompt. callTool() repeats
+        // this check for its direct callers, keeping dispatch validation in force as well.
+        if let schema = tools.first(where: { $0["name"] as? String == name })?["inputSchema"] as? [String: Any],
+           let properties = schema["properties"] as? [String: Any] {
+            let unknown = Set(args.keys).subtracting(properties.keys)
+            if !unknown.isEmpty {
+                let accepted = properties.keys.sorted().joined(separator: ", ")
+                throw ToolFailure("\(name) does not take \(unknown.sorted().joined(separator: ", ")). It accepts: \(accepted.isEmpty ? "no parameters" : accepted).")
+            }
+        }
+        if name == "mac_dialog_inspect" {
+            guard let app = args["app"] as? String,
+                  !app.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw ToolFailure("app is required and must identify the running app that owns owner_window_ref.")
+            }
+            guard let ownerRef = args["owner_window_ref"] as? String,
+                  !ownerRef.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw ToolFailure("owner_window_ref must be a ref from mac_ui_tree.")
+            }
+            guard parseRef(ownerRef) != nil else {
+                throw ToolFailure("\(ownerRef.count > 40 ? ownerRef.prefix(40) + "…" : ownerRef) is not a ref; no dialog summary was returned. Refs look like k3f9q2.12; use one from mac_ui_tree, mac_find, mac_wait, or mac_window list.")
+            }
         }
     }
 
@@ -2125,16 +2156,7 @@ private final class MacControlServer: MCPServer {
     }
 
     private func callTool(_ name: String, _ args: [String: Any]) throws -> [String: Any] {
-        // Every schema sets additionalProperties to false. Saying so, with the accepted names, keeps a
-        // misspelled parameter from being ignored or reported as a bad value.
-        if let schema = tools.first(where: { $0["name"] as? String == name })?["inputSchema"] as? [String: Any],
-           let properties = schema["properties"] as? [String: Any] {
-            let unknown = Set(args.keys).subtracting(properties.keys)
-            if !unknown.isEmpty {
-                let accepted = properties.keys.sorted().joined(separator: ", ")
-                throw ToolFailure("\(name) does not take \(unknown.sorted().joined(separator: ", ")). It accepts: \(accepted.isEmpty ? "no parameters" : accepted).")
-            }
-        }
+        try validateToolArgumentNames(name, args)
         let mutatingMenuOperation = name == "mac_menu_resolve"
             && MenuPathMutationPolicy.mutatesMenu(openSubmenus: args["open_submenus"],
                                                   pressTarget: args["press_target"])
@@ -12846,8 +12868,13 @@ private final class MacControlServer: MCPServer {
     }
 
     private static func dialogInspectResult(_ summary: AXDialogInspectSummary) -> [String: Any] {
-        ["status": summary.status, "surface_kind": summary.surfaceKind,
-         "owner_match": summary.ownerMatch.map { $0 as Any } ?? NSNull()]
+        var result: [String: Any] = ["status": summary.status, "surface_kind": summary.surfaceKind,
+                                     "owner_match": summary.ownerMatch.map { $0 as Any } ?? NSNull()]
+        if let fallback = summary.fallback, let guidance = summary.guidance {
+            result["fallback"] = fallback
+            result["guidance"] = guidance
+        }
+        return result
     }
 
     private func uiTree(_ args: [String: Any], appOverride: NSRunningApplication? = nil,

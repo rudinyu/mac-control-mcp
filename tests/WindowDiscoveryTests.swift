@@ -36,6 +36,9 @@ struct WindowDiscoveryTests {
         ], stable: true)
         precondition(ownedSheet == AXDialogInspectSummary(status: "found", surfaceKind: "sheet", ownerMatch: true),
                      "only a stable direct sheet with a verified same-process owner is reported")
+        precondition(ownedSheet.fallback == "computer_use_visual"
+                     && ownedSheet.guidance == AXDialogInspectSummary.visualFallbackGuidance,
+                     "a verified owner-bound sheet offers only the fixed screenshot-bound visual fallback")
 
         let noSheet = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
             AXDialogInspectChildEvidence(processMatchesOwner: true, role: "AXButton"),
@@ -43,12 +46,16 @@ struct WindowDiscoveryTests {
         ], stable: true)
         precondition(noSheet == AXDialogInspectSummary(status: "none", surfaceKind: "none", ownerMatch: false),
                      "a complete stable scan may report that no directly attached sheet was found")
+        precondition(noSheet.fallback == nil && noSheet.guidance == nil,
+                     "a no-sheet result must not offer a visual fallback")
 
         let crossProcessNonSheet = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
             AXDialogInspectChildEvidence(processMatchesOwner: false, role: "AXButton")
         ], stable: true)
         precondition(crossProcessNonSheet == AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil),
                      "a child from another process that is not a sheet must not be ignored as an empty result")
+        precondition(crossProcessNonSheet.fallback == nil && crossProcessNonSheet.guidance == nil,
+                     "an unknown owner relationship must not offer a visual fallback")
 
         let ownedSheetWithCrossProcessNonSheet = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
             AXDialogInspectChildEvidence(processMatchesOwner: true, role: "AXSheet"),
@@ -77,6 +84,8 @@ struct WindowDiscoveryTests {
         ], stable: true)
         precondition(missingParent == AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil),
                      "a cross-process sheet with no readable parent is unavailable")
+        precondition(missingParent.fallback == nil && missingParent.guidance == nil,
+                     "an unavailable ownership read must not offer a visual fallback")
 
         let unstableProcess = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
             AXDialogInspectChildEvidence(processMatchesOwner: false, role: "AXSheet",
