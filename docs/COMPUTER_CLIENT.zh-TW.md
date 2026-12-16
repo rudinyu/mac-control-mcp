@@ -161,6 +161,8 @@ caller 若已有 PNG bytes，也可明確呼叫 `OperationTimeline.attach_redact
 
 格式邊界：`mac_screenshot_markup` 的 image block 是 PNG；一般 `mac_screenshot` 與 `mac_computer_use` image blocks 是 JPEG。PNG 方法不接受 JPEG，也不會從 MCP response 自動擷取或掃描圖片；caller 必須自行明確提供支援的 PNG bytes。live screenshot source integration、真實畫面遮罩位置和實機隱私仍未完成。
 
+若 caller 已明確選定 MCP `ImageContent` image block，也可呼叫 `OperationTimeline.attach_redacted_mcp_image_block(...)`。此方法接受具備 `type`、`mimeType`、`data` 屬性的 SDK-style 物件，或恰含這三個鍵的 mapping；只接受 `type="image"`、`mimeType="image/png"`，並要求 `data` 是標準、帶 padding 的嚴格 base64。編碼字串上限由 2 MiB PNG 上限推導（最多 2,796,204 個 ASCII 字元），解碼後仍須通過原有受限 PNG parser。呼叫端仍必須自行傳入既有 event sequence 和 1–64 個遮罩矩形；不會搜尋 tool result、挑選其中圖片或忽略遮罩要求。SDK-style 物件上的其他欄位不會讀取或保存；mapping 若多出欄位即拒絕。失敗不會改變時間軸。此 API 仍不接受 JPEG，也不代表已接上 live MCP response 或 screenshot source。
+
 ```python
 frame = timeline.attach_redacted_frame(
     event_sequence=event.sequence,
@@ -175,6 +177,14 @@ frame = timeline.attach_redacted_frame(
 frame = timeline.attach_redacted_png_frame(
     event.sequence,
     png_bytes=caller_supplied_png_bytes,
+    mask_rectangles=((left, top, mask_width, mask_height),),
+)
+```
+
+```python
+frame = timeline.attach_redacted_mcp_image_block(
+    event.sequence,
+    image_block=caller_selected_image_content,
     mask_rectangles=((left, top, mask_width, mask_height),),
 )
 ```

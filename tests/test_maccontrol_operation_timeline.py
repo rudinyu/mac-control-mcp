@@ -31,6 +31,7 @@ from clients.maccontrol_operation_timeline import (
     MAX_JSON_BYTES,
     MAX_MASK_RECTANGLES,
     MAX_FRAME_DIMENSION,
+    MAX_MCP_IMAGE_BLOCK_BASE64_CHARS,
     MAX_TIMELINE_FRAMES,
     MAX_TOTAL_FRAME_BYTES,
     NATIVE_MCP_OPERATIONS,
@@ -1843,6 +1844,128 @@ class RedactedTimelineFrameTests(unittest.TestCase):
             restored = OperationTimeline.from_json(exported)
             self.assertEqual(restored.to_json(), exported)
             self.assertEqual(restored.frames[0].png_bytes, frame.png_bytes)
+
+    def test_mcp_image_block_ingestion_accepts_sdk_object_and_exact_mapping_and_redacts(self) -> None:
+        width, height = 8, 1
+        pixel_sentinel = b"PIXEL_SECRET_SENTINEL"
+        metadata_sentinel = b"PNG_METADATA_SENTINEL"
+        block_metadata_sentinel = "BLOCK_METADATA_SENTINEL"
+        source_pixels = pixel_sentinel + b"\x19" * (width * height * 4 - len(pixel_sentinel))
+        source_png = _source_png(
+            width,
+            height,
+            color_type=6,
+            pixels=source_pixels,
+            text_after_idat=(b"Comment\x00" + metadata_sentinel,),
+        )
+        encoded_png = base64.b64encode(source_png).decode("ascii")
+        rectangle = ((0, 0, width, height),)
+        sdk_style_block = SimpleNamespace(
+            type="image",
+            mimeType="image/png",
+            data=encoded_png,
+            _meta={"sentinel": block_metadata_sentinel},
+            annotations={"sentinel": block_metadata_sentinel},
+        )
+        mapping_block = {"type": "image", "mimeType": "image/png", "data": encoded_png}
+
+        object_timeline = self._timeline_with_events()
+        object_frame = object_timeline.attach_redacted_mcp_image_block(
+            1,
+            image_block=sdk_style_block,
+            mask_rectangles=rectangle,
+        )
+        mapping_timeline = self._timeline_with_events()
+        mapping_frame = mapping_timeline.attach_redacted_mcp_image_block(
+            1,
+            image_block=mapping_block,
+            mask_rectangles=rectangle,
+        )
+
+        expected = b"\x00\x00\x00\xff" * width
+        self.assertEqual(_decode_png_rgba(object_frame.png_bytes), (width, height, expected))
+        self.assertEqual(object_frame, mapping_frame)
+        self.assertEqual(_test_png_chunk_types(object_frame.png_bytes), (b"IHDR", b"IDAT", b"IEND"))
+        for output in (
+            object_frame.png_bytes,
+            object_timeline.to_json(),
+            object_timeline.to_html(),
+            mapping_timeline.to_json(),
+        ):
+            encoded_output = output if isinstance(output, bytes) else output.encode("utf-8")
+            self.assertNotIn(pixel_sentinel, encoded_output)
+            self.assertNotIn(metadata_sentinel, encoded_output)
+            self.assertNotIn(block_metadata_sentinel.encode("ascii"), encoded_output)
+
+    def test_mcp_image_block_ingestion_rejects_invalid_contracts_without_mutation(self) -> None:
+        valid_png = _source_png(1, 1, color_type=6, pixels=b"\x11\x22\x33\xff")
+        valid_data = base64.b64encode(valid_png).decode("ascii")
+        invalid_blocks: tuple[object, ...] = (
+            {"mimeType": "image/png", "data": valid_data},
+            {"type": "image", "data": valid_data},
+            {"type": "image", "mimeType": "image/png"},
+            {"type": "image", "mimeType": "image/png", "data": valid_data, "extra": "ignored?"},
+            {"type": "text", "mimeType": "image/png", "data": valid_data},
+            {"type": "image", "mimeType": "image/jpeg", "data": valid_data},
+            {"type": "image", "mimeType": "image/png; charset=binary", "data": valid_data},
+            {"type": "image", "mimeType": "image/png", "data": b"not a string"},
+            {"type": "image", "mimeType": "image/png", "data": ""},
+            {"type": "image", "mimeType": "image/png", "data": valid_data + "!"},
+            {"type": "image", "mimeType": "image/png", "data": valid_data[:4] + " \n" + valid_data[4:]},
+            {"type": "image", "mimeType": "image/png", "data": valid_data.rstrip("=")},
+            {"type": "image", "mimeType": "image/png", "data": "AB=="},
+            {"type": "image", "mimeType": "image/png", "data": "////"},
+            SimpleNamespace(type="image", mimeType="image/png"),
+            SimpleNamespace(type="image", mimeType="image/jpeg", data=valid_data),
+            object(),
+        )
+        for block in invalid_blocks:
+            timeline = self._timeline_with_events()
+            before = timeline.to_json()
+            with self.subTest(block=type(block).__name__), self.assertRaises((TypeError, ValueError)):
+                timeline.attach_redacted_mcp_image_block(
+                    1,
+                    image_block=block,
+                    mask_rectangles=((0, 0, 1, 1),),
+                )
+            self.assertEqual(timeline.to_json(), before)
+
+        timeline = self._timeline_with_events()
+        before = timeline.to_json()
+        with self.assertRaises(TypeError):
+            timeline.attach_redacted_mcp_image_block(
+                1,
+                image_block={"type": "image", "mimeType": "image/png", "data": valid_data},
+            )
+        self.assertEqual(timeline.to_json(), before)
+
+    def test_mcp_image_block_ingestion_bounds_base64_before_decode_and_decoded_png(self) -> None:
+        timeline = self._timeline_with_events()
+        before = timeline.to_json()
+        oversized_encoded_data = "A" * (MAX_MCP_IMAGE_BLOCK_BASE64_CHARS + 1)
+        with patch("clients.maccontrol_operation_timeline.base64.b64decode") as decode:
+            with self.assertRaisesRegex(ValueError, "size bounds"):
+                timeline.attach_redacted_mcp_image_block(
+                    1,
+                    image_block={
+                        "type": "image",
+                        "mimeType": "image/png",
+                        "data": oversized_encoded_data,
+                    },
+                    mask_rectangles=((0, 0, 1, 1),),
+                )
+            decode.assert_not_called()
+        self.assertEqual(timeline.to_json(), before)
+
+        over_limit_png_data = base64.b64encode(b"x" * (MAX_FRAME_PNG_BYTES + 1)).decode("ascii")
+        self.assertLessEqual(len(over_limit_png_data), MAX_MCP_IMAGE_BLOCK_BASE64_CHARS)
+        with self.assertRaisesRegex(ValueError, "byte bounds"):
+            timeline.attach_redacted_mcp_image_block(
+                1,
+                image_block={"type": "image", "mimeType": "image/png", "data": over_limit_png_data},
+                mask_rectangles=((0, 0, 1, 1),),
+            )
+        self.assertEqual(timeline.to_json(), before)
 
     def test_caller_png_ingestion_strips_text_metadata_and_masked_pixel_sentinel(self) -> None:
         pixel_sentinel = b"PIXEL_SECRET_SENTINEL"
