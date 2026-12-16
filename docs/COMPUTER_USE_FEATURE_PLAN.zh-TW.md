@@ -21,6 +21,7 @@
 | SESSION-01 多工作階段並行 | 部分完成／known issue | `mac_status` 回報當前 Helper 自己保留的未到期觀察摘要。新 Helper 可讓不同程序的背景 AX／唯讀觀察和指定截圖並行；共用同一 PID/process-start 的不同視窗仍序列化。新 Helper 的 target-specific 截圖與 AX refs 綁定持久 generation；global epoch 或同程序 mutation 會使舊觀察在派送前失效。舊 Helper 的 exclusive input flock 仍互通，但舊版 mutation 不會遞增 generation。全域輸入與視窗／顯示器等跨 App 操作維持 exclusive；每 Helper 有自己的 non-activating 可見提示。`MacControl.app` 選單列另以唯讀方式彙整最多 128 筆有效登記，顯示總數及最多 6 筆清理後的 client／target app 名稱和背景／桌面位置；缺少、忙碌或損壞 registry 顯示「無法讀取」，不會誤報零。選單開啟時刷新並提供手動刷新，不輪詢。Helper 登記仍由既有 app-neutral runtime store 管理；超過 60 秒的登記由 Helper 啟動與存活期間每 20 秒的 reaper 清理；所有 Helper 停止時沒有永久 daemon，孤兒檔留在 private runtime directory，直到下一次 Helper 啟動。GUI／real-device acceptance：NOT RUN。 |
 | DIALOG-01 Open／Save 面板 | known issue | `mac_dialog_inspect` 只辨認可證明 owner 關係的直屬 AXSheet；只有找到該面板時才提供固定視覺交接：以同一個 `app` 呼叫 `mac_computer_use` 的 `action=screenshot`、`background:false`，再逐次以最新 `screenshot_id` 做前景視覺輸入並檢查回傳畫面，定位動作所需座標。owner 驗證只證明關聯，不證明面板類型或動作結果。不分類 Open／Save、不讀面板內容，也不執行檔案操作。完整面板流程仍需安全的合成 receiver 與不覆寫驗收。 |
 | BROWSER-04 網頁上傳 | 部分完成／known issue | `input[type=file]` 的固定視覺交接訊號已由較高層 browser workflow 保留並使流程停止；尚無 browser-to-native chooser-to-receiver 的端到端路徑。完整選檔、receiver 收件與內容雜湊驗證須在合成網站以使用者指定的測試檔驗收；在此之前不得宣稱已上傳，也不得操作使用者檔案或外部網站。Safari 依使用者指示排除。 |
+| TIMELINE-01 時間軸畫面遮蔽 | 部分完成／known issue | `OperationTimeline` 已支援消毒後 metadata 的記憶體保存、JSON／HTML 匯出、離線檢視與清除；尚未接收或保存 screenshot bytes。缺少能證明 caller 指定的遮罩在編碼／匯出前已套用、並限制 frame 數量與總 bytes 的整合 fixture。完成合成遮罩與生命週期驗收前，截圖 frame 保持不記錄。 |
 | ADAPTER-02 真實客戶端相容性 | 部分驗證／known issue | 本機 built MacControl server 的同步與 async MCP initialize／tools/list discovery 已通過；官方 SDK 對本機 `httpx2.MockTransport` 的 sync／async request／response probe 也已通過。真實 provider／模型／API 相容性需要憑證及額外 API／workspace credits；依使用者限制不呼叫付費 API。GUI/provider acceptance 尚未驗收。 |
 | 實機驗收 | 待最後階段 | 本文件列出的 LINE／WeChat、桌面、瀏覽器與跨程序案例尚未全部實機執行；合成測試不取代實機結果。 |
 
@@ -325,6 +326,8 @@
 現有錄影會輸出 MOV。可新增選用的工作階段紀錄，把每次採用的路徑、耗時、動作前後狀態、錯誤和驗證結果排在同一條時間軸。啟用後預設只記必要的結構化資訊，另行選擇才能保留指定視窗的已遮蔽畫面。回放是離線檢視，重跑流程則是第 15 項的一次新執行。紀錄可由使用者在本機匯出與清除。[現有錄影](../Sources/MacControl/RecordingScript.swift) · [OpenAI CUA sample 的 Replay JSON 與時間軸](https://github.com/openai/openai-cua-sample-app/blob/6dd34b40acc1d002696ccd41aaf0a1f2f2be290c/README.md#L90-L99) · [Cua 每步操作紀錄](https://cua.ai/docs/cua-driver/reference/mcp-tools/batch-recording-and-settings)
 
 **驗收**故意讓一個 AX 操作未送出、一次畫面點擊生效、一次 Enter 失去回覆。回放要看得到三種不同結果，觀看時送出的輸入為零。以含假密碼與聊天文字的情境檢查預設匯出檔，確認沒有截圖、原始按鍵內容、欄位值或 OCR 原文。
+
+**Known issue — screenshot frame ingestion/redaction（TIMELINE-01）：**`OperationTimeline` 現有 JSON 與 HTML 匯出只含 metadata，並提供記憶體清除；時間軸沒有 screenshot frame 接收、遮罩及生命週期 API。雖然 `mac_screenshot_markup` 有既有不透明遮罩，尚未有整合路徑可證明遮罩先於 frame 編碼／匯出完成，也沒有涵蓋遮罩像素、frame 數與總 bytes 上限、匯出隱私及清除的 fixture。完成該合成 fixture 前不保存 raw 或 masked screenshot frames；frame 擷取與遮罩驗收保留到實機驗收最後階段。
 
 **本次 bounded first slice（0.49.0／build 74）：**替第 15 項的本機 browser workflow runner 加入 opt-in、只在記憶體保存的結構化 transport timeline。每筆只保留固定 `browser_dom` 路徑、snapshot/action 類型、step/action enum、耗時及 transport 回傳／拋出狀態；不記流程名稱、step ID、locator、文字、頁面、URL、分頁身分、ref、畫面或原始錯誤，也不把本機事件推論成 delivered／verified。versioned deterministic JSON 匯出與嚴格限量匯入只處理消毒後 schema；`replay()` 僅逐筆檢視，不接受 transport 或執行輸入。無自動檔案寫入；整合測試以不同 sentinel 覆蓋 caller 欄位及假回應資料。這只完成 browser workflow 的本機記錄與離線檢視切片；尚未完成原生 AX／視覺路徑、遮蔽畫面、錯誤來源分類或第 16 項完整 GUI 驗收。
 
