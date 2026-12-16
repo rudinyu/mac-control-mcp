@@ -38,6 +38,12 @@ _MAX_IMAGE_BYTES = 20 * 1024 * 1024
 _MAX_CALL_IDS = 4096
 _ANTHROPIC_MAX_BATCH_ACTIONS = 16
 _ANTHROPIC_BATCH_HALT_TEXT = "Not executed: an earlier computer action in this turn failed."
+_ANTHROPIC_MOUSE_GESTURE_TIMEOUT_SECONDS = 5.0
+_ANTHROPIC_MOUSE_GESTURE_NO_INPUT_TEXT = "No mouse input was sent."
+_ANTHROPIC_MOUSE_GESTURE_REJECTED_TEXT = (
+    "The mouse gesture request was rejected. No mouse input was sent; "
+    "capture a fresh screenshot before further input."
+)
 
 _MAC_MODIFIERS = {"cmd", "shift", "alt", "ctrl"}
 _KEY_ALIASES = {
@@ -232,6 +238,30 @@ class _Capture:
     image_base64: str
     width: int
     height: int
+
+
+@dataclass(frozen=True)
+class _VirtualCursor:
+    coordinate: tuple[int, int]
+    screenshot_id: str
+    target: _Target
+    width: int
+    height: int
+
+
+@dataclass
+class _PendingMouseGesture:
+    start: tuple[int, int]
+    moves: list[tuple[int, int]]
+    screenshot_id: str
+    target: _Target
+    width: int
+    height: int
+    expires_at: float
+
+
+class _AnthropicMouseGestureError(UnsupportedActionError):
+    """A safe rejection for a staged Anthropic left-mouse gesture."""
 
 
 def _is_int(value: Any) -> bool:
@@ -1153,11 +1183,208 @@ class AnthropicComputerAdapter(_MacControlComputerAdapter):
 
     supported_actions = (
         "screenshot", "zoom", "left_click", "right_click", "middle_click", "double_click", "triple_click", "mouse_move",
-        "left_click_drag", "scroll", "type", "key", "hold_key", "wait",
+        "left_mouse_down", "left_mouse_up", "left_click_drag", "scroll", "type", "key", "hold_key", "wait",
     )
-    disabled_actions = (
-        "left_mouse_down", "left_mouse_up", "cursor_position",
-    )
+    disabled_actions = ("cursor_position",)
+
+    def __init__(
+        self,
+        transport: ToolsCallTransport,
+        *,
+        app: str,
+        window_id: int | None = None,
+        full_resolution: bool = False,
+        timeout: float = 60.0,
+        timeline: OperationTimeline | None = None,
+    ) -> None:
+        super().__init__(
+            transport,
+            app=app,
+            window_id=window_id,
+            full_resolution=full_resolution,
+            timeout=timeout,
+            timeline=timeline,
+        )
+        self._virtual_cursor: _VirtualCursor | None = None
+        self._pending_mouse_gesture: _PendingMouseGesture | None = None
+
+    def invalidate(self) -> None:
+        """Invalidate screenshot-bound input and any virtual mouse position."""
+
+        super().invalidate()
+        self._clear_mouse_gesture_state()
+
+    def _clear_mouse_gesture_state(self) -> None:
+        self._pending_mouse_gesture = None
+        self._virtual_cursor = None
+
+    def _expire_mouse_gesture(self) -> bool:
+        pending = self._pending_mouse_gesture
+        if pending is None or time.monotonic() < pending.expires_at:
+            return False
+        self._clear_mouse_gesture_state()
+        return True
+
+    def _current_virtual_cursor(self) -> _VirtualCursor | None:
+        cursor = self._virtual_cursor
+        current = self._screenshot
+        if (
+            cursor is None
+            or current is None
+            or cursor.screenshot_id != current.screenshot_id
+            or cursor.target != current.target
+            or cursor.width != current.width
+            or cursor.height != current.height
+        ):
+            self._virtual_cursor = None
+            return None
+        return cursor
+
+    def _require_current_gesture(self) -> _PendingMouseGesture:
+        pending = self._pending_mouse_gesture
+        if pending is None:
+            self._clear_mouse_gesture_state()
+            raise _AnthropicMouseGestureError(_ANTHROPIC_MOUSE_GESTURE_REJECTED_TEXT)
+        current = self._screenshot
+        if (
+            time.monotonic() >= pending.expires_at
+            or current is None
+            or current.screenshot_id != pending.screenshot_id
+            or current.target != pending.target
+            or current.width != pending.width
+            or current.height != pending.height
+            or self._target != pending.target
+        ):
+            self._clear_mouse_gesture_state()
+            raise _AnthropicMouseGestureError(_ANTHROPIC_MOUSE_GESTURE_REJECTED_TEXT)
+        return pending
+
+    def _begin_mouse_gesture(self) -> None:
+        if self._pending_mouse_gesture is not None:
+            self._clear_mouse_gesture_state()
+            raise _AnthropicMouseGestureError(_ANTHROPIC_MOUSE_GESTURE_REJECTED_TEXT)
+        cursor = self._current_virtual_cursor()
+        current = self._screenshot
+        if cursor is None or current is None:
+            self._clear_mouse_gesture_state()
+            raise _AnthropicMouseGestureError(_ANTHROPIC_MOUSE_GESTURE_REJECTED_TEXT)
+        self._pending_mouse_gesture = _PendingMouseGesture(
+            start=cursor.coordinate,
+            moves=[],
+            screenshot_id=current.screenshot_id,
+            target=current.target,
+            width=current.width,
+            height=current.height,
+            expires_at=time.monotonic() + _ANTHROPIC_MOUSE_GESTURE_TIMEOUT_SECONDS,
+        )
+        self._virtual_cursor = None
+
+    def _stage_mouse_move(self, parameters: Mapping[str, Any]) -> None:
+        pending = self._require_current_gesture()
+        if len(pending.moves) >= _MAX_DRAG_WAYPOINTS + 1:
+            self._clear_mouse_gesture_state()
+            raise _AnthropicMouseGestureError(_ANTHROPIC_MOUSE_GESTURE_REJECTED_TEXT)
+        pending.moves.append((parameters["x"], parameters["y"]))
+
+    def _prepare_mouse_gesture_action(
+        self,
+        name: Any,
+        action: str,
+        parameters: Mapping[str, Any],
+    ) -> tuple[bool, str, dict[str, Any]]:
+        """Stage down/moves locally or turn a matched up into one atomic input."""
+
+        if name == "left_mouse_down":
+            self._begin_mouse_gesture()
+            return True, action, {}
+
+        if name == "left_mouse_up":
+            pending = self._require_current_gesture()
+            start_x, start_y = pending.start
+            moves = list(pending.moves)
+            self._clear_mouse_gesture_state()
+            if not moves or all(point == pending.start for point in moves):
+                return False, "click", {"x": start_x, "y": start_y}
+            end_x, end_y = moves[-1]
+            drag_parameters: dict[str, Any] = {
+                "x": start_x,
+                "y": start_y,
+                "to_x": end_x,
+                "to_y": end_y,
+            }
+            waypoints = moves[:-1]
+            if waypoints:
+                drag_parameters["path"] = [{"x": x, "y": y} for x, y in waypoints]
+            return False, "drag", drag_parameters
+
+        if self._pending_mouse_gesture is not None:
+            if name == "mouse_move":
+                self._stage_mouse_move(parameters)
+                return True, action, {}
+            self._clear_mouse_gesture_state()
+            raise _AnthropicMouseGestureError(_ANTHROPIC_MOUSE_GESTURE_REJECTED_TEXT)
+
+        if name == "mouse_move":
+            return False, action, dict(parameters)
+        return False, action, dict(parameters)
+
+    def _remember_virtual_cursor(
+        self,
+        coordinate: tuple[int, int],
+        previous: _Screenshot | None,
+    ) -> None:
+        current = self._screenshot
+        if (
+            previous is None
+            or current is None
+            or current.target != previous.target
+            or (current.width, current.height) != (previous.width, previous.height)
+        ):
+            self._virtual_cursor = None
+            return
+        self._virtual_cursor = _VirtualCursor(
+            coordinate=coordinate,
+            screenshot_id=current.screenshot_id,
+            target=current.target,
+            width=current.width,
+            height=current.height,
+        )
+
+    def _validate_batch_mouse_gesture_sequence(
+        self,
+        mapped: Sequence[tuple[str, dict[str, Any]]],
+    ) -> int | None:
+        """Validate cursor availability, down/up ordering, and waypoint count."""
+
+        pending = self._pending_mouse_gesture is not None
+        move_count = len(self._pending_mouse_gesture.moves) if pending else 0
+        has_virtual_cursor = not pending and self._current_virtual_cursor() is not None
+        for index, (action, _parameters) in enumerate(mapped, start=1):
+            if pending:
+                if action == "move":
+                    move_count += 1
+                    if move_count > _MAX_DRAG_WAYPOINTS + 1:
+                        return index
+                elif action == "left_mouse_up":
+                    pending = False
+                    move_count = 0
+                    has_virtual_cursor = False
+                else:
+                    return index
+            elif action == "left_mouse_down":
+                if not has_virtual_cursor:
+                    return index
+                pending = True
+                move_count = 0
+                has_virtual_cursor = False
+            elif action == "left_mouse_up":
+                return index
+            elif action == "move":
+                has_virtual_cursor = True
+            else:
+                # Every dispatched non-move action clears the cursor at runtime.
+                has_virtual_cursor = False
+        return None
 
     @classmethod
     def toolset_definition(cls) -> dict[str, Any]:
@@ -1264,6 +1491,7 @@ class AnthropicComputerAdapter(_MacControlComputerAdapter):
         message: str,
         failed_action_index: int | None,
     ) -> DispatchResult:
+        self._clear_mouse_gesture_state()
         self._claim_batch_ids(tool_ids)
         results = [
             self._tool_result(
@@ -1289,7 +1517,8 @@ class AnthropicComputerAdapter(_MacControlComputerAdapter):
     def _anthropic_batch_coordinate_pending(self, blocks: Sequence[Mapping[str, Any]]) -> bool:
         coordinate_members = {
             "zoom", "mouse_move", "left_click", "right_click", "middle_click",
-            "double_click", "triple_click", "left_click_drag", "scroll",
+            "double_click", "triple_click", "left_mouse_down", "left_mouse_up",
+            "left_click_drag", "scroll",
         }
         return any(block.get("name") in coordinate_members for block in blocks)
 
@@ -1401,6 +1630,15 @@ class AnthropicComputerAdapter(_MacControlComputerAdapter):
                 )
             mapped.append((action, parameters))
 
+        gesture_failure_index = self._validate_batch_mouse_gesture_sequence(mapped)
+        if gesture_failure_index is not None:
+            return self._batch_prevalidation_failure(
+                blocks,
+                tool_ids=tool_ids,
+                message=f"Anthropic computer batch pre-validation failed at action {gesture_failure_index}; no actions were executed.",
+                failed_action_index=gesture_failure_index,
+            )
+
         self._claim_batch_ids(tool_ids)
         return self._execute_batch_response(blocks, mapped)
 
@@ -1458,13 +1696,28 @@ class AnthropicComputerAdapter(_MacControlComputerAdapter):
                 # Remap against the newest token so coordinate bounds and keyboard gates
                 # follow every successful prior action in this batch.
                 action, parameters = self._map_action(name, block.get("input"))
+                staged, action, parameters = self._prepare_mouse_gesture_action(name, action, parameters)
+                if staged:
+                    tool_result = self._tool_result(
+                        tool_id,
+                        [{"type": "text", "text": _ANTHROPIC_MOUSE_GESTURE_NO_INPUT_TEXT}],
+                    )
+                    results.append(tool_result)
+                    last_success_result = tool_result
+                    continue
                 if action == "wait":
                     self.invalidate()
                     time.sleep(parameters["duration"])
                     action, parameters = "screenshot", {}
+                previous_screenshot = self._screenshot
+                self._virtual_cursor = None
                 capture = self._perform_for_provider(action, parameters)
+                if name == "mouse_move":
+                    self._remember_virtual_cursor((parameters["x"], parameters["y"]), previous_screenshot)
                 self._validate_image_limits(capture)
             except Exception as error:
+                if self._pending_mouse_gesture is not None:
+                    self._clear_mouse_gesture_state()
                 outcome_unknown = bool(getattr(error, "outcome_unknown", False)) or (
                     action not in {"screenshot", "zoom", "wait"} and self._screenshot is None
                 )
@@ -1475,7 +1728,8 @@ class AnthropicComputerAdapter(_MacControlComputerAdapter):
                     fresh_observation_required=False,
                 )
                 if last_capture is not None and last_success_result is not None:
-                    last_success_result["content"].append(self._anthropic_image(last_capture.image_base64))
+                    if not any(item.get("type") == "image" for item in last_success_result["content"]):
+                        last_success_result["content"].append(self._anthropic_image(last_capture.image_base64))
                 results.append(self._tool_result(tool_id, [{"type": "text", "text": message}], is_error=True))
                 results.extend(self._batch_halted_result(item["id"]) for item in blocks[index + 1:])
                 return DispatchResult(
@@ -1489,6 +1743,9 @@ class AnthropicComputerAdapter(_MacControlComputerAdapter):
                         transport_evidence=transport_evidence,
                     ),
                 )
+            except BaseException:
+                self._clear_mouse_gesture_state()
+                raise
 
             assert capture is not None
             completed_actions += 1
@@ -1504,6 +1761,12 @@ class AnthropicComputerAdapter(_MacControlComputerAdapter):
             last_capture = capture
             last_success_result = tool_result
 
+        if (
+            last_capture is not None
+            and last_success_result is not None
+            and not any(item.get("type") == "image" for item in last_success_result["content"])
+        ):
+            last_success_result["content"].append(self._anthropic_image(last_capture.image_base64))
         return DispatchResult(
             provider_output=results,
             mcp_evidence=self._batch_evidence(
@@ -1517,7 +1780,9 @@ class AnthropicComputerAdapter(_MacControlComputerAdapter):
         )
 
     def handle_response(self, response: Mapping[str, Any]) -> DispatchResult:
+        gesture_expired = self._expire_mouse_gesture()
         if not isinstance(response, Mapping) or not isinstance(response.get("content"), list):
+            self._clear_mouse_gesture_state()
             raise UnsupportedActionError("Expected an Anthropic Message response with content blocks.")
         blocks = response["content"]
         computer_calls = [
@@ -1526,32 +1791,102 @@ class AnthropicComputerAdapter(_MacControlComputerAdapter):
             and block.get("type") == "tool_use"
             and block.get("toolset_name") == "computer"
         ]
-        if not computer_calls:
+        incompatible_tool_use = any(
+            isinstance(block, Mapping)
+            and block.get("type") == "tool_use"
+            and block.get("toolset_name") != "computer"
+            for block in blocks
+        )
+        gesture_tool_use = any(
+            block.get("name") in {"left_mouse_down", "left_mouse_up"}
+            for block in computer_calls
+        )
+        if incompatible_tool_use and (self._pending_mouse_gesture is not None or gesture_tool_use):
+            self._clear_mouse_gesture_state()
+            if computer_calls:
+                return self._error_results(
+                    computer_calls,
+                    "No mouse input was sent. The mouse gesture was rejected because another tool was requested.",
+                )
             return DispatchResult(provider_output=[], mcp_evidence={})
+        if incompatible_tool_use:
+            # Another tool may change the UI independently; do not reuse an old
+            # virtual cursor after handling this mixed response.
+            self._virtual_cursor = None
+        if not computer_calls:
+            if self._pending_mouse_gesture is not None or incompatible_tool_use:
+                self._clear_mouse_gesture_state()
+            return DispatchResult(provider_output=[], mcp_evidence={})
+        if gesture_expired:
+            message = "No mouse input was sent. Capture a fresh screenshot before further input."
+            if len(computer_calls) > 1:
+                tool_ids, _ = self._validated_batch_ids(computer_calls)
+                return self._batch_prevalidation_failure(
+                    computer_calls,
+                    tool_ids=tool_ids,
+                    message=message,
+                    failed_action_index=1,
+                )
+            return self._error_results(computer_calls, message)
         if len(computer_calls) > 1:
-            return self._handle_batch_response(
+            result = self._handle_batch_response(
                 computer_calls,
                 stop_reason_valid=response.get("stop_reason") == "tool_use",
             )
+            if incompatible_tool_use:
+                self._virtual_cursor = None
+            return result
         if response.get("stop_reason") != "tool_use":
+            self._clear_mouse_gesture_state()
             return self._error_results(computer_calls, "Anthropic response was not stopped for tool use.")
 
         block = computer_calls[0]
-        tool_id = _require_string(block.get("id"), "tool_use id")
+        try:
+            tool_id = _require_string(block.get("id"), "tool_use id")
+        except ComputerClientError:
+            self._clear_mouse_gesture_state()
+            raise
         action: str | None = None
         input_dispatched = False
+        gesture_was_pending = self._pending_mouse_gesture is not None
         try:
             self._claim_provider_id(tool_id)
             action, parameters = self._map_action(block.get("name"), block.get("input"))
+            staged, action, parameters = self._prepare_mouse_gesture_action(
+                block.get("name"), action, parameters
+            )
+            if staged:
+                return DispatchResult(
+                    provider_output=[
+                        self._tool_result(
+                            tool_id,
+                            [{"type": "text", "text": _ANTHROPIC_MOUSE_GESTURE_NO_INPUT_TEXT}],
+                        )
+                    ],
+                    mcp_evidence={},
+                )
             if action == "wait":
                 self.invalidate()
                 time.sleep(parameters["duration"])
                 action, parameters = "screenshot", {}
+            previous_screenshot = self._screenshot
+            self._virtual_cursor = None
             capture = self._perform_for_provider(action, parameters)
+            if block.get("name") == "mouse_move" and not incompatible_tool_use:
+                self._remember_virtual_cursor((parameters["x"], parameters["y"]), previous_screenshot)
+            elif block.get("name") == "mouse_move":
+                self._virtual_cursor = None
             input_dispatched = action not in {"screenshot", "zoom"}
             self._validate_image_limits(capture)
         except ComputerClientError as error:
-            message = str(error)
+            if self._pending_mouse_gesture is not None:
+                self._clear_mouse_gesture_state()
+            message = (
+                _ANTHROPIC_MOUSE_GESTURE_REJECTED_TEXT
+                if isinstance(error, _AnthropicMouseGestureError)
+                or (gesture_was_pending and block.get("name") == "mouse_move")
+                else str(error)
+            )
             if input_dispatched or getattr(error, "outcome_unknown", False):
                 if "Do not resend it" not in message:
                     message += (
@@ -1563,6 +1898,9 @@ class AnthropicComputerAdapter(_MacControlComputerAdapter):
                 message,
                 claim_ids=tool_id not in self._seen_provider_ids,
             )
+        except BaseException:
+            self._clear_mouse_gesture_state()
+            raise
 
         content: list[dict[str, Any]]
         if action == "screenshot":
@@ -1690,6 +2028,9 @@ class AnthropicComputerAdapter(_MacControlComputerAdapter):
             ):
                 raise UnsupportedActionError(error_message)
             return "wait", {"duration": duration_seconds}
+        if name in {"left_mouse_down", "left_mouse_up"}:
+            _reject_extra_keys(raw, set(), name)
+            return name, {}
         if name == "mouse_move":
             _reject_extra_keys(raw, {"coordinate"}, name)
             x, y = _point(raw.get("coordinate"))
@@ -1870,6 +2211,15 @@ class AsyncAnthropicComputerAdapter(AnthropicComputerAdapter):
                 )
             mapped.append((action, parameters))
 
+        gesture_failure_index = self._validate_batch_mouse_gesture_sequence(mapped)
+        if gesture_failure_index is not None:
+            return self._batch_prevalidation_failure(
+                blocks,
+                tool_ids=tool_ids,
+                message=f"Anthropic computer batch pre-validation failed at action {gesture_failure_index}; no actions were executed.",
+                failed_action_index=gesture_failure_index,
+            )
+
         self._claim_batch_ids(tool_ids)
         return await self._execute_batch_response_async(blocks, mapped)
 
@@ -1924,14 +2274,33 @@ class AsyncAnthropicComputerAdapter(AnthropicComputerAdapter):
             capture: _Capture | None = None
             action = prevalidated_action
             try:
+                # Resolve state dependent coordinates and gesture state against
+                # the latest screenshot token after each preceding batch item.
                 action, parameters = self._map_action(name, block.get("input"))
+                staged, action, parameters = self._prepare_mouse_gesture_action(
+                    name, action, parameters
+                )
+                if staged:
+                    tool_result = self._tool_result(
+                        tool_id,
+                        [{"type": "text", "text": _ANTHROPIC_MOUSE_GESTURE_NO_INPUT_TEXT}],
+                    )
+                    results.append(tool_result)
+                    last_success_result = tool_result
+                    continue
                 if action == "wait":
                     self.invalidate()
                     await asyncio.sleep(parameters["duration"])
                     action, parameters = "screenshot", {}
+                previous_screenshot = self._screenshot
+                self._virtual_cursor = None
                 capture = await self._perform_for_provider_async(action, parameters)
+                if name == "mouse_move":
+                    self._remember_virtual_cursor((parameters["x"], parameters["y"]), previous_screenshot)
                 self._validate_image_limits(capture)
             except Exception as error:
+                if self._pending_mouse_gesture is not None:
+                    self._clear_mouse_gesture_state()
                 outcome_unknown = bool(getattr(error, "outcome_unknown", False)) or (
                     action not in {"screenshot", "zoom", "wait"} and self._screenshot is None
                 )
@@ -1956,6 +2325,9 @@ class AsyncAnthropicComputerAdapter(AnthropicComputerAdapter):
                         transport_evidence=transport_evidence,
                     ),
                 )
+            except BaseException:
+                self._clear_mouse_gesture_state()
+                raise
 
             assert capture is not None
             completed_actions += 1
@@ -1970,6 +2342,12 @@ class AsyncAnthropicComputerAdapter(AnthropicComputerAdapter):
             last_capture = capture
             last_success_result = tool_result
 
+        if (
+            last_capture is not None
+            and last_success_result is not None
+            and not any(item.get("type") == "image" for item in last_success_result["content"])
+        ):
+            last_success_result["content"].append(self._anthropic_image(last_capture.image_base64))
         return DispatchResult(
             provider_output=results,
             mcp_evidence=self._batch_evidence(
@@ -1983,7 +2361,9 @@ class AsyncAnthropicComputerAdapter(AnthropicComputerAdapter):
         )
 
     async def handle_response(self, response: Mapping[str, Any]) -> DispatchResult:
+        gesture_expired = self._expire_mouse_gesture()
         if not isinstance(response, Mapping) or not isinstance(response.get("content"), list):
+            self._clear_mouse_gesture_state()
             raise UnsupportedActionError("Expected an Anthropic Message response with content blocks.")
         blocks = response["content"]
         computer_calls = [
@@ -1992,32 +2372,100 @@ class AsyncAnthropicComputerAdapter(AnthropicComputerAdapter):
             and block.get("type") == "tool_use"
             and block.get("toolset_name") == "computer"
         ]
-        if not computer_calls:
+        incompatible_tool_use = any(
+            isinstance(block, Mapping)
+            and block.get("type") == "tool_use"
+            and block.get("toolset_name") != "computer"
+            for block in blocks
+        )
+        gesture_tool_use = any(
+            block.get("name") in {"left_mouse_down", "left_mouse_up"}
+            for block in computer_calls
+        )
+        if incompatible_tool_use and (self._pending_mouse_gesture is not None or gesture_tool_use):
+            self._clear_mouse_gesture_state()
+            if computer_calls:
+                return self._error_results(
+                    computer_calls,
+                    "No mouse input was sent. The mouse gesture was rejected because another tool was requested.",
+                )
             return DispatchResult(provider_output=[], mcp_evidence={})
+        if incompatible_tool_use:
+            self._virtual_cursor = None
+        if not computer_calls:
+            if self._pending_mouse_gesture is not None or incompatible_tool_use:
+                self._clear_mouse_gesture_state()
+            return DispatchResult(provider_output=[], mcp_evidence={})
+        if gesture_expired:
+            message = "No mouse input was sent. Capture a fresh screenshot before further input."
+            if len(computer_calls) > 1:
+                tool_ids, _ = self._validated_batch_ids(computer_calls)
+                return self._batch_prevalidation_failure(
+                    computer_calls,
+                    tool_ids=tool_ids,
+                    message=message,
+                    failed_action_index=1,
+                )
+            return self._error_results(computer_calls, message)
         if len(computer_calls) > 1:
-            return await self._handle_batch_response_async(
+            result = await self._handle_batch_response_async(
                 computer_calls,
                 stop_reason_valid=response.get("stop_reason") == "tool_use",
             )
+            if incompatible_tool_use:
+                self._virtual_cursor = None
+            return result
         if response.get("stop_reason") != "tool_use":
+            self._clear_mouse_gesture_state()
             return self._error_results(computer_calls, "Anthropic response was not stopped for tool use.")
 
         block = computer_calls[0]
-        tool_id = _require_string(block.get("id"), "tool_use id")
+        try:
+            tool_id = _require_string(block.get("id"), "tool_use id")
+        except ComputerClientError:
+            self._clear_mouse_gesture_state()
+            raise
         action: str | None = None
         input_dispatched = False
+        gesture_was_pending = self._pending_mouse_gesture is not None
         try:
             self._claim_provider_id(tool_id)
             action, parameters = self._map_action(block.get("name"), block.get("input"))
+            staged, action, parameters = self._prepare_mouse_gesture_action(
+                block.get("name"), action, parameters
+            )
+            if staged:
+                return DispatchResult(
+                    provider_output=[
+                        self._tool_result(
+                            tool_id,
+                            [{"type": "text", "text": _ANTHROPIC_MOUSE_GESTURE_NO_INPUT_TEXT}],
+                        )
+                    ],
+                    mcp_evidence={},
+                )
             if action == "wait":
                 self.invalidate()
                 await asyncio.sleep(parameters["duration"])
                 action, parameters = "screenshot", {}
+            previous_screenshot = self._screenshot
+            self._virtual_cursor = None
             capture = await self._perform_for_provider_async(action, parameters)
+            if block.get("name") == "mouse_move" and not incompatible_tool_use:
+                self._remember_virtual_cursor((parameters["x"], parameters["y"]), previous_screenshot)
+            elif block.get("name") == "mouse_move":
+                self._virtual_cursor = None
             input_dispatched = action not in {"screenshot", "zoom"}
             self._validate_image_limits(capture)
         except ComputerClientError as error:
-            message = str(error)
+            if self._pending_mouse_gesture is not None:
+                self._clear_mouse_gesture_state()
+            message = (
+                _ANTHROPIC_MOUSE_GESTURE_REJECTED_TEXT
+                if isinstance(error, _AnthropicMouseGestureError)
+                or (gesture_was_pending and block.get("name") == "mouse_move")
+                else str(error)
+            )
             if input_dispatched or getattr(error, "outcome_unknown", False):
                 if "Do not resend it" not in message:
                     message += (
@@ -2029,6 +2477,9 @@ class AsyncAnthropicComputerAdapter(AnthropicComputerAdapter):
                 message,
                 claim_ids=tool_id not in self._seen_provider_ids,
             )
+        except BaseException:
+            self._clear_mouse_gesture_state()
+            raise
 
         if action == "screenshot":
             content: list[dict[str, Any]] = [
