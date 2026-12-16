@@ -226,6 +226,40 @@ def _test_png_idat_data(png_bytes: bytes) -> bytes:
     return bytes(data)
 
 
+def _markup_png(width: int = 5, height: int = 4) -> bytes:
+    pixels = bytes((31, 67, 101)) * (width * height)
+    return _source_png(width, height, color_type=2, pixels=pixels)
+
+
+def _markup_response(
+    png_bytes: bytes | None = None,
+    *,
+    width: int = 5,
+    height: int = 4,
+    content: list[object] | None = None,
+    is_error: bool = False,
+) -> dict[str, object]:
+    source_png = png_bytes if png_bytes is not None else _markup_png(width, height)
+    return {
+        "isError": is_error,
+        "structuredContent": {
+            "width": width,
+            "height": height,
+            "delivered": True,
+            "recognized_text": ["MARKUP_OCR_SENTINEL"],
+            "recognized_text_candidates": [{"text": "MARKUP_CANDIDATE_SENTINEL"}],
+        },
+        "content": content if content is not None else [
+            {"type": "text", "text": "MARKUP_RESPONSE_TEXT_SENTINEL"},
+            {
+                "type": "image",
+                "mimeType": "image/png",
+                "data": base64.b64encode(source_png).decode("ascii"),
+            },
+        ],
+    }
+
+
 class _ActionLookupCancelledMapping(Mapping[str, object]):
     def __init__(self, cancellation: asyncio.CancelledError) -> None:
         self._cancellation = cancellation
@@ -1161,6 +1195,227 @@ class OperationTimelineTests(unittest.TestCase):
             self.assertNotIn(secret, replayed)
         self.assertNotIn("delivered", exported)
         self.assertNotIn("verified", exported)
+
+    def test_sync_markup_capture_is_default_off_without_inspecting_screenshot_data(self) -> None:
+        timeline = OperationTimeline()
+        argument_reads: list[str] = []
+        result_reads: list[str] = []
+
+        class GuardedMapping(Mapping[str, object]):
+            def __init__(self, values: dict[str, object], reads: list[str], forbidden: set[str]) -> None:
+                self.values = values
+                self.reads = reads
+                self.forbidden = forbidden
+
+            def __getitem__(self, key: str) -> object:
+                self.reads.append(key)
+                if key in self.forbidden:
+                    raise AssertionError(f"unexpected read of {key}")
+                return self.values[key]
+
+            def __iter__(self) -> Iterator[str]:
+                return iter(self.values)
+
+            def __len__(self) -> int:
+                return len(self.values)
+
+        arguments = GuardedMapping(
+            {"redactions": [{"x": 0.1, "y": 0.1, "width": 0.2, "height": 0.2}]},
+            argument_reads,
+            {"redactions"},
+        )
+        image_block = GuardedMapping(
+            {"type": "image", "mimeType": "image/png", "data": "RAW_IMAGE_SENTINEL"},
+            result_reads,
+            {"mimeType", "data"},
+        )
+        response = GuardedMapping(
+            {
+                "isError": False,
+                "structuredContent": {"delivered": True},
+                "content": [image_block],
+            },
+            result_reads,
+            {"content"},
+        )
+        calls: list[tuple[object, object]] = []
+
+        def transport(name: str, args: object, *, timeout: float) -> object:
+            calls.append((name, args))
+            return response
+
+        wrapped = NativeMCPTimelineTransport(transport, timeline)
+        actual = wrapped("mac_screenshot_markup", arguments, timeout=3.0)
+
+        self.assertIs(actual, response)
+        self.assertEqual(calls, [("mac_screenshot_markup", arguments)])
+        self.assertEqual(argument_reads, [])
+        self.assertEqual(result_reads, ["isError", "structuredContent"])
+        self.assertEqual(timeline.frames, ())
+        self.assertEqual(len(timeline), 1)
+
+        error_response = GuardedMapping(
+            {"isError": True, "content": [image_block]},
+            result_reads,
+            set(),
+        )
+
+        def error_transport(name: str, args: object, *, timeout: float) -> object:
+            return error_response
+
+        error_wrapper = NativeMCPTimelineTransport(error_transport, timeline)
+        self.assertIs(error_wrapper("mac_screenshot_markup", arguments, timeout=3.0), error_response)
+        self.assertEqual(
+            result_reads,
+            ["isError", "structuredContent", "isError", "content", "type"],
+        )
+        self.assertEqual(timeline.frames, ())
+
+    def test_sync_opt_in_markup_capture_masks_and_attaches_to_the_recorded_event(self) -> None:
+        timeline = OperationTimeline()
+        timeline.record_browser_call(
+            call_kind="snapshot", step_kind="readback", duration_ms=0, state="transport_returned"
+        )
+        source_png = _markup_png()
+        response = _markup_response(source_png)
+        arguments = {
+            "redactions": [{"x": 0.21, "y": 0.26, "width": 0.30, "height": 0.50}],
+            "ocr": True,
+            "text": "MARKUP_ARGUMENT_TEXT_SENTINEL",
+        }
+
+        def transport(name: str, args: object, *, timeout: float) -> object:
+            self.assertEqual(name, "mac_screenshot_markup")
+            self.assertIs(args, arguments)
+            self.assertEqual(timeout, 3.0)
+            return response
+
+        wrapped = NativeMCPTimelineTransport(
+            transport, timeline, capture_redacted_markup_images=True
+        )
+        original_record = wrapped._record
+
+        def record_and_interleave(*args: object, **kwargs: object) -> int | None:
+            sequence = original_record(*args, **kwargs)
+            timeline.record_browser_call(
+                call_kind="snapshot", step_kind="locate", duration_ms=0, state="transport_returned"
+            )
+            return sequence
+
+        with patch.object(wrapped, "_record", side_effect=record_and_interleave):
+            actual = wrapped("mac_screenshot_markup", arguments, timeout=3.0)
+
+        self.assertIs(actual, response)
+        self.assertEqual([event.sequence for event in timeline.replay()], [1, 2, 3])
+        self.assertEqual(len(timeline.frames), 1)
+        frame = timeline.frames[0]
+        self.assertEqual(frame.event_sequence, 2)
+        self.assertEqual(frame.mask_rectangles, ((1, 1, 2, 3),))
+        self.assertNotEqual(frame.png_bytes, source_png)
+        self.assertEqual(_test_png_chunk_types(frame.png_bytes), (b"IHDR", b"IDAT", b"IEND"))
+        width, height, pixels = _decode_png_rgba(frame.png_bytes)
+        self.assertEqual((width, height), (5, 4))
+        for y in range(height):
+            for x in range(width):
+                offset = (y * width + x) * 4
+                expected = b"\x00\x00\x00\xff" if 1 <= x < 3 and 1 <= y < 4 else bytes((31, 67, 101, 255))
+                self.assertEqual(pixels[offset:offset + 4], expected)
+        exported = timeline.to_json()
+        for secret in (
+            "MARKUP_OCR_SENTINEL", "MARKUP_CANDIDATE_SENTINEL", "MARKUP_RESPONSE_TEXT_SENTINEL",
+            "MARKUP_ARGUMENT_TEXT_SENTINEL",
+        ):
+            self.assertNotIn(secret, exported)
+        self.assertNotIn("0.21", exported)
+        self.assertNotIn("0.26", exported)
+
+    def test_sync_opt_in_markup_capture_fails_closed_for_invalid_masks_blocks_and_errors(self) -> None:
+        png = _markup_png()
+        valid_image = {
+            "type": "image", "mimeType": "image/png", "data": base64.b64encode(png).decode("ascii")
+        }
+        cases = (
+            ("missing-redactions", {}, _markup_response(png)),
+            ("empty-redactions", {"redactions": []}, _markup_response(png)),
+            ("malformed-redactions", {"redactions": [{"x": True, "y": 0, "width": 1, "height": 1}]},
+             _markup_response(png)),
+            ("wrong-image-type", {"redactions": [{"x": 0, "y": 0, "width": 1, "height": 1}]},
+             _markup_response(png, content=[{**valid_image, "type": "resource"}])),
+            ("wrong-image-mime", {"redactions": [{"x": 0, "y": 0, "width": 1, "height": 1}]},
+             _markup_response(png, content=[{**valid_image, "mimeType": "image/jpeg"}])),
+            ("invalid-image-base64", {"redactions": [{"x": 0, "y": 0, "width": 1, "height": 1}]},
+             _markup_response(png, content=[{**valid_image, "data": "not canonical base64!"}])),
+            ("multiple-images", {"redactions": [{"x": 0, "y": 0, "width": 1, "height": 1}]},
+             _markup_response(png, content=[valid_image, valid_image])),
+            ("tool-error", {"redactions": [{"x": 0, "y": 0, "width": 1, "height": 1}]},
+             _markup_response(png, is_error=True)),
+            ("ambiguous-result", {"redactions": [{"x": 0, "y": 0, "width": 1, "height": 1}]},
+             {key: value for key, value in _markup_response(png).items() if key != "isError"}),
+            ("dimension-mismatch", {"redactions": [{"x": 0, "y": 0, "width": 1, "height": 1}]},
+             _markup_response(png, width=4, height=4)),
+            ("boolean-dimensions", {"redactions": [{"x": 0, "y": 0, "width": 1, "height": 1}]},
+             {**_markup_response(png), "structuredContent": {"width": True, "height": 4}}),
+        )
+        for name, arguments, response in cases:
+            with self.subTest(name=name):
+                timeline = OperationTimeline()
+
+                def transport(tool_name: str, args: object, *, timeout: float) -> object:
+                    return response
+
+                wrapped = NativeMCPTimelineTransport(
+                    transport, timeline, capture_redacted_markup_images=True
+                )
+                actual = wrapped("mac_screenshot_markup", arguments, timeout=1.0)
+                self.assertIs(actual, response)
+                self.assertEqual(len(timeline), 1)
+                self.assertEqual(timeline.frames, ())
+
+    def test_sync_opt_in_markup_capture_record_and_attach_failures_are_best_effort(self) -> None:
+        response = _markup_response()
+        arguments = {"redactions": [{"x": 0, "y": 0, "width": 1, "height": 1}]}
+
+        def transport(name: str, args: object, *, timeout: float) -> object:
+            return response
+
+        record_timeline = OperationTimeline()
+        record_wrapper = NativeMCPTimelineTransport(
+            transport, record_timeline, capture_redacted_markup_images=True
+        )
+        with patch.object(OperationTimeline, "record_native_mcp_call", side_effect=RuntimeError("record")), \
+                patch.object(OperationTimeline, "attach_redacted_mcp_image_block") as attach:
+            self.assertIs(record_wrapper("mac_screenshot_markup", arguments, timeout=1.0), response)
+        attach.assert_not_called()
+        self.assertEqual(len(record_timeline), 0)
+
+        attach_timeline = OperationTimeline()
+        attach_wrapper = NativeMCPTimelineTransport(
+            transport, attach_timeline, capture_redacted_markup_images=True
+        )
+        with patch.object(
+            OperationTimeline,
+            "attach_redacted_mcp_image_block",
+            side_effect=RuntimeError("attach"),
+        ):
+            self.assertIs(attach_wrapper("mac_screenshot_markup", arguments, timeout=1.0), response)
+        self.assertEqual(len(attach_timeline), 1)
+        self.assertEqual(attach_timeline.frames, ())
+
+        raised = TimeoutError("SYNC_MARKUP_TRANSPORT_TIMEOUT_SENTINEL")
+
+        def raising_transport(name: str, args: object, *, timeout: float) -> object:
+            raise raised
+
+        raise_timeline = OperationTimeline()
+        raising_wrapper = NativeMCPTimelineTransport(
+            raising_transport, raise_timeline, capture_redacted_markup_images=True
+        )
+        with patch.object(OperationTimeline, "attach_redacted_mcp_image_block") as attach:
+            with self.assertRaises(TimeoutError) as caught:
+                raising_wrapper("mac_screenshot_markup", arguments, timeout=1.0)
+        self.assertIs(caught.exception, raised)
+        attach.assert_not_called()
+        self.assertEqual(raise_timeline.frames, ())
 
     def test_sync_tool_result_classification_is_bounded_and_privacy_safe(self) -> None:
         error_text = json.dumps({
@@ -2372,6 +2627,245 @@ class RedactedTimelineFrameTests(unittest.TestCase):
 
 
 class AsyncNativeMCPTimelineTransportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_markup_capture_is_default_off_without_inspecting_screenshot_data(self) -> None:
+        timeline = OperationTimeline()
+        argument_reads: list[str] = []
+        result_reads: list[str] = []
+
+        class GuardedMapping(Mapping[str, object]):
+            def __init__(self, values: dict[str, object], reads: list[str], forbidden: set[str]) -> None:
+                self.values = values
+                self.reads = reads
+                self.forbidden = forbidden
+
+            def __getitem__(self, key: str) -> object:
+                self.reads.append(key)
+                if key in self.forbidden:
+                    raise AssertionError(f"unexpected read of {key}")
+                return self.values[key]
+
+            def __iter__(self) -> Iterator[str]:
+                return iter(self.values)
+
+            def __len__(self) -> int:
+                return len(self.values)
+
+        arguments = GuardedMapping(
+            {"redactions": [{"x": 0.1, "y": 0.1, "width": 0.2, "height": 0.2}]},
+            argument_reads,
+            {"redactions"},
+        )
+        image_block = GuardedMapping(
+            {"type": "image", "mimeType": "image/png", "data": "RAW_ASYNC_IMAGE_SENTINEL"},
+            result_reads,
+            {"mimeType", "data"},
+        )
+        response = GuardedMapping(
+            {
+                "isError": False,
+                "structuredContent": {"delivered": True},
+                "content": [image_block],
+            },
+            result_reads,
+            {"content"},
+        )
+        calls: list[tuple[object, object]] = []
+
+        async def transport(name: str, args: object, *, timeout: float) -> object:
+            calls.append((name, args))
+            return response
+
+        wrapped = AsyncNativeMCPTimelineTransport(transport, timeline)
+        actual = await wrapped("mac_screenshot_markup", arguments, timeout=3.0)
+
+        self.assertIs(actual, response)
+        self.assertEqual(calls, [("mac_screenshot_markup", arguments)])
+        self.assertEqual(argument_reads, [])
+        self.assertEqual(result_reads, ["isError", "structuredContent"])
+        self.assertEqual(timeline.frames, ())
+        self.assertEqual(len(timeline), 1)
+
+        error_response = GuardedMapping(
+            {"isError": True, "content": [image_block]},
+            result_reads,
+            set(),
+        )
+
+        async def error_transport(name: str, args: object, *, timeout: float) -> object:
+            return error_response
+
+        error_wrapper = AsyncNativeMCPTimelineTransport(error_transport, timeline)
+        self.assertIs(
+            await error_wrapper("mac_screenshot_markup", arguments, timeout=3.0),
+            error_response,
+        )
+        self.assertEqual(
+            result_reads,
+            ["isError", "structuredContent", "isError", "content", "type"],
+        )
+        self.assertEqual(timeline.frames, ())
+
+    async def test_opt_in_markup_capture_masks_and_attaches_to_the_recorded_event(self) -> None:
+        timeline = OperationTimeline()
+        timeline.record_browser_call(
+            call_kind="snapshot", step_kind="readback", duration_ms=0, state="transport_returned"
+        )
+        source_png = _markup_png()
+        response = _markup_response(source_png)
+        arguments = {
+            "redactions": [{"x": 0.21, "y": 0.26, "width": 0.30, "height": 0.50}],
+            "ocr": True,
+            "text": "ASYNC_MARKUP_ARGUMENT_TEXT_SENTINEL",
+        }
+
+        async def transport(name: str, args: object, *, timeout: float) -> object:
+            self.assertEqual(name, "mac_screenshot_markup")
+            self.assertIs(args, arguments)
+            self.assertEqual(timeout, 3.0)
+            return response
+
+        wrapped = AsyncNativeMCPTimelineTransport(
+            transport, timeline, capture_redacted_markup_images=True
+        )
+        original_record = wrapped._record
+
+        def record_and_interleave(*args: object, **kwargs: object) -> int | None:
+            sequence = original_record(*args, **kwargs)
+            timeline.record_browser_call(
+                call_kind="snapshot", step_kind="locate", duration_ms=0, state="transport_returned"
+            )
+            return sequence
+
+        with patch.object(wrapped, "_record", side_effect=record_and_interleave):
+            actual = await wrapped("mac_screenshot_markup", arguments, timeout=3.0)
+
+        self.assertIs(actual, response)
+        self.assertEqual([event.sequence for event in timeline.replay()], [1, 2, 3])
+        self.assertEqual(len(timeline.frames), 1)
+        frame = timeline.frames[0]
+        self.assertEqual(frame.event_sequence, 2)
+        self.assertEqual(frame.mask_rectangles, ((1, 1, 2, 3),))
+        self.assertNotEqual(frame.png_bytes, source_png)
+        width, height, pixels = _decode_png_rgba(frame.png_bytes)
+        self.assertEqual((width, height), (5, 4))
+        for y in range(height):
+            for x in range(width):
+                offset = (y * width + x) * 4
+                expected = b"\x00\x00\x00\xff" if 1 <= x < 3 and 1 <= y < 4 else bytes((31, 67, 101, 255))
+                self.assertEqual(pixels[offset:offset + 4], expected)
+        exported = timeline.to_json()
+        for secret in (
+            "MARKUP_OCR_SENTINEL", "MARKUP_CANDIDATE_SENTINEL", "MARKUP_RESPONSE_TEXT_SENTINEL",
+            "ASYNC_MARKUP_ARGUMENT_TEXT_SENTINEL",
+        ):
+            self.assertNotIn(secret, exported)
+        self.assertNotIn("0.21", exported)
+        self.assertNotIn("0.26", exported)
+
+    async def test_opt_in_markup_capture_fails_closed_for_invalid_masks_blocks_and_errors(self) -> None:
+        png = _markup_png()
+        valid_image = {
+            "type": "image", "mimeType": "image/png", "data": base64.b64encode(png).decode("ascii")
+        }
+        cases = (
+            ("missing-redactions", {}, _markup_response(png)),
+            ("empty-redactions", {"redactions": []}, _markup_response(png)),
+            ("malformed-redactions", {"redactions": [{"x": True, "y": 0, "width": 1, "height": 1}]},
+             _markup_response(png)),
+            ("wrong-image-type", {"redactions": [{"x": 0, "y": 0, "width": 1, "height": 1}]},
+             _markup_response(png, content=[{**valid_image, "type": "resource"}])),
+            ("wrong-image-mime", {"redactions": [{"x": 0, "y": 0, "width": 1, "height": 1}]},
+             _markup_response(png, content=[{**valid_image, "mimeType": "image/jpeg"}])),
+            ("invalid-image-base64", {"redactions": [{"x": 0, "y": 0, "width": 1, "height": 1}]},
+             _markup_response(png, content=[{**valid_image, "data": "not canonical base64!"}])),
+            ("multiple-images", {"redactions": [{"x": 0, "y": 0, "width": 1, "height": 1}]},
+             _markup_response(png, content=[valid_image, valid_image])),
+            ("tool-error", {"redactions": [{"x": 0, "y": 0, "width": 1, "height": 1}]},
+             _markup_response(png, is_error=True)),
+            ("ambiguous-result", {"redactions": [{"x": 0, "y": 0, "width": 1, "height": 1}]},
+             {key: value for key, value in _markup_response(png).items() if key != "isError"}),
+            ("dimension-mismatch", {"redactions": [{"x": 0, "y": 0, "width": 1, "height": 1}]},
+             _markup_response(png, width=4, height=4)),
+            ("boolean-dimensions", {"redactions": [{"x": 0, "y": 0, "width": 1, "height": 1}]},
+             {**_markup_response(png), "structuredContent": {"width": True, "height": 4}}),
+        )
+        for name, arguments, response in cases:
+            with self.subTest(name=name):
+                timeline = OperationTimeline()
+
+                async def transport(tool_name: str, args: object, *, timeout: float) -> object:
+                    return response
+
+                wrapped = AsyncNativeMCPTimelineTransport(
+                    transport, timeline, capture_redacted_markup_images=True
+                )
+                actual = await wrapped("mac_screenshot_markup", arguments, timeout=1.0)
+                self.assertIs(actual, response)
+                self.assertEqual(len(timeline), 1)
+                self.assertEqual(timeline.frames, ())
+
+    async def test_opt_in_markup_capture_record_and_attach_failures_preserve_result_and_cancellation(self) -> None:
+        response = _markup_response()
+        arguments = {"redactions": [{"x": 0, "y": 0, "width": 1, "height": 1}]}
+
+        async def transport(name: str, args: object, *, timeout: float) -> object:
+            return response
+
+        record_timeline = OperationTimeline()
+        record_wrapper = AsyncNativeMCPTimelineTransport(
+            transport, record_timeline, capture_redacted_markup_images=True
+        )
+        with patch.object(OperationTimeline, "record_native_mcp_call", side_effect=RuntimeError("record")), \
+                patch.object(OperationTimeline, "attach_redacted_mcp_image_block") as attach:
+            self.assertIs(await record_wrapper("mac_screenshot_markup", arguments, timeout=1.0), response)
+        attach.assert_not_called()
+        self.assertEqual(len(record_timeline), 0)
+
+        attach_timeline = OperationTimeline()
+        attach_wrapper = AsyncNativeMCPTimelineTransport(
+            transport, attach_timeline, capture_redacted_markup_images=True
+        )
+        with patch.object(
+            OperationTimeline,
+            "attach_redacted_mcp_image_block",
+            side_effect=RuntimeError("attach"),
+        ):
+            self.assertIs(await attach_wrapper("mac_screenshot_markup", arguments, timeout=1.0), response)
+        self.assertEqual(len(attach_timeline), 1)
+        self.assertEqual(attach_timeline.frames, ())
+
+        cancellation = asyncio.CancelledError("ASYNC_MARKUP_CANCELLATION_SENTINEL")
+
+        async def cancelling_transport(name: str, args: object, *, timeout: float) -> object:
+            raise cancellation
+
+        cancel_timeline = OperationTimeline()
+        cancel_wrapper = AsyncNativeMCPTimelineTransport(
+            cancelling_transport, cancel_timeline, capture_redacted_markup_images=True
+        )
+        with patch.object(OperationTimeline, "attach_redacted_mcp_image_block") as attach:
+            with self.assertRaises(asyncio.CancelledError) as caught:
+                await cancel_wrapper("mac_screenshot_markup", arguments, timeout=1.0)
+        self.assertIs(caught.exception, cancellation)
+        attach.assert_not_called()
+        self.assertEqual(cancel_timeline.frames, ())
+
+        timeout_error = TimeoutError("ASYNC_MARKUP_TIMEOUT_SENTINEL")
+
+        async def timing_out_transport(name: str, args: object, *, timeout: float) -> object:
+            raise timeout_error
+
+        timeout_timeline = OperationTimeline()
+        timeout_wrapper = AsyncNativeMCPTimelineTransport(
+            timing_out_transport, timeout_timeline, capture_redacted_markup_images=True
+        )
+        with patch.object(OperationTimeline, "attach_redacted_mcp_image_block") as attach:
+            with self.assertRaises(TimeoutError) as caught_timeout:
+                await timeout_wrapper("mac_screenshot_markup", arguments, timeout=1.0)
+        self.assertIs(caught_timeout.exception, timeout_error)
+        attach.assert_not_called()
+        self.assertEqual(timeout_timeline.frames, ())
+
     async def test_allowlisted_transport_preserves_exact_call_and_result(self) -> None:
         timeline = OperationTimeline()
         response = {"isError": True, "body": "ASYNC_RESPONSE_SENTINEL"}

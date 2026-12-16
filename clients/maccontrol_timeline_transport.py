@@ -1,21 +1,31 @@
 """Opt-in, privacy-safe telemetry for direct native MacControl MCP calls.
 
 The wrappers own no MCP session and forward each call exactly once to the
-caller-owned synchronous or asynchronous transport. They inspect no arguments
-except the top-level ``action`` enum for ``mac_computer_use``. Returned
-allowlisted calls inspect only ``isError``, successful ``structuredContent.delivered``,
-or one bounded error text JSON field named ``error.delivered``.
+caller-owned synchronous or asynchronous transport. By default they inspect no
+arguments except the top-level ``action`` enum for ``mac_computer_use``. The
+explicit ``capture_redacted_markup_images`` option snapshots only normalized
+redactions for ``mac_screenshot_markup`` and may attach its successful, masked
+PNG. Returned allowlisted calls inspect only ``isError``, successful
+``structuredContent.delivered``, or one bounded error text JSON field named
+``error.delivered``.
 """
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
+import math
 import time
 from collections.abc import Mapping
 from typing import Any, Protocol
 
 from clients.maccontrol_operation_timeline import (
     MAX_DURATION_MS,
+    MAX_FRAME_DIMENSION,
+    MAX_FRAME_PIXELS,
+    MAX_FRAME_PNG_BYTES,
+    MAX_MCP_IMAGE_BLOCK_BASE64_CHARS,
     NATIVE_MCP_OPERATIONS,
     OperationTimeline,
     _COMPUTER_ACTIONS,
@@ -27,6 +37,8 @@ NATIVE_MCP_TOOL_ALLOWLIST = tuple(sorted(NATIVE_MCP_OPERATIONS))
 _NATIVE_MCP_TOOL_ENUM = {tool_name: tool_name for tool_name in NATIVE_MCP_TOOL_ALLOWLIST}
 _NO_VALUE = object()
 _MAX_ERROR_TEXT_JSON_BYTES = 4_096
+_MAX_MARKUP_REDACTIONS = 50
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
 class ToolsCallTransport(Protocol):
@@ -61,15 +73,26 @@ class NativeMCPTimelineTransport:
     recorded on the computer-use visual path. For returned allowlisted calls,
     only a fixed tool error bit or delivered status is classified; arbitrary
     response data and exception details are never copied into the timeline.
+    ``capture_redacted_markup_images`` is an independent default-off option for
+    attaching an explicitly redacted PNG returned by ``mac_screenshot_markup``.
     """
 
-    def __init__(self, transport: ToolsCallTransport, timeline: OperationTimeline) -> None:
+    def __init__(
+        self,
+        transport: ToolsCallTransport,
+        timeline: OperationTimeline,
+        *,
+        capture_redacted_markup_images: bool = False,
+    ) -> None:
         if not callable(transport):
             raise TypeError("transport must be a callable bound to one initialized MCP session")
         if type(timeline) is not OperationTimeline:
             raise TypeError("timeline must be an OperationTimeline")
+        if type(capture_redacted_markup_images) is not bool:
+            raise TypeError("capture_redacted_markup_images must be a bool")
         self._transport = transport
         self._timeline = timeline
+        self._capture_redacted_markup_images = capture_redacted_markup_images
 
     def __call__(
         self,
@@ -107,6 +130,11 @@ class NativeMCPTimelineTransport:
         if operation is None:
             return self._transport(tool_name, arguments, timeout=timeout)
 
+        markup_redactions = (
+            _normalized_markup_redactions(arguments)
+            if self._capture_redacted_markup_images and tool_name == "mac_screenshot_markup"
+            else None
+        )
         started_ns = self._monotonic_ns()
         try:
             result = self._transport(tool_name, arguments, timeout=timeout)
@@ -118,7 +146,14 @@ class NativeMCPTimelineTransport:
                 transport_failure_kind(error),
             )
             raise
-        self._record(operation, started_ns, "transport_returned", result=result)
+        event_sequence = self._record(operation, started_ns, "transport_returned", result=result)
+        if self._capture_redacted_markup_images and tool_name == "mac_screenshot_markup":
+            _best_effort_capture_redacted_markup(
+                self._timeline,
+                event_sequence,
+                markup_redactions,
+                result,
+            )
         return result
 
     @staticmethod
@@ -137,7 +172,7 @@ class NativeMCPTimelineTransport:
         *,
         result: Any = _NO_VALUE,
         computer_use_action: bool = False,
-    ) -> None:
+    ) -> int | None:
         duration_ms = 0
         if started_ns is not None:
             try:
@@ -152,7 +187,7 @@ class NativeMCPTimelineTransport:
             result_classification, tool_reported_delivery = _classify_tool_result(result)
         try:
             if computer_use_action:
-                self._timeline.record_computer_use_call(
+                event = self._timeline.record_computer_use_call(
                     action=operation,
                     duration_ms=int(duration_ms),
                     state=state,
@@ -161,7 +196,7 @@ class NativeMCPTimelineTransport:
                     tool_reported_delivery=tool_reported_delivery,
                 )
             else:
-                self._timeline.record_native_mcp_call(
+                event = self._timeline.record_native_mcp_call(
                     tool_name=operation,
                     duration_ms=int(duration_ms),
                     state=state,
@@ -169,9 +204,11 @@ class NativeMCPTimelineTransport:
                     result_classification=result_classification,
                     tool_reported_delivery=tool_reported_delivery,
                 )
+            sequence = getattr(event, "sequence", None)
+            return sequence if type(sequence) is int and sequence > 0 else None
         except BaseException:
             # Telemetry is optional and must not affect call, result, or exception semantics.
-            pass
+            return None
 
 
 class AsyncNativeMCPTimelineTransport:
@@ -181,17 +218,28 @@ class AsyncNativeMCPTimelineTransport:
     ``mac_computer_use``, only its top-level fixed action enum is inspected and
     recorded on the computer-use visual path. Returned allowlisted calls use
     only bounded tool-reported error/delivery classifications. Other arguments,
-    responses, and exceptions are never copied into the timeline. Cancellation
+    responses, and exceptions are never copied into the timeline. The
+    default-off ``capture_redacted_markup_images`` option can attach one masked
+    ``mac_screenshot_markup`` PNG. Cancellation
     is re-raised immediately after best-effort local recording.
     """
 
-    def __init__(self, transport: AsyncToolsCallTransport, timeline: OperationTimeline) -> None:
+    def __init__(
+        self,
+        transport: AsyncToolsCallTransport,
+        timeline: OperationTimeline,
+        *,
+        capture_redacted_markup_images: bool = False,
+    ) -> None:
         if not callable(transport):
             raise TypeError("transport must be a callable bound to one initialized MCP session")
         if type(timeline) is not OperationTimeline:
             raise TypeError("timeline must be an OperationTimeline")
+        if type(capture_redacted_markup_images) is not bool:
+            raise TypeError("capture_redacted_markup_images must be a bool")
         self._transport = transport
         self._timeline = timeline
+        self._capture_redacted_markup_images = capture_redacted_markup_images
 
     async def __call__(
         self,
@@ -229,6 +277,11 @@ class AsyncNativeMCPTimelineTransport:
         if operation is None:
             return await self._transport(tool_name, arguments, timeout=timeout)
 
+        markup_redactions = (
+            _normalized_markup_redactions(arguments)
+            if self._capture_redacted_markup_images and tool_name == "mac_screenshot_markup"
+            else None
+        )
         started_ns = self._monotonic_ns()
         try:
             result = await self._transport(tool_name, arguments, timeout=timeout)
@@ -240,7 +293,14 @@ class AsyncNativeMCPTimelineTransport:
                 transport_failure_kind(error),
             )
             raise
-        self._record(operation, started_ns, "transport_returned", result=result)
+        event_sequence = self._record(operation, started_ns, "transport_returned", result=result)
+        if self._capture_redacted_markup_images and tool_name == "mac_screenshot_markup":
+            _best_effort_capture_redacted_markup(
+                self._timeline,
+                event_sequence,
+                markup_redactions,
+                result,
+            )
         return result
 
     @staticmethod
@@ -259,7 +319,7 @@ class AsyncNativeMCPTimelineTransport:
         *,
         result: Any = _NO_VALUE,
         computer_use_action: bool = False,
-    ) -> None:
+    ) -> int | None:
         duration_ms = 0
         if started_ns is not None:
             try:
@@ -274,7 +334,7 @@ class AsyncNativeMCPTimelineTransport:
             result_classification, tool_reported_delivery = _classify_tool_result(result)
         try:
             if computer_use_action:
-                self._timeline.record_computer_use_call(
+                event = self._timeline.record_computer_use_call(
                     action=operation,
                     duration_ms=int(duration_ms),
                     state=state,
@@ -283,7 +343,7 @@ class AsyncNativeMCPTimelineTransport:
                     tool_reported_delivery=tool_reported_delivery,
                 )
             else:
-                self._timeline.record_native_mcp_call(
+                event = self._timeline.record_native_mcp_call(
                     tool_name=operation,
                     duration_ms=int(duration_ms),
                     state=state,
@@ -291,9 +351,139 @@ class AsyncNativeMCPTimelineTransport:
                     result_classification=result_classification,
                     tool_reported_delivery=tool_reported_delivery,
                 )
+            sequence = getattr(event, "sequence", None)
+            return sequence if type(sequence) is int and sequence > 0 else None
         except BaseException:
             # Telemetry is optional and must not affect call, result, or exception semantics.
-            pass
+            return None
+
+
+def _normalized_markup_redactions(
+    arguments: Mapping[str, Any],
+) -> tuple[tuple[float, float, float, float], ...] | None:
+    """Copy only valid normalized redactions for a caller-authorized capture."""
+
+    try:
+        raw_redactions = arguments.get("redactions", _NO_VALUE) if isinstance(arguments, Mapping) else _NO_VALUE
+        if type(raw_redactions) is not list or not 1 <= len(raw_redactions) <= _MAX_MARKUP_REDACTIONS:
+            return None
+
+        normalized: list[tuple[float, float, float, float]] = []
+        expected_fields = frozenset({"x", "y", "width", "height"})
+        for item in raw_redactions:
+            if not isinstance(item, Mapping) or frozenset(item) != expected_fields:
+                return None
+            values: list[float] = []
+            for field in ("x", "y", "width", "height"):
+                value = item[field]
+                if type(value) not in (int, float):
+                    return None
+                number = float(value)
+                if not math.isfinite(number):
+                    return None
+                values.append(number)
+            x, y, width, height = values
+            if x < 0 or y < 0 or width <= 0 or height <= 0 or x + width > 1 or y + height > 1:
+                return None
+            normalized.append((x, y, width, height))
+        return tuple(normalized)
+    except BaseException:
+        # Invalid or unusual arguments only disable optional capture.
+        return None
+
+
+def _best_effort_capture_redacted_markup(
+    timeline: OperationTimeline,
+    event_sequence: int | None,
+    redactions: tuple[tuple[float, float, float, float], ...] | None,
+    result: Any,
+) -> None:
+    """Attach one successfully returned, explicitly redacted PNG when safe."""
+
+    try:
+        if type(event_sequence) is not int or event_sequence < 1 or not redactions:
+            return
+        if not isinstance(result, Mapping) or _mapping_value(result, "isError") is not False:
+            return
+
+        structured_content = _mapping_value(result, "structuredContent")
+        if not isinstance(structured_content, Mapping):
+            return
+        width = _mapping_value(structured_content, "width")
+        height = _mapping_value(structured_content, "height")
+        if type(width) is not int or type(height) is not int:
+            return
+        if not 1 <= width <= MAX_FRAME_DIMENSION or not 1 <= height <= MAX_FRAME_DIMENSION:
+            return
+        if width * height > MAX_FRAME_PIXELS:
+            return
+
+        content = _mapping_value(result, "content")
+        if type(content) is not list:
+            return
+        selected_block: Any = _NO_VALUE
+        image_count = 0
+        for block in content:
+            block_type = _mcp_block_value(block, "type")
+            if type(block_type) is str and block_type == "image":
+                image_count += 1
+                selected_block = block
+                if image_count > 1:
+                    return
+        if image_count != 1:
+            return
+
+        mime_type = _mcp_block_value(selected_block, "mimeType")
+        encoded_data = _mcp_block_value(selected_block, "data")
+        if type(mime_type) is not str or mime_type != "image/png" or type(encoded_data) is not str:
+            return
+        if not encoded_data or len(encoded_data) > MAX_MCP_IMAGE_BLOCK_BASE64_CHARS:
+            return
+        try:
+            encoded_bytes = encoded_data.encode("ascii")
+            png_bytes = base64.b64decode(encoded_bytes, validate=True)
+        except (UnicodeEncodeError, binascii.Error, ValueError):
+            return
+        if base64.b64encode(png_bytes) != encoded_bytes:
+            return
+        if not 1 <= len(png_bytes) <= MAX_FRAME_PNG_BYTES:
+            return
+        if (
+            len(png_bytes) < 24
+            or png_bytes[:8] != _PNG_SIGNATURE
+            or png_bytes[8:12] != b"\x00\x00\x00\r"
+            or png_bytes[12:16] != b"IHDR"
+            or int.from_bytes(png_bytes[16:20], "big") != width
+            or int.from_bytes(png_bytes[20:24], "big") != height
+        ):
+            return
+
+        pixel_masks = tuple(
+            (
+                math.floor(x * width),
+                math.floor(y * height),
+                math.ceil((x + normalized_width) * width) - math.floor(x * width),
+                math.ceil((y + normalized_height) * height) - math.floor(y * height),
+            )
+            for x, y, normalized_width, normalized_height in redactions
+        )
+        timeline.attach_redacted_mcp_image_block(
+            event_sequence,
+            image_block={"type": "image", "mimeType": "image/png", "data": encoded_data},
+            mask_rectangles=pixel_masks,
+        )
+    except BaseException:
+        # Capturing an optional frame must not alter the transport result or event.
+        pass
+
+
+def _mcp_block_value(block: Any, key: str) -> Any:
+    if isinstance(block, Mapping):
+        return _mapping_value(block, key)
+    try:
+        return getattr(block, key)
+    except AttributeError:
+        return _NO_VALUE
 
 
 __all__ = [

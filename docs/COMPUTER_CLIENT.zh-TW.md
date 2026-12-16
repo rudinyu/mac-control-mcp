@@ -222,6 +222,18 @@ async_transport = AsyncNativeMCPTimelineTransport(caller_async_tools_call, timel
 result = await async_transport(tool_name, arguments, timeout=10.0)
 ```
 
+兩個 native MCP wrapper 都可選擇 `capture_redacted_markup_images=True`，但預設為 `False`。明確啟用且工具名稱為 `mac_screenshot_markup` 時，wrapper 會複製呼叫參數中的非空 `redactions` 清單供該次呼叫使用；只有成功回傳後，才檢查 `structuredContent.width`／`height` 和 response 中唯一的 PNG image block。其他文字區塊的內容和 OCR／候選文字欄位不會被讀取；為計算 image block 數量，wrapper 只檢查各區塊的 `type`。每個遮蔽矩形必須是 MacControl 使用的 0..1 正規化座標，像素範圍向外取整，再交由 `attach_redacted_mcp_image_block(...)` 解碼並以不透明黑色重新遮蔽。PNG 尺寸須與明確回傳的尺寸相符，且沿用既有 base64、PNG、frame 和 timeline 上限。附加只關聯 recorder 為該次呼叫回傳的 event sequence；記錄或附加失敗都不改變原始 MCP 回傳值。沒有有效遮蔽、成功狀態、尺寸或唯一 PNG 時不附加 frame。
+
+```python
+native_transport = NativeMCPTimelineTransport(
+    caller_bound_tools_call,
+    timeline,
+    capture_redacted_markup_images=True,
+)
+```
+
+此選項不會修改或補上呼叫參數。原生 MCP event 仍只包含固定 enum 與狀態；frame record 則依既有 schema 保存遮蔽後 PNG、尺寸和像素遮罩矩形。預設關閉時，wrapper 不檢查 screenshot 的 redactions 參數或 image blocks。這是本機 fixture 驗證的 opt-in 路徑，沒有驗證實際畫面、遮罩位置或實機隱私。
+
 Async wrapper 只 `await` 一次並原樣轉交工具名稱、arguments 物件及 timeout，原樣回傳結果；未知工具也會 await 並透傳，但不記錄事件。取消不會被 shield；收到取消後只做同步 best-effort 記錄，隨即原樣重新拋出。transport 拋出的原例外或取消物件會原樣重新拋出。`asyncio.CancelledError` 和其他非 `Exception` 的 `BaseException` 都只記 `interrupted`。同步 wrapper 維持同步呼叫方式。
 
 包裝器只為固定 allowlist 記錄 `native_mcp` 路徑和工具名稱 enum：`mac_find`／`mac_menu_resolve` 固定標成 `snapshot` + `locate`；`mac_ui_tree`／`mac_screenshot`／`mac_screenshot_markup` 固定標成 `snapshot` + `readback`；`mac_ax_action`、`mac_ax_select_text`、`mac_mouse`、`mac_scroll`、`mac_type_text`、`mac_key` 固定標成 `action` + `action`。對名稱完全相同的 `mac_computer_use`，wrapper 只讀頂層 `action` 欄位；值符合既有 computer-use 固定 enum 時，改記 `computer_use_visual` 路徑與該 action enum（含 `wait_region`），不記入 `native_mcp` 工具清單。缺少、非字串、未知 action 或非 mapping arguments 都只透傳一次、不記錄。其他工具名稱仍原樣轉送但不記錄。wrapper 不查看其他 arguments；對 allowlist 工具的 mapping result，只檢查 exact-bool `isError`：`false` 時可記錄 `structuredContent.delivered` 中的 exact `true`／`false`／`"unknown"`；`true` 時記為 `tool_reported_error`，並且只在單一 text content、UTF-8 不超過 4 KiB、JSON 無重複 key 時讀取 `error.delivered`。其他 response 欄位、錯誤文字、圖片和 exception 詳情都不保存。transport 拋錯時仍只記 `timeout`、`transport_error` 或 `interrupted` 固定分類；MCP `isError` 是正常回傳，與 `transport_raised` 分開。原 transport 收到同一個工具名稱、arguments 物件和 timeout，回傳物件與拋出的例外也保持原樣。這不會加重試或呼叫 provider API；使用時仍由呼叫端決定原工具的參數與操作。
