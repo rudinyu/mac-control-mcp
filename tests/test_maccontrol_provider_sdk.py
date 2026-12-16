@@ -1,4 +1,4 @@
-"""Offline tests for optional official-SDK call adapters."""
+"""Offline official-SDK callback and bounded-loop integration tests."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import asyncio
 import importlib.util
 import json
 import sys
+import tempfile
 import unittest
 from collections.abc import Mapping
 from pathlib import Path
@@ -13,6 +14,14 @@ from types import SimpleNamespace
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from test_maccontrol_mcp_transport_e2e import (
+    APP_NAME,
+    WINDOW_ID,
+    _argv as _stdio_fixture_argv,
+    _events as _stdio_fixture_events,
+)
 
 from clients.maccontrol_provider_sdk import (
     make_anthropic_messages_callback,
@@ -20,6 +29,17 @@ from clients.maccontrol_provider_sdk import (
     make_async_openai_responses_callback,
     make_openai_responses_callback,
 )
+from clients.maccontrol_anthropic_loop import run_anthropic_messages_loop_async
+from clients.maccontrol_computer import (
+    ANTHROPIC_TOOLSET,
+    AsyncAnthropicComputerAdapter,
+    OpenAIComputerAdapter,
+)
+from clients.maccontrol_mcp_session import (
+    AsyncMacControlMCPSession,
+    MacControlMCPSession,
+)
+from clients.maccontrol_openai_loop import run_openai_responses_loop
 
 
 HAS_HTTPX2 = importlib.util.find_spec("httpx2") is not None
@@ -231,6 +251,81 @@ class OfflineOpenAISDKMockTransportTests(unittest.TestCase):
         self.assertEqual(call["call_id"], "call_offline_fixture")
         self.assertEqual(call["actions"], [{"type": "screenshot"}])
 
+    @unittest.skipUnless(HAS_HTTPX2 and HAS_OPENAI, "optional openai/httpx2 packages are not installed")
+    def test_official_client_runs_bounded_loop_through_local_stdio_fixture(self) -> None:
+        import httpx2
+        from openai import OpenAI
+
+        received: list[dict[str, Any]] = []
+        responses = [
+            _openai_loop_tool_response("response-screen", "call-screen", {"type": "screenshot"}),
+            _openai_loop_tool_response(
+                "response-click",
+                "call-click",
+                {"type": "click", "button": "left", "x": 5, "y": 7},
+            ),
+            _openai_loop_final_response("response-final"),
+        ]
+
+        def handle_request(request: Any) -> Any:
+            self.assertEqual(request.method, "POST")
+            self.assertEqual(request.url.host, "127.0.0.1")
+            self.assertEqual(request.url.path, "/v1/responses")
+            received.append(json.loads(request.content))
+            return httpx2.Response(200, json=responses.pop(0), request=request)
+
+        http_client = httpx2.Client(
+            transport=httpx2.MockTransport(handle_request),
+            trust_env=False,
+        )
+        client = OpenAI(
+            api_key="sk-test-placeholder",
+            base_url="http://127.0.0.1:1/v1",
+            http_client=http_client,
+            max_retries=0,
+        )
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                marker = str(Path(directory) / "events")
+                session = MacControlMCPSession(
+                    _stdio_fixture_argv(marker),
+                    startup_timeout=2.0,
+                    operation_timeout=2.0,
+                    close_timeout=2.0,
+                )
+                child = session._process
+                try:
+                    result = run_openai_responses_loop(
+                        make_openai_responses_callback(client),
+                        OpenAIComputerAdapter(session, app=APP_NAME, window_id=WINDOW_ID, timeout=2.0),
+                        _openai_loop_initial_request(),
+                        max_model_turns=3,
+                        max_computer_calls=2,
+                    )
+                finally:
+                    session.close()
+
+                self.assertEqual(child.poll(), 0)
+                self.assertTrue(result.completed)
+                self.assertEqual((result.model_turns, result.computer_calls), (3, 2))
+                self.assertEqual(len(received), 3)
+                self.assertEqual(
+                    [request.get("previous_response_id") for request in received],
+                    [None, "response-screen", "response-click"],
+                )
+                self.assertEqual(received[1]["input"][0]["call_id"], "call-screen")
+                self.assertEqual(received[1]["input"][0]["output"]["type"], "computer_screenshot")
+                self.assertEqual(received[2]["input"][0]["call_id"], "call-click")
+                self.assertEqual(_stdio_fixture_events(marker), [
+                    "initialize",
+                    "notifications/initialized",
+                    "tools/call",
+                    "tools/call",
+                    "eof",
+                ])
+        finally:
+            client.close()
+
 
 class AsyncOfflineOpenAISDKMockTransportTests(unittest.IsolatedAsyncioTestCase):
     @unittest.skipUnless(HAS_HTTPX2 and HAS_OPENAI, "optional openai/httpx2 packages are not installed")
@@ -364,6 +459,85 @@ class AsyncOfflineAnthropicSDKMockTransportTests(unittest.IsolatedAsyncioTestCas
         self.assertEqual(tool_use["toolset_name"], "computer")
         self.assertEqual(tool_use["input"], {})
 
+    @unittest.skipUnless(HAS_HTTPX2 and HAS_ANTHROPIC, "optional anthropic/httpx2 packages are not installed")
+    async def test_official_async_client_runs_bounded_loop_through_local_stdio_fixture(self) -> None:
+        import httpx2
+        from anthropic import AsyncAnthropic
+
+        received: list[dict[str, Any]] = []
+        responses = [
+            _anthropic_loop_tool_response("message-screen", "tool-screen", "screenshot", {}),
+            _anthropic_loop_tool_response(
+                "message-click", "tool-click", "left_click", {"coordinate": [5, 7]}
+            ),
+            _anthropic_loop_final_response("message-final"),
+        ]
+
+        def handle_request(request: Any) -> Any:
+            self.assertEqual(request.method, "POST")
+            self.assertEqual(request.url.host, "127.0.0.1")
+            self.assertEqual(request.url.path, "/v1/messages")
+            received.append(json.loads(request.content))
+            return httpx2.Response(200, json=responses.pop(0), request=request)
+
+        http_client = httpx2.AsyncClient(
+            transport=httpx2.MockTransport(handle_request),
+            trust_env=False,
+        )
+        client = AsyncAnthropic(
+            api_key="sk-test-placeholder",
+            base_url="http://127.0.0.1",
+            http_client=http_client,
+            max_retries=0,
+        )
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                marker = str(Path(directory) / "events")
+                session = AsyncMacControlMCPSession(
+                    _stdio_fixture_argv(marker),
+                    startup_timeout=2.0,
+                    operation_timeout=2.0,
+                    close_timeout=2.0,
+                )
+                child = None
+                try:
+                    async with session:
+                        child = session._process
+                        result = await run_anthropic_messages_loop_async(
+                            make_async_anthropic_messages_callback(client),
+                            AsyncAnthropicComputerAdapter(
+                                session, app=APP_NAME, window_id=WINDOW_ID, timeout=2.0
+                            ),
+                            _anthropic_loop_initial_request(),
+                            max_model_turns=3,
+                            max_computer_blocks=2,
+                        )
+                finally:
+                    await session.close()
+
+                self.assertIsNotNone(child)
+                self.assertEqual(await child.wait(), 0)
+                self.assertTrue(result.completed)
+                self.assertEqual((result.model_turns, result.computer_blocks), (3, 2))
+                self.assertEqual(len(received), 3)
+                self.assertEqual(
+                    received[1]["messages"][-1]["content"][0]["tool_use_id"],
+                    "tool-screen",
+                )
+                self.assertEqual(
+                    received[2]["messages"][-1]["content"][0]["tool_use_id"],
+                    "tool-click",
+                )
+                self.assertEqual(_stdio_fixture_events(marker), [
+                    "initialize",
+                    "notifications/initialized",
+                    "tools/call",
+                    "tools/call",
+                    "eof",
+                ])
+        finally:
+            await client.close()
+
 
 def _openai_computer_call_response() -> dict[str, Any]:
     return {
@@ -430,6 +604,66 @@ def _anthropic_tool_use_response() -> dict[str, Any]:
             "cache_read_input_tokens": 0,
         },
     }
+
+
+def _openai_loop_initial_request() -> dict[str, Any]:
+    return {
+        "model": "synthetic-openai-model",
+        "input": [{"role": "user", "content": "offline fixture"}],
+        "tools": [{"type": "computer", "display_width": 64, "display_height": 48}],
+    }
+
+
+def _openai_loop_tool_response(
+    response_id: str,
+    call_id: str,
+    action: Mapping[str, Any],
+) -> dict[str, Any]:
+    response = _openai_computer_call_response()
+    response["id"] = response_id
+    response["output"][0]["call_id"] = call_id
+    response["output"][0]["actions"] = [dict(action)]
+    return response
+
+
+def _openai_loop_final_response(response_id: str) -> dict[str, Any]:
+    response = _openai_computer_call_response()
+    response["id"] = response_id
+    response["output"] = []
+    return response
+
+
+def _anthropic_loop_initial_request() -> dict[str, Any]:
+    return {
+        "model": "synthetic-anthropic-model",
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "offline fixture"}],
+        "tools": [{"type": ANTHROPIC_TOOLSET}],
+    }
+
+
+def _anthropic_loop_tool_response(
+    response_id: str,
+    tool_id: str,
+    name: str,
+    tool_input: Mapping[str, Any],
+) -> dict[str, Any]:
+    response = _anthropic_tool_use_response()
+    response["id"] = response_id
+    response["content"][0].update({
+        "id": tool_id,
+        "name": name,
+        "input": dict(tool_input),
+    })
+    return response
+
+
+def _anthropic_loop_final_response(response_id: str) -> dict[str, Any]:
+    response = _anthropic_tool_use_response()
+    response["id"] = response_id
+    response["content"] = []
+    response["stop_reason"] = "end_turn"
+    return response
 
 
 if __name__ == "__main__":
