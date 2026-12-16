@@ -22,11 +22,15 @@ private struct AppKitMenuPathReader: MenuPathNodeReader {
     private let fixture: AppKitMenuFixture
     private let menuBarItemIdentities: Set<ObjectIdentifier>
     private let hideCollapsedSubmenus: Bool
+    private let flattenSubmenuItems: Bool
 
-    init(fixture: AppKitMenuFixture, hideCollapsedSubmenus: Bool = false) {
+    init(fixture: AppKitMenuFixture,
+         hideCollapsedSubmenus: Bool = false,
+         flattenSubmenuItems: Bool = false) {
         self.fixture = fixture
         self.menuBarItemIdentities = Set(fixture.menuBar.items.map(ObjectIdentifier.init))
         self.hideCollapsedSubmenus = hideCollapsedSubmenus
+        self.flattenSubmenuItems = flattenSubmenuItems
     }
 
     func role(for identity: ObjectIdentifier) -> String? {
@@ -76,6 +80,13 @@ private struct AppKitMenuPathReader: MenuPathNodeReader {
             return .complete(items.map { .item($0) })
         case .item(let item):
             guard let submenu = item.submenu else { return .complete([]) }
+            if flattenSubmenuItems {
+                let items = submenu.items
+                guard items.count <= maximumCount else {
+                    return .exceededLimit(observedAtLeast: items.count)
+                }
+                return .complete(items.map { .item($0) })
+            }
             return .complete([.menu(submenu)])
         }
     }
@@ -158,9 +169,10 @@ private final class AppKitMenuFixture {
 private struct MenuPathAppKitIntegration {
     static func main() throws {
         try testMenuPathResolverAgainstInMemoryAppKitMenus()
+        try testMenuPathResolverAgainstFlattenedAppKitSubmenuItems()
         try testSubmenuOpeningDispatchesOnlySelectedIntermediateItems()
         try testLeafAttemptAcknowledgementAndUnknownOutcomeHaveOneEffect()
-        print("MenuPathAppKitIntegration passed: exact in-memory NSMenu paths, read-only default, selected intermediate dispatch, selected leaf dispatch, and one-effect unknown outcome were verified. No AX/MCP handler, Accessibility API, GUI, or real app was used.")
+        print("MenuPathAppKitIntegration passed: exact in-memory NSMenu paths with wrapped and direct submenu items, read-only default, selected intermediate dispatch, selected leaf dispatch, and one-effect unknown outcome were verified. No AX/MCP handler, Accessibility API, GUI, or real app was used.")
     }
 
     private static func testMenuPathResolverAgainstInMemoryAppKitMenus() throws {
@@ -203,6 +215,29 @@ private struct MenuPathAppKitIntegration {
               fixture.actions.acknowledgements.isEmpty,
               fixture.actions.effects.isEmpty else {
             throw FixtureFailure("Read-only menu resolution unexpectedly dispatched an AppKit target/action.")
+        }
+    }
+
+    private static func testMenuPathResolverAgainstFlattenedAppKitSubmenuItems() throws {
+        let fixture = AppKitMenuFixture()
+        let root = AppKitMenuNode.menu(fixture.menuBar)
+        let reader = AppKitMenuPathReader(fixture: fixture, flattenSubmenuItems: true)
+        let resolver = MenuPathResolver()
+
+        let result = resolver.resolve(["File", "Export"], from: root, using: reader)
+        guard case .success(let path) = result,
+              path.steps.map(\.component) == ["File", "Export"],
+              path.steps.map(\.role) == ["AXMenuBarItem", "AXMenuItem"],
+              path.identities == [ObjectIdentifier(fixture.fileItem), ObjectIdentifier(fixture.exportItem)],
+              let target = path.target,
+              case .item(let exportItem) = target,
+              ObjectIdentifier(exportItem) == ObjectIdentifier(fixture.exportItem) else {
+            throw FixtureFailure("The flattened AppKit File → Export path did not resolve to the exact NSMenuItem leaf.")
+        }
+        guard fixture.actions.attempts.isEmpty,
+              fixture.actions.acknowledgements.isEmpty,
+              fixture.actions.effects.isEmpty else {
+            throw FixtureFailure("Flattened AppKit menu resolution unexpectedly dispatched an NSMenuItem target/action.")
         }
     }
 
