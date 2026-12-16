@@ -27,6 +27,10 @@ enum FrontmostApplicationChange: Equatable {
     case unchanged
     case changed
     case unavailable
+
+    var requiresPause: Bool {
+        self != .unchanged
+    }
 }
 
 /// Holds only the current baseline identity and fails closed when it cannot be verified.
@@ -54,5 +58,77 @@ struct FrontmostApplicationChangeDetector {
             return .changed
         }
         return .unchanged
+    }
+}
+
+/// Delivers activation notifications through an injectable NotificationCenter and keeps
+/// observer ownership bounded to the period in which local control is being monitored.
+final class FrontmostApplicationActivationMonitor {
+    typealias IdentityReader = (Notification) -> FrontmostApplicationIdentity?
+    typealias ChangeHandler = (FrontmostApplicationChange) -> Void
+
+    private let notificationCenter: NotificationCenter
+    private let notificationName: Notification.Name
+    private let deliveryQueue: OperationQueue?
+    private let identityReader: IdentityReader
+    private var detector = FrontmostApplicationChangeDetector()
+    private var observer: NSObjectProtocol?
+    private var changeHandler: ChangeHandler?
+
+    var isMonitoring: Bool { observer != nil }
+
+    init(
+        notificationCenter: NotificationCenter,
+        notificationName: Notification.Name,
+        deliveryQueue: OperationQueue? = .main,
+        identityReader: @escaping IdentityReader
+    ) {
+        self.notificationCenter = notificationCenter
+        self.notificationName = notificationName
+        self.deliveryQueue = deliveryQueue
+        self.identityReader = identityReader
+    }
+
+    /// Starts or refreshes the baseline without ever installing duplicate observers.
+    @discardableResult
+    func start(
+        baselineIdentity: FrontmostApplicationIdentity?,
+        onChange: @escaping ChangeHandler
+    ) -> Bool {
+        guard let baselineIdentity,
+              detector.start(identity: baselineIdentity) else {
+            stop()
+            return false
+        }
+
+        changeHandler = onChange
+        guard observer == nil else { return true }
+
+        observer = notificationCenter.addObserver(
+            forName: notificationName,
+            object: nil,
+            queue: deliveryQueue
+        ) { [weak self] notification in
+            self?.receive(notification)
+        }
+        return observer != nil
+    }
+
+    func stop() {
+        if let observer {
+            notificationCenter.removeObserver(observer)
+            self.observer = nil
+        }
+        changeHandler = nil
+        _ = detector.start(identity: nil)
+    }
+
+    private func receive(_ notification: Notification) {
+        let result = detector.observe(identity: identityReader(notification))
+        changeHandler?(result)
+    }
+
+    deinit {
+        if let observer { notificationCenter.removeObserver(observer) }
     }
 }

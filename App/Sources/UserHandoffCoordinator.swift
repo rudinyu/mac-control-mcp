@@ -19,6 +19,16 @@ final class UserHandoffCoordinator: ObservableObject {
     private var acknowledgedPauseLock: SharedLock?
     private var localHIDActivityDetector = LocalHIDActivityDetector()
     private var frontmostApplicationChangeDetector = FrontmostApplicationChangeDetector()
+    private lazy var frontmostApplicationActivationMonitor = FrontmostApplicationActivationMonitor(
+        notificationCenter: NSWorkspace.shared.notificationCenter,
+        notificationName: NSWorkspace.didActivateApplicationNotification,
+        identityReader: { notification in
+            guard let application = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else {
+                return nil
+            }
+            return Self.identity(for: application)
+        }
+    )
     private var localHIDActivityTimer: Timer?
 
     var shouldPreventTermination: Bool {
@@ -46,6 +56,7 @@ final class UserHandoffCoordinator: ObservableObject {
             }
         } catch {
             // An unreadable state must not be represented as permission to let agents continue.
+            frontmostApplicationActivationMonitor.stop()
             isPaused = true
             isAcknowledged = false
             problem = String(localized: "MacControl could not verify the local handoff state. Agent input is blocked until you return control.")
@@ -159,6 +170,9 @@ final class UserHandoffCoordinator: ObservableObject {
                 if let retainedLockAfterFailure {
                     self.acknowledgedPauseLock = retainedLockAfterFailure
                 }
+                if self.isPaused {
+                    self.frontmostApplicationActivationMonitor.stop()
+                }
             }
         }
     }
@@ -171,7 +185,16 @@ final class UserHandoffCoordinator: ObservableObject {
     }
 
     private func establishFrontmostApplicationBaseline() -> Bool {
-        frontmostApplicationChangeDetector.start(identity: currentFrontmostApplicationIdentity())
+        let identity = currentFrontmostApplicationIdentity()
+        guard frontmostApplicationChangeDetector.start(identity: identity) else {
+            frontmostApplicationActivationMonitor.stop()
+            return false
+        }
+        return frontmostApplicationActivationMonitor.start(baselineIdentity: identity) { [weak self] change in
+            Task { @MainActor [weak self] in
+                self?.handleFrontmostApplicationActivation(change)
+            }
+        }
     }
 
     private func startLocalHIDActivityTimer() {
@@ -208,9 +231,25 @@ final class UserHandoffCoordinator: ObservableObject {
         }
     }
 
+    private func handleFrontmostApplicationActivation(_ activationChange: FrontmostApplicationChange) {
+        guard !isPaused, !isChanging, activationChange.requiresPause else { return }
+        switch activationChange {
+        case .unchanged:
+            return
+        case .changed:
+            self.change(to: true, issueAfterSuccess: frontmostApplicationChangedMessage)
+        case .unavailable:
+            self.change(to: true, issueAfterSuccess: frontmostApplicationMonitoringUnavailableMessage)
+        }
+    }
+
     private func currentFrontmostApplicationIdentity() -> FrontmostApplicationIdentity? {
         guard let application = NSWorkspace.shared.frontmostApplication else { return nil }
-        return FrontmostApplicationIdentity(
+        return Self.identity(for: application)
+    }
+
+    private static func identity(for application: NSRunningApplication) -> FrontmostApplicationIdentity? {
+        FrontmostApplicationIdentity(
             bundleIdentifier: application.bundleIdentifier,
             processIdentifier: application.processIdentifier,
             processStartTime: application.launchDate?.timeIntervalSince1970
