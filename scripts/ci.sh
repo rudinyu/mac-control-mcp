@@ -89,6 +89,14 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/Shared/Cancellation.swift" "$project_dir/Sources/MacControl/RefRegistry.swift" \
   "$project_dir/tests/RefRegistryTests.swift" \
   -o "$project_dir/.build/ref-registry-tests"
+swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/Sources/Shared/CurtainState.swift" "$project_dir/Sources/Shared/AgentDisplayPlacement.swift" \
+  "$project_dir/Sources/Shared/OperationPrompt.swift" "$project_dir/Sources/Shared/Cancellation.swift" \
+  "$project_dir/Sources/Shared/JSON.swift" "$project_dir/Sources/MacControl/Failure.swift" \
+  "$project_dir/Sources/MacControl/SharedLock.swift" "$project_dir/Sources/MacControl/TargetProcessScheduler.swift" \
+  "$project_dir/Sources/MacControl/ComputerUseSessionRegistry.swift" "$project_dir/Sources/MacControl/RefRegistry.swift" \
+  "$project_dir/tests/Session01SyntheticMCPServer.swift" \
+  -o "$project_dir/.build/session01-synthetic-mcp-server"
 (
   set -f; IFS=$line_break
   swiftc -module-cache-path "$cache" -parse-as-library $(project_files "$menu_path_test_sources") \
@@ -302,6 +310,9 @@ python3 -B "$project_dir/tests/test_maccontrol_openai_loop.py"
 python3 -B "$project_dir/tests/test_maccontrol_anthropic_loop.py"
 python3 -B "$project_dir/tests/test_maccontrol_provider_sdk.py"
 python3 -B "$project_dir/tests/test_maccontrol_mcp_session.py"
+# Two production MacControlMCPSession clients exercise only the local synthetic Swift fixture and production coordination stores.
+python3 -B "$project_dir/tests/test_session01_mcp_clients.py" \
+  "$project_dir/.build/session01-synthetic-mcp-server"
 # SDK-free provider loops use real local stdio sessions backed only by the synthetic MCP fixture.
 python3 -B "$project_dir/tests/test_maccontrol_mcp_transport_e2e.py"
 # Read-only local-process discovery uses only initialize/initialized and tools/list; it never calls a tool.
