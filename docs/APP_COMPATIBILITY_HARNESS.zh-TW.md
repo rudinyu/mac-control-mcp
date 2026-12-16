@@ -191,3 +191,9 @@ Stage Manager 關閉後，以當時僅支援「單一低信心候選」的 ROI �
 另以合成 AX-opaque fixture 驗收截圖 token 與輸入授權：普通截圖後使用 `keyboard_ready=false` 的狀態送出 type，回報 `FOCUS_LOST`；點擊後 Unicode 文字由接收端精確讀回一次；重放同一點擊 token 回報 `STALE_SCREENSHOT`。前景與實體游標保持不變，Stage Manager 已還原。這些結果限於合成 App，不能視為 LINE 或 WeChat 真實搜尋欄輸入驗收。
 
 另有 LINE 26.6.0 單次背景點擊後的觀察紀錄：全尺寸 `2130x1532` 背景截圖正向辨識到空白提示；以 `sky_click` 點擊一次後取得 6 張普通截圖，6 張逐影格皆為 `not_observed`，摘要為 `no_candidate_pixels_observed`，`host_state_status=verified`，且每張截圖回報 `keyboard_ready=false`。click 計數為 1，type、key、Enter、send 均為 0；前景 App 與實體游標未變，Stage Manager 已還原。這不是唯讀診斷，也不構成輸入驗收；沒有候選像素不能證明欄位未取得焦點。
+
+## 2026-12-16 背景 AX／截圖驗收前置檢查（未進入輸入測試）
+
+唯讀 `mac_status` 回報 Accessibility 與 Screen Recording 可用、Screen Curtain 關閉、桌面未鎖定、單一顯示器，當時前景為 WeChat。LINE 的 `mac_window list` 找到主 AXWindow 與一個 1×1 離屏 AXWindow。針對 `Search` AXTextField 的 `mac_find` 回報 `read_error`／`complete=false`；後續 `mac_ui_tree` 達 200 元素上限，讀取一頁額外直接子項也未找到搜尋欄，故不能據此判定控制項不存在。指定 LINE 主視窗的背景 `mac_screenshot` 回報 `ACTION_UNSUPPORTED`：ScreenCaptureKit 的視窗 owner 或完整 frame 與 AXWindow 不匹配；工具回報 LINE 留在背景，沒有提供影像。沒有送出滑鼠或鍵盤事件。
+
+WeChat 當時已是前景 App，唯讀 `mac_find` 對 `Search` AXTextField／AXSearchField 均無命中，完整 58 元素 AX tree 也沒有 search role。為避免操作前景工作階段，沒有對 WeChat 輸入、點擊或擷取畫面。此次沒有取得 macOS 或兩款 App 的版本，因此 LINE／WeChat 背景搜尋欄 acceptance 均為 **NOT RUN**；這次檢查只記錄現場 AX／截圖限制，不代表搜尋欄不存在或操作失敗。
