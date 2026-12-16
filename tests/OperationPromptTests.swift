@@ -12,8 +12,17 @@ private struct OperationPromptTests {
             try runPromptRegistryReaperChild(arguments: CommandLine.arguments)
             return
         }
+        if CommandLine.arguments.count == 5, CommandLine.arguments[1] == "--hold-prompt-lock" {
+            try runRegistryLockHolderChild(arguments: CommandLine.arguments)
+            return
+        }
         testClientNameSanitizationAndFallback()
         testPresentationContextAndCapturePolicy()
+        try testOverviewAggregatesHelpersFromNeutralRuntime()
+        try testOverviewBoundsEntriesAndLeavesExpiredRecordsUntouched()
+        try testOverviewUsesUnavailableForMissingOrCorruptRegistry()
+        try testOverviewBusyRegistryLockIsUnavailable()
+        testOverviewPresentationContainsOnlyDisplayMetadata()
         try testConcurrentProcessReservationAndRetirement()
         try testFailedPresentationRetiresReservation()
         try testReaperSkipsBusyRegistryLock()
@@ -128,6 +137,210 @@ private struct OperationPromptTests {
                 bundleIdentifier: OperationPromptWindowPolicy.helperBundleIdentifier)
               && !OperationPromptWindowPolicy.excludesCaptureWindow(bundleIdentifier: "com.apple.Safari"),
               "display-capture policy filters only Helper windows")
+    }
+
+    private static func testOverviewAggregatesHelpersFromNeutralRuntime() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let helpers = [
+            (UUID(), "Claude Desktop", "Fixture Browser", OperationPromptLocation.desktop, Int32(241), UInt32(501)),
+            (UUID(), "Codex", "Fixture Editor", OperationPromptLocation.background, Int32(242), UInt32(502))
+        ]
+        for (id, client, app, location, pid, windowID) in helpers {
+            let context = OperationPromptContext(clientName: client, targetApp: app, location: location)
+            _ = try OperationPromptIPCStore.reserve(instanceID: id, processID: pid, context: context,
+                                                    at: root, now: 100)
+            try OperationPromptIPCStore.setWindowID(windowID, for: id, at: root, now: 100)
+        }
+
+        let otherAppSupport = root.appendingPathComponent(
+            "Library/Application Support/OtherApp/operation-prompts", isDirectory: true)
+        try FileManager.default.createDirectory(at: otherAppSupport, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let decoyID = UUID()
+        let decoy = OperationPromptRecord(
+            instanceID: decoyID, processID: 243, slot: 0, windowID: 503,
+            context: OperationPromptContextRecord(OperationPromptContext(
+                clientName: "Other app support decoy", targetApp: "Wrong App",
+                location: .background)), updatedAt: 100)
+        let decoyURL = otherAppSupport.appendingPathComponent("prompt-\(decoyID.uuidString.lowercased()).json")
+        try CurtainPrivateFile.writeAtomically(try JSONEncoder().encode(decoy), to: decoyURL)
+
+        guard let runtime = try CurtainIPCStore.directoryURL(baseDirectory: root, create: false) else {
+            fatalError("the synthetic neutral runtime directory was not created")
+        }
+        let promptDirectory = runtime.appendingPathComponent("operation-prompts", isDirectory: true)
+        check(runtime.lastPathComponent == "tw.com.eaman.MacControl.curtain"
+              && promptDirectory.lastPathComponent == "operation-prompts",
+              "overview reads through the existing app-neutral CurtainIPCStore runtime path")
+
+        let presentation = OperationPromptOverviewPolicy.read(at: root, now: 100)
+        guard case let .available(activeCount, entries, omittedCount) = presentation else {
+            fatalError("a valid synthetic registry must be available")
+        }
+        check(activeCount == 2 && omittedCount == 0
+              && entries == [
+                OperationPromptOverviewEntry(clientName: "Claude Desktop", targetApp: "Fixture Browser",
+                                             location: .desktop),
+                OperationPromptOverviewEntry(clientName: "Codex", targetApp: "Fixture Editor",
+                                             location: .background)
+              ],
+              "the overview aggregates multiple Helper registrations using only sanitized display context")
+        check(FileManager.default.fileExists(atPath: decoyURL.path)
+              && !String(describing: presentation).contains("Other app support decoy"),
+              "the overview ignores and leaves another app's synthetic Application Support data untouched")
+    }
+
+    private static func testOverviewBoundsEntriesAndLeavesExpiredRecordsUntouched() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        for index in 0..<8 {
+            let id = UUID()
+            _ = try OperationPromptIPCStore.reserve(
+                instanceID: id, processID: Int32(300 + index),
+                context: OperationPromptContext(clientName: "Client \(index)", targetApp: "Fixture \(index)",
+                                                location: index.isMultiple(of: 2) ? .background : .desktop),
+                at: root, now: 90)
+        }
+        let expiredID = UUID()
+        _ = try OperationPromptIPCStore.reserve(
+            instanceID: expiredID, processID: 399,
+            context: OperationPromptContext(clientName: "Expired client", targetApp: "Expired app",
+                                            location: .background),
+            at: root, now: 50)
+        let promptDirectory = try overviewPromptDirectory(at: root)
+        let expiredURL = promptDirectory.appendingPathComponent("prompt-\(expiredID.uuidString.lowercased()).json")
+
+        let presentation = OperationPromptOverviewPolicy.read(at: root, now: 111)
+        guard case let .available(activeCount, entries, omittedCount) = presentation else {
+            fatalError("an expired record beside valid registrations must leave the overview available")
+        }
+        check(activeCount == 8 && entries.count == OperationPromptOverviewPolicy.maximumVisibleEntries
+              && omittedCount == 2,
+              "the overview retains the exact aggregate count and bounds the displayed list")
+        check(entries.first == OperationPromptOverviewEntry(clientName: "Client 0", targetApp: "Fixture 0",
+                                                            location: .background)
+              && entries.last == OperationPromptOverviewEntry(clientName: "Client 5", targetApp: "Fixture 5",
+                                                             location: .desktop),
+              "the bounded list uses deterministic sanitized display ordering")
+        check(FileManager.default.fileExists(atPath: expiredURL.path),
+              "the read-only overview ignores expired records without deleting registry files")
+
+        let oversizedRoot = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: oversizedRoot) }
+        let firstID = UUID()
+        _ = try OperationPromptIPCStore.reserve(
+            instanceID: firstID, processID: 500,
+            context: OperationPromptContext(clientName: "Client 0", targetApp: "Fixture App",
+                                            location: .background),
+            at: oversizedRoot, now: 100)
+        let oversizedDirectory = try overviewPromptDirectory(at: oversizedRoot)
+        for index in 1...OperationPromptIPCStore.maximumOverviewRecordFiles {
+            let id = UUID()
+            let record = OperationPromptRecord(
+                instanceID: id, processID: Int32(500 + index), slot: index, windowID: nil,
+                context: OperationPromptContextRecord(OperationPromptContext(
+                    clientName: "Client \(index)", targetApp: "Fixture App", location: .background)),
+                updatedAt: 100)
+            let url = oversizedDirectory.appendingPathComponent("prompt-\(id.uuidString.lowercased()).json")
+            try CurtainPrivateFile.writeAtomically(try JSONEncoder().encode(record), to: url)
+        }
+        check(OperationPromptOverviewPolicy.read(at: oversizedRoot, now: 100) == .unavailable,
+              "an oversized record directory is unavailable rather than partially counted")
+    }
+
+    private static func testOverviewUsesUnavailableForMissingOrCorruptRegistry() throws {
+        let missingRoot = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: missingRoot) }
+        check(OperationPromptOverviewPolicy.read(at: missingRoot, now: 100) == .unavailable,
+              "a missing runtime registry is unavailable rather than a false zero")
+
+        let corruptRoot = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: corruptRoot) }
+        let id = UUID()
+        _ = try OperationPromptIPCStore.reserve(
+            instanceID: id, processID: 411,
+            context: OperationPromptContext(clientName: "Synthetic client", targetApp: "Fixture App",
+                                            location: .desktop),
+            at: corruptRoot, now: 100)
+        let recordURL = try overviewPromptDirectory(at: corruptRoot)
+            .appendingPathComponent("prompt-\(id.uuidString.lowercased()).json")
+        try CurtainPrivateFile.writeAtomically(Data("{not-json".utf8), to: recordURL)
+        check(OperationPromptOverviewPolicy.read(at: corruptRoot, now: 100) == .unavailable,
+              "a corrupt registry is unavailable rather than a false zero")
+    }
+
+    private static func testOverviewBusyRegistryLockIsUnavailable() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let id = UUID()
+        _ = try OperationPromptIPCStore.reserve(
+            instanceID: id, processID: 412,
+            context: OperationPromptContext(clientName: "Synthetic client", targetApp: "Fixture App",
+                                            location: .desktop),
+            at: root, now: 100)
+        let readyURL = root.appendingPathComponent("lock-holder-ready")
+        let releaseURL = root.appendingPathComponent("release-lock-holder")
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
+        child.arguments = ["--hold-prompt-lock", root.path, readyURL.path, releaseURL.path]
+        child.standardOutput = FileHandle.nullDevice
+        child.standardError = FileHandle.nullDevice
+        try child.run()
+        defer {
+            try? Data().write(to: releaseURL)
+            if child.isRunning { terminateAndWait(child) }
+        }
+
+        let readyDeadline = Date().addingTimeInterval(3)
+        while !FileManager.default.fileExists(atPath: readyURL.path) && Date() < readyDeadline {
+            if !child.isRunning { break }
+            usleep(10_000)
+        }
+        guard FileManager.default.fileExists(atPath: readyURL.path) else {
+            terminateAndWait(child)
+            fatalError("the synthetic Helper did not acquire the registry lock")
+        }
+
+        let startedAt = Date()
+        let presentation = OperationPromptOverviewPolicy.read(at: root, now: 100)
+        let readDuration = Date().timeIntervalSince(startedAt)
+        try Data().write(to: releaseURL)
+        let childExited = waitForChild(child, timeout: 3)
+        if !childExited { terminateAndWait(child) }
+
+        check(presentation == .unavailable && readDuration < 1,
+              "a busy Helper-owned exclusive flock makes the overview promptly unavailable")
+        check(childExited && child.terminationStatus == 0,
+              "the synthetic lock holder exits after its release barrier")
+    }
+
+    private static func testOverviewPresentationContainsOnlyDisplayMetadata() {
+        let id = UUID(uuidString: "F0000000-0000-4000-8000-000000000001")!
+        let record = OperationPromptRecord(
+            instanceID: id, processID: 987_654_321, slot: 12, windowID: 765_432_109,
+            context: OperationPromptContextRecord(OperationPromptContext(
+                clientName: "Visible client", targetApp: "Visible app", location: .background)),
+            updatedAt: 100)
+        let presentation = OperationPromptOverviewPolicy.presentation(for: [record])
+        guard case let .available(activeCount, entries, omittedCount) = presentation,
+              let entry = entries.first else {
+            fatalError("the synthetic record should produce one display entry")
+        }
+        let fieldNames = Mirror(reflecting: entry).children.compactMap(\.label)
+        check(activeCount == 1 && omittedCount == 0
+              && fieldNames == ["clientName", "targetApp", "location"]
+              && !String(describing: presentation).contains(id.uuidString)
+              && !String(describing: presentation).contains("987654321")
+              && !String(describing: presentation).contains("765432109"),
+              "the presentation model contains only client, target app, location, and aggregate counts")
+    }
+
+    private static func overviewPromptDirectory(at root: URL) throws -> URL {
+        guard let runtime = try CurtainIPCStore.directoryURL(baseDirectory: root, create: false) else {
+            throw CurtainPrivateFile.error(ENOENT, path: "synthetic neutral runtime directory")
+        }
+        return runtime.appendingPathComponent("operation-prompts", isDirectory: true)
     }
 
     private static func testConcurrentProcessReservationAndRetirement() throws {
@@ -340,6 +553,26 @@ private struct OperationPromptTests {
             throw CurtainPrivateFile.error(EINVAL, path: "synthetic prompt reaper time")
         }
         try OperationPromptIPCStore.pruneExpiredRecords(at: root, now: now)
+    }
+
+    private static func runRegistryLockHolderChild(arguments: [String]) throws {
+        let root = URL(fileURLWithPath: arguments[2], isDirectory: true)
+        let ready = URL(fileURLWithPath: arguments[3])
+        let release = URL(fileURLWithPath: arguments[4])
+        let lockURL = try overviewPromptDirectory(at: root).appendingPathComponent(".registry.lock")
+        let descriptor = open(lockURL.path, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
+        guard descriptor >= 0 else { throw CurtainPrivateFile.error(errno, path: lockURL.path) }
+        defer {
+            _ = flock(descriptor, LOCK_UN)
+            _ = close(descriptor)
+        }
+        guard flock(descriptor, LOCK_EX) == 0 else { throw CurtainPrivateFile.error(errno, path: lockURL.path) }
+        try CurtainPrivateFile.writeAtomically(Data("ready".utf8), to: ready)
+        let deadline = Date().addingTimeInterval(5)
+        while !FileManager.default.fileExists(atPath: release.path) && Date() < deadline { usleep(10_000) }
+        guard FileManager.default.fileExists(atPath: release.path) else {
+            throw CurtainPrivateFile.error(ETIMEDOUT, path: "synthetic overview lock release")
+        }
     }
 
     private static func waitForChild(_ child: Process, timeout: TimeInterval) -> Bool {

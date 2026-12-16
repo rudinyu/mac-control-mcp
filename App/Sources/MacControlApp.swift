@@ -198,6 +198,7 @@ private struct MenuContent: View {
         } message: {
             Text("Stop and restart every agent and MCP client connected to MacControl before returning control. MacControl cannot detect older Helper processes or clear their screenshot and Accessibility references. If an older Helper remains running, it may use a stale reference after the input lock is released.")
         }
+        OperationPromptOverviewMenuSection()
         Section {
             Label {
                 Text(verbatim: curtain.isActive ? "Active" : "Off")
