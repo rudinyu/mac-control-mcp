@@ -1030,7 +1030,7 @@ class BrowserWorkflowRunner:
                     not isinstance(item.get("text"), str) or not BrowserWorkflowRunner._valid_ref(item.get("ref"))):
                 return None
             if strict_controls:
-                if (set(item) - {"role", "text", "tag", "type", "disabled", "checked", "ref"} or
+                if (set(item) - {"role", "text", "tag", "type", "disabled", "checked", "file_selected", "ref"} or
                         type(item.get("role")) is not str or not item["role"] or len(item["role"]) > 240 or
                         type(item.get("text")) is not str or len(item["text"]) > 240 or
                         type(item.get("tag")) is not str or
@@ -1053,6 +1053,11 @@ class BrowserWorkflowRunner:
                     item["tag"] != "input" or item.get("type") not in {"checkbox", "radio"}
                 ):
                     return None
+            if "file_selected" in item and (
+                type(item["file_selected"]) is not bool or
+                item.get("tag") != "input" or item.get("type") != "file"
+            ):
+                return None
         if include_content and not isinstance(evidence.get("content"), list):
             return None
         return evidence
@@ -1530,6 +1535,7 @@ def _control_snapshot_signature(items: Sequence[Mapping[str, Any]]) -> tuple[tup
             item.get("type"),
             item.get("disabled"),
             item.get("checked"),
+            item.get("file_selected"),
         )
         for item in items
     )

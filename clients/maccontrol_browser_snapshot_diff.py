@@ -21,8 +21,8 @@ _SNAPSHOT_FIELDS = frozenset({
     "browser", "source", "connected", "busy", "owner_active", "user_action_required",
     "tab_id", "url", "title", "items", "truncated", "message",
 })
-_ITEM_FIELDS = frozenset({"role", "text", "tag", "type", "disabled", "checked", "ref"})
-_SAFE_ITEM_FIELDS = ("role", "text", "tag", "type", "disabled", "checked")
+_ITEM_FIELDS = frozenset({"role", "text", "tag", "type", "disabled", "checked", "file_selected", "ref"})
+_SAFE_ITEM_FIELDS = ("role", "text", "tag", "type", "disabled", "checked", "file_selected")
 _MAX_ITEMS = 100
 _MAX_ROLE_OR_TEXT_CHARS = 240
 _MAX_URL_CHARS = 4_096
@@ -123,6 +123,10 @@ def _validated_item(value: Any) -> dict[str, Any]:
         type(value["checked"]) is not bool or tag != "input" or value.get("type") not in {"checkbox", "radio"}
     ):
         raise BrowserSnapshotDiffError("snapshot checked state is invalid")
+    if "file_selected" in value and (
+        type(value["file_selected"]) is not bool or tag != "input" or value.get("type") != "file"
+    ):
+        raise BrowserSnapshotDiffError("snapshot file selection state is invalid")
     return {field: value[field] for field in (*_SAFE_ITEM_FIELDS, "ref") if field in value}
 
 

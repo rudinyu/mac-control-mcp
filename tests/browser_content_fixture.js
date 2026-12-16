@@ -98,7 +98,11 @@ class Element {
 }
 
 class HTMLInputElement extends Element {
-  constructor(options = {}) { super("input", options); this.type = options.type || "text"; }
+  constructor(options = {}) {
+    super("input", options);
+    this.type = options.type || "text";
+    this.files = options.files || [];
+  }
   get value() { return this._value || ""; }
   set value(value) { this._value = value; }
 }
@@ -454,17 +458,70 @@ async function testFileInputClickUsesVisualHandoffWithoutReadingOrDispatchingFil
   const privatePath = "/Users/test/BROWSER_FILE_PATH_SENTINEL.txt";
   const privateName = "BROWSER_FILE_NAME_SENTINEL.txt";
   const privateBytes = "BROWSER_FILE_BYTES_SENTINEL";
+  const fileListReads = [];
+  const fileObjectReads = [];
+  const secretFile = new Proxy({
+    name: privateName,
+    path: privatePath,
+    type: "application/x-browser-file-secret",
+    size: privateBytes.length,
+    bytes: privateBytes
+  }, {
+    get(target, property, receiver) {
+      fileObjectReads.push(String(property));
+      return Reflect.get(target, property, receiver);
+    },
+    ownKeys(target) {
+      fileObjectReads.push("ownKeys");
+      return Reflect.ownKeys(target);
+    }
+  });
+  const selectedFileList = new Proxy({ length: 1, 0: secretFile }, {
+    get(target, property, receiver) {
+      fileListReads.push(String(property));
+      return Reflect.get(target, property, receiver);
+    },
+    ownKeys(target) {
+      fileListReads.push("ownKeys");
+      return Reflect.ownKeys(target);
+    }
+  });
   const fileInput = new HTMLInputElement({ type: "file", value: privatePath,
-    attributes: { "aria-label": "Choose a test file" } });
-  fileInput.files = [{ name: privateName, size: privateBytes.length, bytes: privateBytes }];
-  const dom = makeDOMAgent([fileInput]);
+    attributes: { "aria-label": "Choose a test file" }, files: selectedFileList });
+  let filesPropertyReads = 0;
+  Object.defineProperty(fileInput, "files", {
+    get() { filesPropertyReads += 1; return selectedFileList; }
+  });
+  const emptyFileInput = new HTMLInputElement({ type: "file",
+    attributes: { "aria-label": "Choose an empty file list" }, files: { length: 0 } });
+  const textInput = new HTMLInputElement({ type: "text",
+    attributes: { "aria-label": "Ordinary text input" } });
+  Object.defineProperty(textInput, "files", {
+    get() { throw new Error("non-file inputs must not expose file selection state"); }
+  });
+  const dom = makeDOMAgent([fileInput, emptyFileInput, textInput]);
   const snapshot = await dom.getListener()({ command: "snapshot", max_items: 10 });
-  const item = snapshot.items[0];
+  const item = snapshot.items.find(candidate => candidate.type === "file");
+  const emptyItem = snapshot.items.find(candidate => candidate.text === "Choose an empty file list");
+  const textItem = snapshot.items.find(candidate => candidate.text === "Ordinary text input");
   assert.equal(item?.tag, "input");
   assert.equal(item?.type, "file");
+  assert.equal(item?.file_selected, true);
+  assert.equal(typeof item?.file_selected, "boolean");
+  assert.deepEqual(Object.keys(item).sort(), ["disabled", "file_selected", "ref", "role", "tag", "text", "type"]);
+  assert.equal(emptyItem?.file_selected, false);
+  assert.equal(typeof emptyItem?.file_selected, "boolean");
+  assert.ok(textItem);
+  assert.equal(Object.hasOwn(textItem, "file_selected"), false);
   assert.ok(item?.ref);
+  assert.equal(filesPropertyReads, 1);
+  assert.deepEqual(fileListReads, ["length"], "snapshot may read only the list's length");
+  assert.deepEqual(fileObjectReads, [], "snapshot must not inspect a File object");
   for (const sentinel of [privatePath, privateName, privateBytes]) {
     assert.equal(JSON.stringify(snapshot).includes(sentinel), false, `snapshot exposed ${sentinel}`);
+  }
+  for (const field of ["file_count", "files_count", "files", "filename", "path", "mime_type", "size", "bytes"]) {
+    assert.equal(Object.hasOwn(item, field), false, `snapshot exposed ${field}`);
   }
 
   const result = await dom.getListener()({ command: "action", ref: item.ref, action: "click" });

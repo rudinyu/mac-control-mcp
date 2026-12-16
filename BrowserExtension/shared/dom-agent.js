@@ -453,6 +453,7 @@
         item.type = element.type.toLowerCase();
         item.disabled = Boolean(element.disabled);
         if (["checkbox", "radio"].includes(item.type)) item.checked = element.checked;
+        if (item.type === "file") item.file_selected = element.files.length > 0;
       } else if (element instanceof HTMLButtonElement) item.disabled = Boolean(element.disabled);
       const size = JSON.stringify({ ...item, ref: `mc-${"a".repeat(32)}` }).length;
       if (items.length >= maxItems || used + size > maxPageText) { truncated = true; break; }

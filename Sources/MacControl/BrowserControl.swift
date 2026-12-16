@@ -682,6 +682,22 @@ final class BrowserControl {
             "required": ["type", "text"],
             "additionalProperties": false
         ]
+        let browserSnapshotItem: [String: Any] = [
+            "type": "object",
+            "properties": [
+                "role": string,
+                "text": string,
+                "tag": string,
+                "type": string,
+                "disabled": ["type": "boolean"],
+                "checked": ["type": "boolean"],
+                "file_selected": ["type": "boolean",
+                                  "description": "Optional and present only for input[type=file]. True means its file list is non-empty; no file metadata is exposed."],
+                "ref": string
+            ],
+            "required": ["role", "text", "tag", "ref"],
+            "additionalProperties": false
+        ]
         return [
             ["name": "mac_browser_tabs",
              "description": "List tabs from one browser extension source. Only explicitly authorized HTTP(S) sites expose their URL and title; URL query and fragment are redacted. An ungranted page is reported without its URL; grant access from that browser's extension controls. Chrome and Firefox use Native Messaging; Safari uses its app extension and the shared App Group. Multiple MCP servers share the active private bridge owner.",
@@ -704,7 +720,8 @@ final class BrowserControl {
                              "required": ["browser", "tab_id"], "additionalProperties": false],
              "outputSchema": output(["browser": string, "source": string, "connected": ["type": "boolean"],
                                       "busy": ["type": "boolean"], "owner_active": ["type": "boolean"],
-                                      "tab_id": integer, "url": string, "title": string, "items": ["type": "array"],
+                                      "tab_id": integer, "url": string, "title": string,
+                                      "items": ["type": "array", "items": browserSnapshotItem],
                                       "truncated": ["type": "boolean"], "content": ["type": "array", "maxItems": 40, "items": contentItem],
                                       "content_truncated": ["type": "boolean"], "next_content_cursor": ["type": "string", "maxLength": 52,
                                                                                                       "pattern": "^bcp-[0-9a-f]{48}$"],

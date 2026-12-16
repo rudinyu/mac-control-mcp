@@ -47,7 +47,7 @@ Safari app 與 app extension 共用 `group.tw.com.eaman.MacControlBrowser`。這
 
 `mac_browser_action` 支援 `click`、`fill_text`、`check`、`uncheck`、`select_option` 與 `scroll_into_view`。不接受 JavaScript 或 CSS selector。`fill_text` 可填入既有非密碼文字欄位，或上述有外部名稱的頂層 contenteditable 編輯區；編輯區用純文字取代原內容並觸發 `input`／`change` 事件，不保留原有 markup。停用、`aria-disabled="true"`、`aria-readonly="true"`、不支援的編輯區值或過期 ref 都會拒絕操作。回應只含派送及布林驗證狀態，不回傳欄位或草稿內容。點擊可能送出表單或觸發其他頁面操作；重大操作前請先詢問使用者。
 
-若目前 snapshot ref 指向 `input[type=file]`，`click` 會在派送前回 `delivered:false`、`outcome_unknown:false`、`verified:false` 與固定 `fallback:"computer_use_visual"`。請先用 `mac_computer_use` 對瀏覽器取得新截圖，再使用該截圖錨定的視覺 UI 開啟原生選檔器，只選使用者指定的檔案。這只是交接；此動作沒有選檔或上傳。file-input 交接不接受檔案路徑、檔名、bytes 或內容，也不會自動上傳。完整上傳與接收端 hash 驗收仍未完成。
+若目前 snapshot ref 指向 `input[type=file]`，`click` 會在派送前回 `delivered:false`、`outcome_unknown:false`、`verified:false` 與固定 `fallback:"computer_use_visual"`。請先用 `mac_computer_use` 對瀏覽器取得新截圖，再使用該截圖錨定的視覺 UI 開啟原生選檔器，只選使用者指定的檔案。之後重新取得快照時，file input 項目可能帶有選填的 exact boolean `file_selected`；`true` 只表示目前檔案清單非空。舊版擴充功能可以省略此欄。快照不回傳檔案數、檔名、路徑、MIME、大小、bytes 或內容；此狀態也不代表網頁已上傳或接收端已收到檔案。browser-to-native-chooser-to-receiver 端到端流程與接收端 hash 驗收仍未完成。
 
 `mac_browser_navigate` 會依 `browser` 和 `tab_id` 導覽一個已存在的分頁，不會建立新分頁，也不會讀取頁面內容。導覽前，目前頁面與目的地來源都必須已在擴充功能中授權；工具不會要求或授予權限。網址必須是沒有帳號／密碼、最多 4,096 個 Unicode 字元的絕對 HTTP 或 HTTPS URL。導覽可能替換頁面及未儲存狀態。回傳網址會移除查詢字串和片段。`delivered: true` 只表示瀏覽器接受 `tabs.update` 呼叫；不會檢查頁面是否載入，因此 `verified` 一律為 false。若 `outcome_unknown` 為 true，先檢查目前分頁或重新取得快照，再決定是否重試。依 MCP 取消語意，送出後取消呼叫不會收到工具結果，因此重試前仍須先檢查分頁。後續快照會重新檢查轉址後頁面的網站授權，未授權來源不會回傳 DOM。
 
