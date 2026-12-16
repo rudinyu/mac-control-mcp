@@ -282,6 +282,13 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertIsInstance(info["screen_locked"], bool)
         self.assertEqual(info["screen_locked"], info["screen_locked_reason"] is not None)
         self.assertIn(info["curtain_state"], {"off", "preparing", "active", "releasing", "fault"})
+        observations = info["computer_use_observations"]
+        self.assertEqual(observations["scope"], "responding_helper")
+        self.assertEqual(observations["retained_observations"], 0)
+        self.assertEqual(observations["estimated_image_bytes"], 0)
+        self.assertEqual(observations["maximum_observations"], 6)
+        self.assertGreater(observations["maximum_estimated_image_bytes"], 0)
+        self.assertGreater(observations["maximum_age_seconds"], 0)
         self.assertIsInstance(info["main_display"]["width"], (int, float))
         self.assertEqual([d["index"] for d in info["displays"]], list(range(1, len(info["displays"]) + 1)))
         if info["displays"]:
