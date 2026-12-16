@@ -121,6 +121,14 @@ struct AXDialogInspectSummary: Equatable {
     let surfaceKind: String
     let ownerMatch: Bool?
 
+    static let visualFallbackKind = "computer_use_visual"
+    static let visualFallbackGuidance = "For a found owner-bound direct sheet only, call mac_computer_use with the same app, action=screenshot, and background:false. Inspect the returned image only for visual positioning, then use its fresh screenshot_id for one visible desktop action with the same app and background:false, using coordinates from that image when the action requires them. Inspect every returned image before the next action and use only its fresh screenshot_id; never reuse an AX ref or screenshot ID. This requires foreground interaction. Do not read sheet contents or perform file operations. Owner verification proves association only, not panel kind or action effect."
+
+    // A verified owner-bound sheet can be handed to the caller for fresh visual inspection. All other
+    // outcomes remain metadata-only and must not suggest that a possibly stale or unowned surface is actionable.
+    var fallback: String? { status == "found" ? Self.visualFallbackKind : nil }
+    var guidance: String? { status == "found" ? Self.visualFallbackGuidance : nil }
+
     static func summarize(ownerVerified: Bool, children: [AXDialogInspectChildEvidence]?, stable: Bool)
         -> AXDialogInspectSummary {
         guard ownerVerified else {

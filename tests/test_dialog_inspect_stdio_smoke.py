@@ -16,6 +16,14 @@ def main():
             "name": "mac_dialog_inspect",
             "arguments": {"app": "TextEdit", "owner_window_ref": "zzzzzz.1", "title": "sentinel"},
         }},
+        {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+            "name": "mac_dialog_inspect",
+            "arguments": {"app": "TextEdit"},
+        }},
+        {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
+            "name": "mac_dialog_inspect",
+            "arguments": {"app": "TextEdit", "owner_window_ref": "not-a-ref"},
+        }},
     ]
     completed = subprocess.run(
         [server],
@@ -28,8 +36,8 @@ def main():
     if completed.returncode != 0:
         raise AssertionError(f"MCP server exited with status {completed.returncode}")
     responses = [json.loads(line) for line in completed.stdout.splitlines()]
-    if [item.get("id") for item in responses] != [1, 2, 3]:
-        raise AssertionError("MCP server did not return the three expected stdio responses")
+    if [item.get("id") for item in responses] != [1, 2, 3, 4, 5]:
+        raise AssertionError("MCP server did not return the five expected stdio responses")
     tools = responses[1].get("result", {}).get("tools", [])
     tool = next((item for item in tools if item.get("name") == "mac_dialog_inspect"), None)
     if tool is None:
@@ -44,7 +52,7 @@ def main():
         raise AssertionError("mac_dialog_inspect app and owner ref must be strings")
     if output_schema.get("required") != ["status", "surface_kind", "owner_match"]:
         raise AssertionError("mac_dialog_inspect output schema must require the fixed summary fields")
-    if set(output_schema.get("properties", {})) != {"status", "surface_kind", "owner_match"} or output_schema.get("additionalProperties") is not False:
+    if set(output_schema.get("properties", {})) != {"status", "surface_kind", "owner_match", "fallback", "guidance"} or output_schema.get("additionalProperties") is not False:
         raise AssertionError("mac_dialog_inspect output schema is not bounded")
     if output_schema["properties"]["status"].get("enum") != ["found", "none", "unknown", "unavailable"]:
         raise AssertionError("mac_dialog_inspect status enum changed")
@@ -52,19 +60,70 @@ def main():
         raise AssertionError("mac_dialog_inspect surface kind enum changed")
     if output_schema["properties"]["owner_match"].get("type") != ["boolean", "null"]:
         raise AssertionError("mac_dialog_inspect owner_match must be tri-state")
+    if "fallback" in output_schema["required"] or "guidance" in output_schema["required"]:
+        raise AssertionError("visual fallback fields must be omitted unless a direct owner-bound sheet is found")
+    if output_schema["properties"]["fallback"].get("enum") != ["computer_use_visual"]:
+        raise AssertionError("mac_dialog_inspect fallback must use the fixed visual fallback kind")
+    if output_schema["properties"]["guidance"].get("type") != "string":
+        raise AssertionError("mac_dialog_inspect visual guidance must be a fixed string")
+    guidance = output_schema["properties"]["guidance"].get("enum")
+    expected_guidance = (
+        "For a found owner-bound direct sheet only, call mac_computer_use with the same app, "
+        "action=screenshot, and background:false. Inspect the returned image only for visual "
+        "positioning, then use its fresh screenshot_id for one visible desktop action with the "
+        "same app and background:false, using coordinates from that image when the action "
+        "requires them. Inspect every returned image before the next action and use only its "
+        "fresh screenshot_id; never reuse an AX ref or screenshot ID. This requires foreground "
+        "interaction. Do not read sheet contents or perform file operations. Owner verification "
+        "proves association only, not panel kind or action effect."
+    )
+    if guidance != [expected_guidance]:
+        raise AssertionError("mac_dialog_inspect visual guidance changed or is not bounded to its fixed text")
     if tool.get("annotations", {}).get("readOnlyHint") is not True:
         raise AssertionError("mac_dialog_inspect must be marked read-only")
     description = tool.get("description", "").lower()
-    for contract in ("direct axchildren", "cross-process axsheet child", "axparent is cfequal",
-                     "process-start identity", "does not read titles", "unprovable panels are unknown"):
+    if len(description) > 800:
+        raise AssertionError("mac_dialog_inspect description exceeds the 800-character tool limit")
+    for contract in ("direct axchildren", "cross-process sheet only if", "axparent cfequal matches the owner",
+                     "stable around the read", "process-start identity", "do not read panel contents",
+                     "classify open vs save", "unprovable panels are unknown",
+                     "mac_computer_use", "action=screenshot", "background:false", "fresh screenshot_id",
+                     "at most one foreground action", "inspect each returned image", "never reuse ax refs",
+                     "perform file operations", "accessibility required", "does not activate the app"):
         if contract not in description:
             raise AssertionError(f"mac_dialog_inspect description is missing contract: {contract}")
-    rejected = responses[2].get("result", {})
-    if rejected.get("isError") is not True:
+    computer_tool = next((item for item in tools if item.get("name") == "mac_computer_use"), None)
+    if computer_tool is None:
+        raise AssertionError("mac_computer_use is missing from tools/list")
+    computer_schema = computer_tool["inputSchema"]["properties"]
+    if not {"app", "action", "background", "screenshot_id"}.issubset(computer_schema):
+        raise AssertionError("mac_computer_use is missing fields required by the dialog visual handoff")
+    if not {"screenshot", "click", "key"}.issubset(set(computer_schema["action"].get("enum", []))):
+        raise AssertionError("mac_computer_use does not expose the screenshot and foreground input actions")
+    background_description = computer_schema["background"].get("description", "").lower()
+    if "must match the screenshot's mode" not in background_description or "set false explicitly on the screenshot call" not in background_description:
+        raise AssertionError("mac_computer_use background mode must remain explicit and bound to the screenshot")
+    screenshot_id_description = computer_schema["screenshot_id"].get("description", "").lower()
+    if "required for every action except screenshot" not in screenshot_id_description:
+        raise AssertionError("mac_computer_use screenshot_id must bind every visual input action")
+    rejected_unknown = responses[2].get("result", {})
+    if rejected_unknown.get("isError") is not True:
         raise AssertionError("an unsupported title argument must be rejected")
-    message = rejected.get("content", [{}])[0].get("text", "")
-    if "does not take title" not in message or "app, owner_window_ref" not in message:
-        raise AssertionError("the unsupported argument must be rejected before dispatch with accepted keys named")
+    unknown_message = rejected_unknown.get("content", [{}])[0].get("text", "")
+    if "does not take title" not in unknown_message or "app, owner_window_ref" not in unknown_message:
+        raise AssertionError("the unsupported argument must be rejected before the operation prompt with accepted keys named")
+    rejected_missing = responses[3].get("result", {})
+    if rejected_missing.get("isError") is not True:
+        raise AssertionError("a missing owner_window_ref must be rejected")
+    missing_message = rejected_missing.get("content", [{}])[0].get("text", "")
+    if "owner_window_ref must be" not in missing_message:
+        raise AssertionError("the missing owner ref must be rejected before the operation prompt")
+    rejected_malformed_ref = responses[4].get("result", {})
+    if rejected_malformed_ref.get("isError") is not True:
+        raise AssertionError("a malformed owner_window_ref must be rejected")
+    malformed_ref_message = rejected_malformed_ref.get("content", [{}])[0].get("text", "")
+    if "not-a-ref is not a ref" not in malformed_ref_message:
+        raise AssertionError("a malformed owner ref must be rejected before the operation prompt")
     print("Dialog inspection MCP stdio smoke passed")
 
 

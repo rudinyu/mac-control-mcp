@@ -61,6 +61,12 @@ private struct OperationPromptTests {
             clientName: "Codex", targetApp: "Fixture App")
         check(unnamedAXAction?.location == .desktop,
               "AX action without app defaults to foreground")
+        let dialogInspect = OperationPromptPresentationPolicy.context(
+            toolName: "mac_dialog_inspect",
+            arguments: ["app": "Fixture App", "owner_window_ref": "k3f9q2.1"],
+            clientName: "Codex", targetApp: "Fixture App")
+        check(dialogInspect == OperationPromptContext(clientName: "Codex", targetApp: "Fixture App", location: .desktop),
+              "a valid owner-bound dialog inspection still receives its existing visible operation prompt")
         for action in ["focus", "raise"] {
             let deliberateAXAction = OperationPromptPresentationPolicy.context(
                 toolName: "mac_ax_action", arguments: ["app": "Fixture App", "action": action],
