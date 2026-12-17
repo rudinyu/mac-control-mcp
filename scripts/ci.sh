@@ -330,6 +330,7 @@ python3 "$project_dir/tests/test_mac_exec.py" "$project_dir/.build/mac-exec-mcp"
 # Harness contract and synthetic receiver tests are offline; the real-app gate stays opt-in.
 python3 -B "$project_dir/tests/test_app_compatibility_contract.py"
 python3 -B "$project_dir/tests/test_synthetic_chat_fixture.py"
+python3 -B "$project_dir/tests/test_synthetic_chat_workflow_integration.py"
 python3 -B "$project_dir/tests/test_synthetic_upload_receiver.py"
 python3 -B "$project_dir/tests/test_browser_upload_contract_integration.py"
 python3 -B "$project_dir/tests/test_app_compatibility.py" --help >/dev/null

@@ -20,6 +20,14 @@ python3 tests/fixtures/synthetic_chat_fixture.py --port 8765
 
 可用 `/api/state` 讀取接收端實際狀態；`/api/reset`、`/api/config`、`/api/search`、`/api/select`、`/api/draft` 和 `/api/send` 是頁面及自動化測試共用的本機 API。計數分開回報 search、click、type、send 與 total。測試會從接收端核對選到的 thread ID、草稿、實際訊息與送出次數。
 
+要離線驗證 production `BrowserWorkflowRunner` 的選取、草稿與單次送出路徑，可執行：
+
+```sh
+python3 -B tests/test_synthetic_chat_workflow_integration.py
+```
+
+此 component integration 使用確定性的 browser-tool transport，經 loopback API 更新同一個合成 receiver，並核對唯一選到 `alex-02`、草稿文字及恰好一次的接收事件。不啟動瀏覽器、GUI、擴充功能或真實聊天 App；它也不代表真實 DOM／extension、AX 或視覺路徑已通過驗收。
+
 ## 真實 LINE／WeChat 搜尋欄
 
 只在已登入、已解鎖且已授權背景截圖與輸入的桌面工作階段執行。先讓 LINE 或 WeChat 留在背景，前景切到另一個 App；工具不會啟動或切到目標 App，也不會改變 Space、視窗位置或 Stage Manager 設定。
