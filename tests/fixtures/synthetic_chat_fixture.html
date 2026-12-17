@@ -17,7 +17,7 @@
   <p>This page uses only synthetic contacts and messages on this Mac.</p>
 
   <label for="search">Search</label>
-  <input id="search" type="search" autocomplete="off">
+  <input id="search" type="search" aria-label="Search" autocomplete="off">
   <div id="results" class="results" aria-live="polite"></div>
 
   <p>Search delay: <input id="delay" type="number" min="0" max="5000" value="250"> ms
@@ -25,7 +25,7 @@
      <button id="reset" type="button">Reset fixture</button></p>
 
   <label for="composer">Message</label>
-  <textarea id="composer" rows="3" style="display:block;width:100%"></textarea>
+  <textarea id="composer" aria-label="Message" rows="3" style="display:block;width:100%"></textarea>
   <button id="send" type="button">Send synthetic message</button>
   <p>Selected receiver: <strong id="selected">none</strong></p>
   <h2>Receiver state</h2>
