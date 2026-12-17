@@ -80,6 +80,16 @@ private enum FailureTests {
         check("details cannot replace code, delivered, retry, or message",
               withDetails["code"] as? String == "OUTCOME_UNKNOWN" && withDetails["delivered"] as? Bool == true
                 && withDetails["retry"] as? String == "check" && withDetails["message"] as? String == "A dialog opened.", "got \(withDetails)")
+
+        var visualFallback = ToolFailure("The menu path could not be resolved safely.", .unsupported, delivered: false)
+        visualFallback.details = ["fallback": "computer_use_visual",
+                                  "fallback_guidance": "Take a fresh same-app screenshot; inspect before acting."]
+        let serializedFallback = parts(visualFallback).error
+        check("fixed fallback details survive the error JSON",
+              serializedFallback["code"] as? String == "ACTION_UNSUPPORTED"
+                && serializedFallback["fallback"] as? String == "computer_use_visual"
+                && serializedFallback["fallback_guidance"] as? String == "Take a fresh same-app screenshot; inspect before acting.",
+              "got \(serializedFallback)")
         check("slashes are not escaped", jsonString(["path": "a/b"]) == #"{"path":"a/b"}"#)
 
         var unusual = ToolFailure("The window moved.", .outcomeUnknown, delivered: true)

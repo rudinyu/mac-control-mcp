@@ -1610,15 +1610,21 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertEqual(tool["inputSchema"]["properties"]["path"]["items"]["maxLength"], 200)
         self.assertFalse(tool["annotations"]["readOnlyHint"])
         self.assertTrue(tool["annotations"]["destructiveHint"])
-        self.assertIn("By default this is read-only", tool["description"])
+        self.assertLessEqual(len(tool["description"]), 800)
+        self.assertIn("Read-only by default", tool["description"])
         self.assertIn("never activate the app", tool["description"])
-        self.assertIn("final presses require a fresh", tool["description"])
         self.assertIn("press_target:true", tool["description"])
-        self.assertIn("immediately before the final target press", tool["description"])
-        self.assertNotIn("before and after each press", tool["description"])
-        self.assertIn("final_leaf_activated field stays false", tool["description"])
-        self.assertIn("does not guarantee the menu structure stays unchanged", tool["description"])
+        self.assertIn("Re-resolve after every submenu press and before the final target press", tool["description"])
+        self.assertIn("final_leaf_activated=false", tool["description"])
         self.assertIn("closed submenu may not be exposed", tool["description"])
+        self.assertIn("Ref is snapshot-bound", tool["outputSchema"]["properties"]["target_ref"]["description"])
+        self.assertIn("fallback=computer_use_visual and fallback_guidance", tool["description"])
+        self.assertIn("Structural ACTION_UNSUPPORTED with zero submenu/target AXPress attempts", tool["description"])
+        self.assertIn("Take fresh same-app mac_computer_use screenshot, background:true", tool["description"])
+        self.assertIn("inspect; stop without input if unclear", tool["description"])
+        self.assertIn("Caller authorization within requested scope", tool["description"])
+        self.assertIn("one action per fresh screenshot_id", tool["description"])
+        self.assertIn("attempted/unknown press: inspect only, never retry", tool["description"])
         self.assertEqual(
             set(tool["outputSchema"]["properties"]["path"]["items"]["properties"]),
             {"component", "role", "ref"},
@@ -1638,6 +1644,8 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertEqual(failure["code"], "APP_NOT_FOUND")
         self.assertFalse(failure["delivered"])
         self.assertEqual(failure["retry"], "fix")
+        self.assertNotIn("fallback", failure)
+        self.assertNotIn("fallback_guidance", failure)
 
         for open_submenus in (None, False):
             arguments = {"app": "No Such App 7f3c", "path": ["File", "Export"]}
@@ -1666,6 +1674,8 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertTrue(malformed["isError"])
         invalid_flag = json.loads(malformed["content"][0]["text"])["error"]
         self.assertEqual(invalid_flag["code"], "INVALID_ARGS")
+        self.assertNotIn("fallback", invalid_flag)
+        self.assertNotIn("fallback_guidance", invalid_flag)
 
         malformed_target = self.request("tools/call", {
             "name": "mac_menu_resolve",
