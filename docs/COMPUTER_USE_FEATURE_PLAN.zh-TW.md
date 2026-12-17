@@ -10,6 +10,8 @@
 
 **LINE、WeChat 最先需要改善的是背景畫面。**既有相容性紀錄中，LINE 26.6.0 和 WeChat 4.2.1 的搜尋欄曾通過背景 AX 寫入、讀回與清空。WeChat 同一扇視窗曾回傳完整的 2582 × 1280 像素，切換幕前調度配置後只剩 268 × 212。LINE 也曾只回傳 214 × 222。現版會比對原始視窗尺寸，只提供完整影像的座標。這兩款 App 在縮圖情境下的純畫面輸入仍待驗證。[App 相容性紀錄](USAGE.zh-TW.md#app-相容性) · [視窗擷取實作](../Sources/MacControl/ComputerUseScreen.swift)
 
+**本機零筆 ScreenCaptureKit window match fallback（0.116.1/build 204；2026-12-17）：**只有 ScreenCaptureKit 完全沒有選取 window ID 的紀錄時，才可嘗試既有 SkyLight 私有擷取；同 ID 錯 owner、多筆、錯 layer、offscreen 或 inactive 記錄都拒絕 fallback。Fallback 必須重新確認 Screen Recording 權限、相同 live／visible PID 與 process-start、唯一 Quartz window 的 ID／owner／公開 sharing／on-screen／layer／alpha／presentation bounds、相同 sharing state、WindowServer backing bounds 和預期 native pixel 尺寸；進入私有擷取前先重查權限與 process-start，接著立即重驗證 Quartz／WindowServer 公開幾何與 sharing metadata。raw image 尺寸必須完全相符；wait deadline、取消及其他 ScreenCaptureKit 錯誤不會降級至私有擷取。`SkyLightWindowCaptureTests` 以合成證據覆蓋上述 gate。沒有執行 GUI、TCC、私有 runtime probe 或 LINE／WeChat；真實 App 的 screenshot 與視覺輸入仍未驗收。
+
 ## 尚未完成項目與 known issues（2026-12-17）
 
 以下是目前仍未達到完成驗收標準的部分。詳細步驟見[實機與整合驗收案例](REAL_DEVICE_ACCEPTANCE_CASES.zh-TW.md)；實機操作保留到最後階段，Safari 則依使用者指示排除。
