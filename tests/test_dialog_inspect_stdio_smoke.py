@@ -28,6 +28,10 @@ def main():
             "name": "mac_dialog_inspect",
             "arguments": {"app": "TextEdit", "owner_window_ref": "zzzzzz.1", "include_filenames": 1},
         }},
+        {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
+            "name": "mac_dialog_inspect",
+            "arguments": {"app": "TextEdit", "owner_window_ref": "zzzzzz.1", "include_filenames": "true"},
+        }},
     ]
     completed = subprocess.run(
         [server],
@@ -40,8 +44,8 @@ def main():
     if completed.returncode != 0:
         raise AssertionError(f"MCP server exited with status {completed.returncode}")
     responses = [json.loads(line) for line in completed.stdout.splitlines()]
-    if [item.get("id") for item in responses] != [1, 2, 3, 4, 5, 6]:
-        raise AssertionError("MCP server did not return the six expected stdio responses")
+    if [item.get("id") for item in responses] != [1, 2, 3, 4, 5, 6, 7]:
+        raise AssertionError("MCP server did not return the seven expected stdio responses")
     tools = responses[1].get("result", {}).get("tools", [])
     tool = next((item for item in tools if item.get("name") == "mac_dialog_inspect"), None)
     if tool is None:
@@ -141,10 +145,15 @@ def main():
     malformed_ref_message = rejected_malformed_ref.get("content", [{}])[0].get("text", "")
     if "not-a-ref is not a ref" not in malformed_ref_message:
         raise AssertionError("a malformed owner ref must be rejected before the operation prompt")
-    rejected_boolean = responses[5].get("result", {})
-    boolean_message = rejected_boolean.get("content", [{}])[0].get("text", "")
-    if rejected_boolean.get("isError") is not True or "include_filenames must be an exact boolean" not in boolean_message:
-        raise AssertionError("numeric values must not satisfy the exact filename opt-in")
+    for rejected_boolean, value_kind in ((responses[5].get("result", {}), "numeric"),
+                                         (responses[6].get("result", {}), "string")):
+        boolean_error_text = rejected_boolean.get("content", [{}])[0].get("text", "{}")
+        expected_message = (
+            "include_filenames must be an exact boolean; pass true only to inspect selected AX filenames."
+        )
+        boolean_error = json.loads(boolean_error_text).get("error", {})
+        if rejected_boolean.get("isError") is not True or boolean_error.get("message") != expected_message:
+            raise AssertionError(f"{value_kind} values must be rejected before the operation prompt")
     print("Dialog inspection MCP stdio smoke passed")
 
 

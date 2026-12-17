@@ -903,6 +903,9 @@ private let axWeakActions: Set<String> = ["show_menu", "focus", "scroll_to_visib
 private let axMessagingTimeout: Float = 2
 
 private final class MacControlServer: MCPServer {
+    private static let dialogInspectFilenameOptInError =
+        "include_filenames must be an exact boolean; pass true only to inspect selected AX filenames."
+
     let name = "mac-control"
     private var operationPromptClientName = OperationPromptPresenter.localizedUnknownClientName
     private let occlusionKeepAliveOwnerID = UUID()
@@ -2016,6 +2019,9 @@ private final class MacControlServer: MCPServer {
             }
             guard parseRef(ownerRef) != nil else {
                 throw ToolFailure("\(ownerRef.count > 40 ? ownerRef.prefix(40) + "…" : ownerRef) is not a ref; no dialog summary was returned. Refs look like k3f9q2.12; use one from mac_ui_tree, mac_find, mac_wait, or mac_window list.")
+            }
+            guard AXDialogFilenameInspection.exactBoolean(args["include_filenames"]) != nil else {
+                throw ToolFailure(Self.dialogInspectFilenameOptInError)
             }
         }
     }
@@ -12923,7 +12929,7 @@ private final class MacControlServer: MCPServer {
 
     private func dialogInspect(_ args: [String: Any]) throws -> [String: Any] {
         guard let includeFilenames = AXDialogFilenameInspection.exactBoolean(args["include_filenames"]) else {
-            throw ToolFailure("include_filenames must be an exact boolean; pass true only to inspect selected AX filenames.")
+            throw ToolFailure(Self.dialogInspectFilenameOptInError)
         }
         var result = try dialogInspectCore(args, includeFilenames: includeFilenames)
         if includeFilenames, result["selected_filenames_status"] as? String == "not_requested" {
