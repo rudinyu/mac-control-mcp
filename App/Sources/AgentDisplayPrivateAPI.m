@@ -5,18 +5,103 @@
 #import <dispatch/dispatch.h>
 #import <math.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
 static id MCAllocInit(Class cls) {
     id allocated = ((id (*)(id, SEL))objc_msgSend)((id)cls, @selector(alloc));
     return allocated ? ((id (*)(id, SEL))objc_msgSend)(allocated, @selector(init)) : nil;
 }
 
-static BOOL MCHasMethods(Class cls, const SEL *selectors, size_t count) {
-    if (!cls) return NO;
-    for (size_t index = 0; index < count; index++) {
-        if (!class_getInstanceMethod(cls, selectors[index])) return NO;
+typedef struct {
+    const char *selectorName;
+    const char *returnType;
+    size_t argumentCount;
+    const char *argumentTypes[3];
+} MCMethodSignature;
+
+static BOOL MCHasMethodSignature(Class cls, const MCMethodSignature *expected) {
+    if (!cls || !expected) return NO;
+    Method method = class_getInstanceMethod(cls, sel_registerName(expected->selectorName));
+    if (!method || method_getNumberOfArguments(method) != expected->argumentCount + 2) return NO;
+
+    char *actualReturnType = method_copyReturnType(method);
+    BOOL returnTypeMatches = actualReturnType && strcmp(actualReturnType, expected->returnType) == 0;
+    free(actualReturnType);
+    if (!returnTypeMatches) return NO;
+
+    const char *implicitArgumentTypes[] = { @encode(id), @encode(SEL) };
+    for (unsigned int index = 0; index < 2; index++) {
+        char *actualArgumentType = method_copyArgumentType(method, index);
+        BOOL argumentTypeMatches = actualArgumentType
+            && strcmp(actualArgumentType, implicitArgumentTypes[index]) == 0;
+        free(actualArgumentType);
+        if (!argumentTypeMatches) return NO;
+    }
+
+    for (size_t index = 0; index < expected->argumentCount; index++) {
+        char *actualArgumentType = method_copyArgumentType(method, (unsigned int)index + 2);
+        BOOL argumentTypeMatches = actualArgumentType
+            && strcmp(actualArgumentType, expected->argumentTypes[index]) == 0;
+        free(actualArgumentType);
+        if (!argumentTypeMatches) return NO;
     }
     return YES;
+}
+
+static BOOL MCClassHasMethodSignatures(Class cls, const MCMethodSignature *expected, size_t count) {
+    if (!cls) return NO;
+    for (size_t index = 0; index < count; index++) {
+        if (!MCHasMethodSignature(cls, &expected[index])) return NO;
+    }
+    return YES;
+}
+
+// These exact ABI shapes match the casts used by MCVirtualDisplayCreate below. Any runtime drift
+// disables creation before the first private selector is invoked.
+static const MCMethodSignature kVirtualDisplayDescriptorMethods[] = {
+    { "init", @encode(id), 0, { NULL, NULL, NULL } },
+    { "setQueue:", @encode(void), 1, { @encode(id), NULL, NULL } },
+    { "setName:", @encode(void), 1, { @encode(id), NULL, NULL } },
+    { "setMaxPixelsWide:", @encode(void), 1, { @encode(uint32_t), NULL, NULL } },
+    { "setMaxPixelsHigh:", @encode(void), 1, { @encode(uint32_t), NULL, NULL } },
+    { "setSizeInMillimeters:", @encode(void), 1, { @encode(CGSize), NULL, NULL } },
+    { "setVendorID:", @encode(void), 1, { @encode(uint32_t), NULL, NULL } },
+    { "setProductID:", @encode(void), 1, { @encode(uint32_t), NULL, NULL } },
+    { "setSerialNum:", @encode(void), 1, { @encode(uint32_t), NULL, NULL } },
+};
+
+static const MCMethodSignature kVirtualDisplayMethods[] = {
+    { "initWithDescriptor:", @encode(id), 1, { @encode(id), NULL, NULL } },
+    { "applySettings:", @encode(BOOL), 1, { @encode(id), NULL, NULL } },
+    { "displayID", @encode(uint32_t), 0, { NULL, NULL, NULL } },
+};
+
+static const MCMethodSignature kVirtualDisplaySettingsMethods[] = {
+    { "init", @encode(id), 0, { NULL, NULL, NULL } },
+    { "setModes:", @encode(void), 1, { @encode(id), NULL, NULL } },
+    { "setHiDPI:", @encode(void), 1, { @encode(uint32_t), NULL, NULL } },
+};
+
+static const MCMethodSignature kVirtualDisplayModeMethods[] = {
+    { "initWithWidth:height:refreshRate:", @encode(id), 3,
+      { @encode(uint32_t), @encode(uint32_t), @encode(double) } },
+};
+
+static BOOL MCVirtualDisplaySignaturesAvailable(Class descriptor, Class display,
+                                                Class settings, Class mode) {
+    return MCClassHasMethodSignatures(
+               descriptor, kVirtualDisplayDescriptorMethods,
+               sizeof(kVirtualDisplayDescriptorMethods) / sizeof(kVirtualDisplayDescriptorMethods[0]))
+        && MCClassHasMethodSignatures(
+               display, kVirtualDisplayMethods,
+               sizeof(kVirtualDisplayMethods) / sizeof(kVirtualDisplayMethods[0]))
+        && MCClassHasMethodSignatures(
+               settings, kVirtualDisplaySettingsMethods,
+               sizeof(kVirtualDisplaySettingsMethods) / sizeof(kVirtualDisplaySettingsMethods[0]))
+        && MCClassHasMethodSignatures(
+               mode, kVirtualDisplayModeMethods,
+               sizeof(kVirtualDisplayModeMethods) / sizeof(kVirtualDisplayModeMethods[0]));
 }
 
 BOOL MCVirtualDisplayRuntimeAvailable(void) {
@@ -24,18 +109,7 @@ BOOL MCVirtualDisplayRuntimeAvailable(void) {
     Class display = NSClassFromString(@"CGVirtualDisplay");
     Class settings = NSClassFromString(@"CGVirtualDisplaySettings");
     Class mode = NSClassFromString(@"CGVirtualDisplayMode");
-    const SEL descriptorSelectors[] = {
-        @selector(init), @selector(setQueue:), @selector(setName:), @selector(setMaxPixelsWide:),
-        @selector(setMaxPixelsHigh:), @selector(setSizeInMillimeters:), @selector(setVendorID:),
-        @selector(setProductID:), @selector(setSerialNum:)
-    };
-    const SEL displaySelectors[] = { @selector(initWithDescriptor:), @selector(applySettings:), @selector(displayID) };
-    const SEL settingsSelectors[] = { @selector(init), @selector(setModes:), @selector(setHiDPI:) };
-    const SEL modeSelectors[] = { @selector(initWithWidth:height:refreshRate:) };
-    return MCHasMethods(descriptor, descriptorSelectors, sizeof(descriptorSelectors) / sizeof(SEL))
-        && MCHasMethods(display, displaySelectors, sizeof(displaySelectors) / sizeof(SEL))
-        && MCHasMethods(settings, settingsSelectors, sizeof(settingsSelectors) / sizeof(SEL))
-        && MCHasMethods(mode, modeSelectors, sizeof(modeSelectors) / sizeof(SEL));
+    return MCVirtualDisplaySignaturesAvailable(descriptor, display, settings, mode);
 }
 
 // Returned handle is retained across the C/Swift boundary and must be released by MacControl.app.
