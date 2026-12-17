@@ -107,6 +107,8 @@ enum ComputerUseScreen {
         let description: String
     }
 
+    private struct ScreenCaptureKitWindowMissing: Error {}
+
     private static let maxImageDimension = 16_384
     private static let maxImagePixels = 40_000_000
     private static let maxCandidateDetails = 20
@@ -186,27 +188,23 @@ enum ComputerUseScreen {
                                                              deadline: deadline,
                                                              cancellation: cancellation)
                 selectedMethod = "screen_capture_kit_window"
+            } catch is ScreenCaptureKitWindowMissing {
+                rawImage = try capturePrivateFallback(
+                    selected, processStart: processStart, nativeFrame: captureFrame,
+                    display: display, expected: expected,
+                    trigger: .missingScreenCaptureKitWindow,
+                    screenCaptureKitMatch: .missing,
+                    reason: "ScreenCaptureKit exposed no record for the selected window ID.",
+                    deadline: deadline, cancellation: cancellation)
+                selectedMethod = "skylight_window_fallback"
             } catch let mismatch as NativeWindowGeometryMismatch {
-                guard deadline == nil else {
-                    throw ToolFailure("\(mismatch.description) This bounded wait requires ScreenCaptureKit; the private capture fallback cannot honor its deadline.", .unsupported)
-                }
-                guard CGPreflightScreenCaptureAccess(),
-                      let quartz = SkyLightWindowCapture.publicQuartzWindow(windowID: selected.id,
-                                                                            ownerPID: selected.pid),
-                      quartz.isEligibleForPrivateCapture,
-                      quartz.isOnScreen == true,
-                      let sharingState = selected.sharingState,
-                      quartz.frame == selected.frame,
-                      sharingState == quartz.sharingState,
-                      let currentBackingFrame = SkyLightWindowCapture.windowServerBounds(
-                        windowID: selected.id, ownerPID: selected.pid),
-                      currentBackingFrame == captureFrame,
-                      let fallback = SkyLightWindowCapture.capture(windowID: selected.id, ownerPID: selected.pid),
-                      fallback.width == expected.width, fallback.height == expected.height else {
-                    throw ToolFailure(backgroundCoordinateSuggestion("\(mismatch.description) The guarded SkyLight fallback could not verify a matching native-size image."), .unsupported)
-                }
-                try checkCaptureDeadline(deadline, cancellation: cancellation)
-                rawImage = fallback
+                rawImage = try capturePrivateFallback(
+                    selected, processStart: processStart, nativeFrame: captureFrame,
+                    display: display, expected: expected,
+                    trigger: .nativeGeometryMismatch,
+                    screenCaptureKitMatch: .uniqueEligible,
+                    reason: mismatch.description,
+                    deadline: deadline, cancellation: cancellation)
                 selectedMethod = "skylight_window_fallback"
             } catch {
                 throw error
@@ -529,12 +527,27 @@ enum ComputerUseScreen {
                 }
                 let content = try await SCShareableContent.excludingDesktopWindows(true,
                                                                                    onScreenWindowsOnly: false)
-                let matches = content.windows.filter {
-                    $0.windowID == windowID && $0.owningApplication?.processID == ownerPID
-                        && $0.windowLayer == 0 && $0.isOnScreen && $0.isActive
+                let idMatches = content.windows.filter { $0.windowID == windowID }
+                let candidates = idMatches.map {
+                    SkyLightWindowCapture.ScreenCaptureKitWindowCandidate(
+                        windowID: $0.windowID,
+                        ownerPID: $0.owningApplication?.processID,
+                        layer: $0.windowLayer,
+                        isOnScreen: $0.isOnScreen,
+                        isActive: $0.isActive)
                 }
-                guard matches.count == 1, let window = matches.first else {
-                    throw ToolFailure("ScreenCaptureKit did not expose the same unique on-screen window identity; no private fallback was attempted.", .unsupported)
+                let match = SkyLightWindowCapture.screenCaptureKitWindowMatch(
+                    windowID: windowID, ownerPID: ownerPID, candidates: candidates)
+                switch match {
+                case .missing:
+                    throw ScreenCaptureKitWindowMissing()
+                case .uniqueEligible:
+                    break
+                case .wrongOwner, .ineligible, .ambiguous:
+                    throw ToolFailure("ScreenCaptureKit exposed an ambiguous or ineligible record for the selected window identity; no private fallback was attempted.", .unsupported)
+                }
+                guard let window = idMatches.first else {
+                    throw ToolFailure("ScreenCaptureKit did not expose the selected window after identity matching; no private fallback was attempted.", .unsupported)
                 }
                 guard framesMatch(window.frame, targetFrame) else {
                     throw NativeWindowGeometryMismatch(description: "ScreenCaptureKit exposed this shareable window with reduced or mismatched bounds.")
@@ -562,6 +575,8 @@ enum ComputerUseScreen {
             }
         } catch let mismatch as NativeWindowGeometryMismatch {
             throw mismatch
+        } catch is ScreenCaptureKitWindowMissing {
+            throw ScreenCaptureKitWindowMissing()
         } catch is CancelledError {
             throw CancelledError()
         } catch let failure as ToolFailure {
@@ -569,6 +584,87 @@ enum ComputerUseScreen {
         } catch {
             throw ToolFailure("ScreenCaptureKit could not capture the publicly listed window: \(error.localizedDescription). No private fallback was attempted.", .setup)
         }
+    }
+
+    private static func capturePrivateFallback(
+        _ selected: Window,
+        processStart: timeval,
+        nativeFrame: CGRect,
+        display: Display,
+        expected: (width: Int, height: Int),
+        trigger: SkyLightWindowCapture.PrivateCaptureFallbackTrigger,
+        screenCaptureKitMatch: SkyLightWindowCapture.ScreenCaptureKitWindowMatch,
+        reason: String,
+        deadline: ComputerUseWaitDeadline?,
+        cancellation: Cancellation?
+    ) throws -> CGImage {
+        guard deadline == nil else {
+            throw ToolFailure("\(reason) This bounded wait requires ScreenCaptureKit; the private capture fallback cannot honor its deadline.", .unsupported)
+        }
+        try checkCaptureDeadline(nil, cancellation: cancellation)
+        guard CGPreflightScreenCaptureAccess(),
+              let app = NSRunningApplication(processIdentifier: selected.pid),
+              !app.isTerminated, !app.isHidden,
+              let currentStart = processStartTime(selected.pid), sameStart(currentStart, processStart),
+              let sharingState = selected.sharingState,
+              let quartz = SkyLightWindowCapture.publicQuartzWindow(windowID: selected.id,
+                                                                    ownerPID: selected.pid),
+              let currentBackingFrame = SkyLightWindowCapture.windowServerBounds(
+                windowID: selected.id, ownerPID: selected.pid) else {
+            throw ToolFailure(backgroundCoordinateSuggestion("\(reason) The guarded SkyLight fallback could not revalidate the live process and public window metadata."), .unsupported)
+        }
+
+        let expectedPixels = SkyLightWindowCapture.PixelSize(width: expected.width, height: expected.height)
+        let evidence = SkyLightWindowCapture.MissingMatchFallbackEvidence(
+            trigger: trigger,
+            match: screenCaptureKitMatch,
+            screenRecordingAuthorized: CGPreflightScreenCaptureAccess(),
+            processIsLiveAndVisible: !app.isTerminated && !app.isHidden,
+            expectedProcessStart: processStart,
+            currentProcessStart: currentStart,
+            targetWindowID: selected.id,
+            targetPID: selected.pid,
+            selectedPresentationFrame: selected.frame,
+            selectedSharingState: sharingState,
+            quartzWindow: quartz,
+            expectedWindowServerFrame: nativeFrame,
+            currentWindowServerFrame: currentBackingFrame,
+            displayScale: display.backingScale,
+            expectedPixelSize: expectedPixels)
+        guard SkyLightWindowCapture.permitsPrivateCaptureFallback(evidence) else {
+            throw ToolFailure(backgroundCoordinateSuggestion("\(reason) The independent process, sharing, on-screen, geometry, or native-size checks did not authorize a SkyLight fallback."), .unsupported)
+        }
+
+        var cancellationError: Error?
+        let fallback = SkyLightWindowCapture.capture(
+            windowID: selected.id,
+            ownerPID: selected.pid,
+            requirements: SkyLightWindowCapture.PrivateCaptureRequirements(
+                presentationFrame: selected.frame,
+                sharingState: sharingState,
+                windowServerFrame: nativeFrame),
+            beforePrivateCapture: {
+                do {
+                    try checkCaptureDeadline(deadline, cancellation: cancellation)
+                } catch {
+                    cancellationError = error
+                    return false
+                }
+                guard CGPreflightScreenCaptureAccess(),
+                      let currentApp = NSRunningApplication(processIdentifier: selected.pid),
+                      !currentApp.isTerminated, !currentApp.isHidden,
+                      let finalStart = processStartTime(selected.pid), sameStart(finalStart, processStart) else {
+                    return false
+                }
+                return true
+            })
+        if let cancellationError { throw cancellationError }
+        guard let fallback,
+              SkyLightWindowCapture.fallbackImageMatchesExpectedSize(
+                width: fallback.width, height: fallback.height, evidence: evidence) else {
+            throw ToolFailure(backgroundCoordinateSuggestion("\(reason) The guarded SkyLight fallback could not verify a matching native-size image."), .unsupported)
+        }
+        return fallback
     }
 
     /// Captures the actual visible display with ScreenCaptureKit, then returns only the selected

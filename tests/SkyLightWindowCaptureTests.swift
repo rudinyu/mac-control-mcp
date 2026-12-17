@@ -1,4 +1,5 @@
 import CoreGraphics
+import Darwin
 import Foundation
 
 @main
@@ -161,6 +162,173 @@ struct SkyLightWindowCaptureTests {
             windowID: 9, ownerPID: 33, frame: frame, layer: 0,
             alpha: 0.01, isOnScreen: true, sharingState: Int(CGWindowSharingType.readOnly.rawValue)
         ).isEligibleForPrivateCapture, "transparent windows must be rejected")
+
+        let targetWindowID: CGWindowID = 90
+        let targetPID: pid_t = 330
+        let targetFrame = CGRect(x: 80, y: 120, width: 520, height: 312)
+        let sharingState = Int(CGWindowSharingType.readOnly.rawValue)
+        let processStart = timeval(tv_sec: 100, tv_usec: 42)
+        let expectedSize = SkyLightWindowCapture.PixelSize(width: 1040, height: 624)
+        let publicWindow = SkyLightWindowCapture.QuartzWindow(
+            windowID: targetWindowID, ownerPID: targetPID, frame: targetFrame,
+            layer: 0, alpha: 1, isOnScreen: true, sharingState: sharingState)
+
+        func fallbackEvidence(
+            trigger: SkyLightWindowCapture.PrivateCaptureFallbackTrigger = .missingScreenCaptureKitWindow,
+            match: SkyLightWindowCapture.ScreenCaptureKitWindowMatch = .missing,
+            permission: Bool = true,
+            processVisible: Bool = true,
+            currentStart: timeval? = processStart,
+            windowID: CGWindowID = targetWindowID,
+            pid: pid_t = targetPID,
+            presentationFrame: CGRect = targetFrame,
+            selectedSharing: Int? = sharingState,
+            quartz: SkyLightWindowCapture.QuartzWindow? = nil,
+            expectedBackingFrame: CGRect = targetFrame,
+            currentBackingFrame: CGRect? = targetFrame,
+            scale: CGFloat = 2,
+            expectedPixels: SkyLightWindowCapture.PixelSize = expectedSize
+        ) -> SkyLightWindowCapture.MissingMatchFallbackEvidence {
+            SkyLightWindowCapture.MissingMatchFallbackEvidence(
+                trigger: trigger,
+                match: match,
+                screenRecordingAuthorized: permission,
+                processIsLiveAndVisible: processVisible,
+                expectedProcessStart: processStart,
+                currentProcessStart: currentStart,
+                targetWindowID: windowID,
+                targetPID: pid,
+                selectedPresentationFrame: presentationFrame,
+                selectedSharingState: selectedSharing,
+                quartzWindow: quartz ?? publicWindow,
+                expectedWindowServerFrame: expectedBackingFrame,
+                currentWindowServerFrame: currentBackingFrame,
+                displayScale: scale,
+                expectedPixelSize: expectedPixels)
+        }
+
+        let noSCKWindow = SkyLightWindowCapture.screenCaptureKitWindowMatch(
+            windowID: targetWindowID, ownerPID: targetPID, candidates: [])
+        precondition(noSCKWindow == .missing,
+                     "only a zero-entry window ID lookup is classified as missing")
+        precondition(SkyLightWindowCapture.permitsPrivateCaptureFallback(
+            fallbackEvidence(match: noSCKWindow)),
+            "a true zero-match may fallback when all independent identity and size evidence agrees")
+
+        let wrongOwnerCandidate = SkyLightWindowCapture.ScreenCaptureKitWindowCandidate(
+            windowID: targetWindowID, ownerPID: targetPID + 1, layer: 0,
+            isOnScreen: true, isActive: true)
+        let wrongOwnerMatch = SkyLightWindowCapture.screenCaptureKitWindowMatch(
+            windowID: targetWindowID, ownerPID: targetPID, candidates: [wrongOwnerCandidate])
+        precondition(wrongOwnerMatch == .wrongOwner,
+                     "same-ID wrong-owner records must not be treated as a zero match")
+        precondition(!SkyLightWindowCapture.permitsPrivateCaptureFallback(
+            fallbackEvidence(match: wrongOwnerMatch)),
+            "a wrong owner must refuse private fallback")
+
+        let eligibleCandidate = SkyLightWindowCapture.ScreenCaptureKitWindowCandidate(
+            windowID: targetWindowID, ownerPID: targetPID, layer: 0,
+            isOnScreen: true, isActive: true)
+        let duplicateMatch = SkyLightWindowCapture.screenCaptureKitWindowMatch(
+            windowID: targetWindowID, ownerPID: targetPID,
+            candidates: [eligibleCandidate, eligibleCandidate])
+        precondition(duplicateMatch == .ambiguous,
+                     "multiple SCK records must remain ambiguous")
+        precondition(!SkyLightWindowCapture.permitsPrivateCaptureFallback(
+            fallbackEvidence(match: duplicateMatch)),
+            "multiple SCK records must refuse private fallback")
+
+        let inactiveMatch = SkyLightWindowCapture.screenCaptureKitWindowMatch(
+            windowID: targetWindowID, ownerPID: targetPID,
+            candidates: [.init(windowID: targetWindowID, ownerPID: targetPID, layer: 0,
+                               isOnScreen: true, isActive: false)])
+        precondition(inactiveMatch == .ineligible
+                        && !SkyLightWindowCapture.permitsPrivateCaptureFallback(
+                            fallbackEvidence(match: inactiveMatch)),
+                     "a unique but inactive SCK record must not be converted into a missing match")
+        let wrongLayerMatch = SkyLightWindowCapture.screenCaptureKitWindowMatch(
+            windowID: targetWindowID, ownerPID: targetPID,
+            candidates: [.init(windowID: targetWindowID, ownerPID: targetPID, layer: 1,
+                               isOnScreen: true, isActive: true)])
+        precondition(wrongLayerMatch == .ineligible
+                        && !SkyLightWindowCapture.permitsPrivateCaptureFallback(
+                            fallbackEvidence(match: wrongLayerMatch)),
+                     "a wrong-layer record must not be converted into a missing match")
+        precondition(!SkyLightWindowCapture.permitsPrivateCaptureFallback(
+            fallbackEvidence(trigger: .missingScreenCaptureKitWindow, match: .uniqueEligible)),
+            "the missing-match trigger must require the missing classification")
+        precondition(SkyLightWindowCapture.permitsPrivateCaptureFallback(
+            fallbackEvidence(trigger: .nativeGeometryMismatch, match: .uniqueEligible)),
+            "the existing unique-window native-geometry fallback remains supported")
+
+        precondition(!SkyLightWindowCapture.permitsPrivateCaptureFallback(
+            fallbackEvidence(permission: false)), "Screen Recording denial must refuse fallback")
+        precondition(!SkyLightWindowCapture.permitsPrivateCaptureFallback(
+            fallbackEvidence(processVisible: false)), "a hidden or dead process must refuse fallback")
+        precondition(!SkyLightWindowCapture.permitsPrivateCaptureFallback(
+            fallbackEvidence(currentStart: timeval(tv_sec: 101, tv_usec: 42))),
+            "a stale process-start identity must refuse fallback")
+        precondition(!SkyLightWindowCapture.permitsPrivateCaptureFallback(
+            fallbackEvidence(windowID: 0)), "a zero target window ID must refuse fallback")
+        precondition(!SkyLightWindowCapture.permitsPrivateCaptureFallback(
+            fallbackEvidence(pid: targetPID + 1)), "a changed target PID must refuse fallback")
+        precondition(!SkyLightWindowCapture.permitsPrivateCaptureFallback(
+            fallbackEvidence(selectedSharing: Int(CGWindowSharingType.none.rawValue))),
+            "a sharing-disabled target must refuse fallback")
+        precondition(!SkyLightWindowCapture.permitsPrivateCaptureFallback(
+            fallbackEvidence(quartz: .init(windowID: targetWindowID + 1, ownerPID: targetPID,
+                                           frame: targetFrame, layer: 0, alpha: 1,
+                                           isOnScreen: true, sharingState: sharingState))),
+            "a public window ID mismatch must refuse fallback")
+        precondition(!SkyLightWindowCapture.permitsPrivateCaptureFallback(
+            fallbackEvidence(quartz: .init(windowID: targetWindowID, ownerPID: targetPID + 1,
+                                           frame: targetFrame, layer: 0, alpha: 1,
+                                           isOnScreen: true, sharingState: sharingState))),
+            "a public owner mismatch must refuse fallback")
+        precondition(!SkyLightWindowCapture.permitsPrivateCaptureFallback(
+            fallbackEvidence(quartz: .init(windowID: targetWindowID, ownerPID: targetPID,
+                                           frame: targetFrame, layer: 0, alpha: 1,
+                                           isOnScreen: false, sharingState: sharingState))),
+            "an off-screen public window must refuse fallback")
+        precondition(!SkyLightWindowCapture.permitsPrivateCaptureFallback(
+            fallbackEvidence(quartz: .init(windowID: targetWindowID, ownerPID: targetPID,
+                                           frame: targetFrame.offsetBy(dx: 1, dy: 0), layer: 0,
+                                           alpha: 1, isOnScreen: true, sharingState: sharingState))),
+            "a changed public presentation frame must refuse fallback")
+        precondition(!SkyLightWindowCapture.permitsPrivateCaptureFallback(
+            fallbackEvidence(quartz: .init(windowID: targetWindowID, ownerPID: targetPID,
+                                           frame: targetFrame, layer: 0, alpha: 1,
+                                           isOnScreen: true,
+                                           sharingState: Int(CGWindowSharingType.readWrite.rawValue)))),
+            "a changed public sharing state must refuse fallback")
+        precondition(!SkyLightWindowCapture.permitsPrivateCaptureFallback(
+            fallbackEvidence(currentBackingFrame: targetFrame.offsetBy(dx: 0, dy: 1))),
+            "changed WindowServer backing bounds must refuse fallback")
+        precondition(!SkyLightWindowCapture.permitsPrivateCaptureFallback(
+            fallbackEvidence(expectedBackingFrame: targetFrame,
+                             expectedPixels: .init(width: 1039, height: 624))),
+            "the expected raw pixel size must match the independent backing frame and display scale")
+        precondition(!SkyLightWindowCapture.fallbackImageMatchesExpectedSize(
+            width: 1039, height: 624, evidence: fallbackEvidence()),
+            "a one-pixel wrong raw width must refuse fallback")
+        precondition(!SkyLightWindowCapture.fallbackImageMatchesExpectedSize(
+            width: 1040, height: 623, evidence: fallbackEvidence()),
+            "a one-pixel wrong raw height must refuse fallback")
+        precondition(SkyLightWindowCapture.fallbackImageMatchesExpectedSize(
+            width: 1040, height: 624, evidence: fallbackEvidence()),
+            "only the exact expected raw backing dimensions may pass")
+
+        let requirements = SkyLightWindowCapture.PrivateCaptureRequirements(
+            presentationFrame: targetFrame, sharingState: sharingState,
+            windowServerFrame: targetFrame)
+        precondition(SkyLightWindowCapture.privateCaptureRequirementsMatch(
+            windowID: targetWindowID, ownerPID: targetPID, quartzWindow: publicWindow,
+            windowServerFrame: targetFrame, requirements: requirements),
+            "the final pre-capture public identity and geometry recheck should accept exact evidence")
+        precondition(!SkyLightWindowCapture.privateCaptureRequirementsMatch(
+            windowID: targetWindowID, ownerPID: targetPID, quartzWindow: publicWindow,
+            windowServerFrame: targetFrame.offsetBy(dx: 1, dy: 0), requirements: requirements),
+            "the final pre-capture WindowServer geometry recheck must refuse changed bounds")
 
         print("SkyLight window capture tests passed")
     }

@@ -10,6 +10,51 @@ import Foundation
 /// `SkyLightSPI.swift`, pinned at 717c75f. This implementation is re-authored for MacControl and
 /// deliberately exposes only one-window capture after the caller checks public sharing metadata.
 enum SkyLightWindowCapture {
+    enum ScreenCaptureKitWindowMatch: Equatable {
+        case missing
+        case uniqueEligible
+        case wrongOwner
+        case ineligible
+        case ambiguous
+    }
+
+    enum PrivateCaptureFallbackTrigger: Equatable {
+        case missingScreenCaptureKitWindow
+        case nativeGeometryMismatch
+    }
+
+    struct ScreenCaptureKitWindowCandidate: Equatable {
+        let windowID: CGWindowID
+        let ownerPID: pid_t?
+        let layer: Int
+        let isOnScreen: Bool
+        let isActive: Bool
+    }
+
+    struct PrivateCaptureRequirements {
+        let presentationFrame: CGRect
+        let sharingState: Int
+        let windowServerFrame: CGRect
+    }
+
+    struct MissingMatchFallbackEvidence {
+        let trigger: PrivateCaptureFallbackTrigger
+        let match: ScreenCaptureKitWindowMatch
+        let screenRecordingAuthorized: Bool
+        let processIsLiveAndVisible: Bool
+        let expectedProcessStart: timeval
+        let currentProcessStart: timeval?
+        let targetWindowID: CGWindowID
+        let targetPID: pid_t
+        let selectedPresentationFrame: CGRect
+        let selectedSharingState: Int?
+        let quartzWindow: QuartzWindow?
+        let expectedWindowServerFrame: CGRect
+        let currentWindowServerFrame: CGRect?
+        let displayScale: CGFloat
+        let expectedPixelSize: PixelSize
+    }
+
     struct QuartzWindow: Equatable {
         let windowID: CGWindowID
         let ownerPID: pid_t
@@ -67,6 +112,68 @@ enum SkyLightWindowCapture {
         mainConnection != nil && captureWindowList != nil
     }
 
+    /// Classifies all ScreenCaptureKit records with the selected ID before checking owner PID.
+    /// A same-ID record with a different owner is not a missing-window case and must never reach
+    /// the private fallback. Duplicate IDs and a single ineligible record also fail closed.
+    static func screenCaptureKitWindowMatch(windowID: CGWindowID, ownerPID: pid_t,
+                                            candidates: [ScreenCaptureKitWindowCandidate]) -> ScreenCaptureKitWindowMatch {
+        let matches = candidates.filter { $0.windowID == windowID }
+        guard !matches.isEmpty else { return .missing }
+        guard matches.count == 1, let match = matches.first else { return .ambiguous }
+        guard match.ownerPID == ownerPID else { return .wrongOwner }
+        guard match.layer == 0, match.isOnScreen, match.isActive else { return .ineligible }
+        return .uniqueEligible
+    }
+
+    /// The synthetic policy used before a private capture. It requires a truly absent SCK ID
+    /// (or the existing unique-SCK geometry-mismatch route), plus every independent public gate.
+    static func permitsPrivateCaptureFallback(_ evidence: MissingMatchFallbackEvidence) -> Bool {
+        switch evidence.trigger {
+        case .missingScreenCaptureKitWindow:
+            guard evidence.match == .missing else { return false }
+        case .nativeGeometryMismatch:
+            guard evidence.match == .uniqueEligible else { return false }
+        }
+        guard evidence.screenRecordingAuthorized, evidence.processIsLiveAndVisible,
+              let currentStart = evidence.currentProcessStart,
+              sameProcessStart(evidence.expectedProcessStart, currentStart),
+              evidence.targetWindowID != 0, evidence.targetPID > 0,
+              isValid(evidence.selectedPresentationFrame),
+              let selectedSharingState = evidence.selectedSharingState,
+              isAllowedSharingState(selectedSharingState),
+              let quartz = evidence.quartzWindow,
+              quartz.windowID == evidence.targetWindowID, quartz.ownerPID == evidence.targetPID,
+              quartz.isEligibleForPrivateCapture, quartz.isOnScreen == true,
+              quartz.frame == evidence.selectedPresentationFrame,
+              quartz.sharingState == selectedSharingState,
+              isValid(evidence.expectedWindowServerFrame),
+              evidence.currentWindowServerFrame == evidence.expectedWindowServerFrame,
+              let expectedSize = expectedRawSize(windowFrame: evidence.expectedWindowServerFrame,
+                                                 displayScale: evidence.displayScale),
+              expectedSize == evidence.expectedPixelSize else { return false }
+        return true
+    }
+
+    /// Confirms a fallback returned the full raw backing size. Resizing is allowed only after this
+    /// check and the caller's normal verified native-window output-size check.
+    static func fallbackImageMatchesExpectedSize(width: Int, height: Int,
+                                                 evidence: MissingMatchFallbackEvidence) -> Bool {
+        permitsPrivateCaptureFallback(evidence)
+            && width == evidence.expectedPixelSize.width
+            && height == evidence.expectedPixelSize.height
+    }
+
+    static func privateCaptureRequirementsMatch(windowID: CGWindowID, ownerPID: pid_t,
+                                                quartzWindow: QuartzWindow,
+                                                windowServerFrame: CGRect,
+                                                requirements: PrivateCaptureRequirements) -> Bool {
+        quartzWindow.windowID == windowID && quartzWindow.ownerPID == ownerPID
+            && quartzWindow.isEligibleForPrivateCapture && quartzWindow.isOnScreen == true
+            && quartzWindow.frame == requirements.presentationFrame
+            && quartzWindow.sharingState == requirements.sharingState
+            && windowServerFrame == requirements.windowServerFrame
+    }
+
     /// Returns the exact native CGWindowID associated with an AX window when this private AX symbol exists.
     static func nativeWindowID(for element: AXUIElement) -> CGWindowID? {
         guard let axElementGetWindow else { return nil }
@@ -121,11 +228,22 @@ enum SkyLightWindowCapture {
 
     /// Returns the full backing image for one window, or nil when permission, public sharing evidence, or
     /// the private symbols/server do not allow it. Recheck public gates immediately before the private read.
-    static func capture(windowID: CGWindowID, ownerPID: pid_t) -> CGImage? {
+    static func capture(windowID: CGWindowID, ownerPID: pid_t,
+                        requirements: PrivateCaptureRequirements? = nil,
+                        beforePrivateCapture: (() -> Bool)? = nil) -> CGImage? {
         guard windowID != 0, CGPreflightScreenCaptureAccess(),
               let quartzWindow = publicQuartzWindow(windowID: windowID, ownerPID: ownerPID),
               quartzWindow.isEligibleForPrivateCapture,
               let mainConnection, let captureWindowList else { return nil }
+        guard beforePrivateCapture?() ?? true else { return nil }
+        if let requirements {
+            guard let windowServerFrame = windowServerBounds(windowID: windowID, ownerPID: ownerPID),
+                  let finalQuartzWindow = publicQuartzWindow(windowID: windowID, ownerPID: ownerPID),
+                  privateCaptureRequirementsMatch(windowID: windowID, ownerPID: ownerPID,
+                                                  quartzWindow: finalQuartzWindow,
+                                                  windowServerFrame: windowServerFrame,
+                                                  requirements: requirements) else { return nil }
+        }
         let ids = [windowID]
         let captured: Unmanaged<CFArray>? = ids.withUnsafeBufferPointer { buffer -> Unmanaged<CFArray>? in
             guard let baseAddress = buffer.baseAddress else { return nil }
@@ -190,6 +308,15 @@ enum SkyLightWindowCapture {
         !frame.isInfinite && !frame.isNull
             && [frame.minX, frame.minY, frame.width, frame.height, frame.maxX, frame.maxY].allSatisfy(\.isFinite)
             && frame.width > 0 && frame.height > 0
+    }
+
+    private static func isAllowedSharingState(_ sharingState: Int) -> Bool {
+        sharingState == Int(CGWindowSharingType.readOnly.rawValue)
+            || sharingState == Int(CGWindowSharingType.readWrite.rawValue)
+    }
+
+    private static func sameProcessStart(_ lhs: timeval, _ rhs: timeval) -> Bool {
+        lhs.tv_sec == rhs.tv_sec && lhs.tv_usec == rhs.tv_usec
     }
 
     private static func resolve<T>(handle: UnsafeMutableRawPointer?, symbol: String) -> T? {
