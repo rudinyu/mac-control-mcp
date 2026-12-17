@@ -6,10 +6,13 @@ enum BrowserNativeWire {
     static let maximumMessageBytes = 1_000_000
     static let safariAppGroup = "group.tw.com.eaman.MacControlBrowser"
     static let activeOwnerErrorCode = 3
+    static let socketPathEnvironmentVariable = "MACCONTROL_BROWSER_BRIDGE_SOCKET_PATH"
     private static let proxyBrowsers: Set<String> = ["chrome", "firefox", "safari"]
+    private static let invalidSocketPathErrorCode = 18
 
     static var socketPath: String {
-        cachesDirectory.appendingPathComponent("MacControl/BrowserBridge/native.sock").path
+        guard let override = getenv(socketPathEnvironmentVariable) else { return defaultSocketPath }
+        return String(cString: override)
     }
 
     static var safariSocketPath: String? {
@@ -33,7 +36,9 @@ enum BrowserNativeWire {
     }
 
     static func connect() throws -> Int32 {
-        try connect(to: socketPath)
+        let path = try configuredSocketPath()
+        try validateOverrideDirectory(at: path)
+        return try connect(to: path)
     }
 
     static func connect(to path: String) throws -> Int32 {
@@ -54,7 +59,9 @@ enum BrowserNativeWire {
     }
 
     static func bindAndListen() throws -> Int32 {
-        try bindAndListen(at: socketPath)
+        let path = try configuredSocketPath()
+        try validateOverrideDirectory(at: path)
+        return try bindAndListen(at: path)
     }
 
     static func bindAndListen(at path: String) throws -> Int32 {
@@ -133,7 +140,14 @@ enum BrowserNativeWire {
     static func proxyRequest(browser: String, payload: [String: Any], cancellation: Cancellation?,
                              socketPath: String? = nil, requestStarted: (() -> Void)? = nil) throws -> [String: Any] {
         try cancellation?.check()
-        let descriptor = try connect(to: socketPath ?? self.socketPath)
+        let targetSocketPath: String
+        if let socketPath {
+            targetSocketPath = socketPath
+        } else {
+            targetSocketPath = try configuredSocketPath()
+            try validateOverrideDirectory(at: targetSocketPath)
+        }
+        let descriptor = try connect(to: targetSocketPath)
         defer {
             _ = shutdown(descriptor, SHUT_RDWR)
             close(descriptor)
@@ -236,6 +250,47 @@ enum BrowserNativeWire {
             for index in pathBytes.indices { destination[index] = UInt8(bitPattern: pathBytes[index]) }
         }
         return address
+    }
+
+    private static var defaultSocketPath: String {
+        cachesDirectory.appendingPathComponent("MacControl/BrowserBridge/native.sock").path
+    }
+
+    private static func configuredSocketPath() throws -> String {
+        guard let override = getenv(socketPathEnvironmentVariable) else { return defaultSocketPath }
+        guard let path = String(validatingUTF8: override), !path.isEmpty, path.hasPrefix("/"), path != "/" else {
+            throw invalidSocketPathError("The browser bridge socket override must be a non-empty absolute path.")
+        }
+        let components = path.split(separator: "/", omittingEmptySubsequences: false).dropFirst()
+        guard components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else {
+            throw invalidSocketPathError("The browser bridge socket override contains an invalid path component.")
+        }
+        let address = sockaddr_un()
+        guard path.utf8CString.count <= MemoryLayout.size(ofValue: address.sun_path) else {
+            throw invalidSocketPathError("The browser bridge socket override is too long.")
+        }
+        return path
+    }
+
+    private static func validateOverrideDirectory(at path: String) throws {
+        guard getenv(socketPathEnvironmentVariable) != nil else { return }
+        let directory = URL(fileURLWithPath: path).deletingLastPathComponent()
+        var info = stat()
+        guard lstat(directory.path, &info) == 0 else {
+            if errno == ENOENT {
+                throw invalidSocketPathError("The browser bridge socket override directory must already exist and be private to this Mac user.")
+            }
+            throw posixError("inspect browser bridge socket override directory")
+        }
+        guard (info.st_mode & S_IFMT) == S_IFDIR, info.st_uid == getuid(),
+              (info.st_mode & 0o777) == 0o700 else {
+            throw invalidSocketPathError("The browser bridge socket override must use an existing 0700 directory owned by this Mac user.")
+        }
+    }
+
+    private static func invalidSocketPathError(_ message: String) -> NSError {
+        NSError(domain: "MacControlBrowser", code: invalidSocketPathErrorCode,
+                userInfo: [NSLocalizedDescriptionKey: message])
     }
 
     private static func removeStaleSocketIfPresent(at path: String) throws {

@@ -17,9 +17,218 @@ private func check(_ name: String, _ passed: Bool, _ detail: String = "") {
     else { failures += 1; print("FAIL \(name)\(detail.isEmpty ? "" : "\n     \(detail)")") }
 }
 
+private func withBrowserBridgeSocketPathOverride<T>(_ path: String?, _ body: () throws -> T) rethrows -> T {
+    let name = BrowserNativeWire.socketPathEnvironmentVariable
+    let previousValue = getenv(name).map { String(cString: $0) }
+    if let path { _ = setenv(name, path, 1) }
+    else { _ = unsetenv(name) }
+    defer {
+        if let previousValue { _ = setenv(name, previousValue, 1) }
+        else { _ = unsetenv(name) }
+    }
+    return try body()
+}
+
+private func createSocketFixtureDirectory(at directory: URL, mode: mode_t) throws {
+    guard mkdir(directory.path, mode) == 0 else {
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno),
+                      userInfo: [NSLocalizedDescriptionKey: "Could not create the isolated socket fixture directory."])
+    }
+    guard chmod(directory.path, mode) == 0 else {
+        let errorCode = Int(errno)
+        _ = rmdir(directory.path)
+        throw NSError(domain: NSPOSIXErrorDomain, code: errorCode,
+                      userInfo: [NSLocalizedDescriptionKey: "Could not set the isolated socket fixture directory permissions."])
+    }
+    var info = stat()
+    guard lstat(directory.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR,
+          info.st_uid == getuid(), (info.st_mode & 0o777) == (mode & 0o777) else {
+        _ = rmdir(directory.path)
+        throw NSError(domain: "BrowserNativeWireTests", code: 1,
+                      userInfo: [NSLocalizedDescriptionKey: "The isolated socket fixture directory has unexpected permissions."])
+    }
+}
+
+private func createPrivateSocketFixtureDirectory(at directory: URL) throws {
+    try createSocketFixtureDirectory(at: directory, mode: mode_t(0o700))
+}
+
+private func sameTimestamp(_ first: timespec, _ second: timespec) -> Bool {
+    first.tv_sec == second.tv_sec && first.tv_nsec == second.tv_nsec
+}
+
+private func checkOverrideRejectedForConnectAndBind(_ description: String) {
+    do {
+        _ = try BrowserNativeWire.connect()
+        check("\(description) override fails closed for connect", false)
+    } catch {
+        let value = error as NSError
+        check("\(description) override fails closed for connect",
+              value.domain == "MacControlBrowser" && value.code == 18, error.localizedDescription)
+    }
+    do {
+        _ = try BrowserNativeWire.bindAndListen()
+        check("\(description) override fails closed for bind", false)
+    } catch {
+        let value = error as NSError
+        check("\(description) override fails closed for bind",
+              value.domain == "MacControlBrowser" && value.code == 18, error.localizedDescription)
+    }
+}
+
 @main
 private enum BrowserNativeWireTests {
     static func main() {
+        let expectedDefaultSocketPath = (FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first ??
+            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches", isDirectory: true))
+            .appendingPathComponent("MacControl/BrowserBridge/native.sock").path
+        withBrowserBridgeSocketPathOverride(nil) {
+            check("uses the unchanged per-user socket path when the override is unset",
+                  BrowserNativeWire.socketPath == expectedDefaultSocketPath)
+        }
+
+        let overrideDirectory = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+            .appendingPathComponent("mcw-\(UUID().uuidString)", isDirectory: true)
+        let overridePath = overrideDirectory.appendingPathComponent("bridge.sock").path
+        do {
+            try createPrivateSocketFixtureDirectory(at: overrideDirectory)
+            let listener = try withBrowserBridgeSocketPathOverride(overridePath) {
+                check("uses an explicit absolute socket path override", BrowserNativeWire.socketPath == overridePath)
+                return try BrowserNativeWire.bindAndListen()
+            }
+            defer {
+                close(listener)
+                _ = unlink(overridePath)
+                try? FileManager.default.removeItem(at: overrideDirectory)
+            }
+            check("binds the listener at the explicit isolated socket path",
+                  FileManager.default.fileExists(atPath: overridePath), overridePath)
+        } catch {
+            check("binds the listener at the explicit isolated socket path", false, error.localizedDescription)
+            try? FileManager.default.removeItem(at: overrideDirectory)
+        }
+
+        let missingDirectory = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+            .appendingPathComponent("mcw-\(UUID().uuidString)", isDirectory: true)
+        let missingPath = missingDirectory.appendingPathComponent("bridge.sock").path
+        withBrowserBridgeSocketPathOverride(missingPath) {
+            checkOverrideRejectedForConnectAndBind("missing parent")
+            check("missing override directory remains absent", !FileManager.default.fileExists(atPath: missingDirectory.path))
+        }
+
+        withBrowserBridgeSocketPathOverride("") {
+            checkOverrideRejectedForConnectAndBind("empty")
+        }
+
+        let overlongPath = "/private/tmp/mcw-\(UUID().uuidString)/\(String(repeating: "s", count: 128))/bridge.sock"
+        withBrowserBridgeSocketPathOverride(overlongPath) {
+            checkOverrideRejectedForConnectAndBind("overlong absolute path")
+        }
+
+        let nonPrivateDirectory = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+            .appendingPathComponent("mcw-\(UUID().uuidString)", isDirectory: true)
+        let nonPrivateSocketPath = nonPrivateDirectory.appendingPathComponent("bridge.sock").path
+        do {
+            try createSocketFixtureDirectory(at: nonPrivateDirectory, mode: mode_t(0o755))
+            defer { try? FileManager.default.removeItem(at: nonPrivateDirectory) }
+            var before = stat()
+            let foundBefore = lstat(nonPrivateDirectory.path, &before) == 0
+            withBrowserBridgeSocketPathOverride(nonPrivateSocketPath) {
+                checkOverrideRejectedForConnectAndBind("0755 parent")
+                do {
+                    _ = try BrowserNativeWire.proxyRequest(browser: "chrome", payload: [:], cancellation: nil)
+                    check("proxy request rejects a 0755 configured parent", false)
+                } catch {
+                    let value = error as NSError
+                    check("proxy request rejects a 0755 configured parent",
+                          value.domain == "MacControlBrowser" && value.code == 18, error.localizedDescription)
+                }
+            }
+            var after = stat()
+            let foundAfter = lstat(nonPrivateDirectory.path, &after) == 0
+            let entries = try? FileManager.default.contentsOfDirectory(atPath: nonPrivateDirectory.path)
+            let unchanged = foundBefore && foundAfter && before.st_dev == after.st_dev && before.st_ino == after.st_ino &&
+                before.st_uid == after.st_uid && (before.st_mode & 0o777) == 0o755 &&
+                (after.st_mode & 0o777) == 0o755 && sameTimestamp(before.st_mtimespec, after.st_mtimespec) &&
+                sameTimestamp(before.st_ctimespec, after.st_ctimespec) && entries?.isEmpty == true &&
+                !FileManager.default.fileExists(atPath: nonPrivateSocketPath) &&
+                !FileManager.default.fileExists(atPath: nonPrivateSocketPath + ".initlock")
+            check("0755 override parent is not chmodded or mutated", unchanged)
+        } catch {
+            check("0755 parent override fails closed for connect", false, error.localizedDescription)
+            check("0755 parent override fails closed for bind", false, error.localizedDescription)
+            check("proxy request rejects a 0755 configured parent", false, error.localizedDescription)
+            check("0755 override parent is not chmodded or mutated", false, error.localizedDescription)
+        }
+
+        let invalidOverride = "relative-\(String(UUID().uuidString.prefix(8))).sock"
+        withBrowserBridgeSocketPathOverride(invalidOverride) {
+            do {
+                _ = try BrowserNativeWire.connect()
+                check("fails closed for a relative socket override", false, "connect unexpectedly accepted the relative path")
+            } catch {
+                let value = error as NSError
+                check("fails closed for a relative socket override",
+                      value.domain == "MacControlBrowser" && value.code == 18, error.localizedDescription)
+            }
+            do {
+                _ = try BrowserNativeWire.bindAndListen()
+                check("invalid override does not fall back to the default listener", false)
+            } catch {
+                let value = error as NSError
+                check("invalid override does not fall back to the default listener",
+                      value.domain == "MacControlBrowser" && value.code == 18, error.localizedDescription)
+            }
+            check("invalid override creates no relative socket file", !FileManager.default.fileExists(atPath: invalidOverride))
+        }
+
+        let isolatedDirectory = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+            .appendingPathComponent("mcw-\(UUID().uuidString)", isDirectory: true)
+        let firstIsolatedDirectory = isolatedDirectory.appendingPathComponent("first", isDirectory: true)
+        let secondIsolatedDirectory = isolatedDirectory.appendingPathComponent("second", isDirectory: true)
+        let firstIsolatedPath = firstIsolatedDirectory.appendingPathComponent("bridge.sock").path
+        let secondIsolatedPath = secondIsolatedDirectory.appendingPathComponent("bridge.sock").path
+        var firstIsolatedListener: Int32?
+        var secondIsolatedListener: Int32?
+        do {
+            try createPrivateSocketFixtureDirectory(at: isolatedDirectory)
+            try createPrivateSocketFixtureDirectory(at: firstIsolatedDirectory)
+            try createPrivateSocketFixtureDirectory(at: secondIsolatedDirectory)
+            firstIsolatedListener = try withBrowserBridgeSocketPathOverride(firstIsolatedPath) {
+                try BrowserNativeWire.bindAndListen()
+            }
+            secondIsolatedListener = try withBrowserBridgeSocketPathOverride(secondIsolatedPath) {
+                try BrowserNativeWire.bindAndListen()
+            }
+            var firstInfo = stat()
+            var secondInfo = stat()
+            let firstExists = lstat(firstIsolatedPath, &firstInfo) == 0 && (firstInfo.st_mode & S_IFMT) == S_IFSOCK
+            let secondExists = lstat(secondIsolatedPath, &secondInfo) == 0 && (secondInfo.st_mode & S_IFMT) == S_IFSOCK
+            check("independent overrides create distinct simultaneous listeners",
+                  firstIsolatedListener != nil && secondIsolatedListener != nil && firstExists && secondExists &&
+                  (firstInfo.st_dev != secondInfo.st_dev || firstInfo.st_ino != secondInfo.st_ino))
+
+            var firstConnection: Int32 = -1
+            var secondConnection: Int32 = -1
+            do {
+                firstConnection = try withBrowserBridgeSocketPathOverride(firstIsolatedPath) { try BrowserNativeWire.connect() }
+                secondConnection = try withBrowserBridgeSocketPathOverride(secondIsolatedPath) { try BrowserNativeWire.connect() }
+            } catch { }
+            check("each isolated override connects to its own listener", firstConnection >= 0 && secondConnection >= 0)
+            if firstConnection >= 0 { close(firstConnection) }
+            if secondConnection >= 0 { close(secondConnection) }
+        } catch {
+            check("independent overrides create distinct simultaneous listeners", false, error.localizedDescription)
+            check("each isolated override connects to its own listener", false, error.localizedDescription)
+        }
+        if let firstIsolatedListener { close(firstIsolatedListener) }
+        if let secondIsolatedListener { close(secondIsolatedListener) }
+        _ = unlink(firstIsolatedPath)
+        _ = unlink(firstIsolatedPath + ".initlock")
+        _ = unlink(secondIsolatedPath)
+        _ = unlink(secondIsolatedPath + ".initlock")
+        try? FileManager.default.removeItem(at: isolatedDirectory)
+
         var descriptors: [Int32] = [0, 0]
         let opened = descriptors.withUnsafeMutableBufferPointer {
             socketpair(AF_UNIX, SOCK_STREAM, 0, $0.baseAddress!)
