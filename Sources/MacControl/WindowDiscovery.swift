@@ -102,15 +102,19 @@ struct AXDialogInspectChildEvidence: Equatable {
     let processMatchesOwner: Bool?
     // nil means the role could not be read. Callers must not infer absence from it.
     let role: String?
+    // Only read for a direct same-process AXWindow; AXDialog is a generic surface, not an Open/Save classification.
+    let subrole: String?
     // Required only for an AXSheet hosted by a different process.
     let parentMatchesOwner: Bool?
     // Whether that other process had the same start identity before and after reading AXParent.
     let processStartStable: Bool?
 
-    init(processMatchesOwner: Bool?, role: String?, parentMatchesOwner: Bool? = nil,
+    init(processMatchesOwner: Bool?, role: String?, subrole: String? = nil,
+         parentMatchesOwner: Bool? = nil,
          processStartStable: Bool? = nil) {
         self.processMatchesOwner = processMatchesOwner
         self.role = role
+        self.subrole = subrole
         self.parentMatchesOwner = parentMatchesOwner
         self.processStartStable = processStartStable
     }
@@ -124,10 +128,10 @@ struct AXDialogInspectSummary: Equatable {
     static let visualFallbackKind = "computer_use_visual"
     static let visualFallbackGuidance = "For a found owner-bound direct sheet only, call mac_computer_use with the same app, action=screenshot, and background:false. Inspect the returned image only for visual positioning, then use its fresh screenshot_id for one visible desktop action with the same app and background:false, using coordinates from that image when the action requires them. Inspect every returned image before the next action and use only its fresh screenshot_id; never reuse an AX ref or screenshot ID. This requires foreground interaction. Do not read sheet contents or perform file operations. Owner verification proves association only, not panel kind or action effect."
 
-    // A verified owner-bound sheet can be handed to the caller for fresh visual inspection. All other
-    // outcomes remain metadata-only and must not suggest that a possibly stale or unowned surface is actionable.
-    var fallback: String? { status == "found" ? Self.visualFallbackKind : nil }
-    var guidance: String? { status == "found" ? Self.visualFallbackGuidance : nil }
+    // Only a verified owner-bound sheet gets the existing visual handoff. Generic AXDialog surfaces remain
+    // metadata-only because they do not identify an Open or Save panel.
+    var fallback: String? { status == "found" && surfaceKind == "sheet" ? Self.visualFallbackKind : nil }
+    var guidance: String? { status == "found" && surfaceKind == "sheet" ? Self.visualFallbackGuidance : nil }
 
     static func summarize(ownerVerified: Bool, children: [AXDialogInspectChildEvidence]?, stable: Bool)
         -> AXDialogInspectSummary {
@@ -147,11 +151,20 @@ struct AXDialogInspectSummary: Equatable {
             return AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil)
         }
         let sheets = children.filter { $0.role == "AXSheet" }
-        guard sheets.count <= 1 else {
+        let dialogs = children.filter {
+            $0.processMatchesOwner == true && $0.role == "AXWindow" && $0.subrole == "AXDialog"
+        }
+        guard sheets.count + dialogs.count <= 1 else {
             return AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil)
         }
-        guard !sheets.isEmpty else {
+        guard !sheets.isEmpty || !dialogs.isEmpty else {
             return AXDialogInspectSummary(status: "none", surfaceKind: "none", ownerMatch: false)
+        }
+        if let dialog = dialogs.first {
+            guard dialog.processMatchesOwner == true else {
+                return AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil)
+            }
+            return AXDialogInspectSummary(status: "found", surfaceKind: "dialog", ownerMatch: true)
         }
         guard let sheet = sheets.first, let processMatchesOwner = sheet.processMatchesOwner else {
             return AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil)

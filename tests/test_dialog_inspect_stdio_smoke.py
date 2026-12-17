@@ -56,7 +56,7 @@ def main():
         raise AssertionError("mac_dialog_inspect output schema is not bounded")
     if output_schema["properties"]["status"].get("enum") != ["found", "none", "unknown", "unavailable"]:
         raise AssertionError("mac_dialog_inspect status enum changed")
-    if output_schema["properties"]["surface_kind"].get("enum") != ["sheet", "none", "unknown"]:
+    if output_schema["properties"]["surface_kind"].get("enum") != ["sheet", "dialog", "none", "unknown"]:
         raise AssertionError("mac_dialog_inspect surface kind enum changed")
     if output_schema["properties"]["owner_match"].get("type") != ["boolean", "null"]:
         raise AssertionError("mac_dialog_inspect owner_match must be tri-state")
@@ -86,7 +86,7 @@ def main():
         raise AssertionError("mac_dialog_inspect description exceeds the 800-character tool limit")
     for contract in ("direct axchildren", "cross-process sheet only if", "axparent cfequal matches the owner",
                      "stable around the read", "process-start identity", "do not read panel contents",
-                     "classify open vs save", "unprovable panels are unknown",
+                     "axwindow with axdialog subrole", "classify open vs save", "unprovable panels are unknown",
                      "mac_computer_use", "action=screenshot", "background:false", "fresh screenshot_id",
                      "at most one foreground action", "inspect each returned image", "never reuse ax refs",
                      "perform file operations", "accessibility required", "does not activate the app"):

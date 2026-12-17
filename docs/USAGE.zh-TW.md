@@ -393,9 +393,9 @@ App 停止回應時（例如忙碌或當掉），讀取會在那裡停止，不�
 | `app` | 字串，必填 | 擁有該視窗 ref 的執行中 App；不會切到前景。 |
 | `owner_window_ref` | 字串，必填 | 此 App 目前 `AXWindow` 的 ref，可從 `mac_window list` 或 `mac_ui_tree` 取得。 |
 
-這個唯讀 first slice 只檢查 owner window 的直接 AX 子項。同程序的直接 `AXSheet` 依目前 owner/ref 檢查接受。跨程序的直接 sheet 只有在其 `AXParent` 與該精確 owner window 比較相等，而且 child PID 的 process-start 身分能在讀取 parent 前後讀到且不變時才接受；owner/ref 程序、`AXWindow` role 和直接子項清單也會重驗穩定性。完整且穩定的掃描若沒有直接 sheet，回傳 `none`／`none`／`false`。parent 不符、process identity 改變、多個 sheet，或任何跨程序的非 sheet 直接子項回傳 `unknown`；AXParent 或 process-start identity 無法讀取、AX 資料讀取失敗／逾時，或直接子項清單變動則回傳 `unavailable`、未知 kind 及 null owner match。直接子項最多讀 64 個，整體讀取有時間上限。
+這個唯讀檢查只讀 owner window 的直接 AX 子項。同程序的直接 `AXSheet` 依目前 owner/ref 檢查接受。同程序的直接 `AXWindow` 若 subrole 是 `AXDialog`，會回報為一般 dialog；這不代表已辨認為 Open 或 Save 面板，且 role／subrole 會重讀確認穩定。跨程序的直接 sheet 只有在其 `AXParent` 與該精確 owner window 比較相等，而且 child PID 的 process-start 身分能在讀取 parent 前後讀到且不變時才接受；owner/ref 程序、`AXWindow` role 和直接子項清單也會重驗穩定性。完整且穩定的掃描若沒有直接 sheet 或一般 dialog，回傳 `none`／`none`／`false`。parent 不符、process identity 改變、多個 surface，或任何跨程序的非 sheet 直接子項回傳 `unknown`；AXParent、process-start identity 或 AX 資料無法讀取、讀取逾時，或直接子項清單／role／subrole 變動則回傳 `unavailable`、未知 kind 及 null owner match。直接子項最多讀 64 個，整體讀取有時間上限。
 
-結果固定只有 `status`、`surface_kind` 和 `owner_match`。工具不讀標題、描述、值、識別碼、sheet 內容、檔名或路徑，也不判斷 Open／Save。它不檢查間接 panel；分開程序承載的 panel 只有在是直接子項而且 exact AXParent/process 證據完整時才會納入。`none` 只代表此精確視窗下沒有找到直接附掛的 sheet。工具不會啟動 App、按控制項、選檔或讀取檔案系統。沿用中央 Screen Curtain policy，在 preparing、releasing 和 fault 階段會像其他一般輔助使用讀取一樣封鎖。
+結果必要欄位只有 `status`、`surface_kind` 和 `owner_match`；owner 關係已確認的 sheet 可能另含固定的視覺交接欄位。工具不讀標題、描述、值、識別碼、sheet 內容、檔名或路徑，也不判斷 Open／Save。它不檢查間接 panel；分開程序承載的 panel 只有在是直接子項而且 exact AXParent/process 證據完整時才會納入。`none` 只代表此精確視窗下沒有找到直接附掛的 sheet 或一般 dialog。工具不會啟動 App、按控制項、選檔或讀取檔案系統。沿用中央 Screen Curtain policy，在 preparing、releasing 和 fault 階段會像其他一般輔助使用讀取一樣封鎖。
 
 ### `mac_menu_resolve`
 

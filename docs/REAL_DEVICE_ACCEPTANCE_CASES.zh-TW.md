@@ -337,6 +337,7 @@
 
 - **本次結果：本機整合 harness 已加入；host-permitted synthetic GUI attempt 在 owner-window discovery 時受阻；live sheet summary 與實機驗收 NOT RUN。**本切片只驗同程序的空白直接 `AXSheet` 和無 sheet 狀態。DIALOG-01 的開啟／儲存操作流程仍未實作。
 - **2026-12-17 host-permitted synthetic GUI attempt：**sandbox 內的 runner 在 `DesktopSnapshot.capture` 前置條件停止，沒有啟動 fixture；相同 Xcode/toolchain 的 host-permitted 重試確認桌面未鎖、display 可用、Screen Curtain off，啟動了背景合成 child。MCP status 和 `mac_list_apps` 通過後，`mac_find` 未回傳唯一完整的合成 `AXWindow`，故沒有呼叫 `mac_dialog_inspect`、截圖、AX action 或視覺 fallback。child/server 清理成功，原前景與游標未變；這是 owner AXWindow 可見性 known issue，不代表 sheet-inspector 通過或失效。
+- **2026-12-17 sandboxed opt-in follow-up：**取得使用者閒置許可並確認 macOS 未鎖、Accessibility／Screen Recording 已有權限、Screen Curtain 關閉後，執行既有 opt-in runner。runner 在 `DesktopSnapshot.capture` 因 `CGEvent` 未提供游標位置而停止，位於 MCP client/server 啟動之前；沒有啟動 AppKit fixture、MCP server 或輸入事件，也沒有修改 TCC。依使用者要求維持 sandbox，未在 sandbox 外重試；本機 GUI harness 仍未驗收。
 - **本機 CI 環境處理：**`scripts/ci.sh` 會編譯 `DialogInspectIntegration.swift`、跑 Python gate contract，然後呼叫 runner 的預設路徑；未設定 live GUI opt-in 時 runner 在檢查任何執行檔前退出，不會啟動 MCP server、AppKit fixture 或變更 Launch Services／TCC。既有 stdio smoke 檢查 schema、read-only 標記及額外參數在派送前遭拒；這些檢查都不代表即時 AX 驗收通過。
 - **Live GUI opt-in：**僅在本機使用已編譯的 `.build/dialog-inspect-integration` 與 `.build/mac-control-mcp`，同時設定 `MACCONTROL_RUN_DIALOG_INSPECT_GUI=1` 及 `MACCONTROL_DIALOG_INSPECT_USER_IDLE=I_AM_IDLE` 才會進入 live path：`MACCONTROL_RUN_DIALOG_INSPECT_GUI=1 MACCONTROL_DIALOG_INSPECT_USER_IDLE=I_AM_IDLE python3 -B tests/test_dialog_inspect_gui.py .build/dialog-inspect-integration --server .build/mac-control-mcp`。Accessibility 必須已授予；runner 只讀取現有權限，不要求提示或修改 TCC。server 的 `mac_status` 需確認桌面解鎖、display 可用且 Curtain 為 off；不符合時在建立 fixture 前安全 skip。
 - **Fixture 與操作步驟：**fixture 以直接 `Process` 啟動單一合成 AppKit 程序；只建立有唯一合成標題的空白 owner window，再分別測無 sheet 與直接附掛空白同程序 `AXSheet`。確認 app 名稱只對應該 fixture PID，取得新 owner ref，以精確 app/ref 呼叫唯讀 `mac_dialog_inspect`。不建立跨程序 sheet，不按控制項、不選檔、不啟動或操作任何其他 app。前後比對 frontmost PID 與 cursor；只以啟動的 PID/process-start identity 清理子程序，身份不符就不送 signal。
@@ -345,6 +346,13 @@
 - **通過／失敗判準：**唯一、穩定、同程序的直接 `AXSheet` 回 `status=found`、`surface_kind=sheet`、`owner_match=true`。跨程序 direct sheet 只有在 `AXParent` `CFEqual` 為該精確 owner，child PID 的 process-start 身分於 parent 讀取前後可讀且相同，且 owner/ref 程序、AXWindow role 與 direct-child list 維持穩定時才可回 `found`。完整穩定且沒有直接 sheet 回 `none`／`none`／`false`。parent 不符、process-start 身分改變、多個候選或跨程序非 sheet 子項回 `unknown`；parent／process-start 無法讀取、AX 讀取逾時／失敗或 direct-child list 變動回 `unavailable`；兩種失敗時 `owner_match` 都為 null。每次成功回應只含固定三個摘要欄位；不回傳 title、description、value、identifier、檔名、路徑、PID、window ID 或 sheet 子樹。Screen Curtain preparing/releasing/fault 階段仍應封鎖此工具。
 - **停止／安全條件：**若出現任何非合成視窗、真實 Open/Save panel、權限提示、跨程序歧義或需要按鈕／檔案操作，立即停止。不得選檔、按下、接受、取消或讀取檔案系統；不請求或修改 Accessibility/TCC 權限。
 - **允許證據：**fixture build/version、合成案例 enum、三個輸出欄位、ref 新鮮度布林值及工具是否被 Curtain policy 封鎖。不得留存畫面、AX 原始屬性、程序或視窗識別資訊、檔名與路徑。
+
+### DIALOG-03：直接 AXDialog subrole 的一般分類
+
+- **狀態：LOCAL SYNTHETIC CLASSIFIER TEST ADDED（0.116.6/build 209）；真實 AppKit AX 與實機驗收：NOT RUN。**此案例不操作 `NSOpenPanel`／`NSSavePanel`，不判斷 Open／Save，也不提供 panel 操作能力。
+- **本機離線案例：**以合成 evidence 驗證 direct same-process `AXWindow` + `AXDialog` 回 `status=found`、`surface_kind=dialog`、`owner_match=true`；一般 `AXStandardWindow` 仍是 no-surface；foreign-process `AXDialog`、重複 dialog 或多個 surface fail closed；unstable read 回 `unavailable`。Generic dialog 不附帶 sheet-specific visual guidance。
+- **真實 GUI 後續驗收：**只在閒置、已授權的專用 macOS fixture 執行，檢查合成 direct AXWindow 的 role/subrole 初讀與重讀一致性；不啟用視窗、不點擊、不輸入、不截圖，不開啟檔案面板。AX 結構或 subrole 不可讀、變動或跨程序時不得回報已驗證 dialog。
+- **證據欄位：**固定 `status`／`surface_kind`／`owner_match`、唯一性與穩定性布林值、輸入計數為零；不記錄標題、檔名、路徑、AX 原始屬性或畫面。
 
 ## 瀏覽器、workflow 與 timeline
 

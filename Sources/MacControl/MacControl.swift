@@ -1394,7 +1394,7 @@ private final class MacControlServer: MCPServer {
             ],
             [
                 "name": "mac_dialog_inspect",
-                "description": "Read-only: inspect direct AXChildren of the exact AXWindow ref. Same-process AXSheet must be direct; accept a cross-process sheet only if its AXParent CFEqual matches the owner and child process-start identity is readable and stable around the read. Recheck owner, role, children. Do not read panel contents or classify Open vs Save. Only a verified owner-bound sheet gets fixed foreground guidance: call mac_computer_use with the same app, action=screenshot, background:false; use each fresh screenshot_id for at most one foreground action, using image coordinates when needed, and inspect each returned image before continuing. Never reuse AX refs or screenshot IDs or perform file operations. Indirect/unprovable panels are unknown. Accessibility required; inspection does not activate the app.",
+                "description": "Inspect direct AXChildren of exact AXWindow ref. Same-process AXWindow with AXDialog subrole is generic dialog; it does not classify Open vs Save. Do not read panel contents. Same-process AXSheet must be direct. Accept cross-process sheet only if AXParent CFEqual matches the owner and process-start identity is readable, stable around the read. Recheck owner, role/subrole, children. Unprovable panels are unknown. Only verified owner-bound sheets get fixed foreground guidance: call mac_computer_use with the same app, action=screenshot, background:false; use fresh screenshot_id for at most one foreground action with image coordinates; inspect each returned image. Never reuse AX refs or screenshot IDs or perform file operations. Read-only. It does not activate the app; Accessibility required.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
@@ -1406,12 +1406,12 @@ private final class MacControlServer: MCPServer {
                 ],
                 "outputSchema": strictObject([
                     "status": ["type": "string", "enum": ["found", "none", "unknown", "unavailable"]],
-                    "surface_kind": ["type": "string", "enum": ["sheet", "none", "unknown"]],
-                    "owner_match": ["type": ["boolean", "null"], "description": "True only for one direct same-process AXSheet; false when a complete stable read finds none; null when ownership or the read is uncertain."],
+                    "surface_kind": ["type": "string", "enum": ["sheet", "dialog", "none", "unknown"]],
+                    "owner_match": ["type": ["boolean", "null"], "description": "True only for one direct owner-bound AXSheet or same-process AXWindow with AXDialog subrole; false when a complete stable read finds none; null when ownership or the read is uncertain."],
                     "fallback": ["type": "string", "enum": [AXDialogInspectSummary.visualFallbackKind],
-                                 "description": "Present only for status=found, after the direct sheet is owner-bound and verified."],
+                                 "description": "Present only for status=found and surface_kind=sheet, after the direct sheet is owner-bound and verified."],
                     "guidance": ["type": "string", "enum": [AXDialogInspectSummary.visualFallbackGuidance],
-                                 "description": "Fixed screenshot-bound visual handoff guidance; present only for status=found. Contains no panel content, path, or ref."]
+                                 "description": "Fixed screenshot-bound visual handoff guidance; present only for a found sheet. Contains no panel content, path, or ref."]
                 ], required: ["status", "surface_kind", "owner_match"]),
                 "annotations": readsOnly
             ],
@@ -12715,6 +12715,24 @@ private final class MacControlServer: MCPServer {
         return children
     }
 
+    private func dialogInspectSubrole(_ element: AXUIElement, deadline: Date) -> (available: Bool, value: String?) {
+        let remaining = deadline.timeIntervalSinceNow
+        guard remaining > 0 else { return (false, nil) }
+        AXUIElementSetMessagingTimeout(element, Float(min(0.25, remaining)))
+        var rawSubrole: CFTypeRef?
+        let error = AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &rawSubrole)
+        guard deadline.timeIntervalSinceNow > 0 else { return (false, nil) }
+        switch error {
+        case .success:
+            guard let subrole = rawSubrole as? String else { return (false, nil) }
+            return (true, subrole)
+        case .noValue:
+            return (true, nil)
+        default:
+            return (false, nil)
+        }
+    }
+
     private func dialogInspect(_ args: [String: Any]) throws -> [String: Any] {
         guard let appName = args["app"] as? String,
               !appName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -12782,6 +12800,14 @@ private final class MacControlServer: MCPServer {
             guard processMatchesOwner || role == "AXSheet" else {
                 return Self.dialogInspectResult(AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil))
             }
+            var subrole: String?
+            if processMatchesOwner, role == kAXWindowRole {
+                let result = dialogInspectSubrole(child, deadline: deadline)
+                guard result.available else {
+                    return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
+                }
+                subrole = result.value
+            }
             var parentMatchesOwner: Bool?
             var processStartStable: Bool?
             if role == "AXSheet", !processMatchesOwner {
@@ -12807,6 +12833,7 @@ private final class MacControlServer: MCPServer {
                 crossProcessSheetStarts.append((childPID, startAfterParentRead))
             }
             evidence.append(AXDialogInspectChildEvidence(processMatchesOwner: processMatchesOwner, role: role,
+                                                         subrole: subrole,
                                                          parentMatchesOwner: parentMatchesOwner,
                                                          processStartStable: processStartStable))
         }
@@ -12847,8 +12874,33 @@ private final class MacControlServer: MCPServer {
                 return Self.dialogInspectResult(AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil))
             }
         }
+        var childRolesStable = true
+        for index in evidence.indices where evidence[index].processMatchesOwner == true
+            && evidence[index].role == kAXWindowRole {
+            let child = firstChildren[index]
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else {
+                return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
+            }
+            AXUIElementSetMessagingTimeout(child, Float(min(0.25, remaining)))
+            var rawRole: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(child, kAXRoleAttribute as CFString, &rawRole) == .success,
+                  let role = rawRole as? String, deadline.timeIntervalSinceNow > 0 else {
+                return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
+            }
+            guard role == kAXWindowRole else {
+                childRolesStable = false
+                continue
+            }
+            let subrole = dialogInspectSubrole(child, deadline: deadline)
+            guard subrole.available else {
+                return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
+            }
+            if subrole.value != evidence[index].subrole { childRolesStable = false }
+        }
         let stable = firstChildren.count == finalChildren.count
             && zip(firstChildren, finalChildren).allSatisfy { CFEqual($0, $1) }
+            && childRolesStable
         let summary = AXDialogInspectSummary.summarize(ownerVerified: true, children: evidence, stable: stable)
         return Self.dialogInspectResult(summary)
     }
