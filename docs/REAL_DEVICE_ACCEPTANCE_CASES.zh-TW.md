@@ -388,20 +388,21 @@
 
 ### WORKFLOW-01：在真實 MCP session 上跑本機合成表單流程
 
-- **狀態：BLOCKED（`BrowserWorkflowRunner` 現有合約測試使用 fake transport，尚無專用 live browser fixture runner）；本次結果：NOT RUN。**使用說明：[Browser workflows](COMPUTER_WORKFLOWS.zh-TW.md)。
+- **狀態：KNOWN ISSUE（現有 `BrowserWorkflowRunner` 合約測試使用 fake transport，且 production native host 只連到目前 macOS 使用者的 per-user `MacControl/BrowserBridge/native.sock`；隔離 Chrome profile 或覆寫 `HOME` 不會隔離該 bridge。第二個 MCP server 可能代理到既有 browser owner，因此目前不能安全地把 live workflow 綁到獨立 synthetic session）；本次結果：NOT RUN，未啟動瀏覽器。**使用說明：[Browser workflows](COMPUTER_WORKFLOWS.zh-TW.md)。
+- **所需隔離 seam：**先讓專用 MCP server 與 native host 使用一致、明確指定的 test-scoped bridge socket／protocol，並確保不會代理或連到日常 per-user owner；另需支援只在該隔離測試環境註冊 native-host manifest。未具備此 seam 前，不實作或執行 live runner。隔離 profile 的 `nativeMessaging` 與 localhost site permission 必須預先存在；runner 不要求、不自動授予權限。
 - **環境與前置條件：**BROWSER-01 的隔離 profile/local origin；需有能把 `BrowserWorkflowRunner` 綁到該專案 MCP session 的本機 client。只用合成表單，送出後 receiver 只增加本機計數。
 - **操作步驟：**依序執行 `locate → fill_text → wait_for_text → readback_text`；另跑取消、stale ref、zero/multiple match、action timeout 與回覆 unknown 情境。
 - **通過／失敗判準：**正常流程 receiver 值和 submit counter 符合 fixture；每個 mutation 前都用 fresh snapshot；cancel/unknown 不重送，result 指出最後確定完成的 step。timeline 只保留固定 transport enum。
-- **停止／安全條件：**live transport runner 尚未建立前，不以 fake test 宣稱真機通過；不在日常 browser profile 執行；未知 dispatch 後先 observe。
+- **停止／安全條件：**本項維持 KNOWN ISSUE，fake tests 不代表 live browser 通過；不使用日常 browser profile、不觸發權限提示、不授予權限；未知 dispatch 後先 observe。
 - **證據欄位：**browser/extension 版本、step state enum、last-confirmed step、receiver counter、action dispatch count、stale/unknown reason、timeline redaction audit。
 
 ### WORKFLOW-02：等待變更穩定與 snapshot diff opt-in
 
-- **狀態：BLOCKED（sync／async fake-transport 整合、穩定性、opt-in diff、隱私與失敗路徑測試已完成並合併；WORKFLOW-01 的 live browser fixture/session runner 尚未就緒）；本次結果：NOT RUN（真實瀏覽器）。**參考：[PR #77](https://github.com/rudinyu/mac-control-mcp/pull/77)。
-- **環境與前置條件：**僅在 WORKFLOW-01 的 live fixture ready，且相關實作已完成 review/validation 後執行；baseline 和 changed controls 全是合成資料。
+- **狀態：KNOWN ISSUE（sync／async fake-transport 整合、穩定性、opt-in diff、隱私與失敗路徑測試已完成並合併；WORKFLOW-01 受限於 production native host 固定使用目前 macOS 使用者的 per-user bridge socket，尚無 test-scoped isolated socket／protocol）；本次結果：NOT RUN，未啟動瀏覽器。**參考：[PR #77](https://github.com/rudinyu/mac-control-mcp/pull/77)。
+- **環境與前置條件：**僅在 WORKFLOW-01 的隔離 bridge seam 與 live fixture ready，且相關實作已完成 review/validation 後執行；baseline 和 changed controls 全是合成資料。
 - **操作步驟：**讓 fixture 依序呈現 baseline、一次 changed、連續兩次相同 changed；另測 refs 更新但內容不變、A→B→A cycle、截斷、URL/tab mismatch、transport error、timeout/cancel。
 - **通過／失敗判準：**只有穩定且相容的完整快照才輸出安全 `added`／`removed` controls；輸出不得含 refs、URL、title、browser/tab IDs、hash、unchanged items。cycle／錯誤結果不得有 diff；timeline 永不含 diff。
-- **停止／安全條件：**不得測真實網站或包含真實頁面文字；功能標為 BLOCKED 時不得使用未驗證分支作為 live mutation 前置條件。
+- **停止／安全條件：**本項依 WORKFLOW-01 保持 KNOWN ISSUE；不得測真實網站或包含真實頁面文字，也不得使用未驗證分支作為 live mutation 前置條件。
 - **證據欄位：**fixture scenario enum、observation count、added/removed safe-item counts、excluded-field scan、timeline diff absent、stop reason。
 
 ### TL-01：本機 transport timeline 與離線 replay 不派送
