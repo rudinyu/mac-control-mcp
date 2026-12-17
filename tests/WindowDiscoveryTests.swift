@@ -40,6 +40,22 @@ struct WindowDiscoveryTests {
                      && ownedSheet.guidance == AXDialogInspectSummary.visualFallbackGuidance,
                      "a verified owner-bound sheet offers only the fixed screenshot-bound visual fallback")
 
+        let genericDialog = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
+            AXDialogInspectChildEvidence(processMatchesOwner: true, role: "AXWindow", subrole: "AXDialog")
+        ], stable: true)
+        precondition(genericDialog == AXDialogInspectSummary(status: "found", surfaceKind: "dialog", ownerMatch: true),
+                     "a direct same-process AXWindow with AXDialog subrole is reported generically")
+        precondition(genericDialog.fallback == nil && genericDialog.guidance == nil,
+                     "a generic dialog does not receive sheet-specific visual guidance")
+
+        let unstableGenericDialog = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
+            AXDialogInspectChildEvidence(processMatchesOwner: true, role: "AXWindow", subrole: "AXDialog")
+        ], stable: false)
+        precondition(unstableGenericDialog == AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil),
+                     "an unstable direct AXDialog observation is unavailable")
+        precondition(unstableGenericDialog.fallback == nil && unstableGenericDialog.guidance == nil,
+                     "an unstable dialog observation must not offer a visual fallback")
+
         let noSheet = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
             AXDialogInspectChildEvidence(processMatchesOwner: true, role: "AXButton"),
             AXDialogInspectChildEvidence(processMatchesOwner: true, role: "AXGroup")
@@ -49,6 +65,12 @@ struct WindowDiscoveryTests {
         precondition(noSheet.fallback == nil && noSheet.guidance == nil,
                      "a no-sheet result must not offer a visual fallback")
 
+        let ordinaryWindow = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
+            AXDialogInspectChildEvidence(processMatchesOwner: true, role: "AXWindow", subrole: "AXStandardWindow")
+        ], stable: true)
+        precondition(ordinaryWindow == AXDialogInspectSummary(status: "none", surfaceKind: "none", ownerMatch: false),
+                     "an ordinary direct AXWindow is not classified as a dialog")
+
         let crossProcessNonSheet = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
             AXDialogInspectChildEvidence(processMatchesOwner: false, role: "AXButton")
         ], stable: true)
@@ -56,6 +78,12 @@ struct WindowDiscoveryTests {
                      "a child from another process that is not a sheet must not be ignored as an empty result")
         precondition(crossProcessNonSheet.fallback == nil && crossProcessNonSheet.guidance == nil,
                      "an unknown owner relationship must not offer a visual fallback")
+
+        let crossProcessDialog = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
+            AXDialogInspectChildEvidence(processMatchesOwner: false, role: "AXWindow", subrole: "AXDialog")
+        ], stable: true)
+        precondition(crossProcessDialog == AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil),
+                     "a cross-process AXDialog is not accepted without sheet-specific parent proof")
 
         let ownedSheetWithCrossProcessNonSheet = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
             AXDialogInspectChildEvidence(processMatchesOwner: true, role: "AXSheet"),
@@ -120,6 +148,13 @@ struct WindowDiscoveryTests {
         ], stable: true)
         precondition(multiple == AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil),
                      "multiple direct sheets are ambiguous")
+
+        let multipleDialogs = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
+            AXDialogInspectChildEvidence(processMatchesOwner: true, role: "AXWindow", subrole: "AXDialog"),
+            AXDialogInspectChildEvidence(processMatchesOwner: true, role: "AXWindow", subrole: "AXDialog")
+        ], stable: true)
+        precondition(multipleDialogs == AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil),
+                     "multiple direct dialogs are ambiguous")
 
         let wrongOwner = AXDialogInspectSummary.summarize(ownerVerified: false, children: [], stable: true)
         precondition(wrongOwner == AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil),
