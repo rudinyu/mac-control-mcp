@@ -48,18 +48,20 @@
 
 ### CHAT-WECHAT-01：WeChat `Search` 搜尋欄背景 AX 驗收
 
-- **狀態：READY；本次結果：SKIP（2026-12-17；`target_unavailable`）。**
+- **狀態：READY；本次結果：AX 子測試 PASS／整體驗收 INCOMPLETE（2026-12-17；直接 MacControl 工具探測，未執行列出的 harness）。**
 - **環境與前置條件：**同 CHAT-LINE-01；WeChat 搜尋欄為空且唯一，驗證角色可為 `AXTextArea`，標籤須符合 `Search`。
 - **操作步驟：**以 `MACCONTROL_RUN_APP_COMPATIBILITY=1 python3 -B tests/test_app_compatibility.py wechat --route ax --window-state covered-same-space --mcp-server "$PWD/.build/mac-control-mcp"` 執行；只暫時寫入及讀回合成標記，再按 harness 條件清理。
 - **通過／失敗判準：**`Search` label、角色、空值與欄位 ref 一致；讀回與清理成功，且訊息／Enter 計數為零。不得將聊天輸入框誤認為搜尋欄。
 - **停止／安全條件：**搜尋欄不是空白、出現多個同名欄位、讀回不完整或前景改變時停止且不清理使用者資料。
 - **證據欄位：**OS/App 版本、role/label gate 布林值、write/readback/cleanup 狀態、輸入及送出計數、foreground/pointer changed。
 
-  **本次實際結果：**WeChat 的 AX tree 沒有可確認的 `Search` 欄位，`mac_window list` 回報零視窗；背景遮蔽與原始截圖呼叫都未產生影像。目前連線的 Codex MCP 工具清單沒有 `mac_computer_use`，因此較新的視覺路徑無法呼叫。曾對搜尋相關選單項目呼叫一次 AX `press`，回報 delivered 但未驗證；後續 AX tree 仍沒有搜尋欄。沒有使用滑鼠、鍵盤或文字輸入，也沒有開啟聊天室或傳送訊息。因無法確認搜尋欄及畫面位置，依安全條件停止，不能據此判定 WeChat 本身不支援背景操作。
+  **本次實際結果（2026-12-17）：**直接唯讀 AX 搜尋找到唯一標籤為 `Search` 的 `AXTextArea`，tree 顯示該欄位支援 `set_value`。以 `background:true` 寫入短合成標記後，工具回報驗證成功，另一次 AX 讀取也精確讀回；接著還原先前保存的查詢值，工具驗證及獨立讀回均吻合。沒有按 Enter／Return、點擊、操作聊天輸入框或傳送訊息。這只驗證背景 AX 欄位寫入／讀回／還原；沒有確認原查詢為空，也沒有取得 LINE／WeChat App 版本或操作者閒置確認，故不算完整驗收。操作回報 `foreground_changed=false`，但前後獨立狀態讀取所見前景 App 不一致，不能宣稱整段桌面狀態穩定。
+
+  背景 `mac_screenshot_markup` 不論是否指定該 AX 視窗，都回報 `ACTION_UNSUPPORTED`，沒有可用影像；LINE 也遇到同類擷取失敗。目前連線的 Codex MCP 工具清單沒有 `mac_computer_use`，因此未能使用該路徑的截圖 token 做畫面判讀及鍵鼠操作。沒有改走無畫面依據的滑鼠／鍵盤操作。這是本次截圖／工具路徑未能驗收，不代表 WeChat 不支援背景操作。
 
 ### CHAT-VIS-01：WeChat 畫面 OCR 診斷，只觀察不輸入
 
-- **狀態：READY；本次結果：NOT RUN。**
+- **狀態：READY；本次結果：NOT RUN（WeChat 背景截圖呼叫回報 `ACTION_UNSUPPORTED`，沒有影像可供 OCR 判讀）。**
 - **環境與前置條件：**WeChat 已由使用者開啟；使用者提供實際 window state 和已知完整視窗像素尺寸；不切換 Space、不改視窗位置。
 - **操作步驟：**僅在目前視窗確實被同一 Space 的其他視窗遮住、且已知此 WeChat 視窗完整尺寸為 2582 × 1280 像素時，執行以下唯讀診斷命令。若目前版本／視窗的實測狀態或尺寸不同，先以該次已知值替換 `--window-state`／`--baseline-pixels`；不得猜測。`--route visual` 必須提供完整視窗基準尺寸，`--window-state` 也是必要參數。
 
