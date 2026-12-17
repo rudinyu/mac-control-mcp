@@ -186,7 +186,8 @@ private struct MenuPathAppKitIntegration {
         try testSubmenuOpeningDispatchesOnlySelectedIntermediateItems()
         try testSubmenuOpeningWithDirectAppKitMenuItems()
         try testLeafAttemptAcknowledgementAndUnknownOutcomeHaveOneEffect()
-        print("MenuPathAppKitIntegration passed: exact in-memory NSMenu paths and production result mapping, ambiguous-path refusal, wrapped and direct submenu items, collapsed-to-expanded direct children, read-only default, selected intermediate dispatch, selected leaf dispatch, and one-effect unknown outcome were verified. No AX/MCP handler, Accessibility API, GUI, or real app was used.")
+        try testMenuVisualFallbackPolicyIsBounded()
+        print("MenuPathAppKitIntegration passed: exact in-memory NSMenu paths and production result mapping, ambiguous-path refusal, wrapped and direct submenu items, collapsed-to-expanded direct children, read-only default, selected intermediate dispatch, selected leaf dispatch, one-effect unknown outcome, and bounded zero-attempt visual fallback were verified. No AX/MCP handler, Accessibility API, GUI, or real app was used.")
     }
 
     private static func testMenuPathResolverAgainstInMemoryAppKitMenus() throws {
@@ -548,6 +549,57 @@ private struct MenuPathAppKitIntegration {
               leafSummary["final_leaf_activated"] as? Bool == false,
               (leafSummary["message"] as? String)?.contains("application effect is unverified") == true else {
             throw FixtureFailure("The selected Export leaf did not preserve one attempt, one acknowledgement, and one unknown-outcome effect.")
+        }
+    }
+
+    private static func testMenuVisualFallbackPolicyIsBounded() throws {
+        let noMatchReason = MenuPathVisualFallbackPolicy.reason(for: .noMatch)
+        func rejects(_ code: String,
+                     _ reason: MenuPathVisualFallbackReason?,
+                     submenuPressAttemptCount: Int,
+                     targetPressAttempted: Bool) -> Bool {
+            if case .none = MenuPathVisualFallbackPolicy.errorDetails(
+                code: code, reason: reason,
+                submenuPressAttemptCount: submenuPressAttemptCount,
+                targetPressAttempted: targetPressAttempted) {
+                return true
+            }
+            return false
+        }
+        guard let eligible = MenuPathVisualFallbackPolicy.errorDetails(
+            code: "ACTION_UNSUPPORTED",
+            reason: noMatchReason,
+            submenuPressAttemptCount: 0,
+            targetPressAttempted: false),
+              eligible["fallback"] as? String == "computer_use_visual",
+              let guidance = eligible["fallback_guidance"] as? String,
+              guidance.contains("same app with background:true"),
+              guidance.contains("not unambiguously visible, stop without input"),
+              guidance.contains("explicit caller authorization"),
+              guidance.contains("open_submenus:true alone never authorizes the final target"),
+              guidance.contains("one action per fresh screenshot_id"),
+              guidance.contains("inspect only; never retry it") else {
+            throw FixtureFailure("An unsupported exact-path resolution did not produce the fixed safe visual handoff guidance.")
+        }
+
+        guard MenuPathVisualFallbackPolicy.reason(for: .childrenIncomplete) != nil,
+              MenuPathVisualFallbackPolicy.reason(for: .ambiguousMatch(count: 2)) != nil,
+              MenuPathVisualFallbackPolicy.reason(for: .parentNotOpenable(stepIndex: 0)) == .unsupportedSubmenuStructure,
+              MenuPathAXMenuBarFallbackPolicy.reason(for: .noValue, stage: "menu_bar") == .unsupportedMenuStructure,
+              MenuPathAXMenuBarFallbackPolicy.reason(for: .attributeUnsupported, stage: "menu_bar") == .unsupportedMenuStructure,
+              MenuPathAXMenuBarFallbackPolicy.reason(for: .noValue, stage: "snapshot_check") == nil,
+              MenuPathVisualFallbackPolicy.reason(for: .cancelled) == nil,
+              MenuPathVisualFallbackPolicy.reason(for: .timedOut) == nil,
+              MenuPathVisualFallbackPolicy.reason(for: .duplicateIdentity) == nil,
+              rejects("STALE_REF", noMatchReason,
+                      submenuPressAttemptCount: 0, targetPressAttempted: false),
+              rejects("ACTION_UNSUPPORTED", noMatchReason,
+                      submenuPressAttemptCount: 1, targetPressAttempted: false),
+              rejects("ACTION_UNSUPPORTED", noMatchReason,
+                      submenuPressAttemptCount: 0, targetPressAttempted: true),
+              rejects("ACTION_UNSUPPORTED", nil,
+                      submenuPressAttemptCount: 0, targetPressAttempted: false) else {
+            throw FixtureFailure("The visual fallback policy accepted a non-structural, stale, timed-out, cancelled, or attempted-press failure.")
         }
     }
 

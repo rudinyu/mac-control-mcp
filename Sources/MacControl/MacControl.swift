@@ -53,6 +53,10 @@ private struct MenuPathAXIdentity: Hashable {
     }
 }
 
+private struct MenuPathAXMenuBarUnavailable: Error {
+    let absence: MenuPathAXMenuBarAbsence
+}
+
 /// Reads only complete, direct AX children from the process that began this resolution.
 private struct MenuPathAXReader: MenuPathNodeReader {
     let expectedPID: pid_t
@@ -67,9 +71,8 @@ private struct MenuPathAXReader: MenuPathNodeReader {
         }
         guard error == .success, let rawValue,
               CFGetTypeID(rawValue) == AXUIElementGetTypeID() else {
-            if error == .noValue || error == .attributeUnsupported {
-                throw MenuPathReadFailure(kind: .readError)
-            }
+            if error == .noValue { throw MenuPathAXMenuBarUnavailable(absence: .noValue) }
+            if error == .attributeUnsupported { throw MenuPathAXMenuBarUnavailable(absence: .attributeUnsupported) }
             if error != .success { throw readFailure(error) }
             throw MenuPathReadFailure(kind: .readError)
         }
@@ -1358,7 +1361,7 @@ private final class MacControlServer: MCPServer {
             ],
             [
                 "name": "mac_menu_resolve",
-                "description": "Resolve exact AXMenuBar paths from complete direct children; ambiguity or incomplete data fails closed. By default this is read-only. `open_submenus:true` and `press_target:true` are visible opt-ins and never activate the app. Intermediate presses require a uniquely proven submenu; final presses require a fresh `AXMenuItem` leaf resolution. Re-resolve after each intermediate submenu press and immediately before the final target press; afterward recheck safety without requiring the old path to remain. Attempts and AX acknowledgments do not verify app effect; the final_leaf_activated field stays false. Any post-attempt failure is OUTCOME_UNKNOWN; inspect before retrying. A closed submenu may not be exposed. Ref is snapshot-bound and does not guarantee the menu structure stays unchanged.",
+                "description": "Resolve menu paths; ambiguity/incomplete fails closed. Read-only by default. open_submenus:true/press_target:true are opt-ins; never activate the app. Re-resolve after every submenu press and before the final target press. AXPress ack unverified; final_leaf_activated=false. Inspect each result; attempted/unknown press: inspect only, never retry. A closed submenu may not be exposed. Structural ACTION_UNSUPPORTED with zero submenu/target AXPress attempts adds error-only fallback=computer_use_visual and fallback_guidance. Take fresh same-app mac_computer_use screenshot, background:true; inspect; stop without input if unclear. Caller authorization within requested scope; one action per fresh screenshot_id.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
@@ -1378,7 +1381,7 @@ private final class MacControlServer: MCPServer {
                     "path": ["type": "array", "items": strictObject([
                         "component": string, "role": string, "ref": string
                     ], required: ["component", "role", "ref"])],
-                    "target_ref": string, "target_role": string,
+                    "target_ref": ["type": "string", "description": "Ref is snapshot-bound; the menu structure may change."], "target_role": string,
                     "open_submenus": ["type": "boolean", "description": "Whether the caller opted in to opening intermediate submenus."],
                     "press_target": ["type": "boolean", "description": "Whether the caller opted in to AXPress the final AXMenuItem."],
                     "submenu_press_attempts": ["type": "array", "items": string,
@@ -12161,7 +12164,9 @@ private final class MacControlServer: MCPServer {
                             where failure.issue == .noMatch && failure.stepIndex == prefix.count - 1:
                             let parentPath = Array(prefix.dropLast())
                             guard !parentPath.isEmpty else {
-                                throw menuPathToolFailure(failure, snapshot: owner.snapshot)
+                                throw menuPathToolFailure(failure, snapshot: owner.snapshot,
+                                                          submenuPressAttemptCount: submenuPressAttempts.count,
+                                                          targetPressAttempted: targetPressEvidence.attempted)
                             }
                             switch resolver.resolve(parentPath, from: currentRoot, using: reader,
                                                     isCancelled: { self.cancellation.isCancelled }) {
@@ -12182,10 +12187,14 @@ private final class MacControlServer: MCPServer {
                                     resolvedPrefix: parentComponents
                                 )
                             case .failure(let parentFailure):
-                                throw menuPathToolFailure(parentFailure, snapshot: owner.snapshot)
+                                throw menuPathToolFailure(parentFailure, snapshot: owner.snapshot,
+                                                          submenuPressAttemptCount: submenuPressAttempts.count,
+                                                          targetPressAttempted: targetPressEvidence.attempted)
                             }
                         case .failure(let failure):
-                            throw menuPathToolFailure(failure, snapshot: owner.snapshot)
+                            throw menuPathToolFailure(failure, snapshot: owner.snapshot,
+                                                      submenuPressAttemptCount: submenuPressAttempts.count,
+                                                      targetPressAttempted: targetPressEvidence.attempted)
                         }
                     },
                     canOpen: { identity in
@@ -12221,7 +12230,9 @@ private final class MacControlServer: MCPServer {
                                                     case .success(let value):
                                                         freshParent = value
                                                     case .failure(let failure):
-                                                        throw menuPathToolFailure(failure, snapshot: owner.snapshot)
+                                                        throw menuPathToolFailure(failure, snapshot: owner.snapshot,
+                                                                                  submenuPressAttemptCount: submenuPressAttempts.count,
+                                                                                  targetPressAttempted: targetPressEvidence.attempted)
                                                     }
                                                     let freshParentComponents = freshParent.steps.map {
                                                         MenuPathResolvedPrefixComponent(component: $0.component,
@@ -12254,7 +12265,9 @@ private final class MacControlServer: MCPServer {
                                                             throw staleSubmenuPathBeforePress("next_component_parent_path_changed")
                                                         }
                                                     case .failure(let failure):
-                                                        throw menuPathToolFailure(failure, snapshot: owner.snapshot)
+                                                        throw menuPathToolFailure(failure, snapshot: owner.snapshot,
+                                                                                  submenuPressAttemptCount: submenuPressAttempts.count,
+                                                                                  targetPressAttempted: targetPressEvidence.attempted)
                                                     }
 
                                                     return freshParentTarget.node
@@ -12279,6 +12292,13 @@ private final class MacControlServer: MCPServer {
                     failure.details = ["issue": String(describing: openFailure.issue),
                                        "press_attempt_step_indices": openFailure.pressAttemptStepIndices,
                                        "final_leaf_activated": false]
+                    if let fallback = MenuPathVisualFallbackPolicy.errorDetails(
+                        code: failure.kind.rawValue,
+                        reason: MenuPathVisualFallbackPolicy.reason(for: openFailure.issue),
+                        submenuPressAttemptCount: submenuPressAttempts.count,
+                        targetPressAttempted: targetPressEvidence.attempted) {
+                        failure.details.merge(fallback) { _, new in new }
+                    }
                     if pressTarget {
                         failure.details.merge(menuPathTargetPressEvidenceDetails(
                             snapshot: owner.snapshot, openSubmenus: openSubmenus, pressTarget: pressTarget,
@@ -12306,7 +12326,10 @@ private final class MacControlServer: MCPServer {
         let firstResolved: MenuPathResolvedPath<AXUIElement, MenuPathAXIdentity>
         switch first {
         case .success(let resolved): firstResolved = resolved
-        case .failure(let failure): throw menuPathToolFailure(failure, snapshot: owner.snapshot)
+        case .failure(let failure):
+            throw menuPathToolFailure(failure, snapshot: owner.snapshot,
+                                      submenuPressAttemptCount: submenuPressAttempts.count,
+                                      targetPressAttempted: targetPressEvidence.attempted)
         }
 
         let middleRoot: AXUIElement
@@ -12328,7 +12351,9 @@ private final class MacControlServer: MCPServer {
         case .failure(let failure):
             switch failure.issue {
             case .cancelled, .timedOut, .readerFailed:
-                throw menuPathToolFailure(failure, snapshot: owner.snapshot)
+                throw menuPathToolFailure(failure, snapshot: owner.snapshot,
+                                          submenuPressAttemptCount: submenuPressAttempts.count,
+                                          targetPressAttempted: targetPressEvidence.attempted)
             default:
                 throw menuPathSnapshotFailure(snapshot: owner.snapshot, issue: "snapshot_changed")
             }
@@ -12385,6 +12410,13 @@ private final class MacControlServer: MCPServer {
             func targetPressRefusal(_ issue: String, _ message: String) -> ToolFailure {
                 var failure = ToolFailure(message, .unsupported, delivered: false)
                 failure.details = ["issue": issue, "snapshot": owner.snapshot]
+                if let fallback = MenuPathVisualFallbackPolicy.errorDetails(
+                    code: failure.kind.rawValue,
+                    reason: .unsupportedTargetLeaf,
+                    submenuPressAttemptCount: submenuPressAttempts.count,
+                    targetPressAttempted: targetPressEvidence.attempted) {
+                    failure.details.merge(fallback) { _, new in new }
+                }
                 return failure
             }
 
@@ -12407,7 +12439,9 @@ private final class MacControlServer: MCPServer {
                 switch freshResolution {
                 case .success(let resolved): freshPath = resolved
                 case .failure(let failure):
-                    throw menuPathToolFailure(failure, snapshot: owner.snapshot)
+                    throw menuPathToolFailure(failure, snapshot: owner.snapshot,
+                                              submenuPressAttemptCount: submenuPressAttempts.count,
+                                              targetPressAttempted: targetPressEvidence.attempted)
                 }
                 let freshComponents = freshPath.steps.map {
                     MenuPathResolvedPrefixComponent(component: $0.component,
@@ -12576,6 +12610,26 @@ private final class MacControlServer: MCPServer {
     }
 
     private func menuPathAXReadFailure(_ error: Error, stage: String, snapshot: String) -> ToolFailure {
+        if let unavailable = error as? MenuPathAXMenuBarUnavailable {
+            let fallbackReason = MenuPathAXMenuBarFallbackPolicy.reason(for: unavailable.absence, stage: stage)
+            let kind: FailureKind = fallbackReason == nil ? .staleRef : .unsupported
+            var failure = ToolFailure(
+                fallbackReason == nil
+                    ? "The app's AXMenuBar became unavailable during resolution; retry with a fresh menu path."
+                    : "The app does not expose a supported AXMenuBar; no menu path was resolved.",
+                kind,
+                delivered: false)
+            failure.details = ["issue": fallbackReason == nil ? "menu_bar_changed" : "menu_bar_unavailable",
+                               "stage": stage, "snapshot": snapshot]
+            if let fallback = MenuPathVisualFallbackPolicy.errorDetails(
+                code: failure.kind.rawValue,
+                reason: fallbackReason,
+                submenuPressAttemptCount: 0,
+                targetPressAttempted: false) {
+                failure.details.merge(fallback) { _, new in new }
+            }
+            return failure
+        }
         let kind: FailureKind
         let issue: String
         if let interruption = error as? MenuPathReadInterruption {
@@ -12600,7 +12654,9 @@ private final class MacControlServer: MCPServer {
     }
 
     private func menuPathToolFailure(_ failure: MenuPathResolutionFailure<MenuPathAXIdentity>,
-                                     snapshot: String) -> ToolFailure {
+                                     snapshot: String,
+                                     submenuPressAttemptCount: Int,
+                                     targetPressAttempted: Bool) -> ToolFailure {
         let issue: String
         let kind: FailureKind
         let message: String
@@ -12682,6 +12738,13 @@ private final class MacControlServer: MCPServer {
             result.details["container_count"] = containers
             result.details["direct_item_count"] = items
         default: break
+        }
+        if let fallback = MenuPathVisualFallbackPolicy.errorDetails(
+            code: result.kind.rawValue,
+            reason: MenuPathVisualFallbackPolicy.reason(for: failure.issue),
+            submenuPressAttemptCount: submenuPressAttemptCount,
+            targetPressAttempted: targetPressAttempted) {
+            result.details.merge(fallback) { _, new in new }
         }
         return result
     }

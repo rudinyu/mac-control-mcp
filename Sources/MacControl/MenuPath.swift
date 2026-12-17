@@ -870,3 +870,65 @@ enum MenuPathMutationOutcomePolicy {
             && details["target_press_attempted"] != nil
     }
 }
+
+enum MenuPathVisualFallbackReason: Equatable {
+    case unsupportedMenuStructure
+    case unsupportedSubmenuStructure
+    case unsupportedTargetLeaf
+}
+
+/// Fixed background visual handoff for unsupported structural menu reads only.
+/// The error response may offer this only while no AXPress could have been sent.
+enum MenuPathVisualFallbackPolicy {
+    static let kind = "computer_use_visual"
+    static let guidance = "Take a fresh mac_computer_use screenshot of the same app with background:true, then inspect the image. If the menu or target is not unambiguously visible, stop without input. Any visual action requires explicit caller authorization and must stay within the requested open_submenus/press_target scope; open_submenus:true alone never authorizes the final target, which requires press_target:true. Use one action per fresh screenshot_id and inspect its result before another action. If any AXPress was previously attempted or its outcome is unknown, inspect only; never retry it."
+
+    static func reason(for issue: MenuPathResolutionIssue) -> MenuPathVisualFallbackReason? {
+        switch issue {
+        case .invalidRootRole, .childrenIncomplete, .childrenLimitExceeded, .totalNodeLimitExceeded,
+             .labelUnavailable, .roleUnavailable, .noMatch, .ambiguousMatch,
+             .ambiguousMenuContainer, .mixedMenuStructure:
+            return .unsupportedMenuStructure
+        case .emptyPath, .emptyComponent, .invalidLimits, .depthLimitExceeded,
+             .duplicateIdentity, .cycleDetected, .readerFailed, .cancelled, .timedOut:
+            return nil
+        }
+    }
+
+    static func reason(for issue: MenuPathSubmenuOpeningIssue) -> MenuPathVisualFallbackReason? {
+        switch issue {
+        case .parentNotOpenable:
+            return .unsupportedSubmenuStructure
+        case .invalidPath, .parentNotResolved, .prefixIdentityChanged, .missingAtUnexpectedStep,
+             .submenuBecameExposed, .submenuNotExposed, .finalPathNotResolved:
+            return nil
+        }
+    }
+
+    static func errorDetails(code: String,
+                             reason: MenuPathVisualFallbackReason?,
+                             submenuPressAttemptCount: Int,
+                             targetPressAttempted: Bool) -> [String: Any]? {
+        guard code == "ACTION_UNSUPPORTED", reason != nil,
+              submenuPressAttemptCount == 0, !targetPressAttempted else { return nil }
+        return ["fallback": kind, "fallback_guidance": guidance]
+    }
+}
+
+enum MenuPathAXMenuBarAbsence: Equatable {
+    case noValue
+    case attributeUnsupported
+}
+
+enum MenuPathAXMenuBarFallbackPolicy {
+    /// Only a conclusive missing/unsupported attribute on the initial root read is a
+    /// structural unsupported result. The same observation after resolution began is stale.
+    static func reason(for absence: MenuPathAXMenuBarAbsence,
+                       stage: String) -> MenuPathVisualFallbackReason? {
+        guard stage == "menu_bar" else { return nil }
+        switch absence {
+        case .noValue, .attributeUnsupported:
+            return .unsupportedMenuStructure
+        }
+    }
+}
