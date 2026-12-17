@@ -65,6 +65,16 @@ Chrome、Firefox 和 Safari 的網頁操作方式，請參閱[瀏覽器 DOM 控�
 
 將已安裝 App 的 `bundle_id` 傳給 `mac_launch_app`，例如 `{"bundle_id":"com.apple.TextEdit"}`。預設會在背景啟動。需要切到前景時才傳入 `background: false`。結果會回報實際執行的 PID 和前景狀態，可用 `mac_window list` 確認是否有視窗。
 
+### `mac_menu_bar_extras`
+
+用唯一的執行中 App 名稱或 bundle ID，唯讀查詢該程序公開的 `NSAccessibilityExtrasMenuBarAttribute`。包含輔助型 App，即使它沒有 Dock 圖示或一般視窗也可指定；名稱有歧義時請改用 bundle ID。結果回傳該 App 的名稱、bundle ID、PID，以及最多 32 個直接 `AXMenuBarItem` 子項從 1 起算的索引和有界標籤。標籤只讀 `AXTitle` 或 `AXDescription`，不讀 `AXValue`；回應不含 AX refs、路徑或截圖。這只列出該 App 透過公開 AX extras menu bar 暴露的項目，不列舉全系統狀態列，也不代表已驗證圖示在螢幕上的位置或可見狀態。
+
+`status` 為 `none` 只表示這次成功完整讀取了空的直接子項清單。屬性或子項不支援、程序身分無法確認、讀取不完整、角色不符或超過上限時會回報 `unknown`／`unavailable`，不推論沒有項目。這項工具不會啟用 App、開啟選單、派送 AX 動作或擷取畫面；Safari 不支援。需要目前 MCP 程序已有輔助使用權限。
+
+```json
+{"app":"com.example.MenuBarUtility"}
+```
+
 ### `mac_computer_use`
 
 視窗或編輯區沒有提供可用的輔助使用元素時，可以用這個工具從畫面操作。它透過 WindowServer 找到視窗並回傳影像，每次輸入都使用這個工具最近回傳的截圖。擷取畫面需要 macOS 的螢幕錄製權限，操作滑鼠和鍵盤則需要輔助使用權限。

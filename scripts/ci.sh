@@ -102,6 +102,10 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/tests/RefRegistryTests.swift" \
   -o "$project_dir/.build/ref-registry-tests"
 swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/Sources/MacControl/MenuBarExtraDiscovery.swift" \
+  "$project_dir/tests/MenuBarExtraDiscoveryTests.swift" \
+  -o "$project_dir/.build/menu-bar-extra-discovery-tests"
+swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/Shared/CurtainState.swift" "$project_dir/Sources/Shared/AgentDisplayPlacement.swift" \
   "$project_dir/Sources/Shared/OperationPrompt.swift" "$project_dir/Sources/Shared/Cancellation.swift" \
   "$project_dir/Sources/Shared/JSON.swift" "$project_dir/Sources/MacControl/Failure.swift" \
@@ -276,6 +280,7 @@ swiftc -module-cache-path "$cache" -parse-as-library \
 "$project_dir/.build/failure-tests"
 "$project_dir/.build/screenshot-markup-tests"
 "$project_dir/.build/ref-registry-tests"
+"$project_dir/.build/menu-bar-extra-discovery-tests"
 "$project_dir/.build/menu-path-tests"
 "$project_dir/.build/menu-path-appkit-integration"
 "$project_dir/.build/window-discovery-tests"
@@ -314,6 +319,7 @@ sh "$project_dir/scripts/check-localization.sh"
 python3 "$project_dir/tests/test_mcp_server.py" "$project_dir/.build/fake-mcp-server"
 python3 -B "$project_dir/tests/test_protocol_environment.py"
 python3 -B "$project_dir/tests/test_dialog_inspect_stdio_smoke.py" "$project_dir/.build/mac-control-mcp"
+python3 -B "$project_dir/tests/test_menu_bar_extras_stdio_smoke.py" "$project_dir/.build/mac-control-mcp"
 python3 "$project_dir/tests/test_protocol.py" "$project_dir/.build/mac-control-mcp"
 python3 "$project_dir/tests/test_browser_extension.py"
 python3 "$project_dir/tests/test_init_agents.py"

@@ -282,6 +282,9 @@ enum TargetProcessIdentityResolver {
 
 enum TargetProcessRouteCandidate: Equatable {
     case appQuery(String, pid: Int32?)
+    /// The menu bar extras reader accepts GUI accessory apps as well as regular apps.
+    /// Keep this route distinct so all other app queries remain regular-app-only.
+    case menuBarExtraAppQuery(String, pid: Int32?)
     case accessibilityRef(String)
 }
 
@@ -308,6 +311,9 @@ enum TargetProcessRoutePolicy {
             return appCandidate(arguments)
         case "mac_dialog_inspect":
             return referenceCandidate(arguments["owner_window_ref"])
+        case "mac_menu_bar_extras":
+            guard !mutatingMenuOperation else { return nil }
+            return menuBarExtraAppCandidate(arguments)
         case "mac_menu_resolve":
             guard isBooleanOrMissing(arguments["open_submenus"]),
                   isBooleanOrMissing(arguments["press_target"]) else { return nil }
@@ -375,6 +381,11 @@ enum TargetProcessRoutePolicy {
             pid = value
         }
         return .appQuery(query, pid: pid)
+    }
+
+    private static func menuBarExtraAppCandidate(_ arguments: [String: Any]) -> TargetProcessRouteCandidate? {
+        guard case .appQuery(let query, let pid) = appCandidate(arguments) else { return nil }
+        return .menuBarExtraAppQuery(query, pid: pid)
     }
 
     private static func referenceCandidate(_ raw: Any?) -> TargetProcessRouteCandidate? {

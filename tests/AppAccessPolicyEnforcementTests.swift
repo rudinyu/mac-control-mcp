@@ -142,11 +142,12 @@ private enum AppAccessPolicyEnforcementTests {
             AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_find", hasRef: true),
             AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_wait", hasRef: false),
             AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_dialog_inspect"),
+            AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_menu_bar_extras"),
             AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_window", action: "list", appScoped: true),
             AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_menu_resolve"),
             AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_prepare_web_accessibility")
         ]
-        check("AX route mapping covers tree, search, dialog, scoped window, menu, and web setup",
+        check("AX route mapping covers tree, search, dialog, app-owned menu extras, scoped window, menu, and web setup",
               observationRoutes.allSatisfy { $0 != nil } &&
                 AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_window", action: "list", appScoped: false)?.requiredOperations == nil &&
                 AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_window", action: "focus", appScoped: true) == nil &&
@@ -242,6 +243,12 @@ private enum AppAccessPolicyEnforcementTests {
         let observationOnlyState = AppAccessPolicyStoreState.managed(try AppAccessPolicy(
             grantsByBundleIdentifier: ["com.example.reader": AppAccessPolicyGrants(
                 observation: true, backgroundInput: false, foregroundInput: false)]))
+        let menuBarExtrasRoute = AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_menu_bar_extras")!
+        check("app-owned menu extra discovery requires only the exact app observation grant",
+              !menuBarExtrasRoute.requiresRefOwner && menuBarExtrasRoute.requiredOperations == [.observation] &&
+                AppAccessPolicyEnforcement.allowsAXObservationRequest(
+                    state: observationOnlyState, route: menuBarExtrasRoute,
+                    target: .identified(exactAXIdentity)))
         check("menu mutation needs foreground grant before any AX read or AXPress",
               !FakeAXObservationGate.dispatch(
                 state: observationOnlyState, route: menuMutationRoute,
