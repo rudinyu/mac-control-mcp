@@ -1394,7 +1394,7 @@ private final class MacControlServer: MCPServer {
             ],
             [
                 "name": "mac_dialog_inspect",
-                "description": "Inspect direct AXChildren of exact AXWindow ref. Same-process AXWindow with AXDialog subrole is generic dialog; it does not classify Open vs Save. Do not read panel contents. Same-process AXSheet must be direct. Accept cross-process sheet only if AXParent CFEqual matches the owner and process-start identity is readable, stable around the read. Recheck owner, role/subrole, children. Unprovable panels are unknown. Only verified owner-bound sheets get fixed foreground guidance: call mac_computer_use with the same app, action=screenshot, background:false; use fresh screenshot_id for at most one foreground action with image coordinates; inspect each returned image. Never reuse AX refs or screenshot IDs or perform file operations. Read-only. It does not activate the app; Accessibility required.",
+                "description": "Inspect direct AXChildren of exact AXWindow ref. Same-process AXWindow with AXDialog subrole is generic; do not classify Open vs Save. Do not read panel contents. Accept cross-process sheet only if AXParent CFEqual matches the owner and process-start identity is stable around the read. Recheck owner, role/subrole, children; unprovable panels are unknown. Verified sheets or same-process AXDialogs get fixed background guidance: same app, mac_computer_use action=screenshot, background:true; inspect; stop without input if panel/target isn't visible. Use fresh screenshot_id for at most one background visual action with app/background:true; inspect each image. Never reuse AX refs or screenshot IDs or perform file operations. Read-only. It does not activate the app. Accessibility required.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
@@ -1409,9 +1409,9 @@ private final class MacControlServer: MCPServer {
                     "surface_kind": ["type": "string", "enum": ["sheet", "dialog", "none", "unknown"]],
                     "owner_match": ["type": ["boolean", "null"], "description": "True only for one direct owner-bound AXSheet or same-process AXWindow with AXDialog subrole; false when a complete stable read finds none; null when ownership or the read is uncertain."],
                     "fallback": ["type": "string", "enum": [AXDialogInspectSummary.visualFallbackKind],
-                                 "description": "Present only for status=found and surface_kind=sheet, after the direct sheet is owner-bound and verified."],
+                                 "description": "Present only for status=found and surface_kind=sheet or dialog, with a verified owner-bound direct sheet or same-process AXDialog."],
                     "guidance": ["type": "string", "enum": [AXDialogInspectSummary.visualFallbackGuidance],
-                                 "description": "Fixed screenshot-bound visual handoff guidance; present only for a found sheet. Contains no panel content, path, or ref."]
+                                 "description": "Fixed background screenshot-bound handoff; present only for a found owner-bound sheet or same-process dialog. Contains no panel content, path, or ref."]
                 ], required: ["status", "surface_kind", "owner_match"]),
                 "annotations": readsOnly
             ],

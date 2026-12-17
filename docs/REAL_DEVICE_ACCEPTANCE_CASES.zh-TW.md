@@ -346,15 +346,15 @@
 - **Fixture 與操作步驟：**fixture 以直接 `Process` 啟動單一合成 AppKit 程序；只建立有唯一合成標題的空白 owner window，再分別測無 sheet 與直接附掛空白同程序 `AXSheet`。確認 app 名稱只對應該 fixture PID，取得新 owner ref，以精確 app/ref 呼叫唯讀 `mac_dialog_inspect`。不建立跨程序 sheet，不按控制項、不選檔、不啟動或操作任何其他 app。前後比對 frontmost PID 與 cursor；只以啟動的 PID/process-start identity 清理子程序，身份不符就不送 signal。
 - **已知平台限制：**本機 live path 尚未執行，尚未證明未啟用的 AppKit 程序能穩定把 `beginSheet` 暴露為直接 AXSheet。若 AX 結構缺失，或建立／附掛 sheet 改變 foreground 或 cursor，該次必須 FAIL 並記為環境限制；不可用 app activation、mouse/key event 或 Launch Services fallback 讓案例通過。
 - **後續實機驗收步驟：**在已具 Accessibility trust 且使用者明確確認閒置的隔離 macOS 驗收身分，再測同程序 sheet、無 sheet。跨程序直屬 sheet、跨程序非 sheet、錯誤／缺少 `AXParent`、process-start 不穩定、多個 sheet 和 AX 讀取失敗仍屬後續獨立驗收案例；只接受明確合成程序，並核對 fail-closed 結果，不嘗試修復或操作 panel。
-- **通過／失敗判準：**唯一、穩定、同程序的直接 `AXSheet` 回 `status=found`、`surface_kind=sheet`、`owner_match=true`。跨程序 direct sheet 只有在 `AXParent` `CFEqual` 為該精確 owner，child PID 的 process-start 身分於 parent 讀取前後可讀且相同，且 owner/ref 程序、AXWindow role 與 direct-child list 維持穩定時才可回 `found`。完整穩定且沒有直接 sheet 回 `none`／`none`／`false`。parent 不符、process-start 身分改變、多個候選或跨程序非 sheet 子項回 `unknown`；parent／process-start 無法讀取、AX 讀取逾時／失敗或 direct-child list 變動回 `unavailable`；兩種失敗時 `owner_match` 都為 null。每次成功回應只含固定三個摘要欄位；不回傳 title、description、value、identifier、檔名、路徑、PID、window ID 或 sheet 子樹。Screen Curtain preparing/releasing/fault 階段仍應封鎖此工具。
+- **通過／失敗判準：**唯一、穩定、同程序的直接 `AXSheet` 回 `status=found`、`surface_kind=sheet`、`owner_match=true`。跨程序 direct sheet 只有在 `AXParent` `CFEqual` 為該精確 owner，child PID 的 process-start 身分於 parent 讀取前後可讀且相同，且 owner/ref 程序、AXWindow role 與 direct-child list 維持穩定時才可回 `found`。完整穩定且沒有直接 sheet 回 `none`／`none`／`false`。parent 不符、process-start 身分改變、多個候選或跨程序非 sheet 子項回 `unknown`；parent／process-start 無法讀取、AX 讀取逾時／失敗或 direct-child list 變動回 `unavailable`；兩種失敗時 `owner_match` 都為 null。成功回應含固定摘要欄位；只有 found 且 owner 已驗證的 sheet 或同程序 dialog 才附固定 fallback/guidance；不回傳 title、description、value、identifier、檔名、路徑、PID、window ID 或 AX 子樹。Screen Curtain preparing/releasing/fault 階段仍應封鎖此工具。
 - **停止／安全條件：**若出現任何非合成視窗、真實 Open/Save panel、權限提示、跨程序歧義或需要按鈕／檔案操作，立即停止。不得選檔、按下、接受、取消或讀取檔案系統；不請求或修改 Accessibility/TCC 權限。
-- **允許證據：**fixture build/version、合成案例 enum、三個輸出欄位、ref 新鮮度布林值及工具是否被 Curtain policy 封鎖。不得留存畫面、AX 原始屬性、程序或視窗識別資訊、檔名與路徑。
+- **允許證據：**fixture build/version、合成案例 enum、固定摘要欄位及符合條件時的固定 fallback/guidance、ref 新鮮度布林值及工具是否被 Curtain policy 封鎖。不得留存畫面、AX 原始屬性、程序或視窗識別資訊、檔名與路徑。
 
 ### DIALOG-03：直接 AXDialog subrole 的一般分類
 
-- **狀態：LOCAL SYNTHETIC CLASSIFIER TEST ADDED（0.116.6/build 209）；真實 AppKit AX 與實機驗收：NOT RUN。**此案例不操作 `NSOpenPanel`／`NSSavePanel`，不判斷 Open／Save，也不提供 panel 操作能力。
-- **本機離線案例：**以合成 evidence 驗證 direct same-process `AXWindow` + `AXDialog` 回 `status=found`、`surface_kind=dialog`、`owner_match=true`；一般 `AXStandardWindow` 仍是 no-surface；foreign-process `AXDialog`、重複 dialog 或多個 surface fail closed；unstable read 回 `unavailable`。Generic dialog 不附帶 sheet-specific visual guidance。
-- **真實 GUI 後續驗收：**只在閒置、已授權的專用 macOS fixture 執行，檢查合成 direct AXWindow 的 role/subrole 初讀與重讀一致性；不啟用視窗、不點擊、不輸入、不截圖，不開啟檔案面板。AX 結構或 subrole 不可讀、變動或跨程序時不得回報已驗證 dialog。
+- **狀態：LOCAL SYNTHETIC CLASSIFIER／GUIDANCE CONTRACT TESTED；真實 AppKit AX 與背景視覺交接實機驗收：NOT RUN。**此案例不操作 `NSOpenPanel`／`NSSavePanel`；generic dialog 不判斷 Open／Save，也不暴露面板內容或執行檔案操作。
+- **本機離線案例：**合成 evidence 驗證 direct same-process `AXWindow` + `AXDialog` 回 `status=found`、`surface_kind=dialog`、`owner_match=true`，並回傳固定 background screenshot handoff；合約要求同 app、`background:true` 截圖並檢視、以新 `screenshot_id` 一次執行一個背景視覺動作，每次檢視新圖；panel／目標未出現在圖中就停止、不送 input，且不重用 AX ref／ID。一般 `AXStandardWindow` 仍是 no-surface；foreign-process `AXDialog`、重複 dialog 或多個 surface fail closed；unstable read 回 `unavailable`。這只驗證 synthetic contract，不證明真實 AppKit AX 結構、Open／Save 類型或動作效果。
+- **真實 GUI 後續驗收：**只在閒置、已授權的專用 macOS fixture 檢查合成 direct AXWindow 的 role/subrole 初讀與重讀一致性；不啟用視窗、不點擊、不輸入、不跟隨 guidance 截圖或操作面板，也不開啟檔案面板。AX 結構或 subrole 不可讀、變動或跨程序時不得回報已驗證 dialog；背景 visual handoff acceptance 仍 pending。
 - **證據欄位：**固定 `status`／`surface_kind`／`owner_match`、唯一性與穩定性布林值、輸入計數為零；不記錄標題、檔名、路徑、AX 原始屬性或畫面。
 
 ## 瀏覽器、workflow 與 timeline
