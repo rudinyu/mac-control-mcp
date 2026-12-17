@@ -239,6 +239,10 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/tests/BrowserNativeWireTests.swift" \
   -o "$project_dir/.build/browser-native-wire-tests"
 swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/Sources/BrowserHost/main.swift" "$project_dir/Sources/Shared/BrowserNativeWire.swift" \
+  "$project_dir/Sources/Shared/Cancellation.swift" \
+  -o "$project_dir/.build/mac-control-browser-host"
+swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir"/Sources/Shared/*.swift "$project_dir/.build/generated/Version.swift" "$project_dir/tests/FakeMCPServer.swift" \
   -o "$project_dir/.build/fake-mcp-server"
 swiftc -module-cache-path "$cache" -parse-as-library -D UPDATED \
@@ -298,6 +302,8 @@ MACCONTROL_RUN_OBSERVATION_GUI= MACCONTROL_OBSERVATION_USER_IDLE= \
     --server "$project_dir/.build/mac-control-mcp"
 "$project_dir/.build/computer-use-session-registry-tests"
 "$project_dir/.build/browser-native-wire-tests"
+python3 -B "$project_dir/tests/test_browser_native_host_bridge_e2e.py" \
+  "$project_dir/.build/mac-control-browser-host"
 "$project_dir/.build/shared-lock-tests"
 "$project_dir/.build/target-process-scheduler-tests"
 "$project_dir/.build/recording-script-tests"

@@ -389,8 +389,8 @@
 
 ### WORKFLOW-01：在真實 MCP session 上跑本機合成表單流程
 
-- **狀態：KNOWN ISSUE（本機隔離 socket seam 已實作並通過 38 項 wire assertions；真實 browser-to-MCP fixture 尚未執行）；本次結果：NOT RUN，未啟動瀏覽器。**`MACCONTROL_BROWSER_BRIDGE_SOCKET_PATH` 可指定 MCP server 與 native host 共用的 socket；未設定時維持原 per-user socket。使用說明：[Browser workflows](COMPUTER_WORKFLOWS.zh-TW.md)。
-- **所需隔離 seam：**專用 MCP server 與測試瀏覽器必須繼承相同的 `MACCONTROL_BROWSER_BRIDGE_SOCKET_PATH`，並使用專用 native-host manifest 和隔離 profile；socket 父目錄需預先建立為目前使用者擁有的 `0700` 目錄，listener 與 client connection 都會 fail closed 驗證。此 socket 設定本身不建立 manifest、不授予任何瀏覽器權限，也未證明 Native Messaging 實際連到該 server。隔離 profile 的 `nativeMessaging` 與 localhost site permission 必須預先存在；runner 不要求、不自動授予權限。
+- **狀態：本機 host relay synthetic E2E PASS；live known issue（真實 browser-to-MCP fixture 尚未執行）；本次 browser 結果：NOT RUN，未啟動瀏覽器。**除 38 項 Swift wire assertions 外，預設 `scripts/ci.sh` 會啟動編譯出的 production `mac-control-browser-host`，確認 test-scoped socket 繼承、Chrome hello／ready handshake，以及一筆 synthetic request/response 只轉送一次。使用說明：[Browser workflows](COMPUTER_WORKFLOWS.zh-TW.md)。
+- **所需隔離 seam：**專用 MCP server 與測試瀏覽器必須使用相同的 `MACCONTROL_BROWSER_BRIDGE_SOCKET_PATH`，另需專用 native-host manifest 和隔離 profile；socket 父目錄需預先建立為目前使用者擁有的 `0700` 目錄，listener 與 client connection 都會 fail closed 驗證。合成 E2E 只直接啟動 production host process，不證明瀏覽器啟動 host 時的環境繼承、manifest/profile 或 extension permission；它不建立 manifest、不修改瀏覽器設定。隔離 profile 的 `nativeMessaging` 與 localhost site permission 必須預先存在；runner 不要求、不自動授予權限。
 - **環境與前置條件：**BROWSER-01 的隔離 profile/local origin；需有能把 `BrowserWorkflowRunner` 綁到該專案 MCP session 的本機 client。只用合成表單，送出後 receiver 只增加本機計數。
 - **操作步驟：**依序執行 `locate → fill_text → wait_for_text → readback_text`；另跑取消、stale ref、zero/multiple match、action timeout 與回覆 unknown 情境。
 - **通過／失敗判準：**正常流程 receiver 值和 submit counter 符合 fixture；每個 mutation 前都用 fresh snapshot；cancel/unknown 不重送，result 指出最後確定完成的 step。timeline 只保留固定 transport enum。
@@ -399,7 +399,7 @@
 
 ### WORKFLOW-02：等待變更穩定與 snapshot diff opt-in
 
-- **狀態：KNOWN ISSUE（sync／async fake-transport 整合、穩定性、opt-in diff、隱私與失敗路徑測試已完成並合併；WORKFLOW-01 的 test-scoped socket seam 已完成，但隔離 Native Messaging host、browser profile 與 MCP fixture 尚未做端到端驗收）；本次結果：NOT RUN，未啟動瀏覽器。**參考：[PR #77](https://github.com/rudinyu/mac-control-mcp/pull/77)。
+- **狀態：KNOWN ISSUE（sync／async fake-transport 整合、穩定性、opt-in diff、隱私與失敗路徑測試已完成並合併；WORKFLOW-01 的 socket seam 與 production Native Messaging host→synthetic broker E2E 已完成，但 browser-launched host、browser profile／manifest、extension 與 MCP fixture 尚未做端到端驗收）；本次結果：NOT RUN，未啟動瀏覽器。**參考：[PR #77](https://github.com/rudinyu/mac-control-mcp/pull/77)。
 - **環境與前置條件：**僅在 WORKFLOW-01 的隔離 bridge seam 與 live fixture ready，且相關實作已完成 review/validation 後執行；baseline 和 changed controls 全是合成資料。
 - **操作步驟：**讓 fixture 依序呈現 baseline、一次 changed、連續兩次相同 changed；另測 refs 更新但內容不變、A→B→A cycle、截斷、URL/tab mismatch、transport error、timeout/cancel。
 - **通過／失敗判準：**只有穩定且相容的完整快照才輸出安全 `added`／`removed` controls；輸出不得含 refs、URL、title、browser/tab IDs、hash、unchanged items。cycle／錯誤結果不得有 diff；timeline 永不含 diff。
