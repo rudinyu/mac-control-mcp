@@ -130,6 +130,7 @@ swiftc -module-cache-path "$cache" -parse-as-library \
 swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/tests/DialogInspectIntegration.swift" \
   -o "$project_dir/.build/dialog-inspect-integration"
+"$project_dir/.build/dialog-inspect-integration" --self-test
 # Exercise the file receiver contract only with a fresh private temporary fixture root; this does not open a GUI panel.
 swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/tests/DialogFileReceiverIntegration.swift" \

@@ -378,6 +378,16 @@ private final class MCPClient {
 private struct DialogInspectIntegration {
     static func main() {
         let args = Array(CommandLine.arguments.dropFirst())
+        if args == ["--self-test"] {
+            do {
+                try runPostCleanupSelfTest()
+                print("PASS: post-cleanup verification runs both checks and preserves their errors.")
+            } catch {
+                fputs("DialogInspectIntegration self-test failed: \(error)\n", stderr)
+                exit(1)
+            }
+            return
+        }
         if args.count == 3, args[0] == "--fixture-child" {
             runFixtureChild(token: args[1], withSheet: args[2] == "sheet")
             return
@@ -516,13 +526,68 @@ private struct DialogInspectIntegration {
             if let bodyFailure { throw FixtureFailure("\(bodyFailure); fixture cleanup also failed: \(error)") }
             throw error
         }
-        if let bodyFailure { throw bodyFailure }
-        try desktop.assertUnchanged(stage: "after fixture cleanup")
-        let afterCleanupStatus = try client.callTool("mac_status", arguments: [:])
-        try assertRemoteDesktop(afterCleanupStatus, matches: desktop)
+        try finishFixtureCase(bodyFailure: bodyFailure,
+                              verifyWorkspace: {
+                                  try desktop.assertUnchanged(stage: "after fixture cleanup")
+                              },
+                              verifyRemoteStatus: {
+                                  let afterCleanupStatus = try client.callTool("mac_status", arguments: [:])
+                                  try assertRemoteDesktop(afterCleanupStatus, matches: desktop, verifyWorkspace: false)
+                              })
     }
 
-    private static func assertRemoteDesktop(_ status: [String: Any], matches desktop: DesktopSnapshot) throws {
+    private static func finishFixtureCase(bodyFailure: Error?,
+                                          verifyWorkspace: () throws -> Void,
+                                          verifyRemoteStatus: () throws -> Void) throws {
+        var verificationFailures: [String] = []
+        do {
+            try verifyWorkspace()
+        } catch {
+            verificationFailures.append(String(describing: error))
+        }
+        do { try verifyRemoteStatus() }
+        catch { verificationFailures.append(String(describing: error)) }
+
+        let verificationDetails = verificationFailures.joined(separator: "; ")
+        if let bodyFailure {
+            if !verificationFailures.isEmpty {
+                throw FixtureFailure("\(bodyFailure); post-cleanup desktop verification also failed: \(verificationDetails)")
+            }
+            throw bodyFailure
+        }
+        if !verificationFailures.isEmpty {
+            throw FixtureFailure("Post-cleanup desktop verification failed: \(verificationDetails)")
+        }
+    }
+
+    private static func runPostCleanupSelfTest() throws {
+        var workspaceChecks = 0
+        var remoteStatusChecks = 0
+        do {
+            try finishFixtureCase(bodyFailure: FixtureFailure("synthetic body failure"),
+                                  verifyWorkspace: {
+                                      workspaceChecks += 1
+                                      throw FixtureFailure("synthetic workspace verification failure")
+                                  },
+                                  verifyRemoteStatus: {
+                                      remoteStatusChecks += 1
+                                      throw FixtureFailure("synthetic MCP status verification failure")
+                                  })
+            throw FixtureFailure("post-cleanup self-test expected the injected failures to be reported")
+        } catch {
+            let details = String(describing: error)
+            guard workspaceChecks == 1,
+                  remoteStatusChecks == 1,
+                  details.contains("synthetic body failure"),
+                  details.contains("synthetic workspace verification failure"),
+                  details.contains("synthetic MCP status verification failure") else {
+                throw FixtureFailure("post-cleanup self-test did not run both checks and preserve all three errors")
+            }
+        }
+    }
+
+    private static func assertRemoteDesktop(_ status: [String: Any], matches desktop: DesktopSnapshot,
+                                            verifyWorkspace: Bool = true) throws {
         guard status["accessibility"] as? Bool == true,
               status["screen_locked"] as? Bool == false,
               status["display_available"] as? Bool == true,
@@ -535,7 +600,7 @@ private struct DialogInspectIntegration {
               abs(x - desktop.cursor.x) < 0.5, abs(y - desktop.cursor.y) < 0.5 else {
             throw FixtureFailure("MCP status could not confirm the original frontmost app name, bundle, and cursor position; no input or restoration was attempted.")
         }
-        try desktop.assertUnchanged(stage: "MCP desktop verification")
+        if verifyWorkspace { try desktop.assertUnchanged(stage: "MCP desktop verification") }
     }
 
     private static func runFixtureChild(token: String, withSheet: Bool) {
