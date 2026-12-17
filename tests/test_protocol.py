@@ -344,6 +344,13 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertEqual(tool["inputSchema"], {"type": "object", "properties": {}, "additionalProperties": False})
         self.assertIn("Safari poller-count registration", tool["description"])
         self.assertIn("App/helper paths are included but not runtime-verified", tool["description"])
+        self.assertIn("exact path match the standalone installed Helper", tool["description"])
+        helper_schema = tool["outputSchema"]["properties"]["installed_helper"]["properties"]
+        self.assertEqual(helper_schema["status"]["enum"], ["unknown", "verified"])
+        self.assertEqual(
+            helper_schema["error_code"]["enum"],
+            ["none", "installed_helper_identity_not_verified", "installed_helper_version_invalid"],
+        )
         bridge_schemas = tool["outputSchema"]["properties"]["browser_bridges"]["properties"]
         registration_enum = ["unknown", "no_peer_registered", "peer_registered_unverified"]
         self.assertEqual(
@@ -396,6 +403,7 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertEqual(report["installed_helper"]["status"], "unknown")
         self.assertIsNone(report["installed_helper"]["version"])
         self.assertIsNone(report["installed_helper"]["matches_runtime"])
+        self.assertEqual(report["installed_helper"]["error_code"], "installed_helper_identity_not_verified")
         self.assertIn(report["permissions"]["accessibility"], {"granted", "not_granted"})
         self.assertIn(report["permissions"]["screen_recording"], {"granted", "not_granted"})
         for browser, bridge in report["browser_bridges"].items():

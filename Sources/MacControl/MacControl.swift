@@ -1167,16 +1167,18 @@ private final class MacControlServer: MCPServer {
             ],
             [
                 "name": "mac_diagnostics",
-                "description": "Return a privacy-bounded local capability report. This read-only check does not request TCC permissions, capture the screen, construct a virtual display, or contact browser extensions. Browser connection stays unknown; the report may include this process's in-memory Chrome or Firefox handshake registration and Safari poller-count registration as unverified evidence. Agent-display App/helper paths are included but not runtime-verified; virtual-display diagnostics probe runtime class presence only and do not establish that a display can be created or safely restored.",
+                "description": "Return a privacy-bounded local capability report. This read-only check does not request TCC permissions, capture the screen, construct a virtual display, or contact browser extensions. Browser connection stays unknown; the report may include this process's in-memory Chrome or Firefox handshake registration and Safari poller-count registration as unverified evidence. The installed Helper version is included only when this process's main bundle identifier and exact path match the standalone installed Helper; no other app's Application Support contents are read. Agent-display App/helper paths are included but not runtime-verified; virtual-display diagnostics probe runtime class presence only and do not establish that a display can be created or safely restored.",
                 "inputSchema": ["type": "object", "properties": [:], "additionalProperties": false],
                 "outputSchema": strictObject([
                     "schema_version": integer,
                     "runtime": strictObject(["version": string], required: ["version"]),
                     "installed_helper": strictObject([
-                        "status": ["type": "string", "enum": ["unknown"]],
-                        "version": optionalString,
+                        "status": ["type": "string", "enum": ["unknown", "verified"],
+                                   "description": "verified means this MCP process's main bundle identifier and exact path match the standalone installed Helper."],
+                        "version": ["type": ["string", "null"],
+                                    "description": "The current process's own bundle version, included only for the verified installed Helper identity."],
                         "matches_runtime": ["type": ["boolean", "null"]],
-                        "error_code": ["type": "string", "enum": ["installed_helper_version_not_checked_without_prompt"]]
+                        "error_code": ["type": "string", "enum": ["none", "installed_helper_identity_not_verified", "installed_helper_version_invalid"]]
                     ], required: ["status", "version", "matches_runtime", "error_code"]),
                     "permissions": strictObject([
                         "accessibility": ["type": "string", "enum": ["granted", "not_granted"]],

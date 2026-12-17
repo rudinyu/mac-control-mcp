@@ -35,7 +35,7 @@ def valid_report() -> dict[str, object]:
             "status": "unknown",
             "version": None,
             "matches_runtime": None,
-            "error_code": "installed_helper_version_not_checked_without_prompt",
+            "error_code": "installed_helper_identity_not_verified",
         },
         "permissions": {"accessibility": "granted", "screen_recording": "not_granted"},
         "browser_bridges": {
@@ -137,6 +137,51 @@ class ExportDiagnosticsTests(unittest.TestCase):
                 exported = json.loads((self.directory / f"safari-{index}.json").read_text(encoding="utf-8"))
                 self.assertEqual(exported, report)
                 self.assertEqual(exported["browser_bridges"]["safari"]["extension_connection_status"], "unknown")
+
+    def test_verified_helper_version_is_exported_only_with_verified_identity(self) -> None:
+        report = valid_report()
+        report["installed_helper"] = {
+            "status": "verified",
+            "version": "0.115.1-beta",
+            "matches_runtime": True,
+            "error_code": "none",
+        }
+        result = self.run_export(report=report)
+
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+        exported = json.loads((self.directory / "export.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            exported["installed_helper"],
+            {"status": "verified", "version": "0.115.1", "matches_runtime": True, "error_code": "none"},
+        )
+
+    def test_helper_version_values_fail_closed_when_identity_is_unknown_or_malformed(self) -> None:
+        cases: list[dict[str, object]] = []
+        unknown_with_version = valid_report()
+        unknown_with_version["installed_helper"]["version"] = "0.115.1"
+        cases.append(unknown_with_version)
+        verified_with_path = valid_report()
+        verified_with_path["installed_helper"] = {
+            "status": "verified",
+            "version": "/Users/secret/Helper.app",
+            "matches_runtime": False,
+            "error_code": "none",
+        }
+        cases.append(verified_with_path)
+        verified_with_bad_match = valid_report()
+        verified_with_bad_match["installed_helper"] = {
+            "status": "verified",
+            "version": "1.2.3",
+            "matches_runtime": 1,
+            "error_code": "none",
+        }
+        cases.append(verified_with_bad_match)
+
+        for index, report in enumerate(cases):
+            with self.subTest(index=index):
+                output = self.directory / f"invalid-helper-{index}.json"
+                result = self.run_export(output=output.name, report=report)
+                self.assert_failed_without_output(result, output)
 
     def test_version_suffixes_are_removed_and_unknown_is_preserved(self) -> None:
         cases = (
