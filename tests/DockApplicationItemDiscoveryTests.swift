@@ -24,6 +24,7 @@ private enum DockApplicationItemDiscoveryTests {
     static func main() {
         testUniqueExactNameAndBundleIDMatch()
         testDuplicateRunningNamesAndDockItemsFailClosed()
+        testNoMatchingRunningRegularTargetIsUnavailable()
         testCompleteNoMatchAndContradictoryRunningFlag()
         testIncompleteOrAmbiguousStructuresFailClosed()
         testBoundsAndPathRedaction()
@@ -79,6 +80,18 @@ private enum DockApplicationItemDiscoveryTests {
         check("a complete unmatched list is none, but a matching nonrunning item is unknown",
               none.status == .none && none.complete && none.item == nil
                 && contradictory.status == .unknown && !contradictory.complete)
+    }
+
+    private static func testNoMatchingRunningRegularTargetIsUnavailable() {
+        let unresolved = DockApplicationItemDiscovery.resolve(
+            query: "Editor",
+            candidates: [DockApplicationItemTargetCandidate(
+                identity: other, localizedName: "Helper", isRegular: false)],
+            snapshot: dockSnapshot([]))
+        check("no matching running regular app reports unavailable with an accurate message",
+              unresolved.status == .unavailable
+                && unresolved.message.contains("No matching running regular app")
+                && unresolved.message.contains("Dock's Accessibility evidence"))
     }
 
     private static func testIncompleteOrAmbiguousStructuresFailClosed() {

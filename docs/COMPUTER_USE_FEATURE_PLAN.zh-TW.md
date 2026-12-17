@@ -327,7 +327,7 @@
 
 **本次 Dock app item 唯讀切片（0.121.0／build 215；2026-12-18）：**新增 `mac_dock_app_item`，以精確執行中一般 App 名稱或 bundle ID 解析並固定 target bundle ID／PID／process-start，再只讀 Dock 程序的直接 AX 子項與唯一 `AXList` 的直接 child。候選必須是公開 `AXDockItem` role、`AXApplicationDockItem` subrole，且 `AXTitle` 與目標 App 的本地化名稱完全相同；該標題也必須只對應一個執行中一般 App 和一個 Dock app item，`AXIsApplicationRunning` 必須是 exact boolean `true`。這是唯一執行中標題相關性，不是 Dock 提供的 bundle 身分；不讀 `AXURL`、`AXValue` 或路徑。重複、缺漏、結構不符、進程身分漂移和超過上限均回報 `unknown`／`unavailable`，完整且無符合項目才回 `none`。最多回傳一個有界標題與索引。合成 discovery tests、target scheduler／app access policy coverage、stdio schema／參數拒絕已加入；沒有啟動 GUI、讀取 live Dock／TCC 或操作其他 App。Dock 在目標 macOS 上是否以這種直接 AXList 與標題／running 屬性呈現，仍需安全的合成 GUI fixture 驗收；未提供可唯一關聯時持續 fail closed。
 
-**CI known issue（2026-12-18）：**隔離本機 `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer ./scripts/ci.sh` 以 exit 1 結束，失敗位於未修改的 SwiftUI app build：sandboxed `SwiftUIMacros.StateMacro` 回傳 malformed response。未要求 host execution，亦未更動 sandbox、TCC 或 policy。
+**本機 CI（2026-12-18）：**完整 `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer sh scripts/ci.sh` 在隔離 worktree exit 0 通過。Docker sandbox 測試有 8 項因 Docker／image 不可用而 skip；GUI 與實機驗收仍維持 opt-in，本次未執行。沒有啟動 GitHub Actions workflow。
 
 **本次唯讀狀態項目切片（0.120.2／build 214）：**新增 `mac_menu_bar_extras`，只讀明確指定且程序身分已確認的單一 App `NSAccessibilityExtrasMenuBarAttribute`，包含 accessory app。最多列出 32 個直接 `AXMenuBarItem` 子項，輸出一-based 索引及最多 120 字元的 `AXTitle`／`AXDescription`；不讀 `AXValue`，不取得系統全域狀態列或 SystemUIServer，不啟用 App、開啟選單、派送 AX 動作或截圖。缺少／不支援的屬性、程序 owner 不符、AX 讀取不完整、角色不符或超出上限回報 `unknown`／`unavailable`；只有成功讀到完整空清單才回 `none`。Safari 不支援。合成測試覆蓋同名但不同 owner、失敗封閉及零動作；stdio 驗證 schema 和參數拒絕。沒有啟動 GUI 或變更權限，實機中 App 是否暴露此屬性、狀態圖示實際位置及移位後重新辨認仍未驗收。
 

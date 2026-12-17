@@ -175,7 +175,7 @@ struct DockApplicationItemDiscoverySummary: Equatable {
         case .unknown:
             "The Dock item could not be associated with this app without guessing."
         case .unavailable:
-            "The Dock application's direct list could not be read completely or is unsupported."
+            "No matching running regular app could be resolved, or the Dock's Accessibility evidence was unavailable or incomplete."
         }
     }
 }
