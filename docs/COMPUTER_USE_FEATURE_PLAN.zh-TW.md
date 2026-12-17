@@ -25,6 +25,8 @@
 | ADAPTER-02 真實客戶端相容性 | 四路徑本機 SDK 測試已補齊／provider known issue | 官方 SDK MockTransport probe 及 bounded loop → local stdio fixture 測試涵蓋 OpenAI／Anthropic × sync／async 四種路徑；官方 SDK 為 optional dependencies，未安裝時相應測試會 skip。真實 provider／模型／API 相容性需要憑證及額外 API／workspace credits；依使用者無付費 API 限制不呼叫。GUI/provider acceptance 尚未驗收。 |
 | 實機驗收 | 部分執行（2026-12-17） | LINE 長探測讀回前綴；短合成標記背景 AX 精確讀回並清空，但 AX tree 截斷、欄位唯一性與游標未驗證，背景截圖也無可用影像。WeChat 未找到可確認的搜尋欄或 AX 視窗；遮蔽與原始背景截圖均無影像，且目前連線的 Codex MCP 工具清單沒有 `mac_computer_use`，依安全條件記 SKIP。其餘 LINE／WeChat 視覺路徑、桌面、瀏覽器與跨程序案例仍未全部執行；合成測試不取代實機結果。詳見[實機驗收紀錄](REAL_DEVICE_ACCEPTANCE_CASES.zh-TW.md)。 |
 
+**MCP 工具清單差異（2026-12-17）：**repo build 的 sync／async `tools/list` 都回報 35 個工具，包含 `mac_computer_use`；目前連線的 Codex host 工具清單沒有公開它。這只證明 repo server 與目前 host 公開清單不同，不能據此判定 repo server 未實作或未公開該工具；本次沒有呼叫 `tools/call`。
+
 ## 交付順序
 
 | 項目 | 交付給使用者的能力 | 先決條件 |
