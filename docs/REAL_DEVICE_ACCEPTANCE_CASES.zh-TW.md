@@ -324,6 +324,15 @@
 - **停止／安全條件：**只有合成 fixture 可成為前景或接收 action；不得啟動第三方 App、操作使用者對話／文件、呼叫真實 Open／Save 或使用 Safari。若桌面安全條件或 Accessibility 不足，只保留安全 SKIP；不得提示、改設定、TCC 或權限。
 - **證據欄位：**focused test／CI 結果、path components／roles、submenu attempt/ack 清單、leaf attempt/ack、合成 receipt count、unknown outcome、preflight／skip reason、foreground restore 與 process/server cleanup。不要保存 PID、refs、畫面或真實 app 資料。
 
+### DOCK-01：合成一般 App 的 Dock item 唯讀發現
+
+- **狀態：NOT IMPLEMENTED；本次結果：NOT RUN。**`mac_dock_app_item` 的合成 discovery／schema 契約已有本機測試，但專用 synthetic regular-app fixture 與受閘控的本機 MCP runner 尚未建立；目前沒有可執行的 AppKit／MCP 整合命令，也沒有實際 Dock AX 結果。本案例只定義後續驗收條件，不可用手動 Dock 檢查代替並宣稱通過。
+- **環境與前置條件：**未來 runner 必須要求 `MACCONTROL_RUN_DOCK_APP_ITEM_ACCEPTANCE=1` 及 `MACCONTROL_DOCK_APP_ITEM_USER_IDLE=1` 兩個精確環境值。它必須先在同一個 MCP stdio session 呼叫 `mac_status`；只有 `accessibility=true`、`screen_locked=false`、`display_available=true`、`curtain_state="off"`，且前景 App 身分與游標位置可讀時，才可啟動 fixture 或呼叫 `mac_dock_app_item`。使用者確認本機桌面閒置；測試只建立具唯一隨機 bundle ID 的合成 `.regular` App，不開啟 LINE、WeChat 或任何第三方 UI。runner 必須保留原前景 App 與游標，且不可寫入或覆蓋既有 `.build` 產物。
+- **操作步驟：**runner 完成後，先啟動同一個本機 MCP session 並執行上述 `mac_status` preflight；安全狀態確認後才啟動一個 localized title 唯一的合成一般 App。以該 fixture 的完整 bundle ID 呼叫一次 `mac_dock_app_item`，期待找到恰好一筆 Dock item。停止第一個 fixture 後，以兩個 bundle ID 不同、localized title 相同的合成一般 App 執行第二個案例；只以其中一個 bundle ID 呼叫一次工具，期待 fail closed。每次呼叫前後都以同一 session 的 `mac_status` 核對前景與游標。
+- **通過／失敗判準：**唯一標題案例必須回 `status="found"`、`complete=true`、唯一 item 非 null，並由回應的 bundle ID／PID 對上該合成 fixture。重複 localized title 案例即使以 bundle ID 指定，也必須回 `status="unknown"`、`complete=false`、`item=null`。兩例都要確認 foreground 與 pointer 未變、fixture process 已清理。`none`、`unavailable`、重複 item、身份不符或桌面狀態變化均不得算通過；不得重試 Dock call。
+- **停止／安全條件：**opt-in 值不精確、preflight 欄位缺失／不安全、前景或游標變動、fixture 無法確認為背景中的 `.regular` App、程序身分不符、server／tool 回覆不完整或清理未確認時立即停止。preflight 不通過時只能記 `SKIP`，不得啟動任何 fixture child 或呼叫 Dock tool。整個案例不點擊、啟用或展開 Dock item，不送鍵盤／滑鼠／HID 輸入，不改 Dock、Launch Services、TCC 或系統設定；不得以其他方式猜測 Dock 結果。
+- **證據欄位：**`case_id`、`result`、`reason_code`、UTC 時間、macOS／server／fixture 版本、兩個 opt-in 布林值、四項 preflight 布林值、唯一標題案例的 `status`／`complete`／bundle 與 PID match／one-item 布林值、重複標題案例的 `status`／`complete`／`item_null`／bundle-targeted 布林值、`foreground_changed`、`pointer_moved`、`cleanup_verified`。報告只保存狀態與比對布林值，不保存合成 bundle ID、localized title、PID、游標座標、AX refs、Dock label 或原始 MCP 回應。
+
 ### DIALOG-01：開啟／儲存 panel 綁定與檔名驗證
 
 - **狀態：KNOWN ISSUE（完整綁定 file-dialog 流程尚未交付；本機 test-only receiver contract harness 已加入）；本次本機 contract 結果：PASS；合成 GUI fixture：SAFE SKIP；原生 panel／實機結果：NOT RUN。**現有 `mac_dialog_inspect` 已有唯讀 panel 分類，並新增離線 exact opt-in basename 契約：穩定 owner-bound Open panel 只從 selected AX nodes 的 `AXFilename` 回 basename；Save target filename 與原生 panel AX 是否暴露選取／檔名屬性仍是 known issue。Open／Save 操作仍未實作。下列原生 panel 流程仍未實作，只能記 `N/A: not_implemented`，不可把 contract harness 或驗收程序準備完成寫成原生 dialog 通過。
