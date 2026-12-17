@@ -105,6 +105,11 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/MacControl/MenuBarExtraDiscovery.swift" \
   "$project_dir/tests/MenuBarExtraDiscoveryTests.swift" \
   -o "$project_dir/.build/menu-bar-extra-discovery-tests"
+(
+  set -f; IFS=$line_break
+  swiftc -module-cache-path "$cache" -parse-as-library $(project_files "$dock_application_item_test_sources") \
+    -o "$project_dir/.build/dock-application-item-discovery-tests"
+)
 swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/Shared/CurtainState.swift" "$project_dir/Sources/Shared/AgentDisplayPlacement.swift" \
   "$project_dir/Sources/Shared/OperationPrompt.swift" "$project_dir/Sources/Shared/Cancellation.swift" \
@@ -281,6 +286,7 @@ swiftc -module-cache-path "$cache" -parse-as-library \
 "$project_dir/.build/screenshot-markup-tests"
 "$project_dir/.build/ref-registry-tests"
 "$project_dir/.build/menu-bar-extra-discovery-tests"
+"$project_dir/.build/dock-application-item-discovery-tests"
 "$project_dir/.build/menu-path-tests"
 "$project_dir/.build/menu-path-appkit-integration"
 "$project_dir/.build/window-discovery-tests"
@@ -320,6 +326,7 @@ python3 "$project_dir/tests/test_mcp_server.py" "$project_dir/.build/fake-mcp-se
 python3 -B "$project_dir/tests/test_protocol_environment.py"
 python3 -B "$project_dir/tests/test_dialog_inspect_stdio_smoke.py" "$project_dir/.build/mac-control-mcp"
 python3 -B "$project_dir/tests/test_menu_bar_extras_stdio_smoke.py" "$project_dir/.build/mac-control-mcp"
+python3 -B "$project_dir/tests/test_dock_app_item_stdio_smoke.py" "$project_dir/.build/mac-control-mcp"
 python3 "$project_dir/tests/test_protocol.py" "$project_dir/.build/mac-control-mcp"
 python3 "$project_dir/tests/test_browser_extension.py"
 python3 "$project_dir/tests/test_init_agents.py"

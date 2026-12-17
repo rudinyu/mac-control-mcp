@@ -314,6 +314,9 @@ enum TargetProcessRoutePolicy {
         case "mac_menu_bar_extras":
             guard !mutatingMenuOperation else { return nil }
             return menuBarExtraAppCandidate(arguments)
+        case "mac_dock_app_item":
+            guard !mutatingMenuOperation else { return nil }
+            return appCandidate(arguments)
         case "mac_menu_resolve":
             guard isBooleanOrMissing(arguments["open_submenus"]),
                   isBooleanOrMissing(arguments["press_target"]) else { return nil }

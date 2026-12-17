@@ -75,6 +75,16 @@ Chrome、Firefox 和 Safari 的網頁操作方式，請參閱[瀏覽器 DOM 控�
 {"app":"com.example.MenuBarUtility"}
 ```
 
+### `mac_dock_app_item`
+
+傳入一個精確的執行中一般 App 名稱或 bundle ID，尋找它在 Dock 中的應用程式項目。工具只讀 Dock 程序的直接輔助使用清單及其直接子項，不讀目標 App 的 UI。只有在執行中的一般 App 之間，該 App 的本地化名稱唯一，而且 Dock 只有一個相同標題的應用程式項目並回報 `AXIsApplicationRunning: true` 時，才會回報找到。這是以唯一執行中標題比對，不是 Dock 提供的 bundle 身分。證據缺少或重複時回報 `unknown`／`unavailable`；只有完整清單確定沒有符合項目才回報 `none`。
+
+結果最多只含一個有界標題及 Dock 清單的一-based 索引，不回傳 `AXURL`、`AXValue`、檔案路徑、圖示像素或其他 Dock 項目。工具不會啟用 App、開啟 Dock 選單、派送 AX 動作、擷取截圖或改變焦點；需要輔助使用權限。
+
+```json
+{"app":"com.apple.TextEdit"}
+```
+
 ### `mac_computer_use`
 
 視窗或編輯區沒有提供可用的輔助使用元素時，可以用這個工具從畫面操作。它透過 WindowServer 找到視窗並回傳影像，每次輸入都使用這個工具最近回傳的截圖。擷取畫面需要 macOS 的螢幕錄製權限，操作滑鼠和鍵盤則需要輔助使用權限。

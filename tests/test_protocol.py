@@ -180,7 +180,7 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertEqual(
             {tool["name"] for tool in listed},
             {
-                "mac_status", "mac_diagnostics", "mac_curtain_status", "mac_curtain_enable", "mac_list_apps", "mac_menu_bar_extras", "mac_launch_app", "mac_screenshot", "mac_screenshot_markup", "mac_request_screen_recording", "mac_ui_tree", "mac_dialog_inspect", "mac_menu_resolve", "mac_prepare_web_accessibility", "mac_ax_action", "mac_ax_select_text", "mac_find", "mac_wait", "mac_window", "mac_agent_display", "mac_record_start",
+                "mac_status", "mac_diagnostics", "mac_curtain_status", "mac_curtain_enable", "mac_list_apps", "mac_menu_bar_extras", "mac_dock_app_item", "mac_launch_app", "mac_screenshot", "mac_screenshot_markup", "mac_request_screen_recording", "mac_ui_tree", "mac_dialog_inspect", "mac_menu_resolve", "mac_prepare_web_accessibility", "mac_ax_action", "mac_ax_select_text", "mac_find", "mac_wait", "mac_window", "mac_agent_display", "mac_record_start",
                 "mac_record_status", "mac_record_stop", "mac_mouse", "mac_scroll", "mac_type_text", "mac_paste_file", "mac_paste_clipboard", "mac_key",
                 "mac_computer_use",
                 "mac_browser_tabs", "mac_browser_snapshot", "mac_browser_action",
@@ -211,6 +211,22 @@ class MCPProtocolTests(unittest.TestCase):
             self.assertIn(phrase, menu_extras["description"])
         for forbidden in ("path", "screenshot", "value", "actions", "ref"):
             self.assertNotIn(forbidden, menu_extras["outputSchema"]["properties"])
+        dock_app_item = listed_by_name["mac_dock_app_item"]
+        self.assertEqual(dock_app_item["inputSchema"]["required"], ["app"])
+        self.assertEqual(set(dock_app_item["inputSchema"]["properties"]), {"app"})
+        self.assertEqual(dock_app_item["inputSchema"]["properties"]["app"]["maxLength"], 200)
+        self.assertFalse(dock_app_item["inputSchema"]["additionalProperties"])
+        self.assertEqual(dock_app_item["outputSchema"]["properties"]["status"]["enum"],
+                         ["found", "none", "unknown", "unavailable"])
+        dock_item = dock_app_item["outputSchema"]["properties"]["item"]
+        self.assertEqual(dock_item["type"], ["object", "null"])
+        self.assertEqual(set(dock_item["properties"]), {"index", "label", "label_truncated"})
+        self.assertEqual(dock_item["properties"]["index"]["maximum"], 256)
+        self.assertEqual(dock_item["properties"]["label"]["maxLength"], 120)
+        self.assertTrue(dock_app_item["annotations"]["readOnlyHint"])
+        for phrase in ("unique running-title correlation", "AXDockItem", "AXApplicationDockItem",
+                       "AXIsApplicationRunning", "does not read AXURL or AXValue"):
+            self.assertIn(phrase, dock_app_item["description"])
         browser_snapshot = listed_by_name["mac_browser_snapshot"]
         snapshot_item = browser_snapshot["outputSchema"]["properties"]["items"]["items"]
         self.assertEqual(snapshot_item["type"], "object")
