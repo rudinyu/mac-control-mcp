@@ -96,7 +96,7 @@ result = await run_native_search_field_workflow_async(
 
 定位要求 `mac_find.complete == true`、app 回報名稱完全相符、唯一 ref 屬於該次 snapshot，且 role 與 `title`／`description` 標籤完全相符；欄位值必須可讀，以免把安全欄位當作一般搜尋框。截斷、歧義、格式或身份不符都在 mutation 前停止。完整搜尋沒有 exact match，或一般非安全欄位確認未提供 `set_value`，以及 action error 明確指出結構性 unsupported 且 `delivered:false` 時，才回固定 `computer_use_visual` handoff。權限、密碼欄位、前景不符、timeout 或未知原因不會取得 handoff。helper 不會自行截圖或送視覺輸入；呼叫端必須另取同 App 的新背景截圖並檢視，目標不明確可見就停止。handoff 之後任何視覺動作都需要呼叫端另行授權及新 screenshot ID。
 
-`mac_ax_action` 必須使用該次 `mac_find` 的新 ref 及 `background:true`，最多呼叫一次；`mac_wait` 以新值等待，且要求唯一欄位的標籤與讀值都符合，之後仍須再做一次完整 `mac_find` 獨立讀回。前景變化、取消、逾時、permission/error 或未知 action outcome 不會降級成視覺重試；未知 outcome 只做一次 fresh read，不重送。輸出只含固定狀態與布林值，不含 app label、query 或讀回文字。fake transport 離線測試涵蓋 sync／async 順序、身份和格式、歧義／截斷、handoff、unknown outcome、timeout／cancel 及隱私；沒有連線到真實 MCP server、啟動 App、操作 GUI 或第三方對話。實機驗收仍保留在最後階段，狀態為 NOT RUN。
+`mac_ax_action` 必須使用該次 `mac_find` 的新 ref 及 `background:true`，最多呼叫一次；`mac_wait` 以新值等待，且要求唯一欄位的標籤與讀值都符合，之後仍須再做一次完整 `mac_find` 獨立讀回。前景變化、取消、逾時、permission/error 或未知 action outcome 不會降級成視覺重試；未知 outcome 只做一次 fresh read，不重送。輸出只含固定狀態與布林值，不含 app label、query 或讀回文字。既有 fake transport 單元測試涵蓋 sync／async 順序、身份和格式、歧義／截斷、handoff、unknown outcome、timeout／cancel 及隱私（21 項通過）。新增的 `tests/test_maccontrol_native_app_workflow_integration.py` 另以 production `MacControlMCPSession` 與 `AsyncMacControlMCPSession`，各自連接專用 synthetic child fixture `tests/fixtures/fake_native_ax_workflow_mcp_server.py`，驗證成功與 unknown outcome 的精確工具順序和 arguments（4 項通過）；fixture 只在記憶體核對請求，不寫入 marker，四個子程序都由 session 關閉並回收。這只驗證本機 stdio client 與 workflow helper 的接合，沒有呼叫 production MacControl handler、真實 MCP server、GUI、TCC、真實 App 或第三方對話；real-device acceptance 仍為 NOT RUN。
 
 ### Mutation 前的檔案選取閘門
 
