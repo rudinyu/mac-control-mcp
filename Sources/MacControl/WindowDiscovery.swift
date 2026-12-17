@@ -126,12 +126,18 @@ struct AXDialogInspectSummary: Equatable {
     let ownerMatch: Bool?
 
     static let visualFallbackKind = "computer_use_visual"
-    static let visualFallbackGuidance = "For a found owner-bound direct sheet only, call mac_computer_use with the same app, action=screenshot, and background:false. Inspect the returned image only for visual positioning, then use its fresh screenshot_id for one visible desktop action with the same app and background:false, using coordinates from that image when the action requires them. Inspect every returned image before the next action and use only its fresh screenshot_id; never reuse an AX ref or screenshot ID. This requires foreground interaction. Do not read sheet contents or perform file operations. Owner verification proves association only, not panel kind or action effect."
+    static let visualFallbackGuidance = "For a found owner-bound direct sheet or same-process AXDialog only, call mac_computer_use with the same app, action=screenshot, background:true. Inspect the returned image only for visual positioning; if the panel or target control is not visible, stop without sending input. Then use its fresh screenshot_id for one background visual action with the same app and background:true, using coordinates from that image when needed. Inspect every returned image before the next action and use only its fresh screenshot_id; never reuse an AX ref or screenshot ID. Do not read panel contents or perform file operations. Generic AXDialog is not classified as Open or Save. Owner verification proves association only, not panel kind or action effect."
 
-    // Only a verified owner-bound sheet gets the existing visual handoff. Generic AXDialog surfaces remain
-    // metadata-only because they do not identify an Open or Save panel.
-    var fallback: String? { status == "found" && surfaceKind == "sheet" ? Self.visualFallbackKind : nil }
-    var guidance: String? { status == "found" && surfaceKind == "sheet" ? Self.visualFallbackGuidance : nil }
+    // Only a found, owner-verified direct sheet or same-process AXDialog gets the fixed visual handoff.
+    // Generic AXDialog remains unclassified as Open or Save.
+    var fallback: String? {
+        status == "found" && ownerMatch == true && (surfaceKind == "sheet" || surfaceKind == "dialog")
+            ? Self.visualFallbackKind : nil
+    }
+    var guidance: String? {
+        status == "found" && ownerMatch == true && (surfaceKind == "sheet" || surfaceKind == "dialog")
+            ? Self.visualFallbackGuidance : nil
+    }
 
     static func summarize(ownerVerified: Bool, children: [AXDialogInspectChildEvidence]?, stable: Bool)
         -> AXDialogInspectSummary {

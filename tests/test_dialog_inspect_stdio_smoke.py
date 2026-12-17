@@ -61,20 +61,21 @@ def main():
     if output_schema["properties"]["owner_match"].get("type") != ["boolean", "null"]:
         raise AssertionError("mac_dialog_inspect owner_match must be tri-state")
     if "fallback" in output_schema["required"] or "guidance" in output_schema["required"]:
-        raise AssertionError("visual fallback fields must be omitted unless a direct owner-bound sheet is found")
+        raise AssertionError("visual fallback fields must be omitted unless a direct owner-bound sheet or same-process dialog is found")
     if output_schema["properties"]["fallback"].get("enum") != ["computer_use_visual"]:
         raise AssertionError("mac_dialog_inspect fallback must use the fixed visual fallback kind")
     if output_schema["properties"]["guidance"].get("type") != "string":
         raise AssertionError("mac_dialog_inspect visual guidance must be a fixed string")
     guidance = output_schema["properties"]["guidance"].get("enum")
     expected_guidance = (
-        "For a found owner-bound direct sheet only, call mac_computer_use with the same app, "
-        "action=screenshot, and background:false. Inspect the returned image only for visual "
-        "positioning, then use its fresh screenshot_id for one visible desktop action with the "
-        "same app and background:false, using coordinates from that image when the action "
-        "requires them. Inspect every returned image before the next action and use only its "
-        "fresh screenshot_id; never reuse an AX ref or screenshot ID. This requires foreground "
-        "interaction. Do not read sheet contents or perform file operations. Owner verification "
+        "For a found owner-bound direct sheet or same-process AXDialog only, call mac_computer_use "
+        "with the same app, action=screenshot, background:true. Inspect the returned image only "
+        "for visual positioning; if the panel or target control is not visible, stop without sending input. "
+        "Then use its fresh screenshot_id for one background visual action "
+        "with the same app and background:true, using coordinates from that image when needed. "
+        "Inspect every returned image before the next action and use only its fresh screenshot_id; "
+        "never reuse an AX ref or screenshot ID. Do not read panel contents or perform file "
+        "operations. Generic AXDialog is not classified as Open or Save. Owner verification "
         "proves association only, not panel kind or action effect."
     )
     if guidance != [expected_guidance]:
@@ -87,8 +88,9 @@ def main():
     for contract in ("direct axchildren", "cross-process sheet only if", "axparent cfequal matches the owner",
                      "stable around the read", "process-start identity", "do not read panel contents",
                      "axwindow with axdialog subrole", "classify open vs save", "unprovable panels are unknown",
-                     "mac_computer_use", "action=screenshot", "background:false", "fresh screenshot_id",
-                     "at most one foreground action", "inspect each returned image", "never reuse ax refs",
+                     "mac_computer_use", "action=screenshot", "background:true", "fresh screenshot_id",
+                     "stop without input if panel/target isn't visible", "at most one background visual action",
+                     "inspect each image", "never reuse ax refs",
                      "perform file operations", "accessibility required", "does not activate the app"):
         if contract not in description:
             raise AssertionError(f"mac_dialog_inspect description is missing contract: {contract}")
@@ -99,7 +101,7 @@ def main():
     if not {"app", "action", "background", "screenshot_id"}.issubset(computer_schema):
         raise AssertionError("mac_computer_use is missing fields required by the dialog visual handoff")
     if not {"screenshot", "click", "key"}.issubset(set(computer_schema["action"].get("enum", []))):
-        raise AssertionError("mac_computer_use does not expose the screenshot and foreground input actions")
+        raise AssertionError("mac_computer_use does not expose the screenshot and visual input actions")
     background_description = computer_schema["background"].get("description", "").lower()
     if "must match the screenshot's mode" not in background_description or "set false explicitly on the screenshot call" not in background_description:
         raise AssertionError("mac_computer_use background mode must remain explicit and bound to the screenshot")
