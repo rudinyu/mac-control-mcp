@@ -24,6 +24,7 @@ sys.path.insert(0, str(ROOT))
 from clients.maccontrol_browser_workflow import (  # noqa: E402
     BrowserWorkflow,
     BrowserWorkflowRunner,
+    Locator,
     WorkflowStep,
 )
 from synthetic_upload_receiver import SyntheticUploadReceiver  # noqa: E402
@@ -234,41 +235,12 @@ def _runner(browser_mcp: SyntheticBrowserMCP) -> BrowserWorkflowRunner:
         "submit_upload",
         _BROWSER,
         _TAB_ID,
-        (WorkflowStep.act("submit", role="button", label=_SUBMIT_LABEL, action="click"),),
+        (WorkflowStep.act(
+            "submit", role="button", label=_SUBMIT_LABEL, action="click",
+            require_file_selected=Locator("file", _FILE_LABEL),
+        ),),
     ))
     return runner
-
-
-def _fresh_file_selection(browser_mcp: SyntheticBrowserMCP) -> bool:
-    response = browser_mcp(
-        "mac_browser_snapshot",
-        {"browser": _BROWSER, "tab_id": _TAB_ID},
-        timeout=3.0,
-    )
-    evidence = response.get("structuredContent")
-    if not isinstance(evidence, Mapping):
-        raise AssertionError("fresh browser snapshot is unavailable")
-    if (response.get("isError") is not False or evidence.get("browser") != _BROWSER or
-            evidence.get("tab_id") != _TAB_ID):
-        raise AssertionError("fresh snapshot target or status was invalid")
-    matches = [
-        item for item in evidence.get("items", [])
-        if isinstance(item, Mapping) and item.get("role") == "file" and item.get("text") == _FILE_LABEL
-    ]
-    if len(matches) != 1 or type(matches[0].get("file_selected")) is not bool:
-        raise AssertionError("fresh snapshot did not return one exact boolean file_selected value")
-    return matches[0]["file_selected"]
-
-
-def _submit_if_selected(
-    runner: BrowserWorkflowRunner,
-    browser_mcp: SyntheticBrowserMCP,
-) -> dict[str, Any] | None:
-    """Model the caller gate; no submit runs without fresh exact true evidence."""
-
-    if _fresh_file_selection(browser_mcp) is not True:
-        return None
-    return runner.run("submit_upload").as_dict()
 
 
 class BrowserUploadContractIntegrationTests(unittest.TestCase):
@@ -297,12 +269,14 @@ class BrowserUploadContractIntegrationTests(unittest.TestCase):
             # The fixture publishes an external selection outcome explicitly;
             # it does not infer one from an unmodeled GUI or chooser action.
             browser_mcp.file_selected = True
-            submit = _submit_if_selected(runner, browser_mcp)
-
-            self.assertIsNotNone(submit)
-            assert submit is not None
+            call_count_before_submit = len(browser_mcp.calls)
+            submit = runner.run("submit_upload").as_dict()
+            submit_tool_calls = browser_mcp.calls[call_count_before_submit:]
             self.assertEqual(submit["state"], "completed")
             self.assertEqual(submit["steps"][0]["state"], "dispatched_unverified")
+            self.assertEqual([name for name, _, _ in submit_tool_calls], [
+                "mac_browser_snapshot", "mac_browser_action",
+            ])
             self.assertEqual(browser_mcp.submit_action_calls, 1)
             self.assertFalse(browser_mcp.submit_without_selection)
             self.assertEqual(browser_mcp.multipart_request_attempts, 1)
@@ -329,22 +303,26 @@ class BrowserUploadContractIntegrationTests(unittest.TestCase):
             handoff = runner.run("file_handoff").as_dict()
             self.assertEqual(handoff["state"], "stopped")
             self.assertEqual(handoff["stop_reason"], "visual_fallback_required")
-            self.assertIs(_fresh_file_selection(browser_mcp), False)
-
-            submit = _submit_if_selected(runner, browser_mcp)
-            self.assertIsNone(submit)
+            call_count_before_submit = len(browser_mcp.calls)
+            submit = runner.run("submit_upload").as_dict()
+            submit_tool_calls = browser_mcp.calls[call_count_before_submit:]
+            self.assertEqual(submit["state"], "stopped")
+            self.assertEqual(submit["stop_reason"], "file_selection_unconfirmed")
+            self.assertEqual(submit["steps"][0]["state"], "file_selection_unconfirmed")
+            self.assertEqual([name for name, _, _ in submit_tool_calls], ["mac_browser_snapshot"])
             self.assertEqual(browser_mcp.submit_action_calls, 0)
             self.assertEqual(browser_mcp.multipart_request_attempts, 0)
 
             # Cancellation here is caller-side workflow cancellation, not a
             # native chooser cancellation; selection state remains synthetic.
             browser_mcp.file_selected = True
-            self.assertIs(_fresh_file_selection(browser_mcp), True)
+            call_count_before_cancel = len(browser_mcp.calls)
             cancelled = runner.run("submit_upload", cancelled=lambda: True).as_dict()
             self.assertEqual(cancelled["state"], "stopped")
             self.assertEqual(cancelled["stop_reason"], "cancelled")
             self.assertEqual(browser_mcp.submit_action_calls, 0)
             self.assertEqual(browser_mcp.multipart_request_attempts, 0)
+            self.assertEqual(len(browser_mcp.calls), call_count_before_cancel)
             self.assertEqual(receiver.result["count"], 0)
 
     def test_unknown_submit_response_stops_without_retry_after_receiver_accepts(self) -> None:
@@ -353,15 +331,18 @@ class BrowserUploadContractIntegrationTests(unittest.TestCase):
             browser_mcp.file_selected = True
             browser_mcp.lose_submit_response = True
             runner = _runner(browser_mcp)
-
-            self.assertIs(_fresh_file_selection(browser_mcp), True)
+            call_count_before_submit = len(browser_mcp.calls)
             result = runner.run("submit_upload").as_dict()
+            submit_tool_calls = browser_mcp.calls[call_count_before_submit:]
 
             self.assertEqual(result["state"], "stopped")
             self.assertEqual(result["stop_reason"], "outcome_unknown")
             self.assertEqual(result["steps"][0]["state"], "outcome_unknown")
             self.assertEqual(browser_mcp.submit_action_calls, 1)
             self.assertEqual(browser_mcp.multipart_request_attempts, 1)
+            self.assertEqual([name for name, _, _ in submit_tool_calls], [
+                "mac_browser_snapshot", "mac_browser_action",
+            ])
             self.assertEqual(receiver.result["count"], 1)
             serialized = json.dumps({
                 "result": result,

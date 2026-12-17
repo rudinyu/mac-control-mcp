@@ -61,6 +61,21 @@ runner.register(workflow)
 result = await runner.run("synthetic_form", timeout_ms=30000)
 ```
 
+### Mutation 前的檔案選取閘門
+
+需要在按下表單送出等 mutation 前確認指定 file input 已有選取項目時，可在該 action step 明確設定 `require_file_selected`：
+
+```python
+from clients.maccontrol_browser_workflow import Locator, WorkflowStep
+
+WorkflowStep.act(
+    "submit", role="button", label="Upload", action="click",
+    require_file_selected=Locator(role="file", label="Choose a test file"),
+)
+```
+
+這個選項只接受 action step。runner 以同一份最新、完整、未截斷的 snapshot 同時解析 action target 與 file input；必須只有一個符合指定 role／label 的 `input[type=file]`，且 `file_selected` 是 exact boolean `true` 才派送 action。false、缺欄、錯型、非 file input、重複 match、snapshot 不完整或 browser/tab 身分不符都會停止，且不派送 mutation。沒有設定此選項的既有 workflow 行為不變；同步與 async runner 使用相同規則。結果與 timeline 不包含 file count、檔名、路徑、bytes 或 File 物件，且不會把 `true` 當成已上傳證明。action 回覆未知時仍停止、不重送。
+
 兩種 runner 都由呼叫端持有 MCP session 與 transport。async runner 每次只 await 一次已派送的工具呼叫；`wait_for_text` 會依輪詢間隔發出多次獨立的唯讀 snapshot。
 
 同步與 async runner 都提供 `unregister(name) -> bool`，可移除該 runner 記憶體 registry 中指定的 workflow：成功移除回傳 `True`，名稱不存在回傳 `False`，非字串名稱會丟出 `TypeError`。此操作不呼叫 transport、不寫檔，也不更動 timeline。它只丟棄 runner 對定義的參照；呼叫端若另有 workflow 物件或副本，仍須自行管理，不代表安全記憶體抹除。
