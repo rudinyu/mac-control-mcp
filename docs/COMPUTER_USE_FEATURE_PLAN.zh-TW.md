@@ -12,13 +12,15 @@
 
 **本機零筆 ScreenCaptureKit window match fallback（0.116.1/build 204；2026-12-17）：**只有 ScreenCaptureKit 完全沒有選取 window ID 的紀錄時，才可嘗試既有 SkyLight 私有擷取；同 ID 錯 owner、多筆、錯 layer、offscreen 或 inactive 記錄都拒絕 fallback。Fallback 必須重新確認 Screen Recording 權限、相同 live／visible PID 與 process-start、唯一 Quartz window 的 ID／owner／公開 sharing／on-screen／layer／alpha／presentation bounds、相同 sharing state、WindowServer backing bounds 和預期 native pixel 尺寸；進入私有擷取前先重查權限與 process-start，接著立即重驗證 Quartz／WindowServer 公開幾何與 sharing metadata。raw image 尺寸必須完全相符；wait deadline、取消及其他 ScreenCaptureKit 錯誤不會降級至私有擷取。`SkyLightWindowCaptureTests` 以合成證據覆蓋上述 gate。沒有執行 GUI、TCC、私有 runtime probe 或 LINE／WeChat；真實 App 的 screenshot 與視覺輸入仍未驗收。
 
+**MENU-01 本機 production result-mapping fixture（0.116.2/build 205；2026-12-17）：**`mac_menu_resolve` 現在與預設 `scripts/ci.sh` 執行的 in-memory AppKit fixture 共用 production `MenuPathToolResultMapping`；測試仍以 test-side NSMenu/AX reader adapter 提供合成樹，不啟動 app bundle、GUI、Accessibility API 或 MCP server。它核對 exact `File → Export` path/ref/role summary、read-only defaults、submenu attempt/ack summary、leaf attempt/ack 與 effect-unverified 欄位，以及重複 label ambiguity 時沒有 target/action effect。這只驗證 resolver-to-result mapping，不驗證 production AX reader、live MCP handler 或一般 `.regular` app 的 AXMenuBar 可見性；這些仍待有授權且安全的專用 macOS fixture 驗收，沒有變更 TCC、前景或權限。
+
 ## 尚未完成項目與 known issues（2026-12-17）
 
 以下是目前仍未達到完成驗收標準的部分。詳細步驟見[實機與整合驗收案例](REAL_DEVICE_ACCEPTANCE_CASES.zh-TW.md)；實機操作保留到最後階段，Safari 則依使用者指示排除。
 
 | 項目 | 狀態 | 尚缺內容 |
 | --- | --- | --- |
-| MENU-01 完整選單路徑 | 部分完成／known issue | 唯讀解析、明確 opt-in 的逐層展開與 leaf press 已有本機合成測試；但目前隔離 server 看不到登入桌面，fixture runner 也沒有可用的 process-level Accessibility trust，因此 live AX／MCP 路徑仍未驗收。需要符合 idle attestation 且已有授權的專用 macOS 測試環境；不可為此變更 TCC 或搶用使用者桌面。 |
+| MENU-01 完整選單路徑 | 部分完成／known issue | 唯讀解析、production resolver-to-result mapping、明確 opt-in 的逐層展開與 leaf press 已有本機合成測試；但目前隔離 server 看不到登入桌面，fixture runner 也沒有可用的 process-level Accessibility trust，因此 production AX reader 與 live AX／MCP 路徑仍未驗收。需要符合 idle attestation 且已有授權的專用 macOS 測試環境；不可為此變更 TCC 或搶用使用者桌面。 |
 | DIAG-01 能力與狀態診斷 | 部分完成／known issue | `mac_diagnostics` 會回報執行中 server 版本、唯讀 TCC preflight、擷取元件載入狀態及有限的 browser registration evidence；只有目前程序的主 Bundle 識別碼和精確路徑都符合獨立安裝的 Helper 時，才回報該程序自己的 Helper Bundle 版本。它不讀取任何 App 的 Application Support 內容。實際擷取、extension liveness、client approval 與 App-specific verification 尚未驗證／沒有可用資料。只讀實機驗收仍須符合 idle attestation；詳細案例見 DIAG-01。 |
 | VDISP-01 虛擬顯示器 | 部分完成／known issue | 本機合成 Objective-C runtime fixture 已驗證程式會 fail closed 核對預期 selector 的 return／argument 型別與數量；這不檢查目標 macOS 的真實 runtime ABI。實際建立／移除顯示器、搬移視窗、完整截圖、取消與復原仍須在目標 macOS 的 opt-in 合成 fixture 驗收；在此之前不宣稱 runtime 可用。 |
 | HANDOFF-01 自動讓出控制 | 部分完成／known issue | 本機新版依 `.hidSystemState` 的 `keyDown`、修飾鍵 `flagsChanged` 及滑鼠事件年齡偵測新活動；前景 App 變更以 `NSWorkspace.didActivateApplicationNotification` 即時補捉，並保留每 250 ms 的 bundle ID、PID 與可用程序啟動時間輪詢作為備援。身分改變或無法確認時暫停代理輸入。啟動及使用者明確交還時建立新基準，暫停後不會自動恢復。**切換 App 後自動重觀察／續做列為 known issue：**MacControl app 與 MCP server 只能回覆 caller 已送來的單次工具呼叫，沒有要求 Codex／Claude 等外部 agent loop 再送新呼叫的控制介面；目前交還流程還要求使用者先重啟所有 MCP clients。要恢復操作，caller 必須在使用者交還後自行建立新 observation，不能沿用舊截圖或 AX refs。真實鍵鼠／GUI 驗收、依 App 切換調整及此 caller 續接流程仍未完成。 |

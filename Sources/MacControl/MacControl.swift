@@ -12354,10 +12354,8 @@ private final class MacControlServer: MCPServer {
                               delivered: false)
         }
 
-        let pathWithRefs = verifiedPath.steps.map { step in
-            ["component": step.component,
-             "role": step.role,
-             "ref": refs.ref(for: step.node, role: step.role, owner: owner)]
+        let resultPath = try MenuPathToolResultMapping.path(from: verifiedPath) { step in
+            refs.ref(for: step.node, role: step.role, owner: owner)
         }
         guard let target = verifiedPath.steps.last,
               refs.snapshot(of: pid) == owner.snapshot,
@@ -12368,8 +12366,7 @@ private final class MacControlServer: MCPServer {
             throw menuPathAXReadFailure(MenuPathReadInterruption.timedOut,
                                         stage: "ref_issue", snapshot: owner.snapshot)
         }
-        let targetRef = (pathWithRefs.last?["ref"] as? String)
-            ?? refs.ref(for: target.node, role: target.role, owner: owner)
+        let targetRef = resultPath.targetRef
         guard !cancellation.isCancelled else {
             throw ToolFailure("The menu path read was cancelled before completion; no menu was opened or clicked.", .timeout,
                               delivered: false)
@@ -12471,34 +12468,20 @@ private final class MacControlServer: MCPServer {
             }
         }
 
-        let message: String
-        if pressTarget {
-            message = "AXPress returned success for the exact final AXMenuItem in snapshot \(owner.snapshot). The application effect is unverified; inspect the app before another action."
-        } else if !openSubmenus {
-            message = "Resolved the exact AX menu path in snapshot \(owner.snapshot). The target ref identifies this observed element; the app's menu structure may change later. No menu was opened or clicked."
-        } else if submenuPressAttempts.isEmpty {
-            message = "Resolved the exact AX menu path in snapshot \(owner.snapshot). Requested intermediate levels were already exposed, so no AXPress was sent. The final path item was not activated."
-        } else {
-            message = "Resolved the exact AX menu path after re-reading and re-resolving every intermediate AXPress. The final path item was not activated; AXPress acknowledgement is not application-level confirmation."
-        }
+        let summary = MenuPathToolResultMapping.summary(
+            for: resultPath,
+            snapshot: owner.snapshot,
+            openSubmenus: openSubmenus,
+            pressTarget: pressTarget,
+            submenuPressAttempts: submenuPressAttempts,
+            submenuPressAcknowledged: submenuPressAcknowledged,
+            targetPressEvidence: targetPressEvidence)
         return [
             "app": app.localizedName ?? appQuery,
             "bundle_id": app.bundleIdentifier ?? "",
             "pid": pid,
-            "snapshot": owner.snapshot,
-            "complete": true,
-            "path": pathWithRefs,
-            "target_ref": targetRef,
-            "target_role": target.role,
-            "open_submenus": openSubmenus,
-            "press_target": pressTarget,
-            "submenu_press_attempts": submenuPressAttempts,
-            "submenu_press_acknowledged": submenuPressAcknowledged,
-            "target_press_attempted": targetPressEvidence.attempted,
-            "target_press_acknowledged": targetPressEvidence.acknowledged,
-            "final_leaf_activated": false,
-            "message": message
-        ]
+            "snapshot": owner.snapshot
+        ].merging(summary) { _, mapped in mapped }
         } catch {
             if targetPressEvidence.attempted || !submenuPressAttempts.isEmpty {
                 throw menuPathMutationOutcomeUnknown(error, snapshot: owner.snapshot,
