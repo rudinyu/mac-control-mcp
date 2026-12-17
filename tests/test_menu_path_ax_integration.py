@@ -15,6 +15,7 @@ from uuid import uuid4
 
 
 RUN_ENVIRONMENT_VARIABLE = "MACCONTROL_RUN_MENU_PATH_AX_INTEGRATION"
+IDLE_ENVIRONMENT_VARIABLE = "MACCONTROL_MENU_PATH_AX_USER_IDLE"
 MUTATION_RUN_ENVIRONMENT_VARIABLE = "MACCONTROL_RUN_MENU_PATH_AX_MUTATION_INTEGRATION"
 MUTATION_IDLE_ENVIRONMENT_VARIABLE = "MACCONTROL_MENU_PATH_AX_MUTATION_USER_IDLE"
 PREFLIGHT_FAILURE = (
@@ -89,6 +90,9 @@ def _run_fixture(
     server_binary_path: Path | None = None,
     enable_menu_mutations: bool = False,
 ) -> tuple[int, str]:
+    if os.environ.get(IDLE_ENVIRONMENT_VARIABLE) != "1":
+        raise RuntimeError("normal menu fixture launch requires explicit local user-idle attestation")
+
     command = [str(binary_path)]
     if server_binary_path is not None:
         command.extend(["--mac-control-server", str(server_binary_path)])
@@ -146,7 +150,10 @@ def _is_known_safe_preflight_skip(output: str) -> bool:
 
 
 def _package_fixture_app(binary_path: Path) -> tuple[Path, Path]:
-    """Put the test executable in a unique LSUIElement app bundle for AppKit."""
+    """Put the test executable in a unique regular app bundle so AppKit exposes a menu bar."""
+
+    if os.environ.get(IDLE_ENVIRONMENT_VARIABLE) != "1":
+        raise RuntimeError("normal menu fixture packaging requires explicit local user-idle attestation")
 
     bundle_root = Path(tempfile.mkdtemp(prefix=".menu-path-fixture-", dir=binary_path.parent))
     try:
@@ -166,7 +173,6 @@ def _package_fixture_app(binary_path: Path) -> tuple[Path, Path]:
             "CFBundleShortVersionString": "1.0",
             "CFBundleVersion": "1",
             "LSMinimumSystemVersion": "14.0",
-            "LSUIElement": True,
             "NSHighResolutionCapable": True,
         }
         with (contents / "Info.plist").open("wb") as stream:
@@ -187,8 +193,16 @@ def main(argv: list[str] | None = None) -> int:
     arguments = sys.argv[1:] if argv is None else argv
     if os.environ.get(RUN_ENVIRONMENT_VARIABLE) != "1":
         print(
-            f"SKIP: set {RUN_ENVIRONMENT_VARIABLE}=1 to run the local read-only AX fixture; "
+            f"SKIP: set {RUN_ENVIRONMENT_VARIABLE}=1 to run the local menu-path AX fixture; "
             "the default CI path does not launch it."
+        )
+        return 0
+
+    if os.environ.get(IDLE_ENVIRONMENT_VARIABLE) != "1":
+        print(
+            "SKIP: a normal menu-bearing app may affect foreground behavior; explicit local user-idle attestation is required "
+            f"with {IDLE_ENVIRONMENT_VARIABLE}=1 before binary validation, packaging, or launch; "
+            "no fixture child or menu action was started."
         )
         return 0
 

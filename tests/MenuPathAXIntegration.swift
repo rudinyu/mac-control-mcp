@@ -196,18 +196,27 @@ private final class FixtureProcess {
                 }
             }
         } catch {
+            let restoredForeground = Self.restoreOriginalAppIfFixtureIsFrontmost(
+                fixturePID: launchedPID,
+                originalFrontmostPID: originalFrontmostPID
+            )
             if launchedProcess.isRunning {
                 launchedProcess.terminate()
                 launchedProcess.waitUntilExit()
             }
-            if mode == .mutation,
-               let originalFrontmostPID,
-               let originalApp = NSRunningApplication(processIdentifier: originalFrontmostPID),
-               !originalApp.isTerminated {
-                _ = originalApp.activate(options: [])
+            var cleanupDetails: [String] = []
+            if !restoredForeground {
+                cleanupDetails.append("Foreground restoration was unverified while the fixture was frontmost during startup cleanup.")
+            }
+            if launchedProcess.isRunning || fixturePIDIsAlive(launchedPID) {
+                cleanupDetails.append("The fixture child was not confirmed exited after startup failure.")
+            }
+            if fixtureFrontmostPID() == launchedPID {
+                cleanupDetails.append("The fixture remained frontmost after startup failure and cleanup.")
             }
             launchedOutput.fileHandleForReading.closeFile()
-            throw error
+            if cleanupDetails.isEmpty { throw error }
+            throw FixtureFailure("\(error) \(cleanupDetails.joined(separator: " "))")
         }
 
         self.process = launchedProcess
@@ -258,63 +267,77 @@ private final class FixtureProcess {
     }
 
     func stopAndVerify() throws {
-        if mode == .mutation {
-            let processIdentityMatches = process.processIdentifier == pid
-            let childWasRunning = processIdentityMatches && process.isRunning && fixturePIDIsAlive(pid)
-            if processIdentityMatches {
-                if childWasRunning { process.terminate() }
-                process.waitUntilExit()
-            }
-            let terminationStatus = processIdentityMatches && !process.isRunning
-                ? process.terminationStatus
-                : nil
-            output.fileHandleForReading.closeFile()
-
-            if let originalFrontmostPID,
-               let originalApp = NSRunningApplication(processIdentifier: originalFrontmostPID),
-               !originalApp.isTerminated {
-                _ = originalApp.activate(options: [])
-            }
-            let restoreDeadline = Date().addingTimeInterval(2)
-            while fixtureFrontmostPID() != originalFrontmostPID, Date() < restoreDeadline {
-                Thread.sleep(forTimeInterval: 0.05)
-            }
-
-            var cleanupFailures: [String] = []
-            if !processIdentityMatches {
-                cleanupFailures.append("The fixture Process no longer names the child PID it created.")
-            }
-            if !childWasRunning {
-                let status = terminationStatus.map(String.init) ?? "unavailable"
-                cleanupFailures.append("The mutation fixture child exited before the parent stopped it (termination status \(status)).")
-            }
-            if !processIdentityMatches || process.isRunning || fixturePIDIsAlive(pid) {
-                cleanupFailures.append("The fixture child PID was not confirmed exited after cleanup.")
-            }
-            if fixtureFrontmostPID() != originalFrontmostPID || fixtureFrontmostPID() == pid {
-                cleanupFailures.append("The original foreground app was not restored after the synthetic mutation fixture stopped.")
-            }
-            guard cleanupFailures.isEmpty else {
-                throw FixtureFailure(cleanupFailures.joined(separator: " "))
-            }
-            return
+        let processIdentityMatches = process.processIdentifier == pid
+        let childWasRunning = processIdentityMatches && process.isRunning && fixturePIDIsAlive(pid)
+        let restoredForeground = Self.restoreOriginalAppIfFixtureIsFrontmost(
+            fixturePID: pid,
+            originalFrontmostPID: originalFrontmostPID
+        )
+        if processIdentityMatches {
+            if process.isRunning { process.terminate() }
+            process.waitUntilExit()
         }
-
-        guard process.processIdentifier == pid else {
-            throw FixtureFailure("The fixture Process no longer names the child PID it created.")
-        }
-        guard process.isRunning, fixturePIDIsAlive(pid) else {
-            throw FixtureFailure("The fixture child exited before the parent stopped it.")
-        }
-        process.terminate()
-        process.waitUntilExit()
         output.fileHandleForReading.closeFile()
-        guard process.processIdentifier == pid, !process.isRunning, !fixturePIDIsAlive(pid) else {
-            throw FixtureFailure("The fixture child PID was not confirmed exited after termination.")
+
+        var cleanupFailures: [String] = []
+        if !processIdentityMatches {
+            cleanupFailures.append("The fixture Process no longer names the child PID it created.")
         }
-        if fixtureFrontmostPID() != originalFrontmostPID {
-            throw FixtureFailure("The foreground app changed during the read-only AX fixture test.")
+        if mode == .mutation, !childWasRunning {
+            let status = processIdentityMatches && !process.isRunning
+                ? String(process.terminationStatus)
+                : "unavailable"
+            cleanupFailures.append("The mutation fixture child exited before the parent stopped it (termination status \(status)).")
+        } else if mode != .mutation, !childWasRunning {
+            cleanupFailures.append("The fixture child exited before the parent stopped it.")
         }
+        if !processIdentityMatches || process.isRunning || fixturePIDIsAlive(pid) {
+            cleanupFailures.append("The fixture child PID was not confirmed exited after termination.")
+        }
+        if !restoredForeground {
+            cleanupFailures.append("Foreground restoration was unverified while the fixture was frontmost during cleanup.")
+        }
+        if fixtureFrontmostPID() == pid {
+            cleanupFailures.append("The fixture is still the frontmost app after cleanup.")
+        }
+        if mode != .mutation, fixtureFrontmostPID() != originalFrontmostPID {
+            cleanupFailures.append("The foreground app changed during the read-only AX fixture test.")
+        }
+        guard cleanupFailures.isEmpty else {
+            throw FixtureFailure(cleanupFailures.joined(separator: " "))
+        }
+    }
+
+    private static func restoreOriginalAppIfFixtureIsFrontmost(
+        fixturePID: pid_t,
+        originalFrontmostPID: pid_t?
+    ) -> Bool {
+        // A user may switch apps while a mutation fixture is running. Restore the
+        // captured app only while the fixture itself still owns the foreground.
+        let currentFrontmostPID = fixtureFrontmostPID()
+        if currentFrontmostPID == originalFrontmostPID { return true }
+        guard currentFrontmostPID == fixturePID,
+              let originalFrontmostPID,
+              originalFrontmostPID != fixturePID,
+              let originalApp = NSRunningApplication(processIdentifier: originalFrontmostPID),
+              !originalApp.isTerminated else {
+            return false
+        }
+
+        // Check again after resolving the captured app so a user switch observed
+        // during cleanup is respected rather than overwritten.
+        guard fixtureFrontmostPID() == fixturePID else {
+            return fixtureFrontmostPID() == originalFrontmostPID
+        }
+        _ = originalApp.activate(options: [])
+        let deadline = Date().addingTimeInterval(2)
+        while Date() < deadline {
+            let frontmostPID = fixtureFrontmostPID()
+            if frontmostPID == originalFrontmostPID { return true }
+            if frontmostPID != fixturePID { return false }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        return fixtureFrontmostPID() == originalFrontmostPID
     }
 
     private static func waitForReadiness(_ token: String, pid: pid_t, from pipe: Pipe) throws {
@@ -682,6 +705,7 @@ private func emitFixtureAction(_ action: String, token: String) {
 
 @main
 private struct MenuPathAXIntegration {
+    private static let fixtureIdleEnvironmentVariable = "MACCONTROL_MENU_PATH_AX_USER_IDLE"
     private static let mutationOptInEnvironmentVariable = "MACCONTROL_RUN_MENU_PATH_AX_MUTATION_INTEGRATION"
     private static let mutationIdleEnvironmentVariable = "MACCONTROL_MENU_PATH_AX_MUTATION_USER_IDLE"
 
@@ -693,6 +717,9 @@ private struct MenuPathAXIntegration {
         }
 
         do {
+            guard ProcessInfo.processInfo.environment[fixtureIdleEnvironmentVariable] == "1" else {
+                throw FixtureFailure("Normal menu fixture execution requires explicit local user-idle attestation.")
+            }
             var serverExecutableURL: URL?
             var includeMenuMutationCases = false
             var argumentIndex = 0
@@ -721,10 +748,11 @@ private struct MenuPathAXIntegration {
 
             if includeMenuMutationCases {
                 let environment = ProcessInfo.processInfo.environment
-                guard environment[mutationOptInEnvironmentVariable] == "1",
+                guard environment[fixtureIdleEnvironmentVariable] == "1",
+                      environment[mutationOptInEnvironmentVariable] == "1",
                       environment[mutationIdleEnvironmentVariable] == "1",
                       serverExecutableURL != nil else {
-                    throw FixtureFailure("Synthetic menu mutation cases require both explicit mutation opt-in variables and the local MCP server.")
+                    throw FixtureFailure("Synthetic menu mutation cases require explicit fixture and mutation idle attestations, mutation opt-in, and the local MCP server.")
                 }
             }
             try runReadOnlyIntegrationChecks(serverExecutableURL: serverExecutableURL,
@@ -923,8 +951,20 @@ private struct MenuPathAXIntegration {
             fputs("Unknown fixture mode.\n", stderr)
             exit(2)
         }
+        let environment = ProcessInfo.processInfo.environment
+        guard environment[fixtureIdleEnvironmentVariable] == "1" else {
+            fputs("Normal menu fixture child requires explicit local user-idle attestation.\n", stderr)
+            exit(2)
+        }
+        if mode == .mutation && (
+            environment[mutationOptInEnvironmentVariable] != "1" ||
+            environment[mutationIdleEnvironmentVariable] != "1"
+        ) {
+            fputs("Synthetic menu mutation child requires its separate explicit idle opt-in.\n", stderr)
+            exit(2)
+        }
         let application = NSApplication.shared
-        let activationPolicy: NSApplication.ActivationPolicy = mode == .mutation ? .regular : .accessory
+        let activationPolicy: NSApplication.ActivationPolicy = .regular
         guard application.activationPolicy() == activationPolicy ||
               application.setActivationPolicy(activationPolicy) else {
             fputs("Could not register the AppKit menu fixture.\n", stderr)
