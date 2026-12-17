@@ -32,7 +32,8 @@ struct WindowDiscoveryTests {
         precondition(!AXWindowDiscovery.searchLimitHasUnvisitedElements(hasQueuedElements: false, currentHasChildren: false))
 
         let ownedSheet = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
-            AXDialogInspectChildEvidence(processMatchesOwner: true, role: "AXSheet")
+            AXDialogInspectChildEvidence(processMatchesOwner: true, role: "AXSheet",
+                                         panelIdentifierReadAvailable: true)
         ], stable: true)
         precondition(ownedSheet == AXDialogInspectSummary(status: "found", surfaceKind: "sheet", ownerMatch: true),
                      "only a stable direct sheet with a verified same-process owner is reported")
@@ -40,17 +41,83 @@ struct WindowDiscoveryTests {
                      && ownedSheet.guidance == AXDialogInspectSummary.visualFallbackGuidance,
                      "a verified owner-bound sheet offers only the fixed background screenshot-bound visual fallback")
 
+        let openPanel = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
+            AXDialogInspectChildEvidence(processMatchesOwner: true, role: "AXSheet",
+                                         panelIdentifierBefore: "open-panel", panelIdentifierAfter: "open-panel",
+                                         panelIdentifierReadAvailable: true)
+        ], stable: true)
+        precondition(openPanel.panelKind == "open_panel" && openPanel.surfaceKind == "sheet"
+                     && openPanel.fallback == ownedSheet.fallback && openPanel.guidance == ownedSheet.guidance,
+                     "an exact stable open-panel identifier classifies the panel without changing fallback eligibility")
+
+        let unstableOpenPanelMembership = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
+            AXDialogInspectChildEvidence(processMatchesOwner: true, role: "AXSheet",
+                                         panelIdentifierBefore: "open-panel", panelIdentifierAfter: "open-panel",
+                                         panelIdentifierReadAvailable: true)
+        ], stable: false)
+        precondition(unstableOpenPanelMembership.status == "unavailable"
+                     && unstableOpenPanelMembership.panelKind == "unknown",
+                     "an exact identifier cannot classify a surface whose owner membership snapshot changed")
+
+        let savePanel = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
+            AXDialogInspectChildEvidence(processMatchesOwner: true, role: "AXWindow", subrole: "AXDialog",
+                                         panelIdentifierBefore: "save-panel", panelIdentifierAfter: "save-panel",
+                                         panelIdentifierReadAvailable: true)
+        ], stable: true)
+        precondition(savePanel.panelKind == "save_panel" && savePanel.surfaceKind == "dialog",
+                     "an exact stable save-panel identifier classifies a generic AXDialog surface")
+
+        let missingPanelIdentifier = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
+            AXDialogInspectChildEvidence(processMatchesOwner: true, role: "AXSheet",
+                                         panelIdentifierReadAvailable: true)
+        ], stable: true)
+        let unsupportedPanelIdentifier = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
+            AXDialogInspectChildEvidence(processMatchesOwner: true, role: "AXSheet",
+                                         panelIdentifierBefore: nil, panelIdentifierAfter: nil,
+                                         panelIdentifierReadAvailable: true)
+        ], stable: true)
+        let unrecognizedPanelIdentifier = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
+            AXDialogInspectChildEvidence(processMatchesOwner: true, role: "AXSheet",
+                                         panelIdentifierBefore: "localized-open-dialog",
+                                         panelIdentifierAfter: "localized-open-dialog",
+                                         panelIdentifierReadAvailable: true)
+        ], stable: true)
+        precondition(missingPanelIdentifier.panelKind == "generic"
+                     && unsupportedPanelIdentifier.panelKind == "generic"
+                     && unrecognizedPanelIdentifier.panelKind == "generic",
+                     "missing, unsupported, and unrecognized identifiers leave a verified panel generic")
+
+        let unstablePanelIdentifier = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
+            AXDialogInspectChildEvidence(processMatchesOwner: true, role: "AXSheet",
+                                         panelIdentifierBefore: "open-panel", panelIdentifierAfter: "save-panel",
+                                         panelIdentifierReadAvailable: false)
+        ], stable: true)
+        let unreadablePanelIdentifier = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
+            AXDialogInspectChildEvidence(processMatchesOwner: true, role: "AXSheet",
+                                         panelIdentifierReadAvailable: false)
+        ], stable: true)
+        let unstablePanelSurfaceIdentity = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
+            AXDialogInspectChildEvidence(processMatchesOwner: true, role: "AXSheet",
+                                         panelIdentifierReadAvailable: true, surfaceIdentityStable: false)
+        ], stable: true)
+        precondition(unstablePanelIdentifier.status == "unavailable" && unstablePanelIdentifier.panelKind == "unknown"
+                     && unreadablePanelIdentifier.status == "unavailable" && unreadablePanelIdentifier.panelKind == "unknown"
+                     && unstablePanelSurfaceIdentity.status == "unavailable" && unstablePanelSurfaceIdentity.panelKind == "unknown",
+                     "conflicting identifier, unreadable metadata, or unstable candidate identity cannot classify a panel")
+
         let genericDialog = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
-            AXDialogInspectChildEvidence(processMatchesOwner: true, role: "AXWindow", subrole: "AXDialog")
+            AXDialogInspectChildEvidence(processMatchesOwner: true, role: "AXWindow", subrole: "AXDialog",
+                                         panelIdentifierReadAvailable: true)
         ], stable: true)
         precondition(genericDialog == AXDialogInspectSummary(status: "found", surfaceKind: "dialog", ownerMatch: true),
                      "a direct same-process AXWindow with AXDialog subrole is reported generically")
         precondition(genericDialog.fallback == "computer_use_visual"
                      && genericDialog.guidance == AXDialogInspectSummary.visualFallbackGuidance,
-                     "a verified generic dialog receives the same fixed background visual handoff without Open/Save classification")
+                     "a generic panel kind keeps the same fixed background visual handoff")
         precondition(genericDialog.guidance?.contains("background:true") == true
-                     && genericDialog.guidance?.contains("not classified as Open or Save") == true,
-                     "generic dialog guidance uses background screenshots and leaves panel kind unclassified")
+                     && genericDialog.guidance?.contains("panel_kind comes from AXIdentifier") == true
+                     && genericDialog.guidance?.contains("does not establish native panel behavior") == true,
+                     "dialog guidance uses background screenshots and limits panel-kind claims to AXIdentifier")
 
         let unstableGenericDialog = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
             AXDialogInspectChildEvidence(processMatchesOwner: true, role: "AXWindow", subrole: "AXDialog")
@@ -121,13 +188,47 @@ struct WindowDiscoveryTests {
 
         let crossProcessOwnedSheet = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
             AXDialogInspectChildEvidence(processMatchesOwner: false, role: "AXSheet",
-                                         parentMatchesOwner: true, processStartStable: true)
+                                         parentMatchesOwner: true, processStartStable: true,
+                                         panelIdentifierReadAvailable: true,
+                                         parentMatchesOwnerAfterIdentifier: true,
+                                         processStartStableAfterIdentifier: true)
         ], stable: true)
         precondition(crossProcessOwnedSheet == AXDialogInspectSummary(status: "found", surfaceKind: "sheet", ownerMatch: true),
                      "a cross-process sheet is accepted only with exact parent and stable process-start evidence")
         precondition(crossProcessOwnedSheet.fallback == "computer_use_visual"
                      && crossProcessOwnedSheet.guidance == AXDialogInspectSummary.visualFallbackGuidance,
                      "a verified cross-process owner-bound sheet receives the fixed background handoff")
+
+        let changedParentAfterIdentifier = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
+            AXDialogInspectChildEvidence(processMatchesOwner: false, role: "AXSheet",
+                                         parentMatchesOwner: true, processStartStable: true,
+                                         panelIdentifierReadAvailable: true,
+                                         parentMatchesOwnerAfterIdentifier: false,
+                                         processStartStableAfterIdentifier: true)
+        ], stable: true)
+        let unreadableParentAfterIdentifier = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
+            AXDialogInspectChildEvidence(processMatchesOwner: false, role: "AXSheet",
+                                         parentMatchesOwner: true, processStartStable: true,
+                                         panelIdentifierReadAvailable: true,
+                                         parentMatchesOwnerAfterIdentifier: nil,
+                                         processStartStableAfterIdentifier: true)
+        ], stable: true)
+        let unstableProcessStartAfterIdentifier = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
+            AXDialogInspectChildEvidence(processMatchesOwner: false, role: "AXSheet",
+                                         parentMatchesOwner: true, processStartStable: true,
+                                         panelIdentifierReadAvailable: true,
+                                         parentMatchesOwnerAfterIdentifier: true,
+                                         processStartStableAfterIdentifier: false)
+        ], stable: true)
+        precondition(changedParentAfterIdentifier.status == "unknown"
+                     && changedParentAfterIdentifier.panelKind == "unknown"
+                     && changedParentAfterIdentifier.fallback == nil
+                     && unreadableParentAfterIdentifier.status == "unavailable"
+                     && unreadableParentAfterIdentifier.panelKind == "unknown"
+                     && unreadableParentAfterIdentifier.fallback == nil
+                     && unstableProcessStartAfterIdentifier.status == "unknown"
+                     && unstableProcessStartAfterIdentifier.panelKind == "unknown",
+                     "a second parent mismatch or unstable identity is unknown; an unreadable second parent fails closed")
 
         let missingParent = AXDialogInspectSummary.summarize(ownerVerified: true, children: [
             AXDialogInspectChildEvidence(processMatchesOwner: false, role: "AXSheet",

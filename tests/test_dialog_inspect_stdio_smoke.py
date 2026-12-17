@@ -50,14 +50,19 @@ def main():
         raise AssertionError("mac_dialog_inspect input schema is not exact")
     if any(input_schema["properties"][key].get("type") != "string" for key in ("app", "owner_window_ref")):
         raise AssertionError("mac_dialog_inspect app and owner ref must be strings")
-    if output_schema.get("required") != ["status", "surface_kind", "owner_match"]:
+    if output_schema.get("required") != ["status", "surface_kind", "panel_kind", "owner_match"]:
         raise AssertionError("mac_dialog_inspect output schema must require the fixed summary fields")
-    if set(output_schema.get("properties", {})) != {"status", "surface_kind", "owner_match", "fallback", "guidance"} or output_schema.get("additionalProperties") is not False:
+    if set(output_schema.get("properties", {})) != {"status", "surface_kind", "panel_kind", "owner_match", "fallback", "guidance"} or output_schema.get("additionalProperties") is not False:
         raise AssertionError("mac_dialog_inspect output schema is not bounded")
     if output_schema["properties"]["status"].get("enum") != ["found", "none", "unknown", "unavailable"]:
         raise AssertionError("mac_dialog_inspect status enum changed")
     if output_schema["properties"]["surface_kind"].get("enum") != ["sheet", "dialog", "none", "unknown"]:
         raise AssertionError("mac_dialog_inspect surface kind enum changed")
+    if output_schema["properties"]["panel_kind"].get("enum") != ["open_panel", "save_panel", "generic", "none", "unknown"]:
+        raise AssertionError("mac_dialog_inspect panel kind enum changed")
+    panel_description = output_schema["properties"]["panel_kind"].get("description", "")
+    if "Raw identifiers are never returned" not in panel_description or "Apple does not guarantee these values" not in panel_description:
+        raise AssertionError("mac_dialog_inspect panel kind must keep its bounded identifier contract")
     if output_schema["properties"]["owner_match"].get("type") != ["boolean", "null"]:
         raise AssertionError("mac_dialog_inspect owner_match must be tri-state")
     if "fallback" in output_schema["required"] or "guidance" in output_schema["required"]:
@@ -75,8 +80,8 @@ def main():
         "with the same app and background:true, using coordinates from that image when needed. "
         "Inspect every returned image before the next action and use only its fresh screenshot_id; "
         "never reuse an AX ref or screenshot ID. Do not read panel contents or perform file "
-        "operations. Generic AXDialog is not classified as Open or Save. Owner verification "
-        "proves association only, not panel kind or action effect."
+        "operations. panel_kind comes from AXIdentifier and does not establish native panel behavior, "
+        "selected item, or action effect."
     )
     if guidance != [expected_guidance]:
         raise AssertionError("mac_dialog_inspect visual guidance changed or is not bounded to its fixed text")
@@ -85,12 +90,10 @@ def main():
     description = tool.get("description", "").lower()
     if len(description) > 800:
         raise AssertionError("mac_dialog_inspect description exceeds the 800-character tool limit")
-    for contract in ("direct axchildren", "cross-process sheet only if", "axparent cfequal matches the owner",
-                     "stable around the read", "process-start identity", "do not read panel contents",
-                     "axwindow with axdialog subrole", "classify open vs save", "unprovable panels are unknown",
-                     "mac_computer_use", "action=screenshot", "background:true", "fresh screenshot_id",
-                     "stop without input if panel/target isn't visible", "at most one background visual action",
-                     "inspect each image", "never reuse ax refs",
+    for contract in ("direct axchildren", "cross-process sheets require", "axparent cfequal to that owner",
+                     "stable process-start identity", "never expose it or read panel contents",
+                     "same-process axwindow with axdialog subrole", "exact axidentifier values open-panel/save-panel map",
+                     "ambiguity is unknown", "found surfaces include screenshot guidance", "never reuse ax refs",
                      "perform file operations", "accessibility required", "does not activate the app"):
         if contract not in description:
             raise AssertionError(f"mac_dialog_inspect description is missing contract: {contract}")
