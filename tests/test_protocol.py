@@ -1333,18 +1333,38 @@ class MCPProtocolTests(unittest.TestCase):
         tool = listed["mac_dialog_inspect"]
         schema = tool["inputSchema"]
         self.assertEqual(schema["required"], ["app", "owner_window_ref"])
-        self.assertEqual(set(schema["properties"]), {"app", "owner_window_ref"})
+        self.assertEqual(set(schema["properties"]), {"app", "owner_window_ref", "include_filenames"})
+        self.assertEqual(schema["properties"]["include_filenames"]["type"], "boolean")
+        self.assertIn("Exact true opts into bounded selected AXFilename basename reads",
+                      schema["properties"]["include_filenames"]["description"])
         self.assertFalse(schema["additionalProperties"])
         output = tool["outputSchema"]
         self.assertFalse(output["additionalProperties"])
-        self.assertEqual(set(output["properties"]), {"status", "surface_kind", "panel_kind", "owner_match", "fallback", "guidance"})
-        self.assertEqual(output["required"], ["status", "surface_kind", "panel_kind", "owner_match"])
+        self.assertEqual(set(output["properties"]), {
+            "status", "surface_kind", "panel_kind", "owner_match", "fallback", "guidance",
+            "selected_filenames_status", "selected_filenames", "save_target_filename_status",
+            "save_target_filename",
+        })
+        self.assertEqual(output["required"], [
+            "status", "surface_kind", "panel_kind", "owner_match", "selected_filenames_status",
+            "selected_filenames", "save_target_filename_status", "save_target_filename",
+        ])
         self.assertEqual(output["properties"]["status"]["enum"], ["found", "none", "unknown", "unavailable"])
         self.assertEqual(output["properties"]["surface_kind"]["enum"], ["sheet", "dialog", "none", "unknown"])
         self.assertEqual(output["properties"]["panel_kind"]["enum"], ["open_panel", "save_panel", "generic", "none", "unknown"])
         self.assertIn("Raw identifiers are never returned", output["properties"]["panel_kind"]["description"])
         self.assertIn("Apple does not guarantee these values", output["properties"]["panel_kind"]["description"])
         self.assertEqual(output["properties"]["owner_match"]["type"], ["boolean", "null"])
+        self.assertEqual(output["properties"]["selected_filenames_status"]["enum"],
+                         ["not_requested", "found", "none", "unknown", "unavailable", "not_applicable"])
+        self.assertEqual(output["properties"]["selected_filenames"]["maxItems"], 16)
+        self.assertEqual(output["properties"]["selected_filenames"]["items"],
+                         {"type": "string", "maxLength": 255})
+        self.assertEqual(output["properties"]["save_target_filename_status"]["enum"],
+                         ["not_requested", "unsupported", "unavailable", "not_applicable"])
+        self.assertEqual(output["properties"]["save_target_filename"]["type"], ["string", "null"])
+        self.assertIn("arbitrary text is never read",
+                      output["properties"]["save_target_filename_status"]["description"])
         self.assertNotIn("fallback", output["required"])
         self.assertNotIn("guidance", output["required"])
         self.assertEqual(output["properties"]["fallback"]["enum"], ["computer_use_visual"])
@@ -1380,18 +1400,20 @@ class MCPProtocolTests(unittest.TestCase):
         description = tool["description"]
         self.assertLessEqual(len(description), 800)
         self.assertIn("direct AXChildren", description)
-        self.assertIn("same-process AXWindow with AXDialog subrole", description)
-        self.assertIn("Cross-process sheets require", description)
-        self.assertIn("AXParent CFEqual to that owner", description)
+        self.assertIn("same-process AXWindow/AXDialog", description)
+        self.assertIn("cross-process sheets require", description)
+        self.assertIn("AXParent CFEqual to the exact owner", description)
         self.assertIn("stable process-start identity", description)
-        self.assertIn("never expose it or read panel contents", description)
-        self.assertIn("Exact AXIdentifier values open-panel/save-panel map", description)
-        self.assertIn("ambiguity is unknown", description)
-        self.assertIn("Found surfaces include screenshot guidance", description)
-        self.assertIn("Never reuse AX refs or screenshot IDs", description)
-        self.assertIn("perform file operations", description)
+        self.assertIn("No raw paths/IDs, panel contents", description)
+        self.assertIn("Exact AXIdentifier open-panel/save-panel values classify", description)
+        self.assertIn("Apple does not guarantee them", description)
+        self.assertIn("ambiguity=unknown, failed/changed=unavailable", description)
+        self.assertIn("Exact include_filenames:true enables bounded AXSelectedChildren and selected-node AXFilename reads only on one stable open_panel; basenames only", description)
+        self.assertIn("Save target unsupported", description)
+        self.assertIn("never read generic AXValue or arbitrary text", description)
+        self.assertIn("file operations", description)
+        self.assertIn("activation, AX action", description)
         self.assertIn("Accessibility required", description)
-        self.assertIn("does not activate the app", description)
         self.assertNotIn("mac_key", description)
         self.assertIn("AXParent", tool["description"])
         self.assertIn("process-start identity", tool["description"])
@@ -1402,6 +1424,10 @@ class MCPProtocolTests(unittest.TestCase):
             ({"app": "TextEdit"}, "owner_window_ref must be"),
             ({"app": "TextEdit", "owner_window_ref": "not-a-ref"}, "is not a ref"),
             ({"app": "TextEdit", "owner_window_ref": "zzzzzz.1", "title": "private"}, "does not take title"),
+            ({"app": "TextEdit", "owner_window_ref": "zzzzzz.1", "include_filenames": 1},
+             "include_filenames must be an exact boolean"),
+            ({"app": "TextEdit", "owner_window_ref": "zzzzzz.1", "include_filenames": "true"},
+             "include_filenames must be an exact boolean"),
         ]:
             with self.subTest(arguments=arguments):
                 response = self.request("tools/call", {"name": "mac_dialog_inspect", "arguments": arguments})

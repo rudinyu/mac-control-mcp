@@ -1397,12 +1397,13 @@ private final class MacControlServer: MCPServer {
             ],
             [
                 "name": "mac_dialog_inspect",
-                "description": "Read direct AXChildren of an AXWindow ref. A same-process AXWindow with AXDialog subrole or owner-verified AXSheet reports surface_kind and panel_kind. Exact AXIdentifier values open-panel/save-panel map to open_panel/save_panel; missing, unsupported, or unrecognized values are generic. These observed values are not guaranteed by Apple. Read/recheck only the candidate identifier; never expose it or read panel contents. Cross-process sheets require AXParent CFEqual to that owner and stable process-start identity. Recheck owner, children, role/subrole, and identity; ambiguity is unknown, failed/changed reads unavailable. Found surfaces include screenshot guidance. Never reuse AX refs or screenshot IDs or perform file operations. Read-only; does not activate the app. Accessibility required.",
+                "description": "Read a window's direct AXChildren. Reports one same-process AXWindow/AXDialog or owner-bound AXSheet; cross-process sheets require AXParent CFEqual to the exact owner and stable process-start identity. Exact AXIdentifier open-panel/save-panel values classify, but Apple does not guarantee them. Rechecks owner, child list, role/subrole, identifier and identity; ambiguity=unknown, failed/changed=unavailable. Exact include_filenames:true enables bounded AXSelectedChildren and selected-node AXFilename reads only on one stable open_panel; basenames only. Save target unsupported without a stable public ID; never read generic AXValue or arbitrary text. No raw paths/IDs, panel contents, file operations, activation, AX action or reused refs/screenshots. Read-only; Accessibility required.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
                         "app": appProperty("Required. Must be the running app that owns owner_window_ref; the app is not activated."),
-                        "owner_window_ref": ["type": "string", "description": "Required current AXWindow ref from mac_window list or mac_ui_tree for this exact app."]
+                        "owner_window_ref": ["type": "string", "description": "Required current AXWindow ref from mac_window list or mac_ui_tree for this exact app."],
+                        "include_filenames": ["type": "boolean", "description": "Exact true opts into bounded selected AXFilename basename reads on a stable open panel; omitted or false reads no filenames. Save target text remains unsupported unless a stable public identifier exists."]
                     ],
                     "required": ["app", "owner_window_ref"],
                     "additionalProperties": false
@@ -1416,8 +1417,16 @@ private final class MacControlServer: MCPServer {
                     "fallback": ["type": "string", "enum": [AXDialogInspectSummary.visualFallbackKind],
                                  "description": "Present only for status=found and surface_kind=sheet or dialog, with a verified owner-bound direct sheet or same-process AXDialog."],
                     "guidance": ["type": "string", "enum": [AXDialogInspectSummary.visualFallbackGuidance],
-                                 "description": "Fixed background screenshot-bound handoff; present only for a found owner-bound sheet or same-process dialog. Contains no panel content, path, or ref."]
-                ], required: ["status", "surface_kind", "panel_kind", "owner_match"]),
+                                 "description": "Fixed background screenshot-bound handoff; present only for a found owner-bound sheet or same-process dialog. Contains no panel content, path, or ref."],
+                    "selected_filenames_status": ["type": "string", "enum": ["not_requested", "found", "none", "unknown", "unavailable", "not_applicable"],
+                                                  "description": "Status of bounded AXSelectedChildren plus selected-node AXFilename inspection. Found values are basenames from a stable open panel; not_requested means the opt-in was omitted or false."],
+                    "selected_filenames": ["type": "array", "maxItems": AXDialogFilenameInspection.selectedFilenameLimit,
+                                           "items": ["type": "string", "maxLength": AXDialogFilenameInspection.basenameUTF8Limit]],
+                    "save_target_filename_status": ["type": "string", "enum": ["not_requested", "unsupported", "unavailable", "not_applicable"],
+                                                    "description": "Save-panel target filename is unsupported unless a stable public AX identifier can identify its exact filename control; arbitrary text is never read."],
+                    "save_target_filename": optionalString
+                ], required: ["status", "surface_kind", "panel_kind", "owner_match", "selected_filenames_status",
+                             "selected_filenames", "save_target_filename_status", "save_target_filename"]),
                 "annotations": readsOnly
             ],
             [
@@ -12780,6 +12789,85 @@ private final class MacControlServer: MCPServer {
         return children
     }
 
+    private func dialogInspectFilenameElements(_ element: AXUIElement, attribute: CFString, limit: Int,
+                                               deadline: Date)
+        -> AXDialogFilenameRead<[AXUIElement]> {
+        let remaining = deadline.timeIntervalSinceNow
+        guard remaining > 0 else { return .unavailable }
+        AXUIElementSetMessagingTimeout(element, Float(min(0.25, remaining)))
+        var count: CFIndex = 0
+        let countError = AXUIElementGetAttributeValueCount(element, attribute, &count)
+        guard deadline.timeIntervalSinceNow > 0 else { return .unavailable }
+        switch countError {
+        case .success: break
+        case .noValue: return .absent
+        case .attributeUnsupported: return .unsupported
+        default: return .unavailable
+        }
+        guard count >= 0 else { return .unavailable }
+        guard count <= limit else { return .limitExceeded }
+        guard count > 0 else { return .value([]) }
+
+        let copyRemaining = deadline.timeIntervalSinceNow
+        guard copyRemaining > 0 else { return .unavailable }
+        AXUIElementSetMessagingTimeout(element, Float(min(0.25, copyRemaining)))
+        var rawValues: CFArray?
+        let copyError = AXUIElementCopyAttributeValues(element, attribute, 0, count, &rawValues)
+        guard deadline.timeIntervalSinceNow > 0 else { return .unavailable }
+        guard copyError == .success,
+              let rawValues, CFGetTypeID(rawValues) == CFArrayGetTypeID(),
+              let values = rawValues as? [AXUIElement], values.count == Int(count) else {
+            return .unavailable
+        }
+        return .value(values)
+    }
+
+    private func dialogInspectFilename(_ element: AXUIElement, deadline: Date) -> AXDialogFilenameRead<String> {
+        let remaining = deadline.timeIntervalSinceNow
+        guard remaining > 0 else { return .unavailable }
+        AXUIElementSetMessagingTimeout(element, Float(min(0.25, remaining)))
+        var rawFilename: CFTypeRef?
+        let error = AXUIElementCopyAttributeValue(element, kAXFilenameAttribute as CFString, &rawFilename)
+        guard deadline.timeIntervalSinceNow > 0 else { return .unavailable }
+        switch error {
+        case .success:
+            guard let filename = rawFilename as? String else { return .unavailable }
+            return .value(filename)
+        case .noValue, .attributeUnsupported:
+            return .unsupported
+        default:
+            return .unavailable
+        }
+    }
+
+    private func dialogInspectFilenameReader(expectedPID: pid_t, deadline: Date)
+        -> AXDialogFilenameReader<AXUIElement> {
+        AXDialogFilenameReader(
+            children: { [self] element in
+                dialogInspectFilenameElements(element, attribute: kAXChildrenAttribute as CFString,
+                                              limit: AXDialogFilenameInspection.directChildLimit,
+                                              deadline: deadline)
+            },
+            selectedChildren: { [self] element in
+                dialogInspectFilenameElements(element, attribute: kAXSelectedChildrenAttribute as CFString,
+                                              limit: AXDialogFilenameInspection.selectedFilenameLimit,
+                                              deadline: deadline)
+            },
+            filename: { [self] element in dialogInspectFilename(element, deadline: deadline) },
+            belongsToSurfaceProcess: { element in
+                let remaining = deadline.timeIntervalSinceNow
+                guard remaining > 0 else { return nil }
+                AXUIElementSetMessagingTimeout(element, Float(min(0.25, remaining)))
+                var pid: pid_t = 0
+                guard AXUIElementGetPid(element, &pid) == .success, deadline.timeIntervalSinceNow > 0 else {
+                    return nil
+                }
+                return pid == expectedPID
+            },
+            equals: { CFEqual($0, $1) }
+        )
+    }
+
     private func dialogInspectSubrole(_ element: AXUIElement, deadline: Date) -> (available: Bool, value: String?) {
         let remaining = deadline.timeIntervalSinceNow
         guard remaining > 0 else { return (false, nil) }
@@ -12834,6 +12922,20 @@ private final class MacControlServer: MCPServer {
     }
 
     private func dialogInspect(_ args: [String: Any]) throws -> [String: Any] {
+        guard let includeFilenames = AXDialogFilenameInspection.exactBoolean(args["include_filenames"]) else {
+            throw ToolFailure("include_filenames must be an exact boolean; pass true only to inspect selected AX filenames.")
+        }
+        var result = try dialogInspectCore(args, includeFilenames: includeFilenames)
+        if includeFilenames, result["selected_filenames_status"] as? String == "not_requested" {
+            result["selected_filenames_status"] = "unavailable"
+            result["selected_filenames"] = []
+            result["save_target_filename_status"] = "unavailable"
+            result["save_target_filename"] = NSNull()
+        }
+        return result
+    }
+
+    private func dialogInspectCore(_ args: [String: Any], includeFilenames: Bool) throws -> [String: Any] {
         guard let appName = args["app"] as? String,
               !appName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw ToolFailure("app is required and must identify the running app that owns owner_window_ref.")
@@ -13036,6 +13138,123 @@ private final class MacControlServer: MCPServer {
                     && dialogInspectSameProcessStart(originalStart, startAfterParentRead)
             }
         }
+
+        var filenameInspection = includeFilenames
+            ? AXDialogFilenameInspectionResult.unavailable
+            : AXDialogFilenameInspectionResult.notRequested
+        var saveTargetFilenameStatus = includeFilenames ? "unavailable" : "not_requested"
+        let candidateSummary = AXDialogInspectSummary.summarize(ownerVerified: true, children: evidence, stable: true)
+        if includeFilenames, candidateSummary.status == "found", let candidateIndex {
+            switch candidateSummary.panelKind {
+            case "open_panel":
+                let candidate = firstChildren[candidateIndex]
+                guard let candidateProcessID = evidence[candidateIndex].processID else {
+                    return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
+                }
+                guard refs.confirmCurrentRun(owner) else {
+                    return Self.dialogInspectResult(AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil))
+                }
+                guard let preFilenameChildren = dialogInspectChildren(owner.element, deadline: deadline) else {
+                    return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
+                }
+                guard preFilenameChildren.count == firstChildren.count,
+                      zip(preFilenameChildren, firstChildren).allSatisfy({ CFEqual($0, $1) }) else {
+                    return Self.dialogInspectResult(AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil))
+                }
+                let ownerRemaining = deadline.timeIntervalSinceNow
+                guard ownerRemaining > 0 else {
+                    return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
+                }
+                AXUIElementSetMessagingTimeout(owner.element, Float(min(0.25, ownerRemaining)))
+                var preFilenameOwnerRole: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(owner.element, kAXRoleAttribute as CFString,
+                                                    &preFilenameOwnerRole) == .success,
+                      let preFilenameOwnerRole = preFilenameOwnerRole as? String,
+                      deadline.timeIntervalSinceNow > 0 else {
+                    return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
+                }
+                var preFilenameOwnerPID: pid_t = 0
+                guard AXUIElementGetPid(owner.element, &preFilenameOwnerPID) == .success,
+                      deadline.timeIntervalSinceNow > 0 else {
+                    return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
+                }
+                guard preFilenameOwnerRole == kAXWindowRole, preFilenameOwnerPID == owner.pid,
+                      refs.confirmCurrentRun(owner) else {
+                    return Self.dialogInspectResult(AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil))
+                }
+                filenameInspection = AXDialogFilenameInspection.inspectStable(
+                    requested: true, ownerVerified: candidateSummary.ownerMatch == true,
+                    surfaceStable: evidence[candidateIndex].surfaceIdentityStable
+                        && evidence[candidateIndex].panelIdentifierReadAvailable,
+                    panelKind: candidateSummary.panelKind, surface: candidate,
+                    reader: dialogInspectFilenameReader(expectedPID: pid_t(candidateProcessID), deadline: deadline))
+                saveTargetFilenameStatus = "not_applicable"
+
+                // Recheck the exact surface classification and identity after reading selected rows.
+                let repeatedIdentifier = dialogInspectPanelIdentifier(candidate, deadline: deadline)
+                guard repeatedIdentifier.available else {
+                    return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
+                }
+                guard repeatedIdentifier.value == evidence[candidateIndex].panelIdentifierAfter else {
+                    return Self.dialogInspectResult(AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil))
+                }
+                let remaining = deadline.timeIntervalSinceNow
+                guard remaining > 0 else {
+                    return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
+                }
+                AXUIElementSetMessagingTimeout(candidate, Float(min(0.25, remaining)))
+                var repeatedPID: pid_t = 0
+                guard AXUIElementGetPid(candidate, &repeatedPID) == .success,
+                      deadline.timeIntervalSinceNow > 0 else {
+                    return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
+                }
+                AXUIElementSetMessagingTimeout(candidate, Float(min(0.25, deadline.timeIntervalSinceNow)))
+                var repeatedRole: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(candidate, kAXRoleAttribute as CFString, &repeatedRole) == .success,
+                      let repeatedRole = repeatedRole as? String, deadline.timeIntervalSinceNow > 0 else {
+                    return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
+                }
+                guard repeatedPID == pid_t(candidateProcessID), repeatedRole == evidence[candidateIndex].role else {
+                    return Self.dialogInspectResult(AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil))
+                }
+                if evidence[candidateIndex].role == "AXSheet",
+                   evidence[candidateIndex].processMatchesOwner == false {
+                    guard let originalStart = crossProcessSheetStarts.first(where: { $0.pid == repeatedPID })?.start,
+                          deadline.timeIntervalSinceNow > 0,
+                          let startBeforeParentRead = processStartTime(repeatedPID),
+                          deadline.timeIntervalSinceNow > 0 else {
+                        return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
+                    }
+                    guard dialogInspectSameProcessStart(originalStart, startBeforeParentRead) else {
+                        return Self.dialogInspectResult(AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil))
+                    }
+                    AXUIElementSetMessagingTimeout(candidate, Float(min(0.25, deadline.timeIntervalSinceNow)))
+                    var repeatedParent: CFTypeRef?
+                    guard AXUIElementCopyAttributeValue(candidate, kAXParentAttribute as CFString, &repeatedParent) == .success,
+                          let repeatedParent, CFGetTypeID(repeatedParent) == AXUIElementGetTypeID(),
+                          deadline.timeIntervalSinceNow > 0 else {
+                        return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
+                    }
+                    guard CFEqual(repeatedParent as! AXUIElement, owner.element) else {
+                        return Self.dialogInspectResult(AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil))
+                    }
+                    guard let startAfterParentRead = processStartTime(repeatedPID),
+                          deadline.timeIntervalSinceNow > 0 else {
+                        return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
+                    }
+                    guard dialogInspectSameProcessStart(originalStart, startAfterParentRead) else {
+                        return Self.dialogInspectResult(AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil))
+                    }
+                }
+            case "save_panel":
+                // AXValue on a generic text field is not a sound filename source without a verified public identifier.
+                filenameInspection = AXDialogFilenameInspectionResult(status: "not_applicable", filenames: [])
+                saveTargetFilenameStatus = "unsupported"
+            default:
+                filenameInspection = .unavailable
+                saveTargetFilenameStatus = "unavailable"
+            }
+        }
         guard let finalChildren = dialogInspectChildren(owner.element, deadline: deadline) else {
             return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
         }
@@ -13082,13 +13301,24 @@ private final class MacControlServer: MCPServer {
             && zip(firstChildren, finalChildren).allSatisfy { CFEqual($0, $1) }
             && childRolesStable
         let summary = AXDialogInspectSummary.summarize(ownerVerified: true, children: evidence, stable: stable)
-        return Self.dialogInspectResult(summary)
+        if includeFilenames, !stable {
+            filenameInspection = .unavailable
+            saveTargetFilenameStatus = "unavailable"
+        }
+        return Self.dialogInspectResult(summary, filenameInspection: filenameInspection,
+                                        saveTargetFilenameStatus: saveTargetFilenameStatus)
     }
 
-    private static func dialogInspectResult(_ summary: AXDialogInspectSummary) -> [String: Any] {
+    private static func dialogInspectResult(_ summary: AXDialogInspectSummary,
+                                            filenameInspection: AXDialogFilenameInspectionResult = .notRequested,
+                                            saveTargetFilenameStatus: String = "not_requested") -> [String: Any] {
         var result: [String: Any] = ["status": summary.status, "surface_kind": summary.surfaceKind,
                                      "panel_kind": summary.panelKind,
-                                     "owner_match": summary.ownerMatch.map { $0 as Any } ?? NSNull()]
+                                     "owner_match": summary.ownerMatch.map { $0 as Any } ?? NSNull(),
+                                     "selected_filenames_status": filenameInspection.status,
+                                     "selected_filenames": filenameInspection.filenames,
+                                     "save_target_filename_status": saveTargetFilenameStatus,
+                                     "save_target_filename": NSNull()]
         if let fallback = summary.fallback, let guidance = summary.guidance {
             result["fallback"] = fallback
             result["guidance"] = guidance

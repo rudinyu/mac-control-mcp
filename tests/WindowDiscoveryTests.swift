@@ -1,5 +1,71 @@
 import Foundation
 
+private struct DialogFilenameEvidenceNode {
+    var children: [Int] = []
+    var selectedChildren: [Int] = []
+    var filename: String?
+    var processID: Int32 = 42
+    var childrenRead: AXDialogFilenameRead<[Int]>?
+    var selectedChildrenRead: AXDialogFilenameRead<[Int]>?
+    var filenameRead: AXDialogFilenameRead<String>?
+}
+
+private final class DialogFilenameEvidenceFixture {
+    var nodes: [Int: DialogFilenameEvidenceNode]
+    let expectedProcessID: Int32
+    private(set) var childrenReads = 0
+    private(set) var selectedChildrenReads = 0
+    private(set) var filenameReads = 0
+    private(set) var processChecks = 0
+    let fileOperations = 0
+    let actionDispatches = 0
+    var afterFirstFilenameRead: (() -> Void)?
+
+    init(nodes: [Int: DialogFilenameEvidenceNode], expectedProcessID: Int32 = 42) {
+        self.nodes = nodes
+        self.expectedProcessID = expectedProcessID
+    }
+
+    var reader: AXDialogFilenameReader<Int> {
+        AXDialogFilenameReader(
+            children: { [unowned self] id in
+                childrenReads += 1
+                guard let node = nodes[id] else { return .unavailable }
+                return node.childrenRead ?? .value(node.children)
+            },
+            selectedChildren: { [unowned self] id in
+                selectedChildrenReads += 1
+                guard let node = nodes[id] else { return .unavailable }
+                return node.selectedChildrenRead ?? (node.selectedChildren.isEmpty ? .absent : .value(node.selectedChildren))
+            },
+            filename: { [unowned self] id in
+                filenameReads += 1
+                let read: AXDialogFilenameRead<String>
+                guard let node = nodes[id] else { return .unavailable }
+                if let filenameRead = node.filenameRead {
+                    read = filenameRead
+                } else if let filename = node.filename {
+                    read = .value(filename)
+                } else {
+                    read = .absent
+                }
+                if filenameReads == 1 {
+                    let callback = afterFirstFilenameRead
+                    afterFirstFilenameRead = nil
+                    callback?()
+                }
+                return read
+            },
+            belongsToSurfaceProcess: { [unowned self] id in
+                processChecks += 1
+                guard let node = nodes[id] else { return nil }
+                return node.processID == expectedProcessID
+            },
+            equals: ==
+        )
+    }
+}
+
 @main
 struct WindowDiscoveryTests {
     static func main() {
@@ -293,6 +359,306 @@ struct WindowDiscoveryTests {
                      "an unverified owner cannot establish a result")
         precondition(wrongOwner.fallback == nil && wrongOwner.guidance == nil,
                      "an unverified owner must not offer a visual fallback")
+
+        precondition(AXDialogFilenameInspection.exactBoolean(nil) == false
+                     && AXDialogFilenameInspection.exactBoolean(NSNumber(value: true)) == true
+                     && AXDialogFilenameInspection.exactBoolean(NSNumber(value: false)) == false
+                     && AXDialogFilenameInspection.exactBoolean(NSNumber(value: 1)) == nil
+                     && AXDialogFilenameInspection.exactBoolean("true") == nil,
+                     "only an exact JSON boolean may opt in to filename inspection")
+
+        let privatePath = "/private/tmp/MACCONTROL_FULL_PATH_SENTINEL/selected-document.txt"
+        let defaultFilenameFixture = DialogFilenameEvidenceFixture(nodes: [
+            0: DialogFilenameEvidenceNode(children: [1], selectedChildren: [1]),
+            1: DialogFilenameEvidenceNode(filename: privatePath)
+        ])
+        let defaultFilenameResult = AXDialogFilenameInspection.inspectStable(
+            requested: false, ownerVerified: true, surfaceStable: true, panelKind: "open_panel",
+            surface: 0, reader: defaultFilenameFixture.reader)
+        precondition(defaultFilenameResult == .notRequested
+                     && defaultFilenameFixture.childrenReads == 0
+                     && defaultFilenameFixture.selectedChildrenReads == 0
+                     && defaultFilenameFixture.filenameReads == 0,
+                     "default filename inspection performs no filename-related AX reads")
+
+        let openFilenameFixture = DialogFilenameEvidenceFixture(nodes: [
+            0: DialogFilenameEvidenceNode(children: [1, 2], selectedChildren: [1]),
+            1: DialogFilenameEvidenceNode(filename: privatePath),
+            2: DialogFilenameEvidenceNode(filename: "/private/tmp/NOT_SELECTED_SENTINEL.txt")
+        ])
+        let openFilenameResult = AXDialogFilenameInspection.inspectStable(
+            requested: true, ownerVerified: true, surfaceStable: true, panelKind: "open_panel",
+            surface: 0, reader: openFilenameFixture.reader)
+        precondition(openFilenameResult == AXDialogFilenameInspectionResult(status: "found",
+                                                                             filenames: ["selected-document.txt"]),
+                     "only exact AXSelectedChildren nodes contribute sanitized AXFilename basenames")
+        let serializedFilenameResult = String(data: try! JSONSerialization.data(
+            withJSONObject: ["filenames": openFilenameResult.filenames], options: [.sortedKeys]), encoding: .utf8)!
+        precondition(!serializedFilenameResult.contains("MACCONTROL_FULL_PATH_SENTINEL")
+                     && !serializedFilenameResult.contains(privatePath)
+                     && !serializedFilenameResult.contains("NOT_SELECTED_SENTINEL")
+                     && openFilenameFixture.filenameReads == 2,
+                     "stable inspection reads selected AXFilename twice but returns only basename without sentinels")
+        precondition(openFilenameFixture.fileOperations == 0 && openFilenameFixture.actionDispatches == 0,
+                     "filename inspection performs no file operation or action dispatch")
+
+        let noneFilenameFixture = DialogFilenameEvidenceFixture(nodes: [
+            0: DialogFilenameEvidenceNode(children: [1]),
+            1: DialogFilenameEvidenceNode()
+        ])
+        let noneFilenameResult = AXDialogFilenameInspection.inspectStable(
+            requested: true, ownerVerified: true, surfaceStable: true, panelKind: "open_panel",
+            surface: 0, reader: noneFilenameFixture.reader)
+        precondition(noneFilenameResult.status == "none"
+                     && noneFilenameFixture.childrenReads == 4
+                     && noneFilenameFixture.selectedChildrenReads == 4
+                     && noneFilenameFixture.filenameReads == 0,
+                     "a stable empty selection is confirmed with a second bounded tree pass and no filename reads")
+
+        let unsupportedSelectionPath = "/private/tmp/UNSUPPORTED_PARENT_SENTINEL/selected.txt"
+        let unsupportedParentsFixture = DialogFilenameEvidenceFixture(nodes: [
+            0: DialogFilenameEvidenceNode(children: [1], selectedChildrenRead: .unsupported),
+            1: DialogFilenameEvidenceNode(children: [2], selectedChildrenRead: .unsupported),
+            2: DialogFilenameEvidenceNode(children: [3], selectedChildren: [3]),
+            3: DialogFilenameEvidenceNode(filename: unsupportedSelectionPath,
+                                          selectedChildrenRead: .unsupported)
+        ])
+        let unsupportedParentsResult = AXDialogFilenameInspection.inspectStable(
+            requested: true, ownerVerified: true, surfaceStable: true, panelKind: "open_panel",
+            surface: 0, reader: unsupportedParentsFixture.reader)
+        precondition(unsupportedParentsResult == AXDialogFilenameInspectionResult(status: "found",
+                                                                                  filenames: ["selected.txt"])
+                     && unsupportedParentsFixture.filenameReads == 2,
+                     "unsupported selection attributes on parent nodes do not block a selected descendant")
+
+        let unsupportedChildLeafFixture = DialogFilenameEvidenceFixture(nodes: [
+            0: DialogFilenameEvidenceNode(children: [1, 2], selectedChildrenRead: .absent),
+            1: DialogFilenameEvidenceNode(childrenRead: .unsupported,
+                                          selectedChildrenRead: .unsupported),
+            2: DialogFilenameEvidenceNode(children: [3], selectedChildren: [3]),
+            3: DialogFilenameEvidenceNode(filename: "/private/tmp/UNSUPPORTED_CHILD_SENTINEL/row.txt",
+                                          childrenRead: .unsupported,
+                                          selectedChildrenRead: .unsupported)
+        ])
+        let unsupportedChildLeafResult = AXDialogFilenameInspection.inspectStable(
+            requested: true, ownerVerified: true, surfaceStable: true, panelKind: "open_panel",
+            surface: 0, reader: unsupportedChildLeafFixture.reader)
+        precondition(unsupportedChildLeafResult == AXDialogFilenameInspectionResult(status: "found",
+                                                                                     filenames: ["row.txt"])
+                     && unsupportedChildLeafFixture.filenameReads == 2,
+                     "an unsupported leaf AXChildren attribute does not block a selected sibling container")
+
+        let allUnsupportedSelectionFixture = DialogFilenameEvidenceFixture(nodes: [
+            0: DialogFilenameEvidenceNode(children: [1], selectedChildrenRead: .unsupported),
+            1: DialogFilenameEvidenceNode(selectedChildrenRead: .unsupported)
+        ])
+        let allUnsupportedSelectionResult = AXDialogFilenameInspection.inspectStable(
+            requested: true, ownerVerified: true, surfaceStable: true, panelKind: "open_panel",
+            surface: 0, reader: allUnsupportedSelectionFixture.reader)
+        precondition(allUnsupportedSelectionResult.status == "unavailable"
+                     && allUnsupportedSelectionResult.filenames.isEmpty
+                     && allUnsupportedSelectionFixture.filenameReads == 0,
+                     "a traversal with no readable selection evidence is unavailable rather than none")
+
+        let changingUnsupportedSelectionFixture = DialogFilenameEvidenceFixture(nodes: [
+            0: DialogFilenameEvidenceNode(children: [1], selectedChildrenRead: .unsupported),
+            1: DialogFilenameEvidenceNode(children: [2], selectedChildren: [2]),
+            2: DialogFilenameEvidenceNode(filename: "/private/tmp/selected.txt",
+                                          selectedChildrenRead: .unsupported)
+        ])
+        changingUnsupportedSelectionFixture.afterFirstFilenameRead = {
+            changingUnsupportedSelectionFixture.nodes[0]?.selectedChildrenRead = .absent
+        }
+        let changingUnsupportedSelectionResult = AXDialogFilenameInspection.inspectStable(
+            requested: true, ownerVerified: true, surfaceStable: true, panelKind: "open_panel",
+            surface: 0, reader: changingUnsupportedSelectionFixture.reader)
+        precondition(changingUnsupportedSelectionResult.status == "unknown"
+                     && changingUnsupportedSelectionResult.filenames.isEmpty
+                     && changingUnsupportedSelectionFixture.filenameReads == 2,
+                     "a change from unsupported to absent selection evidence fails the two-pass comparison")
+
+        let changingChildrenOutcomeFixture = DialogFilenameEvidenceFixture(nodes: [
+            0: DialogFilenameEvidenceNode(children: [1], selectedChildren: [1]),
+            1: DialogFilenameEvidenceNode(filename: "/private/tmp/children-change.txt",
+                                          childrenRead: .unsupported,
+                                          selectedChildrenRead: .unsupported)
+        ])
+        changingChildrenOutcomeFixture.afterFirstFilenameRead = {
+            changingChildrenOutcomeFixture.nodes[1]?.childrenRead = .absent
+        }
+        let changingChildrenOutcomeResult = AXDialogFilenameInspection.inspectStable(
+            requested: true, ownerVerified: true, surfaceStable: true, panelKind: "open_panel",
+            surface: 0, reader: changingChildrenOutcomeFixture.reader)
+        precondition(changingChildrenOutcomeResult.status == "unknown"
+                     && changingChildrenOutcomeResult.filenames.isEmpty
+                     && changingChildrenOutcomeFixture.filenameReads == 2,
+                     "a leaf AXChildren outcome change fails the two-pass comparison")
+
+        let sameBasename = "selected.pdf"
+        let changingSelectionFixture = DialogFilenameEvidenceFixture(nodes: [
+            0: DialogFilenameEvidenceNode(children: [1, 2], selectedChildren: [1]),
+            1: DialogFilenameEvidenceNode(filename: "/private/tmp/first/\(sameBasename)"),
+            2: DialogFilenameEvidenceNode(filename: "/private/tmp/second/\(sameBasename)")
+        ])
+        changingSelectionFixture.afterFirstFilenameRead = { [unowned changingSelectionFixture] in
+            changingSelectionFixture.nodes[0]?.selectedChildren = [2]
+        }
+        let changingSelectionResult = AXDialogFilenameInspection.inspectStable(
+            requested: true, ownerVerified: true, surfaceStable: true, panelKind: "open_panel",
+            surface: 0, reader: changingSelectionFixture.reader)
+        precondition(changingSelectionResult.status == "unknown"
+                     && changingSelectionResult.filenames.isEmpty
+                     && changingSelectionFixture.filenameReads == 2,
+                     "a selection change is unknown even when both selected nodes expose the same basename")
+
+        let changingFilenameFixture = DialogFilenameEvidenceFixture(nodes: [
+            0: DialogFilenameEvidenceNode(children: [1], selectedChildren: [1]),
+            1: DialogFilenameEvidenceNode(filename: "/private/tmp/first/selected.pdf")
+        ])
+        changingFilenameFixture.afterFirstFilenameRead = { [unowned changingFilenameFixture] in
+            changingFilenameFixture.nodes[1]?.filename = "/private/tmp/second/selected.pdf"
+        }
+        let changingFilenameResult = AXDialogFilenameInspection.inspectStable(
+            requested: true, ownerVerified: true, surfaceStable: true, panelKind: "open_panel",
+            surface: 0, reader: changingFilenameFixture.reader)
+        precondition(changingFilenameResult.status == "unknown"
+                     && changingFilenameResult.filenames.isEmpty
+                     && changingFilenameFixture.filenameReads == 2,
+                     "an AXFilename path change is unknown even when its basename is unchanged")
+
+        let secondPassReadFailureFixture = DialogFilenameEvidenceFixture(nodes: [
+            0: DialogFilenameEvidenceNode(children: [1], selectedChildren: [1]),
+            1: DialogFilenameEvidenceNode(filename: "/private/tmp/selected.pdf")
+        ])
+        secondPassReadFailureFixture.afterFirstFilenameRead = { [unowned secondPassReadFailureFixture] in
+            secondPassReadFailureFixture.nodes[0]?.selectedChildrenRead = .unavailable
+        }
+        let secondPassReadFailureResult = AXDialogFilenameInspection.inspectStable(
+            requested: true, ownerVerified: true, surfaceStable: true, panelKind: "open_panel",
+            surface: 0, reader: secondPassReadFailureFixture.reader)
+        precondition(secondPassReadFailureResult.status == "unavailable"
+                     && secondPassReadFailureResult.filenames.isEmpty,
+                     "a failed read in the stability pass remains unavailable instead of becoming unknown")
+
+        let fileURLFixture = DialogFilenameEvidenceFixture(nodes: [
+            0: DialogFilenameEvidenceNode(children: [1], selectedChildren: [1]),
+            1: DialogFilenameEvidenceNode(filename: "file:///private/tmp/URL_PATH_SENTINEL/url-selected.pdf")
+        ])
+        let fileURLResult = AXDialogFilenameInspection.inspect(
+            requested: true, ownerVerified: true, surfaceStable: true, panelKind: "open_panel",
+            surface: 0, reader: fileURLFixture.reader)
+        precondition(fileURLResult == AXDialogFilenameInspectionResult(status: "found",
+                                                                        filenames: ["url-selected.pdf"]),
+                     "a file URL AXFilename is reduced to its last path component without filesystem access")
+
+        let legalPunctuationFilename = "report:final\\draft.txt"
+        let punctuationFilenameFixture = DialogFilenameEvidenceFixture(nodes: [
+            0: DialogFilenameEvidenceNode(children: [1], selectedChildren: [1]),
+            1: DialogFilenameEvidenceNode(filename: legalPunctuationFilename)
+        ])
+        let punctuationFilenameResult = AXDialogFilenameInspection.inspect(
+            requested: true, ownerVerified: true, surfaceStable: true, panelKind: "open_panel",
+            surface: 0, reader: punctuationFilenameFixture.reader)
+        precondition(punctuationFilenameResult == AXDialogFilenameInspectionResult(
+            status: "found", filenames: [legalPunctuationFilename]),
+                     "legal colon and backslash characters in raw AXFilename values are preserved")
+
+        let noReadFilenameFixture = DialogFilenameEvidenceFixture(nodes: [
+            0: DialogFilenameEvidenceNode(children: [1], selectedChildren: [1]),
+            1: DialogFilenameEvidenceNode(filename: privatePath)
+        ])
+        for (ownerVerified, surfaceStable, panelKind) in [
+            (false, true, "open_panel"), (true, false, "open_panel"),
+            (true, true, "generic"), (true, true, "save_panel")
+        ] {
+            let result = AXDialogFilenameInspection.inspect(
+                requested: true, ownerVerified: ownerVerified, surfaceStable: surfaceStable,
+                panelKind: panelKind, surface: 0, reader: noReadFilenameFixture.reader)
+            precondition(result.status == "unavailable" && result.filenames.isEmpty,
+                         "unverified, unstable, or generically classified surfaces fail closed")
+        }
+        precondition(noReadFilenameFixture.childrenReads == 0
+                     && noReadFilenameFixture.selectedChildrenReads == 0
+                     && noReadFilenameFixture.filenameReads == 0,
+                     "unsupported surfaces cause zero filename-related AX reads")
+
+        let ambiguousFilenameFixture = DialogFilenameEvidenceFixture(nodes: [
+            0: DialogFilenameEvidenceNode(children: [1], selectedChildren: [2]),
+            1: DialogFilenameEvidenceNode(filename: "/private/tmp/AMBIGUOUS_SENTINEL.txt"),
+            2: DialogFilenameEvidenceNode(filename: "/private/tmp/AMBIGUOUS_SENTINEL.txt")
+        ])
+        let ambiguousFilenameResult = AXDialogFilenameInspection.inspect(
+            requested: true, ownerVerified: true, surfaceStable: true, panelKind: "open_panel",
+            surface: 0, reader: ambiguousFilenameFixture.reader)
+        precondition(ambiguousFilenameResult.status == "unknown" && ambiguousFilenameResult.filenames.isEmpty
+                     && ambiguousFilenameFixture.filenameReads == 0,
+                     "selected AX nodes outside the exact direct-child list are ambiguous and never read")
+
+        for unreadableSelection in [AXDialogFilenameRead<[Int]>.unavailable, .unsupported] {
+            let unreadableNodes: [Int: DialogFilenameEvidenceNode] = [
+                0: DialogFilenameEvidenceNode(selectedChildrenRead: unreadableSelection)
+            ]
+            let unreadableFilenameFixture = DialogFilenameEvidenceFixture(nodes: unreadableNodes)
+            let unreadableFilenameResult = AXDialogFilenameInspection.inspect(
+                requested: true, ownerVerified: true, surfaceStable: true, panelKind: "open_panel",
+                surface: 0, reader: unreadableFilenameFixture.reader)
+            precondition(unreadableFilenameResult.status == "unavailable"
+                         && unreadableFilenameResult.filenames.isEmpty
+                         && unreadableFilenameFixture.filenameReads == 0,
+                         "unreadable or unsupported selection evidence is unavailable without partial names")
+        }
+
+        var tooManyChildren = [Int: DialogFilenameEvidenceNode]()
+        tooManyChildren[0] = DialogFilenameEvidenceNode(children: Array(1...65))
+        for id in 1...65 { tooManyChildren[id] = DialogFilenameEvidenceNode() }
+        let tooManyChildrenFixture = DialogFilenameEvidenceFixture(nodes: tooManyChildren)
+        let tooManyChildrenResult = AXDialogFilenameInspection.inspect(
+            requested: true, ownerVerified: true, surfaceStable: true, panelKind: "open_panel",
+            surface: 0, reader: tooManyChildrenFixture.reader)
+        precondition(tooManyChildrenResult.status == "unknown" && tooManyChildrenResult.filenames.isEmpty
+                     && tooManyChildrenFixture.filenameReads == 0,
+                     "a direct-child traversal beyond its fixed limit fails closed")
+
+        var tooManyNodes = [Int: DialogFilenameEvidenceNode]()
+        tooManyNodes[0] = DialogFilenameEvidenceNode(children: Array(1...64))
+        for id in 1...64 {
+            let firstGrandchild = 65 + ((id - 1) * 2)
+            let grandchildren = id <= 32 ? [firstGrandchild, firstGrandchild + 1] : []
+            tooManyNodes[id] = DialogFilenameEvidenceNode(children: grandchildren)
+            for child in grandchildren { tooManyNodes[child] = DialogFilenameEvidenceNode() }
+        }
+        let tooManyNodesFixture = DialogFilenameEvidenceFixture(nodes: tooManyNodes)
+        let tooManyNodesResult = AXDialogFilenameInspection.inspect(
+            requested: true, ownerVerified: true, surfaceStable: true, panelKind: "open_panel",
+            surface: 0, reader: tooManyNodesFixture.reader)
+        precondition(tooManyNodesResult.status == "unknown" && tooManyNodesResult.filenames.isEmpty
+                     && tooManyNodesFixture.filenameReads == 0,
+                     "a complete traversal beyond the node budget fails closed")
+
+        var tooDeep = [Int: DialogFilenameEvidenceNode]()
+        for id in 0..<8 {
+            tooDeep[id] = DialogFilenameEvidenceNode(children: id < 7 ? [id + 1] : [],
+                                                     selectedChildren: id == 7 ? [7] : [],
+                                                     filename: id == 7 ? "/private/tmp/DEPTH_SENTINEL.txt" : nil)
+        }
+        let tooDeepFixture = DialogFilenameEvidenceFixture(nodes: tooDeep)
+        let tooDeepResult = AXDialogFilenameInspection.inspect(
+            requested: true, ownerVerified: true, surfaceStable: true, panelKind: "open_panel",
+            surface: 0, reader: tooDeepFixture.reader)
+        precondition(tooDeepResult.status == "unknown" && tooDeepResult.filenames.isEmpty
+                     && tooDeepFixture.filenameReads == 0,
+                     "a selection beyond the traversal depth limit fails closed")
+
+        var wrongProcessNodes = [Int: DialogFilenameEvidenceNode]()
+        wrongProcessNodes[0] = DialogFilenameEvidenceNode(children: [1], selectedChildren: [1])
+        wrongProcessNodes[1] = DialogFilenameEvidenceNode(filename: "/private/tmp/FOREIGN_SENTINEL.txt", processID: 99)
+        let wrongProcessFixture = DialogFilenameEvidenceFixture(nodes: wrongProcessNodes)
+        let wrongProcessResult = AXDialogFilenameInspection.inspect(
+            requested: true, ownerVerified: true, surfaceStable: true, panelKind: "open_panel",
+            surface: 0, reader: wrongProcessFixture.reader)
+        precondition(wrongProcessResult.status == "unknown" && wrongProcessResult.filenames.isEmpty
+                     && wrongProcessFixture.filenameReads == 0,
+                     "a selected node outside the verified surface process is rejected before filename reads")
 
         precondition(!AXWindowDiscovery.hasExceededLimit(observedCount: 100, limit: 100), "exactly 100 windows is not truncated")
         precondition(AXWindowDiscovery.hasExceededLimit(observedCount: 101, limit: 100), "a 101st window makes the result truncated")

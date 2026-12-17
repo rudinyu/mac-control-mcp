@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 
 // Results of reading an app's Accessibility window attributes. Missing or unsupported optional attributes are
 // normal; other errors make a negative window/search result incomplete.
@@ -252,5 +253,282 @@ struct AXDialogInspectSummary: Equatable {
         }
         return AXDialogInspectSummary(status: "found", surfaceKind: surfaceKind, ownerMatch: true,
                                       panelKind: panelKind)
+    }
+}
+
+enum AXDialogFilenameRead<Value> {
+    case value(Value)
+    case absent
+    case unsupported
+    case unavailable
+    case limitExceeded
+}
+
+struct AXDialogFilenameReader<Element> {
+    let children: (Element) -> AXDialogFilenameRead<[Element]>
+    let selectedChildren: (Element) -> AXDialogFilenameRead<[Element]>
+    let filename: (Element) -> AXDialogFilenameRead<String>
+    // nil means the process could not be checked; false means the element belongs to another process.
+    let belongsToSurfaceProcess: (Element) -> Bool?
+    let equals: (Element, Element) -> Bool
+}
+
+struct AXDialogFilenameInspectionResult: Equatable {
+    let status: String
+    let filenames: [String]
+
+    static let notRequested = AXDialogFilenameInspectionResult(status: "not_requested", filenames: [])
+    static let unavailable = AXDialogFilenameInspectionResult(status: "unavailable", filenames: [])
+}
+
+enum AXDialogFilenameInspection {
+    static let directChildLimit = 64
+    static let nodeLimit = 128
+    static let depthLimit = 6
+    static let selectedFilenameLimit = 16
+    static let basenameUTF8Limit = 255
+
+    private struct NodeEvidence<Element> {
+        let element: Element
+        let children: [Element]
+        let childrenRead: AXDialogFilenameRead<[Element]>
+        let selectedChildren: [Element]
+        let selectedChildrenRead: AXDialogFilenameRead<[Element]>
+    }
+
+    private struct SelectedFilenameEvidence<Element> {
+        let element: Element
+        let rawFilename: String
+    }
+
+    private struct PassSnapshot<Element> {
+        let nodes: [NodeEvidence<Element>]
+        let selectedFilenames: [SelectedFilenameEvidence<Element>]
+    }
+
+    // NSNumber bridges ordinary integers to Bool on macOS. Check the Core Foundation type so only JSON true/false
+    // values opt in; a numeric 0/1 or a string must not be treated as consent.
+    static func exactBoolean(_ value: Any?) -> Bool? {
+        guard let value else { return false }
+        guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
+        return number.boolValue
+    }
+
+    static func inspect<Element>(requested: Bool, ownerVerified: Bool, surfaceStable: Bool,
+                                panelKind: String, surface: Element?,
+                                reader: AXDialogFilenameReader<Element>) -> AXDialogFilenameInspectionResult {
+        var snapshot: PassSnapshot<Element>?
+        return inspectPass(requested: requested, ownerVerified: ownerVerified, surfaceStable: surfaceStable,
+                           panelKind: panelKind, surface: surface, reader: reader, snapshot: &snapshot)
+    }
+
+    static func inspectStable<Element>(requested: Bool, ownerVerified: Bool, surfaceStable: Bool,
+                                       panelKind: String, surface: Element?,
+                                       reader: AXDialogFilenameReader<Element>) -> AXDialogFilenameInspectionResult {
+        var firstSnapshot: PassSnapshot<Element>?
+        let first = inspectPass(requested: requested, ownerVerified: ownerVerified, surfaceStable: surfaceStable,
+                                panelKind: panelKind, surface: surface, reader: reader, snapshot: &firstSnapshot)
+        guard first.status == "found" || first.status == "none" else { return first }
+
+        var secondSnapshot: PassSnapshot<Element>?
+        let second = inspectPass(requested: requested, ownerVerified: ownerVerified, surfaceStable: surfaceStable,
+                                 panelKind: panelKind, surface: surface, reader: reader, snapshot: &secondSnapshot)
+        if second.status == "unavailable" { return second }
+        guard second.status == "found" || second.status == "none",
+              first == second,
+              let firstSnapshot, let secondSnapshot,
+              snapshotsMatch(firstSnapshot, secondSnapshot, equals: reader.equals) else {
+            return AXDialogFilenameInspectionResult(status: "unknown", filenames: [])
+        }
+        return first
+    }
+
+    private static func inspectPass<Element>(requested: Bool, ownerVerified: Bool, surfaceStable: Bool,
+                                             panelKind: String, surface: Element?,
+                                             reader: AXDialogFilenameReader<Element>,
+                                             snapshot: inout PassSnapshot<Element>?) -> AXDialogFilenameInspectionResult {
+        snapshot = nil
+        guard requested else { return .notRequested }
+        guard ownerVerified, surfaceStable, panelKind == "open_panel", let surface else {
+            return .unavailable
+        }
+
+        var pending: [(element: Element, depth: Int)] = [(surface, 0)]
+        var visited: [Element] = []
+        var selected: [Element] = []
+        var nodeEvidence: [NodeEvidence<Element>] = []
+        var hasSelectionEvidence = false
+
+        while !pending.isEmpty {
+            let next = pending.removeFirst()
+            guard let belongsToSurface = reader.belongsToSurfaceProcess(next.element) else {
+                return .unavailable
+            }
+            guard belongsToSurface else {
+                return AXDialogFilenameInspectionResult(status: "unknown", filenames: [])
+            }
+            guard !visited.contains(where: { reader.equals($0, next.element) }) else {
+                return AXDialogFilenameInspectionResult(status: "unknown", filenames: [])
+            }
+            visited.append(next.element)
+            guard visited.count <= nodeLimit else {
+                return AXDialogFilenameInspectionResult(status: "unknown", filenames: [])
+            }
+
+            let children: [Element]
+            let childrenRead: AXDialogFilenameRead<[Element]>
+            switch reader.children(next.element) {
+            case let .value(value):
+                children = value
+                childrenRead = .value(value)
+            case .absent:
+                children = []
+                childrenRead = .absent
+            case .unsupported:
+                children = []
+                childrenRead = .unsupported
+            case .unavailable: return .unavailable
+            case .limitExceeded: return AXDialogFilenameInspectionResult(status: "unknown", filenames: [])
+            }
+            guard children.count <= directChildLimit else {
+                return AXDialogFilenameInspectionResult(status: "unknown", filenames: [])
+            }
+
+            let selectedChildren: [Element]
+            let selectedChildrenRead: AXDialogFilenameRead<[Element]>
+            switch reader.selectedChildren(next.element) {
+            case let .value(value):
+                selectedChildren = value
+                selectedChildrenRead = .value(value)
+                hasSelectionEvidence = true
+            case .absent:
+                selectedChildren = []
+                selectedChildrenRead = .absent
+                hasSelectionEvidence = true
+            case .unsupported:
+                selectedChildren = []
+                selectedChildrenRead = .unsupported
+            case .unavailable: return .unavailable
+            case .limitExceeded: return AXDialogFilenameInspectionResult(status: "unknown", filenames: [])
+            }
+            guard selectedChildren.count <= selectedFilenameLimit,
+                  selectedChildren.allSatisfy({ selectedChild in
+                      children.contains(where: { reader.equals($0, selectedChild) })
+                  }) else {
+                return AXDialogFilenameInspectionResult(status: "unknown", filenames: [])
+            }
+            for selectedChild in selectedChildren {
+                guard let belongsToSurface = reader.belongsToSurfaceProcess(selectedChild) else {
+                    return .unavailable
+                }
+                guard belongsToSurface else {
+                    return AXDialogFilenameInspectionResult(status: "unknown", filenames: [])
+                }
+                if selected.contains(where: { reader.equals($0, selectedChild) }) {
+                    return AXDialogFilenameInspectionResult(status: "unknown", filenames: [])
+                }
+                selected.append(selectedChild)
+                guard selected.count <= selectedFilenameLimit else {
+                    return AXDialogFilenameInspectionResult(status: "unknown", filenames: [])
+                }
+            }
+            nodeEvidence.append(NodeEvidence(element: next.element, children: children,
+                                             childrenRead: childrenRead,
+                                             selectedChildren: selectedChildren,
+                                             selectedChildrenRead: selectedChildrenRead))
+
+            if !children.isEmpty && next.depth >= depthLimit {
+                return AXDialogFilenameInspectionResult(status: "unknown", filenames: [])
+            }
+            for child in children {
+                let alreadyQueued = pending.contains(where: { reader.equals($0.element, child) })
+                let alreadyVisited = visited.contains(where: { reader.equals($0, child) })
+                guard !alreadyQueued && !alreadyVisited else {
+                    return AXDialogFilenameInspectionResult(status: "unknown", filenames: [])
+                }
+                guard visited.count + pending.count < nodeLimit else {
+                    return AXDialogFilenameInspectionResult(status: "unknown", filenames: [])
+                }
+                pending.append((child, next.depth + 1))
+            }
+        }
+
+        guard hasSelectionEvidence else { return .unavailable }
+        guard !selected.isEmpty else {
+            snapshot = PassSnapshot(nodes: nodeEvidence, selectedFilenames: [])
+            return AXDialogFilenameInspectionResult(status: "none", filenames: [])
+        }
+        var filenames: [String] = []
+        filenames.reserveCapacity(selected.count)
+        var selectedFilenameEvidence: [SelectedFilenameEvidence<Element>] = []
+        selectedFilenameEvidence.reserveCapacity(selected.count)
+        for element in selected {
+            guard case let .value(rawFilename) = reader.filename(element),
+                  let basename = validatedBasename(rawFilename) else {
+                return .unavailable
+            }
+            filenames.append(basename)
+            selectedFilenameEvidence.append(SelectedFilenameEvidence(element: element, rawFilename: rawFilename))
+        }
+        snapshot = PassSnapshot(nodes: nodeEvidence, selectedFilenames: selectedFilenameEvidence)
+        return AXDialogFilenameInspectionResult(status: "found", filenames: filenames)
+    }
+
+    private static func snapshotsMatch<Element>(_ first: PassSnapshot<Element>, _ second: PassSnapshot<Element>,
+                                                equals: (Element, Element) -> Bool) -> Bool {
+        guard first.nodes.count == second.nodes.count,
+              first.selectedFilenames.count == second.selectedFilenames.count else { return false }
+        for (pair) in zip(first.nodes, second.nodes) {
+            guard equals(pair.0.element, pair.1.element),
+                  sameElements(pair.0.children, pair.1.children, equals: equals),
+                  sameReadOutcome(pair.0.childrenRead, pair.1.childrenRead, equals: equals),
+                  sameElements(pair.0.selectedChildren, pair.1.selectedChildren, equals: equals),
+                  sameReadOutcome(pair.0.selectedChildrenRead, pair.1.selectedChildrenRead, equals: equals) else {
+                return false
+            }
+        }
+        for (pair) in zip(first.selectedFilenames, second.selectedFilenames) {
+            guard equals(pair.0.element, pair.1.element), pair.0.rawFilename == pair.1.rawFilename else {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func sameReadOutcome<Element>(_ first: AXDialogFilenameRead<[Element]>,
+                                                 _ second: AXDialogFilenameRead<[Element]>,
+                                                 equals: (Element, Element) -> Bool) -> Bool {
+        switch (first, second) {
+        case let (.value(first), .value(second)):
+            return sameElements(first, second, equals: equals)
+        case (.absent, .absent), (.unsupported, .unsupported):
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func sameElements<Element>(_ first: [Element], _ second: [Element],
+                                              equals: (Element, Element) -> Bool) -> Bool {
+        guard first.count == second.count else { return false }
+        return zip(first, second).allSatisfy { pair in equals(pair.0, pair.1) }
+    }
+
+    private static func validatedBasename(_ value: String) -> String? {
+        // Treat AXFilename as a filename. If it is a file URL or possible POSIX path, keep only
+        // its final slash-delimited component; preserve other raw filename characters. Never
+        // inspect titles, descriptions, values, or the filesystem to infer a filename.
+        let path: String
+        if let url = URL(string: value), url.isFileURL, url.path.hasPrefix("/") {
+            path = url.path
+        } else { path = value }
+        let basename = path
+            .split(separator: "/")
+            .last.map(String.init) ?? ""
+        guard !basename.isEmpty, basename != ".", basename != "..",
+              basename.utf8.count <= basenameUTF8Limit,
+              !basename.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
+              !basename.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return basename
     }
 }
