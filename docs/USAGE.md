@@ -61,6 +61,16 @@ Call `mac_list_apps` with `{}` to discover running GUI apps, including those wit
 
 Call `mac_launch_app` with an installed app's `bundle_id`, for example `{"bundle_id":"com.apple.TextEdit"}`. Background launch is the default. Pass `background: false` to bring the app forward. The result identifies the running process and reports its active state. Use `mac_window list` to check whether it opened a window.
 
+### `mac_dock_app_item`
+
+Pass one exact running regular app name or bundle ID to locate its Dock application item. The tool reads only the Dock process's direct Accessibility list and direct items; it does not inspect the target app's UI. A match requires the app's localized title to be unique among running regular apps, exactly one Dock application item with that title, and `AXIsApplicationRunning: true`. This is a unique running-title correlation, not a Dock-provided bundle identity. Missing or duplicate evidence returns `unknown` or `unavailable`; `none` is used only after a complete list contains no match.
+
+The result contains at most one bounded title and one-based Dock-list index. It does not return AXURL, AXValue, filesystem paths, icon pixels, or other Dock items. The tool never activates an app, opens a Dock menu, performs an AX action, captures a screenshot, or changes focus. It requires Accessibility permission.
+
+```json
+{"app":"com.apple.TextEdit"}
+```
+
 ### `mac_computer_use`
 
 Use this tool when a window or editor exposes no usable Accessibility elements. It locates the window through WindowServer and returns an image. Each input uses the latest image from this tool. macOS Screen Recording permission covers capture, and Accessibility permission covers mouse and keyboard input.

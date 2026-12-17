@@ -151,6 +151,7 @@ enum AppAccessPolicyAXObservationRoute: Equatable {
     case wait(hasRootRef: Bool)
     case dialogInspect
     case menuBarExtras
+    case dockApplicationItem
     case windowList(appScoped: Bool)
     case menuResolve(openSubmenus: Bool, pressTarget: Bool)
     case prepareWebAccessibility
@@ -159,13 +160,13 @@ enum AppAccessPolicyAXObservationRoute: Equatable {
         switch self {
         case .uiTree(let hasRootRef), .find(let hasRootRef), .wait(let hasRootRef): hasRootRef
         case .dialogInspect: true
-        case .menuBarExtras, .windowList, .menuResolve, .prepareWebAccessibility: false
+        case .menuBarExtras, .dockApplicationItem, .windowList, .menuResolve, .prepareWebAccessibility: false
         }
     }
 
     var requiredOperations: [AppAccessPolicyOperation]? {
         switch self {
-        case .uiTree, .find, .wait, .dialogInspect, .menuBarExtras:
+        case .uiTree, .find, .wait, .dialogInspect, .menuBarExtras, .dockApplicationItem:
             return [.observation]
         case .windowList(let appScoped):
             return appScoped ? [.observation] : nil
@@ -442,6 +443,7 @@ enum AppAccessPolicyEnforcement {
         case "mac_wait": .wait(hasRootRef: hasRef)
         case "mac_dialog_inspect": .dialogInspect
         case "mac_menu_bar_extras": .menuBarExtras
+        case "mac_dock_app_item": .dockApplicationItem
         case "mac_window": action == "list" ? .windowList(appScoped: appScoped) : nil
         case "mac_menu_resolve": .menuResolve(openSubmenus: openSubmenus, pressTarget: pressTarget)
         case "mac_prepare_web_accessibility": .prepareWebAccessibility

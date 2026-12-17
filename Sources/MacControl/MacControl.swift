@@ -1106,6 +1106,12 @@ private final class MacControlServer: MCPServer {
                           "description": "A bounded public AXTitle or AXDescription; null when neither is exposed. AXValue is never read."],
                 "label_truncated": ["type": "boolean", "description": "True when the public label exceeded the fixed output limit."]
             ], required: ["index", "label", "label_truncated"])
+        let dockApplicationItemProperties: [String: Any] = [
+            "index": ["type": "integer", "minimum": 1, "maximum": DockApplicationItemDiscovery.maximumItems],
+            "label": ["type": ["string", "null"], "maxLength": DockApplicationItemDiscovery.maximumLabelScalars,
+                      "description": "A bounded public AXTitle from the unique matching running Dock item; path-like titles are omitted."],
+            "label_truncated": ["type": "boolean", "description": "True when the title was clipped or withheld to avoid returning a path-like value."]
+        ]
         let recording = output([
             "recording_id": string, "state": ["type": "string", "enum": ["recording", "ready", "failed"]],
             "duration_seconds": integer, "elapsed_seconds": integer,
@@ -1148,6 +1154,25 @@ private final class MacControlServer: MCPServer {
                               "items": menuBarExtraItem],
                     "message": message
                 ], required: ["status", "app", "bundle_id", "pid", "complete", "items", "message"]),
+                "annotations": readsOnly
+            ],
+            [
+                "name": "mac_dock_app_item",
+                "description": "Read only the public Accessibility direct list of the Dock process to locate an item for one exact running regular app. A match requires the exact app's localized title to be unique among running regular app processes, exactly one direct AXDockItem with the public AXApplicationDockItem subrole and that exact AXTitle, and exact boolean AXIsApplicationRunning=true. This is unique running-title correlation, not Dock-provided bundle identity; duplicates or incomplete evidence return unknown/unavailable. It reads only the Dock list, never the target app's UI. It does not read AXURL or AXValue, return filesystem paths or icon pixels, activate apps, open menus, dispatch AX actions, capture screenshots, or move/focus windows. Requires Accessibility permission.",
+                "inputSchema": ["type": "object", "properties": [
+                    "app": ["type": "string", "minLength": 1, "maxLength": 200,
+                            "description": "Required exact running regular app name or bundle ID. Ambiguous app names must be disambiguated with a bundle ID; duplicate localized titles still return unknown."]
+                ], "required": ["app"], "additionalProperties": false],
+                "outputSchema": strictObject([
+                    "status": ["type": "string", "enum": ["found", "none", "unknown", "unavailable"]],
+                    "app": ["type": ["string", "null"], "maxLength": DockApplicationItemDiscovery.maximumLabelScalars],
+                    "bundle_id": ["type": ["string", "null"], "maxLength": 255],
+                    "pid": ["type": ["integer", "null"]],
+                    "complete": boolean,
+                    "item": ["type": ["object", "null"], "properties": dockApplicationItemProperties,
+                             "required": ["index", "label", "label_truncated"], "additionalProperties": false],
+                    "message": message
+                ], required: ["status", "app", "bundle_id", "pid", "complete", "item", "message"]),
                 "annotations": readsOnly
             ],
             [
@@ -2056,6 +2081,13 @@ private final class MacControlServer: MCPServer {
                 throw ToolFailure("app is required and must be an exact running app name or bundle ID of at most 200 characters.")
             }
         }
+        if name == "mac_dock_app_item" {
+            guard let app = args["app"] as? String,
+                  !app.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  app.unicodeScalars.count <= DockApplicationItemDiscovery.maximumQueryScalars else {
+                throw ToolFailure("app is required and must be an exact running regular app name or bundle ID of at most 200 characters.")
+            }
+        }
     }
 
     func initialized(_ params: [String: Any]) {
@@ -2166,7 +2198,7 @@ private final class MacControlServer: MCPServer {
         -> UserHandoffObservationScope? {
         switch name {
         case "mac_screenshot", "mac_screenshot_markup": return .screenshot
-        case "mac_ui_tree", "mac_find", "mac_dialog_inspect", "mac_menu_bar_extras": return .accessibility
+        case "mac_ui_tree", "mac_find", "mac_dialog_inspect", "mac_menu_bar_extras", "mac_dock_app_item": return .accessibility
         case "mac_browser_snapshot": return .browserSnapshot
         case "mac_browser_tabs": return .browserTabs
         case "mac_menu_resolve":
@@ -2385,6 +2417,7 @@ private final class MacControlServer: MCPServer {
         case "mac_screenshot_markup": return try screenshotMarkup(args)
         case "mac_menu_resolve": return toolResult(try menuResolve(args))
         case "mac_menu_bar_extras": return toolResult(try menuBarExtras(args))
+        case "mac_dock_app_item": return toolResult(try dockApplicationItem(args))
         case "mac_request_screen_recording":
             // Request access for this server's TCC identity, then run the ScreenCaptureKit probe in the background.
             _ = CGRequestScreenCaptureAccess()
@@ -13072,6 +13105,146 @@ private final class MacControlServer: MCPServer {
                 "complete": summary.complete,
                 "items": items,
                 "message": summary.message]
+    }
+
+    private func dockApplicationItem(_ args: [String: Any]) throws -> [String: Any] {
+        guard let query = (args["app"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !query.isEmpty, query.unicodeScalars.count <= DockApplicationItemDiscovery.maximumQueryScalars else {
+            throw ToolFailure("app is required and must be an exact running regular app name or bundle ID of at most 200 characters.")
+        }
+        let pinnedIdentity = activeTargetProcessIdentity
+        let resolvedTarget: (application: NSRunningApplication,
+                             target: DockApplicationItemTarget,
+                             localizedTitleIsUnique: Bool)
+        do {
+            resolvedTarget = try dockApplicationItemTargetApplication(query, pinnedIdentity: pinnedIdentity)
+        } catch let failure as ToolFailure where failure.kind == .appNotFound {
+            return dockApplicationItemResult(DockApplicationItemDiscoverySummary(
+                status: .unavailable, app: nil, bundleIdentifier: nil, pid: nil,
+                complete: false, item: nil))
+        } catch let failure as ToolFailure where failure.kind == .appAmbiguous {
+            return dockApplicationItemResult(DockApplicationItemDiscoverySummary(
+                status: .unknown, app: nil, bundleIdentifier: nil, pid: nil,
+                complete: false, item: nil))
+        }
+
+        let app = resolvedTarget.application
+        let target = resolvedTarget.target
+        let policyState = AppAccessPolicyStore.load()
+        guard let policyRoute = AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_dock_app_item") else {
+            throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+        }
+        let policyTarget = try requireAXObservationTarget(args, route: policyRoute,
+                                                          state: policyState, targetOverride: app)
+        try requireCurrentManagedAXPolicyTarget(policyTarget)
+        guard let resolved = appAccessPolicyIdentity(app),
+              resolved.identity.bundleIdentifier == target.identity.bundleIdentifier,
+              processIdentityForScheduling(resolved.application) == targetProcessIdentity(target.identity) else {
+            return dockApplicationItemResult(DockApplicationItemDiscovery.summarize(
+                target: target, localizedTitleIsUnique: false,
+                snapshot: DockApplicationItemSnapshot(root: .failed)))
+        }
+        let expectedIdentity = pinnedIdentity ?? targetProcessIdentity(target.identity)
+        guard expectedIdentity == targetProcessIdentity(target.identity) else {
+            throw ToolFailure("The app process changed after its operation target was pinned. No Accessibility read was attempted.", .staleRef)
+        }
+
+        let summary: DockApplicationItemDiscoverySummary
+        if !resolvedTarget.localizedTitleIsUnique {
+            summary = DockApplicationItemDiscovery.summarize(
+                target: target, localizedTitleIsUnique: false,
+                snapshot: DockApplicationItemSnapshot(root: .failed))
+        } else {
+            try requireAccessibility()
+            let readTarget = try dockApplicationItemTargetApplication(query, pinnedIdentity: expectedIdentity)
+            guard readTarget.target == target,
+                  readTarget.application.processIdentifier == app.processIdentifier,
+                  processIdentityForScheduling(readTarget.application) == expectedIdentity else {
+                throw ToolFailure("The exact running app process changed before the Dock Accessibility read. No Dock read was attempted.", .staleRef)
+            }
+            let snapshot = DockApplicationItemAXReader().snapshot()
+            try requireCurrentManagedAXPolicyTarget(policyTarget)
+            if appAccessPolicyIdentity(app)?.identity == resolved.identity,
+               processIdentityForScheduling(app) == expectedIdentity {
+                summary = DockApplicationItemDiscovery.summarize(
+                    target: target, localizedTitleIsUnique: true, snapshot: snapshot)
+            } else {
+                summary = DockApplicationItemDiscovery.summarize(
+                    target: target, localizedTitleIsUnique: true,
+                    snapshot: DockApplicationItemSnapshot(root: .failed))
+            }
+        }
+        return dockApplicationItemResult(summary)
+    }
+
+    private func dockApplicationItemResult(_ summary: DockApplicationItemDiscoverySummary) -> [String: Any] {
+        let item: Any = summary.item.map { discovered in
+            ["index": discovered.index,
+             "label": discovered.label.map { $0 as Any } ?? NSNull(),
+             "label_truncated": discovered.labelTruncated] as [String: Any]
+        } ?? NSNull()
+        return ["status": summary.status.rawValue,
+                "app": summary.app.map { $0 as Any } ?? NSNull(),
+                "bundle_id": summary.bundleIdentifier.map { $0 as Any } ?? NSNull(),
+                "pid": summary.pid.map { Int($0) as Any } ?? NSNull(),
+                "complete": summary.complete,
+                "item": item,
+                "message": summary.message]
+    }
+
+    private func dockApplicationItemTargetApplication(_ query: String,
+                                                       pinnedIdentity: TargetProcessIdentity?) throws
+        -> (application: NSRunningApplication, target: DockApplicationItemTarget,
+            localizedTitleIsUnique: Bool) {
+        let candidates = regularApps().compactMap { application -> DockApplicationItemTargetCandidate? in
+            guard application.activationPolicy == .regular,
+                  application.processIdentifier > 0,
+                  let identity = processIdentityForScheduling(application) else { return nil }
+            return DockApplicationItemTargetCandidate(
+                identity: dockApplicationItemProcessIdentity(identity),
+                localizedName: application.localizedName,
+                isRegular: true)
+        }
+        let resolution = DockApplicationItemTargetResolver.resolve(query: query, from: candidates)
+        let target: DockApplicationItemTarget
+        let localizedTitleIsUnique: Bool
+        switch resolution {
+        case .unique(let resolved, let titleIsUnique):
+            target = resolved
+            localizedTitleIsUnique = titleIsUnique
+        case .notFound:
+            throw ToolFailure("No running regular app matches the exact app name or bundle ID.", .appNotFound)
+        case .ambiguous:
+            throw ToolFailure("app must identify exactly one running regular app; use its bundle ID when names are ambiguous.", .appAmbiguous)
+        }
+
+        guard let exactIdentity = targetProcessIdentity(target.identity),
+              pinnedIdentity == nil || pinnedIdentity == exactIdentity,
+              let application = NSRunningApplication(processIdentifier: pid_t(target.identity.pid)),
+              !application.isTerminated, application.activationPolicy == .regular,
+              processIdentityForScheduling(application) == exactIdentity,
+              application.bundleIdentifier?.caseInsensitiveCompare(target.identity.bundleIdentifier) == .orderedSame,
+              application.localizedName == target.localizedName,
+              (application.bundleIdentifier?.caseInsensitiveCompare(query) == .orderedSame
+                || application.localizedName?.caseInsensitiveCompare(query) == .orderedSame) else {
+            throw ToolFailure("The exact running regular app process changed during target resolution. No Dock read was attempted.", .staleRef)
+        }
+        return (application, target, localizedTitleIsUnique)
+    }
+
+    private func dockApplicationItemProcessIdentity(_ identity: TargetProcessIdentity)
+        -> DockApplicationItemProcessIdentity {
+        DockApplicationItemProcessIdentity(bundleIdentifier: identity.bundleIdentifier,
+                                           pid: identity.pid,
+                                           processStartSeconds: identity.processStartSeconds,
+                                           processStartMicroseconds: identity.processStartMicroseconds)
+    }
+
+    private func targetProcessIdentity(_ identity: DockApplicationItemProcessIdentity) -> TargetProcessIdentity? {
+        TargetProcessIdentity(bundleIdentifier: identity.bundleIdentifier,
+                              pid: identity.pid,
+                              processStartSeconds: identity.processStartSeconds,
+                              processStartMicroseconds: identity.processStartMicroseconds)
     }
 
     private func menuBarExtrasTargetApplication(_ query: String,

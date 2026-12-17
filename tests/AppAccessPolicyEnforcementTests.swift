@@ -143,11 +143,12 @@ private enum AppAccessPolicyEnforcementTests {
             AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_wait", hasRef: false),
             AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_dialog_inspect"),
             AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_menu_bar_extras"),
+            AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_dock_app_item"),
             AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_window", action: "list", appScoped: true),
             AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_menu_resolve"),
             AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_prepare_web_accessibility")
         ]
-        check("AX route mapping covers tree, search, dialog, app-owned menu extras, scoped window, menu, and web setup",
+        check("AX route mapping covers tree, search, dialog, app-owned menus, Dock item, scoped window, and web setup",
               observationRoutes.allSatisfy { $0 != nil } &&
                 AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_window", action: "list", appScoped: false)?.requiredOperations == nil &&
                 AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_window", action: "focus", appScoped: true) == nil &&
@@ -249,6 +250,21 @@ private enum AppAccessPolicyEnforcementTests {
                 AppAccessPolicyEnforcement.allowsAXObservationRequest(
                     state: observationOnlyState, route: menuBarExtrasRoute,
                     target: .identified(exactAXIdentity)))
+        let dockAppItemRoute = AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_dock_app_item")!
+        var dockAXReads = 0
+        var dockAXActions = 0
+        check("Dock app-item discovery requires only the exact app observation grant and dispatches no action",
+              !dockAppItemRoute.requiresRefOwner && dockAppItemRoute.requiredOperations == [.observation]
+                && !FakeAXObservationGate.dispatch(
+                    state: observationDeniedState, route: dockAppItemRoute,
+                    target: .identified(exactAXIdentity), axReadCount: &dockAXReads,
+                    axActionCount: &dockAXActions)
+                && dockAXReads == 0 && dockAXActions == 0
+                && FakeAXObservationGate.dispatch(
+                    state: observationOnlyState, route: dockAppItemRoute,
+                    target: .identified(exactAXIdentity), axReadCount: &dockAXReads,
+                    axActionCount: &dockAXActions)
+                && dockAXReads == 1 && dockAXActions == 0)
         check("menu mutation needs foreground grant before any AX read or AXPress",
               !FakeAXObservationGate.dispatch(
                 state: observationOnlyState, route: menuMutationRoute,

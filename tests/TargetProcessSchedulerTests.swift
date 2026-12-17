@@ -68,6 +68,7 @@ private enum TargetProcessSchedulerTests {
 
         testIdentityAndRoutePolicy()
         testMenuBarExtraTargetScheduling()
+        testDockApplicationItemTargetScheduling()
         testMenuBarExtraAccessoryIdentityRevalidationWiring()
         testScreenshotMarkupLockPlanWiring()
         testWindowReferenceGenerationGuardWiring()
@@ -292,6 +293,36 @@ private enum TargetProcessSchedulerTests {
         check("ambiguous app name has no process identity to schedule",
               ambiguousCandidate == .menuBarExtraAppQuery("Shared Status Name", pid: nil)
                 && ambiguousResolution == nil)
+    }
+
+    private static func testDockApplicationItemTargetScheduling() {
+        let query = "org.example.dock-target"
+        let candidate = route("mac_dock_app_item", ["app": query])
+        let lockPlan = TargetProcessOperationLockPlan.make(
+            tool: "mac_dock_app_item", arguments: ["app": query],
+            isInputTool: false, hasObservationScope: true,
+            mutatingMenuOperation: false)
+        check("Dock app-item reads use a target-scoped regular-app lease",
+              candidate == .appQuery(query, pid: nil)
+                && lockPlan == .processTarget(.appQuery(query, pid: nil))
+                && TargetProcessRoutePolicy.mutationScope(
+                    tool: "mac_dock_app_item", arguments: ["app": query],
+                    mutatingMenuOperation: false) == .none)
+
+        let missing = TargetProcessOperationLockPlan.make(
+            tool: "mac_dock_app_item", arguments: [:],
+            isInputTool: false, hasObservationScope: true,
+            mutatingMenuOperation: false)
+        let blank = route("mac_dock_app_item", ["app": " \n "])
+        let first = makeIdentity(pid: 981, seconds: 1_700_000_091, microseconds: 91,
+                                 bundle: query)
+        let second = makeIdentity(pid: 982, seconds: 1_700_000_092, microseconds: 92,
+                                  bundle: "org.example.dock-other")
+        let descriptors = [TargetProcessAppDescriptor(identity: first, localizedName: "Dock Target"),
+                           TargetProcessAppDescriptor(identity: second, localizedName: "Dock Target")]
+        check("missing and ambiguous Dock targets never resolve to one app lease",
+              missing == .globalExclusive && blank == nil
+                && TargetProcessIdentityResolver.unique(query: "Dock Target", from: descriptors) == nil)
     }
 
     private static func testMenuBarExtraAccessoryIdentityRevalidationWiring() {
