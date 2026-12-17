@@ -364,3 +364,6 @@ python3 -B "$project_dir/tests/test_maccontrol_operation_timeline.py"
 python3 -B "$project_dir/tests/test_maccontrol_native_app_workflow.py"
 # Production sync/async stdio clients use only the dedicated synthetic child fixture.
 python3 -B "$project_dir/tests/test_maccontrol_native_app_workflow_integration.py"
+# Native AX visual handoff is offline; stdio integration uses only a dedicated synthetic screenshot fixture.
+python3 -B "$project_dir/tests/test_maccontrol_native_app_visual_handoff.py"
+python3 -B "$project_dir/tests/test_maccontrol_native_app_visual_handoff_integration.py"
