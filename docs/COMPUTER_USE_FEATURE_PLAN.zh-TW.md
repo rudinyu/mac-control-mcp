@@ -76,6 +76,8 @@
 
 真實聊天 App 的測試只操作搜尋欄，保留使用者原有查詢，只有當次測試字串可以清除。Enter 與送出效果在合成視窗測。公開結果只留版本、尺寸、計數、前景是否改變和通過狀態。聊天內容及桌面截圖留在測試端。
 
+**本機 BrowserWorkflow × 合成聊天室整合（2026-12-18）：**`tests/test_synthetic_chat_workflow_integration.py` 以 production `BrowserWorkflowRunner` 和確定性的 browser-tool transport 執行搜尋、唯一選取 `alex-02`、草稿及一次送出；測試從 loopback receiver 核對實際 thread ID、草稿和 send/event 計數。此整合不啟動瀏覽器或 GUI，也不驗證真實 extension、DOM、AX 或純視覺路徑。
+
 仿照 OpenAI CUA sample 每次從乾淨範本開始的做法，加入可重設的本機情境。第一個是有同名結果、搜尋延遲和送出計數的模擬聊天室，之後的表單、畫布各由需要它的功能加入。測試從接收端核對實際選取項目、文字或筆畫。同一情境可重跑並比較 DOM、AX 和純畫面路徑，全程使用測試資料。[OpenAI CUA sample 測試情境](https://github.com/openai/openai-cua-sample-app/blob/6dd34b40acc1d002696ccd41aaf0a1f2f2be290c/labs/docs/README.md)
 
 ### 2．合併觀察、效果判讀與下一步提示
