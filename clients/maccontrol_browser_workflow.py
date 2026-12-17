@@ -109,6 +109,7 @@ class WorkflowStep:
     present: bool = True
     skip_if_missing: bool = False
     include_diff: bool = False
+    require_file_selected: Locator | None = None
 
     @classmethod
     def locate(
@@ -127,9 +128,11 @@ class WorkflowStep:
         text: str | None = None,
         timeout_ms: int = 5_000,
         skip_if_missing: bool = False,
+        require_file_selected: Locator | None = None,
     ) -> "WorkflowStep":
         return cls(step_id=step_id, kind="action", locator=Locator(role, label), action=action,
-                   text=text, timeout_ms=timeout_ms, skip_if_missing=skip_if_missing)
+                   text=text, timeout_ms=timeout_ms, skip_if_missing=skip_if_missing,
+                   require_file_selected=require_file_selected)
 
     @classmethod
     def wait_for_text(
@@ -657,6 +660,7 @@ class BrowserWorkflowRunner:
                         cancelled=cancelled,
                         step_kind=step.kind,
                         action=step.action,
+                        strict_controls=step.require_file_selected is not None,
                     )
                 except _RunnerStop as stop:
                     record.state = stop.step_state
@@ -684,6 +688,12 @@ class BrowserWorkflowRunner:
                     record.state = "invalid_snapshot"
                     stop_reason = "invalid_snapshot"
                     break
+                if step.require_file_selected is not None:
+                    gate_state = self._file_selection_gate(snapshot["items"], step.require_file_selected)
+                    if gate_state is not None:
+                        record.state = gate_state
+                        stop_reason = gate_state
+                        break
                 if self._is_cancelled(cancelled):
                     record.state = "cancelled"
                     stop_reason = "cancelled"
@@ -1116,6 +1126,24 @@ class BrowserWorkflowRunner:
         return matches
 
     @classmethod
+    def _file_selection_gate(
+        cls, items: Sequence[Any], locator: Locator
+    ) -> str | None:
+        """Return a fixed failure state unless one named file input is selected."""
+
+        matches = cls._matching_items(items, locator)
+        if len(matches) > 1:
+            return "file_input_ambiguous"
+        if len(matches) != 1:
+            return "file_selection_unconfirmed"
+        item = matches[0]
+        if item.get("tag") != "input" or item.get("type") != "file":
+            return "file_selection_unconfirmed"
+        if type(item.get("file_selected")) is not bool or item["file_selected"] is not True:
+            return "file_selection_unconfirmed"
+        return None
+
+    @classmethod
     def _match_count(cls, items: Sequence[Any], locator: Locator | None) -> int:
         return len(cls._matching_items(items, locator))
 
@@ -1195,6 +1223,18 @@ class BrowserWorkflowRunner:
                     raise WorkflowDefinitionError("role and label must be nonempty and bounded")
             elif step.locator is not None:
                 raise WorkflowDefinitionError("only locator steps accept a locator")
+            if step.require_file_selected is not None:
+                gate_locator = step.require_file_selected
+                if step.kind != "action":
+                    raise WorkflowDefinitionError("only action steps accept require_file_selected")
+                if (not isinstance(gate_locator, Locator) or not isinstance(gate_locator.role, str) or
+                        not isinstance(gate_locator.label, str)):
+                    raise WorkflowDefinitionError("require_file_selected must name a file-input locator")
+                if gate_locator.role != "file":
+                    raise WorkflowDefinitionError("require_file_selected role must be file")
+                if (not gate_locator.role or len(gate_locator.role) > 64 or
+                        not gate_locator.label or len(gate_locator.label) > 512):
+                    raise WorkflowDefinitionError("file-input role and label must be nonempty and bounded")
             if step.kind == "action":
                 if not isinstance(step.action, str) or step.action not in _ACTIONS:
                     raise WorkflowDefinitionError("action step must name one supported browser action")
@@ -1251,6 +1291,7 @@ def _workflow_to_json(workflow: BrowserWorkflow, *, include_sensitive_text: bool
 
     has_sensitive_text = any(
         (step.locator is not None and bool(step.locator.label))
+        or (step.require_file_selected is not None and bool(step.require_file_selected.label))
         or step.text is not None
         or step.expected_text is not None
         or step.url is not None
@@ -1270,6 +1311,11 @@ def _workflow_to_json(workflow: BrowserWorkflow, *, include_sensitive_text: bool
         }
         if step.locator is not None:
             item["locator"] = {"role": step.locator.role, "label": step.locator.label}
+        if step.require_file_selected is not None:
+            item["require_file_selected"] = {
+                "role": step.require_file_selected.role,
+                "label": step.require_file_selected.label,
+            }
         if step.action is not None:
             item["action"] = step.action
         if step.text is not None:
@@ -1383,6 +1429,8 @@ def _workflow_step_from_json(value: Any) -> WorkflowStep:
                 fields.add("text")
             if "skip_if_missing" in value:
                 fields.add("skip_if_missing")
+            if "require_file_selected" in value:
+                fields.add("require_file_selected")
         else:
             fields = base_fields
         item = _require_workflow_json_fields(value, fields)
@@ -1396,6 +1444,13 @@ def _workflow_step_from_json(value: Any) -> WorkflowStep:
             return WorkflowStep(step_id=step_id, kind=kind, locator=locator, timeout_ms=item["timeout_ms"])
         action = _require_workflow_json_string(item["action"])
         text = _require_workflow_json_string(item["text"]) if "text" in item else None
+        file_input_locator = None
+        if "require_file_selected" in item:
+            gate_data = _require_workflow_json_fields(item["require_file_selected"], {"role", "label"})
+            file_input_locator = Locator(
+                _require_workflow_json_string(gate_data["role"]),
+                _require_workflow_json_string(gate_data["label"]),
+            )
         return WorkflowStep(
             step_id=step_id,
             kind=kind,
@@ -1404,6 +1459,7 @@ def _workflow_step_from_json(value: Any) -> WorkflowStep:
             text=text,
             timeout_ms=item["timeout_ms"],
             skip_if_missing=item.get("skip_if_missing", False),
+            require_file_selected=file_input_locator,
         )
     if kind == "wait_visible_text":
         fields = {"step_id", "kind", "expected_text", "timeout_ms", "poll_interval_ms"}
@@ -1489,6 +1545,8 @@ def _validate_workflow_unicode(workflow: BrowserWorkflow) -> None:
         values.extend((step.step_id, step.kind))
         if step.locator is not None:
             values.extend((step.locator.role, step.locator.label))
+        if step.require_file_selected is not None:
+            values.extend((step.require_file_selected.role, step.require_file_selected.label))
         if step.action is not None:
             values.append(step.action)
         if step.text is not None:
@@ -1825,6 +1883,7 @@ class AsyncBrowserWorkflowRunner(BrowserWorkflowRunner):
                         cancelled=cancelled,
                         step_kind=step.kind,
                         action=step.action,
+                        strict_controls=step.require_file_selected is not None,
                     )
                 except _RunnerStop as stop:
                     record.state = stop.step_state
@@ -1852,6 +1911,12 @@ class AsyncBrowserWorkflowRunner(BrowserWorkflowRunner):
                     record.state = "invalid_snapshot"
                     stop_reason = "invalid_snapshot"
                     break
+                if step.require_file_selected is not None:
+                    gate_state = self._file_selection_gate(snapshot["items"], step.require_file_selected)
+                    if gate_state is not None:
+                        record.state = gate_state
+                        stop_reason = gate_state
+                        break
                 if self._is_cancelled(cancelled):
                     record.state = "cancelled"
                     stop_reason = "cancelled"

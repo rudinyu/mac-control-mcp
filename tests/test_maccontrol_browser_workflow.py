@@ -105,6 +105,7 @@ class FakeBrowserMCP:
         self.filled_value: str | None = None
         self.duplicate_target = False
         self.snapshot_browser: str | None = None
+        self.snapshot_tab_id: int | None = None
         self.omit_snapshot_browser = False
         self.omit_snapshot_busy = False
         self.omit_snapshot_title = False
@@ -136,6 +137,7 @@ class FakeBrowserMCP:
         self.active_content_scan_index = 0
         self.error_content_cursor: str | None = None
         self.snapshot_items_sequence: list[list[dict[str, Any]]] | None = None
+        self.extra_snapshot_items: list[dict[str, Any]] = []
 
     def __call__(
         self,
@@ -189,13 +191,20 @@ class FakeBrowserMCP:
                               "ref": f"mc-{self.snapshot_count + 100:032x}"})
             if self.malformed_item:
                 items.append({"text": self.target_text})
+            items.extend(
+                {
+                    **item,
+                    "ref": f"mc-{self.snapshot_count + 300 + item_index:032x}",
+                }
+                for item_index, item in enumerate(self.extra_snapshot_items)
+            )
             evidence: dict[str, Any] = {
                 "source": f"{arguments['browser']}-web-extension",
                 "connected": True,
                 "user_action_required": False,
                 "busy": False,
                 "owner_active": False,
-                "tab_id": arguments["tab_id"],
+                "tab_id": self.snapshot_tab_id if self.snapshot_tab_id is not None else arguments["tab_id"],
                 "url": self.page_url,
                 "title": self.page_title,
                 "items": items,
@@ -399,6 +408,179 @@ class BrowserWorkflowTests(unittest.TestCase):
         self.assertEqual(report["steps"][0]["state"], "dispatched_unverified")
         self.assertIsNone(report["last_confirmed_step_id"])
         self.assertIs(report["steps"][0]["verified"], False)
+
+    def test_file_selection_gate_uses_the_action_target_snapshot_and_emits_no_file_data(self) -> None:
+        file_label = "FILE_GATE_INPUT_LABEL_PRIVATE"
+        filename = "FILE_GATE_FILENAME_PRIVATE"
+        path = "FILE_GATE_PATH_PRIVATE"
+        payload = "FILE_GATE_BYTES_PRIVATE"
+        fake = FakeBrowserMCP()
+        fake.extra_snapshot_items = [{
+            "role": "file",
+            "text": file_label,
+            "tag": "input",
+            "type": "file",
+            "disabled": False,
+            "file_selected": True,
+        }]
+        fake.page_url = f"https://private.example.test/{path}?filename={filename}"
+        fake.page_title = filename
+        fake.action_message = payload
+        timeline = OperationTimeline()
+        runner = self.make_runner(fake, timeline=timeline)
+        runner.register(BrowserWorkflow(
+            "file_selection_gate",
+            "chrome",
+            17,
+            (WorkflowStep.act(
+                "submit", role="textbox", label="Search", action="click",
+                require_file_selected=Locator("file", file_label),
+            ),),
+        ))
+
+        result = runner.run("file_selection_gate")
+
+        self.assertEqual(result.state, "completed")
+        self.assertEqual(result.steps[0].state, "dispatched_unverified")
+        self.assertEqual(result.steps[0].match_count, 1)
+        self.assertEqual(fake.snapshot_count, 1)
+        self.assertEqual([name for name, _, _ in fake.calls], [
+            "mac_browser_snapshot", "mac_browser_action",
+        ])
+        self.assertEqual(fake.action_calls[0]["ref"], fake.snapshot_refs[0])
+        serialized = json.dumps(result.as_dict(), sort_keys=True) + timeline.to_json()
+        for secret in (file_label, filename, path, payload, fake.snapshot_refs[0]):
+            self.assertNotIn(secret, serialized)
+
+    def test_file_selection_gate_fails_closed_for_unconfirmed_or_ambiguous_evidence(self) -> None:
+        file_label = "FILE_GATE_FAIL_LABEL_PRIVATE"
+        scenarios = (
+            "false", "missing", "wrong_type", "not_file", "ambiguous", "truncated",
+            "wrong_browser", "wrong_tab", "missing_match", "file_metadata",
+        )
+        expected_reasons = {
+            "false": "file_selection_unconfirmed",
+            "missing": "file_selection_unconfirmed",
+            "wrong_type": "snapshot_unavailable",
+            "not_file": "snapshot_unavailable",
+            "ambiguous": "file_input_ambiguous",
+            "truncated": "snapshot_unavailable",
+            "wrong_browser": "snapshot_unavailable",
+            "wrong_tab": "snapshot_unavailable",
+            "missing_match": "file_selection_unconfirmed",
+            "file_metadata": "snapshot_unavailable",
+        }
+        for scenario in scenarios:
+            with self.subTest(scenario=scenario):
+                fake = FakeBrowserMCP()
+                file_item: dict[str, Any] = {
+                    "role": "file", "text": file_label, "tag": "input", "type": "file",
+                    "disabled": False, "file_selected": True,
+                }
+                if scenario == "false":
+                    file_item["file_selected"] = False
+                elif scenario == "missing":
+                    file_item.pop("file_selected")
+                elif scenario == "wrong_type":
+                    file_item["file_selected"] = 1
+                elif scenario == "not_file":
+                    file_item.pop("type")
+                    file_item["tag"] = "button"
+                elif scenario == "ambiguous":
+                    fake.extra_snapshot_items = [dict(file_item), dict(file_item)]
+                elif scenario == "truncated":
+                    fake.truncated_snapshot = True
+                elif scenario == "wrong_browser":
+                    fake.snapshot_browser = "firefox"
+                elif scenario == "wrong_tab":
+                    fake.snapshot_tab_id = 18
+                elif scenario == "missing_match":
+                    file_item["text"] = "DIFFERENT_FILE_INPUT_LABEL"
+                elif scenario == "file_metadata":
+                    file_item["file_count"] = "FILE_GATE_PRIVATE_FILE_COUNT_SENTINEL"
+                    file_item["files"] = [{
+                        "name": "FILE_GATE_PRIVATE_FILENAME_SENTINEL",
+                        "path": "FILE_GATE_PRIVATE_PATH_SENTINEL",
+                        "bytes": "FILE_GATE_PRIVATE_BYTES_SENTINEL",
+                    }]
+                if scenario != "ambiguous":
+                    fake.extra_snapshot_items = [file_item]
+                timeline = OperationTimeline()
+                runner = self.make_runner(fake, timeline=timeline)
+                runner.register(BrowserWorkflow(
+                    f"file_gate_{scenario}", "chrome", 17,
+                    (WorkflowStep.act(
+                        "submit", role="textbox", label="Search", action="click",
+                        require_file_selected=Locator("file", file_label),
+                    ),),
+                ))
+
+                result = runner.run(f"file_gate_{scenario}")
+
+                self.assertEqual(result.state, "stopped")
+                self.assertEqual(result.stop_reason, expected_reasons[scenario])
+                expected_state = "failed" if expected_reasons[scenario] == "snapshot_unavailable" else expected_reasons[scenario]
+                self.assertEqual(result.steps[0].state, expected_state)
+                self.assertEqual(fake.snapshot_count, 1)
+                self.assertEqual(fake.action_calls, [])
+                self.assertEqual([name for name, _, _ in fake.calls], ["mac_browser_snapshot"])
+                serialized = json.dumps(result.as_dict(), sort_keys=True) + timeline.to_json()
+                for secret in (
+                    file_label, "FILE_GATE_PRIVATE_FILENAME_SENTINEL",
+                    "FILE_GATE_PRIVATE_PATH_SENTINEL", "FILE_GATE_PRIVATE_BYTES_SENTINEL",
+                    "FILE_GATE_PRIVATE_FILE_COUNT_SENTINEL", "file_count",
+                ):
+                    self.assertNotIn(secret, serialized)
+
+    def test_file_selection_gate_json_is_opt_in_and_backward_compatible(self) -> None:
+        legacy = BrowserWorkflow(
+            "legacy_action", "chrome", 17,
+            (WorkflowStep.act("submit", role="button", label="Upload", action="click"),),
+        )
+        legacy_json = legacy.to_json(include_sensitive_text=True)
+        legacy_restored = BrowserWorkflow.from_json(legacy_json, tab_id=19)
+        self.assertIsNone(legacy_restored.steps[0].require_file_selected)
+        self.assertEqual(legacy_restored.to_json(include_sensitive_text=True), legacy_json)
+
+        gate_locator = Locator("file", "FILE_GATE_JSON_LABEL_PRIVATE")
+        gated = BrowserWorkflow(
+            "gated_action", "chrome", 17,
+            (WorkflowStep.act(
+                "submit", role="button", label="Upload", action="click",
+                require_file_selected=gate_locator,
+            ),),
+        )
+        with self.assertRaises(WorkflowDefinitionError):
+            gated.to_json()
+        encoded = gated.to_json(include_sensitive_text=True)
+        payload = json.loads(encoded)
+        self.assertEqual(payload["steps"][0]["require_file_selected"], {
+            "role": "file", "label": gate_locator.label,
+        })
+        restored = BrowserWorkflow.from_json(encoded, tab_id=20)
+        self.assertEqual(restored.steps[0].require_file_selected, gate_locator)
+        self.assertEqual(restored.to_json(include_sensitive_text=True), encoded)
+
+        malformed = json.loads(encoded)
+        malformed["steps"][0]["require_file_selected"] = {"role": "file", "label": "x", "extra": "x"}
+        with self.assertRaises(WorkflowDefinitionError):
+            BrowserWorkflow.from_json(json.dumps(malformed), tab_id=17)
+
+    def test_file_selection_gate_rejects_a_locator_with_a_non_file_role(self) -> None:
+        fake = FakeBrowserMCP()
+        runner = self.make_runner(fake)
+        workflow = BrowserWorkflow(
+            "wrong_file_gate_role", "chrome", 17,
+            (WorkflowStep.act(
+                "submit", role="button", label="Upload", action="click",
+                require_file_selected=Locator("button", "Choose a test file"),
+            ),),
+        )
+
+        with self.assertRaises(WorkflowDefinitionError):
+            runner.register(workflow)
+
+        self.assertEqual(fake.calls, [])
 
     def test_action_zero_match_still_stops_when_skip_if_missing_is_default(self) -> None:
         fake = FakeBrowserMCP()
@@ -3211,6 +3393,67 @@ class AsyncBrowserWorkflowTests(unittest.IsolatedAsyncioTestCase):
         ])
         self.assertNotIn("ASYNC_ACTION_SKIP_MATCH_LABEL_SENTINEL", timeline.to_json())
         self.assertNotIn("ASYNC_ACTION_SKIP_MATCH_LABEL_SENTINEL", json.dumps(result.as_dict(), sort_keys=True))
+
+    async def test_async_file_selection_gate_matches_sync_pass_and_fail_closed_behavior(self) -> None:
+        file_label = "ASYNC_FILE_GATE_INPUT_LABEL_PRIVATE"
+        scenarios = ("true", "false", "missing", "wrong_type", "ambiguous", "truncated", "wrong_tab")
+        expected_reasons = {
+            "false": "file_selection_unconfirmed",
+            "missing": "file_selection_unconfirmed",
+            "wrong_type": "snapshot_unavailable",
+            "ambiguous": "file_input_ambiguous",
+            "truncated": "snapshot_unavailable",
+            "wrong_tab": "snapshot_unavailable",
+        }
+        for scenario in scenarios:
+            with self.subTest(scenario=scenario):
+                fake = FakeBrowserMCP()
+                file_item: dict[str, Any] = {
+                    "role": "file", "text": file_label, "tag": "input", "type": "file",
+                    "disabled": False, "file_selected": True,
+                }
+                if scenario == "false":
+                    file_item["file_selected"] = False
+                elif scenario == "missing":
+                    file_item.pop("file_selected")
+                elif scenario == "wrong_type":
+                    file_item["file_selected"] = "true"
+                elif scenario == "ambiguous":
+                    fake.extra_snapshot_items = [dict(file_item), dict(file_item)]
+                elif scenario == "truncated":
+                    fake.truncated_snapshot = True
+                elif scenario == "wrong_tab":
+                    fake.snapshot_tab_id = 18
+                if scenario != "ambiguous":
+                    fake.extra_snapshot_items = [file_item]
+                runner, transport, _ = self.make_runner(fake)
+                runner.register(BrowserWorkflow(
+                    f"async_file_gate_{scenario}", "chrome", 17,
+                    (WorkflowStep.act(
+                        "submit", role="textbox", label="Search", action="click",
+                        require_file_selected=Locator("file", file_label),
+                    ),),
+                ))
+
+                result = await runner.run(f"async_file_gate_{scenario}")
+
+                if scenario == "true":
+                    self.assertEqual(result.state, "completed")
+                    self.assertEqual(result.steps[0].state, "dispatched_unverified")
+                    self.assertEqual(fake.snapshot_count, 1)
+                    self.assertEqual(len(fake.action_calls), 1)
+                    self.assertEqual(fake.action_calls[0]["ref"], fake.snapshot_refs[0])
+                    self.assertEqual([name for name, _, _ in transport.calls], [
+                        "mac_browser_snapshot", "mac_browser_action",
+                    ])
+                else:
+                    self.assertEqual(result.state, "stopped")
+                    self.assertEqual(result.stop_reason, expected_reasons[scenario])
+                    expected_state = "failed" if expected_reasons[scenario] == "snapshot_unavailable" else expected_reasons[scenario]
+                    self.assertEqual(result.steps[0].state, expected_state)
+                    self.assertEqual(fake.snapshot_count, 1)
+                    self.assertEqual(fake.action_calls, [])
+                    self.assertEqual([name for name, _, _ in transport.calls], ["mac_browser_snapshot"])
 
     async def test_async_action_skip_if_missing_fails_closed_for_ambiguity_invalid_snapshot_cancel_and_errors(self) -> None:
         scenarios = ("ambiguous", "truncated", "malformed", "mismatched", "mcp_error", "timeout", "transport_error", "cancelled")
