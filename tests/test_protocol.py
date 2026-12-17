@@ -180,7 +180,7 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertEqual(
             {tool["name"] for tool in listed},
             {
-                "mac_status", "mac_diagnostics", "mac_curtain_status", "mac_curtain_enable", "mac_list_apps", "mac_launch_app", "mac_screenshot", "mac_screenshot_markup", "mac_request_screen_recording", "mac_ui_tree", "mac_dialog_inspect", "mac_menu_resolve", "mac_prepare_web_accessibility", "mac_ax_action", "mac_ax_select_text", "mac_find", "mac_wait", "mac_window", "mac_agent_display", "mac_record_start",
+                "mac_status", "mac_diagnostics", "mac_curtain_status", "mac_curtain_enable", "mac_list_apps", "mac_menu_bar_extras", "mac_launch_app", "mac_screenshot", "mac_screenshot_markup", "mac_request_screen_recording", "mac_ui_tree", "mac_dialog_inspect", "mac_menu_resolve", "mac_prepare_web_accessibility", "mac_ax_action", "mac_ax_select_text", "mac_find", "mac_wait", "mac_window", "mac_agent_display", "mac_record_start",
                 "mac_record_status", "mac_record_stop", "mac_mouse", "mac_scroll", "mac_type_text", "mac_paste_file", "mac_paste_clipboard", "mac_key",
                 "mac_computer_use",
                 "mac_browser_tabs", "mac_browser_snapshot", "mac_browser_action",
@@ -189,6 +189,28 @@ class MCPProtocolTests(unittest.TestCase):
         )
         check_tool_descriptions(self, listed)
         check_output_schemas(self, listed)
+        menu_extras = listed_by_name["mac_menu_bar_extras"]
+        self.assertEqual(menu_extras["inputSchema"]["required"], ["app"])
+        self.assertEqual(set(menu_extras["inputSchema"]["properties"]), {"app"})
+        self.assertEqual(menu_extras["inputSchema"]["properties"]["app"]["maxLength"], 200)
+        self.assertFalse(menu_extras["inputSchema"]["additionalProperties"])
+        self.assertEqual(menu_extras["outputSchema"]["properties"]["status"]["enum"],
+                         ["found", "none", "unknown", "unavailable"])
+        self.assertEqual(menu_extras["outputSchema"]["properties"]["app"]["type"], ["string", "null"])
+        self.assertEqual(menu_extras["outputSchema"]["properties"]["bundle_id"]["type"], ["string", "null"])
+        self.assertEqual(menu_extras["outputSchema"]["properties"]["pid"]["type"], ["integer", "null"])
+        self.assertEqual(menu_extras["outputSchema"]["properties"]["items"]["maxItems"], 32)
+        extra_item = menu_extras["outputSchema"]["properties"]["items"]["items"]
+        self.assertEqual(set(extra_item["properties"]), {"index", "label", "label_truncated"})
+        self.assertEqual(extra_item["properties"]["label"]["maxLength"], 120)
+        self.assertTrue(menu_extras["annotations"]["readOnlyHint"])
+        self.assertFalse(menu_extras["annotations"].get("destructiveHint", False))
+        self.assertFalse(menu_extras["annotations"].get("idempotentHint", False))
+        for phrase in ("NSAccessibilityExtrasMenuBarAttribute", "does not query system-wide",
+                       "does not activate the app", "AXValue", "Safari is excluded"):
+            self.assertIn(phrase, menu_extras["description"])
+        for forbidden in ("path", "screenshot", "value", "actions", "ref"):
+            self.assertNotIn(forbidden, menu_extras["outputSchema"]["properties"])
         browser_snapshot = listed_by_name["mac_browser_snapshot"]
         snapshot_item = browser_snapshot["outputSchema"]["properties"]["items"]["items"]
         self.assertEqual(snapshot_item["type"], "object")

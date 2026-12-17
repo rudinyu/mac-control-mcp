@@ -67,6 +67,8 @@ private enum TargetProcessSchedulerTests {
         }
 
         testIdentityAndRoutePolicy()
+        testMenuBarExtraTargetScheduling()
+        testMenuBarExtraAccessoryIdentityRevalidationWiring()
         testScreenshotMarkupLockPlanWiring()
         testWindowReferenceGenerationGuardWiring()
         testDifferentProcessesOverlap()
@@ -253,6 +255,103 @@ private enum TargetProcessSchedulerTests {
               && foreground.targetRoute == nil)
     }
 
+    private static func testMenuBarExtraTargetScheduling() {
+        let query = "org.example.status.utility"
+        let candidate = route("mac_menu_bar_extras", ["app": query])
+        let lockPlan = TargetProcessOperationLockPlan.make(
+            tool: "mac_menu_bar_extras", arguments: ["app": query],
+            isInputTool: false, hasObservationScope: true,
+            mutatingMenuOperation: false)
+        check("app-owned menu extra read maps to its explicit app process target",
+              candidate == .menuBarExtraAppQuery(query, pid: nil)
+                && lockPlan == .processTarget(.menuBarExtraAppQuery(query, pid: nil)))
+
+        let missingCandidate = route("mac_menu_bar_extras", [:])
+        let blankCandidate = route("mac_menu_bar_extras", ["app": " \n "])
+        let missingLockPlan = TargetProcessOperationLockPlan.make(
+            tool: "mac_menu_bar_extras", arguments: [:],
+            isInputTool: false, hasObservationScope: true,
+            mutatingMenuOperation: false)
+        check("missing or blank app target fails closed to the global lease",
+              missingCandidate == nil && blankCandidate == nil
+                && missingLockPlan == .globalExclusive)
+
+        let first = makeIdentity(pid: 991, seconds: 1_700_000_099, microseconds: 99,
+                                 bundle: "org.example.status.first")
+        let second = makeIdentity(pid: 992, seconds: 1_700_000_100, microseconds: 100,
+                                  bundle: "org.example.status.second")
+        let ambiguousApps = [
+            TargetProcessAppDescriptor(identity: first, localizedName: "Shared Status Name"),
+            TargetProcessAppDescriptor(identity: second, localizedName: "Shared Status Name")
+        ]
+        let ambiguousCandidate = route("mac_menu_bar_extras", ["app": "Shared Status Name"])
+        let ambiguousResolution: TargetProcessIdentity? = {
+            guard case .menuBarExtraAppQuery(let query, let pid) = ambiguousCandidate else { return nil }
+            return TargetProcessIdentityResolver.unique(query: query, pid: pid, from: ambiguousApps)
+        }()
+        check("ambiguous app name has no process identity to schedule",
+              ambiguousCandidate == .menuBarExtraAppQuery("Shared Status Name", pid: nil)
+                && ambiguousResolution == nil)
+    }
+
+    private static func testMenuBarExtraAccessoryIdentityRevalidationWiring() {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/MacControl/MacControl.swift")
+        guard let source = try? String(contentsOf: sourceURL, encoding: .utf8),
+              let resolverStart = source.range(of: "private func resolveScheduledTargetIdentity("),
+              let resolverEnd = source.range(of: "private func processIdentityForScheduling(",
+                                             range: resolverStart.lowerBound..<source.endIndex),
+              let applicationStart = source.range(of: "private func currentMenuBarExtraScheduledApplication("),
+              let waitingStart = source.range(of: "private func scheduledTargetStillMatches(",
+                                              range: applicationStart.lowerBound..<source.endIndex),
+              let waitingEnd = source.range(of: "private func pinnedScheduledApplication(",
+                                            range: waitingStart.lowerBound..<source.endIndex),
+              let menuExtrasStart = source.range(of: "private func menuBarExtras(_ args: [String: Any])"),
+              let menuExtrasEnd = source.range(of: "private func menuBarExtrasResult(",
+                                               range: menuExtrasStart.lowerBound..<source.endIndex),
+              let targetResolverStart = source.range(of: "private func menuBarExtrasTargetApplication("),
+              let targetResolverEnd = source.range(of: "private func menuBarExtraProcessIdentity(",
+                                                   range: targetResolverStart.lowerBound..<source.endIndex) else {
+            check("load menu extra scheduler identity wiring", false)
+            return
+        }
+        let resolver = source[resolverStart.lowerBound..<resolverEnd.lowerBound]
+        let application = source[applicationStart.lowerBound..<waitingStart.lowerBound]
+        let waiting = source[waitingStart.lowerBound..<waitingEnd.lowerBound]
+        let menuExtras = source[menuExtrasStart.lowerBound..<menuExtrasEnd.lowerBound]
+        let targetResolver = source[targetResolverStart.lowerBound..<targetResolverEnd.lowerBound]
+        let revalidateBeforeAXRead: Bool = {
+            guard let revalidation = menuExtras.range(of: "let readTarget = try menuBarExtrasTargetApplication"),
+                  let axRead = menuExtras.range(of: "let snapshot = MenuBarExtraAXReader().snapshot(for: owner)") else {
+                return false
+            }
+            return revalidation.lowerBound < axRead.lowerBound
+        }()
+        check("menu extra scheduler resolves regular and accessory GUI apps",
+              resolver.contains("case .menuBarExtraAppQuery") && resolver.contains("guiApps()")
+                && application.contains("activationPolicy == .accessory"))
+        check("menu extra process identity is revalidated after waiting",
+              waiting.contains("case .menuBarExtraAppQuery")
+                && waiting.contains("currentMenuBarExtraScheduledApplication(identity, query: query)")
+                && waiting.contains("resolveScheduledTargetIdentity(candidate) == identity"))
+        check("menu extra handler keeps and revalidates the scheduler-pinned process before AX read",
+              menuExtras.contains("pinnedTargetIdentity = activeTargetProcessIdentity")
+                && menuExtras.contains("menuBarExtrasTargetApplication(query, pinnedIdentity: pinnedTargetIdentity)")
+                && menuExtras.contains("let expectedTargetIdentity = pinnedTargetIdentity ?? resolvedTargetIdentity")
+                && menuExtras.contains("menuBarExtrasTargetApplication(query, pinnedIdentity: expectedTargetIdentity)")
+                && menuExtras.contains("processIdentityForScheduling(readTarget) == expectedTargetIdentity")
+                && revalidateBeforeAXRead)
+        check("menu extra target selection uses only GUI apps and exact process identity",
+              targetResolver.contains("guiApps()")
+                && targetResolver.contains("MenuBarExtraTargetResolver.resolve(query: query, from: candidates)")
+                && targetResolver.contains("processIdentityForScheduling(application) == exactIdentity")
+                && targetResolver.contains("menuBarExtraProcessIdentity(pinnedIdentity) != identity"))
+        check("menu extra query validation uses the schema's Unicode scalar length",
+              source.contains("app.unicodeScalars.count <= 200")
+                && menuExtras.contains("query.unicodeScalars.count <= 200"))
+    }
+
     private static func testWindowReferenceGenerationGuardWiring() {
         let sourceURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent()
@@ -286,12 +385,34 @@ private enum TargetProcessSchedulerTests {
 
     private static func testDifferentProcessesOverlap() {
         let scope = uniqueScope()
-        let first = makeIdentity(pid: 501, seconds: 1_700_000_001, microseconds: 1)
-        let second = makeIdentity(pid: 502, seconds: 1_700_000_002, microseconds: 2)
+        let first = makeIdentity(pid: 501, seconds: 1_700_000_001, microseconds: 1,
+                                 bundle: "org.example.status.one")
+        let second = makeIdentity(pid: 502, seconds: 1_700_000_002, microseconds: 2,
+                                  bundle: "org.example.status.two")
+        let descriptors = [
+            TargetProcessAppDescriptor(identity: first, localizedName: "Status One"),
+            TargetProcessAppDescriptor(identity: second, localizedName: "Status Two")
+        ]
+        let firstPlan = TargetProcessOperationLockPlan.make(
+            tool: "mac_menu_bar_extras", arguments: ["app": "Status One"],
+            isInputTool: false, hasObservationScope: true,
+            mutatingMenuOperation: false)
+        let secondPlan = TargetProcessOperationLockPlan.make(
+            tool: "mac_menu_bar_extras", arguments: ["app": "Status Two"],
+            isInputTool: false, hasObservationScope: true,
+            mutatingMenuOperation: false)
+        check("menu extra read plans keep distinct named app targets",
+              firstPlan == .processTarget(.menuBarExtraAppQuery("Status One", pid: nil))
+                && secondPlan == .processTarget(.menuBarExtraAppQuery("Status Two", pid: nil)))
+        let firstResolved = TargetProcessIdentityResolver.unique(query: "Status One", from: descriptors)
+        let secondResolved = TargetProcessIdentityResolver.unique(query: "Status Two", from: descriptors)
+        check("menu extra app targets resolve to the identities used by process scheduling",
+              firstResolved == first && secondResolved == second)
         defer { removeLockFiles(scope: scope, identities: [first, second]) }
-        guard let a = startChild(mode: "target", scope: scope, identity: first, windowID: 11),
+        guard let firstResolved, let secondResolved,
+              let a = startChild(mode: "target", scope: scope, identity: firstResolved, windowID: 11),
               a.readLine(timeout: 3) == "ACQUIRED",
-              let b = startChild(mode: "target", scope: scope, identity: second, windowID: 12) else {
+              let b = startChild(mode: "target", scope: scope, identity: secondResolved, windowID: 12) else {
             check("independent synthetic clients start", false)
             return
         }

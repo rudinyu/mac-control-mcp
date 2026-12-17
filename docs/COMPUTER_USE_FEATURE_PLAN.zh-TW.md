@@ -322,6 +322,8 @@
 
 選單列右側的狀態項目和 Dock 另有用途，例如 LINE 仍在執行、主視窗已關閉時找回入口。可先依可辨識的 App 身分唯讀列舉可見項目。開啟這些選單會改動共用桌面，要標成前景操作。以兩個外觀相同、擁有者不同的測試圖示驗收，移位後須重新辨認。[Peekaboo 狀態項目](https://github.com/openclaw/Peekaboo/blob/v4.9.11/docs/commands/menubar.md) · [Peekaboo Dock](https://github.com/openclaw/Peekaboo/blob/v4.9.11/docs/commands/dock.md)
 
+**本次唯讀狀態項目切片（0.120.2／build 214）：**新增 `mac_menu_bar_extras`，只讀明確指定且程序身分已確認的單一 App `NSAccessibilityExtrasMenuBarAttribute`，包含 accessory app。最多列出 32 個直接 `AXMenuBarItem` 子項，輸出一-based 索引及最多 120 字元的 `AXTitle`／`AXDescription`；不讀 `AXValue`，不取得系統全域狀態列或 SystemUIServer，不啟用 App、開啟選單、派送 AX 動作或截圖。缺少／不支援的屬性、程序 owner 不符、AX 讀取不完整、角色不符或超出上限回報 `unknown`／`unavailable`；只有成功讀到完整空清單才回 `none`。Safari 不支援。合成測試覆蓋同名但不同 owner、失敗封閉及零動作；stdio 驗證 schema 和參數拒絕。沒有啟動 GUI 或變更權限，實機中 App 是否暴露此屬性、狀態圖示實際位置及移位後重新辨認仍未驗收。
+
 ### 13．讀取網頁正文，控制已授權分頁的導覽
 
 現版三款瀏覽器都已有分頁列舉、可見控制項快照和固定的 DOM 動作。可在擴充功能新增可見標題、段落、清單及表格的分段讀取，讓代理能閱讀沒有按鈕的結果頁。再加入指定分頁導覽和重新觀察，延續每個網站的授權。以分頁、文件和查詢範圍綁定續讀位置。換頁、重新連線或跨來源轉址後，必須重新確認文件與授權，新頁面使用新 ref。依照 Claude Code 選用結構化工具的方式，已授權網頁優先用 DOM，原生介面沿用背景 AX 與截圖。[現有 DOM 能力](BROWSER_CONTROL.zh-TW.md) · [Cua 瀏覽器正文和導覽](https://cua.ai/docs/cua-driver/guides/browsers) · [Claude Code 的工具選擇](https://code.claude.com/docs/en/computer-use)

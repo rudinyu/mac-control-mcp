@@ -1100,6 +1100,12 @@ private final class MacControlServer: MCPServer {
                 "active": boolean, "hidden": boolean
             ], "required": ["name", "bundle_id", "pid", "activation_policy", "active", "hidden"]
         ]
+        let menuBarExtraItem = strictObject([
+                "index": ["type": "integer", "minimum": 1, "maximum": MenuBarExtraDiscovery.maximumItems],
+                "label": ["type": ["string", "null"], "maxLength": MenuBarExtraDiscovery.maximumLabelScalars,
+                          "description": "A bounded public AXTitle or AXDescription; null when neither is exposed. AXValue is never read."],
+                "label_truncated": ["type": "boolean", "description": "True when the public label exceeded the fixed output limit."]
+            ], required: ["index", "label", "label_truncated"])
         let recording = output([
             "recording_id": string, "state": ["type": "string", "enum": ["recording", "ready", "failed"]],
             "duration_seconds": integer, "elapsed_seconds": integer,
@@ -1123,6 +1129,25 @@ private final class MacControlServer: MCPServer {
                 "description": "List running GUI apps independently of their windows. Includes regular Dock apps and accessory GUI apps; mac_window targets only regular apps. Requires neither Screen Recording nor Accessibility permission.",
                 "inputSchema": ["type": "object", "properties": [:], "additionalProperties": false],
                 "outputSchema": output(["apps": ["type": "array", "items": runningApp], "count": integer], required: ["apps", "count"]),
+                "annotations": readsOnly
+            ],
+            [
+                "name": "mac_menu_bar_extras",
+                "description": "Read the public NSAccessibilityExtrasMenuBarAttribute of one explicitly named running app, including accessory apps. The result is scoped to that app's process identity and lists at most \(MenuBarExtraDiscovery.maximumItems) direct AXMenuBarItem children by one-based index and bounded AXTitle/AXDescription label. Unsupported or incomplete reads return unknown/unavailable, never none. It does not query system-wide status items or SystemUIServer. It does not activate the app, open a menu, dispatch an AX action, read AXValue, or capture screenshots. Safari is excluded. Requires Accessibility permission.",
+                "inputSchema": ["type": "object", "properties": [
+                    "app": ["type": "string", "minLength": 1, "maxLength": 200,
+                            "description": "Required exact running app name or bundle ID; accessory apps are supported. Ambiguous names must be disambiguated with a bundle ID."]
+                ], "required": ["app"], "additionalProperties": false],
+                "outputSchema": strictObject([
+                    "status": ["type": "string", "enum": ["found", "none", "unknown", "unavailable"]],
+                    "app": ["type": ["string", "null"], "maxLength": MenuBarExtraDiscovery.maximumLabelScalars],
+                    "bundle_id": ["type": ["string", "null"], "maxLength": 255],
+                    "pid": ["type": ["integer", "null"]],
+                    "complete": boolean,
+                    "items": ["type": "array", "maxItems": MenuBarExtraDiscovery.maximumItems,
+                              "items": menuBarExtraItem],
+                    "message": message
+                ], required: ["status", "app", "bundle_id", "pid", "complete", "items", "message"]),
                 "annotations": readsOnly
             ],
             [
@@ -2024,6 +2049,13 @@ private final class MacControlServer: MCPServer {
                 throw ToolFailure(Self.dialogInspectFilenameOptInError)
             }
         }
+        if name == "mac_menu_bar_extras" {
+            guard let app = args["app"] as? String,
+                  !app.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  app.unicodeScalars.count <= 200 else {
+                throw ToolFailure("app is required and must be an exact running app name or bundle ID of at most 200 characters.")
+            }
+        }
     }
 
     func initialized(_ params: [String: Any]) {
@@ -2134,7 +2166,7 @@ private final class MacControlServer: MCPServer {
         -> UserHandoffObservationScope? {
         switch name {
         case "mac_screenshot", "mac_screenshot_markup": return .screenshot
-        case "mac_ui_tree", "mac_find", "mac_dialog_inspect": return .accessibility
+        case "mac_ui_tree", "mac_find", "mac_dialog_inspect", "mac_menu_bar_extras": return .accessibility
         case "mac_browser_snapshot": return .browserSnapshot
         case "mac_browser_tabs": return .browserTabs
         case "mac_menu_resolve":
@@ -2352,6 +2384,7 @@ private final class MacControlServer: MCPServer {
         case "mac_screenshot": return try screenshot(args)
         case "mac_screenshot_markup": return try screenshotMarkup(args)
         case "mac_menu_resolve": return toolResult(try menuResolve(args))
+        case "mac_menu_bar_extras": return toolResult(try menuBarExtras(args))
         case "mac_request_screen_recording":
             // Request access for this server's TCC identity, then run the ScreenCaptureKit probe in the background.
             _ = CGRequestScreenCaptureAccess()
@@ -3209,6 +3242,12 @@ private final class MacControlServer: MCPServer {
                 return TargetProcessAppDescriptor(identity: identity, localizedName: application.localizedName)
             }
             return TargetProcessIdentityResolver.unique(query: query, pid: pid, from: applications)
+        case .menuBarExtraAppQuery(let query, let pid):
+            let applications = guiApps().compactMap { application -> TargetProcessAppDescriptor? in
+                guard let identity = processIdentityForScheduling(application) else { return nil }
+                return TargetProcessAppDescriptor(identity: identity, localizedName: application.localizedName)
+            }
+            return TargetProcessIdentityResolver.unique(query: query, pid: pid, from: applications)
         case .accessibilityRef(let reference):
             guard case .found(let ref) = refs.lookup(reference),
                   refs.confirmCurrentRun(ref),
@@ -3338,16 +3377,36 @@ private final class MacControlServer: MCPServer {
         return application
     }
 
+    private func currentMenuBarExtraScheduledApplication(_ identity: TargetProcessIdentity,
+                                                         query: String? = nil) -> NSRunningApplication? {
+        guard let application = NSRunningApplication(processIdentifier: pid_t(identity.pid)),
+              !application.isTerminated,
+              application.activationPolicy == .regular || application.activationPolicy == .accessory,
+              processIdentityForScheduling(application) == identity else { return nil }
+        if let query {
+            let matchesBundle = application.bundleIdentifier?.caseInsensitiveCompare(query) == .orderedSame
+            let matchesName = application.localizedName?.caseInsensitiveCompare(query) == .orderedSame
+            guard matchesBundle || matchesName else { return nil }
+        }
+        return application
+    }
+
     private func scheduledTargetStillMatches(_ candidate: TargetProcessRouteCandidate,
                                              identity: TargetProcessIdentity) -> Bool {
-        guard currentScheduledApplication(identity) != nil else { return false }
         switch candidate {
         case .appQuery(let query, let pid):
             guard pid == nil || pid == identity.pid,
+                  currentScheduledApplication(identity) != nil,
                   currentScheduledApplication(identity, query: query) != nil else { return false }
             // A name that became ambiguous while waiting no longer identifies this process uniquely.
             return resolveScheduledTargetIdentity(candidate) == identity
+        case .menuBarExtraAppQuery(let query, let pid):
+            guard pid == nil || pid == identity.pid,
+                  currentMenuBarExtraScheduledApplication(identity, query: query) != nil else { return false }
+            // Re-resolve the exact process identity so an ambiguous or replaced app fails closed.
+            return resolveScheduledTargetIdentity(candidate) == identity
         case .accessibilityRef:
+            guard currentScheduledApplication(identity) != nil else { return false }
             return resolveScheduledTargetIdentity(candidate) == identity
         }
     }
@@ -12925,6 +12984,156 @@ private final class MacControlServer: MCPServer {
         }
         let candidates = sheetIndices + dialogIndices
         return candidates.count == 1 ? candidates.first : nil
+    }
+
+    private func menuBarExtras(_ args: [String: Any]) throws -> [String: Any] {
+        guard let query = (args["app"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !query.isEmpty, query.unicodeScalars.count <= 200 else {
+            throw ToolFailure("app is required and must be an exact running app name or bundle ID of at most 200 characters.")
+        }
+        let target: NSRunningApplication
+        let pinnedTargetIdentity = activeTargetProcessIdentity
+        do {
+            target = try menuBarExtrasTargetApplication(query, pinnedIdentity: pinnedTargetIdentity)
+        } catch let failure as ToolFailure where failure.kind == .appNotFound {
+            return menuBarExtrasResult(
+                MenuBarExtraDiscoverySummary(status: .unavailable, complete: false, items: []),
+                appName: nil, bundleIdentifier: nil, pid: nil)
+        } catch let failure as ToolFailure where failure.kind == .appAmbiguous {
+            return menuBarExtrasResult(
+                MenuBarExtraDiscoverySummary(status: .unknown, complete: false, items: []),
+                appName: nil, bundleIdentifier: nil, pid: nil)
+        }
+        guard target.bundleIdentifier?.caseInsensitiveCompare("com.apple.Safari") != .orderedSame else {
+            return menuBarExtrasResult(
+                MenuBarExtraDiscoverySummary(status: .unavailable, complete: false, items: []),
+                appName: MenuBarExtraDiscovery.boundedAppName(target.localizedName ?? "Unknown"),
+                bundleIdentifier: target.bundleIdentifier, pid: Int32(target.processIdentifier))
+        }
+
+        let policyState = AppAccessPolicyStore.load()
+        guard let policyRoute = AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_menu_bar_extras") else {
+            throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+        }
+        let policyTarget = try requireAXObservationTarget(args, route: policyRoute,
+                                                          state: policyState,
+                                                          targetOverride: target)
+        try requireCurrentManagedAXPolicyTarget(policyTarget)
+        try requireAccessibility()
+        guard let resolved = appAccessPolicyIdentity(target),
+              let bundleIdentifier = resolved.identity.bundleIdentifier,
+              let resolvedTargetIdentity = processIdentityForScheduling(resolved.application) else {
+            return menuBarExtrasResult(
+                MenuBarExtraDiscoverySummary(status: .unavailable, complete: false, items: []),
+                appName: nil, bundleIdentifier: nil, pid: nil)
+        }
+        let expectedTargetIdentity = pinnedTargetIdentity ?? resolvedTargetIdentity
+        guard resolvedTargetIdentity == expectedTargetIdentity else {
+            throw ToolFailure("The app process changed after its operation target was pinned. No Accessibility read was attempted.", .staleRef)
+        }
+        let owner = MenuBarExtraProcessIdentity(
+            bundleIdentifier: bundleIdentifier,
+            pid: resolved.identity.pid,
+            processStartSeconds: resolved.identity.processStartSeconds,
+            processStartMicroseconds: resolved.identity.processStartMicroseconds)
+        let readTarget = try menuBarExtrasTargetApplication(query, pinnedIdentity: expectedTargetIdentity)
+        guard readTarget.processIdentifier == resolved.application.processIdentifier,
+              readTarget.bundleIdentifier == bundleIdentifier,
+              processIdentityForScheduling(readTarget) == expectedTargetIdentity,
+              appAccessPolicyIdentity(readTarget)?.identity == resolved.identity else {
+            throw ToolFailure("The exact app process no longer matches the requested name before the Accessibility read. No read was attempted.", .staleRef)
+        }
+        let snapshot = MenuBarExtraAXReader().snapshot(for: owner)
+        try requireCurrentManagedAXPolicyTarget(policyTarget)
+
+        let currentIdentity = appAccessPolicyIdentity(resolved.application)?.identity
+        let summary: MenuBarExtraDiscoverySummary
+        if currentIdentity == resolved.identity {
+            summary = MenuBarExtraDiscovery.summarize(owner: owner, snapshot: snapshot)
+        } else {
+            summary = MenuBarExtraDiscovery.summarize(
+                owner: owner, snapshot: MenuBarExtraSnapshot(extrasMenuBar: .failed))
+        }
+        let appName = MenuBarExtraDiscovery.boundedAppName(resolved.application.localizedName ?? "Unknown")
+        return menuBarExtrasResult(summary, appName: appName, bundleIdentifier: bundleIdentifier, pid: owner.pid)
+    }
+
+    private func menuBarExtrasResult(_ summary: MenuBarExtraDiscoverySummary,
+                                     appName: String?, bundleIdentifier: String?, pid: Int32?) -> [String: Any] {
+        let items: [[String: Any]] = summary.items.map { item in
+            ["index": item.index,
+             "label": item.label.map { $0 as Any } ?? NSNull(),
+             "label_truncated": item.labelTruncated]
+        }
+        return ["status": summary.status.rawValue,
+                "app": appName.map { $0 as Any } ?? NSNull(),
+                "bundle_id": bundleIdentifier.map { $0 as Any } ?? NSNull(),
+                "pid": pid.map { Int($0) as Any } ?? NSNull(),
+                "complete": summary.complete,
+                "items": items,
+                "message": summary.message]
+    }
+
+    private func menuBarExtrasTargetApplication(_ query: String,
+                                                pinnedIdentity: TargetProcessIdentity?) throws -> NSRunningApplication {
+        let candidates = guiApps().compactMap { application -> MenuBarExtraTargetCandidate? in
+            guard application.processIdentifier > 0,
+                  let identity = processIdentityForScheduling(application) else { return nil }
+            let activationPolicy: MenuBarExtraTargetActivationPolicy
+            switch application.activationPolicy {
+            case .regular: activationPolicy = .regular
+            case .accessory: activationPolicy = .accessory
+            default: activationPolicy = .prohibited
+            }
+            return MenuBarExtraTargetCandidate(
+                identity: MenuBarExtraProcessIdentity(
+                    bundleIdentifier: identity.bundleIdentifier,
+                    pid: identity.pid,
+                    processStartSeconds: identity.processStartSeconds,
+                    processStartMicroseconds: identity.processStartMicroseconds),
+                localizedName: application.localizedName,
+                activationPolicy: activationPolicy)
+        }
+        let resolution = MenuBarExtraTargetResolver.resolve(query: query, from: candidates)
+        let identity: MenuBarExtraProcessIdentity
+        switch resolution {
+        case .unique(let resolved): identity = resolved
+        case .notFound:
+            throw ToolFailure("No running GUI app matches the exact app name or bundle ID.", .appNotFound)
+        case .ambiguous:
+            throw ToolFailure("app must identify exactly one running GUI app; use its bundle ID when names are ambiguous.", .appAmbiguous)
+        }
+
+        if let pinnedIdentity,
+           menuBarExtraProcessIdentity(pinnedIdentity) != identity {
+            throw ToolFailure("The named app resolved to a different process than the scheduler pinned. No Accessibility read was attempted.", .staleRef)
+        }
+
+        guard let exactIdentity = targetProcessIdentity(identity),
+              let application = NSRunningApplication(processIdentifier: pid_t(identity.pid)),
+              !application.isTerminated,
+              (application.activationPolicy == .regular || application.activationPolicy == .accessory),
+              processIdentityForScheduling(application) == exactIdentity,
+              application.bundleIdentifier?.caseInsensitiveCompare(identity.bundleIdentifier) == .orderedSame,
+              (application.bundleIdentifier?.caseInsensitiveCompare(query) == .orderedSame
+                || application.localizedName?.caseInsensitiveCompare(query) == .orderedSame) else {
+            throw ToolFailure("The exact running GUI app process changed during target resolution. No Accessibility read was attempted.", .staleRef)
+        }
+        return application
+    }
+
+    private func menuBarExtraProcessIdentity(_ identity: TargetProcessIdentity) -> MenuBarExtraProcessIdentity {
+        MenuBarExtraProcessIdentity(bundleIdentifier: identity.bundleIdentifier,
+                                    pid: identity.pid,
+                                    processStartSeconds: identity.processStartSeconds,
+                                    processStartMicroseconds: identity.processStartMicroseconds)
+    }
+
+    private func targetProcessIdentity(_ identity: MenuBarExtraProcessIdentity) -> TargetProcessIdentity? {
+        TargetProcessIdentity(bundleIdentifier: identity.bundleIdentifier,
+                              pid: identity.pid,
+                              processStartSeconds: identity.processStartSeconds,
+                              processStartMicroseconds: identity.processStartMicroseconds)
     }
 
     private func dialogInspect(_ args: [String: Any]) throws -> [String: Any] {
