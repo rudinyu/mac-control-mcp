@@ -494,14 +494,22 @@ private struct DialogInspectIntegration {
             let wantedSurface = expectedStatus == "found" ? "sheet" : "none"
             let wantedPanelKind = expectedStatus == "found" ? "generic" : "none"
             let wantedOwner = expectedStatus == "found"
+            let filenameFields: Set<String> = [
+                "selected_filenames_status", "selected_filenames",
+                "save_target_filename_status", "save_target_filename"
+            ]
             let expectedKeys: Set<String> = expectedStatus == "found"
-                ? ["status", "surface_kind", "panel_kind", "owner_match", "fallback", "guidance"]
-                : ["status", "surface_kind", "panel_kind", "owner_match"]
+                ? Set(["status", "surface_kind", "panel_kind", "owner_match", "fallback", "guidance"]).union(filenameFields)
+                : Set(["status", "surface_kind", "panel_kind", "owner_match"]).union(filenameFields)
             guard Set(summary.keys) == expectedKeys,
                   summary["status"] as? String == expectedStatus,
                   summary["surface_kind"] as? String == wantedSurface,
                   summary["panel_kind"] as? String == wantedPanelKind,
-                  summary["owner_match"] as? Bool == wantedOwner else {
+                  summary["owner_match"] as? Bool == wantedOwner,
+                  summary["selected_filenames_status"] as? String == "not_requested",
+                  (summary["selected_filenames"] as? [String]).map(\.isEmpty) == true,
+                  summary["save_target_filename_status"] as? String == "not_requested",
+                  summary["save_target_filename"] is NSNull else {
                 throw FixtureFailure("mac_dialog_inspect returned an unexpected bounded summary for the synthetic \(withSheet ? "sheet" : "no-sheet") case.")
             }
             if expectedStatus == "found" {
