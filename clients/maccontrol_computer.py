@@ -462,6 +462,45 @@ class _MacControlComputerAdapter:
 
         self._screenshot = None
 
+    def prime_visual_handoff(self, handoff: Any) -> None:
+        """Adopt a verified native-AX screenshot without dispatching a tool call.
+
+        Only a ready result created by the native AX handoff helper can supply
+        the MCP evidence. This primes the same baseline used by normal
+        screenshot calls; the next visual action consumes its screenshot ID.
+        """
+
+        if self._screenshot is not None:
+            raise UnsupportedActionError(
+                "This adapter already has an active screenshot baseline; it cannot be replaced."
+            )
+
+        # Import locally to avoid a module cycle: the handoff module uses these
+        # transport Protocols for its caller-owned sync/async entry points.
+        from clients.maccontrol_native_app_visual_handoff import NativeSearchVisualHandoffResult
+
+        if (type(handoff) is not NativeSearchVisualHandoffResult or
+                handoff.status != "ready_for_review" or
+                handoff.workflow_status != "visual_handoff"):
+            raise UnsupportedActionError(
+                "Only an intact ready_for_review native AX handoff can prime this adapter."
+            )
+        try:
+            response = handoff.adapter_evidence()
+        except Exception:
+            raise MCPProtocolError("The native AX handoff contains no intact screenshot evidence.") from None
+
+        metadata = response.get("structuredContent") if isinstance(response, Mapping) else None
+        if not isinstance(metadata, Mapping):
+            raise MCPProtocolError("The native AX handoff contains no structured screenshot evidence.")
+        reported_app = metadata.get("app")
+        if type(reported_app) is not str or reported_app != self.app:
+            raise MCPProtocolError("The native AX screenshot belongs to a different app.")
+
+        # Reuse the strict response, token, image, and target checks from a
+        # normal screenshot. No transport call is made during adoption.
+        self._process_transport_result("screenshot", {}, response, True, None)
+
     def _claim_provider_id(self, call_id: str) -> None:
         if call_id in self._seen_provider_ids:
             raise UnsupportedActionError("This provider call ID has already been handled or refused.")
@@ -714,9 +753,6 @@ class _MacControlComputerAdapter:
         target = _Target(pid=pid, window_id=window_id, bundle_id=bundle_id)
         if self._target is not None and target != self._target:
             raise MCPProtocolError("MacControl changed the pinned target process or window.")
-        if self._target is None:
-            self._target = target
-
         image_base64 = self._extract_image(result)
         decoded = base64.b64decode(image_base64, validate=True)
         jpeg_width, jpeg_height = _jpeg_dimensions(decoded)
@@ -725,6 +761,8 @@ class _MacControlComputerAdapter:
                 "JPEG image dimensions do not match the returned image block."
             )
 
+        if self._target is None:
+            self._target = target
         self._seen_screenshot_ids.add(screenshot_id)
         self._screenshot = _Screenshot(
             screenshot_id=screenshot_id,

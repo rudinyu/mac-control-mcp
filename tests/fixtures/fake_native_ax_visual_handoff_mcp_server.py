@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import argparse
 import json
 import sys
 from collections.abc import Mapping
@@ -85,7 +86,7 @@ def _screenshot_result() -> dict[str, Any]:
     return _success(metadata, image={"type": "image", "mimeType": "image/jpeg", "data": JPEG})
 
 
-def _expected_calls() -> list[tuple[str, dict[str, Any], dict[str, Any]]]:
+def _expected_calls(scenario: str) -> list[tuple[str, dict[str, Any], dict[str, Any]]]:
     find = _success({
         "app": APP,
         "snapshot": None,
@@ -93,7 +94,7 @@ def _expected_calls() -> list[tuple[str, dict[str, Any], dict[str, Any]]]:
         "complete": True,
         "stopped_by": None,
     })
-    return [
+    calls = [
         ("mac_find", {
             "app": APP,
             "role": ROLE,
@@ -107,6 +108,64 @@ def _expected_calls() -> list[tuple[str, dict[str, Any], dict[str, Any]]]:
             "background": True,
         }, _screenshot_result()),
     ]
+    if scenario == "adoption":
+        calls.extend([
+            ("mac_computer_use", {
+                "app": APP,
+                "background": True,
+                "full_resolution": False,
+                "pid": 4321,
+                "window_id": 77,
+                "action": "click",
+                "screenshot_id": "synthetic-fresh-001",
+                "x": 12,
+                "y": 14,
+            }, _input_result("click", "fixture-adapter-fresh-001", keyboard_ready=True)),
+            ("mac_computer_use", {
+                "app": APP,
+                "background": True,
+                "full_resolution": False,
+                "pid": 4321,
+                "window_id": 77,
+                "action": "type",
+                "screenshot_id": "fixture-adapter-fresh-001",
+                "text": "synthetic text",
+            }, _input_result("type", "fixture-adapter-fresh-002", keyboard_ready=True)),
+        ])
+    return calls
+
+
+def _input_result(action: str, screenshot_id: str, *, keyboard_ready: bool) -> dict[str, Any]:
+    metadata = {
+        "action": action,
+        "app": APP,
+        "bundle_id": "test.synthetic.editor",
+        "pid": 4321,
+        "window_id": 77,
+        "background": True,
+        "mode": "background_window",
+        "full_resolution": False,
+        "capture_method": "screencapturekit",
+        "coordinate_space": "image_pixels_top_left",
+        "width": 64,
+        "height": 48,
+        "image_width": 64,
+        "image_height": 48,
+        "screenshot_id": screenshot_id,
+        "keyboard_ready": keyboard_ready,
+        "event_posted": True,
+        "delivered": "unknown",
+        "verified": False,
+        "foreground_app_before": "Synthetic Foreground",
+        "foreground_app_after": "Synthetic Foreground",
+        "foreground_changed": False,
+        "message": "Synthetic input returned a fresh screenshot.",
+        "code": None,
+        "retry": None,
+        "reason": None,
+        "evidence": ["input_events_posted", "post_action_window_pixels"],
+    }
+    return _success(metadata, image={"type": "image", "mimeType": "image/jpeg", "data": JPEG})
 
 
 def _write(message: Mapping[str, Any]) -> None:
@@ -114,8 +173,8 @@ def _write(message: Mapping[str, Any]) -> None:
     sys.stdout.flush()
 
 
-def serve() -> None:
-    expected = _expected_calls()
+def serve(scenario: str) -> None:
+    expected = _expected_calls(scenario)
     initialized = False
     notification_seen = False
     call_index = 0
@@ -162,8 +221,11 @@ def serve() -> None:
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--scenario", choices=("handoff", "adoption"), default="handoff")
+    args = parser.parse_args()
     try:
-        serve()
+        serve(args.scenario)
     except BaseException:
         # Never reveal the request or image payload in fixture diagnostics.
         raise SystemExit(1) from None

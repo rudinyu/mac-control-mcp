@@ -235,7 +235,7 @@ class NativeSearchVisualHandoffSyncTests(unittest.TestCase):
         self.assertEqual(result.status, READY_FOR_REVIEW)
         self.assertEqual(result.workflow_status, "visual_handoff")
         self.assertEqual(result.screenshot_id, "fresh-screen-001")
-        self.assertIs(result.image_content, transport.screenshot_response["content"][1])
+        self.assertEqual(result.image_content, transport.screenshot_response["content"][1])
         self.assertEqual(result.image_content["data"], JPEG)
         self.assertEqual(result.as_dict(), {
             "status": READY_FOR_REVIEW,
@@ -361,7 +361,7 @@ class NativeSearchVisualHandoffAsyncTests(unittest.IsolatedAsyncioTestCase):
             3.0,
         ))
         self.assertEqual(async_result.screenshot_id, sync_result.screenshot_id)
-        self.assertIs(async_result.image_content, async_transport.screenshot_response["content"][1])
+        self.assertEqual(async_result.image_content, async_transport.screenshot_response["content"][1])
         self.assertEqual([call[0] for call in async_transport.calls].count(COMPUTER_USE_TOOL), 1)
 
     async def test_async_non_handoff_failure_never_captures(self) -> None:

@@ -9,6 +9,7 @@ visual input.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import re
 from collections.abc import Callable, Mapping
@@ -69,6 +70,7 @@ class NativeSearchVisualHandoffResult:
     verified: bool = False
     screenshot_id: str | None = field(default=None, repr=False, compare=False)
     image_content: Mapping[str, Any] | None = field(default=None, repr=False, compare=False)
+    _screenshot_evidence: _Screenshot | None = field(default=None, repr=False, compare=False, init=False)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -80,11 +82,57 @@ class NativeSearchVisualHandoffResult:
             "image_available": self.image_content is not None,
         }
 
+    def adapter_evidence(self) -> Mapping[str, Any]:
+        """Return a fresh MCP response copy for an adapter's strict local validation.
+
+        This explicit method is the only supported path for exposing the
+        screenshot token and metadata to a computer adapter. The JPEG string is
+        copied as an opaque value and is never decoded or serialized here.
+        """
+
+        evidence = self._screenshot_evidence
+        if (type(self) is not NativeSearchVisualHandoffResult or
+                self.status != READY_FOR_REVIEW or self.workflow_status != "visual_handoff" or
+                type(evidence) is not _Screenshot or
+                type(evidence.metadata) is not dict or type(evidence.image_content) is not dict or
+                type(self.image_content) is not dict or type(evidence.text) is not str or
+                self.screenshot_id != evidence.screenshot_id or
+                self.image_content != evidence.image_content):
+            raise ValueError("Only an intact ready_for_review result exposes adapter evidence.")
+        try:
+            if len(evidence.text.encode("utf-8", errors="strict")) > _MAX_SCREENSHOT_TEXT_BYTES:
+                raise ValueError
+            text_metadata = json.loads(
+                evidence.text,
+                object_pairs_hook=_strict_object,
+                parse_constant=_reject_json_constant,
+            )
+            app = evidence.metadata.get("app")
+            if (not isinstance(text_metadata, dict) or text_metadata != evidence.metadata or
+                    not _valid_screenshot_metadata(evidence.metadata, app=app) or
+                    not _valid_image_block(evidence.image_content)):
+                raise ValueError
+        except (UnicodeError, json.JSONDecodeError, ValueError, TypeError, RecursionError):
+            raise ValueError("Only an intact ready_for_review result exposes adapter evidence.") from None
+        return evidence.as_mcp_result()
+
 
 @dataclass(frozen=True)
 class _Screenshot:
     screenshot_id: str
+    metadata: Mapping[str, Any]
+    text: str
     image_content: Mapping[str, Any]
+
+    def as_mcp_result(self) -> Mapping[str, Any]:
+        return {
+            "isError": False,
+            "content": [
+                {"type": "text", "text": self.text},
+                dict(self.image_content),
+            ],
+            "structuredContent": copy.deepcopy(dict(self.metadata)),
+        }
 
 
 def _strict_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -238,7 +286,9 @@ def _screenshot_response(response: Any, *, app: str) -> tuple[str, _Screenshot |
         return SCREENSHOT_INVALID, None
     return READY_FOR_REVIEW, _Screenshot(
         screenshot_id=structured["screenshot_id"],
-        image_content=image_block,
+        metadata=copy.deepcopy(dict(structured)),
+        text=text,
+        image_content=dict(image_block),
     )
 
 
@@ -272,15 +322,19 @@ def _finish_screenshot(
         status, screenshot = SCREENSHOT_INVALID, None
     if screenshot is None:
         return _fixed_result(status, workflow_status, action_attempted, observed, verified)
-    return NativeSearchVisualHandoffResult(
+    result = NativeSearchVisualHandoffResult(
         status=READY_FOR_REVIEW,
         workflow_status=workflow_status,
         action_attempted=action_attempted,
         observed=observed,
         verified=verified,
         screenshot_id=screenshot.screenshot_id,
-        image_content=screenshot.image_content,
+        # Keep the caller-facing image mapping separate from the privately
+        # validated evidence, so caller mutation is detected at adoption.
+        image_content=dict(screenshot.image_content),
     )
+    object.__setattr__(result, "_screenshot_evidence", screenshot)
+    return result
 
 
 def run_native_search_field_workflow_with_visual_handoff(
