@@ -48,6 +48,7 @@ class MenuPathAXIntegrationRunnerTests(unittest.TestCase):
         stdout = io.StringIO()
         with patch.dict(os.environ):
             os.environ.pop(runner.RUN_ENVIRONMENT_VARIABLE, None)
+            os.environ.pop(runner.IDLE_ENVIRONMENT_VARIABLE, None)
             os.environ.pop(runner.MUTATION_RUN_ENVIRONMENT_VARIABLE, None)
             os.environ.pop(runner.MUTATION_IDLE_ENVIRONMENT_VARIABLE, None)
             with patch.object(runner, "_run_fixture", side_effect=AssertionError("must not launch")):
@@ -58,10 +59,29 @@ class MenuPathAXIntegrationRunnerTests(unittest.TestCase):
         self.assertIn("SKIP:", stdout.getvalue())
         self.assertIn(runner.RUN_ENVIRONMENT_VARIABLE, stdout.getvalue())
 
+    def test_normal_menu_fixture_requires_user_idle_before_binary_validation_or_packaging(self) -> None:
+        stdout = io.StringIO()
+        with patch.dict(os.environ, {
+            runner.RUN_ENVIRONMENT_VARIABLE: "1",
+            runner.IDLE_ENVIRONMENT_VARIABLE: "",
+            runner.MUTATION_RUN_ENVIRONMENT_VARIABLE: "",
+            runner.MUTATION_IDLE_ENVIRONMENT_VARIABLE: "",
+        }), patch.object(runner, "_package_fixture_app", side_effect=AssertionError("must not package")), patch.object(
+            runner, "_run_fixture", side_effect=AssertionError("must not launch")
+        ):
+            with contextlib.redirect_stdout(stdout):
+                result = runner.main(["/path/that/does/not/exist"])
+
+        self.assertEqual(result, 0)
+        self.assertIn("user-idle attestation", stdout.getvalue())
+        self.assertIn("before binary validation, packaging, or launch", stdout.getvalue())
+        self.assertIn("no fixture child or menu action was started", stdout.getvalue())
+
     def test_menu_mutations_require_explicit_user_idle_before_binary_validation(self) -> None:
         stdout = io.StringIO()
         with patch.dict(os.environ, {
             runner.RUN_ENVIRONMENT_VARIABLE: "1",
+            runner.IDLE_ENVIRONMENT_VARIABLE: "1",
             runner.MUTATION_RUN_ENVIRONMENT_VARIABLE: "1",
             runner.MUTATION_IDLE_ENVIRONMENT_VARIABLE: "",
         }), patch.object(runner, "_run_fixture", side_effect=AssertionError("must not launch")):
@@ -89,6 +109,7 @@ class MenuPathAXIntegrationRunnerTests(unittest.TestCase):
 
             environment = {
                 runner.RUN_ENVIRONMENT_VARIABLE: "1",
+                runner.IDLE_ENVIRONMENT_VARIABLE: "1",
                 runner.MUTATION_RUN_ENVIRONMENT_VARIABLE: "1",
                 runner.MUTATION_IDLE_ENVIRONMENT_VARIABLE: "1",
             }
@@ -121,13 +142,14 @@ class MenuPathAXIntegrationRunnerTests(unittest.TestCase):
                     info = plistlib.load(stream)
                 self.assertEqual(info["CFBundlePackageType"], "APPL")
                 self.assertEqual(info["CFBundleExecutable"], fixture_binary.name)
-                self.assertTrue(info["LSUIElement"])
+                self.assertNotIn("LSUIElement", info)
                 self.assertEqual(fixture_binary.read_bytes(), binary.read_bytes())
                 observed.append((fixture_binary, server_binary, enable_menu_mutations))
                 return 0, "MenuPathAXIntegration passed"
 
             with patch.dict(os.environ, {
                 runner.RUN_ENVIRONMENT_VARIABLE: "1",
+                runner.IDLE_ENVIRONMENT_VARIABLE: "1",
                 runner.MUTATION_RUN_ENVIRONMENT_VARIABLE: "",
                 runner.MUTATION_IDLE_ENVIRONMENT_VARIABLE: "",
             }), patch.object(
@@ -148,11 +170,25 @@ class MenuPathAXIntegrationRunnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="menu-path-package-failure-") as temporary:
             directory = Path(temporary)
             binary = self.write_executable(directory, "menu-path-ax-integration", "pass\n")
-            with patch.object(runner.plistlib, "dump", side_effect=OSError("synthetic plist write failure")):
+            with patch.dict(os.environ, {runner.IDLE_ENVIRONMENT_VARIABLE: "1"}), patch.object(
+                runner.plistlib, "dump", side_effect=OSError("synthetic plist write failure")
+            ):
                 with self.assertRaisesRegex(OSError, "synthetic plist write failure"):
                     runner._package_fixture_app(binary)
 
             self.assertEqual(list(directory.glob(".menu-path-fixture-*")), [])
+
+    def test_packaging_and_launch_helpers_require_idle_attestation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="menu-path-idle-guard-") as temporary:
+            binary = self.write_executable(Path(temporary), "fixture", "pass\n")
+            with patch.dict(os.environ):
+                os.environ.pop(runner.IDLE_ENVIRONMENT_VARIABLE, None)
+                with self.assertRaisesRegex(RuntimeError, "packaging requires.*user-idle attestation"):
+                    runner._package_fixture_app(binary)
+                with self.assertRaisesRegex(RuntimeError, "launch requires.*user-idle attestation"), patch.object(
+                    runner.subprocess, "Popen", side_effect=AssertionError("must not launch")
+                ):
+                    runner._run_fixture(binary)
 
     def test_accessibility_preflight_failure_is_intentionally_skipped(self) -> None:
         with tempfile.TemporaryDirectory(prefix="menu-path-preflight-") as temporary:
@@ -166,6 +202,7 @@ class MenuPathAXIntegrationRunnerTests(unittest.TestCase):
             stdout = io.StringIO()
             with patch.dict(os.environ, {
                 runner.RUN_ENVIRONMENT_VARIABLE: "1",
+                runner.IDLE_ENVIRONMENT_VARIABLE: "1",
                 runner.MUTATION_RUN_ENVIRONMENT_VARIABLE: "",
                 runner.MUTATION_IDLE_ENVIRONMENT_VARIABLE: "",
             }):
@@ -188,6 +225,7 @@ class MenuPathAXIntegrationRunnerTests(unittest.TestCase):
             stdout = io.StringIO()
             with patch.dict(os.environ, {
                 runner.RUN_ENVIRONMENT_VARIABLE: "1",
+                runner.IDLE_ENVIRONMENT_VARIABLE: "1",
                 runner.MUTATION_RUN_ENVIRONMENT_VARIABLE: "",
                 runner.MUTATION_IDLE_ENVIRONMENT_VARIABLE: "",
             }), contextlib.redirect_stdout(stdout):
@@ -208,6 +246,7 @@ class MenuPathAXIntegrationRunnerTests(unittest.TestCase):
             stderr = io.StringIO()
             with patch.dict(os.environ, {
                 runner.RUN_ENVIRONMENT_VARIABLE: "1",
+                runner.IDLE_ENVIRONMENT_VARIABLE: "1",
                 runner.MUTATION_RUN_ENVIRONMENT_VARIABLE: "",
                 runner.MUTATION_IDLE_ENVIRONMENT_VARIABLE: "",
             }):
@@ -241,7 +280,9 @@ class MenuPathAXIntegrationRunnerTests(unittest.TestCase):
             )
 
             try:
-                with patch.object(runner, "FIXTURE_TIMEOUT_SECONDS", 1), patch.object(
+                with patch.dict(os.environ, {runner.IDLE_ENVIRONMENT_VARIABLE: "1"}), patch.object(
+                    runner, "FIXTURE_TIMEOUT_SECONDS", 1
+                ), patch.object(
                     runner, "TERMINATION_GRACE_SECONDS", 1
                 ):
                     with self.assertRaisesRegex(TimeoutError, "process group was stopped"):
@@ -280,7 +321,7 @@ class MenuPathAXIntegrationRunnerTests(unittest.TestCase):
                 "    time.sleep(0.01)\n",
             )
 
-            with patch.object(
+            with patch.dict(os.environ, {runner.IDLE_ENVIRONMENT_VARIABLE: "1"}), patch.object(
                 runner.os,
                 "killpg",
                 side_effect=PermissionError("synthetic orphaned-group denial"),
