@@ -12,7 +12,74 @@ struct CapabilityDiagnosticsTests {
                 && (matching["installed_helper"] as? [String: Any])?["version"] is NSNull
                 && (matching["installed_helper"] as? [String: Any])?["matches_runtime"] is NSNull
                 && (matching["installed_helper"] as? [String: Any])?["error_code"] as? String
-                    == "installed_helper_version_not_checked_without_prompt")
+                    == "installed_helper_identity_not_verified")
+
+        let helperHome = "/Users/fixture-user"
+        let installedHelperPath = "/Users/fixture-user/Library/Application Support/MacControl/MacControlHelper.app"
+        check("installed Helper path construction normalizes only the injected home string",
+              InstalledHelperVersionResolver.installedBundlePath(homeDirectoryPath: "/Users/fixture-user/")
+                    == installedHelperPath
+                && InstalledHelperVersionResolver.installedBundlePath(homeDirectoryPath: "/Users/fixture-user/./")
+                    == installedHelperPath
+                && InstalledHelperVersionResolver.installedBundlePath(homeDirectoryPath: "relative/home") == nil)
+        let verifiedHelper = InstalledHelperVersionResolver.resolve(
+            bundleIdentifier: InstalledHelperVersionResolver.expectedBundleIdentifier,
+            bundlePath: installedHelperPath,
+            bundleVersion: "0.115.1",
+            homeDirectoryPath: helperHome,
+            runtimeVersion: "0.115.1")
+        check("exact installed Helper bundle identity and path expose only its safe version",
+              verifiedHelper.status == "verified"
+                && verifiedHelper.version == "0.115.1"
+                && verifiedHelper.matchesRuntime == true
+                && verifiedHelper.errorCode == "none"
+                && !String(describing: verifiedHelper.dictionary).contains(helperHome)
+                && JSONSerialization.isValidJSONObject(verifiedHelper.dictionary))
+
+        var wrongBundleVersionWasRead = false
+        let wrongBundle = InstalledHelperVersionResolver.resolve(
+            bundleIdentifier: "com.example.OtherApp",
+            bundlePath: installedHelperPath,
+            bundleVersion: { wrongBundleVersionWasRead = true; return "/Users/private/OtherApp.app" }(),
+            homeDirectoryPath: helperHome,
+            runtimeVersion: "0.115.1")
+        let wrongPath = InstalledHelperVersionResolver.resolve(
+            bundleIdentifier: InstalledHelperVersionResolver.expectedBundleIdentifier,
+            bundlePath: "/Applications/MacControl.app/Contents/Helpers/MacControlHelper.app",
+            bundleVersion: "0.115.1",
+            homeDirectoryPath: helperHome,
+            runtimeVersion: "0.115.1")
+        let embeddedHelper = InstalledHelperVersionResolver.resolve(
+            bundleIdentifier: InstalledHelperVersionResolver.expectedBundleIdentifier,
+            bundlePath: "/Applications/MacControl.app/Contents/Helpers/MacControlHelper.app",
+            bundleVersion: "0.115.1",
+            homeDirectoryPath: "/Users/fixture-user/.",
+            runtimeVersion: "0.115.1")
+        check("wrong bundle identity or a noninstalled nested Helper path remain unknown",
+              [wrongBundle, wrongPath, embeddedHelper].allSatisfy {
+                  $0.status == "unknown" && $0.version == nil && $0.matchesRuntime == nil
+                    && $0.errorCode == "installed_helper_identity_not_verified"
+              }
+                && !wrongBundleVersionWasRead
+                && !String(describing: wrongBundle.dictionary).contains("/Users/private")
+                && !String(describing: wrongPath.dictionary).contains("/Applications"))
+
+        let invalidHelperVersions = ["/Users/private/MacControlHelper.app", "SECRET-VERSION", ""]
+            .map { version in
+                InstalledHelperVersionResolver.resolve(
+                    bundleIdentifier: InstalledHelperVersionResolver.expectedBundleIdentifier,
+                    bundlePath: installedHelperPath,
+                    bundleVersion: version,
+                    homeDirectoryPath: helperHome,
+                    runtimeVersion: "0.115.1")
+            }
+        check("invalid installed Helper versions fail closed without echoing bundle metadata",
+              invalidHelperVersions.allSatisfy {
+                  $0.status == "unknown" && $0.version == nil && $0.matchesRuntime == nil
+                    && $0.errorCode == "installed_helper_version_invalid"
+              }
+                && !String(describing: invalidHelperVersions).contains("/Users/private")
+                && !String(describing: invalidHelperVersions).contains("SECRET-VERSION"))
 
         let permissions = matching["permissions"] as? [String: Any]
         check("TCC preflight outcomes are represented as statuses",

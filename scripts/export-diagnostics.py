@@ -233,15 +233,31 @@ def sanitize_report(value: Any) -> dict[str, Any]:
     approval = _object(_required(report, "client_approval"))
     verifications = _object(_required(report, "app_verifications"))
 
-    helper_status = _enum(_required(installed, "status"), frozenset({"unknown"}))
-    helper_version = _required(installed, "version")
-    helper_matches_runtime = _required(installed, "matches_runtime")
-    if helper_version is not None or helper_matches_runtime is not None:
-        raise ExportError("The report contains an unsupported value.")
+    helper_status = _enum(_required(installed, "status"), frozenset({"unknown", "verified"}))
+    helper_version_value = _required(installed, "version")
+    helper_matches_value = _required(installed, "matches_runtime")
     helper_error = _enum(
         _required(installed, "error_code"),
-        frozenset({"installed_helper_version_not_checked_without_prompt"}),
+        frozenset({
+            "none",
+            "installed_helper_identity_not_verified",
+            "installed_helper_version_invalid",
+        }),
     )
+    if helper_status == "verified":
+        helper_version = _version(helper_version_value)
+        if helper_version == "unknown" or helper_error != "none":
+            raise ExportError("The report contains an unsupported value.")
+        if helper_matches_value is not None and type(helper_matches_value) is not bool:
+            raise ExportError("The report contains an unsupported value.")
+        helper_matches_runtime = helper_matches_value
+    else:
+        if helper_version_value is not None or helper_matches_value is not None:
+            raise ExportError("The report contains an unsupported value.")
+        if helper_error == "none":
+            raise ExportError("The report contains an unsupported value.")
+        helper_version = None
+        helper_matches_runtime = None
     approval_status = _enum(_required(approval, "status"), frozenset({"unknown"}))
     approval_error = _enum(
         _required(approval, "error_code"), frozenset({"client_approval_state_not_exposed"})
@@ -261,8 +277,8 @@ def sanitize_report(value: Any) -> dict[str, Any]:
         "runtime": {"version": _version(_required(runtime, "version"))},
         "installed_helper": {
             "status": helper_status,
-            "version": None,
-            "matches_runtime": None,
+            "version": helper_version,
+            "matches_runtime": helper_matches_runtime,
             "error_code": helper_error,
         },
         "permissions": {

@@ -34,6 +34,73 @@ enum BrowserBridgeRegistrationEvidence: String {
     }
 }
 
+struct InstalledHelperVersionReport {
+    let status: String
+    let version: String?
+    let matchesRuntime: Bool?
+    let errorCode: String
+
+    var dictionary: [String: Any] {
+        [
+            "status": status,
+            "version": version.map { $0 as Any } ?? NSNull(),
+            "matches_runtime": matchesRuntime.map { $0 as Any } ?? NSNull(),
+            "error_code": errorCode
+        ]
+    }
+
+    static let unknownIdentity = InstalledHelperVersionReport(
+        status: "unknown", version: nil, matchesRuntime: nil,
+        errorCode: "installed_helper_identity_not_verified")
+}
+
+/// Identifies the installed Helper using only the current process's bundle metadata and a lexical path.
+enum InstalledHelperVersionResolver {
+    static let expectedBundleIdentifier = "tw.com.eaman.MacControl.control"
+    private static let installedBundleRelativePath =
+        "Library/Application Support/MacControl/MacControlHelper.app"
+
+    static func resolve(bundleIdentifier: String?,
+                        bundlePath: String?,
+                        bundleVersion: @autoclosure () -> String?,
+                        homeDirectoryPath: String,
+                        runtimeVersion: String?) -> InstalledHelperVersionReport {
+        guard let expectedBundlePath = installedBundlePath(homeDirectoryPath: homeDirectoryPath),
+              bundleIdentifier == expectedBundleIdentifier,
+              bundlePath == expectedBundlePath else {
+            return .unknownIdentity
+        }
+
+        guard let bundleVersion = bundleVersion(),
+              let safeBundleVersion = diagnosticSafeVersion(bundleVersion) else {
+            return InstalledHelperVersionReport(
+                status: "unknown", version: nil, matchesRuntime: nil,
+                errorCode: "installed_helper_version_invalid")
+        }
+
+        let matchesRuntime = diagnosticSafeVersion(runtimeVersion).map { safeBundleVersion == $0 }
+        return InstalledHelperVersionReport(
+            status: "verified", version: safeBundleVersion,
+            matchesRuntime: matchesRuntime, errorCode: "none")
+    }
+
+    static func installedBundlePath(homeDirectoryPath: String) -> String? {
+        guard homeDirectoryPath.hasPrefix("/"), !homeDirectoryPath.contains("\0") else { return nil }
+        let normalizedHomePath = URL(fileURLWithPath: homeDirectoryPath, isDirectory: true)
+            .standardizedFileURL.path
+        guard normalizedHomePath.hasPrefix("/") else { return nil }
+        let prefix = normalizedHomePath == "/" ? "" : normalizedHomePath
+        return "\(prefix)/\(installedBundleRelativePath)"
+    }
+}
+
+private func diagnosticSafeVersion(_ value: String?) -> String? {
+    guard let value, value.count <= 40,
+          value.range(of: #"^[0-9]+(?:\.[0-9]+){0,3}(?:[-+][A-Za-z0-9.]+)?$"#,
+                      options: .regularExpression) != nil else { return nil }
+    return value
+}
+
 /// A read-only, privacy-bounded report of capabilities that can be checked without prompting or acting on an app.
 enum CapabilityDiagnostics {
     private static let screenCaptureKitFramework =
@@ -48,13 +115,21 @@ enum CapabilityDiagnostics {
     static func currentReport(runtimeVersion: String,
                               skyLightCaptureLoadable: Bool,
                               browserBridgeEvidence: [String: BrowserBridgeRegistrationEvidence] = [:]) -> [String: Any] {
-        makeReport(
+        let mainBundle = Bundle.main
+        let installedHelper = InstalledHelperVersionResolver.resolve(
+            bundleIdentifier: mainBundle.bundleIdentifier,
+            bundlePath: mainBundle.bundlePath,
+            bundleVersion: mainBundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+            homeDirectoryPath: FileManager.default.homeDirectoryForCurrentUser.path,
+            runtimeVersion: runtimeVersion)
+        return makeReport(
             runtimeVersion: runtimeVersion,
             accessibilityGranted: AXIsProcessTrusted(),
             screenRecordingGranted: CGPreflightScreenCaptureAccess(),
             screenCaptureKitLoadable: screenCaptureKitRuntimeLoadable(),
             skyLightCaptureLoadable: skyLightCaptureLoadable,
-            browserBridgeEvidence: browserBridgeEvidence
+            browserBridgeEvidence: browserBridgeEvidence,
+            installedHelper: installedHelper
         )
     }
 
@@ -65,8 +140,9 @@ enum CapabilityDiagnostics {
                            screenCaptureKitLoadable: Bool,
                            skyLightCaptureLoadable: Bool,
                            browserBridgeEvidence: [String: BrowserBridgeRegistrationEvidence] = [:],
+                           installedHelper: InstalledHelperVersionReport = .unknownIdentity,
                            virtualDisplayClassExists: (String) -> Bool = { NSClassFromString($0) != nil }) -> [String: Any] {
-        let safeRuntimeVersion = safeVersion(runtimeVersion)
+        let safeRuntimeVersion = diagnosticSafeVersion(runtimeVersion)
         let virtualDisplayClassesAvailable = virtualDisplayRuntimeClassNames
             .map(virtualDisplayClassExists)
             .allSatisfy { $0 }
@@ -89,12 +165,7 @@ enum CapabilityDiagnostics {
         return [
             "schema_version": 1,
             "runtime": ["version": safeRuntimeVersion ?? "unknown"],
-            "installed_helper": [
-                "status": "unknown",
-                "version": NSNull(),
-                "matches_runtime": NSNull(),
-                "error_code": "installed_helper_version_not_checked_without_prompt"
-            ],
+            "installed_helper": installedHelper.dictionary,
             "permissions": [
                 "accessibility": accessibilityGranted ? "granted" : "not_granted",
                 "screen_recording": screenRecordingGranted ? "granted" : "not_granted"
@@ -139,13 +210,6 @@ enum CapabilityDiagnostics {
         guard let handle = dlopen(screenCaptureKitFramework, RTLD_LAZY | RTLD_LOCAL) else { return false }
         dlclose(handle)
         return true
-    }
-
-    private static func safeVersion(_ value: String) -> String? {
-        guard value.count <= 40,
-              value.range(of: #"^[0-9]+(?:\.[0-9]+){0,3}(?:[-+][A-Za-z0-9.]+)?$"#,
-                          options: .regularExpression) != nil else { return nil }
-        return value
     }
 }
 
