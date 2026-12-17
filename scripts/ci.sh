@@ -362,3 +362,5 @@ python3 -B "$project_dir/tests/test_maccontrol_browser_workflow_io.py"
 python3 -B "$project_dir/tests/test_maccontrol_operation_timeline.py"
 # Native AX search-field workflow uses only the caller-injected fake transport.
 python3 -B "$project_dir/tests/test_maccontrol_native_app_workflow.py"
+# Production sync/async stdio clients use only the dedicated synthetic child fixture.
+python3 -B "$project_dir/tests/test_maccontrol_native_app_workflow_integration.py"
