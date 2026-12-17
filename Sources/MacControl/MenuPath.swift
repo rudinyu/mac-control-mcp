@@ -786,6 +786,83 @@ struct MenuPathTargetPressEvidence: Equatable {
     }
 }
 
+struct MenuPathToolResultStep: Equatable {
+    let component: String
+    let role: String
+    let ref: String
+
+    var fields: [String: String] {
+        ["component": component, "role": role, "ref": ref]
+    }
+}
+
+struct MenuPathToolResultPath: Equatable {
+    let steps: [MenuPathToolResultStep]
+    let targetRef: String
+    let targetRole: String
+}
+
+enum MenuPathToolResultMappingFailure: Error {
+    case emptyResolvedPath
+}
+
+/// Maps a verified production resolution to the stable `mac_menu_resolve` result contract.
+/// Keeping this boundary AX-independent lets the ordinary AppKit fixture verify the same
+/// output mapping without starting a GUI process or requesting Accessibility trust.
+enum MenuPathToolResultMapping {
+    static func path<Node, Identity: Hashable>(
+        from resolved: MenuPathResolvedPath<Node, Identity>,
+        refForStep: (MenuPathMatchedStep<Node, Identity>) -> String
+    ) throws -> MenuPathToolResultPath {
+        let steps = resolved.steps.map { step in
+            MenuPathToolResultStep(component: step.component,
+                                   role: step.role,
+                                   ref: refForStep(step))
+        }
+        guard let target = steps.last else {
+            throw MenuPathToolResultMappingFailure.emptyResolvedPath
+        }
+        return MenuPathToolResultPath(steps: steps,
+                                      targetRef: target.ref,
+                                      targetRole: target.role)
+    }
+
+    static func summary(
+        for path: MenuPathToolResultPath,
+        snapshot: String,
+        openSubmenus: Bool = false,
+        pressTarget: Bool = false,
+        submenuPressAttempts: [String] = [],
+        submenuPressAcknowledged: [String] = [],
+        targetPressEvidence: MenuPathTargetPressEvidence = MenuPathTargetPressEvidence()
+    ) -> [String: Any] {
+        let message: String
+        if pressTarget {
+            message = "AXPress returned success for the exact final AXMenuItem in snapshot \(snapshot). The application effect is unverified; inspect the app before another action."
+        } else if !openSubmenus {
+            message = "Resolved the exact AX menu path in snapshot \(snapshot). The target ref identifies this observed element; the app's menu structure may change later. No menu was opened or clicked."
+        } else if submenuPressAttempts.isEmpty {
+            message = "Resolved the exact AX menu path in snapshot \(snapshot). Requested intermediate levels were already exposed, so no AXPress was sent. The final path item was not activated."
+        } else {
+            message = "Resolved the exact AX menu path after re-reading and re-resolving every intermediate AXPress. The final path item was not activated; AXPress acknowledgement is not application-level confirmation."
+        }
+        return [
+            "complete": true,
+            "path": path.steps.map(\.fields),
+            "target_ref": path.targetRef,
+            "target_role": path.targetRole,
+            "open_submenus": openSubmenus,
+            "press_target": pressTarget,
+            "submenu_press_attempts": submenuPressAttempts,
+            "submenu_press_acknowledged": submenuPressAcknowledged,
+            "target_press_attempted": targetPressEvidence.attempted,
+            "target_press_acknowledged": targetPressEvidence.acknowledged,
+            "final_leaf_activated": false,
+            "message": message
+        ]
+    }
+}
+
 enum MenuPathMutationOutcomePolicy {
     static func isAlreadyWrappedUnknownOutcome(code: String, details: [String: Any]) -> Bool {
         code == "OUTCOME_UNKNOWN"

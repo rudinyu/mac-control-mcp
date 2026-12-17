@@ -132,13 +132,17 @@ private final class AppKitMenuFixture {
     let moreItem: NSMenuItem
     let recentItem: NSMenuItem
     let actions: AppKitMenuActionRecorder
+    let duplicateExportItem: NSMenuItem?
     private let itemsByIdentity: [ObjectIdentifier: NSMenuItem]
 
-    init() {
+    init(includeDuplicateExport: Bool = false) {
         let menuBar = NSMenu(title: "Synthetic Main Menu")
         let fileItem = NSMenuItem(title: "File", action: nil, keyEquivalent: "")
         let fileMenu = NSMenu(title: "File")
         let exportItem = NSMenuItem(title: "Export", action: nil, keyEquivalent: "")
+        let duplicateExportItem = includeDuplicateExport
+            ? NSMenuItem(title: "Export", action: nil, keyEquivalent: "")
+            : nil
         let moreItem = NSMenuItem(title: "More", action: nil, keyEquivalent: "")
         let moreMenu = NSMenu(title: "More")
         let recentItem = NSMenuItem(title: "Recent", action: nil, keyEquivalent: "")
@@ -148,9 +152,12 @@ private final class AppKitMenuFixture {
         moreItem.submenu = moreMenu
         menuBar.addItem(fileItem)
         fileMenu.addItem(exportItem)
+        if let duplicateExportItem { fileMenu.addItem(duplicateExportItem) }
         fileMenu.addItem(moreItem)
         moreMenu.addItem(recentItem)
-        for item in [fileItem, exportItem, moreItem, recentItem] {
+        var allItems = [fileItem, exportItem, moreItem, recentItem]
+        if let duplicateExportItem { allItems.append(duplicateExportItem) }
+        for item in allItems {
             actions.install(on: item)
         }
 
@@ -160,7 +167,8 @@ private final class AppKitMenuFixture {
         self.moreItem = moreItem
         self.recentItem = recentItem
         self.actions = actions
-        self.itemsByIdentity = Dictionary(uniqueKeysWithValues: [fileItem, exportItem, moreItem, recentItem]
+        self.duplicateExportItem = duplicateExportItem
+        self.itemsByIdentity = Dictionary(uniqueKeysWithValues: allItems
             .map { (ObjectIdentifier($0), $0) })
     }
 
@@ -173,11 +181,12 @@ private final class AppKitMenuFixture {
 private struct MenuPathAppKitIntegration {
     static func main() throws {
         try testMenuPathResolverAgainstInMemoryAppKitMenus()
+        try testAmbiguousAppKitPathFailsWithoutAction()
         try testMenuPathResolverAgainstFlattenedAppKitSubmenuItems()
         try testSubmenuOpeningDispatchesOnlySelectedIntermediateItems()
         try testSubmenuOpeningWithDirectAppKitMenuItems()
         try testLeafAttemptAcknowledgementAndUnknownOutcomeHaveOneEffect()
-        print("MenuPathAppKitIntegration passed: exact in-memory NSMenu paths with wrapped and direct submenu items, collapsed-to-expanded direct children, read-only default, selected intermediate dispatch, selected leaf dispatch, and one-effect unknown outcome were verified. No AX/MCP handler, Accessibility API, GUI, or real app was used.")
+        print("MenuPathAppKitIntegration passed: exact in-memory NSMenu paths and production result mapping, ambiguous-path refusal, wrapped and direct submenu items, collapsed-to-expanded direct children, read-only default, selected intermediate dispatch, selected leaf dispatch, and one-effect unknown outcome were verified. No AX/MCP handler, Accessibility API, GUI, or real app was used.")
     }
 
     private static func testMenuPathResolverAgainstInMemoryAppKitMenus() throws {
@@ -195,6 +204,31 @@ private struct MenuPathAppKitIntegration {
               case .item(let matchedExport) = exportTarget,
               matchedExport === fixture.exportItem else {
             throw FixtureFailure("The AppKit File → Export menu path did not resolve to the exact NSMenuItem leaf.")
+        }
+
+        let mappedExportPath = try MenuPathToolResultMapping.path(from: exportPath) { step in
+            "fixture-ref-\(step.component)"
+        }
+        let readOnlySummary = MenuPathToolResultMapping.summary(
+            for: mappedExportPath,
+            snapshot: "synthetic-appkit-snapshot")
+        guard let summaryPath = readOnlySummary["path"] as? [[String: String]],
+              summaryPath == [
+                ["component": "File", "role": "AXMenuBarItem", "ref": "fixture-ref-File"],
+                ["component": "Export", "role": "AXMenuItem", "ref": "fixture-ref-Export"]
+              ],
+              readOnlySummary["complete"] as? Bool == true,
+              readOnlySummary["target_ref"] as? String == "fixture-ref-Export",
+              readOnlySummary["target_role"] as? String == "AXMenuItem",
+              readOnlySummary["open_submenus"] as? Bool == false,
+              readOnlySummary["press_target"] as? Bool == false,
+              readOnlySummary["submenu_press_attempts"] as? [String] == [],
+              readOnlySummary["submenu_press_acknowledged"] as? [String] == [],
+              readOnlySummary["target_press_attempted"] as? Bool == false,
+              readOnlySummary["target_press_acknowledged"] as? Bool == false,
+              readOnlySummary["final_leaf_activated"] as? Bool == false,
+              (readOnlySummary["message"] as? String)?.contains("No menu was opened or clicked.") == true else {
+            throw FixtureFailure("The production resolver-to-result mapping changed the exact path or read-only summary contract.")
         }
 
         let nestedResult = resolver.resolve(["File", "More", "Recent"], from: root, using: reader)
@@ -220,6 +254,21 @@ private struct MenuPathAppKitIntegration {
               fixture.actions.acknowledgements.isEmpty,
               fixture.actions.effects.isEmpty else {
             throw FixtureFailure("Read-only menu resolution unexpectedly dispatched an AppKit target/action.")
+        }
+    }
+
+    private static func testAmbiguousAppKitPathFailsWithoutAction() throws {
+        let fixture = AppKitMenuFixture(includeDuplicateExport: true)
+        let root = AppKitMenuNode.menu(fixture.menuBar)
+        let reader = AppKitMenuPathReader(fixture: fixture)
+        let result = MenuPathResolver().resolve(["File", "Export"], from: root, using: reader)
+        guard case .failure(let failure) = result,
+              failure.issue == .ambiguousMatch(count: 2),
+              failure.resolvedPrefix.map(\.component) == ["File"],
+              fixture.actions.attempts.isEmpty,
+              fixture.actions.acknowledgements.isEmpty,
+              fixture.actions.effects.isEmpty else {
+            throw FixtureFailure("Duplicate AppKit Export labels did not fail as ambiguous without any target/action effect.")
         }
     }
 
@@ -290,6 +339,21 @@ private struct MenuPathAppKitIntegration {
         )
 
         let expected = [ObjectIdentifier(fixture.fileItem), ObjectIdentifier(fixture.moreItem)]
+        guard case .success(let resolvedPath) = resolver.resolve(
+            ["File", "More", "Recent"], from: root, using: reader) else {
+            throw FixtureFailure("The expanded AppKit menu path did not resolve for production summary mapping.")
+        }
+        let mappedPath = try MenuPathToolResultMapping.path(from: resolvedPath) { step in
+            "fixture-ref-\(step.component)"
+        }
+        let attemptedComponents = result.pressAttempts.compactMap { fixture.item(for: $0)?.title }
+        let acknowledgedComponents = fixture.actions.acknowledgements.compactMap { fixture.item(for: $0)?.title }
+        let submenuSummary = MenuPathToolResultMapping.summary(
+            for: mappedPath,
+            snapshot: "synthetic-appkit-snapshot",
+            openSubmenus: true,
+            submenuPressAttempts: attemptedComponents,
+            submenuPressAcknowledged: acknowledgedComponents)
         guard result.pressAttempts == expected,
               result.finalIdentities == [ObjectIdentifier(fixture.fileItem),
                                          ObjectIdentifier(fixture.moreItem),
@@ -297,7 +361,14 @@ private struct MenuPathAppKitIntegration {
               fixture.actions.attempts == expected,
               fixture.actions.acknowledgements == expected,
               fixture.actions.effects == [ObjectIdentifier(fixture.fileItem): 1,
-                                          ObjectIdentifier(fixture.moreItem): 1] else {
+                                          ObjectIdentifier(fixture.moreItem): 1],
+              submenuSummary["open_submenus"] as? Bool == true,
+              submenuSummary["press_target"] as? Bool == false,
+              submenuSummary["submenu_press_attempts"] as? [String] == ["File", "More"],
+              submenuSummary["submenu_press_acknowledged"] as? [String] == ["File", "More"],
+              submenuSummary["target_press_attempted"] as? Bool == false,
+              submenuSummary["target_press_acknowledged"] as? Bool == false,
+              submenuSummary["final_leaf_activated"] as? Bool == false else {
             throw FixtureFailure("Opening File → More → Recent did not dispatch exactly the selected intermediate items.")
         }
     }
@@ -455,13 +526,27 @@ private struct MenuPathAppKitIntegration {
         let receiverEffectCount = fixture.actions.effects[ObjectIdentifier(fixture.exportItem)] ?? 0
         let productReceiverConfirmation: Bool? = nil
         let outcomeUnknown = productReceiverConfirmation == nil
+        let mappedPath = try MenuPathToolResultMapping.path(from: path) { step in
+            "fixture-ref-\(step.component)"
+        }
+        let leafSummary = MenuPathToolResultMapping.summary(
+            for: mappedPath,
+            snapshot: "synthetic-appkit-snapshot",
+            pressTarget: true,
+            targetPressEvidence: evidence)
         guard evidence.attempted,
               evidence.acknowledged,
               outcomeUnknown,
               receiverEffectCount == 1,
               fixture.actions.attempts == [ObjectIdentifier(fixture.exportItem)],
               fixture.actions.acknowledgements == [ObjectIdentifier(fixture.exportItem)],
-              fixture.actions.effects == [ObjectIdentifier(fixture.exportItem): 1] else {
+              fixture.actions.effects == [ObjectIdentifier(fixture.exportItem): 1],
+              leafSummary["press_target"] as? Bool == true,
+              leafSummary["open_submenus"] as? Bool == false,
+              leafSummary["target_press_attempted"] as? Bool == true,
+              leafSummary["target_press_acknowledged"] as? Bool == true,
+              leafSummary["final_leaf_activated"] as? Bool == false,
+              (leafSummary["message"] as? String)?.contains("application effect is unverified") == true else {
             throw FixtureFailure("The selected Export leaf did not preserve one attempt, one acknowledgement, and one unknown-outcome effect.")
         }
     }
