@@ -290,6 +290,12 @@ swiftc -module-cache-path "$cache" -parse-as-library \
 "$project_dir/.build/window-occlusion-keep-alive-tests"
 "$project_dir/.build/computer-use-observation-tests"
 "$project_dir/.build/computer-use-observation-acceptance-tests"
+# Only exercise the OBS-01 runner gate in CI; its AppKit bundle is built after local live opt-in.
+MACCONTROL_RUN_OBSERVATION_GUI= MACCONTROL_OBSERVATION_USER_IDLE= \
+  python3 -B "$project_dir/tests/test_computer_use_observation_integration.py" --self-test
+MACCONTROL_RUN_OBSERVATION_GUI= MACCONTROL_OBSERVATION_USER_IDLE= \
+  python3 -B "$project_dir/tests/test_computer_use_observation_integration.py" \
+    --server "$project_dir/.build/mac-control-mcp"
 "$project_dir/.build/computer-use-session-registry-tests"
 "$project_dir/.build/browser-native-wire-tests"
 "$project_dir/.build/shared-lock-tests"

@@ -102,12 +102,21 @@
 
 ### OBS-01：AX tree 與視窗像素配對／解配
 
-- **狀態：BLOCKED（現有 `ComputerUseObservationAcceptanceTests.swift` 為合約測試，沒有涵蓋所有配對條件的 live receiver case）；本次結果：NOT RUN。**
-- **環境與前置條件：**合成 AppKit fixture，能在同一視窗產生可變測試標記；使用背景截圖及唯讀 AX tree。
-- **操作步驟：**取得一組同 PID／程序啟動身分／window ID／frame 的 AX 與 image observation；再依序製造程序替換、window ID 不同、position 移動及 AX timeout／image thumbnail 情境。
-- **通過／失敗判準：**只有同一身分與位置的完整資料標示 paired；其他情境保留可用的單一路徑 evidence、明確標示原因，不回傳不存在的 screenshot ID 或 coordinate。AX 逾時不丟棄有效像素；縮圖不宣稱有 pixel target。
-- **停止／安全條件：**唯讀、不輸入、不啟動其他 App。任何身份或位置欄位不明即記 unpaired/skip，不用標題相似推測配對。
-- **證據欄位：**association state/reason enum、image/AX available 布林值、完整度、capture size bucket、是否發出有效 token。
+- **狀態：PARTIAL LOCALLY；完整 live pairing/unpairing acceptance 仍 BLOCKED。本次 live GUI 結果：NOT RUN。**純 Swift `ComputerUseObservationTests.swift` 與 `ComputerUseObservationAcceptanceTests.swift` 驗證合成 process-start/window/frame mismatch、AX timeout 與 thumbnail-only fallback。一般 `.regular` AppKit fixture 的 live runner 為 [`tests/test_computer_use_observation_integration.py`](../tests/test_computer_use_observation_integration.py)，fixture 為 [`tests/ComputerUseObservationFixture.swift`](../tests/ComputerUseObservationFixture.swift)。
+- **環境與前置條件：**ACC-PRE-01 通過；專用 MCP server 已在 `$PWD/.build/mac-control-mcp`；使用者確認桌面閒置。Runner 要求 `MACCONTROL_RUN_OBSERVATION_GUI=1` 和 `MACCONTROL_OBSERVATION_USER_IDLE=1`，並先透過同一 server 只讀檢查解鎖、Screen Curtain、Screen Recording、Accessibility、display 與前景身分；preflight 不通過時不建置或啟動 fixture。每次建立唯一 bundle ID 與 `.build` 下的私有暫存目錄；fixture child 會再次驗證 opt-in 環境變數和 root sentinel，並依目前螢幕可見範圍排放兩個視窗，空間不足時安全 skip。預設 CI 只執行 gate self-test 與 default-skip 檢查，不建置或啟動 GUI。
+- **操作步驟：**明確確認桌面閒置後執行：
+
+  ```sh
+  MACCONTROL_RUN_OBSERVATION_GUI=1 \
+  MACCONTROL_OBSERVATION_USER_IDLE=1 \
+  python3 -B tests/test_computer_use_observation_integration.py \
+    --server "$PWD/.build/mac-control-mcp"
+  ```
+
+- Runner 僅對兩個合成 AppKit 視窗呼叫 `mac_computer_use action=screenshot, include_accessibility=true, background=true`，各自確認 exact PID/window 的 paired response。每個 screenshot response 的 `foreground_changed` 必須為 false、前後 app name 必須等於 preflight 名稱，且同一 client 隨後讀取 `mac_status` 確認前景 bundle ID 未變。接著只移動 fixture 自己的其中一個視窗，再確認新 frame 的 fresh observation paired。它也會停止並重啟同一唯一 fixture bundle，確認舊 PID 被拒、替代程序的新觀察仍可配對。全程不呼叫 AX action、滑鼠、鍵盤，不啟動第三方 App；fixture 控制與收據檔只寫入私有暫存目錄，不讀取使用者文件或第三方 App 資料，也不修改 TCC／系統設定。
+- **通過／失敗判準與限制：**live path 驗證同一 MCP response 的 image+AX pair、兩個不同 window ID 各自配對、fixture 移動後的新 frame 重新配對、替代程序的舊 PID 被精確拒絕，以及前景 App 未變。它沒有在單次 capture 與 AX read 之間注入 process replacement、跨 window AX mismatch 或 frame race；兩個視窗各自 paired 不等於驗證錯誤視窗被拒。AX timeout 保留像素與 Stage Manager thumbnail-only capture fallback 目前僅由 production summary 的 synthetic contract 覆蓋，尚未由一般 AppKit live runner 確定性誘發。這些 live acceptance gap 解決前，OBS-01 維持 BLOCKED。
+- **停止／安全條件：**preflight 不明或失敗時 `SKIP`；fixture 的 PID、window 或 frame 不符時停止；任何 capture error 不重試輸入（runner 完全不送輸入）；子程序回收不能確認時保留其私有 `.build` 目錄並回報失敗，不宣稱 cleanup 通過。輸出僅列安全的通過/失敗 enum、布林值及尺寸類別，不輸出 PID、window ID、title、AX text 或影像。
+- **證據欄位：**runner gate／preflight enum、pair state/reason enum、exact PID/window match 布林值、frame changed 布林值、image/AX available 布林值、尺寸類別、screenshot token available 布林值、foreground unchanged、fixture process cleanup。
 
 ### OBS-02：動作結果未知後只觀察，不重送輸入
 
