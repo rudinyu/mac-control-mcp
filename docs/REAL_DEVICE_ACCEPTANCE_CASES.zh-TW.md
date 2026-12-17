@@ -33,7 +33,7 @@
 - **停止／安全條件：**不點系統設定、不觸發 TCC prompt。若狀態回報鎖定、簾幕非 off、前景為認證 App／System Settings 或桌面有人操作，立即停止。
 - **證據欄位：**共用欄位中的 OS/server 版本、解鎖／curtain／display／TCC 布林值、前景與游標穩定布林值、reason code。
 
-  **本次唯讀 preflight：**兩次 `mac_status` 都回報 Accessibility 與 Screen Recording 已授權、螢幕解鎖、Screen Curtain 為 off、display 可用，前景與游標狀態穩定；沒有擷取畫面、啟動 fixture 或送出輸入。操作者未明確確認桌面閒置，因此本案記為 `SKIP: user_idle_not_confirmed`；目前連線的 host 工具也沒有 `mac_diagnostics`，且無法由 `mac_status` 取得 OS／server 版本。沒有變更 TCC 或系統設定。
+  **本次唯讀 preflight：**兩次 host `mac_status` 都回報 Accessibility 與 Screen Recording 已授權、螢幕解鎖、Screen Curtain 為 off、display 可用，前景與游標狀態穩定；host-permitted repo server 的 `mac_status` 亦回報相同桌面狀態。repo server 的唯讀 `mac_diagnostics` 回報 runtime `0.114.0`、TCC granted、ScreenCaptureKit／SkyLight 元件狀態為 `available`，但 `test_status=not_tested`；虛擬顯示器明確標為 `path_present_unverified`。它沒有提供 macOS 版本，安裝 Helper 版本仍未知。沒有擷取畫面、啟動 fixture 或送出輸入。操作者未明確確認桌面閒置，因此本案記為 `SKIP: user_idle_not_confirmed`。沒有變更 TCC 或系統設定。
 
 ### CHAT-LINE-01：LINE 搜尋欄背景 AX 寫入、讀回與清理
 
