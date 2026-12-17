@@ -6,6 +6,14 @@ cache="$project_dir/.build/module-cache"
 . "$project_dir/scripts/sources.sh"
 "$project_dir/scripts/build.sh"
 
+# Exercise the production virtual-display ABI matcher only against synthetic runtime classes.
+# This does not resolve the private CGVirtualDisplay classes or create a display.
+sdk=$(xcrun --sdk macosx --show-sdk-path)
+xcrun --sdk macosx clang -fobjc-arc -target "$(uname -m)-apple-macos14" -isysroot "$sdk" \
+  "$project_dir/tests/AgentDisplayPrivateAPITests.m" -framework Foundation -framework CoreGraphics \
+  -o "$project_dir/.build/agent-display-private-api-tests"
+"$project_dir/.build/agent-display-private-api-tests"
+
 # Tests are built here, not in build.sh, so a broken test never blocks the server from starting.
 swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/MacControl/TextSelection.swift" "$project_dir/tests/TextSelectionTests.swift" \
