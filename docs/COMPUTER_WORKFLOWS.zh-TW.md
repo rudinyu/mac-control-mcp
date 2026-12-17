@@ -98,6 +98,29 @@ result = await run_native_search_field_workflow_async(
 
 `mac_ax_action` 必須使用該次 `mac_find` 的新 ref 及 `background:true`，最多呼叫一次；`mac_wait` 以新值等待，且要求唯一欄位的標籤與讀值都符合，之後仍須再做一次完整 `mac_find` 獨立讀回。前景變化、取消、逾時、permission/error 或未知 action outcome 不會降級成視覺重試；未知 outcome 只做一次 fresh read，不重送。輸出只含固定狀態與布林值，不含 app label、query 或讀回文字。既有 fake transport 單元測試涵蓋 sync／async 順序、身份和格式、歧義／截斷、handoff、unknown outcome、timeout／cancel 及隱私（21 項通過）。新增的 `tests/test_maccontrol_native_app_workflow_integration.py` 另以 production `MacControlMCPSession` 與 `AsyncMacControlMCPSession`，各自連接專用 synthetic child fixture `tests/fixtures/fake_native_ax_workflow_mcp_server.py`，驗證成功與 unknown outcome 的精確工具順序和 arguments（4 項通過）；fixture 只在記憶體核對請求，不寫入 marker，四個子程序都由 session 關閉並回收。這只驗證本機 stdio client 與 workflow helper 的接合，沒有呼叫 production MacControl handler、真實 MCP server、GUI、TCC、真實 App 或第三方對話；real-device acceptance 仍為 NOT RUN。
 
+若希望在結構性 handoff 時一併取得一張待檢視截圖，可使用組合入口。它與 AX workflow 共用 caller 傳入的 transport；只有精確的 `visual_handoff` 結果會接著呼叫一次同 App 的 `mac_computer_use` screenshot，並要求 `background:true`。同步與 async 分別使用 `run_native_search_field_workflow_with_visual_handoff` 和 `_async`：
+
+```python
+from clients.maccontrol_native_app_visual_handoff import (
+    run_native_search_field_workflow_with_visual_handoff,
+)
+
+result = run_native_search_field_workflow_with_visual_handoff(
+    existing_mcp_tools_call,
+    app="Synthetic Editor",
+    role="AXTextField",
+    label="Search",
+    value="example query",
+)
+summary = result.as_dict()             # fixed status only; no app/query/image payload
+if result.status == "ready_for_review":
+    inspect_image(result.image_content) # inspect before considering any action
+    # Any later visual action needs separate authorization and this screenshot_id.
+    screenshot_id = result.screenshot_id
+```
+
+只有回覆完整符合同 App、背景視窗、未派送輸入、前景未變、fresh `screenshot_id` 與唯一 JPEG image block 時，狀態才是 `ready_for_review`；helper 原樣提供 image content，但不解碼、記錄或序列化圖片，也不會點擊、打字、按鍵或呼叫其他輸入工具。其餘結果只回固定狀態與布林值。呼叫端必須先檢視 image；任何後續視覺動作都需另行授權，並只使用該回傳圖像的 `screenshot_id`。本機 sync／async fake tests 覆蓋 handoff 閘門、順序、無輸入呼叫、錯誤／逾時／取消及截圖格式；production sync／async stdio client 另連接專用 synthetic child，沒有 GUI、TCC、真實 MCP handler、真實 App 或第三方對話。
+
 ### Mutation 前的檔案選取閘門
 
 需要在按下表單送出等 mutation 前確認指定 file input 已有選取項目時，可在該 action step 明確設定 `require_file_selected`：
