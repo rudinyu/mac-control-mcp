@@ -121,6 +121,23 @@ if result.status == "ready_for_review":
 
 只有回覆完整符合同 App、背景視窗、未派送輸入、前景未變、fresh `screenshot_id` 與唯一 JPEG image block 時，狀態才是 `ready_for_review`；helper 原樣提供 image content，但不解碼、記錄或序列化圖片，也不會點擊、打字、按鍵或呼叫其他輸入工具。其餘結果只回固定狀態與布林值。呼叫端必須先檢視 image；任何後續視覺動作都需另行授權，並只使用該回傳圖像的 `screenshot_id`。本機 sync／async fake tests 覆蓋 handoff 閘門、順序、無輸入呼叫、錯誤／逾時／取消及截圖格式；production sync／async stdio client 另連接專用 synthetic child，沒有 GUI、TCC、真實 MCP handler、真實 App 或第三方對話。
 
+### 將同一張 AX handoff 截圖交給 computer adapter
+
+若要接續使用既有 OpenAI 或 Anthropic sync／async adapter，先檢查 handoff 狀態並由呼叫端檢視同一張 image，再以 `prime_visual_handoff(result)` 將其有效證據設為 adapter 的 screenshot baseline：
+
+```python
+from clients.maccontrol_computer import OpenAIComputerAdapter
+
+if result.status == "ready_for_review":
+    inspect_image(result.image_content)  # 必須先檢視，再考慮任何輸入
+    adapter = OpenAIComputerAdapter(existing_mcp_tools_call, app="Synthetic Editor")
+    adapter.prime_visual_handoff(result)  # 不呼叫 MCP，也不送出 action
+    # 只有在另行授權後，才把後續模型 action 交給 adapter。
+    dispatch_result = adapter.handle_call(computer_call)
+```
+
+`AnthropicComputerAdapter`、`AsyncOpenAIComputerAdapter` 與 `AsyncAnthropicComputerAdapter` 使用相同方法；async adapter 的 `prime_visual_handoff` 也是同步的本機驗證，不需 `await`。只接受 helper 原始產生且未被修改的 exact `ready_for_review` 結果，並重新檢查 MCP screenshot metadata、target PID/window、adapter 的 app／window／`full_resolution` 設定及 JPEG bytes。adapter 會由 handoff 證據 pin 截圖回報的 PID/window；若呼叫端預先指定 `window_id`，也必須完全相符。任一 adapter 已有 baseline 時不會被覆寫；同一 adapter 已使用過的 ID 不可再次採用。拒絕發生在 MCP dispatch 前。成功採用後，adapter 的第一個 visual input 會消耗 handoff 的 `screenshot_id`；該 action 回覆的 fresh ID 再供 adapter 後續動作使用，不會為採用流程另拍 screenshot。結果的 `repr`／`as_dict()` 不包含 app、query、image bytes 或 token；僅明確的 `adapter_evidence()` 路徑提供 adapter 做本機重新驗證所需的 evidence。不要在檢視圖片或取得該次輸入授權前呼叫 adapter action。9 項 sync／async fake adapter 測試與 4 項新的 local stdio adapter integration cases，均在 Python 3.15.3 與 Apple Python 3.9.6 通過；測試只用 synthetic transport／stdio fixture，沒有 GUI、production handler、provider API 或真實 App。
+
 ### Mutation 前的檔案選取閘門
 
 需要在按下表單送出等 mutation 前確認指定 file input 已有選取項目時，可在該 action step 明確設定 `require_file_selected`：
