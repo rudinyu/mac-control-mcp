@@ -20,24 +20,35 @@ private enum SafeSkip: Error, CustomStringConvertible {
 private struct DesktopSnapshot {
     let frontmostPID: pid_t
     let frontmostName: String
+    let frontmostBundleID: String
     let cursor: CGPoint
 
-    static func capture() throws -> DesktopSnapshot {
-        guard let app = NSWorkspace.shared.frontmostApplication,
-              app.processIdentifier > 1, let name = app.localizedName,
-              let cursor = CGEvent(source: nil)?.location else {
-            throw FixtureFailure("Could not capture a known frontmost app and cursor; the GUI fixture was not started.")
+    static func capture(status: [String: Any]) throws -> DesktopSnapshot {
+        guard let name = status["frontmost_app"] as? String, !name.isEmpty,
+              let bundleID = status["frontmost_bundle_id"] as? String, !bundleID.isEmpty,
+              let cursorStatus = status["cursor_display"] as? [String: Any],
+              let x = (cursorStatus["x"] as? NSNumber)?.doubleValue,
+              let y = (cursorStatus["y"] as? NSNumber)?.doubleValue,
+              x.isFinite, y.isFinite else {
+            throw FixtureFailure("The first local mac_status response did not contain a known frontmost app and cursor; the GUI fixture was not started.")
         }
-        return DesktopSnapshot(frontmostPID: app.processIdentifier, frontmostName: name, cursor: cursor)
+
+        guard let app = NSWorkspace.shared.frontmostApplication,
+              app.processIdentifier > 1,
+              app.localizedName == name,
+              app.bundleIdentifier == bundleID else {
+            throw FixtureFailure("The first local mac_status frontmost app name and bundle did not match NSWorkspace; the GUI fixture was not started.")
+        }
+        return DesktopSnapshot(frontmostPID: app.processIdentifier, frontmostName: name,
+                               frontmostBundleID: bundleID, cursor: CGPoint(x: CGFloat(x), y: CGFloat(y)))
     }
 
     func assertUnchanged(stage: String) throws {
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == frontmostPID else {
+        guard let app = NSWorkspace.shared.frontmostApplication,
+              app.processIdentifier == frontmostPID,
+              app.localizedName == frontmostName,
+              app.bundleIdentifier == frontmostBundleID else {
             throw FixtureFailure("The foreground app changed during the read-only fixture at \(stage); no restoration was attempted.")
-        }
-        guard let current = CGEvent(source: nil)?.location,
-              abs(current.x - cursor.x) < 0.5, abs(current.y - cursor.y) < 0.5 else {
-            throw FixtureFailure("The physical cursor changed during the read-only fixture at \(stage); no pointer event was sent.")
         }
     }
 }
@@ -390,7 +401,6 @@ private struct DialogInspectIntegration {
     }
 
     private static func runChecks(server: URL) throws {
-        let desktop = try DesktopSnapshot.capture()
         let client = try MCPClient(server: server)
         do {
             let status = try client.callTool("mac_status", arguments: [:])
@@ -402,6 +412,7 @@ private struct DialogInspectIntegration {
                   status["curtain_state"] as? String == "off" else {
                 throw SafeSkip.reason("the local desktop is locked, unavailable, or covered; no fixture was started")
             }
+            let desktop = try DesktopSnapshot.capture(status: status)
             try assertRemoteDesktop(status, matches: desktop)
 
             try runCase(withSheet: false, expectedStatus: "none", desktop: desktop, client: client)
@@ -424,6 +435,8 @@ private struct DialogInspectIntegration {
 
     private static func runCase(withSheet: Bool, expectedStatus: String,
                                 desktop: DesktopSnapshot, client: MCPClient) throws {
+        let launchStatus = try client.callTool("mac_status", arguments: [:])
+        try assertRemoteDesktop(launchStatus, matches: desktop)
         let fixture = try FixtureProcess(withSheet: withSheet)
         var bodyFailure: Error?
         do {
@@ -505,18 +518,22 @@ private struct DialogInspectIntegration {
         }
         if let bodyFailure { throw bodyFailure }
         try desktop.assertUnchanged(stage: "after fixture cleanup")
+        let afterCleanupStatus = try client.callTool("mac_status", arguments: [:])
+        try assertRemoteDesktop(afterCleanupStatus, matches: desktop)
     }
 
     private static func assertRemoteDesktop(_ status: [String: Any], matches desktop: DesktopSnapshot) throws {
-        guard status["screen_locked"] as? Bool == false,
+        guard status["accessibility"] as? Bool == true,
+              status["screen_locked"] as? Bool == false,
               status["display_available"] as? Bool == true,
               status["curtain_state"] as? String == "off",
               status["frontmost_app"] as? String == desktop.frontmostName,
+              status["frontmost_bundle_id"] as? String == desktop.frontmostBundleID,
               let cursor = status["cursor_display"] as? [String: Any],
               let x = (cursor["x"] as? NSNumber)?.doubleValue,
               let y = (cursor["y"] as? NSNumber)?.doubleValue,
               abs(x - desktop.cursor.x) < 0.5, abs(y - desktop.cursor.y) < 0.5 else {
-            throw FixtureFailure("MCP status could not confirm the original frontmost app and cursor position; no input or restoration was attempted.")
+            throw FixtureFailure("MCP status could not confirm the original frontmost app name, bundle, and cursor position; no input or restoration was attempted.")
         }
         try desktop.assertUnchanged(stage: "MCP desktop verification")
     }
