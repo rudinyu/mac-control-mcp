@@ -1397,7 +1397,7 @@ private final class MacControlServer: MCPServer {
             ],
             [
                 "name": "mac_dialog_inspect",
-                "description": "Inspect direct AXChildren of exact AXWindow ref. Same-process AXWindow with AXDialog subrole is generic; do not classify Open vs Save. Do not read panel contents. Accept cross-process sheet only if AXParent CFEqual matches the owner and process-start identity is stable around the read. Recheck owner, role/subrole, children; unprovable panels are unknown. Verified sheets or same-process AXDialogs get fixed background guidance: same app, mac_computer_use action=screenshot, background:true; inspect; stop without input if panel/target isn't visible. Use fresh screenshot_id for at most one background visual action with app/background:true; inspect each image. Never reuse AX refs or screenshot IDs or perform file operations. Read-only. It does not activate the app. Accessibility required.",
+                "description": "Read direct AXChildren of an AXWindow ref. A same-process AXWindow with AXDialog subrole or owner-verified AXSheet reports surface_kind and panel_kind. Exact AXIdentifier values open-panel/save-panel map to open_panel/save_panel; missing, unsupported, or unrecognized values are generic. These observed values are not guaranteed by Apple. Read/recheck only the candidate identifier; never expose it or read panel contents. Cross-process sheets require AXParent CFEqual to that owner and stable process-start identity. Recheck owner, children, role/subrole, and identity; ambiguity is unknown, failed/changed reads unavailable. Found surfaces include screenshot guidance. Never reuse AX refs or screenshot IDs or perform file operations. Read-only; does not activate the app. Accessibility required.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
@@ -1410,12 +1410,14 @@ private final class MacControlServer: MCPServer {
                 "outputSchema": strictObject([
                     "status": ["type": "string", "enum": ["found", "none", "unknown", "unavailable"]],
                     "surface_kind": ["type": "string", "enum": ["sheet", "dialog", "none", "unknown"]],
+                    "panel_kind": ["type": "string", "enum": ["open_panel", "save_panel", "generic", "none", "unknown"],
+                                   "description": "Classification from the verified candidate AXIdentifier only. Exact observed open-panel and save-panel values map to open_panel and save_panel; other or missing values are generic. Raw identifiers are never returned; Apple does not guarantee these values."],
                     "owner_match": ["type": ["boolean", "null"], "description": "True only for one direct owner-bound AXSheet or same-process AXWindow with AXDialog subrole; false when a complete stable read finds none; null when ownership or the read is uncertain."],
                     "fallback": ["type": "string", "enum": [AXDialogInspectSummary.visualFallbackKind],
                                  "description": "Present only for status=found and surface_kind=sheet or dialog, with a verified owner-bound direct sheet or same-process AXDialog."],
                     "guidance": ["type": "string", "enum": [AXDialogInspectSummary.visualFallbackGuidance],
                                  "description": "Fixed background screenshot-bound handoff; present only for a found owner-bound sheet or same-process dialog. Contains no panel content, path, or ref."]
-                ], required: ["status", "surface_kind", "owner_match"]),
+                ], required: ["status", "surface_kind", "panel_kind", "owner_match"]),
                 "annotations": readsOnly
             ],
             [
@@ -12796,6 +12798,41 @@ private final class MacControlServer: MCPServer {
         }
     }
 
+    private func dialogInspectPanelIdentifier(_ element: AXUIElement, deadline: Date)
+        -> (available: Bool, value: String?) {
+        let remaining = deadline.timeIntervalSinceNow
+        guard remaining > 0 else { return (false, nil) }
+        AXUIElementSetMessagingTimeout(element, Float(min(0.25, remaining)))
+        var rawIdentifier: CFTypeRef?
+        let error = AXUIElementCopyAttributeValue(element, kAXIdentifierAttribute as CFString, &rawIdentifier)
+        guard deadline.timeIntervalSinceNow > 0 else { return (false, nil) }
+        switch error {
+        case .success:
+            guard let identifier = rawIdentifier as? String else { return (false, nil) }
+            return (true, identifier)
+        case .noValue, .attributeUnsupported:
+            return (true, nil)
+        default:
+            return (false, nil)
+        }
+    }
+
+    private func dialogInspectCandidateIndex(_ children: [AXDialogInspectChildEvidence]) -> Int? {
+        let sheetIndices = children.indices.filter { children[$0].role == "AXSheet" }
+        guard !sheetIndices.contains(where: { index in
+            let sheet = children[index]
+            return sheet.processMatchesOwner == false
+                && (sheet.parentMatchesOwner != true || sheet.processStartStable != true)
+        }) else { return nil }
+        let dialogIndices = children.indices.filter {
+            children[$0].processMatchesOwner == true
+                && children[$0].role == kAXWindowRole
+                && children[$0].subrole == "AXDialog"
+        }
+        let candidates = sheetIndices + dialogIndices
+        return candidates.count == 1 ? candidates.first : nil
+    }
+
     private func dialogInspect(_ args: [String: Any]) throws -> [String: Any] {
         guard let appName = args["app"] as? String,
               !appName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -12898,45 +12935,19 @@ private final class MacControlServer: MCPServer {
             evidence.append(AXDialogInspectChildEvidence(processMatchesOwner: processMatchesOwner, role: role,
                                                          subrole: subrole,
                                                          parentMatchesOwner: parentMatchesOwner,
-                                                         processStartStable: processStartStable))
+                                                         processStartStable: processStartStable,
+                                                         processID: Int32(childPID)))
         }
 
-        guard refs.confirmCurrentRun(owner) else {
-            return Self.dialogInspectResult(AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil))
-        }
-        guard let finalChildren = dialogInspectChildren(owner.element, deadline: deadline) else {
-            return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
-        }
-        guard refs.confirmCurrentRun(owner) else {
-            return Self.dialogInspectResult(AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil))
-        }
-        guard deadline.timeIntervalSinceNow > 0 else {
-            return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
-        }
-        AXUIElementSetMessagingTimeout(owner.element, Float(min(0.25, deadline.timeIntervalSinceNow)))
-        var confirmedRole: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(owner.element, kAXRoleAttribute as CFString, &confirmedRole) == .success else {
-            return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
-        }
-        guard confirmedRole as? String == kAXWindowRole else {
-            return Self.dialogInspectResult(AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil))
-        }
-        guard AXUIElementGetPid(owner.element, &ownerPID) == .success else {
-            return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
-        }
-        guard ownerPID == owner.pid else {
-            return Self.dialogInspectResult(AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil))
-        }
-        for process in crossProcessSheetStarts {
-            guard deadline.timeIntervalSinceNow > 0,
-                  let currentStart = processStartTime(process.pid),
-                  deadline.timeIntervalSinceNow > 0 else {
+        let candidateIndex = dialogInspectCandidateIndex(evidence)
+        if let candidateIndex {
+            let identifier = dialogInspectPanelIdentifier(firstChildren[candidateIndex], deadline: deadline)
+            guard identifier.available else {
                 return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
             }
-            guard dialogInspectSameProcessStart(process.start, currentStart) else {
-                return Self.dialogInspectResult(AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil))
-            }
+            evidence[candidateIndex].panelIdentifierBefore = identifier.value
         }
+
         var childRolesStable = true
         for index in evidence.indices where evidence[index].processMatchesOwner == true
             && evidence[index].role == kAXWindowRole {
@@ -12961,6 +12972,112 @@ private final class MacControlServer: MCPServer {
             }
             if subrole.value != evidence[index].subrole { childRolesStable = false }
         }
+        if let candidateIndex {
+            let identifier = dialogInspectPanelIdentifier(firstChildren[candidateIndex], deadline: deadline)
+            guard identifier.available else {
+                return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
+            }
+            evidence[candidateIndex].panelIdentifierAfter = identifier.value
+            evidence[candidateIndex].panelIdentifierReadAvailable =
+                evidence[candidateIndex].panelIdentifierBefore == identifier.value
+
+            let candidate = firstChildren[candidateIndex]
+            guard deadline.timeIntervalSinceNow > 0 else {
+                return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
+            }
+            AXUIElementSetMessagingTimeout(candidate, Float(min(0.25, deadline.timeIntervalSinceNow)))
+            var confirmedCandidatePID: pid_t = 0
+            guard AXUIElementGetPid(candidate, &confirmedCandidatePID) == .success,
+                  deadline.timeIntervalSinceNow > 0 else {
+                return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
+            }
+            AXUIElementSetMessagingTimeout(candidate, Float(min(0.25, deadline.timeIntervalSinceNow)))
+            var confirmedCandidateRole: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(candidate, kAXRoleAttribute as CFString, &confirmedCandidateRole) == .success,
+                  let role = confirmedCandidateRole as? String,
+                  deadline.timeIntervalSinceNow > 0 else {
+                return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
+            }
+            if Int32(confirmedCandidatePID) != evidence[candidateIndex].processID
+                || role != evidence[candidateIndex].role {
+                evidence[candidateIndex].surfaceIdentityStable = false
+            }
+            if evidence[candidateIndex].role == "AXSheet",
+               evidence[candidateIndex].processMatchesOwner == false,
+               evidence[candidateIndex].surfaceIdentityStable {
+                guard let candidateProcessID = evidence[candidateIndex].processID else {
+                    return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
+                }
+                let candidatePID = pid_t(candidateProcessID)
+                guard let originalStart = crossProcessSheetStarts.first(where: { $0.pid == candidatePID })?.start,
+                      deadline.timeIntervalSinceNow > 0,
+                      let startBeforeParentRead = processStartTime(candidatePID),
+                      deadline.timeIntervalSinceNow > 0 else {
+                    return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
+                }
+                guard dialogInspectSameProcessStart(originalStart, startBeforeParentRead) else {
+                    return Self.dialogInspectResult(AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil))
+                }
+                AXUIElementSetMessagingTimeout(candidate, Float(min(0.25, deadline.timeIntervalSinceNow)))
+                var confirmedParent: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(candidate, kAXParentAttribute as CFString, &confirmedParent) == .success,
+                      let confirmedParent, CFGetTypeID(confirmedParent) == AXUIElementGetTypeID(),
+                      deadline.timeIntervalSinceNow > 0 else {
+                    return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
+                }
+                let parentMatchesOwnerAfterIdentifier = CFEqual(confirmedParent as! AXUIElement, owner.element)
+                guard let startAfterParentRead = processStartTime(candidatePID),
+                      deadline.timeIntervalSinceNow > 0 else {
+                    return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
+                }
+                evidence[candidateIndex].parentMatchesOwnerAfterIdentifier = parentMatchesOwnerAfterIdentifier
+                evidence[candidateIndex].processStartStableAfterIdentifier =
+                    dialogInspectSameProcessStart(startBeforeParentRead, startAfterParentRead)
+                    && dialogInspectSameProcessStart(originalStart, startAfterParentRead)
+            }
+        }
+        guard let finalChildren = dialogInspectChildren(owner.element, deadline: deadline) else {
+            return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
+        }
+        guard refs.confirmCurrentRun(owner) else {
+            return Self.dialogInspectResult(AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil))
+        }
+        for process in crossProcessSheetStarts {
+            guard deadline.timeIntervalSinceNow > 0,
+                  let currentStart = processStartTime(process.pid),
+                  deadline.timeIntervalSinceNow > 0 else {
+                return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
+            }
+            guard dialogInspectSameProcessStart(process.start, currentStart) else {
+                return Self.dialogInspectResult(AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil))
+            }
+        }
+        guard deadline.timeIntervalSinceNow > 0 else {
+            return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
+        }
+        AXUIElementSetMessagingTimeout(owner.element, Float(min(0.25, deadline.timeIntervalSinceNow)))
+        var confirmedOwnerRole: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(owner.element, kAXRoleAttribute as CFString, &confirmedOwnerRole) == .success,
+              deadline.timeIntervalSinceNow > 0 else {
+            return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
+        }
+        guard confirmedOwnerRole as? String == kAXWindowRole else {
+            return Self.dialogInspectResult(AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil))
+        }
+        var confirmedOwnerPID: pid_t = 0
+        guard AXUIElementGetPid(owner.element, &confirmedOwnerPID) == .success,
+              deadline.timeIntervalSinceNow > 0 else {
+            return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
+        }
+        guard confirmedOwnerPID == owner.pid else {
+            return Self.dialogInspectResult(AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil))
+        }
+        guard refs.confirmCurrentRun(owner) else {
+            return Self.dialogInspectResult(AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil))
+        }
+        guard deadline.timeIntervalSinceNow > 0 else {
+            return Self.dialogInspectResult(AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil))
+        }
         let stable = firstChildren.count == finalChildren.count
             && zip(firstChildren, finalChildren).allSatisfy { CFEqual($0, $1) }
             && childRolesStable
@@ -12970,6 +13087,7 @@ private final class MacControlServer: MCPServer {
 
     private static func dialogInspectResult(_ summary: AXDialogInspectSummary) -> [String: Any] {
         var result: [String: Any] = ["status": summary.status, "surface_kind": summary.surfaceKind,
+                                     "panel_kind": summary.panelKind,
                                      "owner_match": summary.ownerMatch.map { $0 as Any } ?? NSNull()]
         if let fallback = summary.fallback, let guidance = summary.guidance {
             result["fallback"] = fallback

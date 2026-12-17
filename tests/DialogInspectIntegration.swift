@@ -492,18 +492,20 @@ private struct DialogInspectIntegration {
                 "owner_window_ref": discoveredRef
             ])
             let wantedSurface = expectedStatus == "found" ? "sheet" : "none"
+            let wantedPanelKind = expectedStatus == "found" ? "generic" : "none"
             let wantedOwner = expectedStatus == "found"
             let expectedKeys: Set<String> = expectedStatus == "found"
-                ? ["status", "surface_kind", "owner_match", "fallback", "guidance"]
-                : ["status", "surface_kind", "owner_match"]
+                ? ["status", "surface_kind", "panel_kind", "owner_match", "fallback", "guidance"]
+                : ["status", "surface_kind", "panel_kind", "owner_match"]
             guard Set(summary.keys) == expectedKeys,
                   summary["status"] as? String == expectedStatus,
                   summary["surface_kind"] as? String == wantedSurface,
+                  summary["panel_kind"] as? String == wantedPanelKind,
                   summary["owner_match"] as? Bool == wantedOwner else {
                 throw FixtureFailure("mac_dialog_inspect returned an unexpected bounded summary for the synthetic \(withSheet ? "sheet" : "no-sheet") case.")
             }
             if expectedStatus == "found" {
-                let guidance = "For a found owner-bound direct sheet or same-process AXDialog only, call mac_computer_use with the same app, action=screenshot, background:true. Inspect the returned image only for visual positioning; if the panel or target control is not visible, stop without sending input. Then use its fresh screenshot_id for one background visual action with the same app and background:true, using coordinates from that image when needed. Inspect every returned image before the next action and use only its fresh screenshot_id; never reuse an AX ref or screenshot ID. Do not read panel contents or perform file operations. Generic AXDialog is not classified as Open or Save. Owner verification proves association only, not panel kind or action effect."
+                let guidance = "For a found owner-bound direct sheet or same-process AXDialog only, call mac_computer_use with the same app, action=screenshot, background:true. Inspect the returned image only for visual positioning; if the panel or target control is not visible, stop without sending input. Then use its fresh screenshot_id for one background visual action with the same app and background:true, using coordinates from that image when needed. Inspect every returned image before the next action and use only its fresh screenshot_id; never reuse an AX ref or screenshot ID. Do not read panel contents or perform file operations. panel_kind comes from AXIdentifier and does not establish native panel behavior, selected item, or action effect."
                 guard summary["fallback"] as? String == "computer_use_visual",
                       summary["guidance"] as? String == guidance,
                       !guidance.contains(fixture.title), !guidance.contains(discoveredRef),

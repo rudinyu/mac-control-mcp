@@ -100,23 +100,47 @@ enum AXWindowDiscovery {
 struct AXDialogInspectChildEvidence: Equatable {
     // nil means AX did not let the caller establish the child's process.
     let processMatchesOwner: Bool?
+    let processID: Int32?
     // nil means the role could not be read. Callers must not infer absence from it.
     let role: String?
-    // Only read for a direct same-process AXWindow; AXDialog is a generic surface, not an Open/Save classification.
+    // Only read for a direct same-process AXWindow; AXDialog is a surface shape, with panel kind classified separately.
     let subrole: String?
     // Required only for an AXSheet hosted by a different process.
     let parentMatchesOwner: Bool?
     // Whether that other process had the same start identity before and after reading AXParent.
     let processStartStable: Bool?
+    // Rechecked after the second candidate AXIdentifier read for a cross-process AXSheet.
+    var parentMatchesOwnerAfterIdentifier: Bool?
+    var processStartStableAfterIdentifier: Bool?
+    // Read only on the single verified candidate surface. Nil means AXIdentifier had no string value.
+    var panelIdentifierBefore: String?
+    var panelIdentifierAfter: String?
+    // Both bounded reads succeeded with the same value; nil means absent/unsupported on both reads.
+    var panelIdentifierReadAvailable: Bool
+    var surfaceIdentityStable: Bool
 
     init(processMatchesOwner: Bool?, role: String?, subrole: String? = nil,
          parentMatchesOwner: Bool? = nil,
-         processStartStable: Bool? = nil) {
+         processStartStable: Bool? = nil,
+         panelIdentifierBefore: String? = nil,
+         panelIdentifierAfter: String? = nil,
+         panelIdentifierReadAvailable: Bool = false,
+         processID: Int32? = nil,
+         surfaceIdentityStable: Bool = true,
+         parentMatchesOwnerAfterIdentifier: Bool? = nil,
+         processStartStableAfterIdentifier: Bool? = nil) {
         self.processMatchesOwner = processMatchesOwner
+        self.processID = processID
         self.role = role
         self.subrole = subrole
         self.parentMatchesOwner = parentMatchesOwner
         self.processStartStable = processStartStable
+        self.parentMatchesOwnerAfterIdentifier = parentMatchesOwnerAfterIdentifier
+        self.processStartStableAfterIdentifier = processStartStableAfterIdentifier
+        self.panelIdentifierBefore = panelIdentifierBefore
+        self.panelIdentifierAfter = panelIdentifierAfter
+        self.panelIdentifierReadAvailable = panelIdentifierReadAvailable
+        self.surfaceIdentityStable = surfaceIdentityStable
     }
 }
 
@@ -124,12 +148,29 @@ struct AXDialogInspectSummary: Equatable {
     let status: String
     let surfaceKind: String
     let ownerMatch: Bool?
+    let panelKind: String
+
+    init(status: String, surfaceKind: String, ownerMatch: Bool?, panelKind: String? = nil) {
+        self.status = status
+        self.surfaceKind = surfaceKind
+        self.ownerMatch = ownerMatch
+        if let panelKind {
+            self.panelKind = panelKind
+        } else if status == "found" && ownerMatch == true
+                    && (surfaceKind == "sheet" || surfaceKind == "dialog") {
+            self.panelKind = "generic"
+        } else if status == "none" {
+            self.panelKind = "none"
+        } else {
+            self.panelKind = "unknown"
+        }
+    }
 
     static let visualFallbackKind = "computer_use_visual"
-    static let visualFallbackGuidance = "For a found owner-bound direct sheet or same-process AXDialog only, call mac_computer_use with the same app, action=screenshot, background:true. Inspect the returned image only for visual positioning; if the panel or target control is not visible, stop without sending input. Then use its fresh screenshot_id for one background visual action with the same app and background:true, using coordinates from that image when needed. Inspect every returned image before the next action and use only its fresh screenshot_id; never reuse an AX ref or screenshot ID. Do not read panel contents or perform file operations. Generic AXDialog is not classified as Open or Save. Owner verification proves association only, not panel kind or action effect."
+    static let visualFallbackGuidance = "For a found owner-bound direct sheet or same-process AXDialog only, call mac_computer_use with the same app, action=screenshot, background:true. Inspect the returned image only for visual positioning; if the panel or target control is not visible, stop without sending input. Then use its fresh screenshot_id for one background visual action with the same app and background:true, using coordinates from that image when needed. Inspect every returned image before the next action and use only its fresh screenshot_id; never reuse an AX ref or screenshot ID. Do not read panel contents or perform file operations. panel_kind comes from AXIdentifier and does not establish native panel behavior, selected item, or action effect."
 
     // Only a found, owner-verified direct sheet or same-process AXDialog gets the fixed visual handoff.
-    // Generic AXDialog remains unclassified as Open or Save.
+    // AXDialog fallback eligibility is independent of its AXIdentifier-derived panel kind.
     var fallback: String? {
         status == "found" && ownerMatch == true && (surfaceKind == "sheet" || surfaceKind == "dialog")
             ? Self.visualFallbackKind : nil
@@ -170,13 +211,13 @@ struct AXDialogInspectSummary: Equatable {
             guard dialog.processMatchesOwner == true else {
                 return AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil)
             }
-            return AXDialogInspectSummary(status: "found", surfaceKind: "dialog", ownerMatch: true)
+            return verifiedSurfaceSummary(dialog, surfaceKind: "dialog")
         }
         guard let sheet = sheets.first, let processMatchesOwner = sheet.processMatchesOwner else {
             return AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil)
         }
         if processMatchesOwner {
-            return AXDialogInspectSummary(status: "found", surfaceKind: "sheet", ownerMatch: true)
+            return verifiedSurfaceSummary(sheet, surfaceKind: "sheet")
         }
         if sheet.parentMatchesOwner == false || sheet.processStartStable == false {
             return AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil)
@@ -184,6 +225,32 @@ struct AXDialogInspectSummary: Equatable {
         guard sheet.parentMatchesOwner == true, sheet.processStartStable == true else {
             return AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil)
         }
-        return AXDialogInspectSummary(status: "found", surfaceKind: "sheet", ownerMatch: true)
+        if sheet.parentMatchesOwnerAfterIdentifier == false || sheet.processStartStableAfterIdentifier == false {
+            return AXDialogInspectSummary(status: "unknown", surfaceKind: "unknown", ownerMatch: nil)
+        }
+        guard sheet.parentMatchesOwnerAfterIdentifier == true,
+              sheet.processStartStableAfterIdentifier == true else {
+            return AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil)
+        }
+        return verifiedSurfaceSummary(sheet, surfaceKind: "sheet")
+    }
+
+    private static func verifiedSurfaceSummary(_ evidence: AXDialogInspectChildEvidence,
+                                               surfaceKind: String) -> AXDialogInspectSummary {
+        guard evidence.surfaceIdentityStable,
+              evidence.panelIdentifierReadAvailable,
+              evidence.panelIdentifierBefore == evidence.panelIdentifierAfter else {
+            return AXDialogInspectSummary(status: "unavailable", surfaceKind: "unknown", ownerMatch: nil)
+        }
+        let panelKind: String
+        if evidence.panelIdentifierBefore == "open-panel" {
+            panelKind = "open_panel"
+        } else if evidence.panelIdentifierBefore == "save-panel" {
+            panelKind = "save_panel"
+        } else {
+            panelKind = "generic"
+        }
+        return AXDialogInspectSummary(status: "found", surfaceKind: surfaceKind, ownerMatch: true,
+                                      panelKind: panelKind)
     }
 }

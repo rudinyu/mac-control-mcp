@@ -1337,10 +1337,13 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertFalse(schema["additionalProperties"])
         output = tool["outputSchema"]
         self.assertFalse(output["additionalProperties"])
-        self.assertEqual(set(output["properties"]), {"status", "surface_kind", "owner_match", "fallback", "guidance"})
-        self.assertEqual(output["required"], ["status", "surface_kind", "owner_match"])
+        self.assertEqual(set(output["properties"]), {"status", "surface_kind", "panel_kind", "owner_match", "fallback", "guidance"})
+        self.assertEqual(output["required"], ["status", "surface_kind", "panel_kind", "owner_match"])
         self.assertEqual(output["properties"]["status"]["enum"], ["found", "none", "unknown", "unavailable"])
         self.assertEqual(output["properties"]["surface_kind"]["enum"], ["sheet", "dialog", "none", "unknown"])
+        self.assertEqual(output["properties"]["panel_kind"]["enum"], ["open_panel", "save_panel", "generic", "none", "unknown"])
+        self.assertIn("Raw identifiers are never returned", output["properties"]["panel_kind"]["description"])
+        self.assertIn("Apple does not guarantee these values", output["properties"]["panel_kind"]["description"])
         self.assertEqual(output["properties"]["owner_match"]["type"], ["boolean", "null"])
         self.assertNotIn("fallback", output["required"])
         self.assertNotIn("guidance", output["required"])
@@ -1354,8 +1357,8 @@ class MCPProtocolTests(unittest.TestCase):
             "with the same app and background:true, using coordinates from that image when needed. "
             "Inspect every returned image before the next action and use only its fresh screenshot_id; "
             "never reuse an AX ref or screenshot ID. Do not read panel contents or perform file "
-            "operations. Generic AXDialog is not classified as Open or Save. Owner verification "
-            "proves association only, not panel kind or action effect."
+            "operations. panel_kind comes from AXIdentifier and does not establish native panel behavior, "
+            "selected item, or action effect."
         )
         self.assertEqual(guidance, [expected_guidance])
         guidance_text = guidance[0]
@@ -1366,7 +1369,8 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertIn("one background visual action", guidance_text)
         self.assertIn("if the panel or target control is not visible, stop without sending input", guidance_text)
         self.assertIn("same-process AXDialog", guidance_text)
-        self.assertIn("not classified as Open or Save", guidance_text)
+        self.assertIn("panel_kind comes from AXIdentifier", guidance_text)
+        self.assertIn("does not establish native panel behavior", guidance_text)
         self.assertIn("Do not read panel contents", guidance_text)
         self.assertIn("perform file operations", guidance_text)
         self.assertNotIn("mac_key", guidance_text)
@@ -1376,20 +1380,14 @@ class MCPProtocolTests(unittest.TestCase):
         description = tool["description"]
         self.assertLessEqual(len(description), 800)
         self.assertIn("direct AXChildren", description)
-        self.assertIn("AXDialog subrole", description)
-        self.assertIn("cross-process sheet only if", description)
-        self.assertIn("AXParent CFEqual matches the owner", description)
-        self.assertIn("stable around the read", description)
-        self.assertIn("do not read panel contents", description.lower())
-        self.assertIn("classify open vs save", description.lower())
-        self.assertIn("unprovable panels are unknown", description.lower())
-        self.assertIn("fixed background guidance", description)
-        self.assertIn("mac_computer_use", description)
-        self.assertIn("action=screenshot", description)
-        self.assertIn("background:true", description)
-        self.assertIn("fresh screenshot_id", description)
-        self.assertIn("at most one background visual action", description)
-        self.assertIn("inspect each image", description)
+        self.assertIn("same-process AXWindow with AXDialog subrole", description)
+        self.assertIn("Cross-process sheets require", description)
+        self.assertIn("AXParent CFEqual to that owner", description)
+        self.assertIn("stable process-start identity", description)
+        self.assertIn("never expose it or read panel contents", description)
+        self.assertIn("Exact AXIdentifier values open-panel/save-panel map", description)
+        self.assertIn("ambiguity is unknown", description)
+        self.assertIn("Found surfaces include screenshot guidance", description)
         self.assertIn("Never reuse AX refs or screenshot IDs", description)
         self.assertIn("perform file operations", description)
         self.assertIn("Accessibility required", description)
