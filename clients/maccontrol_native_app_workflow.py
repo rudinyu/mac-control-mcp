@@ -1,0 +1,812 @@
+"""Bounded, caller-owned AX workflow for one native search field.
+
+The caller injects a tools/call transport bound to an already initialized MCP
+session. This module never creates a session, launches an app, or performs
+visual input. Results contain only fixed status values and booleans.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import re
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from clients.maccontrol_computer import AsyncToolsCallTransport, ToolsCallTransport
+
+
+FIND_TOOL = "mac_find"
+ACTION_TOOL = "mac_ax_action"
+WAIT_TOOL = "mac_wait"
+VISUAL_FALLBACK = "computer_use_visual"
+VISUAL_FALLBACK_GUIDANCE = (
+    "Take a fresh mac_computer_use screenshot of the same app with background:true and inspect it. "
+    "If the search field is not unambiguously visible, stop without input. Any visual action needs "
+    "separate caller authorization and a fresh screenshot_id."
+)
+
+_MAX_QUERY_UTF16_UNITS = 200
+_MAX_LOCATOR_CHARS = 200
+_MAX_FIND_MATCHES = 50
+_MAX_CALL_TIMEOUT_SECONDS = 60.0
+_MAX_WAIT_TIMEOUT_SECONDS = 30.0
+_MIN_WAIT_TIMEOUT_SECONDS = 0.5
+_MAX_RESULT_CONTENT_BYTES = 1_048_576
+_REF_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}\.[1-9][0-9]{0,8}$", re.ASCII)
+_SNAPSHOT_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$", re.ASCII)
+_ELEMENT_FIELDS = frozenset({
+    "role", "title", "description", "value", "ref", "actions", "children",
+    "more_children", "unanswered",
+})
+_FIND_FIELDS = frozenset({
+    "app", "snapshot", "matches", "complete", "stopped_by", "message", "visual_recovery",
+})
+_REQUIRED_FIND_FIELDS = frozenset({"app", "snapshot", "matches", "complete", "stopped_by"})
+_ACTION_FIELDS = frozenset({
+    "delivered", "verified", "checked", "opened", "closed", "foreground_app_before",
+    "foreground_app_after", "foreground_changed", "message",
+})
+
+
+class NativeSearchWorkflowInputError(ValueError):
+    """An invalid request; messages never contain caller-supplied text."""
+
+
+@dataclass(frozen=True)
+class NativeSearchFieldResult:
+    """Privacy-preserving summary of one bounded native AX field workflow."""
+
+    status: str
+    action_attempted: bool = False
+    wait_completed: bool = False
+    observed: bool | None = None
+    verified: bool = False
+    fallback: str | None = None
+    fallback_guidance: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "status": self.status,
+            "action_attempted": self.action_attempted,
+            "wait_completed": self.wait_completed,
+            "observed": self.observed,
+            "verified": self.verified,
+        }
+        if self.fallback is not None:
+            result["fallback"] = self.fallback
+            result["fallback_guidance"] = self.fallback_guidance
+        return result
+
+
+@dataclass(frozen=True)
+class _Request:
+    app: str
+    role: str
+    label: str
+    value: str
+    wait_timeout_seconds: float
+    request_timeout_seconds: float
+    cancelled: Callable[[], bool] | None
+
+    @property
+    def find_arguments(self) -> dict[str, Any]:
+        return {
+            "app": self.app,
+            "role": self.role,
+            "text": self.label,
+            "exact": True,
+            "limit": _MAX_FIND_MATCHES,
+        }
+
+    @property
+    def wait_arguments(self) -> dict[str, Any]:
+        return {
+            "app": self.app,
+            "role": self.role,
+            "text": self.value,
+            "exact": True,
+            "state": "present",
+            "timeout_seconds": self.wait_timeout_seconds,
+        }
+
+
+@dataclass(frozen=True)
+class _Reply:
+    data: Mapping[str, Any] | None = None
+    error_code: str | None = None
+    delivered: bool | str | None = None
+    structural_unsupported: bool = False
+    invalid: bool = False
+
+    @property
+    def outcome_unknown(self) -> bool:
+        if self.data is not None:
+            delivered = self.data.get("delivered")
+            verified = self.data.get("verified")
+            return not (
+                type(delivered) is bool
+                and (delivered is False or (delivered is True and verified is True))
+            )
+        return (
+            self.invalid
+            or self.error_code == "OUTCOME_UNKNOWN"
+            or self.delivered is None
+            or self.delivered == "unknown"
+            or self.delivered is True
+        )
+
+
+@dataclass(frozen=True)
+class _FindResult:
+    kind: str
+    element: Mapping[str, Any] | None = None
+
+
+def _utf16_units(value: str) -> int:
+    return len(value.encode("utf-16-le", errors="strict")) // 2
+
+
+def _request(
+    transport: Any,
+    *,
+    app: Any,
+    role: Any,
+    label: Any,
+    value: Any,
+    wait_timeout_seconds: Any,
+    request_timeout_seconds: Any,
+    cancelled: Any,
+) -> _Request:
+    if not callable(transport):
+        raise NativeSearchWorkflowInputError("transport must be a callable for an existing MCP session")
+    for name, raw in (("app", app), ("role", role), ("label", label)):
+        if type(raw) is not str or not raw or raw != raw.strip() or "\x00" in raw:
+            raise NativeSearchWorkflowInputError(f"{name} must be non-empty exact text")
+        if len(raw) > _MAX_LOCATOR_CHARS:
+            raise NativeSearchWorkflowInputError(f"{name} exceeds the bounded locator length")
+    if type(value) is not str or not value or value != value.strip() or "\x00" in value:
+        raise NativeSearchWorkflowInputError("value must be non-empty exact text without edge whitespace")
+    try:
+        if _utf16_units(value) > _MAX_QUERY_UTF16_UNITS:
+            raise NativeSearchWorkflowInputError("value exceeds the bounded text length")
+    except UnicodeEncodeError:
+        raise NativeSearchWorkflowInputError("value must be valid Unicode text") from None
+    if not isinstance(role, str) or re.fullmatch(r"AX[A-Za-z][A-Za-z0-9]*", role, re.ASCII) is None:
+        raise NativeSearchWorkflowInputError("role must be an exact AX role name")
+    for name, raw, minimum, maximum in (
+        ("wait_timeout_seconds", wait_timeout_seconds, _MIN_WAIT_TIMEOUT_SECONDS, _MAX_WAIT_TIMEOUT_SECONDS),
+        ("request_timeout_seconds", request_timeout_seconds, 0.1, _MAX_CALL_TIMEOUT_SECONDS),
+    ):
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raise NativeSearchWorkflowInputError(f"{name} must be a bounded number of seconds")
+        try:
+            number = float(raw)
+        except (OverflowError, ValueError):
+            raise NativeSearchWorkflowInputError(f"{name} is outside the supported bound") from None
+        if not math.isfinite(number) or number < minimum or number > maximum:
+            raise NativeSearchWorkflowInputError(f"{name} is outside the supported bound")
+        if name == "wait_timeout_seconds":
+            wait_timeout_seconds = number
+        else:
+            request_timeout_seconds = number
+    if cancelled is not None and not callable(cancelled):
+        raise NativeSearchWorkflowInputError("cancelled must be a callable when provided")
+    return _Request(
+        app=app,
+        role=role,
+        label=label,
+        value=value,
+        wait_timeout_seconds=wait_timeout_seconds,
+        request_timeout_seconds=request_timeout_seconds,
+        cancelled=cancelled,
+    )
+
+
+def _is_cancelled(request: _Request) -> bool:
+    if request.cancelled is None:
+        return False
+    try:
+        return bool(request.cancelled())
+    except BaseException:
+        return True
+
+
+def _strict_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate key")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(_value: str) -> Any:
+    raise ValueError("non-finite JSON number")
+
+
+def _content_object(response: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    content = response.get("content")
+    if not isinstance(content, list) or len(content) != 1:
+        return None
+    block = content[0]
+    if (not isinstance(block, Mapping) or block.get("type") != "text" or
+            type(block.get("text")) is not str):
+        return None
+    encoded = block["text"]
+    if len(encoded.encode("utf-8", errors="replace")) > _MAX_RESULT_CONTENT_BYTES:
+        return None
+    try:
+        result = json.loads(
+            encoded, object_pairs_hook=_strict_object, parse_constant=_reject_json_constant,
+        )
+    except (ValueError, TypeError, RecursionError):
+        return None
+    return result if isinstance(result, Mapping) else None
+
+
+def _error_details(response: Mapping[str, Any]) -> tuple[str | None, bool | str | None, bool] | None:
+    content = response.get("content")
+    if not isinstance(content, list) or len(content) != 1:
+        return None
+    block = content[0]
+    if (not isinstance(block, Mapping) or block.get("type") != "text" or
+            type(block.get("text")) is not str):
+        return None
+    encoded = block["text"]
+    if len(encoded.encode("utf-8", errors="replace")) > 16_384:
+        return None
+    try:
+        root = json.loads(
+            encoded, object_pairs_hook=_strict_object, parse_constant=_reject_json_constant,
+        )
+    except (ValueError, TypeError, RecursionError):
+        return None
+    if not isinstance(root, Mapping) or set(root) != {"error"}:
+        return None
+    error = root.get("error")
+    if not isinstance(error, Mapping):
+        return None
+    code = error.get("code")
+    delivered = error.get("delivered")
+    retry = error.get("retry")
+    message = error.get("message")
+    if type(code) is not str or not re.fullmatch(r"[A-Z_]{1,40}", code, re.ASCII):
+        return None
+    if not (type(delivered) is bool or delivered == "unknown"):
+        return None
+    if type(retry) is not str or type(message) is not str:
+        return None
+    if code == "ACTION_UNSUPPORTED" and retry != "fix":
+        return None
+    structural_unsupported = (
+        code == "ACTION_UNSUPPORTED"
+        and delivered is False
+        and "does not offer set_value now" in message.lower()
+    )
+    return code, delivered, structural_unsupported
+
+
+def _reply(raw: Any) -> _Reply:
+    if not isinstance(raw, Mapping):
+        return _Reply(invalid=True)
+    if "result" in raw:
+        nested = raw.get("result")
+        if not isinstance(nested, Mapping):
+            return _Reply(invalid=True)
+        raw = nested
+    is_error = raw.get("isError", False)
+    if type(is_error) is not bool:
+        return _Reply(invalid=True)
+    if is_error:
+        parsed = _error_details(raw)
+        if parsed is None:
+            return _Reply(invalid=True)
+        return _Reply(
+            error_code=parsed[0], delivered=parsed[1], structural_unsupported=parsed[2],
+        )
+    data = raw.get("structuredContent")
+    if not isinstance(data, Mapping):
+        return _Reply(invalid=True)
+    content_data = _content_object(raw)
+    if content_data is None or content_data != data:
+        return _Reply(invalid=True)
+    return _Reply(data=data)
+
+
+def _find_result(reply: _Reply, request: _Request, *, readback: bool = False) -> _FindResult:
+    if reply.data is None:
+        if reply.error_code == "TIMEOUT":
+            return _FindResult("timeout")
+        return _FindResult("failed")
+    data = reply.data
+    if (set(data) - _FIND_FIELDS or not _REQUIRED_FIND_FIELDS.issubset(data) or
+            type(data.get("app")) is not str or data.get("app") != request.app or
+            type(data.get("complete")) is not bool or type(data.get("matches")) is not list):
+        return _FindResult("invalid")
+    if "message" in data and type(data["message"]) is not str:
+        return _FindResult("invalid")
+    if "visual_recovery" in data and (
+            type(data["visual_recovery"]) is not list or
+            any(type(step) is not str for step in data["visual_recovery"])):
+        return _FindResult("invalid")
+    stopped_by = data.get("stopped_by")
+    if stopped_by is not None and type(stopped_by) is not str:
+        return _FindResult("invalid")
+    if data["complete"] is not True or stopped_by is not None:
+        return _FindResult("incomplete")
+    snapshot = data.get("snapshot")
+    if snapshot is not None and (type(snapshot) is not str or _SNAPSHOT_PATTERN.fullmatch(snapshot) is None):
+        return _FindResult("invalid")
+    matches = data["matches"]
+    if len(matches) > _MAX_FIND_MATCHES:
+        return _FindResult("invalid")
+    exact: list[Mapping[str, Any]] = []
+    for raw_element in matches:
+        if not isinstance(raw_element, Mapping) or set(raw_element) - _ELEMENT_FIELDS:
+            return _FindResult("invalid")
+        role = raw_element.get("role")
+        ref = raw_element.get("ref")
+        if (type(role) is not str or role != request.role or type(ref) is not str or
+                _REF_PATTERN.fullmatch(ref) is None or snapshot is None or
+                not ref.startswith(snapshot + ".")):
+            return _FindResult("invalid")
+        for field in ("title", "description", "value"):
+            if field in raw_element and type(raw_element[field]) is not str:
+                return _FindResult("invalid")
+        if "actions" in raw_element:
+            actions = raw_element["actions"]
+            if (type(actions) is not list or any(type(action) is not str or not action for action in actions) or
+                    len(set(actions)) != len(actions)):
+                return _FindResult("invalid")
+        if "unanswered" in raw_element and type(raw_element["unanswered"]) is not bool:
+            return _FindResult("invalid")
+        if raw_element.get("unanswered") is True:
+            return _FindResult("invalid")
+        if "children" in raw_element and type(raw_element["children"]) is not list:
+            return _FindResult("invalid")
+        if "more_children" in raw_element and type(raw_element["more_children"]) is not int:
+            return _FindResult("invalid")
+        if raw_element.get("title") == request.label or raw_element.get("description") == request.label:
+            exact.append(raw_element)
+    if not exact:
+        return _FindResult("zero")
+    if len(exact) != 1:
+        return _FindResult("ambiguous")
+    element = exact[0]
+    if not isinstance(element.get("actions"), list):
+        return _FindResult("invalid")
+    if not readback and "set_value" not in element["actions"]:
+        return _FindResult("unsupported", element)
+    return _FindResult("unique", element)
+
+
+def _result_after_observation(
+    reply: _Reply,
+    request: _Request,
+    *,
+    status: str,
+    action_attempted: bool,
+    wait_completed: bool = False,
+) -> NativeSearchFieldResult:
+    parsed = _find_result(reply, request, readback=True)
+    if parsed.kind == "timeout":
+        return NativeSearchFieldResult(
+            status=status, action_attempted=action_attempted, wait_completed=wait_completed,
+        )
+    if parsed.kind != "unique" or parsed.element is None:
+        return NativeSearchFieldResult(
+            status=status, action_attempted=action_attempted, wait_completed=wait_completed,
+            observed=False if parsed.kind == "zero" else None,
+        )
+    observed_value = parsed.element.get("value")
+    verified = type(observed_value) is str and observed_value == request.value
+    return NativeSearchFieldResult(
+        status=status, action_attempted=action_attempted, wait_completed=wait_completed,
+        observed=True, verified=verified,
+    )
+
+
+def _action_success(reply: _Reply) -> bool:
+    if reply.data is None or set(reply.data) - _ACTION_FIELDS:
+        return False
+    data = reply.data
+    return (
+        type(data.get("delivered")) is bool
+        and data.get("delivered") is True
+        and type(data.get("verified")) is bool
+        and data.get("verified") is True
+        and data.get("checked") == "AXValue"
+        and type(data.get("opened")) is list
+        and data.get("opened") == []
+        and type(data.get("closed")) is list
+        and data.get("closed") == []
+        and type(data.get("foreground_app_before")) is str
+        and type(data.get("foreground_app_after")) is str
+        and data.get("foreground_app_before") == data.get("foreground_app_after")
+        and data.get("foreground_changed") is False
+        and type(data.get("message")) is str
+    )
+
+
+def _wait_completed(reply: _Reply, request: _Request) -> bool:
+    if reply.data is None:
+        return False
+    data = reply.data
+    waited = data.get("waited_seconds")
+    if (set(data) - {"app", "state", "waited_seconds", "snapshot", "matches"} or
+            type(data.get("app")) is not str or data.get("app") != request.app or
+            data.get("state") != "present" or isinstance(waited, bool) or
+            not isinstance(waited, (int, float)) or
+            (isinstance(waited, float) and not math.isfinite(waited)) or
+            waited < 0 or waited > request.wait_timeout_seconds + 0.2):
+        return False
+    if "snapshot" in data:
+        snapshot = data["snapshot"]
+        if snapshot is not None and (type(snapshot) is not str or _SNAPSHOT_PATTERN.fullmatch(snapshot) is None):
+            return False
+    if type(data.get("matches")) is not list:
+        return False
+    matches = data["matches"]
+    snapshot = data.get("snapshot")
+    if len(matches) != 1 or type(snapshot) is not str:
+        return False
+    match = matches[0]
+    if not isinstance(match, Mapping) or set(match) - _ELEMENT_FIELDS:
+        return False
+    if (match.get("role") != request.role or type(match.get("ref")) is not str or
+            _REF_PATTERN.fullmatch(match["ref"]) is None or not match["ref"].startswith(snapshot + ".") or
+            (match.get("title") != request.label and match.get("description") != request.label) or
+            type(match.get("value")) is not str or match.get("value") != request.value or
+            match.get("unanswered") is True):
+        return False
+    for field in ("title", "description", "value"):
+        if field in match and type(match[field]) is not str:
+            return False
+    if "actions" in match:
+        actions = match["actions"]
+        if (type(actions) is not list or any(type(action) is not str or not action for action in actions) or
+                len(set(actions)) != len(actions)):
+            return False
+    if "unanswered" in match and type(match["unanswered"]) is not bool:
+        return False
+    return True
+
+
+def _fallback_result() -> NativeSearchFieldResult:
+    return NativeSearchFieldResult(
+        status="visual_handoff", observed=False, fallback=VISUAL_FALLBACK,
+        fallback_guidance=VISUAL_FALLBACK_GUIDANCE,
+    )
+
+
+def _find_call(transport: ToolsCallTransport, request: _Request) -> _Reply:
+    try:
+        return _reply(transport(FIND_TOOL, request.find_arguments, timeout=request.request_timeout_seconds))
+    except TimeoutError:
+        return _Reply(error_code="TIMEOUT", delivered=False)
+    except Exception:
+        return _Reply(invalid=True)
+
+
+def _action_call(transport: ToolsCallTransport, request: _Request, ref: str) -> _Reply:
+    arguments = {
+        "app": request.app,
+        "ref": ref,
+        "action": "set_value",
+        "value": request.value,
+        "background": True,
+    }
+    try:
+        return _reply(transport(ACTION_TOOL, arguments, timeout=request.request_timeout_seconds))
+    except TimeoutError:
+        return _Reply(error_code="OUTCOME_UNKNOWN", delivered="unknown")
+    except Exception:
+        return _Reply(error_code="OUTCOME_UNKNOWN", delivered="unknown")
+
+
+def _wait_call(transport: ToolsCallTransport, request: _Request) -> _Reply:
+    timeout = request.wait_timeout_seconds + 1.0
+    try:
+        return _reply(transport(WAIT_TOOL, request.wait_arguments, timeout=timeout))
+    except TimeoutError:
+        return _Reply(error_code="TIMEOUT", delivered=False)
+    except Exception:
+        return _Reply(invalid=True)
+
+
+def run_native_search_field_workflow(
+    transport: ToolsCallTransport,
+    *,
+    app: str,
+    role: str,
+    label: str,
+    value: str,
+    wait_timeout_seconds: float = 5.0,
+    request_timeout_seconds: float = 10.0,
+    cancelled: Callable[[], bool] | None = None,
+) -> NativeSearchFieldResult:
+    """Locate, set once in the background, wait, then independently read back.
+
+    The app is its exact display name as returned by ``mac_find``. The label
+    must exactly match the AX title or description. Unknown action outcomes
+    trigger one fresh read-only ``mac_find`` and are never retried.
+    """
+
+    request = _request(
+        transport, app=app, role=role, label=label, value=value,
+        wait_timeout_seconds=wait_timeout_seconds,
+        request_timeout_seconds=request_timeout_seconds, cancelled=cancelled,
+    )
+    if _is_cancelled(request):
+        return NativeSearchFieldResult(status="cancelled")
+
+    located = _find_result(_find_call(transport, request), request)
+    if _is_cancelled(request):
+        return NativeSearchFieldResult(status="cancelled")
+    if located.kind == "zero":
+        return _fallback_result()
+    if located.kind == "unsupported":
+        if type(located.element.get("value")) is str:
+            return _fallback_result()
+        return NativeSearchFieldResult(status="failed")
+    if located.kind != "unique" or located.element is None:
+        return NativeSearchFieldResult(status="timeout" if located.kind == "timeout" else "failed")
+    if type(located.element.get("value")) is not str:
+        return NativeSearchFieldResult(status="failed")
+
+    if _is_cancelled(request):
+        return NativeSearchFieldResult(status="cancelled")
+    action = _action_call(transport, request, located.element["ref"])
+    if action.outcome_unknown:
+        observed = _find_call(transport, request)
+        return _result_after_observation(
+            observed, request, status="outcome_unknown", action_attempted=True,
+        )
+    if action.structural_unsupported:
+        return NativeSearchFieldResult(
+            status="visual_handoff", action_attempted=True, observed=False,
+            fallback=VISUAL_FALLBACK, fallback_guidance=VISUAL_FALLBACK_GUIDANCE,
+        )
+    if action.data is None:
+        return NativeSearchFieldResult(status="failed", action_attempted=True)
+    if not _action_success(action):
+        if action.data.get("delivered") is False:
+            return NativeSearchFieldResult(status="failed", action_attempted=True)
+        if (action.data.get("delivered") is True and action.data.get("verified") is True and
+                (action.data.get("foreground_changed") is not False or
+                 action.data.get("opened") not in ([], None) or
+                 action.data.get("closed") not in ([], None))):
+            observed = _find_call(transport, request)
+            return _result_after_observation(
+                observed, request, status="failed", action_attempted=True,
+            )
+        observed = _find_call(transport, request)
+        return _result_after_observation(
+            observed, request, status="outcome_unknown", action_attempted=True,
+        )
+
+    if _is_cancelled(request):
+        observed = _find_call(transport, request)
+        return _result_after_observation(
+            observed, request, status="cancelled", action_attempted=True,
+        )
+    waited = _wait_call(transport, request)
+    wait_completed = _wait_completed(waited, request)
+    if _is_cancelled(request):
+        observed = _find_call(transport, request)
+        return _result_after_observation(
+            observed, request, status="cancelled", action_attempted=True,
+        )
+    readback = _find_call(transport, request)
+    after_readback = _result_after_observation(
+        readback, request,
+        status="timeout" if readback.error_code == "TIMEOUT" else "failed",
+        action_attempted=True,
+        wait_completed=wait_completed,
+    )
+    if after_readback.verified and wait_completed:
+        return NativeSearchFieldResult(
+            status="verified", action_attempted=True, wait_completed=wait_completed,
+            observed=True, verified=True,
+        )
+    if after_readback.status == "timeout":
+        return after_readback
+    if not wait_completed:
+        return NativeSearchFieldResult(
+            status="timeout" if waited.error_code == "TIMEOUT" else "failed",
+            action_attempted=True, observed=after_readback.observed,
+            verified=after_readback.verified,
+        )
+    return after_readback
+
+
+async def _find_call_async(transport: AsyncToolsCallTransport, request: _Request) -> _Reply:
+    try:
+        return _reply(await transport(FIND_TOOL, request.find_arguments, timeout=request.request_timeout_seconds))
+    except asyncio.CancelledError:
+        raise
+    except TimeoutError:
+        return _Reply(error_code="TIMEOUT", delivered=False)
+    except Exception:
+        return _Reply(invalid=True)
+
+
+async def _action_call_async(transport: AsyncToolsCallTransport, request: _Request, ref: str) -> _Reply:
+    arguments = {
+        "app": request.app,
+        "ref": ref,
+        "action": "set_value",
+        "value": request.value,
+        "background": True,
+    }
+    try:
+        return _reply(await transport(ACTION_TOOL, arguments, timeout=request.request_timeout_seconds))
+    except asyncio.CancelledError:
+        raise
+    except TimeoutError:
+        return _Reply(error_code="OUTCOME_UNKNOWN", delivered="unknown")
+    except Exception:
+        return _Reply(error_code="OUTCOME_UNKNOWN", delivered="unknown")
+
+
+async def _wait_call_async(transport: AsyncToolsCallTransport, request: _Request) -> _Reply:
+    timeout = request.wait_timeout_seconds + 1.0
+    try:
+        return _reply(await transport(WAIT_TOOL, request.wait_arguments, timeout=timeout))
+    except asyncio.CancelledError:
+        raise
+    except TimeoutError:
+        return _Reply(error_code="TIMEOUT", delivered=False)
+    except Exception:
+        return _Reply(invalid=True)
+
+
+async def _observe_after_cancellation(
+    transport: AsyncToolsCallTransport, request: _Request,
+) -> _Reply:
+    task = asyncio.create_task(_find_call_async(transport, request))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        try:
+            return await task
+        except BaseException:
+            return _Reply(invalid=True)
+
+
+async def run_native_search_field_workflow_async(
+    transport: AsyncToolsCallTransport,
+    *,
+    app: str,
+    role: str,
+    label: str,
+    value: str,
+    wait_timeout_seconds: float = 5.0,
+    request_timeout_seconds: float = 10.0,
+    cancelled: Callable[[], bool] | None = None,
+) -> NativeSearchFieldResult:
+    """Async counterpart using the caller's existing async MCP transport."""
+
+    request = _request(
+        transport, app=app, role=role, label=label, value=value,
+        wait_timeout_seconds=wait_timeout_seconds,
+        request_timeout_seconds=request_timeout_seconds, cancelled=cancelled,
+    )
+    if _is_cancelled(request):
+        return NativeSearchFieldResult(status="cancelled")
+    try:
+        first_reply = await _find_call_async(transport, request)
+    except asyncio.CancelledError:
+        return NativeSearchFieldResult(status="cancelled")
+    located = _find_result(first_reply, request)
+    if _is_cancelled(request):
+        return NativeSearchFieldResult(status="cancelled")
+    if located.kind == "zero":
+        return _fallback_result()
+    if located.kind == "unsupported":
+        if located.element is not None and type(located.element.get("value")) is str:
+            return _fallback_result()
+        return NativeSearchFieldResult(status="failed")
+    if located.kind != "unique" or located.element is None:
+        return NativeSearchFieldResult(status="timeout" if located.kind == "timeout" else "failed")
+    if type(located.element.get("value")) is not str:
+        return NativeSearchFieldResult(status="failed")
+    if _is_cancelled(request):
+        return NativeSearchFieldResult(status="cancelled")
+
+    try:
+        action = await _action_call_async(transport, request, located.element["ref"])
+    except asyncio.CancelledError:
+        observed = await _observe_after_cancellation(transport, request)
+        return _result_after_observation(
+            observed, request, status="cancelled", action_attempted=True,
+        )
+    if action.outcome_unknown:
+        try:
+            observed = await _find_call_async(transport, request)
+        except asyncio.CancelledError:
+            observed = _Reply(invalid=True)
+        return _result_after_observation(
+            observed, request, status="outcome_unknown", action_attempted=True,
+        )
+    if action.structural_unsupported:
+        return NativeSearchFieldResult(
+            status="visual_handoff", action_attempted=True, observed=False,
+            fallback=VISUAL_FALLBACK, fallback_guidance=VISUAL_FALLBACK_GUIDANCE,
+        )
+    if action.data is None:
+        return NativeSearchFieldResult(status="failed", action_attempted=True)
+    if not _action_success(action):
+        if action.data.get("delivered") is False:
+            return NativeSearchFieldResult(status="failed", action_attempted=True)
+        if (action.data.get("delivered") is True and action.data.get("verified") is True and
+                (action.data.get("foreground_changed") is not False or
+                 action.data.get("opened") not in ([], None) or
+                 action.data.get("closed") not in ([], None))):
+            try:
+                observed = await _find_call_async(transport, request)
+            except asyncio.CancelledError:
+                observed = _Reply(invalid=True)
+            return _result_after_observation(
+                observed, request, status="failed", action_attempted=True,
+            )
+        try:
+            observed = await _find_call_async(transport, request)
+        except asyncio.CancelledError:
+            observed = _Reply(invalid=True)
+        return _result_after_observation(
+            observed, request, status="outcome_unknown", action_attempted=True,
+        )
+
+    if _is_cancelled(request):
+        observed = await _observe_after_cancellation(transport, request)
+        return _result_after_observation(
+            observed, request, status="cancelled", action_attempted=True,
+        )
+    try:
+        waited = await _wait_call_async(transport, request)
+    except asyncio.CancelledError:
+        observed = await _observe_after_cancellation(transport, request)
+        return _result_after_observation(
+            observed, request, status="cancelled", action_attempted=True,
+        )
+    wait_completed = _wait_completed(waited, request)
+    if _is_cancelled(request):
+        observed = await _observe_after_cancellation(transport, request)
+        return _result_after_observation(
+            observed, request, status="cancelled", action_attempted=True,
+        )
+    try:
+        readback = await _find_call_async(transport, request)
+    except asyncio.CancelledError:
+        return NativeSearchFieldResult(
+            status="cancelled", action_attempted=True, wait_completed=wait_completed,
+        )
+    after_readback = _result_after_observation(
+        readback, request,
+        status="timeout" if readback.error_code == "TIMEOUT" else "failed",
+        action_attempted=True,
+        wait_completed=wait_completed,
+    )
+    if after_readback.verified and wait_completed:
+        return NativeSearchFieldResult(
+            status="verified", action_attempted=True, wait_completed=wait_completed,
+            observed=True, verified=True,
+        )
+    if not wait_completed and after_readback.status != "timeout":
+        return NativeSearchFieldResult(
+            status="timeout" if waited.error_code == "TIMEOUT" else "failed",
+            action_attempted=True, observed=after_readback.observed,
+            verified=after_readback.verified,
+        )
+    return after_readback
+
+
+__all__ = [
+    "ACTION_TOOL", "FIND_TOOL", "WAIT_TOOL", "VISUAL_FALLBACK", "VISUAL_FALLBACK_GUIDANCE",
+    "AsyncToolsCallTransport", "NativeSearchFieldResult", "NativeSearchWorkflowInputError",
+    "ToolsCallTransport", "run_native_search_field_workflow", "run_native_search_field_workflow_async",
+]

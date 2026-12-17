@@ -360,3 +360,5 @@ MACCONTROL_RUN_AX_TEXT_SELECTION_GUI= MACCONTROL_AX_TEXT_SELECTION_USER_IDLE= \
 python3 -B "$project_dir/tests/test_maccontrol_browser_workflow.py"
 python3 -B "$project_dir/tests/test_maccontrol_browser_workflow_io.py"
 python3 -B "$project_dir/tests/test_maccontrol_operation_timeline.py"
+# Native AX search-field workflow uses only the caller-injected fake transport.
+python3 -B "$project_dir/tests/test_maccontrol_native_app_workflow.py"
