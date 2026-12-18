@@ -28,6 +28,11 @@ def _opt_in_state(environment: dict[str, str]) -> tuple[str, str | None]:
     return "run", None
 
 
+def _safe_skip_reasons(output: str) -> list[str]:
+    return [line.removeprefix("SAFE_SKIP:").strip() for line in output.splitlines()
+            if line.startswith("SAFE_SKIP:")]
+
+
 def _project_executable(value: str, expected_name: str) -> Path:
     candidate = Path(value).expanduser()
     if not candidate.is_absolute():
@@ -126,6 +131,13 @@ class GateContractTests(unittest.TestCase):
         state, reason = _opt_in_state({RUN_ENV: "1", IDLE_ENV: IDLE_ATTESTATION})
         self.assertEqual((state, reason), ("run", None))
 
+    def test_native_panel_surface_limitation_is_a_skip_not_a_pass(self) -> None:
+        reasons = _safe_skip_reasons(
+            "SAFE_SKIP: mac_dialog_inspect did not expose a verified owner-bound AXSheet"
+        )
+        self.assertEqual(reasons, ["mac_dialog_inspect did not expose a verified owner-bound AXSheet"])
+        self.assertEqual(_safe_skip_reasons("PASS: NSOpenPanel summary verified."), [])
+
     def test_project_executable_rejects_paths_outside_build(self) -> None:
         with self.assertRaisesRegex(ValueError, "project-local .build"):
             _project_executable(str(Path(sys.executable).resolve()), "dialog-inspect-integration")
@@ -165,11 +177,13 @@ def main(arguments: list[str] | None = None, environment: dict[str, str] | None 
 
     if output:
         print(output, end="" if output.endswith("\n") else "\n")
-    if exit_code == 0 and any(line.startswith("SAFE_SKIP:") for line in output.splitlines()):
-        print("SKIP: existing permission or desktop preflight was unavailable; no fixture child was started.")
+    safe_skip_reasons = _safe_skip_reasons(output)
+    if exit_code == 0 and safe_skip_reasons:
+        for safe_skip_reason in safe_skip_reasons:
+            print(f"SKIP: {safe_skip_reason}. Native panel coverage was not counted as a pass.")
         return 0
     if exit_code == 0:
-        print("PASS: same-process AXSheet and no-sheet MCP summaries matched the synthetic fixture.")
+        print("PASS: no-sheet, generic-sheet, NSOpenPanel, and NSSavePanel MCP summaries matched the synthetic fixture.")
         return 0
     print(f"FAIL: DialogInspectIntegration exited with status {exit_code}.", file=sys.stderr)
     return exit_code or 1
