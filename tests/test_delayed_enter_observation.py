@@ -32,6 +32,44 @@ OBSERVATION_TIMEOUT_SECONDS = 12
 POLL_INTERVAL_SECONDS = 0.2
 
 
+def delayed_enter_preflight_skip_reason(status: object) -> str | None:
+    """Return why the live fixture must not run, rejecting malformed status payloads."""
+    if not isinstance(status, dict):
+        raise ValueError("mac_status result must be an object")
+
+    boolean_fields = ("screen_locked", "display_available", "screen_recording", "accessibility")
+    for field in boolean_fields:
+        value = status.get(field)
+        if field in status and value is not None and type(value) is not bool:
+            raise ValueError(f"mac_status {field} must be a boolean or null")
+
+    curtain_state = status.get("curtain_state")
+    curtain_states = {"off", "preparing", "active", "releasing", "fault"}
+    if "curtain_state" in status and curtain_state is not None:
+        if not isinstance(curtain_state, str) or curtain_state not in curtain_states:
+            raise ValueError("mac_status curtain_state is not a recognized state")
+
+    identity_fields = ("frontmost_app", "frontmost_bundle_id")
+    for field in identity_fields:
+        value = status.get(field)
+        if field in status and value is not None and not isinstance(value, str):
+            raise ValueError(f"mac_status {field} must be a string or null")
+
+    if status.get("screen_locked") is not False:
+        return "screen_lock_state_unknown_or_locked"
+    if status.get("display_available") is not True:
+        return "display_unavailable"
+    if curtain_state != "off":
+        return "screen_curtain_state_unknown_or_not_off"
+    if status.get("screen_recording") is not True:
+        return "screen_recording_unavailable"
+    if status.get("accessibility") is not True:
+        return "accessibility_unavailable"
+    if not all(status.get(field) for field in identity_fields):
+        return "frontmost_identity_unavailable"
+    return None
+
+
 class InitialWindowRetryPolicyTests(unittest.TestCase):
     def test_only_retries_known_no_delivery_screenshot_absence(self) -> None:
         known_absence = {
@@ -57,6 +95,72 @@ class InitialWindowRetryPolicyTests(unittest.TestCase):
                 self.assertFalse(fixture.is_retryable_initial_window_absence(action, error))
 
 
+class DelayedEnterPreflightTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.ready_status = {
+            "screen_locked": False,
+            "display_available": True,
+            "curtain_state": "off",
+            "screen_recording": True,
+            "accessibility": True,
+            "frontmost_app": "Finder",
+            "frontmost_bundle_id": "com.apple.finder",
+        }
+
+    def test_ready_status_passes_preflight(self) -> None:
+        self.assertIsNone(delayed_enter_preflight_skip_reason(self.ready_status))
+
+    def test_unavailable_or_unsafe_desktop_prerequisites_skip(self) -> None:
+        cases = [
+            ({"screen_locked": None}, "screen_lock_state_unknown_or_locked"),
+            ({"screen_locked": True}, "screen_lock_state_unknown_or_locked"),
+            ({"display_available": None}, "display_unavailable"),
+            ({"display_available": False}, "display_unavailable"),
+            ({"curtain_state": None}, "screen_curtain_state_unknown_or_not_off"),
+            ({"curtain_state": "active"}, "screen_curtain_state_unknown_or_not_off"),
+            ({"screen_recording": None}, "screen_recording_unavailable"),
+            ({"screen_recording": False}, "screen_recording_unavailable"),
+            ({"accessibility": None}, "accessibility_unavailable"),
+            ({"accessibility": False}, "accessibility_unavailable"),
+            ({"frontmost_app": None}, "frontmost_identity_unavailable"),
+            ({"frontmost_bundle_id": ""}, "frontmost_identity_unavailable"),
+        ]
+        for changes, expected_reason in cases:
+            status = {**self.ready_status, **changes}
+            with self.subTest(changes=changes):
+                self.assertEqual(delayed_enter_preflight_skip_reason(status), expected_reason)
+
+    def test_missing_preflight_fields_skip(self) -> None:
+        cases = [
+            ("screen_locked", "screen_lock_state_unknown_or_locked"),
+            ("display_available", "display_unavailable"),
+            ("curtain_state", "screen_curtain_state_unknown_or_not_off"),
+            ("screen_recording", "screen_recording_unavailable"),
+            ("accessibility", "accessibility_unavailable"),
+            ("frontmost_app", "frontmost_identity_unavailable"),
+            ("frontmost_bundle_id", "frontmost_identity_unavailable"),
+        ]
+        for field, expected_reason in cases:
+            status = self.ready_status.copy()
+            status.pop(field)
+            with self.subTest(field=field):
+                self.assertEqual(delayed_enter_preflight_skip_reason(status), expected_reason)
+
+    def test_malformed_status_payloads_remain_failures(self) -> None:
+        cases = [
+            [],
+            {**self.ready_status, "screen_locked": "false"},
+            {**self.ready_status, "display_available": "true"},
+            {**self.ready_status, "curtain_state": "unknown"},
+            {**self.ready_status, "screen_recording": "granted"},
+            {**self.ready_status, "accessibility": 1},
+            {**self.ready_status, "frontmost_app": 123},
+        ]
+        for status in cases:
+            with self.subTest(status=status), self.assertRaises(ValueError):
+                delayed_enter_preflight_skip_reason(status)
+
+
 @unittest.skipUnless(
     os.environ.get("MACCONTROL_RUN_DELAYED_ENTER_GUI") == "1",
     "set MACCONTROL_RUN_DELAYED_ENTER_GUI=1 after desktop/TCC preflight",
@@ -71,6 +175,24 @@ class DelayedEnterObservationTests(unittest.TestCase):
         if not fixture.LSREGISTER.is_file():
             self.fail("The Launch Services unregister utility is unavailable")
 
+        mcp = fixture.MCPStdio(Path(server_value).resolve())
+        self.addCleanup(mcp.close)
+        mcp.request(
+            "initialize",
+            {"protocolVersion": "2025-11-25", "capabilities": {},
+             "clientInfo": {"name": "delayed-enter-observation", "version": "1"}},
+        )
+        mcp.notify("notifications/initialized")
+
+        baseline = fixture.require_success(mcp, "mac_status", {})
+        skip_reason = delayed_enter_preflight_skip_reason(baseline)
+        if skip_reason is not None:
+            self.skipTest(
+                f"desktop preflight is incomplete ({skip_reason}); no fixture was created or registered"
+            )
+        original_bundle = baseline["frontmost_bundle_id"]
+        original_name = baseline["frontmost_app"]
+
         suffix = uuid.uuid4().hex
         bundle_id = f"tw.com.eaman.MacControl.test.delayedenter.{suffix}"
         with tempfile.TemporaryDirectory(prefix="delayed-enter-observation-", dir=fixture.BUILD_ROOT) as temp_name:
@@ -81,29 +203,10 @@ class DelayedEnterObservationTests(unittest.TestCase):
             )
             receipt_path = folder / "fixture-receipt.json"
             stop_path = folder / "stop-fixture"
-            mcp = None
             registered = False
             launch_attempted = False
             fixture_pid = None
             try:
-                mcp = fixture.MCPStdio(Path(server_value).resolve())
-                mcp.request(
-                    "initialize",
-                    {"protocolVersion": "2025-11-25", "capabilities": {},
-                     "clientInfo": {"name": "delayed-enter-observation", "version": "1"}},
-                )
-                mcp.notify("notifications/initialized")
-
-                baseline = fixture.require_success(mcp, "mac_status", {})
-                self.assertIs(baseline.get("screen_locked"), False,
-                              "The desktop lock state must be known and unlocked")
-                self.assertEqual(baseline.get("curtain_state"), "off")
-                self.assertIs(baseline.get("screen_recording"), True)
-                self.assertIs(baseline.get("accessibility"), True)
-                original_bundle = baseline.get("frontmost_bundle_id")
-                original_name = baseline.get("frontmost_app")
-                self.assertTrue(original_bundle and original_name)
-                self.assertNotEqual(original_bundle, bundle_id)
 
                 apps = fixture.require_success(mcp, "mac_list_apps", {}).get("apps", [])
                 self.assertFalse(any(item.get("bundle_id") == bundle_id for item in apps),
@@ -286,8 +389,6 @@ class DelayedEnterObservationTests(unittest.TestCase):
                                 os.kill(pid, signal.SIGTERM)
                             except ProcessLookupError:
                                 pass
-                if mcp is not None:
-                    mcp.close()
                 if registered:
                     result = subprocess.run(
                         [str(fixture.LSREGISTER), "-u", str(app)],
