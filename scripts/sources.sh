@@ -41,6 +41,8 @@ menu_path_ax_integration_sources="Sources/MacControl/MenuPath.swift
 tests/MenuPathAXIntegration.swift"
 dock_application_item_test_sources="Sources/MacControl/DockApplicationItemDiscovery.swift
 tests/DockApplicationItemDiscoveryTests.swift"
+runtime_app_version_test_sources="Sources/MacControl/RuntimeAppVersion.swift
+tests/RuntimeAppVersionTests.swift"
 
 # Prints each file of a list with the project folder in front, one per line. Use the output in a subshell that
 # splits only at line breaks and expands no patterns, so a project folder with spaces or * stays one argument:

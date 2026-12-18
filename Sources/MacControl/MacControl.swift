@@ -14345,23 +14345,12 @@ private final class MacControlServer: MCPServer {
 
     private func runtimeAppVersion(_ application: NSRunningApplication?) -> String? {
         guard let application,
-              let runningBundleIdentifier = application.bundleIdentifier,
-              !runningBundleIdentifier.isEmpty,
-              let bundleURL = application.bundleURL,
-              let bundle = Bundle(url: bundleURL),
-              bundle.bundleIdentifier == runningBundleIdentifier,
-              let version = bundle.infoDictionary?["CFBundleShortVersionString"] as? String else {
+              let bundleURL = application.bundleURL else {
             return nil
         }
-
-        let versionBytes = version.utf8
-        guard !version.isEmpty,
-              versionBytes.prefix(129).count <= 128,
-              version == version.trimmingCharacters(in: .whitespacesAndNewlines),
-              !version.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
-            return nil
-        }
-        return version
+        return RuntimeAppVersion.resolve(
+            runningBundleIdentifier: application.bundleIdentifier,
+            bundleURL: bundleURL)
     }
 
     private func cgValue<T>(_ element: AXUIElement, _ name: String, _ type: AXValueType, _ empty: T) -> T? {
