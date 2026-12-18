@@ -441,22 +441,28 @@ class MCPProtocolTests(unittest.TestCase):
             virtual_display_schema["runtime_class_presence"]["enum"],
             ["all_present", "one_or_more_missing"],
         )
-        self.assertEqual(virtual_display_schema["evidence_scope"]["enum"], ["class_presence_only"])
+        self.assertEqual(
+            virtual_display_schema["method_signature_compatibility"]["enum"],
+            ["not_checked", "all_match", "mismatch"],
+        )
+        self.assertIn(
+            "does not prove creation, movement, or restoration works",
+            virtual_display_schema["method_signature_compatibility"]["description"],
+        )
+        self.assertEqual(virtual_display_schema["evidence_scope"]["enum"], ["class_and_method_metadata"])
         self.assertIn(
             "does not mean that a virtual display can be created or restored",
             virtual_display_schema["runtime_class_presence"]["description"],
         )
         self.assertEqual(virtual_display_schema["implementation_status"]["enum"], ["path_present_unverified"])
         self.assertIn("code paths are included", virtual_display_schema["implementation_status"]["description"])
-        self.assertIn("runtime class presence is the only evidence",
-                      virtual_display_schema["implementation_status"]["description"])
-        self.assertIn("does not mean virtual display operations are usable",
+        self.assertIn("matching method metadata do not prove",
                       virtual_display_schema["implementation_status"]["description"])
         self.assertEqual(virtual_display_schema["test_status"]["enum"], ["not_tested"])
         self.assertIn("have not been tested", virtual_display_schema["test_status"]["description"])
         self.assertEqual(
             virtual_display_schema["error_code"]["enum"],
-            ["none", "required_runtime_class_unavailable"],
+            ["none", "required_runtime_class_unavailable", "required_runtime_method_signature_mismatch"],
         )
         response = self.request("tools/call", {"name": "mac_diagnostics", "arguments": {}})["result"]
         check_structured_result(self, tool, response)
@@ -488,12 +494,17 @@ class MCPProtocolTests(unittest.TestCase):
             self.assertEqual(capture["test_status"], "not_tested")
         virtual_display = report["virtual_display"]
         self.assertIn(virtual_display["runtime_class_presence"], {"all_present", "one_or_more_missing"})
-        self.assertEqual(virtual_display["evidence_scope"], "class_presence_only")
+        self.assertIn(virtual_display["method_signature_compatibility"], {"not_checked", "all_match", "mismatch"})
+        self.assertEqual(virtual_display["evidence_scope"], "class_and_method_metadata")
         self.assertEqual(virtual_display["implementation_status"], "path_present_unverified")
         self.assertEqual(virtual_display["test_status"], "not_tested")
-        self.assertIn(virtual_display["error_code"], {"none", "required_runtime_class_unavailable"})
+        self.assertIn(virtual_display["error_code"], {
+            "none", "required_runtime_class_unavailable", "required_runtime_method_signature_mismatch"
+        })
         report_text = json.dumps(virtual_display, sort_keys=True)
         self.assertNotIn("CGVirtualDisplay", report_text)
+        self.assertNotIn("setName:", report_text)
+        self.assertNotIn("{CGSize=dd}", report_text)
         self.assertNotIn("/System/Library", report_text)
         self.assertEqual(report["client_approval"]["status"], "unknown")
         self.assertEqual(report["app_verifications"]["status"], "unknown")

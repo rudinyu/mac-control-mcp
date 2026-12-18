@@ -1278,14 +1278,17 @@ private final class MacControlServer: MCPServer {
                     ], required: ["screen_capture_kit", "skylight_window"]),
                     "virtual_display": strictObject([
                         "runtime_class_presence": ["type": "string", "enum": ["all_present", "one_or_more_missing"],
-                                                  "description": "Aggregate Objective-C runtime class presence only; all_present does not mean that a virtual display can be created or restored."],
-                        "evidence_scope": ["type": "string", "enum": ["class_presence_only"]],
+                                                  "description": "Aggregate Objective-C runtime class presence; all_present does not mean that a virtual display can be created or restored."],
+                        "method_signature_compatibility": ["type": "string", "enum": ["not_checked", "all_match", "mismatch"],
+                                                           "description": "Aggregate read-only runtime method metadata. all_match means the required argument count, return, and argument encodings match the guarded call shapes; no private method is invoked, and this does not prove creation, movement, or restoration works."],
+                        "evidence_scope": ["type": "string", "enum": ["class_and_method_metadata"],
+                                           "description": "Only runtime class presence and method signature metadata are reported; no private selectors are invoked."],
                         "implementation_status": ["type": "string", "enum": ["path_present_unverified"],
-                                                  "description": "App/helper creation, movement, and restoration code paths are included, but runtime class presence is the only evidence; this does not mean virtual display operations are usable."],
+                                                  "description": "App/helper creation, movement, and restoration code paths are included, but class presence and matching method metadata do not prove those operations work."],
                         "test_status": ["type": "string", "enum": ["not_tested"],
-                                       "description": "Virtual display creation, movement, and restoration have not been tested; this status does not describe the class lookup unit test."],
-                        "error_code": ["type": "string", "enum": ["none", "required_runtime_class_unavailable"]]
-                    ], required: ["runtime_class_presence", "evidence_scope", "implementation_status", "test_status", "error_code"]),
+                                       "description": "Virtual display creation, movement, and restoration have not been tested; this status does not describe synthetic method metadata tests."],
+                        "error_code": ["type": "string", "enum": ["none", "required_runtime_class_unavailable", "required_runtime_method_signature_mismatch"]]
+                    ], required: ["runtime_class_presence", "method_signature_compatibility", "evidence_scope", "implementation_status", "test_status", "error_code"]),
                     "client_approval": strictObject([
                         "status": ["type": "string", "enum": ["unknown"]],
                         "error_code": ["type": "string", "enum": ["client_approval_state_not_exposed"]]
