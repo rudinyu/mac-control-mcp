@@ -63,7 +63,7 @@ static BOOL MCClassHasMethodSignatures(Class cls, const MCMethodSignature *expec
     return YES;
 }
 
-// These exact ABI shapes match the function-pointer calls used by MCVirtualDisplayCreate below.
+// These exact ABI shapes match the private selector invocations guarded by MCVirtualDisplayCreate below.
 // Any runtime drift disables creation before the first private selector is invoked.
 static const MCMethodSignature kVirtualDisplayDescriptorMethods[] = {
     { "init", @encode(id), 0, { NULL, NULL, NULL } },
