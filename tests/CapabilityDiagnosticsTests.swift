@@ -96,15 +96,21 @@ struct CapabilityDiagnosticsTests {
         let virtualDisplay = matching["virtual_display"] as? [String: Any]
         check("virtual display report distinguishes included paths from runtime verification",
               ["all_present", "one_or_more_missing"].contains(virtualDisplay?["runtime_class_presence"] as? String ?? "")
-                && virtualDisplay?["evidence_scope"] as? String == "class_presence_only"
+                && virtualDisplay?["method_signature_compatibility"] as? String == "not_checked"
+                && virtualDisplay?["evidence_scope"] as? String == "class_and_method_metadata"
                 && virtualDisplay?["implementation_status"] as? String == "path_present_unverified"
                 && virtualDisplay?["test_status"] as? String == "not_tested"
-                && ["none", "required_runtime_class_unavailable"].contains(virtualDisplay?["error_code"] as? String ?? ""))
+                && ["none", "required_runtime_class_unavailable",
+                    "required_runtime_method_signature_mismatch"].contains(virtualDisplay?["error_code"] as? String ?? ""))
 
         var checkedVirtualDisplayClasses: [String] = []
+        var missingClassMethodLookups = 0
         let missingClassReport = report(virtualDisplayClassExists: { name in
             checkedVirtualDisplayClasses.append(name)
             return name != "CGVirtualDisplayMode"
+        }, virtualDisplayMethodSignature: { _, _ in
+            missingClassMethodLookups += 1
+            return nil
         })
         let missingVirtualDisplay = missingClassReport["virtual_display"] as? [String: Any]
         check("injected class lookup checks the four fixed runtime names and reports only an aggregate failure",
@@ -113,17 +119,64 @@ struct CapabilityDiagnosticsTests {
               ])
                 && checkedVirtualDisplayClasses.count == 4
                 && missingVirtualDisplay?["runtime_class_presence"] as? String == "one_or_more_missing"
+                && missingVirtualDisplay?["method_signature_compatibility"] as? String == "not_checked"
                 && missingVirtualDisplay?["implementation_status"] as? String == "path_present_unverified"
                 && missingVirtualDisplay?["test_status"] as? String == "not_tested"
                 && missingVirtualDisplay?["error_code"] as? String == "required_runtime_class_unavailable"
+                && missingClassMethodLookups == 0
                 && !String(describing: missingClassReport).contains("CGVirtualDisplayMode")
                 && !String(describing: missingClassReport).contains("/System/Library"))
         let allPresentVirtualDisplay = report(virtualDisplayClassExists: { _ in true })["virtual_display"] as? [String: Any]
         check("class presence alone does not claim operational availability or test results",
               allPresentVirtualDisplay?["runtime_class_presence"] as? String == "all_present"
+                && allPresentVirtualDisplay?["method_signature_compatibility"] as? String == "not_checked"
                 && allPresentVirtualDisplay?["implementation_status"] as? String == "path_present_unverified"
                 && allPresentVirtualDisplay?["test_status"] as? String == "not_tested"
                 && allPresentVirtualDisplay?["error_code"] as? String == "none")
+
+        let syntheticSignatures = Dictionary(uniqueKeysWithValues:
+            VirtualDisplayMethodSignatureCompatibility.requiredMethodSignatures.map { requirement in
+                (methodKey(requirement.className, requirement.selectorName), requirement.signature)
+            })
+        var matchedMethodCount = 0
+        let allMatchReport = report(virtualDisplayClassExists: { _ in true },
+                                    virtualDisplayMethodSignature: { className, selectorName in
+            matchedMethodCount += 1
+            return syntheticSignatures[methodKey(className, selectorName)]
+        })
+        let allMatchVirtualDisplay = allMatchReport["virtual_display"] as? [String: Any]
+        check("synthetic method metadata fixture reports all_match after checking every required shape",
+              matchedMethodCount == VirtualDisplayMethodSignatureCompatibility.requiredMethodSignatures.count
+                && matchedMethodCount == 16
+                && allMatchVirtualDisplay?["runtime_class_presence"] as? String == "all_present"
+                && allMatchVirtualDisplay?["method_signature_compatibility"] as? String == "all_match"
+                && allMatchVirtualDisplay?["implementation_status"] as? String == "path_present_unverified"
+                && allMatchVirtualDisplay?["test_status"] as? String == "not_tested"
+                && allMatchVirtualDisplay?["error_code"] as? String == "none")
+
+        let mismatchRequirement = VirtualDisplayMethodSignatureCompatibility.requiredMethodSignatures[1]
+        let mismatchReport = report(virtualDisplayClassExists: { _ in true },
+                                    virtualDisplayMethodSignature: { className, selectorName in
+            let expected = syntheticSignatures[methodKey(className, selectorName)]
+            guard className == mismatchRequirement.className,
+                  selectorName == mismatchRequirement.selectorName,
+                  let expected else { return expected }
+            return VirtualDisplayRuntimeMethodSignature(
+                returnTypeEncoding: expected.returnTypeEncoding,
+                argumentTypeEncodings: ["@", ":", "q"])
+        })
+        let mismatchVirtualDisplay = mismatchReport["virtual_display"] as? [String: Any]
+        let virtualDisplayOutput = String(describing: [matching, missingClassReport, allMatchReport, mismatchReport])
+        check("a synthetic encoding mismatch is aggregated without returning runtime details",
+              mismatchVirtualDisplay?["runtime_class_presence"] as? String == "all_present"
+                && mismatchVirtualDisplay?["method_signature_compatibility"] as? String == "mismatch"
+                && mismatchVirtualDisplay?["implementation_status"] as? String == "path_present_unverified"
+                && mismatchVirtualDisplay?["test_status"] as? String == "not_tested"
+                && mismatchVirtualDisplay?["error_code"] as? String == "required_runtime_method_signature_mismatch"
+                && !virtualDisplayOutput.contains("CGVirtualDisplay")
+                && !virtualDisplayOutput.contains("setName:")
+                && !virtualDisplayOutput.contains("{CGSize=dd}")
+                && !virtualDisplayOutput.contains("/System/Library"))
 
         let bridges = matching["browser_bridges"] as? [String: [String: Any]]
         check("server bridge code is distinct from unknown extension connectivity",
@@ -289,7 +342,8 @@ struct CapabilityDiagnosticsTests {
     }
 
     private static func report(
-        virtualDisplayClassExists: (String) -> Bool = { _ in true }
+        virtualDisplayClassExists: (String) -> Bool = { _ in true },
+        virtualDisplayMethodSignature: ((String, String) -> VirtualDisplayRuntimeMethodSignature?)? = nil
     ) -> [String: Any] {
         CapabilityDiagnostics.makeReport(
             runtimeVersion: "0.19.0",
@@ -297,7 +351,12 @@ struct CapabilityDiagnosticsTests {
             screenRecordingGranted: false,
             screenCaptureKitLoadable: true,
             skyLightCaptureLoadable: false,
-            virtualDisplayClassExists: virtualDisplayClassExists)
+            virtualDisplayClassExists: virtualDisplayClassExists,
+            virtualDisplayMethodSignature: virtualDisplayMethodSignature)
+    }
+
+    private static func methodKey(_ className: String, _ selectorName: String) -> String {
+        "\(className)\u{1f}\(selectorName)"
     }
 
     private static func check(_ name: String, _ passed: Bool) {

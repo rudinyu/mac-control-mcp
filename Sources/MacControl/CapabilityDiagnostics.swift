@@ -2,6 +2,7 @@ import ApplicationServices
 import CoreGraphics
 import Darwin
 import Foundation
+import ObjectiveC.runtime
 
 enum BrowserBridgeRegistrationEvidence: String {
     case unknown
@@ -130,16 +131,72 @@ private func diagnosticSafeVersion(_ value: String?) -> String? {
     return value
 }
 
-/// A read-only, privacy-bounded report of capabilities that can be checked without prompting or acting on an app.
-enum CapabilityDiagnostics {
-    private static let screenCaptureKitFramework =
-        "/System/Library/Frameworks/ScreenCaptureKit.framework/ScreenCaptureKit"
-    private static let virtualDisplayRuntimeClassNames = [
+struct VirtualDisplayRuntimeMethodSignature: Equatable {
+    let returnTypeEncoding: String
+    let argumentTypeEncodings: [String]
+}
+
+// The universal macOS target encodes Objective-C BOOL differently by architecture.
+#if arch(arm64)
+private let virtualDisplayBOOLReturnEncoding = "B"
+#else
+private let virtualDisplayBOOLReturnEncoding = "c"
+#endif
+
+enum VirtualDisplayMethodSignatureCompatibility: String {
+    case notChecked = "not_checked"
+    case allMatch = "all_match"
+    case mismatch
+
+    static let requiredClassNames = [
         "CGVirtualDisplayDescriptor",
         "CGVirtualDisplay",
         "CGVirtualDisplaySettings",
         "CGVirtualDisplayMode"
     ]
+
+    // These are the macOS 64-bit Objective-C encodings of the exact cast types used by
+    // AgentDisplayPrivateAPI.m. The leading `@` and `:` entries are self and _cmd.
+    static let requiredMethodSignatures: [(className: String, selectorName: String,
+                                           signature: VirtualDisplayRuntimeMethodSignature)] = [
+        ("CGVirtualDisplayDescriptor", "init", .init(returnTypeEncoding: "@", argumentTypeEncodings: ["@", ":"])),
+        ("CGVirtualDisplayDescriptor", "setQueue:", .init(returnTypeEncoding: "v", argumentTypeEncodings: ["@", ":", "@"])),
+        ("CGVirtualDisplayDescriptor", "setName:", .init(returnTypeEncoding: "v", argumentTypeEncodings: ["@", ":", "@"])),
+        ("CGVirtualDisplayDescriptor", "setMaxPixelsWide:", .init(returnTypeEncoding: "v", argumentTypeEncodings: ["@", ":", "I"])),
+        ("CGVirtualDisplayDescriptor", "setMaxPixelsHigh:", .init(returnTypeEncoding: "v", argumentTypeEncodings: ["@", ":", "I"])),
+        ("CGVirtualDisplayDescriptor", "setSizeInMillimeters:", .init(returnTypeEncoding: "v", argumentTypeEncodings: ["@", ":", "{CGSize=dd}"])),
+        ("CGVirtualDisplayDescriptor", "setVendorID:", .init(returnTypeEncoding: "v", argumentTypeEncodings: ["@", ":", "I"])),
+        ("CGVirtualDisplayDescriptor", "setProductID:", .init(returnTypeEncoding: "v", argumentTypeEncodings: ["@", ":", "I"])),
+        ("CGVirtualDisplayDescriptor", "setSerialNum:", .init(returnTypeEncoding: "v", argumentTypeEncodings: ["@", ":", "I"])),
+        ("CGVirtualDisplay", "initWithDescriptor:", .init(returnTypeEncoding: "@", argumentTypeEncodings: ["@", ":", "@"])),
+        ("CGVirtualDisplay", "applySettings:", .init(returnTypeEncoding: virtualDisplayBOOLReturnEncoding, argumentTypeEncodings: ["@", ":", "@"])),
+        ("CGVirtualDisplay", "displayID", .init(returnTypeEncoding: "I", argumentTypeEncodings: ["@", ":"])),
+        ("CGVirtualDisplaySettings", "init", .init(returnTypeEncoding: "@", argumentTypeEncodings: ["@", ":"])),
+        ("CGVirtualDisplaySettings", "setModes:", .init(returnTypeEncoding: "v", argumentTypeEncodings: ["@", ":", "@"])),
+        ("CGVirtualDisplaySettings", "setHiDPI:", .init(returnTypeEncoding: "v", argumentTypeEncodings: ["@", ":", "I"])),
+        ("CGVirtualDisplayMode", "initWithWidth:height:refreshRate:",
+         .init(returnTypeEncoding: "@", argumentTypeEncodings: ["@", ":", "I", "I", "d"]))
+    ]
+
+    static func evaluate(classPresence: [String: Bool],
+                         signatureLookup: ((String, String) -> VirtualDisplayRuntimeMethodSignature?)?)
+        -> VirtualDisplayMethodSignatureCompatibility {
+        guard let signatureLookup,
+              requiredClassNames.allSatisfy({ classPresence[$0] == true }) else { return .notChecked }
+
+        for required in requiredMethodSignatures {
+            guard signatureLookup(required.className, required.selectorName) == required.signature else {
+                return .mismatch
+            }
+        }
+        return .allMatch
+    }
+}
+
+/// A read-only, privacy-bounded report of capabilities that can be checked without prompting or acting on an app.
+enum CapabilityDiagnostics {
+    private static let screenCaptureKitFramework =
+        "/System/Library/Frameworks/ScreenCaptureKit.framework/ScreenCaptureKit"
 
     static func currentReport(runtimeVersion: String,
                               skyLightCaptureLoadable: Bool,
@@ -160,7 +217,8 @@ enum CapabilityDiagnostics {
             skyLightCaptureLoadable: skyLightCaptureLoadable,
             browserBridgeEvidence: browserBridgeEvidence,
             browserLivenessEvidence: browserLivenessEvidence,
-            installedHelper: installedHelper
+            installedHelper: installedHelper,
+            virtualDisplayMethodSignature: runtimeVirtualDisplayMethodSignature
         )
     }
 
@@ -173,11 +231,19 @@ enum CapabilityDiagnostics {
                            browserBridgeEvidence: [String: BrowserBridgeRegistrationEvidence] = [:],
                            browserLivenessEvidence: [String: BrowserBridgeLivenessEvidence] = [:],
                            installedHelper: InstalledHelperVersionReport = .unknownIdentity,
-                           virtualDisplayClassExists: (String) -> Bool = { NSClassFromString($0) != nil }) -> [String: Any] {
+                           virtualDisplayClassExists: (String) -> Bool = { NSClassFromString($0) != nil },
+                           virtualDisplayMethodSignature: ((String, String) -> VirtualDisplayRuntimeMethodSignature?)? = nil)
+        -> [String: Any] {
         let safeRuntimeVersion = diagnosticSafeVersion(runtimeVersion)
-        let virtualDisplayClassesAvailable = virtualDisplayRuntimeClassNames
-            .map(virtualDisplayClassExists)
-            .allSatisfy { $0 }
+        let virtualDisplayClassPresence = Dictionary(uniqueKeysWithValues:
+            VirtualDisplayMethodSignatureCompatibility.requiredClassNames.map {
+                ($0, virtualDisplayClassExists($0))
+            })
+        let virtualDisplayClassesAvailable = VirtualDisplayMethodSignatureCompatibility.requiredClassNames
+            .allSatisfy { virtualDisplayClassPresence[$0] == true }
+        let virtualDisplaySignatures = VirtualDisplayMethodSignatureCompatibility.evaluate(
+            classPresence: virtualDisplayClassPresence,
+            signatureLookup: virtualDisplayMethodSignature)
 
         func bridgeReport(_ browser: String) -> [String: Any] {
             let registrationEvidence = browserBridgeEvidence[browser, default: .unknown]
@@ -218,7 +284,9 @@ enum CapabilityDiagnostics {
                     loadable: skyLightCaptureLoadable,
                     unavailableCode: "private_symbols_unavailable")
             ],
-            "virtual_display": virtualDisplayReport(classesAvailable: virtualDisplayClassesAvailable),
+            "virtual_display": virtualDisplayReport(
+                classesAvailable: virtualDisplayClassesAvailable,
+                methodSignatures: virtualDisplaySignatures),
             "client_approval": [
                 "status": "unknown",
                 "error_code": "client_approval_state_not_exposed"
@@ -231,14 +299,49 @@ enum CapabilityDiagnostics {
         ]
     }
 
-    private static func virtualDisplayReport(classesAvailable: Bool) -> [String: Any] {
-        [
+    private static func virtualDisplayReport(classesAvailable: Bool,
+                                             methodSignatures: VirtualDisplayMethodSignatureCompatibility) -> [String: Any] {
+        let errorCode: String
+        if !classesAvailable {
+            errorCode = "required_runtime_class_unavailable"
+        } else if methodSignatures == .mismatch {
+            errorCode = "required_runtime_method_signature_mismatch"
+        } else {
+            errorCode = "none"
+        }
+        return [
             "runtime_class_presence": classesAvailable ? "all_present" : "one_or_more_missing",
-            "evidence_scope": "class_presence_only",
+            "method_signature_compatibility": methodSignatures.rawValue,
+            "evidence_scope": "class_and_method_metadata",
             "implementation_status": "path_present_unverified",
             "test_status": "not_tested",
-            "error_code": classesAvailable ? "none" : "required_runtime_class_unavailable"
+            "error_code": errorCode
         ]
+    }
+
+    private static func runtimeVirtualDisplayMethodSignature(
+        className: String,
+        selectorName: String
+    ) -> VirtualDisplayRuntimeMethodSignature? {
+        guard let cls = NSClassFromString(className),
+              let method = class_getInstanceMethod(cls, NSSelectorFromString(selectorName)) else { return nil }
+
+        let argumentCount = Int(method_getNumberOfArguments(method))
+        guard (2...5).contains(argumentCount) else { return nil }
+        let returnType = method_copyReturnType(method)
+        defer { free(returnType) }
+        let returnEncoding = String(cString: returnType)
+
+        var argumentEncodings: [String] = []
+        argumentEncodings.reserveCapacity(argumentCount)
+        for argumentIndex in 0..<argumentCount {
+            guard let argumentType = method_copyArgumentType(method, UInt32(argumentIndex)) else { return nil }
+            argumentEncodings.append(String(cString: argumentType))
+            free(argumentType)
+        }
+        return VirtualDisplayRuntimeMethodSignature(
+            returnTypeEncoding: returnEncoding,
+            argumentTypeEncodings: argumentEncodings)
     }
 
     private static func screenCaptureKitRuntimeLoadable() -> Bool {
