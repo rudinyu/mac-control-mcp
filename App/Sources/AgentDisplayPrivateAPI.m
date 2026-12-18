@@ -8,9 +8,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+// Use typed Objective-C sends for init-family methods so ARC observes their +1 return convention.
+@protocol MCVirtualDisplayConstructors
+- (instancetype)initWithDescriptor:(id)descriptor;
+- (instancetype)initWithWidth:(uint32_t)width height:(uint32_t)height refreshRate:(double)refreshRate;
+@end
+
 static id MCAllocInit(Class cls) {
-    id allocated = ((id (*)(id, SEL))objc_msgSend)((id)cls, @selector(alloc));
-    return allocated ? ((id (*)(id, SEL))objc_msgSend)(allocated, @selector(init)) : nil;
+    id allocated = [(id)cls alloc];
+    return allocated ? [allocated init] : nil;
 }
 
 typedef struct {
@@ -57,8 +63,8 @@ static BOOL MCClassHasMethodSignatures(Class cls, const MCMethodSignature *expec
     return YES;
 }
 
-// These exact ABI shapes match the casts used by MCVirtualDisplayCreate below. Any runtime drift
-// disables creation before the first private selector is invoked.
+// These exact ABI shapes match the function-pointer calls used by MCVirtualDisplayCreate below.
+// Any runtime drift disables creation before the first private selector is invoked.
 static const MCMethodSignature kVirtualDisplayDescriptorMethods[] = {
     { "init", @encode(id), 0, { NULL, NULL, NULL } },
     { "setQueue:", @encode(void), 1, { @encode(id), NULL, NULL } },
@@ -104,26 +110,52 @@ static BOOL MCVirtualDisplaySignaturesAvailable(Class descriptor, Class display,
                sizeof(kVirtualDisplayModeMethods) / sizeof(kVirtualDisplayModeMethods[0]));
 }
 
-BOOL MCVirtualDisplayRuntimeAvailable(void) {
-    Class descriptor = NSClassFromString(@"CGVirtualDisplayDescriptor");
-    Class display = NSClassFromString(@"CGVirtualDisplay");
-    Class settings = NSClassFromString(@"CGVirtualDisplaySettings");
-    Class mode = NSClassFromString(@"CGVirtualDisplayMode");
+typedef struct {
+    Class (*classForName)(NSString *name);
+    CGRect (*boundsForDisplayID)(uint32_t displayID);
+} MCVirtualDisplayRuntimeHooks;
+
+static Class MCSystemClassForName(NSString *name) {
+    return NSClassFromString(name);
+}
+
+static CGRect MCSystemBoundsForDisplayID(uint32_t displayID) {
+    return CGDisplayBounds(displayID);
+}
+
+static const MCVirtualDisplayRuntimeHooks kSystemVirtualDisplayRuntime = {
+    .classForName = MCSystemClassForName,
+    .boundsForDisplayID = MCSystemBoundsForDisplayID,
+};
+
+static BOOL MCVirtualDisplayRuntimeAvailableWithHooks(const MCVirtualDisplayRuntimeHooks *hooks) {
+    if (!hooks || !hooks->classForName) return NO;
+    Class descriptor = hooks->classForName(@"CGVirtualDisplayDescriptor");
+    Class display = hooks->classForName(@"CGVirtualDisplay");
+    Class settings = hooks->classForName(@"CGVirtualDisplaySettings");
+    Class mode = hooks->classForName(@"CGVirtualDisplayMode");
     return MCVirtualDisplaySignaturesAvailable(descriptor, display, settings, mode);
 }
 
+BOOL MCVirtualDisplayRuntimeAvailable(void) {
+    return MCVirtualDisplayRuntimeAvailableWithHooks(&kSystemVirtualDisplayRuntime);
+}
+
 // Returned handle is retained across the C/Swift boundary and must be released by MacControl.app.
-void *MCVirtualDisplayCreate(uint32_t width, uint32_t height, uint32_t *displayID,
-                             double *x, double *y, double *boundsWidth, double *boundsHeight) {
+static void *MCVirtualDisplayCreateWithHooks(uint32_t width, uint32_t height, uint32_t *displayID,
+                                            double *x, double *y, double *boundsWidth,
+                                            double *boundsHeight,
+                                            const MCVirtualDisplayRuntimeHooks *hooks) {
     if (!displayID || !x || !y || !boundsWidth || !boundsHeight
         || width < 640 || height < 480 || width > 8192 || height > 8192
-        || !MCVirtualDisplayRuntimeAvailable()) return NULL;
+        || !hooks || !hooks->classForName || !hooks->boundsForDisplayID
+        || !MCVirtualDisplayRuntimeAvailableWithHooks(hooks)) return NULL;
 
     @try {
-        Class descriptorClass = NSClassFromString(@"CGVirtualDisplayDescriptor");
-        Class displayClass = NSClassFromString(@"CGVirtualDisplay");
-        Class settingsClass = NSClassFromString(@"CGVirtualDisplaySettings");
-        Class modeClass = NSClassFromString(@"CGVirtualDisplayMode");
+        Class descriptorClass = hooks->classForName(@"CGVirtualDisplayDescriptor");
+        Class displayClass = hooks->classForName(@"CGVirtualDisplay");
+        Class settingsClass = hooks->classForName(@"CGVirtualDisplaySettings");
+        Class modeClass = hooks->classForName(@"CGVirtualDisplayMode");
 
         id descriptor = MCAllocInit(descriptorClass);
         if (!descriptor) return NULL;
@@ -137,15 +169,14 @@ void *MCVirtualDisplayCreate(uint32_t width, uint32_t height, uint32_t *displayI
         ((void (*)(id, SEL, uint32_t))objc_msgSend)(descriptor, @selector(setProductID:), 0x4D430001);
         ((void (*)(id, SEL, uint32_t))objc_msgSend)(descriptor, @selector(setSerialNum:), 0x4D430001);
 
-        id display = ((id (*)(id, SEL, id))objc_msgSend)(
-            ((id (*)(id, SEL))objc_msgSend)((id)displayClass, @selector(alloc)),
-            @selector(initWithDescriptor:), descriptor);
+        id allocatedDisplay = [(id)displayClass alloc];
+        id display = [(id<MCVirtualDisplayConstructors>)allocatedDisplay initWithDescriptor:descriptor];
         if (!display) return NULL;
 
         id settings = MCAllocInit(settingsClass);
-        id mode = ((id (*)(id, SEL, uint32_t, uint32_t, double))objc_msgSend)(
-            ((id (*)(id, SEL))objc_msgSend)((id)modeClass, @selector(alloc)),
-            @selector(initWithWidth:height:refreshRate:), width, height, 60.0);
+        id allocatedMode = [(id)modeClass alloc];
+        id mode = [(id<MCVirtualDisplayConstructors>)allocatedMode
+            initWithWidth:width height:height refreshRate:60.0];
         if (!settings || !mode) return NULL;
         ((void (*)(id, SEL, uint32_t))objc_msgSend)(settings, @selector(setHiDPI:), 0);
         ((void (*)(id, SEL, id))objc_msgSend)(settings, @selector(setModes:), @[mode]);
@@ -153,7 +184,7 @@ void *MCVirtualDisplayCreate(uint32_t width, uint32_t height, uint32_t *displayI
 
         uint32_t identifier = ((uint32_t (*)(id, SEL))objc_msgSend)(display, @selector(displayID));
         if (identifier == 0) return NULL;
-        CGRect bounds = CGDisplayBounds(identifier);
+        CGRect bounds = hooks->boundsForDisplayID(identifier);
         if (!isfinite(bounds.origin.x) || !isfinite(bounds.origin.y)
             || !isfinite(bounds.size.width) || !isfinite(bounds.size.height)
             || bounds.size.width <= 0 || bounds.size.height <= 0) return NULL;
@@ -166,6 +197,12 @@ void *MCVirtualDisplayCreate(uint32_t width, uint32_t height, uint32_t *displayI
     } @catch (__unused NSException *exception) {
         return NULL;
     }
+}
+
+void *MCVirtualDisplayCreate(uint32_t width, uint32_t height, uint32_t *displayID,
+                             double *x, double *y, double *boundsWidth, double *boundsHeight) {
+    return MCVirtualDisplayCreateWithHooks(width, height, displayID, x, y, boundsWidth,
+                                          boundsHeight, &kSystemVirtualDisplayRuntime);
 }
 
 void MCVirtualDisplayRelease(void *handle) {
