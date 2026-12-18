@@ -1688,6 +1688,16 @@ class MCPProtocolTests(unittest.TestCase):
                          ["enabled", "disabled", "unknown"])
         self.assertIn("accepted", prepare["outputSchema"]["properties"]["web_accessibility"]["properties"]["AXManualAccessibility"]["properties"]["status"]["enum"])
         self.assertIn("stopped_by", listed["mac_find"]["outputSchema"]["required"])
+        self.assertIn("app_version", listed["mac_find"]["outputSchema"]["properties"])
+        self.assertEqual(
+            listed["mac_find"]["outputSchema"]["properties"]["app_version"]["type"],
+            ["string", "null"],
+        )
+        self.assertNotIn("app_version", listed["mac_find"]["outputSchema"]["required"])
+        self.assertIn(
+            "CFBundleShortVersionString",
+            listed["mac_find"]["outputSchema"]["properties"]["app_version"]["description"],
+        )
         self.assertIn("app_not_answering", listed["mac_find"]["description"])
         self.assertIn("read_error", listed["mac_find"]["description"])
         self.assertIn("match_limit", listed["mac_find"]["description"])

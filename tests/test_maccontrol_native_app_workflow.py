@@ -29,6 +29,7 @@ LABEL = "SYNTHETIC_LABEL_SENTINEL"
 QUERY = "SYNTHETIC_QUERY_SENTINEL"
 READBACK = "SYNTHETIC_READBACK_SENTINEL"
 ROLE = "AXTextField"
+_MISSING = object()
 
 
 def success_reply(data: dict[str, Any]) -> dict[str, Any]:
@@ -64,14 +65,18 @@ def find_reply(
     snapshot: str | None = "fresh01",
     complete: bool = True,
     stopped_by: str | None = None,
+    app_version: Any = _MISSING,
 ) -> dict[str, Any]:
-    return success_reply({
+    data = {
         "app": app,
         "snapshot": snapshot,
         "matches": list(matches if matches is not None else [element(snapshot=snapshot or "fresh01")]),
         "complete": complete,
         "stopped_by": stopped_by,
-    })
+    }
+    if app_version is not _MISSING:
+        data["app_version"] = app_version
+    return success_reply(data)
 
 
 def action_reply() -> dict[str, Any]:
@@ -219,6 +224,84 @@ class NativeSearchFieldWorkflowTests(unittest.TestCase):
         self.assertEqual(result.fallback, VISUAL_FALLBACK)
         self.assertEqual(result.fallback_guidance, VISUAL_FALLBACK_GUIDANCE)
         self.assertFalse(result.action_attempted)
+
+    def test_expected_app_version_must_match_before_any_ax_mutation(self) -> None:
+        for app_version in ("9.9.9", None, _MISSING):
+            with self.subTest(app_version="missing" if app_version is _MISSING else app_version):
+                response_arguments: dict[str, Any] = {
+                    "matches": [element(snapshot="before1", value="old")],
+                    "snapshot": "before1",
+                }
+                if app_version is not _MISSING:
+                    response_arguments["app_version"] = app_version
+                transport = FakeTransport([find_reply(**response_arguments)])
+
+                result = run(transport, expected_app_version="1.2.3")
+
+                self.assertEqual([call[0] for call in transport.calls], [FIND_TOOL])
+                self.assertEqual(result.status, "visual_handoff")
+                self.assertEqual(result.fallback, VISUAL_FALLBACK)
+                self.assertFalse(result.action_attempted)
+
+    def test_expected_app_version_match_and_legacy_response_without_expectation(self) -> None:
+        versioned = FakeTransport([
+            find_reply([element(snapshot="before1", value="old")], snapshot="before1", app_version="1.2.3"),
+            action_reply(),
+            wait_reply(),
+            find_reply([element(snapshot="after01", value=QUERY)], snapshot="after01", app_version="1.2.3"),
+        ])
+
+        matched = run(versioned, expected_app_version="1.2.3")
+
+        self.assertEqual(matched.status, "verified")
+        self.assertEqual([call[0] for call in versioned.calls], [FIND_TOOL, ACTION_TOOL, WAIT_TOOL, FIND_TOOL])
+
+        legacy = FakeTransport([
+            find_reply([element(snapshot="before1", value="old")], snapshot="before1"),
+            action_reply(),
+            wait_reply(),
+            find_reply([element(snapshot="after01", value=QUERY)], snapshot="after01"),
+        ])
+        self.assertEqual(run(legacy).status, "verified")
+
+        malformed_legacy = FakeTransport([find_reply(
+            [element(snapshot="before1", value="old")], snapshot="before1", app_version={"bad": True},
+        )])
+        self.assertEqual(run(malformed_legacy).status, "failed")
+        self.assertEqual([call[0] for call in malformed_legacy.calls], [FIND_TOOL])
+
+    def test_incomplete_or_malformed_find_does_not_handoff_for_version_mismatch(self) -> None:
+        incomplete = find_reply(
+            [element(snapshot="before1", value="old")], snapshot="before1",
+            complete=False, stopped_by="match_limit", app_version="9.9.9",
+        )
+        malformed = find_reply(
+            [element(snapshot="before1", role="AXTextArea")], snapshot="before1", app_version="9.9.9",
+        )
+        malformed_version = find_reply(
+            [element(snapshot="before1", value="old")], snapshot="before1", app_version={"version": "1.2.3"},
+        )
+        empty_version = find_reply(
+            [element(snapshot="before1", value="old")], snapshot="before1", app_version="",
+        )
+        for response in (incomplete, malformed, malformed_version, empty_version):
+            with self.subTest(response=response["structuredContent"].get("stopped_by")):
+                transport = FakeTransport([response])
+
+                result = run(transport, expected_app_version="1.2.3")
+
+                self.assertEqual([call[0] for call in transport.calls], [FIND_TOOL])
+                self.assertEqual(result.status, "failed")
+                self.assertIsNone(result.fallback)
+                self.assertFalse(result.action_attempted)
+
+    def test_expected_app_version_validation_is_bounded_and_pre_dispatch(self) -> None:
+        for invalid in ("", " 1.2.3", "1.2.3\n", "x" * 129, "é" * 65, "\ud800", 123, True):
+            with self.subTest(invalid=type(invalid).__name__):
+                transport = FakeTransport([])
+                with self.assertRaises(NativeSearchWorkflowInputError):
+                    run(transport, expected_app_version=invalid)
+                self.assertEqual(transport.calls, [])
 
     def test_only_structural_preflight_unsupported_gets_handoff(self) -> None:
         transport = FakeTransport([

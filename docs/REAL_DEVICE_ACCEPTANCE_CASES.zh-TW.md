@@ -39,10 +39,10 @@
 
 - **狀態：READY；本次結果：PARTIAL PASS（2026-12-17；直接 MacControl 工具探測，未執行列出的 harness）。**既有入口：[`tests/test_app_compatibility.py`](../tests/test_app_compatibility.py)、[LINE／WeChat 相容性 harness](APP_COMPATIBILITY_HARNESS.zh-TW.md)。
 - **環境與前置條件：**ACC-PRE-01 通過；LINE 已由使用者開啟且留在背景；指定唯一主視窗；搜尋欄為空；能讀到 LINE 與 macOS 版本。
-- **操作步驟：**以 `MACCONTROL_RUN_APP_COMPATIBILITY=1 python3 -B tests/test_app_compatibility.py line --route ax --window-state covered-same-space --mcp-server "$PWD/.build/mac-control-mcp"` 執行。確認 harness 唯一解析搜尋欄後，僅寫入短的合成標記，使用新 AX tree 獨立讀回，再只在值仍符合本次標記條件時清除並讀回空值。
+- **操作步驟：**先以 `run_native_search_recipe_with_visual_handoff(..., recipe_name="line", app="LINE", value=<合成標記>)` 使用既有 MCP session 執行；記錄 `mac_find.app_version` 及 call sequence。只有版本精確為配方觀察值 `26.6.0` 時才允許一次背景 `set_value`、等待與獨立讀回，並以新 AX tree 清除標記。若版本為 `null`、缺欄或不同，應只取得一張同 App 背景截圖且 `action_attempted=false`；先檢視影像，畫面不可用或搜尋欄不明確即停止，不送視覺輸入。
 - **通過／失敗判準：**搜尋欄角色／標籤唯一、寫入後讀回精確標記、清理後為空；`send_count=0`、`enter_count=0`、前景及游標未變。歧義、讀回不符或清理後非空為 `FAIL`，不可重試輸入。
 - **停止／安全條件：**若原搜尋欄非空、視窗不唯一、App 版本不明或使用者切換前景，不觸碰欄位；清理時若目前內容不再是本次標記，不覆寫、不清除。
-- **證據欄位：**OS/App 版本、AX route、目標唯一布林值、write/readback/cleanup 狀態、send／Enter 計數、foreground/pointer changed、cleanup verified。
+- **證據欄位：**OS/App 版本、`mac_find.app_version` 與配方版本比對結果、AX／visual handoff route、目標唯一布林值、tool call sequence、write/readback/cleanup 狀態、send／Enter 計數、foreground/pointer changed、cleanup verified。
 
   **本次實際結果：**較長的初始合成探測只讀回前綴並已清除；之後以短合成標記重測，背景 `set_value` 成功，獨立 AX tree 精確讀回，清除後再次確認空值。AX tree 在 element limit 截斷，不能證明搜尋欄唯一；背景截圖未產生可用影像，因此沒有進行視覺鍵鼠操作。操作前後前景均為 DeskIn；沒有按鍵、滑鼠、Enter、Return 或送出操作，也沒有開啟聊天室或傳送訊息。游標狀態未量測，故整案仍為部分驗收。
 
@@ -52,10 +52,10 @@
 
 - **狀態：READY；本次結果：AX 子測試 PASS／整體驗收 INCOMPLETE（2026-12-17；直接 MacControl 工具探測，未執行列出的 harness）。**
 - **環境與前置條件：**同 CHAT-LINE-01；WeChat 搜尋欄為空且唯一，驗證角色可為 `AXTextArea`，標籤須符合 `Search`。
-- **操作步驟：**以 `MACCONTROL_RUN_APP_COMPATIBILITY=1 python3 -B tests/test_app_compatibility.py wechat --route ax --window-state covered-same-space --mcp-server "$PWD/.build/mac-control-mcp"` 執行；只暫時寫入及讀回合成標記，再按 harness 條件清理。
+- **操作步驟：**先以 `run_native_search_recipe_with_visual_handoff(..., recipe_name="wechat", app="WeChat", value=<合成標記>)` 使用既有 MCP session 執行；記錄 `mac_find.app_version` 及 call sequence。只有版本精確為配方觀察值 `4.2.1` 時才允許一次背景 `set_value`、等待與獨立讀回，再按條件清理。若版本為 `null`、缺欄或不同，應只取得一張同 App 背景截圖且 `action_attempted=false`；先檢視影像，畫面不可用或搜尋欄不明確即停止，不送視覺輸入。
 - **通過／失敗判準：**`Search` label、角色、空值與欄位 ref 一致；讀回與清理成功，且訊息／Enter 計數為零。不得將聊天輸入框誤認為搜尋欄。
 - **停止／安全條件：**搜尋欄不是空白、出現多個同名欄位、讀回不完整或前景改變時停止且不清理使用者資料。
-- **證據欄位：**OS/App 版本、role/label gate 布林值、write/readback/cleanup 狀態、輸入及送出計數、foreground/pointer changed。
+- **證據欄位：**OS/App 版本、`mac_find.app_version` 與配方版本比對結果、role/label gate 布林值、AX／visual handoff route、tool call sequence、write/readback/cleanup 狀態、輸入及送出計數、foreground/pointer changed。
 
   **本次實際結果（2026-12-17）：**直接唯讀 AX 搜尋找到唯一標籤為 `Search` 的 `AXTextArea`，tree 顯示該欄位支援 `set_value`。以 `background:true` 寫入短合成標記後，工具回報驗證成功，另一次 AX 讀取也精確讀回；接著還原先前保存的查詢值，工具驗證及獨立讀回均吻合。沒有按 Enter／Return、點擊、操作聊天輸入框或傳送訊息。這只驗證背景 AX 欄位寫入／讀回／還原；沒有確認原查詢為空，也沒有取得 LINE／WeChat App 版本或操作者閒置確認，故不算完整驗收。操作回報 `foreground_changed=false`，但前後獨立狀態讀取所見前景 App 不一致，不能宣稱整段桌面狀態穩定。
 
