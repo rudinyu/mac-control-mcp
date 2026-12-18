@@ -53,6 +53,12 @@ class MCPProtocolTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.menu_app_build = running_menu_app_build()
+        cls.browser_socket_directory = tempfile.TemporaryDirectory(prefix="mcpb-", dir="/private/tmp")
+        os.chmod(cls.browser_socket_directory.name, 0o700)
+        cls.addClassCleanup(cls.browser_socket_directory.cleanup)
+        browser_socket_path = os.path.join(cls.browser_socket_directory.name, "bridge.sock")
+        environment = os.environ.copy()
+        environment["MACCONTROL_BROWSER_BRIDGE_SOCKET_PATH"] = browser_socket_path
         cls.process = subprocess.Popen(
             [SERVER],
             stdin=subprocess.PIPE,
@@ -60,7 +66,9 @@ class MCPProtocolTests(unittest.TestCase):
             stderr=subprocess.PIPE,
             text=True,
             bufsize=1,
+            env=environment,
         )
+        cls.addClassCleanup(cls._close_process)
         cls.next_id = 0
         cls.initialize_response = cls.request("initialize", {"protocolVersion": "2025-11-25"})
         if "result" not in cls.initialize_response:
@@ -379,9 +387,16 @@ class MCPProtocolTests(unittest.TestCase):
         listed = {tool["name"]: tool for tool in self.request("tools/list")["result"]["tools"]}
         tool = listed["mac_diagnostics"]
         self.assertTrue(tool["annotations"]["readOnlyHint"])
-        self.assertEqual(tool["inputSchema"], {"type": "object", "properties": {}, "additionalProperties": False})
-        self.assertIn("Safari poller-count registration", tool["description"])
-        self.assertIn("App/helper paths are included but not runtime-verified", tool["description"])
+        self.assertEqual(tool["inputSchema"]["type"], "object")
+        self.assertEqual(set(tool["inputSchema"]["properties"]), {"probe_browser_extensions"})
+        self.assertEqual(tool["inputSchema"]["properties"]["probe_browser_extensions"]["type"], "boolean")
+        self.assertFalse(tool["inputSchema"]["additionalProperties"])
+        self.assertLessEqual(len(tool["description"]), 800)
+        self.assertIn("Default: no TCC requests", tool["description"])
+        self.assertIn("probe_browser_extensions set to exact boolean true", tool["description"])
+        self.assertIn("Safari is not probed", tool["description"])
+        self.assertIn("Safari poller-count registrations are anonymous in-memory presence only", tool["description"])
+        self.assertIn("Agent-display paths are unverified", tool["description"])
         self.assertIn("exact path match the standalone installed Helper", tool["description"])
         helper_schema = tool["outputSchema"]["properties"]["installed_helper"]["properties"]
         self.assertEqual(helper_schema["status"]["enum"], ["unknown", "verified"])
@@ -399,6 +414,20 @@ class MCPProtocolTests(unittest.TestCase):
             bridge_schemas["firefox"]["properties"]["in_memory_registration_evidence"]["enum"],
             registration_enum,
         )
+        for browser in ("chrome", "firefox"):
+            self.assertEqual(
+                bridge_schemas[browser]["properties"]["extension_connection_status"]["enum"],
+                ["unknown", "responding"],
+            )
+            self.assertIn(
+                "fixed diagnostics ping acknowledgement",
+                bridge_schemas[browser]["properties"]["extension_connection_status"]["description"],
+            )
+            self.assertEqual(
+                bridge_schemas[browser]["properties"]["error_code"]["enum"],
+                ["extension_connection_not_probed", "none", "no_connected_peer", "probe_timed_out",
+                 "probe_pending", "bridge_busy", "invalid_probe_response", "probe_unavailable"],
+            )
         self.assertEqual(
             bridge_schemas["safari"]["properties"]["in_memory_registration_evidence"]["enum"],
             registration_enum,
@@ -468,6 +497,20 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertNotIn("/System/Library", report_text)
         self.assertEqual(report["client_approval"]["status"], "unknown")
         self.assertEqual(report["app_verifications"]["status"], "unknown")
+
+        opt_in_response = self.request("tools/call", {
+            "name": "mac_diagnostics", "arguments": {"probe_browser_extensions": True}
+        })["result"]
+        check_structured_result(self, tool, opt_in_response)
+        opt_in_report = json.loads(opt_in_response["content"][0]["text"])
+        self.assertEqual(opt_in_report["browser_bridges"]["chrome"]["extension_connection_status"], "unknown")
+        self.assertEqual(opt_in_report["browser_bridges"]["chrome"]["error_code"], "no_connected_peer")
+        self.assertEqual(opt_in_report["browser_bridges"]["firefox"]["extension_connection_status"], "unknown")
+        self.assertEqual(opt_in_report["browser_bridges"]["firefox"]["error_code"], "no_connected_peer")
+        self.assertEqual(opt_in_report["browser_bridges"]["safari"]["extension_connection_status"], "unknown")
+        self.assertEqual(opt_in_report["browser_bridges"]["safari"]["error_code"], "extension_connection_not_probed")
+        self.assertEqual(opt_in_report["client_approval"]["status"], "unknown")
+        self.assertEqual(opt_in_report["app_verifications"]["status"], "unknown")
         self.assertIsNone(report["app_verifications"]["verified_count"])
 
     def test_browser_tools_reach_unconnected_extension_with_compatible_owner(self):

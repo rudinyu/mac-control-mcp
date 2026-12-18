@@ -1,6 +1,10 @@
 import Darwin
 import Foundation
 
+enum BrowserNativeWireError: Error {
+    case timedOut
+}
+
 // Private per-user socket and length-prefixed JSON frames shared by MacControl and the browser native host.
 enum BrowserNativeWire {
     static let maximumMessageBytes = 1_000_000
@@ -120,14 +124,16 @@ enum BrowserNativeWire {
         try writeAll(fd, frame, beforeWrite: beforeWrite)
     }
 
-    static func receive(from fd: Int32, cancellation: Cancellation? = nil) throws -> [String: Any] {
-        let header = try readExactly(fd, count: 4, cancellation: cancellation)
+    static func receive(from fd: Int32, cancellation: Cancellation? = nil,
+                        timeout: TimeInterval? = nil) throws -> [String: Any] {
+        let deadline = timeout.map { Date(timeIntervalSinceNow: max(0.001, $0)) }
+        let header = try readExactly(fd, count: 4, cancellation: cancellation, deadline: deadline)
         let length = header.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).littleEndian }
         guard length > 0, length <= maximumMessageBytes else {
             throw NSError(domain: "MacControlBrowser", code: 5,
                           userInfo: [NSLocalizedDescriptionKey: "Browser bridge frame length is invalid."])
         }
-        let body = try readExactly(fd, count: Int(length), cancellation: cancellation)
+        let body = try readExactly(fd, count: Int(length), cancellation: cancellation, deadline: deadline)
         guard let object = try JSONSerialization.jsonObject(with: body) as? [String: Any] else {
             throw NSError(domain: "MacControlBrowser", code: 6,
                           userInfo: [NSLocalizedDescriptionKey: "Browser bridge frame is not a JSON object."])
@@ -138,7 +144,8 @@ enum BrowserNativeWire {
     // A secondary MCP server uses the primary bridge's private per-user socket. Each call has its own framed
     // connection, so request IDs are checked independently and cancelling a client can close only that request.
     static func proxyRequest(browser: String, payload: [String: Any], cancellation: Cancellation?,
-                             socketPath: String? = nil, requestStarted: (() -> Void)? = nil) throws -> [String: Any] {
+                             socketPath: String? = nil, requestStarted: (() -> Void)? = nil,
+                             timeout: TimeInterval? = nil) throws -> [String: Any] {
         try cancellation?.check()
         let targetSocketPath: String
         if let socketPath {
@@ -156,7 +163,7 @@ enum BrowserNativeWire {
         try send(["type": "proxy_request", "request_id": requestID, "browser": browser, "payload": payload],
                  to: descriptor, beforeWrite: { try cancellation?.check() })
         requestStarted?()
-        let response = try receive(from: descriptor, cancellation: cancellation)
+        let response = try receive(from: descriptor, cancellation: cancellation, timeout: timeout)
         guard response["type"] as? String == "proxy_response",
               response["request_id"] as? String == requestID,
               let result = response["result"] as? [String: Any] else {
@@ -408,17 +415,32 @@ enum BrowserNativeWire {
         }
     }
 
-    private static func readExactly(_ fd: Int32, count: Int, cancellation: Cancellation?) throws -> Data {
+    private static func readExactly(_ fd: Int32, count: Int, cancellation: Cancellation?,
+                                    deadline: Date?) throws -> Data {
         var data = Data(count: count)
         try data.withUnsafeMutableBytes { raw in
             guard let base = raw.baseAddress else { return }
             var received = 0
             while received < count {
                 try cancellation?.check()
-                if cancellation != nil {
+                if cancellation != nil || deadline != nil {
+                    let waitMilliseconds: Int32
+                    if let deadline {
+                        let remaining = deadline.timeIntervalSinceNow
+                        guard remaining > 0 else { throw BrowserNativeWireError.timedOut }
+                        let bounded = min(50.0, max(1.0, ceil(remaining * 1000)))
+                        waitMilliseconds = Int32(bounded)
+                    } else {
+                        waitMilliseconds = 50
+                    }
                     var ready = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-                    let polled = poll(&ready, 1, 50)
-                    if polled == 0 { continue }
+                    let polled = poll(&ready, 1, waitMilliseconds)
+                    if polled == 0 {
+                        if deadline.map({ $0.timeIntervalSinceNow <= 0 }) == true {
+                            throw BrowserNativeWireError.timedOut
+                        }
+                        continue
+                    }
                     if polled < 0 {
                         if errno == EINTR { continue }
                         throw posixError("wait for browser bridge response")
@@ -437,5 +459,235 @@ enum BrowserNativeWire {
     private static func posixError(_ operation: String) -> NSError {
         NSError(domain: NSPOSIXErrorDomain, code: Int(errno),
                 userInfo: [NSLocalizedDescriptionKey: "Could not \(operation): \(String(cString: strerror(errno)).trimmingCharacters(in: .whitespacesAndNewlines))"])
+    }
+}
+
+enum BrowserNativeResponseChannelError: Error {
+    case closed
+    case timedOut
+    case livenessProbePending
+    case responseMismatch
+    case tooManyAbandonedRequests
+}
+
+/// Owns the read side of one persistent native-messaging bridge stream.
+/// A timeout abandons only the request waiter; the reader keeps consuming complete frames and discards a
+/// matching late reply, so the next caller never reads bytes left by an earlier request.
+final class BrowserNativeResponseChannel {
+    private final class Waiter {
+        var result: Result<[String: Any], Error>?
+    }
+
+    private static let maximumAbandonedRequestIDs = 256
+    private let descriptor: Int32
+    private let state = NSCondition()
+    private let writeLock = NSLock()
+    private var waiters: [String: Waiter] = [:]
+    private var abandonedRequestIDs: Set<String> = []
+    private var livenessProbeRequestID: String?
+    private var retired = false
+    private var readerStarted = false
+    private var failureHandler: ((Error) -> Void)?
+    private var readerExitHandler: (() -> Void)?
+
+    init(descriptor: Int32) {
+        self.descriptor = descriptor
+    }
+
+    func start(onFailure: @escaping (Error) -> Void, onExit: @escaping () -> Void) -> Bool {
+        state.lock()
+        guard !retired, !readerStarted else {
+            state.unlock()
+            return false
+        }
+        readerStarted = true
+        failureHandler = onFailure
+        readerExitHandler = onExit
+        state.unlock()
+        DispatchQueue.global(qos: .utility).async { [self] in readResponses() }
+        return true
+    }
+
+    var hasOutstandingLivenessProbe: Bool {
+        state.lock(); defer { state.unlock() }
+        return livenessProbeRequestID != nil
+    }
+
+    func sendAndWait(_ object: [String: Any], requestID: String, timeout: TimeInterval,
+                     cancellation: Cancellation?, isLivenessProbe: Bool,
+                     beforeWrite: (() throws -> Void)? = nil) throws -> [String: Any] {
+        writeLock.lock()
+        defer { writeLock.unlock() }
+
+        let waiter = Waiter()
+        state.lock()
+        guard readerStarted, !retired else {
+            state.unlock()
+            throw BrowserNativeResponseChannelError.closed
+        }
+        guard waiters[requestID] == nil, !abandonedRequestIDs.contains(requestID) else {
+            state.unlock()
+            throw BrowserNativeResponseChannelError.responseMismatch
+        }
+        if isLivenessProbe, livenessProbeRequestID != nil {
+            state.unlock()
+            throw BrowserNativeResponseChannelError.livenessProbePending
+        }
+        waiters[requestID] = waiter
+        if isLivenessProbe { livenessProbeRequestID = requestID }
+        state.unlock()
+
+        do {
+            try BrowserNativeWire.send(object, to: descriptor, beforeWrite: {
+                try cancellation?.check()
+                try beforeWrite?()
+            })
+        } catch {
+            state.lock()
+            if waiters[requestID] === waiter { waiters[requestID] = nil }
+            if livenessProbeRequestID == requestID { livenessProbeRequestID = nil }
+            state.broadcast()
+            state.unlock()
+            throw error
+        }
+
+        let deadline = Date(timeIntervalSinceNow: max(0.001, timeout))
+        state.lock()
+        while true {
+            do {
+                try cancellation?.check()
+            } catch {
+                let overflow = abandonLocked(requestID, waiter: waiter)
+                state.unlock()
+                if overflow { fail(BrowserNativeResponseChannelError.tooManyAbandonedRequests) }
+                throw error
+            }
+
+            if let outcome = waiter.result {
+                if waiters[requestID] === waiter { waiters[requestID] = nil }
+                if livenessProbeRequestID == requestID { livenessProbeRequestID = nil }
+                state.unlock()
+                return try outcome.get()
+            }
+
+            if retired {
+                state.unlock()
+                throw BrowserNativeResponseChannelError.closed
+            }
+
+            let now = Date()
+            if now >= deadline {
+                let overflow = abandonLocked(requestID, waiter: waiter)
+                state.unlock()
+                if overflow { fail(BrowserNativeResponseChannelError.tooManyAbandonedRequests) }
+                throw BrowserNativeResponseChannelError.timedOut
+            }
+            _ = state.wait(until: min(deadline, now.addingTimeInterval(0.05)))
+        }
+    }
+
+    /// Stops waiting and wakes callers. The BrowserPeer owns descriptor shutdown and close ordering.
+    func stop() {
+        state.lock()
+        guard !retired else {
+            state.unlock()
+            return
+        }
+        retired = true
+        for waiter in waiters.values where waiter.result == nil {
+            waiter.result = .failure(BrowserNativeResponseChannelError.closed)
+        }
+        state.broadcast()
+        state.unlock()
+    }
+
+    private func abandonLocked(_ requestID: String, waiter: Waiter) -> Bool {
+        if waiters[requestID] === waiter { waiters[requestID] = nil }
+        if waiter.result != nil {
+            if livenessProbeRequestID == requestID { livenessProbeRequestID = nil }
+            state.broadcast()
+            return false
+        }
+        guard abandonedRequestIDs.count < Self.maximumAbandonedRequestIDs else { return true }
+        abandonedRequestIDs.insert(requestID)
+        state.broadcast()
+        return false
+    }
+
+    private func readResponses() {
+        defer { readerExitHandler?() }
+        while true {
+            state.lock()
+            let shouldStop = retired
+            state.unlock()
+            if shouldStop { return }
+
+            let response: [String: Any]
+            do {
+                response = try BrowserNativeWire.receive(from: descriptor)
+            } catch {
+                fail(error)
+                return
+            }
+
+            guard let requestID = response["request_id"] as? String,
+                  !requestID.isEmpty, requestID.count <= 128 else {
+                fail(BrowserNativeResponseChannelError.responseMismatch)
+                return
+            }
+
+            var fatalError: Error?
+            state.lock()
+            if retired {
+                state.unlock()
+                return
+            }
+
+            if let waiter = waiters[requestID] {
+                if waiter.result == nil {
+                    waiter.result = .success(response)
+                    state.broadcast()
+                } else {
+                    fatalError = BrowserNativeResponseChannelError.responseMismatch
+                }
+            } else if abandonedRequestIDs.remove(requestID) != nil {
+                if livenessProbeRequestID == requestID { livenessProbeRequestID = nil }
+            } else if let (activeRequestID, waiter) = waiters.first {
+                waiters[activeRequestID] = nil
+                waiter.result = .failure(BrowserNativeResponseChannelError.responseMismatch)
+                if livenessProbeRequestID == activeRequestID { livenessProbeRequestID = nil }
+                if abandonedRequestIDs.count < Self.maximumAbandonedRequestIDs {
+                    abandonedRequestIDs.insert(activeRequestID)
+                } else {
+                    fatalError = BrowserNativeResponseChannelError.tooManyAbandonedRequests
+                }
+                state.broadcast()
+            } else {
+                fatalError = BrowserNativeResponseChannelError.responseMismatch
+            }
+            state.unlock()
+
+            if let fatalError {
+                fail(fatalError)
+                return
+            }
+        }
+    }
+
+    private func fail(_ error: Error) {
+        let handler: ((Error) -> Void)?
+        state.lock()
+        guard !retired else {
+            state.unlock()
+            return
+        }
+        retired = true
+        for waiter in waiters.values where waiter.result == nil {
+            waiter.result = .failure(error)
+        }
+        handler = failureHandler
+        state.broadcast()
+        state.unlock()
+        handler?(error)
     }
 }

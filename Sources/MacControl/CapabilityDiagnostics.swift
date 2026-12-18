@@ -34,6 +34,35 @@ enum BrowserBridgeRegistrationEvidence: String {
     }
 }
 
+enum BrowserBridgeLivenessEvidence: String, Equatable {
+    case notProbed = "extension_connection_not_probed"
+    case responding = "none"
+    case noConnectedPeer = "no_connected_peer"
+    case probeTimedOut = "probe_timed_out"
+    case probePending = "probe_pending"
+    case bridgeBusy = "bridge_busy"
+    case invalidResponse = "invalid_probe_response"
+    case unavailable = "probe_unavailable"
+
+    var connectionStatus: String {
+        self == .responding ? "responding" : "unknown"
+    }
+
+    var errorCode: String { rawValue }
+}
+
+enum BrowserDiagnosticsProbeGate {
+    static func collect(probeOptInValue: Any?,
+                        probe: () throws -> [String: BrowserBridgeLivenessEvidence]) rethrows
+        -> [String: BrowserBridgeLivenessEvidence] {
+        guard let value = probeOptInValue as? NSNumber,
+              CFGetTypeID(value) == CFBooleanGetTypeID(), value.boolValue else { return [:] }
+        let evidence = try probe()
+        return ["chrome": evidence["chrome"] ?? .unavailable,
+                "firefox": evidence["firefox"] ?? .unavailable]
+    }
+}
+
 struct InstalledHelperVersionReport {
     let status: String
     let version: String?
@@ -114,7 +143,8 @@ enum CapabilityDiagnostics {
 
     static func currentReport(runtimeVersion: String,
                               skyLightCaptureLoadable: Bool,
-                              browserBridgeEvidence: [String: BrowserBridgeRegistrationEvidence] = [:]) -> [String: Any] {
+                              browserBridgeEvidence: [String: BrowserBridgeRegistrationEvidence] = [:],
+                              browserLivenessEvidence: [String: BrowserBridgeLivenessEvidence] = [:]) -> [String: Any] {
         let mainBundle = Bundle.main
         let installedHelper = InstalledHelperVersionResolver.resolve(
             bundleIdentifier: mainBundle.bundleIdentifier,
@@ -129,6 +159,7 @@ enum CapabilityDiagnostics {
             screenCaptureKitLoadable: screenCaptureKitRuntimeLoadable(),
             skyLightCaptureLoadable: skyLightCaptureLoadable,
             browserBridgeEvidence: browserBridgeEvidence,
+            browserLivenessEvidence: browserLivenessEvidence,
             installedHelper: installedHelper
         )
     }
@@ -140,6 +171,7 @@ enum CapabilityDiagnostics {
                            screenCaptureKitLoadable: Bool,
                            skyLightCaptureLoadable: Bool,
                            browserBridgeEvidence: [String: BrowserBridgeRegistrationEvidence] = [:],
+                           browserLivenessEvidence: [String: BrowserBridgeLivenessEvidence] = [:],
                            installedHelper: InstalledHelperVersionReport = .unknownIdentity,
                            virtualDisplayClassExists: (String) -> Bool = { NSClassFromString($0) != nil }) -> [String: Any] {
         let safeRuntimeVersion = diagnosticSafeVersion(runtimeVersion)
@@ -149,10 +181,13 @@ enum CapabilityDiagnostics {
 
         func bridgeReport(_ browser: String) -> [String: Any] {
             let registrationEvidence = browserBridgeEvidence[browser, default: .unknown]
+            let livenessEvidence = browser == "safari"
+                ? BrowserBridgeLivenessEvidence.notProbed
+                : browserLivenessEvidence[browser, default: .notProbed]
             return ["server_component_status": "included",
-                    "extension_connection_status": "unknown",
+                    "extension_connection_status": livenessEvidence.connectionStatus,
                     "in_memory_registration_evidence": registrationEvidence.rawValue,
-                    "error_code": "extension_connection_not_probed"]
+                    "error_code": livenessEvidence.errorCode]
         }
 
         func captureReport(loadable: Bool, unavailableCode: String) -> [String: Any] {

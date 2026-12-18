@@ -411,6 +411,13 @@
     const base = { request_id: requestID, ok: false, user_action_required: false };
     try {
       if (!request || typeof request !== "object") throw new Error("Invalid native request.");
+      if (request.command === "diagnostics_ping") {
+        if (typeof requestID !== "string"
+          || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestID)) {
+          throw new Error("Invalid diagnostics request identity.");
+        }
+        return { request_id: requestID, type: "diagnostics_pong", browser: browserName };
+      }
       if (request.command === "tabs") {
         const tabs = await call(api.tabs, "query", {});
         const visible = [];

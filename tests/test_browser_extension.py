@@ -133,7 +133,8 @@ class BrowserExtensionTests(unittest.TestCase):
         self.assertIn('if name == "mac_browser_action" || name == "mac_browser_navigate" || name == "mac_browser_download" { try cancellation.check() }', browser_control)
         self.assertIn('try cancellation?.check()', browser_control)
         self.assertIn('if mayChangeState { dispatched = true }', browser_control)
-        self.assertIn("if sent { retire(peer, browser: browser) }", browser_control)
+        self.assertIn('if sent && command != "diagnostics_ping" { retire(peer, browser: browser) }', browser_control)
+        self.assertIn('catch BrowserNativeResponseChannelError.timedOut where command == "diagnostics_ping"', browser_control)
         self.assertIn("while !peer.ioLock.try()", browser_control)
         self.assertIn('beforeWrite: { try self.markDispatched(request) }', browser_control)
         self.assertIn('try beforeWrite?()', wire)
@@ -463,6 +464,19 @@ class BrowserExtensionTests(unittest.TestCase):
         self.assertIn("connection?.state === \"connecting\"", popup)
         self.assertIn("connection?.connected", safari_popup)
 
+    def test_diagnostics_ping_is_fixed_and_precedes_any_page_inspection(self):
+        core = (EXTENSION / "shared/background-core.js").read_text(encoding="utf-8")
+        handler = core[core.index("async function handle(request)"):core.index("api.runtime.onMessage.addListener")]
+        ping_start = handler.index('if (request.command === "diagnostics_ping")')
+        tabs_start = handler.index('if (request.command === "tabs")')
+        ping = handler[ping_start:tabs_start]
+        self.assertLess(ping_start, tabs_start)
+        self.assertIn("diagnostics_pong", ping)
+        self.assertIn("request_id: requestID", ping)
+        self.assertIn("browser: browserName", ping)
+        for page_or_permission_api in ("api.tabs", "hasSitePermission", "originPattern", "api.permissions", "executeAgent"):
+            self.assertNotIn(page_or_permission_api, ping)
+
     def test_browser_requests_proxy_through_the_owner_with_cancellation_and_request_ids(self):
         wire = (ROOT / "Sources/Shared/BrowserNativeWire.swift").read_text(encoding="utf-8")
         control = (ROOT / "Sources/MacControl/BrowserControl.swift").read_text(encoding="utf-8")
@@ -471,7 +485,7 @@ class BrowserExtensionTests(unittest.TestCase):
         self.assertIn('response["request_id"] as? String == requestID', wire)
         self.assertIn("requestStarted?()", wire)
         self.assertLess(wire.index('to: descriptor, beforeWrite: { try cancellation?.check() })\n        requestStarted?()'),
-                        wire.index('let response = try receive(from: descriptor, cancellation: cancellation)'))
+                        wire.index('let response = try receive(from: descriptor, cancellation: cancellation, timeout: timeout)'))
         self.assertIn("static func serveProxyRequest", wire)
         self.assertIn("state.revents & Int16(POLLHUP | POLLERR | POLLNVAL)", wire)
         self.assertIn("activeOwnerAfterBindError(error, at: BrowserNativeWire.socketPath)", control)
