@@ -114,6 +114,44 @@ result = run_native_search_recipe(
 summary = result.as_dict()      # fixed status and boolean evidence only
 ```
 
+若搜尋配方遇到允許視覺交接的結構性結果，可改用 `run_native_search_recipe_with_visual_handoff(...)` 或 async 版本。只有完整零筆結果、可讀的一般欄位沒有支援 setter，或精確的結構性 `ACTION_UNSUPPORTED` 才會取得同 App 的一張背景截圖；歧義、搜尋不完整、權限、stale ref、timeout 或未知結果都不會截圖。
+
+```python
+from clients.maccontrol_native_search_recipes import (
+    run_native_search_recipe_with_visual_handoff,
+)
+
+result = run_native_search_recipe_with_visual_handoff(
+    existing_mcp_tools_call,
+    "line",                    # 或 "wechat"
+    app="LINE",                # WeChat 配方使用 app="WeChat"
+    value="synthetic query",
+)
+if result.status == "ready_for_review":
+    inspect_image(result.image_content)  # 必須先檢視，再考慮其他操作
+    screenshot_id = result.screenshot_id
+```
+
+async 呼叫端沿用同一個既有 async transport：
+
+```python
+from clients.maccontrol_native_search_recipes import (
+    run_native_search_recipe_with_visual_handoff_async,
+)
+
+result = await run_native_search_recipe_with_visual_handoff_async(
+    existing_async_mcp_tools_call,
+    "wechat",
+    app="WeChat",
+    value="synthetic query",
+)
+if result.status == "ready_for_review":
+    inspect_image(result.image_content)
+    screenshot_id = result.screenshot_id
+```
+
+`ready_for_review` 只提供待檢視的原始 image block 與該圖的 `screenshot_id`；入口不會自動點擊、打字或按鍵。必須先檢視截圖；任何後續視覺動作都要另行授權，並使用該張截圖的 ID。
+
 配方與一般 native workflow 都使用合成 transport 測試，尚未在 LINE／WeChat 實機執行；真實 App 驗收仍排在最後。
 
 若希望在結構性 handoff 時一併取得一張待檢視截圖，可使用組合入口。它與 AX workflow 共用 caller 傳入的 transport；只有精確的 `visual_handoff` 結果會接著呼叫一次同 App 的 `mac_computer_use` screenshot，並要求 `background:true`。同步與 async 分別使用 `run_native_search_field_workflow_with_visual_handoff` 和 `_async`：

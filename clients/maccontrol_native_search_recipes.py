@@ -22,6 +22,11 @@ from types import MappingProxyType
 from typing import Any
 
 from clients.maccontrol_computer import AsyncToolsCallTransport, ToolsCallTransport
+from clients.maccontrol_native_app_visual_handoff import (
+    NativeSearchVisualHandoffResult,
+    run_native_search_field_workflow_with_visual_handoff,
+    run_native_search_field_workflow_with_visual_handoff_async,
+)
 from clients.maccontrol_native_app_workflow import (
     NativeSearchFieldResult,
     NativeSearchWorkflowInputError,
@@ -127,9 +132,65 @@ async def run_native_search_recipe_async(
     )
 
 
+def run_native_search_recipe_with_visual_handoff(
+    transport: ToolsCallTransport,
+    recipe_name: str,
+    *,
+    app: str,
+    value: str,
+    wait_timeout_seconds: float = 5.0,
+    request_timeout_seconds: float = 10.0,
+    cancelled: Callable[[], bool] | None = None,
+) -> NativeSearchVisualHandoffResult:
+    """Run a fixed AX recipe and capture once only for its exact visual handoff.
+
+    The caller must inspect a returned ``ready_for_review`` image before
+    deciding whether to take any separately authorized visual action.
+    """
+
+    recipe = _recipe(recipe_name, app)
+    return run_native_search_field_workflow_with_visual_handoff(
+        transport,
+        app=app,
+        role=recipe.role,
+        label=recipe.label,
+        value=value,
+        wait_timeout_seconds=wait_timeout_seconds,
+        request_timeout_seconds=request_timeout_seconds,
+        cancelled=cancelled,
+    )
+
+
+async def run_native_search_recipe_with_visual_handoff_async(
+    transport: AsyncToolsCallTransport,
+    recipe_name: str,
+    *,
+    app: str,
+    value: str,
+    wait_timeout_seconds: float = 5.0,
+    request_timeout_seconds: float = 10.0,
+    cancelled: Callable[[], bool] | None = None,
+) -> NativeSearchVisualHandoffResult:
+    """Async counterpart using the caller's existing asynchronous session."""
+
+    recipe = _recipe(recipe_name, app)
+    return await run_native_search_field_workflow_with_visual_handoff_async(
+        transport,
+        app=app,
+        role=recipe.role,
+        label=recipe.label,
+        value=value,
+        wait_timeout_seconds=wait_timeout_seconds,
+        request_timeout_seconds=request_timeout_seconds,
+        cancelled=cancelled,
+    )
+
+
 __all__ = [
     "NATIVE_SEARCH_RECIPE_REGISTRY",
     "NativeSearchRecipe",
     "run_native_search_recipe",
     "run_native_search_recipe_async",
+    "run_native_search_recipe_with_visual_handoff",
+    "run_native_search_recipe_with_visual_handoff_async",
 ]

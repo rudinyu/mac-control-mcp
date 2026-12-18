@@ -10,7 +10,7 @@
 
 **第 15 項 native AX first slice（0.118.0／build 210；2026-12-17）：**新增 caller-owned sync／async 搜尋欄 helper，只使用呼叫端既有 MCP transport，完成 exact `mac_find`、單次 `background:true` `set_value`、有界 `mac_wait` 與新的獨立讀回。離線 fake transport 驗證完整順序、截斷／歧義／身份拒絕、零派送 handoff、未知結果只觀察、timeout／cancel 與輸出隱私。只完成 native AX first slice；LINE／WeChat 或其他真實 App 的 native UI acceptance 尚未執行，仍保留在最後實機驗收階段（NOT RUN）。
 
-**第 15 項 LINE／WeChat 原生搜尋配方（0.124.0／build 220）：**新增固定配方及 sync／async 入口，LINE 僅接受精確 app 名稱 `LINE` 與記錄欄位 `AXTextField` 繁體中文標籤「搜尋聊天和訊息」（觀察版本 26.6.0）；WeChat 僅接受 `WeChat` 與 `AXTextArea` 英文標籤 `Search`（觀察版本 4.2.1）。這裡標示的是觀察到的欄位標籤文字，不代表對 App 語系或目前安裝版本做了偵測。執行時沿用既有 caller-owned transport 和原生搜尋流程，先做 exact unique match，再最多一次背景 `set_value`、有界等待與 fresh readback；未知配方、app 名稱不符、歧義或欄位不符都在輸入前拒絕。配方不按 Enter、不選搜尋結果、不傳訊息。5 項本機合成測試涵蓋兩種 locator、sync／async 呼叫次序、隱私與零派送拒絕，並加入本機 `scripts/ci.sh`。這是 app-specific recipe 的本機完成切片；真實 LINE／WeChat 驗收仍留在最後階段（NOT RUN）。
+**第 15 項 LINE／WeChat 原生搜尋配方與視覺檢視交接（0.125.0／build 221）：**固定配方保留 LINE `AXTextField`／「搜尋聊天和訊息」及 WeChat `AXTextArea`／`Search` 的 exact locator；記錄的 app 版本與欄位標籤不代表執行時會偵測安裝版本或語系。同步與 async 視覺交接入口沿用 caller-owned transport，只有完整零筆 match、可讀的一般欄位沒有 setter，或 `delivered:false` 的精確結構性 `ACTION_UNSUPPORTED` 才會請求一次同 App 背景截圖；歧義、不完整搜尋、權限、stale ref、逾時及 outcome unknown 都不截圖、不重試。有效圖片只回 `ready_for_review`、fresh screenshot ID 與原始 image block；必須先檢視圖片，入口不派送 mouse、key 或 type。合成測試涵蓋未知配方／app 不符在 dispatch 前拒絕、handoff 次序及禁止情境；真實 LINE／WeChat 驗收仍保留在最後階段（NOT RUN）。
 
 **LINE、WeChat 最先需要改善的是背景畫面。**既有相容性紀錄中，LINE 26.6.0 和 WeChat 4.2.1 的搜尋欄曾通過背景 AX 寫入、讀回與清空。WeChat 同一扇視窗曾回傳完整的 2582 × 1280 像素，切換幕前調度配置後只剩 268 × 212。LINE 也曾只回傳 214 × 222。現版會比對原始視窗尺寸，只提供完整影像的座標。這兩款 App 在縮圖情境下的純畫面輸入仍待驗證。[App 相容性紀錄](USAGE.zh-TW.md#app-相容性) · [視窗擷取實作](../Sources/MacControl/ComputerUseScreen.swift)
 
