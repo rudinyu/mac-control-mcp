@@ -256,9 +256,10 @@
 
 ### REGION-01：合成區域文字／像素差異與有界等待
 
-- **狀態：BLOCKED（GUI fixture 曾在進入 wait 前因遮擋／尺寸無法證明而安全 SKIP）；本次結果：NOT RUN。**入口：[`tests/test_region_wait_gui.py`](../tests/test_region_wait_gui.py)。
+- **狀態：BLOCKED（GUI fixture 曾在進入 wait 前因遮擋／尺寸無法證明而安全 SKIP）；本次結果：SAFE SKIP（2026-12-18；MCP 子程序無法確認桌面解鎖）。**入口：[`tests/test_region_wait_gui.py`](../tests/test_region_wait_gui.py)。
 - **環境與前置條件：**解鎖、閒置桌面及已授權的同登入 session server；合成 RegionWait fixture 完全位於指定 anchor window 之下且 WindowServer 能確認 z-order。
 - **操作步驟：**依 runner 說明設定 `MACCONTROL_RUN_REGION_WAIT_GUI=1`、`MACCONTROL_REGION_WAIT_USER_IDLE=1` 和 `MAC_CONTROL_SERVER`。執行固定動畫停止、延遲出現測試文字與 timeout 情境；只觀察，不送鍵鼠事件。
+- **本次 fixture 嘗試（2026-12-18）：**執行上述兩個 opt-in 和 repo 既有 `.build/mac-control-mcp`。runner 編譯並建立唯一暫存 fixture bundle 後，該 MCP session 的 `mac_status` 未回報 `screen_locked=false`，因此在 fixture 註冊／啟動及任何 observation 前安全 `SKIP`；暫存 bundle 已由 runner 清理。沒有截圖、輸入、TCC／權限變更或使用者視窗操作。這是本機 MCP 子程序無法證明桌面狀態的環境 blocker；REGION-01 live acceptance 仍 BLOCKED。
 - **通過／失敗判準：**文字／pixel evidence 只在指定 ROI 穩定後出現，期限及觀察上限有效；逾時回固定原因且不發新 screenshot ID。像素外區域動畫不影響 ROI 結果。
 - **停止／安全條件：**anchor、尺寸、遮擋關係、前景 PID 或游標任一不穩，開始等待前即 skip。不得移動使用者視窗來滿足 fixture 幾何。
 - **證據欄位：**OS/server/fixture、preflight geometry/z-order 布林值、capture size、observation count bucket、stop reason、是否發新 token、foreground/pointer changed。
