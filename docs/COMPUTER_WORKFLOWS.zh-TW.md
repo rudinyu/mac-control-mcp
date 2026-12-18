@@ -98,6 +98,24 @@ result = await run_native_search_field_workflow_async(
 
 `mac_ax_action` 必須使用該次 `mac_find` 的新 ref 及 `background:true`，最多呼叫一次；`mac_wait` 以新值等待，且要求唯一欄位的標籤與讀值都符合，之後仍須再做一次完整 `mac_find` 獨立讀回。前景變化、取消、逾時、permission/error 或未知 action outcome 不會降級成視覺重試；未知 outcome 只做一次 fresh read，不重送。輸出只含固定狀態與布林值，不含 app label、query 或讀回文字。既有 fake transport 單元測試涵蓋 sync／async 順序、身份和格式、歧義／截斷、handoff、unknown outcome、timeout／cancel 及隱私（21 項通過）。新增的 `tests/test_maccontrol_native_app_workflow_integration.py` 另以 production `MacControlMCPSession` 與 `AsyncMacControlMCPSession`，各自連接專用 synthetic child fixture `tests/fixtures/fake_native_ax_workflow_mcp_server.py`，驗證成功與 unknown outcome 的精確工具順序和 arguments（4 項通過）；fixture 只在記憶體核對請求，不寫入 marker，四個子程序都由 session 關閉並回收。這只驗證本機 stdio client 與 workflow helper 的接合，沒有呼叫 production MacControl handler、真實 MCP server、GUI、TCC、真實 App 或第三方對話；real-device acceptance 仍為 NOT RUN。
 
+### LINE 與 WeChat 固定搜尋配方
+
+`clients/maccontrol_native_search_recipes.py` 提供 `run_native_search_recipe(...)` 與 async 版本，使用呼叫端既有的 MCP session transport。配方固定使用相容性紀錄中的 exact locator：LINE 26.6.0 的 `LINE`／`AXTextField`／繁體中文標籤「搜尋聊天和訊息」，以及 WeChat 4.2.1 的 `WeChat`／`AXTextArea`／英文標籤 `Search`。版本、app 顯示名稱和標籤文字是先前觀察記錄；helper 不偵測安裝版本或 App 語系。執行時要求 app 名稱精確符合配方，並沿用上方 helper 的完整唯一定位、單次背景 `set_value`、有界等待和新 ref 獨立讀回；欄位不唯一或 locator 不符時在輸入前停止。它不按 Enter、不選搜尋結果、不觸碰聊天輸入框，也不送出訊息。
+
+```python
+from clients.maccontrol_native_search_recipes import run_native_search_recipe
+
+result = run_native_search_recipe(
+    existing_mcp_tools_call,
+    "line",                    # 或 "wechat"
+    app="LINE",                # WeChat 配方使用 app="WeChat"
+    value="synthetic query",
+)
+summary = result.as_dict()      # fixed status and boolean evidence only
+```
+
+配方與一般 native workflow 都使用合成 transport 測試，尚未在 LINE／WeChat 實機執行；真實 App 驗收仍排在最後。
+
 若希望在結構性 handoff 時一併取得一張待檢視截圖，可使用組合入口。它與 AX workflow 共用 caller 傳入的 transport；只有精確的 `visual_handoff` 結果會接著呼叫一次同 App 的 `mac_computer_use` screenshot，並要求 `background:true`。同步與 async 分別使用 `run_native_search_field_workflow_with_visual_handoff` 和 `_async`：
 
 ```python
