@@ -461,6 +461,15 @@
 - **停止／安全條件：**不得把 synthetic fixture 視為 live screenshot 遮罩驗收；未完成政策與 native UI 前，不保存 real screenshot、OCR 或聊天內容。
 - **證據欄位：**implementation status、UI/build version、synthetic/live source type、redaction/export/delete/replay policy verdict。
 
+### TIMELINE-01：來源畫面遮罩位置與時間軸隱私
+
+- **狀態：READY FOR synthetic-app acceptance；NOT RUN。**離線 RGBA／PNG 與 fake transport tests 驗證遮罩 parser 和 storage contract；本案例驗證同一登入桌面上的 `mac_screenshot_markup` source、caller 指定的 normalized masks，以及 `NativeMCPTimelineTransport` 的 in-memory frame association。只使用專用合成 AppKit 視窗，不擷取聊天、帳戶、文件或其他真實私密畫面；不代表 TL-02 native UI 已實作。
+- **環境與前置條件：**操作者明確確認桌面閒置；repo-built MCP server 必須能在同一登入 GUI session 回報 Accessibility／Screen Recording 可用、`display_available=true`、`screen_locked=false`、`curtain_state=off`。若回報無登入 session、任何值 unknown，或需要變更 TCC／設定才能繼續，安全 `SKIP`，不啟動合成視窗、不嘗試修權限。合成 App 僅顯示兩個固定位置的合成敏感標記與一個 public canary，並提供其 pixel bounds；不含網路、真實資料或檔案操作。
+- **操作步驟：**(1) 先以預設 `capture_redacted_markup_images=false` 建立新的 in-memory timeline，對合成 App 明確呼叫一次 `mac_screenshot_markup`，提供僅覆蓋合成敏感標記的 normalized `redactions`；確認 transport 原樣回傳結果，但 timeline 沒有 image frame。(2) 丟棄該 response 後，建立新的 timeline／transport，設 `capture_redacted_markup_images=true`，以相同 fixture 和遮罩再呼叫一次；確認只新增一個和該次工具事件關聯的 masked PNG frame。 (3) 僅在記憶體中產生 timeline JSON 與靜態 HTML，解析其 PNG，確認兩個遮罩完整覆蓋 synthetic marker、區內為不透明黑色、未遮部分仍可辨識 public canary，且 PNG 不保留來源 metadata；確認 HTML 沒有 script 或外部資源。 (4) 清除 timeline，確認 frame 不再出現在 JSON／HTML，釋放 response／PNG bytes 並停止 fixture；全程不保存截圖、HTML 或 JSON 到磁碟。
+- **通過／失敗判準：**default-off run 的 frame count 必須是 0；opt-in run 恰有 1 個 frame 且 event sequence 相符；mask pixel bounds 覆蓋全部合成標記，區內 alpha=255／RGB=0，public canary 仍在遮罩外；JSON／HTML 僅含已驗證的 masked PNG 與 allowlisted metadata，clear 後 frame count 為 0。任何遮罩漏出合成標記、把 canary 遮掉、事件錯配、raw metadata 外洩或 frame 超限都算 FAIL，清除 in-memory timeline 後停止。
+- **停止／安全條件：**若前景 App／視窗不是合成 fixture、前景或游標意外變動、出現權限提示、畫面含任何非合成資料，立即停止並清除 in-memory frame；不得允許權限、變更設定、操作第三方 App、執行滑鼠／鍵盤輸入或保存影像。登入 session preflight 不通過時不重試繞過。
+- **證據欄位：**OS／server／fixture version、preflight 固定 enum、default-off／opt-in、tool event／frame 數、event association 布林值、影像尺寸、mask 覆蓋與純黑布林值、public canary 可見布林值、metadata／HTML allowlist 結果、foreground／pointer unchanged、clear 成功。不得保存截圖、PNG／HTML／JSON、OCR／文字、screenshot ID、AX ref、PID、window ID 或原始 response。
+
 ## 手勢、剪貼簿與 provider adapters
 
 ### GESTURE-01：修飾鍵點擊、拖曳路徑與限時按住
