@@ -8,6 +8,7 @@ private enum FixtureMode: String {
     case standard
     case duplicate
     case hidden
+    case foregroundReadOnly
     case mutation
 }
 
@@ -187,6 +188,11 @@ private final class FixtureProcess {
                 print("Synthetic mutation fixture became frontmost after the explicit idle-gated case started.")
                 guard fixtureFrontmostPID() == launchedPID else {
                     throw FixtureFailure("The synthetic mutation fixture did not become the confirmed frontmost app.")
+                }
+            } else if mode == .foregroundReadOnly {
+                print("Synthetic read-only menu fixture became frontmost after the explicit idle-gated case started.")
+                guard fixtureFrontmostPID() == launchedPID else {
+                    throw FixtureFailure("The synthetic read-only fixture did not become the confirmed frontmost app.")
                 }
             } else {
                 print("Background AppKit menu fixture child became ready.")
@@ -428,9 +434,14 @@ private final class FixtureMCPClient {
               !appName.isEmpty else {
             throw FixtureFailure("The synthetic menu fixture has no unique running-app name for mac_menu_resolve.")
         }
+        if fixture.mode == .foregroundReadOnly, fixtureFrontmostPID() != fixture.pid {
+            throw FixtureFailure("The foreground read-only menu fixture must remain frontmost before mac_menu_resolve.")
+        }
         let result = try callTool("mac_menu_resolve", arguments: [
             "app": appName,
-            "path": ["File", "Export"]
+            "path": ["File", "Export"],
+            "open_submenus": false,
+            "press_target": false
         ])
         guard result["isError"] as? Bool != true,
               let resolved = result["structuredContent"] as? [String: Any],
@@ -448,8 +459,10 @@ private final class FixtureMCPClient {
               resolved["complete"] as? Bool == true,
               components == ["File", "Export"],
               roles == ["AXMenuBarItem", "AXMenuItem"],
+              refs.count == 2,
               refs.count == entries.count,
               refs.allSatisfy({ !$0.isEmpty }),
+              Set(refs).count == refs.count,
               refs.last == targetRef,
               targetRef?.isEmpty == false,
               snapshot?.isEmpty == false,
@@ -462,6 +475,9 @@ private final class FixtureMCPClient {
               resolved["target_press_acknowledged"] as? Bool == false,
               resolved["final_leaf_activated"] as? Bool == false else {
             throw FixtureFailure("mac_menu_resolve did not preserve the exact synthetic PID/path or read-only result contract.")
+        }
+        if fixture.mode == .foregroundReadOnly, fixtureFrontmostPID() != fixture.pid {
+            throw FixtureFailure("The read-only mac_menu_resolve route changed the foreground app.")
         }
         print("mac_menu_resolve MCP path matched the synthetic PID and File → Export without an AXPress.")
     }
@@ -777,9 +793,9 @@ private struct MenuPathAXIntegration {
                                                        mcpClient: mcpClient)
                     } else {
                         print("Direct AX resolver checks skipped: the fixture runner process lacks Accessibility trust; no permission prompt or setting change was requested.")
-                        try runMCPOnlyCheck(originalFrontmostPID: originalFrontmostPID,
-                                            mcpClient: mcpClient)
                     }
+                    try runForegroundReadOnlyMCPCheck(originalFrontmostPID: originalFrontmostPID,
+                                                       mcpClient: mcpClient)
                     if includeMenuMutationCases {
                         try runSyntheticMenuMutationChecks(originalFrontmostPID: originalFrontmostPID,
                                                            mcpClient: mcpClient)
@@ -903,18 +919,18 @@ private struct MenuPathAXIntegration {
         }
     }
 
-    private static func runMCPOnlyCheck(originalFrontmostPID: pid_t?,
-                                        mcpClient: FixtureMCPClient) throws {
-        try withFixture(.standard, originalFrontmostPID: originalFrontmostPID) { fixture in
-            try mcpClient.assertReadOnlyMenuResolution(for: fixture)
-            try assertForegroundUnchanged(originalFrontmostPID, fixturePID: fixture.pid)
-        }
-    }
-
     private static func runSyntheticMenuMutationChecks(originalFrontmostPID: pid_t?,
                                                        mcpClient: FixtureMCPClient) throws {
         try withFixture(.mutation, originalFrontmostPID: originalFrontmostPID) { fixture in
             try mcpClient.assertSyntheticMenuMutations(for: fixture)
+        }
+    }
+
+    private static func runForegroundReadOnlyMCPCheck(originalFrontmostPID: pid_t?,
+                                                      mcpClient: FixtureMCPClient) throws {
+        try withFixture(.foregroundReadOnly, originalFrontmostPID: originalFrontmostPID) { fixture in
+            try mcpClient.assertReadOnlyMenuResolution(for: fixture)
+            print("Foreground read-only MCP integration resolved File → Export with no submenu or target action attempts.")
         }
     }
 
@@ -998,6 +1014,21 @@ private struct MenuPathAXIntegration {
             window.makeKeyAndOrderFront(nil)
             mutationState = state
             mutationWindow = window
+        } else if mode == .foregroundReadOnly {
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 140),
+                                  styleMask: [.titled], backing: .buffered, defer: false)
+            window.title = "Synthetic Read-Only Menu Fixture"
+            window.center()
+            application.mainMenu = makeMenu(for: .standard)
+            application.finishLaunching()
+            application.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            guard window.isVisible else {
+                fputs("The foreground read-only fixture window did not become visible.\n", stderr)
+                exit(2)
+            }
+            mutationState = nil
+            mutationWindow = window
         } else {
             application.mainMenu = makeMenu(for: mode)
             application.finishLaunching()
@@ -1028,7 +1059,7 @@ private struct MenuPathAXIntegration {
         fileItem.submenu = fileMenu
 
         switch mode {
-        case .standard:
+        case .standard, .foregroundReadOnly:
             fileMenu.addItem(NSMenuItem(title: "Export", action: nil, keyEquivalent: ""))
             let moreItem = NSMenuItem(title: "More", action: nil, keyEquivalent: "")
             let moreMenu = NSMenu(title: "More")
