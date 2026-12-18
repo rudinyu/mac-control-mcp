@@ -6348,13 +6348,13 @@ private final class MacControlServer: MCPServer {
                 throw ToolFailure("display must be an integer from 1 to \(max(displays.count, 1)), an index in mac_status displays.")
             }
             index = number.intValue
+            guard index <= displays.count else {
+                throw ToolFailure("There is no display \(index); mac_status displays lists \(displays.count).")
+            }
         }
         let target = try targetApp(args)
         guard let display = displays.first, CGDisplayBounds(display).width > 0 else {
             throw ToolFailure("No Mac display is available to this process. Run the MCP host in a logged-in local desktop session.", .setup)
-        }
-        guard index <= displays.count else {
-            throw ToolFailure("There is no display \(index); mac_status displays lists \(displays.count).")
         }
         let chosen = displays[index - 1]
         if target != nil && curtain == .active {
