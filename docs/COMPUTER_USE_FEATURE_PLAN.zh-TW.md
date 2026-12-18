@@ -16,13 +16,14 @@
 
 **MENU-01 本機 production result-mapping fixture（0.116.2/build 205；2026-12-17）：**`mac_menu_resolve` 現在與預設 `scripts/ci.sh` 執行的 in-memory AppKit fixture 共用 production `MenuPathToolResultMapping`；測試仍以 test-side NSMenu/AX reader adapter 提供合成樹，不啟動 app bundle、GUI、Accessibility API 或 MCP server。它核對 exact `File → Export` path/ref/role summary、read-only defaults、submenu attempt/ack summary、leaf attempt/ack 與 effect-unverified 欄位，以及重複 label ambiguity 時沒有 target/action effect。這只驗證 resolver-to-result mapping，不驗證 production AX reader、live MCP handler 或一般 `.regular` app 的 AXMenuBar 可見性；這些仍待有授權且安全的專用 macOS fixture 驗收，沒有變更 TCC、前景或權限。
 
-## 尚未完成項目與 known issues（2026-12-17）
+## 尚未完成項目與 known issues（2026-12-18）
 
 以下是目前仍未達到完成驗收標準的部分。詳細步驟見[實機與整合驗收案例](REAL_DEVICE_ACCEPTANCE_CASES.zh-TW.md)；實機操作保留到最後階段，Safari 則依使用者指示排除。
 
 | 項目 | 狀態 | 尚缺內容 |
 | --- | --- | --- |
 | MENU-01 完整選單路徑 | 部分完成／known issue | 唯讀解析、production resolver-to-result mapping、明確 opt-in 的逐層展開與 leaf press 已有本機合成測試；結構性 `ACTION_UNSUPPORTED` 且零 submenu／target AXPress attempts 時，錯誤回應另有固定 `computer_use_visual` handoff，並要求同 app 背景截圖、先檢視、歧義時停止及明確授權後才做一次動作。測試只驗證 local synthetic policy/error serialization，不代表 live UI acceptance。host-permitted `.regular` read-only fixture 可啟動且 process-level AX trust 通過，但背景 `File → Export` 在 path index 0 回 `noMatch`，因此略過 production read-only assertion。明確 opt-in 的合成前景 mutation 嘗試又被 macOS `sandbox_extension_issue_file_to_process ... Operation not permitted` 擋下，fixture 未成為前景，未送出 AXPress。2026-12-17 再試 read-only runner 時，當下 host `mac_status` 顯示 unlocked／Curtain off，但 fixture 自己的 MCP preflight 回報 locked／display unavailable／Curtain fault，runner 在 child/menu action 前安全 SKIP，沒有改設定。child/server 清理及原前景復原通過；完整 production AX/MCP 路徑仍未驗收。 |
+| OBS-01 image／AX 身分競態 | 本機確定性合約完成／live acceptance BLOCKED | production 配對路徑共用的讀取 seam 已由離線 callback 測試涵蓋初始 mismatch 優先權，以及讀取期間 process-start、window ID、frame 變動時 fail closed；真實 OS image／AX pairing、unpairing 與 race acceptance 仍未完成。 |
 | DOCK-01 Dock app item AX discovery | 實作與合成契約完成／live known issue | `mac_dock_app_item` 與合成 discovery、schema、scheduler／access-policy 契約已完成；專用 regular App fixture 和 exact opt-in／idle-gated runner 已加入，預設 CI 只跑 gate self-test／default skip。實際 macOS Dock 是否提供完整直接 AXList、`AXTitle` 與 exact boolean `AXIsApplicationRunning` 尚未驗證；唯一標題查找及重複 localized title fail-closed 情境仍須在安全閒置桌面以同一 MCP session preflight 後驗收。屬性缺漏、重複或結構不明時必須 fail closed；完整無符合項目才可回報 `none`。詳見[DOCK-01 實機案例](REAL_DEVICE_ACCEPTANCE_CASES.zh-TW.md)。 |
 | DIAG-01 能力與狀態診斷 | 部分完成／known issue | `mac_diagnostics` 會回報執行中 server 版本、唯讀 TCC preflight、擷取元件載入狀態及有限的 browser registration evidence；只有目前程序的主 Bundle 識別碼和精確路徑都符合獨立安裝的 Helper 時，才回報該程序自己的 Helper Bundle 版本。它不讀取任何 App 的 Application Support 內容。實際擷取、extension liveness、client approval 與 App-specific verification 尚未驗證／沒有可用資料。只讀實機驗收仍須符合 idle attestation；詳細案例見 DIAG-01。 |
 | VDISP-01 虛擬顯示器 | 部分完成／known issue | 本機合成 Objective-C runtime fixture 已驗證程式會 fail closed 核對預期 selector 的 return／argument 型別與數量；這不檢查目標 macOS 的真實 runtime ABI。實際建立／移除顯示器、搬移視窗、完整截圖、取消與復原仍須在目標 macOS 的 opt-in 合成 fixture 驗收；在此之前不宣稱 runtime 可用。 |

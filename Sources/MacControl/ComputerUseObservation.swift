@@ -25,6 +25,29 @@ enum ComputerUseObservationAssociation {
         case unpaired(Reason)
     }
 
+    /// Result of reading an AX tree between the selected-window check and the live identity check.
+    /// Keeping the callback inside this seam makes the exact read interval injectable in offline tests.
+    enum ReadResult<Value> {
+        case success(value: Value, match: Result)
+        case failure(error: Error, initialMatch: Result)
+    }
+
+    /// Reads the AX tree even when the initial identity does not match, then compares the live
+    /// identity sampled after that read. An initial mismatch remains authoritative.
+    static func readAndCompare<Value>(image: ComputerUseObservationIdentity,
+                                      selected: ComputerUseObservationIdentity,
+                                      read: () throws -> Value,
+                                      currentIdentity: () -> ComputerUseObservationIdentity) -> ReadResult<Value> {
+        let initialMatch = compare(image, selected)
+        do {
+            let value = try read()
+            let currentMatch = compare(image, currentIdentity())
+            return .success(value: value, match: initialMatch == .paired ? currentMatch : initialMatch)
+        } catch {
+            return .failure(error: error, initialMatch: initialMatch)
+        }
+    }
+
     /// Confirms that an AX window was matched to the exact requested public window ID.
     /// When the runtime AX window-number bridge is unavailable, the caller may rely on the
     /// existing unique full-frame match instead.

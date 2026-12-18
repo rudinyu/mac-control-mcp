@@ -36,6 +36,50 @@ struct ComputerUseObservationTests {
                                       frame: CGRect(x: 100, y: 200, width: 0, height: 400)))
                 == .unpaired(.positionUnavailable))
 
+        var currentIdentity = image
+        var axReadCount = 0
+        let stableRead = ComputerUseObservationAssociation.readAndCompare(
+            image: image, selected: image,
+            read: { axReadCount += 1; return "AX tree" },
+            currentIdentity: { currentIdentity })
+        check("stable identity pairs around the AX tree read",
+              readMatch(stableRead) == .paired && axReadCount == 1)
+
+        let mismatchedInitial = identity(pid: 123, start: timeval(tv_sec: 101, tv_usec: 42),
+                                         windowID: 456, frame: image.frame)
+        currentIdentity = image
+        axReadCount = 0
+        let initialMismatchRead = ComputerUseObservationAssociation.readAndCompare(
+            image: image, selected: mismatchedInitial,
+            read: {
+                axReadCount += 1
+                currentIdentity = identity(pid: 123, start: start, windowID: 457, frame: image.frame)
+                return "AX tree"
+            },
+            currentIdentity: { currentIdentity })
+        check("initial mismatch still reads AX and takes precedence over post-read mismatch",
+              readMatch(initialMismatchRead) == .unpaired(.processChanged) && axReadCount == 1)
+
+        let reusedPID = identity(pid: 123, start: timeval(tv_sec: 101, tv_usec: 42),
+                                 windowID: 456, frame: image.frame)
+        check("same PID with changed process start during AX read fails closed",
+              readMatch(readWithMutation(image: image, changedIdentity: reusedPID))
+                == .unpaired(.processChanged))
+        let changedWindow = identity(pid: 123, start: start, windowID: 457, frame: image.frame)
+        check("changed window ID during AX read fails closed",
+              readMatch(readWithMutation(image: image, changedIdentity: changedWindow))
+                == .unpaired(.windowChanged))
+        let movedFrame = identity(pid: 123, start: start, windowID: 456,
+                                  frame: CGRect(x: 102, y: 200, width: 600, height: 400))
+        check("moved frame during AX read fails closed",
+              readMatch(readWithMutation(image: image, changedIdentity: movedFrame))
+                == .unpaired(.positionChanged))
+        let resizedFrame = identity(pid: 123, start: start, windowID: 456,
+                                    frame: CGRect(x: 100, y: 200, width: 602, height: 400))
+        check("resized frame during AX read fails closed",
+              readMatch(readWithMutation(image: image, changedIdentity: resizedFrame))
+                == .unpaired(.positionChanged))
+
         let requestedNonfocusedWindow: UInt32 = 202
         check("requested nonfocused window rejects the focused AX window",
               !ComputerUseObservationAssociation.matchesRequestedWindow(
@@ -133,6 +177,26 @@ struct ComputerUseObservationTests {
     private static func compare(_ first: ComputerUseObservationIdentity,
                                 _ second: ComputerUseObservationIdentity) -> ComputerUseObservationAssociation.Result {
         ComputerUseObservationAssociation.compare(first, second)
+    }
+
+    private static func readWithMutation(image: ComputerUseObservationIdentity,
+                                         changedIdentity: ComputerUseObservationIdentity)
+        -> ComputerUseObservationAssociation.ReadResult<String> {
+        var currentIdentity = image
+        return ComputerUseObservationAssociation.readAndCompare(
+            image: image, selected: image,
+            read: {
+                currentIdentity = changedIdentity
+                return "AX tree"
+            },
+            currentIdentity: { currentIdentity })
+    }
+
+    private static func readMatch<Value>(
+        _ result: ComputerUseObservationAssociation.ReadResult<Value>)
+        -> ComputerUseObservationAssociation.Result? {
+        guard case let .success(_, match) = result else { return nil }
+        return match
     }
 
     private static func check(_ name: String, _ condition: @autoclosure () -> Bool) {
