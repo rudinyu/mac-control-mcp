@@ -42,7 +42,7 @@ _ELEMENT_FIELDS = frozenset({
     "more_children", "unanswered",
 })
 _FIND_FIELDS = frozenset({
-    "app", "snapshot", "matches", "complete", "stopped_by", "message", "visual_recovery",
+    "app", "app_version", "snapshot", "matches", "complete", "stopped_by", "message", "visual_recovery",
 })
 _REQUIRED_FIND_FIELDS = frozenset({"app", "snapshot", "matches", "complete", "stopped_by"})
 _ACTION_FIELDS = frozenset({
@@ -87,6 +87,7 @@ class _Request:
     role: str
     label: str
     value: str
+    expected_app_version: str | None
     wait_timeout_seconds: float
     request_timeout_seconds: float
     cancelled: Callable[[], bool] | None
@@ -149,6 +150,17 @@ def _utf16_units(value: str) -> int:
     return len(value.encode("utf-16-le", errors="strict")) // 2
 
 
+def _valid_app_version(value: Any) -> bool:
+    if type(value) is not str or not value or len(value) > 128 or value != value.strip():
+        return False
+    try:
+        if len(value.encode("utf-8", errors="strict")) > 128:
+            return False
+    except UnicodeEncodeError:
+        return False
+    return not any(ord(character) < 0x20 or 0x7F <= ord(character) <= 0x9F for character in value)
+
+
 def _request(
     transport: Any,
     *,
@@ -156,6 +168,7 @@ def _request(
     role: Any,
     label: Any,
     value: Any,
+    expected_app_version: Any,
     wait_timeout_seconds: Any,
     request_timeout_seconds: Any,
     cancelled: Any,
@@ -176,6 +189,8 @@ def _request(
         raise NativeSearchWorkflowInputError("value must be valid Unicode text") from None
     if not isinstance(role, str) or re.fullmatch(r"AX[A-Za-z][A-Za-z0-9]*", role, re.ASCII) is None:
         raise NativeSearchWorkflowInputError("role must be an exact AX role name")
+    if expected_app_version is not None and not _valid_app_version(expected_app_version):
+        raise NativeSearchWorkflowInputError("expected_app_version must be bounded exact version text")
     for name, raw, minimum, maximum in (
         ("wait_timeout_seconds", wait_timeout_seconds, _MIN_WAIT_TIMEOUT_SECONDS, _MAX_WAIT_TIMEOUT_SECONDS),
         ("request_timeout_seconds", request_timeout_seconds, 0.1, _MAX_CALL_TIMEOUT_SECONDS),
@@ -199,6 +214,7 @@ def _request(
         role=role,
         label=label,
         value=value,
+        expected_app_version=expected_app_version,
         wait_timeout_seconds=wait_timeout_seconds,
         request_timeout_seconds=request_timeout_seconds,
         cancelled=cancelled,
@@ -323,8 +339,9 @@ def _find_result(reply: _Reply, request: _Request, *, readback: bool = False) ->
         return _FindResult("failed")
     data = reply.data
     if (set(data) - _FIND_FIELDS or not _REQUIRED_FIND_FIELDS.issubset(data) or
-            type(data.get("app")) is not str or data.get("app") != request.app or
-            type(data.get("complete")) is not bool or type(data.get("matches")) is not list):
+            type(data.get("app")) is not str or data.get("app") != request.app):
+        return _FindResult("invalid")
+    if type(data.get("complete")) is not bool or type(data.get("matches")) is not list:
         return _FindResult("invalid")
     if "message" in data and type(data["message"]) is not str:
         return _FindResult("invalid")
@@ -371,6 +388,11 @@ def _find_result(reply: _Reply, request: _Request, *, readback: bool = False) ->
             return _FindResult("invalid")
         if raw_element.get("title") == request.label or raw_element.get("description") == request.label:
             exact.append(raw_element)
+    app_version = data.get("app_version")
+    if "app_version" in data and app_version is not None and not _valid_app_version(app_version):
+        return _FindResult("invalid")
+    if request.expected_app_version is not None and app_version != request.expected_app_version:
+        return _FindResult("version_mismatch")
     if not exact:
         return _FindResult("zero")
     if len(exact) != 1:
@@ -524,6 +546,7 @@ def run_native_search_field_workflow(
     role: str,
     label: str,
     value: str,
+    expected_app_version: str | None = None,
     wait_timeout_seconds: float = 5.0,
     request_timeout_seconds: float = 10.0,
     cancelled: Callable[[], bool] | None = None,
@@ -537,6 +560,7 @@ def run_native_search_field_workflow(
 
     request = _request(
         transport, app=app, role=role, label=label, value=value,
+        expected_app_version=expected_app_version,
         wait_timeout_seconds=wait_timeout_seconds,
         request_timeout_seconds=request_timeout_seconds, cancelled=cancelled,
     )
@@ -546,6 +570,8 @@ def run_native_search_field_workflow(
     located = _find_result(_find_call(transport, request), request)
     if _is_cancelled(request):
         return NativeSearchFieldResult(status="cancelled")
+    if located.kind == "version_mismatch":
+        return _fallback_result()
     if located.kind == "zero":
         return _fallback_result()
     if located.kind == "unsupported":
@@ -684,6 +710,7 @@ async def run_native_search_field_workflow_async(
     role: str,
     label: str,
     value: str,
+    expected_app_version: str | None = None,
     wait_timeout_seconds: float = 5.0,
     request_timeout_seconds: float = 10.0,
     cancelled: Callable[[], bool] | None = None,
@@ -692,6 +719,7 @@ async def run_native_search_field_workflow_async(
 
     request = _request(
         transport, app=app, role=role, label=label, value=value,
+        expected_app_version=expected_app_version,
         wait_timeout_seconds=wait_timeout_seconds,
         request_timeout_seconds=request_timeout_seconds, cancelled=cancelled,
     )
@@ -704,6 +732,8 @@ async def run_native_search_field_workflow_async(
     located = _find_result(first_reply, request)
     if _is_cancelled(request):
         return NativeSearchFieldResult(status="cancelled")
+    if located.kind == "version_mismatch":
+        return _fallback_result()
     if located.kind == "zero":
         return _fallback_result()
     if located.kind == "unsupported":

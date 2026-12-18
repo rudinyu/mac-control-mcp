@@ -37,6 +37,8 @@ JPEG = base64.b64encode(
     b"\xff\xd8\xff\xc0\x00\x11\x08\x00\x30\x00\x40"
     b"\x03\x01\x11\x00\x02\x11\x00\x03\x11\x00\xff\xd9"
 ).decode("ascii")
+RECIPE_VERSIONS = {LINE_APP: "26.6.0", WECHAT_APP: "4.2.1"}
+_MATCHING_VERSION = object()
 
 
 def _reply(data: dict[str, Any]) -> dict[str, Any]:
@@ -46,8 +48,17 @@ def _reply(data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _find(app: str, role: str, label: str, snapshot: str, value: str) -> dict[str, Any]:
-    return _reply({
+def _find(
+    app: str,
+    role: str,
+    label: str,
+    snapshot: str,
+    value: str,
+    *,
+    app_version: Any = _MATCHING_VERSION,
+    include_app_version: bool = True,
+) -> dict[str, Any]:
+    data: dict[str, Any] = {
         "app": app,
         "snapshot": snapshot,
         "matches": [{
@@ -60,7 +71,10 @@ def _find(app: str, role: str, label: str, snapshot: str, value: str) -> dict[st
         }],
         "complete": True,
         "stopped_by": None,
-    })
+    }
+    if include_app_version:
+        data["app_version"] = RECIPE_VERSIONS[app] if app_version is _MATCHING_VERSION else app_version
+    return _reply(data)
 
 
 def _responses(app: str, role: str, label: str, query: str) -> list[dict[str, Any]]:
@@ -98,6 +112,7 @@ def _responses(app: str, role: str, label: str, query: str) -> list[dict[str, An
 def _empty_find(app: str) -> dict[str, Any]:
     return _reply({
         "app": app,
+        "app_version": RECIPE_VERSIONS[app],
         "snapshot": None,
         "matches": [],
         "complete": True,
@@ -169,12 +184,33 @@ def _non_handoff_cases(app: str, role: str, label: str) -> list[tuple[str, list[
     incomplete["structuredContent"]["complete"] = False
     incomplete["structuredContent"]["stopped_by"] = "match_limit"
     incomplete["content"][0]["text"] = json.dumps(incomplete["structuredContent"], separators=(",", ":"))
+    incomplete_unknown_version = _find(
+        app, role, label, "before001", "previous value", app_version=None,
+    )
+    incomplete_unknown_version["structuredContent"]["complete"] = False
+    incomplete_unknown_version["structuredContent"]["stopped_by"] = "match_limit"
+    incomplete_unknown_version["content"][0]["text"] = json.dumps(
+        incomplete_unknown_version["structuredContent"], separators=(",", ":"),
+    )
+    malformed_mismatched_version = _find(
+        app, role, label, "before001", "previous value", app_version="99.0",
+    )
+    malformed_mismatched_version["structuredContent"]["matches"][0]["role"] = "AXOther"
+    malformed_mismatched_version["content"][0]["text"] = json.dumps(
+        malformed_mismatched_version["structuredContent"], separators=(",", ":"),
+    )
+    malformed_app_version = _find(
+        app, role, label, "before001", "previous value", app_version={"bad": "version"},
+    )
     outcome_unknown = _action_error("OUTCOME_UNKNOWN", "unknown", "Result must be observed.")
     permission_denied = _action_error("PERMISSION_DENIED", False, "AX permission denied.")
     stale_ref = _action_error("STALE_REF", False, "The AX reference is stale.")
     return [
         ("ambiguous", [ambiguous]),
         ("incomplete", [incomplete]),
+        ("incomplete_unknown_version", [incomplete_unknown_version]),
+        ("malformed_mismatched_version", [malformed_mismatched_version]),
+        ("malformed_app_version", [malformed_app_version]),
         ("permission_denied", [unique, permission_denied]),
         ("stale_ref", [_find(app, role, label, "before001", "previous value"), stale_ref]),
         ("initial_timeout", [TimeoutError("SYNTHETIC_FIND_TIMEOUT_SENTINEL")]),
@@ -370,6 +406,32 @@ class NativeSearchRecipeTests(unittest.TestCase):
         self.assertEqual(result.status, READY_FOR_REVIEW)
         self.assertFalse(result.action_attempted)
 
+    def test_sync_version_mismatch_or_unknown_hands_off_once_without_mutation(self) -> None:
+        recipe = NATIVE_SEARCH_RECIPE_REGISTRY["line"]
+        cases = (
+            ("mismatch", _find(LINE_APP, recipe.role, recipe.label, "before001", "old", app_version="99.0")),
+            ("unknown", _find(LINE_APP, recipe.role, recipe.label, "before001", "old", app_version=None)),
+            ("missing", _find(
+                LINE_APP, recipe.role, recipe.label, "before001", "old", include_app_version=False,
+            )),
+        )
+        for name, locate in cases:
+            with self.subTest(case=name):
+                transport = FakeTransport([locate, _screenshot_reply(LINE_APP)])
+
+                result = run_native_search_recipe_with_visual_handoff(
+                    transport, "line", app=LINE_APP, value=QUERY,
+                )
+
+                self.assertEqual([call[0] for call in transport.calls], [FIND_TOOL, COMPUTER_USE_TOOL])
+                self.assertEqual(transport.calls[1][1], {
+                    "app": LINE_APP, "action": "screenshot", "background": True,
+                })
+                self.assertEqual(result.status, READY_FOR_REVIEW)
+                self.assertEqual(result.workflow_status, "visual_handoff")
+                self.assertFalse(result.action_attempted)
+                self.assertEqual(result.screenshot_id, "fresh-recipe-screen-001")
+
     def test_sync_visual_recipe_never_captures_for_non_handoff_results(self) -> None:
         recipe = NATIVE_SEARCH_RECIPE_REGISTRY["line"]
         for case, responses in _non_handoff_cases(LINE_APP, recipe.role, recipe.label):
@@ -382,7 +444,11 @@ class NativeSearchRecipeTests(unittest.TestCase):
                 )
 
                 self.assertEqual(result.status, "workflow_not_handed_off")
+                if case in {"incomplete_unknown_version", "malformed_mismatched_version", "malformed_app_version"}:
+                    self.assertFalse(result.action_attempted)
                 self.assertNotIn(COMPUTER_USE_TOOL, [name for name, _, _ in transport.calls])
+                if case == "malformed_app_version":
+                    self.assertEqual([name for name, _, _ in transport.calls], [FIND_TOOL])
                 self.assertEqual(transport.responses, [])
 
     def test_async_visual_recipe_uses_exact_wechat_locator_and_zero_match_handoff(self) -> None:
@@ -427,8 +493,41 @@ class NativeSearchRecipeTests(unittest.TestCase):
                     )
 
                     self.assertEqual(result.status, "workflow_not_handed_off")
+                    if case in {"incomplete_unknown_version", "malformed_mismatched_version", "malformed_app_version"}:
+                        self.assertFalse(result.action_attempted)
                     self.assertNotIn(COMPUTER_USE_TOOL, [name for name, _, _ in transport.calls])
+                    if case == "malformed_app_version":
+                        self.assertEqual([name for name, _, _ in transport.calls], [FIND_TOOL])
                     self.assertEqual(transport.responses, [])
+
+        asyncio.run(exercise())
+
+    def test_async_version_mismatch_or_unknown_hands_off_once_without_mutation(self) -> None:
+        async def exercise() -> None:
+            recipe = NATIVE_SEARCH_RECIPE_REGISTRY["wechat"]
+            cases = (
+                ("mismatch", _find(WECHAT_APP, recipe.role, recipe.label, "before001", "old", app_version="9.0")),
+                ("unknown", _find(WECHAT_APP, recipe.role, recipe.label, "before001", "old", app_version=None)),
+                ("missing", _find(
+                    WECHAT_APP, recipe.role, recipe.label, "before001", "old", include_app_version=False,
+                )),
+            )
+            for name, locate in cases:
+                with self.subTest(case=name):
+                    transport = FakeAsyncTransport([locate, _screenshot_reply(WECHAT_APP)])
+
+                    result = await run_native_search_recipe_with_visual_handoff_async(
+                        transport, "wechat", app=WECHAT_APP, value=QUERY,
+                    )
+
+                    self.assertEqual([call[0] for call in transport.calls], [FIND_TOOL, COMPUTER_USE_TOOL])
+                    self.assertEqual(transport.calls[1][1], {
+                        "app": WECHAT_APP, "action": "screenshot", "background": True,
+                    })
+                    self.assertEqual(result.status, READY_FOR_REVIEW)
+                    self.assertEqual(result.workflow_status, "visual_handoff")
+                    self.assertFalse(result.action_attempted)
+                    self.assertEqual(result.screenshot_id, "fresh-recipe-screen-001")
 
         asyncio.run(exercise())
 

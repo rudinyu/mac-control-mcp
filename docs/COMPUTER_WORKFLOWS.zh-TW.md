@@ -63,7 +63,7 @@ result = await runner.run("synthetic_form", timeout_ms=30000)
 
 ## 原生 App 搜尋欄：AX first slice
 
-這個小型 helper 由呼叫端提供已連線 MCP session 的同一個 `tools/call` transport；它不建立 session、不啟動 App，也不建立 provider／model loop。同步入口只做一次完整唯一定位、一次背景 `set_value`、有界等待，再用新的 `mac_find` ref 獨立讀回：
+這個小型 helper 由呼叫端提供已連線 MCP session 的同一個 `tools/call` transport；它不建立 session、不啟動 App，也不建立 provider／model loop。`mac_find` 會附上 nullable `app_version`：只在所選 `NSRunningApplication` 自己的 Bundle metadata bundle identifier 與 running process 的 identifier 完全相同，且 `CFBundleShortVersionString` 通過長度與字元界線時回傳；無法確認時為 `null`，不回傳 bundle 路徑或 app data。同步入口只做一次完整唯一定位、一次背景 `set_value`、有界等待，再用新的 `mac_find` ref 獨立讀回：
 
 ```python
 from clients.maccontrol_native_app_workflow import run_native_search_field_workflow
@@ -94,13 +94,13 @@ result = await run_native_search_field_workflow_async(
 )
 ```
 
-定位要求 `mac_find.complete == true`、app 回報名稱完全相符、唯一 ref 屬於該次 snapshot，且 role 與 `title`／`description` 標籤完全相符；欄位值必須可讀，以免把安全欄位當作一般搜尋框。截斷、歧義、格式或身份不符都在 mutation 前停止。完整搜尋沒有 exact match，或一般非安全欄位確認未提供 `set_value`，以及 action error 明確指出結構性 unsupported 且 `delivered:false` 時，才回固定 `computer_use_visual` handoff。權限、密碼欄位、前景不符、timeout 或未知原因不會取得 handoff。helper 不會自行截圖或送視覺輸入；呼叫端必須另取同 App 的新背景截圖並檢視，目標不明確可見就停止。handoff 之後任何視覺動作都需要呼叫端另行授權及新 screenshot ID。
+定位要求 `mac_find.complete == true`、app 回報名稱完全相符、唯一 ref 屬於該次 snapshot，且 role 與 `title`／`description` 標籤完全相符；欄位值必須可讀，以免把安全欄位當作一般搜尋框。呼叫端可提供 `expected_app_version`；設定後，只有完整且結構有效的第一次 `mac_find.app_version` 完全相同才會進行 AX mutation；完整回覆缺漏版本、為 `null` 或不符時，會在零 mutation 下回固定 `visual_handoff`。省略版本的通用呼叫者仍接受舊版 server 未提供 `app_version` 的回覆。截斷、歧義、格式或身份不符都在 mutation 前停止，也不會當作版本交接。完整搜尋沒有 exact match，或一般非安全欄位確認未提供 `set_value`，以及 action error 明確指出結構性 unsupported 且 `delivered:false` 時，也會回固定 `computer_use_visual` handoff。權限、密碼欄位、前景不符、timeout 或未知原因不會取得 handoff。helper 不會自行截圖或送視覺輸入；呼叫端必須另取同 App 的新背景截圖並檢視，目標不明確可見就停止。handoff 之後任何視覺動作都需要呼叫端另行授權及新 screenshot ID。
 
 `mac_ax_action` 必須使用該次 `mac_find` 的新 ref 及 `background:true`，最多呼叫一次；`mac_wait` 以新值等待，且要求唯一欄位的標籤與讀值都符合，之後仍須再做一次完整 `mac_find` 獨立讀回。前景變化、取消、逾時、permission/error 或未知 action outcome 不會降級成視覺重試；未知 outcome 只做一次 fresh read，不重送。輸出只含固定狀態與布林值，不含 app label、query 或讀回文字。既有 fake transport 單元測試涵蓋 sync／async 順序、身份和格式、歧義／截斷、handoff、unknown outcome、timeout／cancel 及隱私（21 項通過）。新增的 `tests/test_maccontrol_native_app_workflow_integration.py` 另以 production `MacControlMCPSession` 與 `AsyncMacControlMCPSession`，各自連接專用 synthetic child fixture `tests/fixtures/fake_native_ax_workflow_mcp_server.py`，驗證成功與 unknown outcome 的精確工具順序和 arguments（4 項通過）；fixture 只在記憶體核對請求，不寫入 marker，四個子程序都由 session 關閉並回收。這只驗證本機 stdio client 與 workflow helper 的接合，沒有呼叫 production MacControl handler、真實 MCP server、GUI、TCC、真實 App 或第三方對話；real-device acceptance 仍為 NOT RUN。
 
 ### LINE 與 WeChat 固定搜尋配方
 
-`clients/maccontrol_native_search_recipes.py` 提供 `run_native_search_recipe(...)` 與 async 版本，使用呼叫端既有的 MCP session transport。配方固定使用相容性紀錄中的 exact locator：LINE 26.6.0 的 `LINE`／`AXTextField`／繁體中文標籤「搜尋聊天和訊息」，以及 WeChat 4.2.1 的 `WeChat`／`AXTextArea`／英文標籤 `Search`。版本、app 顯示名稱和標籤文字是先前觀察記錄；helper 不偵測安裝版本或 App 語系。執行時要求 app 名稱精確符合配方，並沿用上方 helper 的完整唯一定位、單次背景 `set_value`、有界等待和新 ref 獨立讀回；欄位不唯一或 locator 不符時在輸入前停止。它不按 Enter、不選搜尋結果、不觸碰聊天輸入框，也不送出訊息。
+`clients/maccontrol_native_search_recipes.py` 提供 `run_native_search_recipe(...)` 與 async 版本，使用呼叫端既有的 MCP session transport。配方固定使用相容性紀錄中的 exact locator：LINE 26.6.0 的 `LINE`／`AXTextField`／繁體中文標籤「搜尋聊天和訊息」，以及 WeChat 4.2.1 的 `WeChat`／`AXTextArea`／英文標籤 `Search`。配方會把記錄版本作為 `expected_app_version`；只有完整且結構有效的 runtime `mac_find.app_version` 完全相符才會進行背景 `set_value`。完整回覆中版本欄位缺漏、為 `null` 或不同時，使用既有 `visual_handoff`，不派送 AX mutation；截斷或格式錯誤的 AX 結果會直接停止，不交接。版本、app 顯示名稱和標籤文字是先前觀察記錄，配方不推測 App 語系。執行時也要求 app 名稱精確符合配方，並沿用上方 helper 的完整唯一定位、有界等待和新 ref 獨立讀回。它不按 Enter、不選搜尋結果、不觸碰聊天輸入框，也不送出訊息。
 
 ```python
 from clients.maccontrol_native_search_recipes import run_native_search_recipe
@@ -114,7 +114,7 @@ result = run_native_search_recipe(
 summary = result.as_dict()      # fixed status and boolean evidence only
 ```
 
-若搜尋配方遇到允許視覺交接的結構性結果，可改用 `run_native_search_recipe_with_visual_handoff(...)` 或 async 版本。只有完整零筆結果、可讀的一般欄位沒有支援 setter，或精確的結構性 `ACTION_UNSUPPORTED` 才會取得同 App 的一張背景截圖；歧義、搜尋不完整、權限、stale ref、timeout 或未知結果都不會截圖。
+若搜尋配方遇到允許視覺交接的結果，可改用 `run_native_search_recipe_with_visual_handoff(...)` 或 async 版本。完整零筆結果、可讀的一般欄位沒有支援 setter、精確的結構性 `ACTION_UNSUPPORTED`，或完整有效的 AX 結果版本缺漏／不符，都只會取得同 App 的一張背景截圖；版本交接發生於 AX mutation 前。歧義、搜尋不完整、權限、stale ref、timeout 或 action 未知結果都不會截圖。
 
 ```python
 from clients.maccontrol_native_search_recipes import (
@@ -152,7 +152,7 @@ if result.status == "ready_for_review":
 
 `ready_for_review` 只提供待檢視的原始 image block 與該圖的 `screenshot_id`；入口不會自動點擊、打字或按鍵。必須先檢視截圖；任何後續視覺動作都要另行授權，並使用該張截圖的 ID。
 
-配方與一般 native workflow 都使用合成 transport 測試，尚未在 LINE／WeChat 實機執行；真實 App 驗收仍排在最後。
+配方單元測試與本機 stdio 整合測試涵蓋 sync／async 的 exact version 正常 AX 路徑，以及 mismatch／unknown 零 mutation、恰一張同 App 背景截圖；舊 server 回覆未附版本時，未設定預期版本的一般 workflow 仍相容。測試使用合成 MCP child，沒有啟動 LINE／WeChat 或操作第三方對話；真實 App 驗收仍排在最後。
 
 若希望在結構性 handoff 時一併取得一張待檢視截圖，可使用組合入口。它與 AX workflow 共用 caller 傳入的 transport；只有精確的 `visual_handoff` 結果會接著呼叫一次同 App 的 `mac_computer_use` screenshot，並要求 `background:true`。同步與 async 分別使用 `run_native_search_field_workflow_with_visual_handoff` 和 `_async`：
 

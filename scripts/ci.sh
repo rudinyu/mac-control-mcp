@@ -399,6 +399,7 @@ python3 -B "$project_dir/tests/test_maccontrol_operation_timeline.py"
 # Native AX search-field workflow uses only the caller-injected fake transport.
 python3 -B "$project_dir/tests/test_maccontrol_native_app_workflow.py"
 python3 -B "$project_dir/tests/test_maccontrol_native_search_recipes.py"
+python3 -B "$project_dir/tests/test_maccontrol_native_search_recipes_integration.py"
 # Production sync/async stdio clients use only the dedicated synthetic child fixture.
 python3 -B "$project_dir/tests/test_maccontrol_native_app_workflow_integration.py"
 # Native AX visual handoff is offline; stdio integration uses only a dedicated synthetic screenshot fixture.

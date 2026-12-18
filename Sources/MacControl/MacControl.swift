@@ -1552,7 +1552,9 @@ private final class MacControlServer: MCPServer {
                     "additionalProperties": false
                 ],
                 "outputSchema": output([
-                    "app": string, "snapshot": snapshot, "matches": elements,
+                    "app": string,
+                    "app_version": ["type": ["string", "null"], "description": "The running app's CFBundleShortVersionString when its own bundle metadata matches its bundle identifier; null when unavailable or unverified."],
+                    "snapshot": snapshot, "matches": elements,
                     "complete": ["type": "boolean", "description": "false when the search was cut short, so a missing match is not certain."],
                     "stopped_by": ["type": ["string", "null"], "description": "element_limit, time_limit, match_limit, app_not_answering, or read_error when the search stopped early. null with complete false means it went no deeper than 40 levels."],
                     "visual_recovery": ["type": "array", "items": string, "description": "Fresh background screenshot, inspect, optional visual mouse click, recapture and inspect, then visual keyboard with the new screenshot_id; present for an empty result or when AX search failed or the app did not answer."]
@@ -14322,7 +14324,9 @@ private final class MacControlServer: MCPServer {
         try requireManagedAXPolicyOwnerSnapshot(policyTarget, pid: scope.pid)
         let result = search(scope, query, limit: Int(limit), deadline: Date().addingTimeInterval(5))
         let matches = try describeMatches(result.found, pid: scope.pid, policyTarget: policyTarget)
-        var output: [String: Any] = ["app": scope.app?.localizedName ?? "Unknown", "snapshot": refs.snapshot(of: scope.pid) ?? NSNull(),
+        var output: [String: Any] = ["app": scope.app?.localizedName ?? "Unknown",
+                                     "app_version": runtimeAppVersion(scope.app).map { $0 as Any } ?? NSNull(),
+                                     "snapshot": refs.snapshot(of: scope.pid) ?? NSNull(),
                                      "matches": matches, "complete": result.complete, "stopped_by": result.stoppedBy ?? NSNull()]
         if result.stoppedBy == "app_not_answering" {
             output["message"] = "\(scope.app?.localizedName ?? "The app") stopped answering Accessibility requests, so the search ended early. It may be busy; do not treat a missing match as absent."
@@ -14337,6 +14341,27 @@ private final class MacControlServer: MCPServer {
             output["visual_recovery"] = visualRecoverySteps(scope.app?.localizedName ?? "Unknown")
         }
         return output
+    }
+
+    private func runtimeAppVersion(_ application: NSRunningApplication?) -> String? {
+        guard let application,
+              let runningBundleIdentifier = application.bundleIdentifier,
+              !runningBundleIdentifier.isEmpty,
+              let bundleURL = application.bundleURL,
+              let bundle = Bundle(url: bundleURL),
+              bundle.bundleIdentifier == runningBundleIdentifier,
+              let version = bundle.infoDictionary?["CFBundleShortVersionString"] as? String else {
+            return nil
+        }
+
+        let versionBytes = version.utf8
+        guard !version.isEmpty,
+              versionBytes.prefix(129).count <= 128,
+              version == version.trimmingCharacters(in: .whitespacesAndNewlines),
+              !version.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+            return nil
+        }
+        return version
     }
 
     private func cgValue<T>(_ element: AXUIElement, _ name: String, _ type: AXValueType, _ empty: T) -> T? {

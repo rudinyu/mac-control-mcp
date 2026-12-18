@@ -1,13 +1,12 @@
-"""Fixed native AX search recipes for observed LINE and WeChat builds.
+"""Version-aware native AX search recipes for observed LINE and WeChat builds.
 
 The LINE locator was observed in version 26.6.0 and the WeChat locator in
-version 4.2.1. These recorded versions describe the observations only: this
-module does not detect the installed application version or locale. At runtime
-the underlying workflow requires an exact role and label match, which is a
-locator safety check rather than version verification. Each recipe also pins
-its observed display name (``LINE`` or ``WeChat``), which must match the exact
-app name returned by ``mac_find``. The module does not localize or infer app
-names, and it does not detect the installed app version.
+version 4.2.1. Each recipe requires an exact runtime ``mac_find`` app-version
+match before its underlying workflow can mutate the AX field. Missing or
+mismatched version metadata takes the existing visual handoff without input.
+Each recipe also pins its observed display name (``LINE`` or ``WeChat``), which
+must match the exact app name returned by ``mac_find``; names are not localized
+or inferred.
 
 Execution reuses the bounded native search workflow: one background
 ``set_value``, a bounded wait, and a fresh readback. It does not press Enter,
@@ -37,7 +36,7 @@ from clients.maccontrol_native_app_workflow import (
 
 @dataclass(frozen=True)
 class NativeSearchRecipe:
-    """An exact AX locator recorded from one observed application version."""
+    """An exact AX locator and version recorded from one observed app build."""
 
     name: str
     observed_app_display_name: str
@@ -90,8 +89,8 @@ def run_native_search_recipe(
     """Run a fixed recipe against the caller's existing synchronous session.
 
     ``app`` must exactly match this recipe's observed display name and the
-    caller's exact ``mac_find`` app name. This name is neither localized nor
-    detected at runtime. The shared workflow validates query text and timeouts.
+    caller's exact ``mac_find`` app name. The workflow also requires the exact
+    recorded runtime version before issuing an AX mutation.
     """
 
     recipe = _recipe(recipe_name, app)
@@ -101,6 +100,7 @@ def run_native_search_recipe(
         role=recipe.role,
         label=recipe.label,
         value=value,
+        expected_app_version=recipe.observed_app_version,
         wait_timeout_seconds=wait_timeout_seconds,
         request_timeout_seconds=request_timeout_seconds,
         cancelled=cancelled,
@@ -126,6 +126,7 @@ async def run_native_search_recipe_async(
         role=recipe.role,
         label=recipe.label,
         value=value,
+        expected_app_version=recipe.observed_app_version,
         wait_timeout_seconds=wait_timeout_seconds,
         request_timeout_seconds=request_timeout_seconds,
         cancelled=cancelled,
@@ -155,6 +156,7 @@ def run_native_search_recipe_with_visual_handoff(
         role=recipe.role,
         label=recipe.label,
         value=value,
+        expected_app_version=recipe.observed_app_version,
         wait_timeout_seconds=wait_timeout_seconds,
         request_timeout_seconds=request_timeout_seconds,
         cancelled=cancelled,
@@ -180,6 +182,7 @@ async def run_native_search_recipe_with_visual_handoff_async(
         role=recipe.role,
         label=recipe.label,
         value=value,
+        expected_app_version=recipe.observed_app_version,
         wait_timeout_seconds=wait_timeout_seconds,
         request_timeout_seconds=request_timeout_seconds,
         cancelled=cancelled,
