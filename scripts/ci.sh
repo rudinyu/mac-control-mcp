@@ -376,6 +376,8 @@ MACCONTROL_RUN_CHROMIUM_OCCLUSION_GUI= python3 -B "$project_dir/tests/test_chrom
 MACCONTROL_RUN_DELAYED_ENTER_GUI= python3 -B "$project_dir/tests/test_delayed_enter_observation.py"
 # The crash-recovery contract tests are offline; the GUI crash scenario remains opt-in.
 MACCONTROL_RUN_OCCLUSION_CRASH_RECOVERY= python3 -B "$project_dir/tests/test_occlusion_crash_recovery.py"
+# Window occlusion contracts are offline; explicitly clear both live GUI inputs.
+MACCONTROL_RUN_OCCLUSION_GUI= MAC_CONTROL_SERVER= python3 -B "$project_dir/tests/test_window_occlusion_keep_alive.py"
 # Region-wait contract tests are offline; explicitly clear both opt-in GUI flags.
 MACCONTROL_RUN_REGION_WAIT_GUI= MACCONTROL_REGION_WAIT_USER_IDLE= python3 -B "$project_dir/tests/test_region_wait_gui.py"
 python3 -B "$project_dir/tests/test_background_input_fixture.py" --focus-visual-contract
@@ -401,6 +403,7 @@ MACCONTROL_RUN_AX_TEXT_SELECTION_GUI= MACCONTROL_AX_TEXT_SELECTION_USER_IDLE= \
 # Browser workflow and local operation timeline tests are offline.
 python3 -B "$project_dir/tests/test_maccontrol_browser_workflow.py"
 python3 -B "$project_dir/tests/test_maccontrol_browser_workflow_io.py"
+python3 -B "$project_dir/tests/test_maccontrol_browser_snapshot_diff.py"
 python3 -B "$project_dir/tests/test_maccontrol_operation_timeline.py"
 # Native AX search-field workflow uses only the caller-injected fake transport.
 python3 -B "$project_dir/tests/test_maccontrol_native_app_workflow.py"
