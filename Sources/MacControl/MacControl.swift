@@ -1223,8 +1223,10 @@ private final class MacControlServer: MCPServer {
             ],
             [
                 "name": "mac_diagnostics",
-                "description": "Return a privacy-bounded local capability report. This read-only check does not request TCC permissions, capture the screen, construct a virtual display, or contact browser extensions. Browser connection stays unknown; the report may include this process's in-memory Chrome or Firefox handshake registration and Safari poller-count registration as unverified evidence. The installed Helper version is included only when this process's main bundle identifier and exact path match the standalone installed Helper; no other app's Application Support contents are read. Agent-display App/helper paths are included but not runtime-verified; virtual-display diagnostics probe runtime class presence only and do not establish that a display can be created or safely restored.",
-                "inputSchema": ["type": "object", "properties": [:], "additionalProperties": false],
+                "description": "Return a privacy-bounded capability report. Default: no TCC requests, screen capture, virtual-display construction, or browser contact. Only probe_browser_extensions set to exact boolean true sends a fixed no-data ping to connected Chrome and Firefox Native Messaging peers; no tabs, permissions, URLs, titles, or page content are read. Safari is not probed. Chrome/Firefox handshake and Safari poller-count registrations are anonymous in-memory presence only, not liveness evidence. Installed Helper version is reported only when this process's bundle ID and exact path match the standalone installed Helper; no other app's Application Support is read. Agent-display paths are unverified; virtual-display class presence does not prove a display can be created or restored.",
+                "inputSchema": ["type": "object", "properties": [
+                    "probe_browser_extensions": ["type": "boolean", "description": "Default false. Only the exact boolean true sends a fixed no-data ping to already connected Chrome and Firefox Native Messaging peers. Safari is never probed."]
+                ], "additionalProperties": false],
                 "outputSchema": strictObject([
                     "schema_version": integer,
                     "runtime": strictObject(["version": string], required: ["version"]),
@@ -1243,15 +1245,15 @@ private final class MacControlServer: MCPServer {
                     "browser_bridges": strictObject([
                         "chrome": strictObject([
                             "server_component_status": ["type": "string", "enum": ["included"], "description": "Only the MCP server-side bridge code is included; this does not show whether a browser extension is installed."],
-                            "extension_connection_status": ["type": "string", "enum": ["unknown"]],
+                            "extension_connection_status": ["type": "string", "enum": ["unknown", "responding"], "description": "responding means the already connected Chrome extension returned the fixed diagnostics ping acknowledgement. Timeout, malformed reply, or no connected peer remains unknown."],
                             "in_memory_registration_evidence": ["type": "string", "enum": ["unknown", "no_peer_registered", "peer_registered_unverified"], "description": "Anonymous snapshot of this process's owner registry only. A registered peer can be stale; no peer is not a live reachability test. Unknown when this process is a proxy, the snapshot lock is busy, or bridge setup failed."],
-                            "error_code": ["type": "string", "enum": ["extension_connection_not_probed"]]
+                            "error_code": ["type": "string", "enum": ["extension_connection_not_probed", "none", "no_connected_peer", "probe_timed_out", "probe_pending", "bridge_busy", "invalid_probe_response", "probe_unavailable"]]
                         ], required: ["server_component_status", "extension_connection_status", "in_memory_registration_evidence", "error_code"]),
                         "firefox": strictObject([
                             "server_component_status": ["type": "string", "enum": ["included"], "description": "Only the MCP server-side bridge code is included; this does not show whether a browser extension is installed."],
-                            "extension_connection_status": ["type": "string", "enum": ["unknown"]],
+                            "extension_connection_status": ["type": "string", "enum": ["unknown", "responding"], "description": "responding means the already connected Firefox extension returned the fixed diagnostics ping acknowledgement. Timeout, malformed reply, or no connected peer remains unknown."],
                             "in_memory_registration_evidence": ["type": "string", "enum": ["unknown", "no_peer_registered", "peer_registered_unverified"], "description": "Anonymous snapshot of this process's owner registry only. A registered peer can be stale; no peer is not a live reachability test. Unknown when this process is a proxy, the snapshot lock is busy, or bridge setup failed."],
-                            "error_code": ["type": "string", "enum": ["extension_connection_not_probed"]]
+                            "error_code": ["type": "string", "enum": ["extension_connection_not_probed", "none", "no_connected_peer", "probe_timed_out", "probe_pending", "bridge_busy", "invalid_probe_response", "probe_unavailable"]]
                         ], required: ["server_component_status", "extension_connection_status", "in_memory_registration_evidence", "error_code"]),
                         "safari": strictObject([
                             "server_component_status": ["type": "string", "enum": ["included"], "description": "Only the MCP server-side bridge code is included; this does not show whether a browser extension is installed."],
@@ -2405,10 +2407,14 @@ private final class MacControlServer: MCPServer {
         case "mac_launch_app": return toolResult(try launchApp(args))
         case "mac_status": return toolResult(status())
         case "mac_diagnostics":
+            let browserLivenessEvidence = try BrowserDiagnosticsProbeGate.collect(
+                probeOptInValue: args["probe_browser_extensions"],
+                probe: { try browserControl.diagnosticLivenessEvidence(enabled: true, cancellation: cancellation) })
             return toolResult(CapabilityDiagnostics.currentReport(
                 runtimeVersion: productVersion,
                 skyLightCaptureLoadable: SkyLightWindowCapture.isAvailable,
-                browserBridgeEvidence: browserControl.diagnosticRegistrationEvidence))
+                browserBridgeEvidence: browserControl.diagnosticRegistrationEvidence,
+                browserLivenessEvidence: browserLivenessEvidence))
         case "mac_curtain_status": return toolResult(curtainStatus())
         case "mac_curtain_enable": return toolResult(try enableCurtain())
         case "mac_browser_tabs", "mac_browser_snapshot", "mac_browser_action", "mac_browser_navigate", "mac_browser_download", "mac_browser_download_status":

@@ -76,9 +76,306 @@ private func checkOverrideRejectedForConnectAndBind(_ description: String) {
     }
 }
 
+private func makeStreamPair() -> [Int32]? {
+    var descriptors: [Int32] = [0, 0]
+    let opened = descriptors.withUnsafeMutableBufferPointer {
+        socketpair(AF_UNIX, SOCK_STREAM, 0, $0.baseAddress!)
+    }
+    return opened == 0 ? descriptors : nil
+}
+
+private func writeFixtureBytes(_ data: Data, to descriptor: Int32) throws {
+    try data.withUnsafeBytes { raw in
+        guard let base = raw.baseAddress else { return }
+        var written = 0
+        while written < raw.count {
+            let count = Darwin.write(descriptor, base.advanced(by: written), raw.count - written)
+            if count < 0 && errno == EINTR { continue }
+            guard count > 0 else {
+                throw NSError(domain: "BrowserNativeWireTests", code: 2,
+                              userInfo: [NSLocalizedDescriptionKey: "The synthetic peer could not write a frame."])
+            }
+            written += count
+        }
+    }
+}
+
+private func sendFixtureFrameInParts(_ object: [String: Any], to descriptor: Int32,
+                                     firstPartByteCount: Int, pause: TimeInterval) throws {
+    let body = try JSONSerialization.data(withJSONObject: object)
+    var length = UInt32(body.count).littleEndian
+    var frame = withUnsafeBytes(of: &length) { Data($0) }
+    frame.append(body)
+    let split = max(1, min(frame.count - 1, firstPartByteCount))
+    try writeFixtureBytes(Data(frame.prefix(split)), to: descriptor)
+    Thread.sleep(forTimeInterval: pause)
+    try writeFixtureBytes(Data(frame.dropFirst(split)), to: descriptor)
+}
+
+private func testBrowserNativeResponseChannel() {
+    guard let descriptors = makeStreamPair() else {
+        check("response dispatcher socketpair opens", false)
+        return
+    }
+    let channel = BrowserNativeResponseChannel(descriptor: descriptors[0])
+    let readerFailed = Flag()
+    let readerExited = DispatchSemaphore(value: 0)
+    let started = channel.start(onFailure: { _ in readerFailed.value = true },
+                               onExit: { readerExited.signal() })
+    check("response dispatcher starts a persistent framed reader", started)
+    var pendingByte: UInt8 = 0
+    let noWriteCount = Darwin.recv(descriptors[1], &pendingByte, 1, MSG_DONTWAIT)
+    let noWrite = noWriteCount < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)
+    check("unrequested diagnostics leave the native peer stream untouched", noWrite)
+
+    let peerDone = DispatchSemaphore(value: 0)
+    let peerFailure = Flag()
+    DispatchQueue.global(qos: .utility).async {
+        defer { peerDone.signal() }
+        do {
+            let ping = try BrowserNativeWire.receive(from: descriptors[1])
+            guard ping["command"] as? String == "diagnostics_ping",
+                  let pingID = ping["request_id"] as? String else {
+                peerFailure.value = true
+                return
+            }
+            try BrowserNativeWire.send(["request_id": pingID, "type": "diagnostics_pong", "browser": "chrome"],
+                                       to: descriptors[1])
+            let action = try BrowserNativeWire.receive(from: descriptors[1])
+            guard let actionID = action["request_id"] as? String else {
+                peerFailure.value = true
+                return
+            }
+            try BrowserNativeWire.send(["request_id": actionID, "delivered": true], to: descriptors[1])
+        } catch {
+            peerFailure.value = true
+        }
+    }
+
+    do {
+        let pingID = UUID().uuidString
+        let ping = try channel.sendAndWait(["command": "diagnostics_ping", "request_id": pingID],
+                                           requestID: pingID, timeout: 1, cancellation: nil,
+                                           isLivenessProbe: true)
+        check("ping receives its matching fixed acknowledgement",
+              ping["request_id"] as? String == pingID
+                && ping["type"] as? String == "diagnostics_pong"
+                && ping["browser"] as? String == "chrome")
+
+        let actionID = UUID().uuidString
+        let action = try channel.sendAndWait(["command": "action", "request_id": actionID],
+                                             requestID: actionID, timeout: 1, cancellation: nil,
+                                             isLivenessProbe: false)
+        check("normal request succeeds on the same stream after a probe",
+              action["request_id"] as? String == actionID && action["delivered"] as? Bool == true)
+    } catch {
+        check("ping and subsequent action complete through the response dispatcher", false, error.localizedDescription)
+    }
+    let peerCompleted = peerDone.wait(timeout: .now() + 1) == .success
+    check("synthetic native peer finishes the ordered request sequence", peerCompleted && !peerFailure.value)
+    channel.stop()
+    _ = shutdown(descriptors[0], SHUT_RDWR)
+    _ = shutdown(descriptors[1], SHUT_RDWR)
+    close(descriptors[0]); close(descriptors[1])
+    _ = readerExited.wait(timeout: .now() + 1)
+
+    guard let lateDescriptors = makeStreamPair() else {
+        check("late response socketpair opens", false)
+        return
+    }
+    let lateChannel = BrowserNativeResponseChannel(descriptor: lateDescriptors[0])
+    let lateReaderFailed = Flag()
+    let lateReaderExited = DispatchSemaphore(value: 0)
+    _ = lateChannel.start(onFailure: { _ in lateReaderFailed.value = true },
+                          onExit: { lateReaderExited.signal() })
+    let latePeerDone = DispatchSemaphore(value: 0)
+    let latePeerFailure = Flag()
+    DispatchQueue.global(qos: .utility).async {
+        defer { latePeerDone.signal() }
+        do {
+            let ping = try BrowserNativeWire.receive(from: lateDescriptors[1])
+            guard let pingID = ping["request_id"] as? String else {
+                latePeerFailure.value = true
+                return
+            }
+            Thread.sleep(forTimeInterval: 0.15)
+            try sendFixtureFrameInParts(
+                ["request_id": pingID, "type": "diagnostics_pong", "browser": "firefox"],
+                to: lateDescriptors[1], firstPartByteCount: 2, pause: 0.15)
+            let next = try BrowserNativeWire.receive(from: lateDescriptors[1])
+            guard let nextID = next["request_id"] as? String else {
+                latePeerFailure.value = true
+                return
+            }
+            try BrowserNativeWire.send(["request_id": nextID, "ok": true], to: lateDescriptors[1])
+        } catch {
+            latePeerFailure.value = true
+        }
+    }
+
+    let timeoutID = UUID().uuidString
+    let timeoutStarted = Date()
+    var timedOut = false
+    do {
+        _ = try lateChannel.sendAndWait(["command": "diagnostics_ping", "request_id": timeoutID],
+                                        requestID: timeoutID, timeout: 0.04, cancellation: nil,
+                                        isLivenessProbe: true)
+    } catch BrowserNativeResponseChannelError.timedOut {
+        timedOut = true
+    } catch { }
+    let timeoutElapsed = Date().timeIntervalSince(timeoutStarted)
+    check("liveness timeout returns within its bound without retiring the stream",
+          timedOut && timeoutElapsed < 0.25 && !lateReaderFailed.value,
+          "timedOut=\(timedOut), elapsed=\(timeoutElapsed), readerFailed=\(lateReaderFailed.value)")
+
+    let nextID = UUID().uuidString
+    do {
+        let next = try lateChannel.sendAndWait(["command": "action", "request_id": nextID],
+                                               requestID: nextID, timeout: 1, cancellation: nil,
+                                               isLivenessProbe: false)
+        check("late ping acknowledgement is discarded before the next correlated reply",
+              next["request_id"] as? String == nextID && next["ok"] as? Bool == true)
+    } catch {
+        check("late ping acknowledgement is discarded before the next correlated reply", false,
+              error.localizedDescription)
+    }
+    let latePeerCompleted = latePeerDone.wait(timeout: .now() + 1) == .success
+    check("late-reply peer remains usable and connected", latePeerCompleted && !latePeerFailure.value
+              && !lateReaderFailed.value)
+    lateChannel.stop()
+    _ = shutdown(lateDescriptors[0], SHUT_RDWR)
+    _ = shutdown(lateDescriptors[1], SHUT_RDWR)
+    close(lateDescriptors[0]); close(lateDescriptors[1])
+    _ = lateReaderExited.wait(timeout: .now() + 1)
+
+    guard let cancelledDescriptors = makeStreamPair() else {
+        check("cancelled late response socketpair opens", false)
+        return
+    }
+    let cancelledChannel = BrowserNativeResponseChannel(descriptor: cancelledDescriptors[0])
+    let cancelledReaderFailed = Flag()
+    let cancelledReaderExited = DispatchSemaphore(value: 0)
+    _ = cancelledChannel.start(onFailure: { _ in cancelledReaderFailed.value = true },
+                               onExit: { cancelledReaderExited.signal() })
+    let cancelledPeerGotPing = DispatchSemaphore(value: 0)
+    let cancelledPeerDone = DispatchSemaphore(value: 0)
+    let cancelledPeerFailure = Flag()
+    DispatchQueue.global(qos: .utility).async {
+        defer { cancelledPeerDone.signal() }
+        do {
+            let ping = try BrowserNativeWire.receive(from: cancelledDescriptors[1])
+            guard let pingID = ping["request_id"] as? String else {
+                cancelledPeerFailure.value = true
+                return
+            }
+            cancelledPeerGotPing.signal()
+            Thread.sleep(forTimeInterval: 0.15)
+            try BrowserNativeWire.send(["request_id": pingID, "type": "diagnostics_pong", "browser": "chrome"],
+                                       to: cancelledDescriptors[1])
+            let next = try BrowserNativeWire.receive(from: cancelledDescriptors[1])
+            guard let nextID = next["request_id"] as? String else {
+                cancelledPeerFailure.value = true
+                return
+            }
+            try BrowserNativeWire.send(["request_id": nextID, "ok": true], to: cancelledDescriptors[1])
+        } catch {
+            cancelledPeerFailure.value = true
+        }
+    }
+    let cancellation = Cancellation()
+    let cancelledResult = Flag()
+    let cancelledCallDone = DispatchSemaphore(value: 0)
+    let cancelledPingID = UUID().uuidString
+    DispatchQueue.global(qos: .utility).async {
+        defer { cancelledCallDone.signal() }
+        do {
+            _ = try cancelledChannel.sendAndWait(
+                ["command": "diagnostics_ping", "request_id": cancelledPingID],
+                requestID: cancelledPingID, timeout: 1, cancellation: cancellation, isLivenessProbe: true)
+        } catch is CancelledError {
+            cancelledResult.value = true
+        } catch { }
+    }
+    let cancelledPingReceived = cancelledPeerGotPing.wait(timeout: .now() + 1) == .success
+    cancellation.cancel()
+    let cancellationReturned = cancelledCallDone.wait(timeout: .now() + 0.3) == .success
+    check("cancelling a probe returns promptly without closing the peer",
+          cancelledPingReceived && cancellationReturned && cancelledResult.value && !cancelledReaderFailed.value)
+    do {
+        let nextID = UUID().uuidString
+        let next = try cancelledChannel.sendAndWait(["command": "action", "request_id": nextID],
+                                                   requestID: nextID, timeout: 1, cancellation: nil,
+                                                   isLivenessProbe: false)
+        check("late reply after cancellation is discarded before the next request",
+              next["request_id"] as? String == nextID && next["ok"] as? Bool == true)
+    } catch {
+        check("late reply after cancellation is discarded before the next request", false,
+              error.localizedDescription)
+    }
+    let cancelledPeerCompleted = cancelledPeerDone.wait(timeout: .now() + 1) == .success
+    check("cancelled probe stream remains synchronized", cancelledPeerCompleted
+              && !cancelledPeerFailure.value && !cancelledReaderFailed.value)
+    cancelledChannel.stop()
+    _ = shutdown(cancelledDescriptors[0], SHUT_RDWR)
+    _ = shutdown(cancelledDescriptors[1], SHUT_RDWR)
+    close(cancelledDescriptors[0]); close(cancelledDescriptors[1])
+    _ = cancelledReaderExited.wait(timeout: .now() + 1)
+
+    guard let mismatchDescriptors = makeStreamPair() else {
+        check("mismatched response socketpair opens", false)
+        return
+    }
+    let mismatchChannel = BrowserNativeResponseChannel(descriptor: mismatchDescriptors[0])
+    let mismatchReaderFailed = Flag()
+    let mismatchReaderExited = DispatchSemaphore(value: 0)
+    _ = mismatchChannel.start(onFailure: { _ in mismatchReaderFailed.value = true },
+                              onExit: { mismatchReaderExited.signal() })
+    let mismatchPeerDone = DispatchSemaphore(value: 0)
+    DispatchQueue.global(qos: .utility).async {
+        defer { mismatchPeerDone.signal() }
+        do {
+            _ = try BrowserNativeWire.receive(from: mismatchDescriptors[1])
+            try BrowserNativeWire.send(["request_id": "wrong-id", "type": "diagnostics_pong",
+                                        "browser": "chrome"], to: mismatchDescriptors[1])
+            let next = try BrowserNativeWire.receive(from: mismatchDescriptors[1])
+            guard let nextID = next["request_id"] as? String else { return }
+            try BrowserNativeWire.send(["request_id": nextID, "ok": true], to: mismatchDescriptors[1])
+        } catch { }
+    }
+    var mismatchRejected = false
+    do {
+        let mismatchID = UUID().uuidString
+        _ = try mismatchChannel.sendAndWait(["command": "diagnostics_ping", "request_id": mismatchID],
+                                            requestID: mismatchID, timeout: 1, cancellation: nil,
+                                            isLivenessProbe: true)
+    } catch BrowserNativeResponseChannelError.responseMismatch {
+        mismatchRejected = true
+    } catch { }
+    check("mismatched request identity fails closed", mismatchRejected)
+    do {
+        let nextID = UUID().uuidString
+        let next = try mismatchChannel.sendAndWait(["command": "action", "request_id": nextID],
+                                                   requestID: nextID, timeout: 1, cancellation: nil,
+                                                   isLivenessProbe: false)
+        check("mismatched frame does not desynchronize the following request",
+              next["request_id"] as? String == nextID && next["ok"] as? Bool == true)
+    } catch {
+        check("mismatched frame does not desynchronize the following request", false, error.localizedDescription)
+    }
+    let mismatchPeerCompleted = mismatchPeerDone.wait(timeout: .now() + 1) == .success
+    check("mismatched response remains a local fail-closed result",
+          mismatchPeerCompleted && !mismatchReaderFailed.value)
+    mismatchChannel.stop()
+    _ = shutdown(mismatchDescriptors[0], SHUT_RDWR)
+    _ = shutdown(mismatchDescriptors[1], SHUT_RDWR)
+    close(mismatchDescriptors[0]); close(mismatchDescriptors[1])
+    _ = mismatchReaderExited.wait(timeout: .now() + 1)
+}
+
 @main
 private enum BrowserNativeWireTests {
     static func main() {
+        testBrowserNativeResponseChannel()
         let expectedDefaultSocketPath = (FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first ??
             FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches", isDirectory: true))
             .appendingPathComponent("MacControl/BrowserBridge/native.sock").path
@@ -423,6 +720,44 @@ private enum BrowserNativeWireTests {
                       result["connected"] as? Bool == true)
             } catch { check("secondary client proxies a request and preserves its browser payload", false, error.localizedDescription) }
             check("primary owner finishes the proxied request", responseDone.wait(timeout: .now() + 1) == .success)
+
+            let timeoutPath = directory.appendingPathComponent("timeout.sock").path
+            let timeoutListener = try BrowserNativeWire.bindAndListen(at: timeoutPath)
+            defer { close(timeoutListener); _ = unlink(timeoutPath) }
+            let timeoutHandlerStarted = DispatchSemaphore(value: 0)
+            let timeoutOwnerDone = DispatchSemaphore(value: 0)
+            let timeoutOwnerCancelled = Flag()
+            DispatchQueue.global().async {
+                let client = accept(timeoutListener, nil, nil)
+                if client >= 0 {
+                    defer { close(client) }
+                    do {
+                        try BrowserNativeWire.serveProxyRequest(on: client) { _, _, cancellation in
+                            timeoutHandlerStarted.signal()
+                            while !cancellation.isCancelled { Thread.sleep(forTimeInterval: 0.005) }
+                            timeoutOwnerCancelled.value = true
+                            try cancellation.check()
+                            return [:]
+                        }
+                    } catch { }
+                }
+                timeoutOwnerDone.signal()
+            }
+            let timeoutStarted = Date()
+            var proxyTimedOut = false
+            do {
+                _ = try BrowserNativeWire.proxyRequest(browser: "firefox", payload: ["command": "diagnostics_ping"],
+                                                       cancellation: nil, socketPath: timeoutPath, timeout: 0.05)
+            } catch BrowserNativeWireError.timedOut {
+                proxyTimedOut = true
+            } catch { }
+            let proxyTimeoutElapsed = Date().timeIntervalSince(timeoutStarted)
+            let timeoutHandlerWasStarted = timeoutHandlerStarted.wait(timeout: .now() + 1) == .success
+            let timeoutOwnerStopped = timeoutOwnerDone.wait(timeout: .now() + 1) == .success
+            check("proxy liveness timeout is bounded and cancels only its owner request",
+                  proxyTimedOut && proxyTimeoutElapsed < 0.3 && timeoutHandlerWasStarted && timeoutOwnerStopped
+                    && timeoutOwnerCancelled.value,
+                  "timedOut=\(proxyTimedOut), elapsed=\(proxyTimeoutElapsed), handler=\(timeoutHandlerWasStarted), ownerStopped=\(timeoutOwnerStopped)")
 
             let cancellationPath = directory.appendingPathComponent("cancel.sock").path
             let cancellationListener: Int32

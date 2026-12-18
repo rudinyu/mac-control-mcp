@@ -134,6 +134,28 @@ struct CapabilityDiagnosticsTests {
                     && bridges?[$0]?["error_code"] as? String == "extension_connection_not_probed"
               })
 
+        var probeCalls = 0
+        let noOptInEvidence = BrowserDiagnosticsProbeGate.collect(probeOptInValue: nil) {
+            probeCalls += 1
+            return ["chrome": .responding, "firefox": .responding, "safari": .responding]
+        }
+        let nonBooleanOptIns: [Any] = [false, NSNumber(value: 1), "true", 1, NSNull()]
+        let rejectedOptInsAreNoContact = nonBooleanOptIns.allSatisfy { rawValue in
+            BrowserDiagnosticsProbeGate.collect(probeOptInValue: rawValue) {
+                probeCalls += 1
+                return ["chrome": .responding, "firefox": .responding]
+            }.isEmpty
+        }
+        check("diagnostics default and non-boolean opt-ins make no browser probe calls",
+              noOptInEvidence.isEmpty && rejectedOptInsAreNoContact && probeCalls == 0)
+        let optedInEvidence = BrowserDiagnosticsProbeGate.collect(probeOptInValue: true) {
+            probeCalls += 1
+            return ["chrome": .responding, "firefox": .probeTimedOut, "safari": .responding]
+        }
+        check("exact boolean opt-in probes only Chrome and Firefox evidence",
+              probeCalls == 1 && optedInEvidence == ["chrome": .responding, "firefox": .probeTimedOut]
+                && !optedInEvidence.keys.contains("safari"))
+
         let evidenceReport = CapabilityDiagnostics.makeReport(
             runtimeVersion: "0.19.0",
             accessibilityGranted: true,
@@ -151,9 +173,25 @@ struct CapabilityDiagnosticsTests {
               evidenceBridges?["chrome"]?["in_memory_registration_evidence"] as? String == "peer_registered_unverified"
                 && evidenceBridges?["firefox"]?["in_memory_registration_evidence"] as? String == "no_peer_registered"
                 && evidenceBridges?["safari"]?["in_memory_registration_evidence"] as? String == "peer_registered_unverified"
-                && ["chrome", "firefox", "safari"].allSatisfy {
+                && ["chrome", "firefox"].allSatisfy {
                     evidenceBridges?[$0]?["extension_connection_status"] as? String == "unknown"
-                })
+                }
+                && evidenceBridges?["safari"]?["extension_connection_status"] as? String == "unknown"
+                && evidenceBridges?["safari"]?["error_code"] as? String == "extension_connection_not_probed")
+
+        let liveProbeReport = CapabilityDiagnostics.makeReport(
+            runtimeVersion: "0.19.0", accessibilityGranted: true, screenRecordingGranted: false,
+            screenCaptureKitLoadable: true, skyLightCaptureLoadable: false,
+            browserLivenessEvidence: ["chrome": .responding, "firefox": .probeTimedOut, "safari": .responding],
+            virtualDisplayClassExists: { _ in true })
+        let liveProbeBridges = liveProbeReport["browser_bridges"] as? [String: [String: Any]]
+        check("liveness report exposes only fixed Chrome and Firefox evidence",
+              liveProbeBridges?["chrome"]?["extension_connection_status"] as? String == "responding"
+                && liveProbeBridges?["chrome"]?["error_code"] as? String == "none"
+                && liveProbeBridges?["firefox"]?["extension_connection_status"] as? String == "unknown"
+                && liveProbeBridges?["firefox"]?["error_code"] as? String == "probe_timed_out"
+                && liveProbeBridges?["safari"]?["extension_connection_status"] as? String == "unknown"
+                && liveProbeBridges?["safari"]?["error_code"] as? String == "extension_connection_not_probed")
 
         check("client approval and app-specific verification stay unknown",
               (matching["client_approval"] as? [String: Any])?["status"] as? String == "unknown"

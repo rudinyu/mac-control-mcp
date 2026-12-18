@@ -333,6 +333,8 @@ MACCONTROL_RUN_DOCK_APP_ITEM_ACCEPTANCE= MACCONTROL_DOCK_APP_ITEM_USER_IDLE= \
 MACCONTROL_RUN_DOCK_APP_ITEM_ACCEPTANCE= MACCONTROL_DOCK_APP_ITEM_USER_IDLE= \
   python3 -B "$project_dir/tests/test_dock_app_item_acceptance.py"
 python3 "$project_dir/tests/test_protocol.py" "$project_dir/.build/mac-control-mcp"
+python3 -B "$project_dir/tests/test_browser_diagnostics_bridge_integration.py" \
+  "$project_dir/.build/mac-control-mcp"
 python3 "$project_dir/tests/test_browser_extension.py"
 python3 "$project_dir/tests/test_init_agents.py"
 python3 -B "$project_dir/tests/test_export_diagnostics.py"

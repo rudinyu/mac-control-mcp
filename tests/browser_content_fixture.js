@@ -866,6 +866,8 @@ function createBackgroundFixture({ authorized = true, authorizedOrigins = null, 
   let scriptRuns = 0;
   let navigationUpdates = 0;
   let createdTabs = 0;
+  let tabAPICalls = 0;
+  let permissionAPICalls = 0;
   let downloadNowValue = downloadNow;
   let nextDownloadID = 100;
   let storedDownloadEntries = [];
@@ -884,6 +886,7 @@ function createBackgroundFixture({ authorized = true, authorizedOrigins = null, 
   let randomCounter = 0;
   const permissions = {
     contains: async query => {
+      permissionAPICalls += 1;
       if (query.permissions) return query.permissions.every(permission => grantedPermissions.has(permission));
       if (query.origins) {
         const pattern = query.origins[0];
@@ -944,8 +947,10 @@ function createBackgroundFixture({ authorized = true, authorizedOrigins = null, 
     }
   };
   const tabs = {
-    async get(tabID) { return tabID === 7 ? { ...tab } : tabID === 8 ? { ...otherTab } : null; },
+    async query() { tabAPICalls += 1; return [{ ...tab }, { ...otherTab }]; },
+    async get(tabID) { tabAPICalls += 1; return tabID === 7 ? { ...tab } : tabID === 8 ? { ...otherTab } : null; },
     async update(tabID, properties) {
+      tabAPICalls += 1;
       navigationUpdates += 1;
       assert.equal(tabID, 7, "navigation must update the existing requested tab");
       assert.equal(typeof properties.url, "string");
@@ -959,8 +964,9 @@ function createBackgroundFixture({ authorized = true, authorizedOrigins = null, 
       if (failNavigationUpdate) throw new Error("fixture lost update response");
       return { ...tab };
     },
-    async create() { createdTabs += 1; throw new Error("navigation must not create a tab"); },
+    async create() { tabAPICalls += 1; createdTabs += 1; throw new Error("navigation must not create a tab"); },
     async sendMessage(tabID, message) {
+      tabAPICalls += 1;
       if (message.command === "snapshot") {
         const identityBeforeRead = tabID === 7 ? { ...pageIdentity } : {
           token: "document-b-fixture-token", origin: "https://example.test", href: otherTab.url,
@@ -995,6 +1001,7 @@ function createBackgroundFixture({ authorized = true, authorizedOrigins = null, 
   };
   const scripting = {
     async executeScript() {
+      tabAPICalls += 1;
       scriptRuns += 1;
       if (navigateAt === "injection") {
         tab.url = "https://outside.test/login";
@@ -1016,13 +1023,14 @@ function createBackgroundFixture({ authorized = true, authorizedOrigins = null, 
 
   return {
     async connect() { await runtimeListener({ kind: "maccontrol-connect" }); },
-    async request(message) {
+    async request(message, requestID = "fixture-request") {
       return await new Promise((resolve, reject) => {
         const timeout = setTimeout(() => reject(new Error("native fixture request timed out")), 1000);
         port.resolveResponse = response => { clearTimeout(timeout); port.resolveResponse = null; resolve(response); };
-        nativeMessageListener[0]({ request_id: "fixture-request", ...message });
+        nativeMessageListener[0]({ request_id: requestID, ...message });
       });
     },
+    get activityCounts() { return { tabAPICalls, permissionAPICalls }; },
     get scriptRuns() { return scriptRuns; },
     get navigationUpdates() { return navigationUpdates; },
     get createdTabs() { return createdTabs; },
@@ -1039,6 +1047,27 @@ function createBackgroundFixture({ authorized = true, authorizedOrigins = null, 
     revokeOrigin(pattern) { grantedOrigins.delete(pattern); },
     advanceTime(milliseconds) { downloadNowValue += milliseconds; }
   };
+}
+
+async function testDiagnosticsPingDoesNotReadTabsOrSiteData() {
+  for (const browserName of ["chrome", "firefox"]) {
+    const fixture = createBackgroundFixture({ browserName });
+    await fixture.connect();
+    const before = fixture.activityCounts;
+    const requestID = browserName === "chrome"
+      ? "00000000-0000-0000-0000-000000000001"
+      : "00000000-0000-0000-0000-000000000002";
+    const response = await fixture.request({ command: "diagnostics_ping" }, requestID);
+    assert.deepEqual(JSON.parse(JSON.stringify(response)), {
+      request_id: requestID, type: "diagnostics_pong", browser: browserName
+    });
+    assert.deepEqual(fixture.activityCounts, before, `${browserName} ping must not query tabs or permissions`);
+    assert.equal(fixture.scriptRuns, 0, `${browserName} ping must not inject page scripts`);
+
+    const invalid = await fixture.request({ command: "diagnostics_ping" }, "not-a-request-id");
+    assert.equal(invalid.ok, false);
+    assert.deepEqual(fixture.activityCounts, before, `${browserName} invalid ping must not query tabs or permissions`);
+  }
 }
 
 async function testAuthorizationAndNavigation() {
@@ -1360,6 +1389,7 @@ async function testAuthorizedDownloadTracking() {
   const unicodeJSON = await testUnicodeTruncation();
   await testSnapshotRefsRemainStableAcrossScanBudget();
   await testSnapshotStopsBeforeUnrefableControl();
+  await testDiagnosticsPingDoesNotReadTabsOrSiteData();
   await testAuthorizationAndNavigation();
   await testAuthorizedExistingTabNavigation();
   await testAuthorizedDownloadTracking();

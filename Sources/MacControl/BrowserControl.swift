@@ -49,15 +49,37 @@ func browserActionFallbackValue(
 private let browserFileInputVisualFallbackMessage = "Take a fresh mac_computer_use screenshot of the browser, then use its screenshot-anchored visual UI to open the native file chooser and select only the user-designated file. This action does not select or upload files."
 private let browserAccessPolicyDenialMessage = "The browser request is denied by the local app access policy."
 
+private func isExactBrowserLivenessAcknowledgement(_ response: [String: Any], browser: String,
+                                                   requestID: String) -> Bool {
+    Set(response.keys) == Set(["request_id", "type", "browser"])
+        && response["request_id"] as? String == requestID
+        && response["type"] as? String == "diagnostics_pong"
+        && response["browser"] as? String == browser
+}
+
 private final class BrowserPeer {
     let browser: String
     let descriptor: Int32
     let ioLock = NSLock()
+    let responseChannel: BrowserNativeResponseChannel
     private let state = NSCondition()
     private var retired = false
     private var descriptorClosed = false
     private var users = 0
-    init(browser: String, descriptor: Int32) { self.browser = browser; self.descriptor = descriptor }
+    init(browser: String, descriptor: Int32) {
+        self.browser = browser
+        self.descriptor = descriptor
+        self.responseChannel = BrowserNativeResponseChannel(descriptor: descriptor)
+    }
+
+    func startResponseReader(onFailure: @escaping (Error) -> Void) -> Bool {
+        guard acquireUse() else { return false }
+        guard responseChannel.start(onFailure: onFailure, onExit: { [weak self] in self?.releaseUse() }) else {
+            releaseUse()
+            return false
+        }
+        return true
+    }
 
     func acquireUse() -> Bool {
         state.lock(); defer { state.unlock() }
@@ -82,6 +104,7 @@ private final class BrowserPeer {
         state.lock(); defer { state.unlock() }
         guard !retired else { return }
         retired = true
+        responseChannel.stop()
         _ = shutdown(descriptor, SHUT_RDWR)
         closeIfUnused()
         state.broadcast()
@@ -108,6 +131,7 @@ private final class SafariBrowserRequest {
 }
 
 private final class BrowserBridge {
+    private static let diagnosticsProbeTimeout: TimeInterval = 0.75
     private let lock = NSLock()
     private var peers: [String: BrowserPeer] = [:]
     private var startupError: String?
@@ -176,6 +200,89 @@ private final class BrowserBridge {
             safariSnapshotLockAcquired: safariSnapshotLockAcquired,
             safariSetupAvailable: safariSetupAvailable,
             safariPollerCount: safariPollerCount)
+    }
+
+    func diagnosticLivenessEvidence(enabled: Bool,
+                                    cancellation: Cancellation?) throws -> [String: BrowserBridgeLivenessEvidence] {
+        guard enabled else { return [:] }
+        var evidence: [String: BrowserBridgeLivenessEvidence] = [:]
+        for browser in ["chrome", "firefox"] {
+            try cancellation?.check()
+            if proxyOwnerActive {
+                do {
+                    let result = try BrowserNativeWire.proxyRequest(
+                        browser: browser, payload: ["command": "diagnostics_ping"],
+                        cancellation: cancellation, timeout: Self.diagnosticsProbeTimeout)
+                    evidence[browser] = Self.proxiedLivenessEvidence(result, browser: browser)
+                } catch is CancelledError {
+                    throw CancelledError()
+                } catch BrowserNativeWireError.timedOut {
+                    evidence[browser] = .probeTimedOut
+                } catch {
+                    evidence[browser] = .unavailable
+                }
+                continue
+            }
+            evidence[browser] = try probeConnectedBrowser(browser, cancellation: cancellation)
+        }
+        return evidence
+    }
+
+    private func probeConnectedBrowser(_ browser: String,
+                                       cancellation: Cancellation?) throws -> BrowserBridgeLivenessEvidence {
+        guard browser == "chrome" || browser == "firefox" else { return .unavailable }
+        lock.lock()
+        let peer = peers[browser]
+        let acquired = peer?.acquireUse() ?? false
+        lock.unlock()
+        guard let peer, acquired else { return .noConnectedPeer }
+        defer { peer.releaseUse() }
+        guard peer.ioLock.try() else { return .bridgeBusy }
+        defer { peer.ioLock.unlock() }
+        try cancellation?.check()
+
+        var sendTimeout = timeval(tv_sec: 2, tv_usec: 0)
+        _ = setsockopt(peer.descriptor, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout,
+                       socklen_t(MemoryLayout<timeval>.size))
+        let requestID = UUID().uuidString
+        do {
+            let response = try peer.responseChannel.sendAndWait(
+                ["command": "diagnostics_ping", "request_id": requestID],
+                requestID: requestID, timeout: Self.diagnosticsProbeTimeout,
+                cancellation: cancellation, isLivenessProbe: true)
+            return isExactBrowserLivenessAcknowledgement(response, browser: browser, requestID: requestID)
+                ? .responding : .invalidResponse
+        } catch is CancelledError {
+            throw CancelledError()
+        } catch BrowserNativeResponseChannelError.timedOut {
+            return .probeTimedOut
+        } catch BrowserNativeResponseChannelError.livenessProbePending {
+            return .probePending
+        } catch BrowserNativeResponseChannelError.responseMismatch {
+            return .invalidResponse
+        } catch {
+            retire(peer, browser: browser)
+            return .unavailable
+        }
+    }
+
+    private func proxiedLivenessProbe(browser: String,
+                                     cancellation: Cancellation) throws -> [String: Any] {
+        guard browser == "chrome" || browser == "firefox" else {
+            return ["browser": browser, "evidence_code": BrowserBridgeLivenessEvidence.unavailable.rawValue]
+        }
+        let evidence = try probeConnectedBrowser(browser, cancellation: cancellation)
+        return ["browser": browser, "evidence_code": evidence.rawValue]
+    }
+
+    private static func proxiedLivenessEvidence(_ result: [String: Any],
+                                               browser: String) -> BrowserBridgeLivenessEvidence {
+        guard Set(result.keys) == Set(["browser", "evidence_code"]),
+              result["browser"] as? String == browser,
+              let errorCode = result["evidence_code"] as? String,
+              let evidence = BrowserBridgeLivenessEvidence(rawValue: errorCode),
+              evidence != .notProbed else { return .invalidResponse }
+        return evidence
     }
 
     /// Count and mirror change atomically under the short-held snapshot lock.
@@ -277,20 +384,24 @@ private final class BrowserBridge {
         var sent = false
         do {
             var timeout = timeval(tv_sec: 30, tv_usec: 0)
-            _ = setsockopt(peer.descriptor, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
             _ = setsockopt(peer.descriptor, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
             let requestID = UUID().uuidString
             var request = payload
             request["request_id"] = requestID
-            try BrowserNativeWire.send(request, to: peer.descriptor, beforeWrite: {
+            let response = try peer.responseChannel.sendAndWait(
+                request, requestID: requestID, timeout: 30, cancellation: cancellation,
+                isLivenessProbe: command == "diagnostics_ping", beforeWrite: {
                 try cancellation?.check()
                 sent = true
                 if mayChangeState { dispatched = true }
             })
-            let response = try BrowserNativeWire.receive(from: peer.descriptor, cancellation: cancellation)
             guard response["request_id"] as? String == requestID else {
                 throw NSError(domain: "MacControlBrowser", code: 10,
                               userInfo: [NSLocalizedDescriptionKey: "The browser replied with a mismatched request ID."])
+            }
+            if command == "diagnostics_ping",
+               !isExactBrowserLivenessAcknowledgement(response, browser: browser, requestID: requestID) {
+                throw BrowserNativeResponseChannelError.responseMismatch
             }
             var result = response
             result["browser"] = browser
@@ -299,10 +410,14 @@ private final class BrowserBridge {
             if mayChangeState { result["outcome_unknown"] = result["outcome_unknown"] as? Bool ?? false }
             return result
         } catch let error as CancelledError {
-            if sent { retire(peer, browser: browser) }
+            if sent && command != "diagnostics_ping" { retire(peer, browser: browser) }
             // MCP intentionally suppresses a cancelled call's result. After navigation dispatch, callers must
             // inspect the tab before retrying rather than treating cancellation as proof that nothing happened.
             throw error
+        } catch BrowserNativeResponseChannelError.timedOut where command == "diagnostics_ping" {
+            throw BrowserNativeResponseChannelError.timedOut
+        } catch BrowserNativeResponseChannelError.livenessProbePending where command == "diagnostics_ping" {
+            throw BrowserNativeResponseChannelError.livenessProbePending
         } catch {
             retire(peer, browser: browser)
             let outcomeUnknown = mayChangeState && dispatched
@@ -476,6 +591,13 @@ private final class BrowserBridge {
             let previous = peers.updateValue(peer, forKey: browser)
             do {
                 try BrowserNativeWire.send(["type": "ready", "browser": browser], to: descriptor)
+                guard peer.startResponseReader(onFailure: { [weak self, weak peer] _ in
+                    guard let self, let peer else { return }
+                    self.retire(peer, browser: browser)
+                }) else {
+                    throw NSError(domain: "MacControlBrowser", code: 12,
+                                  userInfo: [NSLocalizedDescriptionKey: "The browser response reader could not start."])
+                }
                 lock.unlock()
             } catch {
                 let shouldRetirePeer = peers[browser] === peer
@@ -497,7 +619,10 @@ private final class BrowserBridge {
         defer { close(descriptor) }
         do {
             try BrowserNativeWire.serveProxyRequest(on: descriptor, message: message) { browser, payload, cancellation in
-                try self.request(browser: browser, payload: payload, cancellation: cancellation)
+                if payload["command"] as? String == "diagnostics_ping" {
+                    return try self.proxiedLivenessProbe(browser: browser, cancellation: cancellation)
+                }
+                return try self.request(browser: browser, payload: payload, cancellation: cancellation)
             }
         } catch { return }
     }
@@ -509,6 +634,11 @@ final class BrowserControl {
 
     var diagnosticRegistrationEvidence: [String: BrowserBridgeRegistrationEvidence] {
         bridge.diagnosticRegistrationEvidence()
+    }
+
+    func diagnosticLivenessEvidence(enabled: Bool,
+                                    cancellation: Cancellation?) throws -> [String: BrowserBridgeLivenessEvidence] {
+        try bridge.diagnosticLivenessEvidence(enabled: enabled, cancellation: cancellation)
     }
 
     private func invalid(browser: Any?, message: String) -> [String: Any] {
