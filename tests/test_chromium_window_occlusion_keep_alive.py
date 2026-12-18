@@ -46,6 +46,9 @@ CHROME_APP = Path("/Applications/Google Chrome.app")
 CHROME_BUNDLE_ID = "com.google.Chrome"
 CHROME_EXECUTABLE = CHROME_APP / "Contents" / "MacOS" / "Google Chrome"
 GUI_ENV = "MACCONTROL_RUN_CHROMIUM_OCCLUSION_GUI"
+OPERATION_PROMPT_UNAVAILABLE = (
+    "The visible operation prompt could not be shown, so the operation was not performed."
+)
 PROFILE_ROOT_PREFIX = "maccontrol-chrome-occlusion-"
 WINDOW_WIDTH = 220.0
 WINDOW_HEIGHT = 180.0
@@ -603,6 +606,28 @@ def require_success(mcp: MCPStdio, name: str, arguments: dict[str, Any], timeout
     return result
 
 
+def is_operation_prompt_unavailable(error: Any) -> bool:
+    return isinstance(error, dict) and error.get("code") == "SETUP_PROBLEM" \
+        and error.get("message") == OPERATION_PROMPT_UNAVAILABLE
+
+
+def require_preflight_app_list(mcp: MCPStdio) -> dict[str, Any]:
+    result, error, _content = mcp.call("mac_list_apps", {})
+    if error is not None:
+        if is_operation_prompt_unavailable(error):
+            raise unittest.SkipTest(
+                f"mac_list_apps preflight could not show its operation prompt; Chrome was not launched: "
+                f"{OPERATION_PROMPT_UNAVAILABLE}"
+            )
+        if not isinstance(error, dict) or not isinstance(error.get("code"), str) \
+                or not isinstance(error.get("message"), str):
+            raise AssertionError(f"mac_list_apps returned a malformed MCP error: {error!r}")
+        raise AssertionError(f"mac_list_apps failed: {error['code']}: {error['message']}")
+    if not isinstance(result, dict):
+        raise AssertionError("mac_list_apps returned no structured result")
+    return result
+
+
 def assert_front_guard(mcp: MCPStdio, helper: Path, baseline: dict[str, Any]) -> dict[str, Any]:
     status = require_success(mcp, "mac_status", {})
     apps = require_success(mcp, "mac_list_apps", {}).get("apps")
@@ -934,7 +959,8 @@ def terminate_profile_processes(profile: Path, timeout: float = 12) -> None:
         raise RuntimeError("At least one Chrome process still references the unique test profile")
 
 
-def cleanup_chrome_profile(profile: Path, *, before_cleanup=None, after_cleanup=None) -> list[str]:
+def cleanup_chrome_profile(profile: Path, *, before_cleanup=None, after_cleanup=None,
+                           profile_was_created: bool = True) -> list[str]:
     """Check foreground state around cleanup, but always target matching disposable-profile PIDs."""
     errors: list[str] = []
     if before_cleanup is not None:
@@ -942,10 +968,19 @@ def cleanup_chrome_profile(profile: Path, *, before_cleanup=None, after_cleanup=
             before_cleanup()
         except Exception as error:
             errors.append(f"foreground or cursor changed before Chrome cleanup: {error}")
-    try:
-        terminate_profile_processes(profile)
-    except Exception as error:
-        errors.append(f"Chrome profile cleanup failed: {error}")
+    if profile_was_created or profile.exists():
+        try:
+            terminate_profile_processes(profile)
+        except Exception as error:
+            errors.append(f"Chrome profile cleanup failed: {error}")
+    else:
+        try:
+            profile.parent.rmdir()
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            if profile.parent.exists():
+                errors.append(f"empty temporary test directory cleanup failed: {error}")
     if after_cleanup is not None:
         try:
             after_cleanup()
@@ -1012,6 +1047,52 @@ class CoverProcess:
 
 
 class ChromiumOcclusionContracts(unittest.TestCase):
+    def test_preflight_skips_only_the_known_unavailable_operation_prompt_error(self) -> None:
+        class FakeMCP:
+            def __init__(self, error: Any):
+                self.error = error
+                self.calls: list[tuple[str, dict[str, Any]]] = []
+
+            def call(self, name: str, arguments: dict[str, Any], _timeout: float = 60):
+                self.calls.append((name, arguments))
+                return None, self.error, []
+
+        prompt_error = {"code": "SETUP_PROBLEM", "message": OPERATION_PROMPT_UNAVAILABLE}
+        prompt_mcp = FakeMCP(prompt_error)
+        with self.assertRaisesRegex(unittest.SkipTest, "Chrome was not launched"):
+            require_preflight_app_list(prompt_mcp)  # type: ignore[arg-type]
+        self.assertEqual(prompt_mcp.calls, [("mac_list_apps", {})])
+
+        for other_error in (
+                {"code": "SETUP_PROBLEM", "message": "A different setup problem"},
+                {"code": "PERMISSION_DENIED", "message": OPERATION_PROMPT_UNAVAILABLE},
+                {"message": OPERATION_PROMPT_UNAVAILABLE},
+                "malformed MCP error"):
+            with self.subTest(error=other_error):
+                with self.assertRaises(AssertionError):
+                    require_preflight_app_list(FakeMCP(other_error))  # type: ignore[arg-type]
+
+    def test_uncreated_profile_cleanup_skips_process_enumeration_and_removes_only_empty_root(self) -> None:
+        with tempfile.TemporaryDirectory(prefix=PROFILE_ROOT_PREFIX) as empty_name:
+            empty_root = Path(empty_name)
+            absent_profile = empty_root / "profile"
+            with patch(__name__ + ".read_processes", side_effect=AssertionError("ps must not run")) as read:
+                errors = cleanup_chrome_profile(absent_profile, profile_was_created=False)
+            self.assertEqual(errors, [])
+            self.assertFalse(empty_root.exists())
+            read.assert_not_called()
+
+        with tempfile.TemporaryDirectory(prefix=PROFILE_ROOT_PREFIX) as nonempty_name:
+            nonempty_root = Path(nonempty_name)
+            sentinel = nonempty_root / "preserve-me"
+            sentinel.write_text("fixture", encoding="utf-8")
+            with patch(__name__ + ".read_processes", side_effect=AssertionError("ps must not run")) as read:
+                errors = cleanup_chrome_profile(nonempty_root / "profile", profile_was_created=False)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("empty temporary test directory cleanup failed", errors[0])
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "fixture")
+            read.assert_not_called()
+
     def test_profile_path_and_network_restricting_flags_are_isolated(self) -> None:
         with tempfile.TemporaryDirectory(prefix=PROFILE_ROOT_PREFIX) as root_name:
             root = Path(root_name)
@@ -1300,6 +1381,7 @@ class ChromiumOcclusionLiveAcceptance(unittest.TestCase):
         keepalive_requested = False
         cleanup_errors: list[str] = []
         launched = False
+        profile_was_created = False
         try:
             if not profile_is_isolated(profile, run_root):
                 raise UnsafeDesktop("Generated Chrome profile path failed the isolated-temp-path guard")
@@ -1311,9 +1393,9 @@ class ChromiumOcclusionLiveAcceptance(unittest.TestCase):
             })
             mcp.notify("notifications/initialized")
             status = require_success(mcp, "mac_status", {})
-            apps = require_success(mcp, "mac_list_apps", {}).get("apps")
+            apps = require_preflight_app_list(mcp).get("apps")
             if not isinstance(apps, list):
-                raise UnsafeDesktop("mac_list_apps did not return app identities")
+                raise AssertionError("mac_list_apps returned no app list")
             original = capture_user_identity(status, apps)
             preexisting_chrome_pids = {
                 item.get("pid") for item in apps
@@ -1344,6 +1426,7 @@ class ChromiumOcclusionLiveAcceptance(unittest.TestCase):
                 foreground_pid=original["pid"], baseline_cursor=original["cursor"])
             self.assertTrue(profile_is_isolated(profile, run_root))
             profile.mkdir(mode=0o700)
+            profile_was_created = True
             args = chrome_arguments(profile, page_url, (appkit_frame[0], appkit_frame[1]))
             if not all(flag in args for flag in ("--disable-sync", "--disable-extensions",
                                                   "--disable-background-networking")):
@@ -1496,8 +1579,10 @@ class ChromiumOcclusionLiveAcceptance(unittest.TestCase):
                     read_helper_json(helper, "--snapshot"), original)
             else:
                 after_profile_cleanup = None
+            profile_was_created = profile_was_created or profile.exists()
             cleanup_errors.extend(cleanup_chrome_profile(
-                profile, before_cleanup=before_profile_cleanup, after_cleanup=after_profile_cleanup))
+                profile, before_cleanup=before_profile_cleanup, after_cleanup=after_profile_cleanup,
+                profile_was_created=profile_was_created))
             if marker_server is not None:
                 try:
                     marker_server.shutdown()
@@ -1506,18 +1591,19 @@ class ChromiumOcclusionLiveAcceptance(unittest.TestCase):
                         marker_thread.join(timeout=3)
                 except Exception as error:
                     cleanup_errors.append(f"localhost marker server cleanup failed: {error}")
-            try:
-                remaining_profile_processes = profile_processes(profile)
-            except Exception as error:
-                cleanup_errors.append(f"Could not prove the Chrome profile was unused: {error}")
-                remaining_profile_processes = [(-1, "unknown", [])]
-            if not remaining_profile_processes:
+            if profile_was_created:
                 try:
-                    shutil.rmtree(run_root)
-                except OSError as error:
-                    cleanup_errors.append(f"temporary test directory cleanup failed: {error}")
-            else:
-                cleanup_errors.append(f"left {profile} intact because a Chrome process may still use it")
+                    remaining_profile_processes = profile_processes(profile)
+                except Exception as error:
+                    cleanup_errors.append(f"Could not prove the Chrome profile was unused: {error}")
+                    remaining_profile_processes = [(-1, "unknown", [])]
+                if not remaining_profile_processes:
+                    try:
+                        shutil.rmtree(run_root)
+                    except OSError as error:
+                        cleanup_errors.append(f"temporary test directory cleanup failed: {error}")
+                else:
+                    cleanup_errors.append(f"left {profile} intact because a Chrome process may still use it")
             if helper_process_stopped and build_dir.exists():
                 try:
                     shutil.rmtree(build_dir)

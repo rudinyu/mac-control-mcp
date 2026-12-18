@@ -145,12 +145,13 @@
 
 ### WIN-01：已顯示視窗被遮住後仍持續更新
 
-- **狀態：READY FOR OPT-IN（同 Space Chrome 的 live marker-under-cover runner 已存在）；本次結果：NOT RUN。**入口：[`tests/test_chromium_window_occlusion_keep_alive.py`](../tests/test_chromium_window_occlusion_keep_alive.py)。Crash/restart cleanup 另由 [`tests/test_occlusion_crash_recovery.py`](../tests/test_occlusion_crash_recovery.py) 覆蓋。Electron、其他 Space、LINE 與 WeChat 尚未納入此 runner。
+- **狀態：runner contract 已完成；live acceptance 因 operation-prompt／sandbox 環境限制 BLOCKED。**入口：[`tests/test_chromium_window_occlusion_keep_alive.py`](../tests/test_chromium_window_occlusion_keep_alive.py)。Crash/restart cleanup 另由 [`tests/test_occlusion_crash_recovery.py`](../tests/test_occlusion_crash_recovery.py) 覆蓋。Electron、其他 Space、LINE 與 WeChat 尚未納入此 runner。
 - **環境與前置條件：**登入中的同一使用者 session；具備 Screen Recording 和 Accessibility；本地無其他 keep-alive journal；可用支援該 macOS 的 SkyLight 路徑；只用合成 Chromium/Electron/AppKit 窗口。
 - **操作步驟：**先讓合成頁可見並持續更新；呼叫 `mac_computer_use` 的受支援遮蔽保持選項後，以另一個安全測試 App 覆蓋，再用新的 capture 讀取後續隨機標記。分開測同一 Space 覆蓋和其他 Space；結束時關閉 fixture／server並確認釋放狀態。
 - **通過／失敗判準：**只有遮蔽後新產生的標記能讀回且 image 尺寸完整，才記 capture path 通過；前景、游標、Space 不變。首次就被遮住、只得到縮圖或 SPI unavailable 都是 `SKIP/unsupported`，不得算 keep-alive 成功。
 - **停止／安全條件：**若子 server 的 `mac_status` 顯示鎖定、無 display 或 curtain fault，立即 skip；不可用 host UI 的狀態替子 server 代填，也不切 Space／改系統設定。
 - **證據欄位：**OS/server/fixture 版本、遮蔽情境 enum、capture size bucket、標記 readback 布林值、前景／pointer／Space changed、keep-alive release／cleanup 狀態。
+- **本次 fixture 嘗試（2026-12-18）：**使用由目前 repo source 在唯一 `/private/tmp` 快照建置的 MCP server opt-in 執行。`mac_status` 後的 `mac_list_apps` 回報 `SETUP_PROBLEM`：「The visible operation prompt could not be shown, so the operation was not performed.」因此未取得前景 App identity，沒有啟動 Chrome、遮蔽視窗、擷取 Chrome 畫面或送出輸入。舊 runner 收尾時 `/bin/ps` 被 sandbox 拒絕，留下的 run directory 經檢查為空、`profile` 不存在；僅移除該空目錄，唯一 helper build 也已清除。修正後將這個精確 prelaunch prompt error 分類為 `SKIP`，並只在 profile 從未建立時略過程序掃描、刪除空 run directory；profile 已建立時仍使用原 PID／profile 驗證。新增的離線 contract tests 通過。修正後未重跑 GUI：當時最新 `mac_status` 顯示前景為 `reglyph`、bundle ID 不可用且游標位置與先前不同，無法證明桌面仍閒置及身份穩定。沒有變更 TCC／系統設定；WIN-01 live capture remains NOT RUN，prompt availability 與 sandbox process-enumeration 是 known issue。
 
 ### HANDOFF-01：使用者接手、交還、停止佇列與本機 HID 自動暫停
 
