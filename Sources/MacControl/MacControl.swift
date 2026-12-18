@@ -3828,24 +3828,27 @@ private final class MacControlServer: MCPServer {
                                                              processStart: selected.processStart,
                                                              windowID: selected.accessibilityWindowID ?? selected.windowID,
                                                              frame: selected.frame)
-        let initialMatch = ComputerUseObservationAssociation.compare(imageIdentity, initialIdentity)
-        do {
-            let tree = try uiTree(["root": ref], appOverride: app)
-            let liveStart = processStartTime(selected.pid)
-            let liveNativeWindowID = SkyLightWindowCapture.nativeWindowID(for: element)
-            let currentIdentity = ComputerUseObservationIdentity(
-                pid: liveStart == nil ? 0 : selected.pid,
-                processStart: liveStart ?? timeval(tv_sec: 0, tv_usec: 0),
-                windowID: liveNativeWindowID ?? selected.windowID,
-                frame: frame(of: element))
-            let currentMatch = ComputerUseObservationAssociation.compare(imageIdentity, currentIdentity)
-            let match = initialMatch == .paired ? currentMatch : initialMatch
+        let readResult = ComputerUseObservationAssociation.readAndCompare(
+            image: imageIdentity,
+            selected: initialIdentity,
+            read: { try uiTree(["root": ref], appOverride: app) },
+            currentIdentity: {
+                let liveStart = processStartTime(selected.pid)
+                let liveNativeWindowID = SkyLightWindowCapture.nativeWindowID(for: element)
+                return ComputerUseObservationIdentity(
+                    pid: liveStart == nil ? 0 : selected.pid,
+                    processStart: liveStart ?? timeval(tv_sec: 0, tv_usec: 0),
+                    windowID: liveNativeWindowID ?? selected.windowID,
+                    frame: frame(of: element))
+            })
+        switch readResult {
+        case let .success(tree, match):
             let paired = match == .paired
             let matchReason = paired ? nil : computerUsePairingReason(match)
             return computerUseAXTreeObservation(tree, paired: paired,
                                                 windowID: selected.accessibilityWindowID ?? selected.windowID,
                                                 matchReason: matchReason, reason: nil)
-        } catch {
+        case let .failure(error, initialMatch):
             return computerUseUnavailableAXObservation(error,
                                                         matchReason: initialMatch == .paired
                                                             ? nil : computerUsePairingReason(initialMatch))
