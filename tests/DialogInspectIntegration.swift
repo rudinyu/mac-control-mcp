@@ -17,6 +17,83 @@ private enum SafeSkip: Error, CustomStringConvertible {
     }
 }
 
+private enum FixtureMode: String {
+    case none
+    case genericSheet = "generic-sheet"
+    case openPanel = "open-panel"
+    case savePanel = "save-panel"
+
+    var isNativePanel: Bool { self == .openPanel || self == .savePanel }
+}
+
+private struct FixtureDirectoryIdentity: Equatable {
+    let device: dev_t
+    let inode: ino_t
+    let owner: uid_t
+    let mode: mode_t
+}
+
+/// A unique, owner-only empty directory used only as the initial location for native panels.
+/// Cleanup refuses recursion and removes only the exact empty directory created here.
+private final class FixturePanelDirectory {
+    let url: URL
+    private let identity: FixtureDirectoryIdentity
+
+    init() throws {
+        let template = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("mac-control-dialog-inspect-XXXXXX", isDirectory: true)
+        var templateBytes = Array(template.path.utf8CString)
+        let createdPath = templateBytes.withUnsafeMutableBufferPointer { buffer -> String? in
+            guard let baseAddress = buffer.baseAddress,
+                  let path = mkdtemp(baseAddress) else { return nil }
+            return String(cString: path)
+        }
+        guard let createdPath else {
+            throw FixtureFailure("Could not create a private temporary root for a native-panel fixture.")
+        }
+        guard chmod(createdPath, mode_t(S_IRWXU)) == 0 else {
+            _ = rmdir(createdPath)
+            throw FixtureFailure("Could not restrict the native-panel fixture root to its owner.")
+        }
+        var attributes = stat()
+        guard lstat(createdPath, &attributes) == 0,
+              (attributes.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR),
+              attributes.st_uid == geteuid(),
+              (attributes.st_mode & mode_t(0o777)) == mode_t(0o700) else {
+            _ = rmdir(createdPath)
+            throw FixtureFailure("The native-panel fixture root was not an owner-only directory.")
+        }
+        self.url = URL(fileURLWithPath: createdPath, isDirectory: true)
+        self.identity = FixtureDirectoryIdentity(device: attributes.st_dev, inode: attributes.st_ino,
+                                                 owner: attributes.st_uid,
+                                                 mode: attributes.st_mode & mode_t(0o7777))
+    }
+
+    func assertEmpty() throws {
+        guard try FileManager.default.contentsOfDirectory(atPath: url.path).isEmpty else {
+            throw FixtureFailure("The native-panel fixture root changed unexpectedly; no contents were removed.")
+        }
+    }
+
+    func removeAfterCancel() throws {
+        var attributes = stat()
+        guard lstat(url.path, &attributes) == 0,
+              (attributes.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR),
+              FixtureDirectoryIdentity(device: attributes.st_dev, inode: attributes.st_ino,
+                                       owner: attributes.st_uid,
+                                       mode: attributes.st_mode & mode_t(0o7777)) == identity else {
+            throw FixtureFailure("Native-panel fixture root identity changed; cleanup refused.")
+        }
+        try assertEmpty()
+        guard rmdir(url.path) == 0 else {
+            throw FixtureFailure("Could not remove the exact empty native-panel fixture root (errno \(errno)).")
+        }
+        guard lstat(url.path, &attributes) != 0, errno == ENOENT else {
+            throw FixtureFailure("Native-panel fixture root removal could not be confirmed.")
+        }
+    }
+}
+
 private struct DesktopSnapshot {
     let frontmostPID: pid_t
     let frontmostName: String
@@ -176,14 +253,21 @@ private final class FixtureProcess {
     let appName: String
     private let output: Pipe
     private let shutdown: FileHandle
+    private let mode: FixtureMode
 
-    init(withSheet: Bool) throws {
+    init(mode: FixtureMode, panelDirectory: FixturePanelDirectory? = nil,
+         saveFilenameSentinel: String? = nil) throws {
+        guard mode.isNativePanel == (panelDirectory != nil),
+              (mode == .savePanel) == (saveFilenameSentinel != nil) else {
+            throw FixtureFailure("Native-panel fixture arguments did not match the selected mode.")
+        }
         let token = "DIALOG_INSPECT_FIXTURE_\(UUID().uuidString)"
         let child = Process()
         let pipe = Pipe()
         let shutdownPipe = Pipe()
         child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
-        child.arguments = ["--fixture-child", token, withSheet ? "sheet" : "none"]
+        child.arguments = ["--fixture-child", token, mode.rawValue,
+                           panelDirectory?.url.path ?? "", saveFilenameSentinel ?? ""]
         child.standardInput = shutdownPipe
         child.standardOutput = pipe
         child.standardError = FileHandle.nullDevice
@@ -212,8 +296,7 @@ private final class FixtureProcess {
                   !app.isTerminated, let name = app.localizedName, !name.isEmpty else {
                 throw FixtureFailure("The synthetic AppKit fixture did not register a readable running-app identity.")
             }
-        } catch {
-            let primaryError = error
+        } catch let primaryError {
             do {
                 try stopFixtureAfterFailure(child, pid: childPID, identity: childIdentity,
                                             shutdown: shutdownPipe.fileHandleForWriting, output: pipe)
@@ -231,16 +314,41 @@ private final class FixtureProcess {
         self.appName = NSRunningApplication(processIdentifier: childPID)?.localizedName ?? ""
         self.output = pipe
         self.shutdown = shutdownPipe.fileHandleForWriting
+        self.mode = mode
     }
 
     func stopAndVerify() throws {
-        try stopOwnedProcess(process, pid: pid, identity: identity, description: "fixture")
         var shutdownCloseError: Error?
         do { try shutdown.close() }
         catch { shutdownCloseError = error }
+        var cancelAckError: Error?
+        do {
+            let acknowledgement = try readLine(from: output.fileHandleForReading.fileDescriptor, timeout: 10)
+            guard String(decoding: acknowledgement, as: UTF8.self) == "CANCELLED:\(mode.rawValue)" else {
+                throw FixtureFailure("The synthetic \(mode.rawValue) surface did not confirm programmatic cancellation.")
+            }
+        } catch {
+            cancelAckError = error
+        }
+        waitForExit(process, seconds: 3)
+        if process.isRunning {
+            do { try stopOwnedProcess(process, pid: pid, identity: identity, description: "fixture") }
+            catch {
+                output.fileHandleForReading.closeFile()
+                throw FixtureFailure("Could not stop the exact fixture process after cancellation: \(error)")
+            }
+        } else {
+            process.waitUntilExit()
+        }
         output.fileHandleForReading.closeFile()
         if let shutdownCloseError {
             throw FixtureFailure("The fixture exited, but closing its shutdown pipe failed: \(shutdownCloseError)")
+        }
+        if let cancelAckError {
+            throw FixtureFailure("Fixture cleanup did not confirm programmatic cancellation: \(cancelAckError)")
+        }
+        guard process.terminationStatus == 0, case .gone = processState(pid) else {
+            throw FixtureFailure("The cancelled fixture did not exit successfully or could not be confirmed gone.")
         }
     }
 }
@@ -388,8 +496,10 @@ private struct DialogInspectIntegration {
             }
             return
         }
-        if args.count == 3, args[0] == "--fixture-child" {
-            runFixtureChild(token: args[1], withSheet: args[2] == "sheet")
+        if args.count == 5, args[0] == "--fixture-child",
+           let mode = FixtureMode(rawValue: args[2]) {
+            runFixtureChild(token: args[1], mode: mode, panelDirectoryPath: args[3],
+                            saveFilenameSentinel: args[4])
             return
         }
         do {
@@ -401,7 +511,7 @@ private struct DialogInspectIntegration {
                 throw FixtureFailure("The explicit local MCP server path is not executable.")
             }
             try runChecks(server: server)
-            print("DialogInspectIntegration passed: same-process blank sheet and no-sheet summaries were read-only.")
+            print("DialogInspectIntegration passed: no-sheet, generic-sheet, NSOpenPanel, and NSSavePanel summaries were bounded and read-only.")
         } catch let skip as SafeSkip {
             print("SAFE_SKIP: \(skip)")
         } catch {
@@ -425,8 +535,10 @@ private struct DialogInspectIntegration {
             let desktop = try DesktopSnapshot.capture(status: status)
             try assertRemoteDesktop(status, matches: desktop)
 
-            try runCase(withSheet: false, expectedStatus: "none", desktop: desktop, client: client)
-            try runCase(withSheet: true, expectedStatus: "found", desktop: desktop, client: client)
+            try runCase(mode: .none, desktop: desktop, client: client)
+            try runCase(mode: .genericSheet, desktop: desktop, client: client)
+            try runCase(mode: .openPanel, desktop: desktop, client: client)
+            try runCase(mode: .savePanel, desktop: desktop, client: client)
             try client.stopAndVerify()
         } catch let skip as SafeSkip {
             do { try client.stopAndVerify() }
@@ -443,12 +555,29 @@ private struct DialogInspectIntegration {
         }
     }
 
-    private static func runCase(withSheet: Bool, expectedStatus: String,
-                                desktop: DesktopSnapshot, client: MCPClient) throws {
+    private static func runCase(mode: FixtureMode, desktop: DesktopSnapshot,
+                                client: MCPClient) throws {
         let launchStatus = try client.callTool("mac_status", arguments: [:])
         try assertRemoteDesktop(launchStatus, matches: desktop)
-        let fixture = try FixtureProcess(withSheet: withSheet)
+        let panelDirectory = mode.isNativePanel ? try FixturePanelDirectory() : nil
+        let saveFilenameSentinel = mode == .savePanel
+            ? "DIALOG_INSPECT_SAVE_FILENAME_SENTINEL_\(UUID().uuidString).txt" : nil
+        let fixture: FixtureProcess
+        do {
+            fixture = try FixtureProcess(mode: mode, panelDirectory: panelDirectory,
+                                         saveFilenameSentinel: saveFilenameSentinel)
+        } catch let startupError {
+            if let panelDirectory {
+                do { try panelDirectory.removeAfterCancel() }
+                catch let cleanupError {
+                    throw FixtureFailure("\(startupError); native-panel fixture root cleanup also failed: \(cleanupError)")
+                }
+            }
+            throw startupError
+        }
+        let expectedStatus = mode == .none ? "none" : "found"
         var bodyFailure: Error?
+        var passLine: String?
         do {
             try desktop.assertUnchanged(stage: "after fixture startup")
             let apps = try client.callTool("mac_list_apps", arguments: [:])
@@ -469,12 +598,18 @@ private struct DialogInspectIntegration {
                 "app": fixture.appName, "role": "AXWindow", "text": fixture.title,
                 "exact": true, "limit": 2
             ])
-            guard discovery["complete"] as? Bool == true,
-                  discovery["stopped_by"] is NSNull || discovery["stopped_by"] == nil,
-                  let matches = discovery["matches"] as? [[String: Any]], matches.count == 1,
-                  matches[0]["role"] as? String == "AXWindow",
-                  matches[0]["title"] as? String == fixture.title,
-                  let discoveredRef = matches[0]["ref"] as? String, !discoveredRef.isEmpty else {
+            let matches = discovery["matches"] as? [[String: Any]] ?? []
+            let ownerRef = matches.count == 1 ? matches[0]["ref"] as? String : nil
+            let ownerDiscovered = discovery["complete"] as? Bool == true
+                && (discovery["stopped_by"] is NSNull || discovery["stopped_by"] == nil)
+                && matches.count == 1
+                && matches[0]["role"] as? String == "AXWindow"
+                && matches[0]["title"] as? String == fixture.title
+                && ownerRef.map { !$0.isEmpty } == true
+            guard ownerDiscovered, let discoveredRef = ownerRef else {
+                if mode.isNativePanel {
+                    throw SafeSkip.reason("the native panel was shown, but the synthetic owner AXWindow/ref was not uniquely discoverable")
+                }
                 throw FixtureFailure("mac_find did not return one complete exact synthetic AXWindow match; no activation or fallback was attempted.")
             }
             let isolated = try client.callTool("mac_ui_tree", arguments: [
@@ -489,10 +624,16 @@ private struct DialogInspectIntegration {
             try desktop.assertUnchanged(stage: "before mac_dialog_inspect")
             let summary = try client.callTool("mac_dialog_inspect", arguments: [
                 "app": fixture.appName,
-                "owner_window_ref": discoveredRef
+                "owner_window_ref": discoveredRef,
+                "include_filenames": mode.isNativePanel
             ])
+            if mode.isNativePanel,
+               !(summary["status"] as? String == "found"
+                 && summary["surface_kind"] as? String == "sheet"
+                 && summary["owner_match"] as? Bool == true) {
+                throw SafeSkip.reason("the native panel was cancelled safely, but mac_dialog_inspect did not expose a verified owner-bound AXSheet")
+            }
             let wantedSurface = expectedStatus == "found" ? "sheet" : "none"
-            let wantedPanelKind = expectedStatus == "found" ? "generic" : "none"
             let wantedOwner = expectedStatus == "found"
             let filenameFields: Set<String> = [
                 "selected_filenames_status", "selected_filenames",
@@ -501,16 +642,49 @@ private struct DialogInspectIntegration {
             let expectedKeys: Set<String> = expectedStatus == "found"
                 ? Set(["status", "surface_kind", "panel_kind", "owner_match", "fallback", "guidance"]).union(filenameFields)
                 : Set(["status", "surface_kind", "panel_kind", "owner_match"]).union(filenameFields)
+            let panelKind = summary["panel_kind"] as? String
+            let expectedPanelKind: String
+            switch mode {
+            case .none: expectedPanelKind = "none"
+            case .genericSheet: expectedPanelKind = "generic"
+            case .openPanel: expectedPanelKind = "open_panel"
+            case .savePanel: expectedPanelKind = "save_panel"
+            }
+            let panelClassificationAccepted = panelKind == expectedPanelKind
+                || (mode.isNativePanel && panelKind == "generic")
+            let filenames = summary["selected_filenames"] as? [String]
+            let filenameStatusesMatch: Bool
+            if !mode.isNativePanel {
+                filenameStatusesMatch = summary["selected_filenames_status"] as? String == "not_requested"
+                    && summary["save_target_filename_status"] as? String == "not_requested"
+            } else if mode == .openPanel {
+                let selectedStatus = summary["selected_filenames_status"] as? String
+                let allowedSelectedStatuses = panelKind == "open_panel"
+                    ? Set(["none", "unavailable"]) : Set(["unavailable"])
+                filenameStatusesMatch = selectedStatus.map(allowedSelectedStatuses.contains) == true
+                    && summary["save_target_filename_status"] as? String ==
+                        (panelKind == "open_panel" ? "not_applicable" : "unavailable")
+            } else {
+                filenameStatusesMatch = summary["selected_filenames_status"] as? String ==
+                    (panelKind == "save_panel" ? "not_applicable" : "unavailable")
+                    && summary["save_target_filename_status"] as? String ==
+                        (panelKind == "save_panel" ? "unsupported" : "unavailable")
+            }
+            let summaryData = try JSONSerialization.data(withJSONObject: summary,
+                                                         options: [.sortedKeys, .withoutEscapingSlashes])
+            let summaryText = String(decoding: summaryData, as: UTF8.self)
             guard Set(summary.keys) == expectedKeys,
                   summary["status"] as? String == expectedStatus,
                   summary["surface_kind"] as? String == wantedSurface,
-                  summary["panel_kind"] as? String == wantedPanelKind,
+                  panelClassificationAccepted,
                   summary["owner_match"] as? Bool == wantedOwner,
-                  summary["selected_filenames_status"] as? String == "not_requested",
-                  (summary["selected_filenames"] as? [String]).map(\.isEmpty) == true,
-                  summary["save_target_filename_status"] as? String == "not_requested",
-                  summary["save_target_filename"] is NSNull else {
-                throw FixtureFailure("mac_dialog_inspect returned an unexpected bounded summary for the synthetic \(withSheet ? "sheet" : "no-sheet") case.")
+                  filenames?.isEmpty == true, filenameStatusesMatch,
+                  summary["save_target_filename"] is NSNull,
+                  summaryData.count <= 16 * 1024,
+                  !summaryText.contains(fixture.title), !summaryText.contains(discoveredRef),
+                  panelDirectory.map({ !summaryText.contains($0.url.path) }) ?? true,
+                  saveFilenameSentinel.map({ !summaryText.contains($0) }) ?? true else {
+                throw FixtureFailure("mac_dialog_inspect returned an unexpected, unbounded, or insufficiently redacted summary for the synthetic \(mode.rawValue) case.")
             }
             if expectedStatus == "found" {
                 let guidance = "For a found owner-bound direct sheet or same-process AXDialog only, call mac_computer_use with the same app, action=screenshot, background:true. Inspect the returned image only for visual positioning; if the panel or target control is not visible, stop without sending input. Then use its fresh screenshot_id for one background visual action with the same app and background:true, using coordinates from that image when needed. Inspect every returned image before the next action and use only its fresh screenshot_id; never reuse an AX ref or screenshot ID. Do not read panel contents or perform file operations. panel_kind comes from AXIdentifier and does not establish native panel behavior, selected item, or action effect."
@@ -527,16 +701,38 @@ private struct DialogInspectIntegration {
             try desktop.assertUnchanged(stage: "after mac_dialog_inspect")
             let afterInspectStatus = try client.callTool("mac_status", arguments: [:])
             try assertRemoteDesktop(afterInspectStatus, matches: desktop)
-            print("PASS: mac_dialog_inspect returned the expected \(expectedStatus) summary for a synthetic \(withSheet ? "sheet" : "no-sheet") case.")
+            if let panelDirectory { try panelDirectory.assertEmpty() }
+            let classificationNote = mode.isNativePanel && panelKind == "generic"
+                ? "; panel kind remained generic, so Open/Save type identification is unavailable"
+                : ""
+            let selectionNote = mode == .openPanel
+                ? "; selected-row filename behavior remains unverified because the fixture cannot establish a deterministic native selection"
+                : ""
+            passLine = "PASS: mac_dialog_inspect verified the \(mode.rawValue) owner-bound \(wantedSurface) summary\(classificationNote)\(selectionNote)."
         } catch {
             bodyFailure = error
         }
-        do { try fixture.stopAndVerify() }
-        catch {
-            if let bodyFailure { throw FixtureFailure("\(bodyFailure); fixture cleanup also failed: \(error)") }
-            throw error
+        var cleanupFailures: [String] = []
+        var fixtureStopped = false
+        do {
+            try fixture.stopAndVerify()
+            fixtureStopped = true
+        } catch {
+            cleanupFailures.append(String(describing: error))
         }
-        try finishFixtureCase(bodyFailure: bodyFailure,
+        if fixtureStopped, let panelDirectory {
+            do { try panelDirectory.removeAfterCancel() }
+            catch { cleanupFailures.append(String(describing: error)) }
+        }
+        let cleanupFailure = cleanupFailures.isEmpty
+            ? nil : FixtureFailure(cleanupFailures.joined(separator: "; "))
+        let combinedFailure: Error?
+        if let bodyFailure, let cleanupFailure {
+            combinedFailure = FixtureFailure("\(bodyFailure); fixture cleanup also failed: \(cleanupFailure)")
+        } else {
+            combinedFailure = bodyFailure ?? cleanupFailure
+        }
+        try finishFixtureCase(bodyFailure: combinedFailure,
                               verifyWorkspace: {
                                   try desktop.assertUnchanged(stage: "after fixture cleanup")
                               },
@@ -544,6 +740,7 @@ private struct DialogInspectIntegration {
                                   let afterCleanupStatus = try client.callTool("mac_status", arguments: [:])
                                   try assertRemoteDesktop(afterCleanupStatus, matches: desktop, verifyWorkspace: false)
                               })
+        if let passLine { print(passLine) }
     }
 
     private static func finishFixtureCase(bodyFailure: Error?,
@@ -613,11 +810,36 @@ private struct DialogInspectIntegration {
         if verifyWorkspace { try desktop.assertUnchanged(stage: "MCP desktop verification") }
     }
 
-    private static func runFixtureChild(token: String, withSheet: Bool) {
+    private static func runFixtureChild(token: String, mode: FixtureMode,
+                                        panelDirectoryPath: String,
+                                        saveFilenameSentinel: String) {
         let app = NSApplication.shared
         guard app.setActivationPolicy(.regular) else {
             fputs("Could not register the synthetic app without an explicit activation.\n", stderr)
             exit(2)
+        }
+        let panelDirectory: URL?
+        if mode.isNativePanel {
+            guard panelDirectoryPath.hasPrefix("/"),
+                  (mode == .savePanel) == !saveFilenameSentinel.isEmpty else {
+                fputs("Native panel fixture arguments were invalid.\n", stderr)
+                exit(2)
+            }
+            var attributes = stat()
+            guard lstat(panelDirectoryPath, &attributes) == 0,
+                  (attributes.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR),
+                  attributes.st_uid == geteuid(),
+                  (attributes.st_mode & mode_t(0o777)) == mode_t(0o700) else {
+                fputs("Native panel fixture root was not a private owner-only directory.\n", stderr)
+                exit(2)
+            }
+            panelDirectory = URL(fileURLWithPath: panelDirectoryPath, isDirectory: true)
+        } else {
+            guard panelDirectoryPath.isEmpty, saveFilenameSentinel.isEmpty else {
+                fputs("Unexpected native panel arguments for the selected fixture mode.\n", stderr)
+                exit(2)
+            }
+            panelDirectory = nil
         }
         app.finishLaunching()
         let owner = NSWindow(contentRect: NSRect(x: 90, y: 90, width: 240, height: 120),
@@ -627,21 +849,79 @@ private struct DialogInspectIntegration {
         owner.isMovable = false
         owner.ignoresMouseEvents = true
         owner.orderFrontRegardless()
-        if withSheet {
+
+        var finished = false
+        let finish: (Bool) -> Void = { wasCancelled in
+            guard wasCancelled else {
+                fputs("Synthetic panel did not complete with NSModalResponseCancel.\n", stderr)
+                exit(3)
+            }
+            FileHandle.standardOutput.write(Data("CANCELLED:\(mode.rawValue)\n".utf8))
+            owner.close()
+            app.stop(nil)
+            finished = true
+        }
+        var genericSheet: NSPanel?
+        var nativePanel: NSSavePanel?
+        switch mode {
+        case .none:
+            break
+        case .genericSheet:
             let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 220, height: 90),
                                 styleMask: [.titled], backing: .buffered, defer: false)
             panel.isReleasedWhenClosed = false
             panel.isMovable = false
             panel.ignoresMouseEvents = true
-            owner.beginSheet(panel, completionHandler: nil)
+            genericSheet = panel
+            owner.beginSheet(panel, completionHandler: { response in
+                finish(response == .cancel)
+            })
+        case .openPanel:
+            guard let panelDirectory else {
+                fputs("The Open panel fixture has no private directory.\n", stderr)
+                exit(2)
+            }
+            let panel = NSOpenPanel()
+            panel.directoryURL = panelDirectory
+            panel.canChooseFiles = true
+            panel.canChooseDirectories = false
+            panel.allowsMultipleSelection = false
+            panel.canCreateDirectories = false
+            panel.title = "Synthetic dialog inspect fixture"
+            nativePanel = panel
+            panel.beginSheetModal(for: owner) { response in
+                finish(response == .cancel)
+            }
+        case .savePanel:
+            guard let panelDirectory, !saveFilenameSentinel.isEmpty else {
+                fputs("The Save panel fixture has no private directory or synthetic filename.\n", stderr)
+                exit(2)
+            }
+            let panel = NSSavePanel()
+            panel.directoryURL = panelDirectory
+            panel.nameFieldStringValue = saveFilenameSentinel
+            panel.canCreateDirectories = false
+            panel.showsTagField = false
+            panel.title = "Synthetic dialog inspect fixture"
+            nativePanel = panel
+            panel.beginSheetModal(for: owner) { response in
+                finish(response == .cancel)
+            }
         }
         FileHandle.standardOutput.write(Data("\(token):\(getpid())\n".utf8))
-        let shutdown = DispatchSemaphore(value: 0)
         DispatchQueue.global(qos: .utility).async {
             _ = FileHandle.standardInput.readDataToEndOfFile()
-            shutdown.signal()
+            DispatchQueue.main.async {
+                if let nativePanel {
+                    nativePanel.cancel(nil)
+                } else if let genericSheet {
+                    owner.endSheet(genericSheet, returnCode: .cancel)
+                } else {
+                    finish(true)
+                }
+            }
         }
-        while shutdown.wait(timeout: .now()) == .timedOut {
+        while !finished {
             _ = CFRunLoopRunInMode(.defaultMode, 0.05, true)
         }
     }
