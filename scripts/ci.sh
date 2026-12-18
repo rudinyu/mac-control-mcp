@@ -122,6 +122,11 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   -o "$project_dir/.build/menu-bar-extra-discovery-tests"
 (
   set -f; IFS=$line_break
+  swiftc -module-cache-path "$cache" -parse-as-library $(project_files "$runtime_app_version_test_sources") \
+    -o "$project_dir/.build/runtime-app-version-tests"
+)
+(
+  set -f; IFS=$line_break
   swiftc -module-cache-path "$cache" -parse-as-library $(project_files "$dock_application_item_test_sources") \
     -o "$project_dir/.build/dock-application-item-discovery-tests"
 )
@@ -301,6 +306,7 @@ swiftc -module-cache-path "$cache" -parse-as-library \
 "$project_dir/.build/screenshot-markup-tests"
 "$project_dir/.build/ref-registry-tests"
 "$project_dir/.build/menu-bar-extra-discovery-tests"
+"$project_dir/.build/runtime-app-version-tests"
 "$project_dir/.build/dock-application-item-discovery-tests"
 "$project_dir/.build/menu-path-tests"
 "$project_dir/.build/menu-path-appkit-integration"
