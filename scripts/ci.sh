@@ -14,6 +14,21 @@ xcrun --sdk macosx clang -fobjc-arc -target "$(uname -m)-apple-macos14" -isysroo
   -o "$project_dir/.build/agent-display-private-api-tests"
 "$project_dir/.build/agent-display-private-api-tests"
 
+# Compare the compiled Swift inventory with the Objective-C guard tables for this host architecture.
+# The Objective-C dump mode reads only static tables; it never resolves private runtime classes.
+parity_build_dir=$(mktemp -d "$project_dir/.build/virtual-display-abi-parity.XXXXXX")
+trap 'rm -rf "$parity_build_dir"' EXIT
+host_arch=$(uname -m)
+swiftc -module-cache-path "$parity_build_dir/module-cache" -target "$host_arch-apple-macos14" -sdk "$sdk" -parse-as-library \
+  "$project_dir/Sources/Shared/CurtainState.swift" \
+  "$project_dir/Sources/Shared/AgentDisplayPlacement.swift" \
+  "$project_dir/Sources/MacControl/CapabilityDiagnostics.swift" \
+  "$project_dir/tests/VirtualDisplayMethodSignatureTableDump.swift" \
+  -o "$parity_build_dir/swift-signature-table"
+python3 -B "$project_dir/tests/test_virtual_display_abi_parity.py" \
+  "$project_dir/.build/agent-display-private-api-tests" \
+  "$parity_build_dir/swift-signature-table"
+
 # Tests are built here, not in build.sh, so a broken test never blocks the server from starting.
 swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/MacControl/TextSelection.swift" "$project_dir/tests/TextSelectionTests.swift" \

@@ -110,7 +110,70 @@ static void MCTestCheck(BOOL condition, const char *name) {
     }
 }
 
-int main(void) {
+static int MCTestDumpSignatureTable(void) {
+    struct {
+        const char *className;
+        const MCMethodSignature *methods;
+        size_t count;
+    } groups[] = {
+        { "CGVirtualDisplayDescriptor", kVirtualDisplayDescriptorMethods,
+          sizeof(kVirtualDisplayDescriptorMethods) / sizeof(kVirtualDisplayDescriptorMethods[0]) },
+        { "CGVirtualDisplay", kVirtualDisplayMethods,
+          sizeof(kVirtualDisplayMethods) / sizeof(kVirtualDisplayMethods[0]) },
+        { "CGVirtualDisplaySettings", kVirtualDisplaySettingsMethods,
+          sizeof(kVirtualDisplaySettingsMethods) / sizeof(kVirtualDisplaySettingsMethods[0]) },
+        { "CGVirtualDisplayMode", kVirtualDisplayModeMethods,
+          sizeof(kVirtualDisplayModeMethods) / sizeof(kVirtualDisplayModeMethods[0]) },
+    };
+    NSMutableArray<NSDictionary *> *records = [NSMutableArray array];
+    for (size_t groupIndex = 0; groupIndex < sizeof(groups) / sizeof(groups[0]); groupIndex++) {
+        NSString *className = [NSString stringWithUTF8String:groups[groupIndex].className];
+        for (size_t methodIndex = 0; methodIndex < groups[groupIndex].count; methodIndex++) {
+            const MCMethodSignature *signature = &groups[groupIndex].methods[methodIndex];
+            NSMutableArray<NSString *> *argumentEncodings = [NSMutableArray arrayWithCapacity:signature->argumentCount];
+            for (size_t argumentIndex = 0; argumentIndex < signature->argumentCount; argumentIndex++) {
+                const char *encoding = signature->argumentTypes[argumentIndex];
+                if (!encoding) {
+                    fprintf(stderr, "invalid static virtual-display signature table\n");
+                    return 1;
+                }
+                [argumentEncodings addObject:[NSString stringWithUTF8String:encoding]];
+            }
+            [records addObject:@{
+                @"class_name": className,
+                @"selector_name": [NSString stringWithUTF8String:signature->selectorName],
+                @"argument_count": @(signature->argumentCount),
+                @"return_encoding": [NSString stringWithUTF8String:signature->returnType],
+                @"argument_encodings": argumentEncodings,
+                @"implicit_argument_encodings": @[
+                    [NSString stringWithUTF8String:@encode(id)],
+                    [NSString stringWithUTF8String:@encode(SEL)]
+                ],
+            }];
+        }
+    }
+
+    NSError *error = nil;
+    NSData *json = [NSJSONSerialization dataWithJSONObject:records options:NSJSONWritingSortedKeys error:&error];
+    if (!json) {
+        fprintf(stderr, "could not serialize static virtual-display signature table: %s\n",
+                error.localizedDescription.UTF8String ?: "unknown error");
+        return 1;
+    }
+    fwrite(json.bytes, 1, json.length, stdout);
+    fputc('\n', stdout);
+    return 0;
+}
+
+int main(int argc, const char *argv[]) {
+    if (argc == 2 && strcmp(argv[1], "--dump-signature-table") == 0) {
+        return MCTestDumpSignatureTable();
+    }
+    if (argc != 1) {
+        fprintf(stderr, "usage: AgentDisplayPrivateAPITests [--dump-signature-table]\n");
+        return 2;
+    }
+
     MCTestCheck(MCTestSignatureFamilyMatches(MCTestNoMutation, 0, 0),
                 "all expected synthetic method signatures pass");
     MCTestCheck(!MCTestSignatureFamilyMatches(MCTestMissingMethod, 0, 1),
