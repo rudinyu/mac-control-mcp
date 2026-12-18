@@ -6,8 +6,8 @@ cache="$project_dir/.build/module-cache"
 . "$project_dir/scripts/sources.sh"
 "$project_dir/scripts/build.sh"
 
-# Exercise the production virtual-display ABI matcher only against synthetic runtime classes.
-# This does not resolve the private CGVirtualDisplay classes or create a display.
+# Exercise the production virtual-display guard and create lifecycle only against synthetic runtime classes.
+# This never resolves the private CGVirtualDisplay classes or creates a real display.
 sdk=$(xcrun --sdk macosx --show-sdk-path)
 xcrun --sdk macosx clang -fobjc-arc -target "$(uname -m)-apple-macos14" -isysroot "$sdk" \
   "$project_dir/tests/AgentDisplayPrivateAPITests.m" -framework Foundation -framework CoreGraphics \
