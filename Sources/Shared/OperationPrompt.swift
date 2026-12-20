@@ -1,3 +1,4 @@
+import CoreFoundation
 import Darwin
 import Foundation
 
@@ -77,6 +78,10 @@ enum OperationPromptPresentationPolicy {
 
     static func shouldPresent(toolName: String, arguments: [String: Any]) -> Bool {
         guard toolName.hasPrefix("mac_") else { return false }
+        if toolName == "mac_diagnostics" {
+            guard let probeValue = arguments["probe_browser_extensions"] else { return false }
+            if exactJSONBoolean(probeValue) == false { return false }
+        }
         if ["mac_status", "mac_curtain_status", "mac_request_screen_recording"].contains(toolName) { return false }
         if toolName == "mac_window" && arguments["action"] as? String == "list" { return false }
         if toolName == "mac_agent_display" && arguments["action"] as? String == "list" { return false }
@@ -105,6 +110,12 @@ enum OperationPromptPresentationPolicy {
         default:
             return false
         }
+    }
+
+    private static func exactJSONBoolean(_ value: Any) -> Bool? {
+        guard let number = value as? NSNumber,
+              CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
+        return number.boolValue
     }
 
     private static func nonemptyResolvedName(_ value: String?) -> String? {
