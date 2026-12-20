@@ -27,6 +27,7 @@ RUN_ENV = "MACCONTROL_RUN_VISUAL_CANDIDATE_GUI"
 IDLE_ENV = "MACCONTROL_VISUAL_CANDIDATE_USER_IDLE"
 SERVER_ENV = "MAC_CONTROL_SERVER"
 TARGET_TEXT = "CLICK TARGET"
+TARGET_TEXT_AFTER_CLICK = "CLICK RECEIVED"
 LSREGISTER = background.LSREGISTER
 
 
@@ -97,6 +98,23 @@ def _require_marker_input_refusal(error: Any, label: str) -> None:
         raise AssertionError(f"{label} failed for a reason other than the protected badge: {error!r}")
 
 
+def _require_indexed_click_result(result: Any, error: Any, requested_method: str) -> str:
+    if error is not None or not isinstance(result, dict):
+        raise AssertionError(f"The OCR-index click did not return a result: {error!r}")
+    route = result.get("method")
+    event_posted = result.get("event_posted")
+    if requested_method == "mouse":
+        if route != "mouse" or event_posted is not True:
+            raise AssertionError(f"method=mouse did not post its one targeted click: {result!r}")
+    elif requested_method == "auto":
+        if route not in {"ax_press", "mouse"} or type(event_posted) is not bool \
+                or (route == "mouse") != event_posted:
+            raise AssertionError(f"method=auto returned an inconsistent AX/mouse route: {result!r}")
+    else:
+        raise AssertionError(f"Unsupported indexed-click route expectation: {requested_method!r}")
+    return route
+
+
 class NumberedOCRCandidateContractTests(unittest.TestCase):
     def metadata(self) -> dict[str, Any]:
         return {
@@ -158,6 +176,33 @@ class NumberedOCRCandidateContractTests(unittest.TestCase):
             with self.subTest(error=error):
                 with self.assertRaises(AssertionError):
                     _require_marker_input_refusal(error, "badge")
+
+    def test_indexed_mouse_requires_a_posted_mouse_event(self) -> None:
+        self.assertEqual(_require_indexed_click_result(
+            {"method": "mouse", "event_posted": True}, None, "mouse"), "mouse")
+        for result, error in (
+            ({"method": "ax_press", "event_posted": False}, None),
+            ({"method": "mouse", "event_posted": False}, None),
+            ({"method": "mouse", "event_posted": True}, {"code": "ACTION_UNSUPPORTED"}),
+        ):
+            with self.subTest(result=result, error=error):
+                with self.assertRaises(AssertionError):
+                    _require_indexed_click_result(result, error, "mouse")
+
+    def test_indexed_auto_accepts_only_consistent_ax_or_mouse_routes(self) -> None:
+        self.assertEqual(_require_indexed_click_result(
+            {"method": "ax_press", "event_posted": False}, None, "auto"), "ax_press")
+        self.assertEqual(_require_indexed_click_result(
+            {"method": "mouse", "event_posted": True}, None, "auto"), "mouse")
+        for result in (
+            {"method": "sky_click", "event_posted": True},
+            {"method": "ax_press", "event_posted": True},
+            {"method": "mouse", "event_posted": False},
+            {"method": "mouse", "event_posted": 1},
+        ):
+            with self.subTest(result=result):
+                with self.assertRaises(AssertionError):
+                    _require_indexed_click_result(result, None, "auto")
 
 
 def _validate_preflight(mcp: background.MCPStdio) -> tuple[str, str, int, tuple[float, float]]:
@@ -361,8 +406,72 @@ def run_live_acceptance() -> None:
             raise AssertionError("A fresh screenshot did not show the receiver's click marker")
         _assert_desktop_unchanged(mcp, bundle=original_bundle, name=original_name, pid=original_pid,
                                   cursor=original_cursor, fixture_bundle=bundle_id)
-        print("PASS: numbered OCR candidate screenshot, badge click/drag refusal, one receiver click, "
-              "stale screenshot refusal, unchanged foreground and pointer")
+
+        # VIS-02: exercise the candidate-index path with mouse and auto routing.
+        mouse_capture, mouse_png = background.capture_fixture_window(
+            mcp, bundle_id, window_ref, ocr=True, number_ocr_candidates=True,
+            full_resolution=True,
+        )
+        mouse_candidate = resolve_unique_numbered_target(mouse_capture, TARGET_TEXT_AFTER_CLICK)
+        background.verify_screenshot_marker(executable, app, suffix, mouse_capture, mouse_png)
+        indexed_mouse_args = {
+            "app": bundle_id, "window": window_ref, "background": True, "action": "click",
+            "method": "mouse", "screenshot_id": mouse_capture["screenshot_id"],
+            "ocr_candidate_index": mouse_candidate["index"],
+        }
+        result, error, _content = mcp.call("mac_mouse", indexed_mouse_args)
+        mouse_route = _require_indexed_click_result(result, error, "mouse")
+        _assert_desktop_unchanged(mcp, bundle=original_bundle, name=original_name, pid=original_pid,
+                                  cursor=original_cursor, fixture_bundle=bundle_id)
+        receipt = background.wait_fixture_receipt(
+            receipt_path, mouse_down=2, mouse_up=2, clicks=2, text="", enters=0,
+            mcp=mcp, bundle_id=bundle_id, expected_pid=fixture_pid,
+        )
+        if receipt.get("click_count") != 2:
+            raise AssertionError("The indexed method=mouse click did not reach the receiver exactly once")
+
+        auto_capture, auto_png = background.capture_fixture_window(
+            mcp, bundle_id, window_ref, ocr=True, number_ocr_candidates=True,
+            full_resolution=True,
+        )
+        auto_candidate = resolve_unique_numbered_target(auto_capture, TARGET_TEXT_AFTER_CLICK)
+        background.verify_screenshot_marker(executable, app, suffix, auto_capture, auto_png)
+        if auto_capture.get("screenshot_id") == mouse_capture.get("screenshot_id"):
+            raise AssertionError("The auto-route check did not use a fresh numbered screenshot")
+        stale_args = {**indexed_mouse_args, "screenshot_id": mouse_capture["screenshot_id"]}
+        _result, error, _content = mcp.call("mac_mouse", stale_args)
+        if not isinstance(error, dict) or error.get("code") != "STALE_SCREENSHOT" \
+                or error.get("delivered") is not False:
+            raise AssertionError(f"The replaced indexed screenshot ID was not refused: {error!r}")
+        unchanged = background.wait_fixture_receipt(
+            receipt_path, mouse_down=2, mouse_up=2, clicks=2, text="", enters=0,
+            mcp=mcp, bundle_id=bundle_id, expected_pid=fixture_pid,
+        )
+        if unchanged.get("click_count") != 2:
+            raise AssertionError("A stale indexed screenshot ID reached the synthetic receiver")
+        _assert_desktop_unchanged(mcp, bundle=original_bundle, name=original_name, pid=original_pid,
+                                  cursor=original_cursor, fixture_bundle=bundle_id)
+
+        indexed_auto_args = {
+            "app": bundle_id, "window": window_ref, "background": True, "action": "click",
+            "method": "auto", "screenshot_id": auto_capture["screenshot_id"],
+            "ocr_candidate_index": auto_candidate["index"],
+        }
+        result, error, _content = mcp.call("mac_mouse", indexed_auto_args)
+        auto_route = _require_indexed_click_result(result, error, "auto")
+        _assert_desktop_unchanged(mcp, bundle=original_bundle, name=original_name, pid=original_pid,
+                                  cursor=original_cursor, fixture_bundle=bundle_id)
+        expected_mouse_events = 3 if auto_route == "mouse" else 2
+        receipt = background.wait_fixture_receipt(
+            receipt_path, mouse_down=expected_mouse_events, mouse_up=expected_mouse_events,
+            clicks=3, text="", enters=0,
+            mcp=mcp, bundle_id=bundle_id, expected_pid=fixture_pid,
+        )
+        if receipt.get("click_count") != 3:
+            raise AssertionError("The indexed method=auto click did not reach the receiver exactly once")
+        print("PASS: VIS-01 badges refused and one coordinate click verified; VIS-02 candidate-index "
+              f"mouse={mouse_route}, auto={auto_route}; each delivered one receiver click, "
+              "stale indexed screenshot refused, foreground and pointer unchanged")
     finally:
         stopped = not launch_attempted
         if launch_attempted:
@@ -416,7 +525,7 @@ def main() -> int:
         print("Supported argument: --contracts", file=sys.stderr)
         return 2
     if os.environ.get(RUN_ENV) != "1":
-        print(f"SKIP: set {RUN_ENV}=1 to opt into the synthetic VIS-01 GUI receiver acceptance")
+        print(f"SKIP: set {RUN_ENV}=1 to opt into the synthetic VIS-01/VIS-02 GUI receiver acceptance")
         return 0
     if os.environ.get(IDLE_ENV) != "1":
         print(f"SKIP: set {IDLE_ENV}=1 only while the desktop is idle")
