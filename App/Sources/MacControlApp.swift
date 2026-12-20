@@ -145,6 +145,7 @@ private struct MenuContent: View {
     var body: some View {
         Text(model.summary.text)
         Divider()
+        Button("Open Operation Timeline…") { openWindow(id: "operation-timeline") }
         Button("Open MacControl…") { open() }
             .keyboardShortcut("o")
         Button("Capture Screenshot…") { screenshot.capture() }
@@ -276,6 +277,11 @@ struct MacControlApp: App {
     var body: some Scene {
         Window("MacControl", id: "setup") {
             SetupView(model: model)
+        }
+        .windowResizability(.contentMinSize)
+
+        Window("Operation Timeline", id: "operation-timeline") {
+            OperationTimelineViewerView()
         }
         .windowResizability(.contentMinSize)
 

@@ -343,6 +343,12 @@ python3 -B "$project_dir/tests/test_browser_native_host_bridge_e2e.py" \
 sh "$project_dir/scripts/check-localization.sh"
 "$project_dir/.build/container-runtime-tests"
 "$project_dir/.build/app-logic-tests"
+# Exercise the timeline viewer's strict JSON/frame parser and in-memory model without opening a window or file panel.
+swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/App/Sources/OperationTimelineViewer.swift" \
+  "$project_dir/tests/OperationTimelineViewerModelTests.swift" \
+  -o "$project_dir/.build/operation-timeline-viewer-model-tests"
+"$project_dir/.build/operation-timeline-viewer-model-tests"
 python3 "$project_dir/tests/test_mcp_server.py" "$project_dir/.build/fake-mcp-server"
 python3 -B "$project_dir/tests/test_protocol_environment.py"
 python3 -B "$project_dir/tests/test_dialog_inspect_stdio_smoke.py" "$project_dir/.build/mac-control-mcp"
