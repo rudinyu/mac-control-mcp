@@ -382,15 +382,30 @@ def _assert_fixture_apps(mcp: MCPClient, expected: list[tuple[str, str, int]]) -
 
 
 def _assert_unique_bundle_result(
-    result: dict, bundle_id: str, pid: int, title: str
+    result: dict | None, bundle_id: str, pid: int, title: str
 ) -> None:
-    item = result.get("item")
-    if (result.get("status") != "found" or result.get("complete") is not True
-            or result.get("bundle_id") != bundle_id or result.get("pid") != pid
-            or not isinstance(item, dict) or item.get("index", 0) < 1
-            or item.get("label") != title or item.get("label_truncated") is not False):
+    if not isinstance(result, dict) or result.get("status") != "found":
         raise AcceptanceFailure(
-            "unique exact bundle query did not find one matching Dock item", reason_code="DOCK-01"
+            "unique exact bundle query returned no item", reason_code="DOCK-05"
+        )
+    if result.get("complete") is not True:
+        raise AcceptanceFailure(
+            "unique exact bundle query result was incomplete", reason_code="DOCK-06"
+        )
+    if result.get("bundle_id") != bundle_id or result.get("pid") != pid:
+        raise AcceptanceFailure(
+            "unique exact bundle query identity did not match", reason_code="DOCK-07"
+        )
+    item = result.get("item")
+    index = item.get("index") if isinstance(item, dict) else None
+    if (not isinstance(item, dict) or not isinstance(index, int)
+            or isinstance(index, bool) or index < 1):
+        raise AcceptanceFailure(
+            "unique exact bundle query returned an invalid item", reason_code="DOCK-08"
+        )
+    if item.get("label") != title or item.get("label_truncated") is not False:
+        raise AcceptanceFailure(
+            "unique exact bundle query label did not match", reason_code="DOCK-09"
         )
 
 
@@ -593,7 +608,7 @@ class RunnerContractTests(unittest.TestCase):
                 pid,
                 title,
             )
-        self.assertEqual(caught.exception.reason_code, "DOCK-01")
+        self.assertEqual(caught.exception.reason_code, "DOCK-09")
 
         client = mock.Mock()
         client.preflight.side_effect = AcceptanceFailure(
@@ -608,7 +623,7 @@ class RunnerContractTests(unittest.TestCase):
         with mock.patch(__name__ + ".MCPClient", return_value=client), redirect_stderr(output):
             self.assertEqual(_run_acceptance(Path(secret_path)), 1)
 
-        self.assertIn("reason_code=DOCK-01", output.getvalue())
+        self.assertIn("reason_code=DOCK-09", output.getvalue())
         self.assertIn("reason_code=CLEANUP-05", output.getvalue())
         for sensitive_value in (bundle_id, str(pid), secret_path, title, "Wrong Private Label"):
             self.assertNotIn(sensitive_value, output.getvalue())
@@ -623,6 +638,53 @@ class RunnerContractTests(unittest.TestCase):
         self.assertIn("reason_code=RUN-99", unexpected_output.getvalue())
         for sensitive_value in (bundle_id, str(pid), secret_path, title):
             self.assertNotIn(sensitive_value, unexpected_output.getvalue())
+
+    def test_unique_bundle_failure_branches_have_stable_safe_codes(self) -> None:
+        bundle_id = "org.example.private.fixture"
+        title = "Private Fixture App"
+        pid = 48291
+        complete_result = {
+            "status": "found", "complete": True, "bundle_id": bundle_id, "pid": pid,
+            "item": {"index": 1, "label": title, "label_truncated": False},
+        }
+
+        incomplete_result = dict(complete_result, complete=False)
+        bundle_mismatch = dict(complete_result, bundle_id="org.example.other.fixture")
+        pid_mismatch = dict(complete_result, pid=pid + 1)
+        missing_item = dict(complete_result, item=None)
+        invalid_index = dict(
+            complete_result,
+            item={"index": True, "label": title, "label_truncated": False},
+        )
+        label_mismatch = dict(
+            complete_result,
+            item={"index": 1, "label": "Wrong Private Label", "label_truncated": False},
+        )
+        truncated_label = dict(
+            complete_result,
+            item={"index": 1, "label": title, "label_truncated": True},
+        )
+        cases = (
+            ("absent result", None, "DOCK-05"),
+            ("incomplete result", incomplete_result, "DOCK-06"),
+            ("bundle identity mismatch", bundle_mismatch, "DOCK-07"),
+            ("pid identity mismatch", pid_mismatch, "DOCK-07"),
+            ("absent item", missing_item, "DOCK-08"),
+            ("invalid item index", invalid_index, "DOCK-08"),
+            ("label mismatch", label_mismatch, "DOCK-09"),
+            ("truncated label", truncated_label, "DOCK-09"),
+        )
+
+        for description, result, expected_code in cases:
+            with self.subTest(branch=description):
+                with self.assertRaises(AcceptanceFailure) as caught:
+                    _assert_unique_bundle_result(result, bundle_id, pid, title)
+                self.assertEqual(caught.exception.reason_code, expected_code)
+                self.assertEqual(_reason_code_for(caught.exception), expected_code)
+                for sensitive_value in (
+                    bundle_id, str(pid), title, "Wrong Private Label", "/private/fixture.app"
+                ):
+                    self.assertNotIn(sensitive_value, str(caught.exception))
 
     def test_invalid_server_path_error_does_not_echo_path(self) -> None:
         secret_path = "/private/tmp/mac-control-secret-server"
