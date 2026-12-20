@@ -185,6 +185,10 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/MacControl/SkyLightWindowCapture.swift" "$project_dir/tests/SkyLightWindowCaptureTests.swift" \
   -o "$project_dir/.build/skylight-window-capture-tests"
 swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/Sources/MacControl/ScreenshotWindowIdentity.swift" \
+  "$project_dir/tests/ScreenshotWindowIdentityTests.swift" \
+  -o "$project_dir/.build/screenshot-window-identity-tests"
+swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/Shared/CurtainState.swift" "$project_dir/Sources/Shared/AgentDisplayPlacement.swift" \
   "$project_dir/Sources/MacControl/CapabilityDiagnostics.swift" \
   "$project_dir/tests/CapabilityDiagnosticsTests.swift" \
@@ -321,6 +325,7 @@ swiftc -module-cache-path "$installer_helper_build_dir/module-cache" -parse-as-l
 "$project_dir/.build/menu-path-appkit-integration"
 "$project_dir/.build/window-discovery-tests"
 "$project_dir/.build/skylight-window-capture-tests"
+"$project_dir/.build/screenshot-window-identity-tests"
 "$project_dir/.build/capability-diagnostics-tests"
 "$project_dir/.build/computer-use-sky-click-policy-tests"
 "$project_dir/.build/computer-use-mouse-modifier-tests"

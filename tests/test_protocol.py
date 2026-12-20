@@ -2207,17 +2207,19 @@ class BackgroundMouseFallbackSourceContractTests(unittest.TestCase):
         self.assertIn("staleAXWindowRef = true", preflight)
 
         identity = self.screenshot_window_identity
-        for condition in (
-            "displayGeometryList() == topology",
-            "processStartTime(target.pid)",
-            "screenshotFramesMatch(target.frame, target.screenWindow.frame)",
-            "$0.windowID == target.windowID",
-            "$0.owningApplication?.processID == target.pid",
-            "screenshotFramesMatch($0.frame, target.screenWindow.frame)",
-            "screenshotWindowTitlesMatch($0.title, target.title)",
+        for helper in (
+            "ScreenshotWindowIdentity.topologyIsUnchanged",
+            "ScreenshotWindowIdentity.processStartMatches",
+            "ScreenshotWindowIdentity.accessibilityWindowIDMatches",
+            "ScreenshotWindowIdentity.accessibilityGeometryMatchesWhenWindowIDUnavailable",
+            "ScreenshotWindowIdentity.skyLightCaptureIsEligible",
+            "ScreenshotWindowIdentity.skyLightCurrentQuartzMatches",
+            "ScreenshotWindowIdentity.matchCounts",
         ):
-            self.assertIn(condition, identity)
+            self.assertIn(helper, identity)
         self.assertIn("target.captureMethod == .skyLight", identity)
+        self.assertIn("matches.hasUniqueExactMatch", identity)
+        self.assertIn("visibleMatches.hasUniqueExactMatch", identity)
 
         self.assertIn("if input.staleAXWindowRef", self.mouse_dispatch)
         self.assertIn("catch let failure as ToolFailure where failure.kind == .staleRef", self.mouse_dispatch)

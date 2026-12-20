@@ -666,24 +666,19 @@ private func appProperty(_ use: String) -> [String: Any] {
 }
 
 private func screenshotValidWindowFrame(_ frame: CGRect) -> Bool {
-    frame.origin.x.isFinite && frame.origin.y.isFinite && frame.width.isFinite && frame.height.isFinite
-        && frame.width > 0 && frame.height > 0
+    ScreenshotWindowIdentity.validFrame(frame)
 }
 
 private func screenshotFramesMatch(_ first: CGRect, _ second: CGRect) -> Bool {
-    screenshotValidWindowFrame(first) && screenshotValidWindowFrame(second)
-        && abs(first.minX - second.minX) <= 1 && abs(first.minY - second.minY) <= 1
-        && abs(first.width - second.width) <= 1 && abs(first.height - second.height) <= 1
+    ScreenshotWindowIdentity.framesMatch(first, second)
 }
 
 private func screenshotWindowTitle(_ title: String?) -> String? {
-    guard let title else { return nil }
-    let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-    return trimmed.isEmpty ? nil : trimmed
+    ScreenshotWindowIdentity.normalizedTitle(title)
 }
 
 private func screenshotWindowTitlesMatch(_ screenTitle: String?, _ accessibilityTitle: String?) -> Bool {
-    screenshotWindowTitle(screenTitle) == screenshotWindowTitle(accessibilityTitle)
+    ScreenshotWindowIdentity.titlesMatch(screenTitle, accessibilityTitle)
 }
 
 private let activationTimeout: TimeInterval = 2
@@ -7184,55 +7179,71 @@ private final class MacControlServer: MCPServer {
     // continue when process, display, ScreenCaptureKit window, owner, title, and geometry still match.
     private func requireScreenshotWindowIdentityStillCurrent(_ target: ScreenshotWindowTarget,
                                                                topology: [DisplayGeometry]) throws {
-        guard displayGeometryList() == topology else {
+        guard ScreenshotWindowIdentity.topologyIsUnchanged(captured: topology, current: displayGeometryList()) else {
             throw ToolFailure("The display topology changed during capture; take another screenshot before using coordinates.", .staleScreenshot)
         }
         guard let processStart = processStartTime(target.pid),
-              processStart.tv_sec == target.processStart.tv_sec,
-              processStart.tv_usec == target.processStart.tv_usec else {
+              ScreenshotWindowIdentity.processStartMatches(
+                expected: .init(seconds: Int64(target.processStart.tv_sec),
+                                microseconds: Int64(target.processStart.tv_usec)),
+                current: .init(seconds: Int64(processStart.tv_sec), microseconds: Int64(processStart.tv_usec))) else {
             throw ToolFailure("The target app quit or relaunched during capture; take another screenshot.", .staleScreenshot)
         }
-        guard target.accessibilityWindowID == nil || target.accessibilityWindowID == target.windowID else {
+        guard ScreenshotWindowIdentity.accessibilityWindowIDMatches(
+            accessibilityWindowID: target.accessibilityWindowID, screenCaptureKitWindowID: target.windowID) else {
             throw ToolFailure("The captured Accessibility and ScreenCaptureKit window IDs no longer agree; take another screenshot.", .staleScreenshot)
         }
-        if target.accessibilityWindowID == nil,
-           !screenshotFramesMatch(target.frame, target.screenWindow.frame) {
+        guard ScreenshotWindowIdentity.accessibilityGeometryMatchesWhenWindowIDUnavailable(
+            accessibilityWindowID: target.accessibilityWindowID, accessibilityFrame: target.frame,
+            screenCaptureKitFrame: target.screenWindow.frame) else {
             throw ToolFailure("The captured Accessibility and ScreenCaptureKit geometry no longer agrees; take another screenshot.", .staleScreenshot)
         }
 
         if target.captureMethod == .skyLight {
-            guard target.accessibilityWindowID == target.windowID,
-                  target.accessibilityMinimized == false,
-                  NSRunningApplication(processIdentifier: target.pid)?.isHidden == false,
-                  let capturedQuartz = target.quartzWindow,
-                  capturedQuartz.isEligibleForPrivateCapture,
+            let capturedQuartz = target.quartzWindow
+            let capturedEvidence = capturedQuartz.map {
+                ScreenshotWindowIdentity.QuartzWindow(
+                    windowID: $0.windowID, ownerPID: $0.ownerPID, frame: $0.frame,
+                    isEligibleForPrivateCapture: $0.isEligibleForPrivateCapture, sharingState: $0.sharingState)
+            }
+            guard ScreenshotWindowIdentity.skyLightCaptureIsEligible(
+                    accessibilityWindowID: target.accessibilityWindowID, windowID: target.windowID,
+                    accessibilityMinimized: target.accessibilityMinimized,
+                    applicationHidden: NSRunningApplication(processIdentifier: target.pid)?.isHidden,
+                    capturedWindow: capturedEvidence),
+                  let capturedEvidence,
                   let currentQuartz = SkyLightWindowCapture.publicQuartzWindow(windowID: target.windowID,
                                                                                ownerPID: target.pid),
-                  currentQuartz.isEligibleForPrivateCapture,
-                  currentQuartz.sharingState == capturedQuartz.sharingState,
-                  screenshotFramesMatch(currentQuartz.frame, capturedQuartz.frame) else {
+                  ScreenshotWindowIdentity.skyLightCurrentQuartzMatches(
+                    expectedWindowID: target.windowID, expectedOwnerPID: target.pid,
+                    capturedWindow: capturedEvidence,
+                    currentWindow: .init(
+                        windowID: currentQuartz.windowID, ownerPID: currentQuartz.ownerPID,
+                        frame: currentQuartz.frame,
+                        isEligibleForPrivateCapture: currentQuartz.isEligibleForPrivateCapture,
+                        sharingState: currentQuartz.sharingState)) else {
                 throw ToolFailure("The selected window no longer has the same exact capture identity and public permission; no coordinate baseline was kept.", .staleScreenshot)
             }
         }
 
         let content = try screenshotShareableContent()
-        let matches = content.windows.filter {
-            $0.windowID == target.windowID
-                && $0.owningApplication?.processID == target.pid
-                && screenshotFramesMatch($0.frame, target.screenWindow.frame)
-                && screenshotWindowTitlesMatch($0.title, target.title)
-        }
-        guard matches.count == 1 else {
+        let matches = ScreenshotWindowIdentity.matchCounts(
+            candidates: content.windows.map {
+                .init(windowID: $0.windowID, ownerPID: $0.owningApplication?.processID,
+                      frame: $0.frame, title: $0.title)
+            },
+            windowID: target.windowID, ownerPID: target.pid, frame: target.screenWindow.frame, title: target.title)
+        guard matches.hasUniqueExactMatch else {
             throw ToolFailure("The exact screenshot window is no longer uniquely present with the same owner, title, and geometry; take another screenshot.", .staleScreenshot)
         }
 
         if target.element == nil {
-            let visible = onScreenQuartzWindows().filter {
-                $0.pid == target.pid && $0.windowID == target.windowID
-                    && screenshotFramesMatch($0.frame, target.frame)
-                    && screenshotWindowTitlesMatch($0.title, target.title)
-            }
-            guard visible.count == 1 else {
+            let visibleMatches = ScreenshotWindowIdentity.matchCounts(
+                candidates: onScreenQuartzWindows().map {
+                    .init(windowID: $0.windowID, ownerPID: $0.pid, frame: $0.frame, title: $0.title)
+                },
+                windowID: target.windowID, ownerPID: target.pid, frame: target.frame, title: target.title)
+            guard visibleMatches.hasUniqueExactMatch else {
                 throw ToolFailure("The captured custom window is no longer the same unique visible window; no background input was sent.", .staleScreenshot)
             }
         }
