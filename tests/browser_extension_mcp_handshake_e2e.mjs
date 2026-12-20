@@ -476,6 +476,18 @@ async function runFixture(serverPath, hostPath) {
     assert.equal(hostChild.exitCode, null, "production native host exited after the ready handshake");
     assert.equal(serverChild.exitCode, null, "production MCP server exited after the ready handshake");
 
+    const diagnostics = await mcp.request("tools/call", {
+      name: "mac_diagnostics",
+      arguments: {},
+    });
+    assert(Array.isArray(diagnostics.content) && diagnostics.structuredContent,
+      "default mac_diagnostics did not return its structured report");
+    for (const browser of ["chrome", "firefox"]) {
+      assert.equal(diagnostics.structuredContent.browser_bridges?.[browser]?.error_code,
+        "extension_connection_not_probed",
+        `default mac_diagnostics probed ${browser} despite its absent opt-in`);
+    }
+
     assertPrivateSocket(socketPath);
     assert.deepEqual(chromeFixture.nativeHostCalls, [NATIVE_HOST_NAME],
       "extension connected to an unexpected native host or connected more than once");
@@ -485,11 +497,13 @@ async function runFixture(serverPath, hostPath) {
       "extension accessed tabs, page data, or an unapproved browser API");
     assert.deepEqual(plain(chromeFixture.postedMessages), [{ type: "hello", browser: BROWSER }],
       "extension sent an unexpected Native Messaging payload or diagnostics request");
+    assert.deepEqual(nativeReader.frames, [],
+      "default mac_diagnostics sent a browser diagnostics ping over Native Messaging");
     await Promise.all(chromeFixture.pendingWrites);
     assert.equal(chromeFixture.hooks.onNativeMessage.count(), 1,
       "production extension installed an unexpected Native Messaging listener");
-    assert.deepEqual(mcp.requests, ["initialize", "tools/list"],
-      "fixture sent an MCP request outside initialize and tools/list");
+    assert.deepEqual(mcp.requests, ["initialize", "tools/list", "tools/call"],
+      "fixture sent an MCP request outside initialize, tools/list, and default diagnostics");
     assert.deepEqual(mcp.notifications, ["notifications/initialized"],
       "fixture sent an unexpected MCP notification");
   } finally {
@@ -513,7 +527,7 @@ async function main() {
   const serverPath = validateExecutable(serverArgument, "production mac-control-mcp binary");
   const hostPath = validateExecutable(hostArgument, "production mac-control-browser-host binary");
   await runFixture(serverPath, hostPath);
-  process.stdout.write("PASS: production MCP initialize/tools/list and Chrome extension/native-host handshake completed on a private socket; no tools/call, browser, page data, GUI, profile, site, or Safari was used.\n");
+  process.stdout.write("PASS: production MCP initialize/tools/list/default mac_diagnostics and Chrome extension/native-host handshake completed on a private socket; default diagnostics sent no browser ping and the extension read no page data.\n");
 }
 
 main().catch(error => {

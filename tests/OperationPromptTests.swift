@@ -18,6 +18,7 @@ private struct OperationPromptTests {
         }
         testClientNameSanitizationAndFallback()
         testPresentationContextAndCapturePolicy()
+        try testDiagnosticsPromptRequiresExactOptIn()
         try testOverviewAggregatesHelpersFromNeutralRuntime()
         try testOverviewBoundsEntriesAndLeavesExpiredRecordsUntouched()
         try testOverviewUsesUnavailableForMissingOrCorruptRegistry()
@@ -137,6 +138,35 @@ private struct OperationPromptTests {
                 bundleIdentifier: OperationPromptWindowPolicy.helperBundleIdentifier)
               && !OperationPromptWindowPolicy.excludesCaptureWindow(bundleIdentifier: "com.apple.Safari"),
               "display-capture policy filters only Helper windows")
+    }
+
+    private static func testDiagnosticsPromptRequiresExactOptIn() throws {
+        let defaultContext = OperationPromptPresentationPolicy.context(
+            toolName: "mac_diagnostics", arguments: [:], clientName: "Codex")
+        check(defaultContext == nil,
+              "default read-only diagnostics does not present a Helper operation prompt")
+
+        let falseArguments = try diagnosticsArguments("false")
+        check(OperationPromptPresentationPolicy.context(
+            toolName: "mac_diagnostics", arguments: falseArguments, clientName: "Codex") == nil,
+              "an exact JSON false diagnostics opt-in does not present a Helper operation prompt")
+
+        for value in ["true", "0", "1", "\"false\"", "null", "[]", "{}"] {
+            let arguments = try diagnosticsArguments(value)
+            check(OperationPromptPresentationPolicy.context(
+                toolName: "mac_diagnostics", arguments: arguments,
+                clientName: "Codex", desktopName: "Desktop")
+                == OperationPromptContext(clientName: "Codex", targetApp: "Desktop", location: .desktop),
+                  "diagnostics value \(value) keeps its visible prompt unless it is the exact JSON false boolean")
+        }
+    }
+
+    private static func diagnosticsArguments(_ probeValue: String) throws -> [String: Any] {
+        let data = Data("{\"probe_browser_extensions\":\(probeValue)}".utf8)
+        guard let arguments = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            fatalError("synthetic mac_diagnostics arguments were not a JSON object")
+        }
+        return arguments
     }
 
     private static func testOverviewAggregatesHelpersFromNeutralRuntime() throws {
