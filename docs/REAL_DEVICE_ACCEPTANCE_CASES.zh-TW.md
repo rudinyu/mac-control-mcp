@@ -466,10 +466,10 @@
 
 ### TL-02：含遮蔽畫面的完整視覺 timeline UI
 
-- **狀態：PARTIAL（metadata 靜態 HTML renderer、經驗證的 masked PNG 與預設關閉的 sync／async `mac_screenshot_markup` opt-in capture 已有本機 synthetic fixture；live screenshot 擷取、native UI 與真機 acceptance 仍 NOT RUN）。**`OperationTimeline.to_html()` 只輸出有界、自包含、無 JavaScript HTML；若 timeline 有 caller 明確附加且驗證通過的 frame，會嵌入其 masked PNG，不讀取 raw pixels 或自動擷取。native transport 選項預設關閉；啟用時要求成功 response、明確非空 normalized redactions、相符尺寸和唯一 PNG image block，其他 OCR／文字 metadata 不讀取，frame 再由既有 API 遮黑並關聯此次 transport event。
-- **環境與前置條件：**只以合成 RGBA／PNG 和 fake MCP response fixture 驗證遮罩、預設隱私、sync／async transport 關聯及 renderer；沒有操作真實 GUI 或呼叫第三方對話。完整案例仍待產品提供 live capture source、遮蔽政策、保存期限、刪除操作及可驗收的 native UI。
-- **操作步驟：**目前只在本機合成 fixture 上驗證靜態 metadata＋masked PNG HTML；不擷取桌面或 real screenshot。完整實機案例待 live source 和 native UI ready 後另行執行。
-- **通過／失敗判準：**已完成子切片符合 allowlist、escaping、輸出上限、無 script／外部資源，並只嵌入已驗證的 masked PNG；完整 TL-02 仍記 `N/A: not_implemented`，未來另驗收 live capture、遮罩位置、預覽、匯出、刪除與 replay 零 dispatch。
+- **狀態：PARTIAL（native 離線匯入檢視 UI 已實作；本機 parser/model contract tests PASS；GUI acceptance、live screenshot 擷取及真機驗收：NOT RUN）。**`OperationTimeline.to_html()` 仍輸出有界、自包含、無 JavaScript HTML；native MacControl.app 另有選單列入口，可讓使用者明確選取操作時間軸 JSON 匯出檔，在視窗內檢視經驗證的 allowlisted metadata 和 v4 已遮蔽 PNG frame。UI 不顯示來源路徑或解析細節；「清除時間軸」只釋放記憶體中的檢視內容。匯入檢查支援 exporter schema v1–v4，並套用 JSON、event、frame、pixel、mask、PNG 和 aggregate byte limits。此切片不新增 live screenshot capture、MCP transport、dispatch/replay、網路或來源檔案寫入／刪除。
+- **環境與前置條件：**本機 model tests 使用合成 v1–v4 JSON、固定已遮蔽 PNG、錯誤／未知 schema、重複 key 和大小上限；不會打開 App 視窗、檔案面板、Accessibility、TCC、第三方 App 或真實對話。本次沒有取得閒置桌面 attestation，因此 native GUI acceptance 維持 NOT RUN。
+- **操作步驟：**後續在一般 macOS 登入桌面驗收時，從 MacControl 選單列開啟「操作時間軸」，明確選取一份合成 JSON 匯出檔，核對事件欄位與各自關聯的已遮蔽 frame，再按「清除時間軸」確認內容消失。另選 malformed／超限檔確認只顯示通用錯誤，不顯示 parser 詳情或路徑。不可把此案例改成即時截圖、操作或重播流程。
+- **通過／失敗判準：**本機 parser/model 必須只接受 Python exporter 支援的 v1–v4 exact shapes，保留固定 allowlist metadata，對 v4 僅載入通過尺寸／PNG／遮罩 pixels 驗證的 frame，並在 clear 後不保留檢視 document；任何未知欄位、enum、錯誤 frame、重複 key 或超限 payload 都 fail closed。GUI 可見呈現、檔案選取體驗及畫面閱讀性仍未驗收；native GUI acceptance 記 `NOT RUN`，不得以 parser tests 宣稱完整 TL-02 通過。
 - **停止／安全條件：**不得把 synthetic fixture 視為 live screenshot 遮罩驗收；未完成政策與 native UI 前，不保存 real screenshot、OCR 或聊天內容。
 - **證據欄位：**implementation status、UI/build version、synthetic/live source type、redaction/export/delete/replay policy verdict。
 
