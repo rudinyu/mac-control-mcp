@@ -399,6 +399,8 @@ python3 -B "$project_dir/tests/test_session01_mcp_clients.py" \
   "$project_dir/.build/session01-synthetic-mcp-server"
 # SDK-free provider loops use real local stdio sessions backed only by the synthetic MCP fixture.
 python3 -B "$project_dir/tests/test_maccontrol_mcp_transport_e2e.py"
+# Native timeline wrappers use caller-owned production sync/async stdio sessions with a synthetic PNG-only fixture.
+python3 -B "$project_dir/tests/test_maccontrol_timeline_stdio_e2e.py"
 # Read-only local-process discovery uses only initialize/initialized and tools/list; it never calls a tool.
 python3 -B "$project_dir/tests/test_maccontrol_mcp_server_discovery.py" \
   "$project_dir/.build/mac-control-mcp"
