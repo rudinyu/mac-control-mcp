@@ -9562,6 +9562,11 @@ private final class MacControlServer: MCPServer {
         })
     }
 
+    private enum PastePayloadPolicyCheckpoint: Equatable {
+        case beforeStaging
+        case beforeCommandV
+    }
+
     private func pastePayload(_ args: [String: Any],
                               toolName: String,
                               loadPayload: () throws -> ClipboardFilePayload) throws -> [String: Any] {
@@ -9742,10 +9747,11 @@ private final class MacControlServer: MCPServer {
                                                            currentChangeCount: clipboardSnapshot.changeCount) else {
             throw ToolFailure("The clipboard changed while its contents were being saved; no clipboard write or paste was attempted.", .clipboardUnsafe)
         }
-        try recheckPastePayloadPolicyBeforeStaging(
+        try recheckPastePayloadPolicy(
             args, toolName: toolName, target: target, window: window, capture: capture,
             expectedTargetIdentity: expectedTargetIdentity,
-            expectedForegroundIdentity: expectedForegroundIdentity)
+            expectedForegroundIdentity: expectedForegroundIdentity,
+            entryPolicy: entryPolicy, checkpoint: .beforeStaging)
         guard pasteboard.writeObjects([pasteboardItem]) else {
             throw ToolFailure("The selected payload could not be placed on the clipboard; no paste was attempted.", .clipboardUnsafe)
         }
@@ -9772,6 +9778,16 @@ private final class MacControlServer: MCPServer {
         var operationFailure: Error?
         do {
             try validateTarget(requireScreenshotToken: true)
+            guard pasteboard.changeCount == temporaryChangeCount,
+                  pasteboard.data(forType: payload.format.pasteboardType) == payload.data,
+                  pasteboard.changeCount == temporaryChangeCount else {
+                throw ToolFailure("The clipboard changed before Command-V; its newer contents were preserved and no paste event was sent.", .clipboardUnsafe)
+            }
+            try recheckPastePayloadPolicy(
+                args, toolName: toolName, target: target, window: window, capture: capture,
+                expectedTargetIdentity: expectedTargetIdentity,
+                expectedForegroundIdentity: expectedForegroundIdentity,
+                entryPolicy: entryPolicy, checkpoint: .beforeCommandV)
             guard pasteboard.changeCount == temporaryChangeCount,
                   pasteboard.data(forType: payload.format.pasteboardType) == payload.data,
                   pasteboard.changeCount == temporaryChangeCount else {
@@ -9837,17 +9853,22 @@ private final class MacControlServer: MCPServer {
         return result
     }
 
-    /// Rechecks the screenshot-bound managed paste grant and exact identities immediately before
-    /// writing the temporary payload. Legacy mode retains its existing clipboard and input flow.
-    private func recheckPastePayloadPolicyBeforeStaging(
+    /// Rechecks the screenshot-bound managed paste grant and exact identities at both clipboard
+    /// staging and Command-V dispatch. Legacy mode retains its existing clipboard and input flow.
+    private func recheckPastePayloadPolicy(
         _ args: [String: Any], toolName: String, target: NSRunningApplication,
         window: ScreenshotWindowTarget, capture: CaptureSize,
         expectedTargetIdentity: AppAccessPolicyAXProcessIdentity?,
-        expectedForegroundIdentity: AppAccessPolicyAXProcessIdentity?
+        expectedForegroundIdentity: AppAccessPolicyAXProcessIdentity?,
+        entryPolicy: AppAccessPolicyStoreState,
+        checkpoint: PastePayloadPolicyCheckpoint
     ) throws {
         try cancellation.check()
         let policyState = AppAccessPolicyStore.load()
         if case .legacy = policyState {
+            guard case .legacy = entryPolicy else {
+                throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+            }
             try cancellation.check()
             return
         }
@@ -9856,8 +9877,14 @@ private final class MacControlServer: MCPServer {
             ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
         }
         func staleScreenshot() -> ToolFailure {
-            ToolFailure("The exact screenshot authorization changed before clipboard staging; no payload was written.",
-                        .staleScreenshot)
+            switch checkpoint {
+            case .beforeStaging:
+                return ToolFailure("The exact screenshot authorization changed before clipboard staging; no payload was written.",
+                                   .staleScreenshot)
+            case .beforeCommandV:
+                return ToolFailure("The exact screenshot authorization changed before Command-V; no paste event was sent.",
+                                   .staleScreenshot)
+            }
         }
         func sameWindowIdentity(_ candidate: ScreenshotWindowTarget) -> Bool {
             candidate.pid == window.pid &&
@@ -9928,12 +9955,15 @@ private final class MacControlServer: MCPServer {
         guard let currentForeground = frontmostFromWorkspace(), !currentForeground.isTerminated,
               let currentForegroundIdentity = appAccessPolicyIdentity(currentForeground)?.identity,
               currentForegroundIdentity == expectedForegroundIdentity else {
-            throw ToolFailure("The foreground app changed since the screenshot; clipboard staging was refused.",
-                              .focusLost)
+            let message = checkpoint == .beforeStaging
+                ? "The foreground app changed since the screenshot; clipboard staging was refused."
+                : "The foreground app changed since the screenshot; Command-V was refused."
+            throw ToolFailure(message, .focusLost)
         }
 
         let latestPolicy = AppAccessPolicyStore.load()
         if case .legacy = latestPolicy {
+            guard case .legacy = entryPolicy else { throw deny() }
             try cancellation.check()
             return
         }
