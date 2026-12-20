@@ -449,6 +449,40 @@ private enum AppAccessPolicyQueuedRevocationTests {
         let revokedForegroundKeyPolicy = try AppAccessPolicyEditor.updating(
             policy: foregroundKeyAllowedPolicy, bundleIdentifier: targetBundleID,
             operation: .foregroundInput, allowed: false)
+
+        guard let toolARoute = AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_ui_tree"),
+              let toolBRoute = AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_menu_resolve") else {
+            throw TestFailure.missingAXObservationRoute
+        }
+        let toolATarget = AppAccessPolicyAXTargetResolution.identified(AppAccessPolicyAXProcessIdentity(
+            pid: 420, processStartSeconds: 1_700_000_000, processStartMicroseconds: 123,
+            bundleIdentifier: targetBundleID))
+        let controlTarget = AppAccessPolicyAXTargetResolution.identified(AppAccessPolicyAXProcessIdentity(
+            pid: 421, processStartSeconds: 1_700_000_001, processStartMicroseconds: 456,
+            bundleIdentifier: controlBundleID))
+        var toolADispatchCount = 0
+        let toolAAllowed = AppAccessPolicyEnforcement.allowsAXObservationRequest(
+            state: AppAccessPolicyStore.load(at: root), route: toolARoute, target: toolATarget)
+        if toolAAllowed { toolADispatchCount += 1 }
+        check("mac_ui_tree synthetic tool dispatches with the shared observation grant",
+              toolARoute != toolBRoute && toolAAllowed && toolADispatchCount == 1)
+
+        try AppAccessPolicyStore.save(revokedObservationPolicy, at: root)
+        let policyReloadedByToolB = AppAccessPolicyStore.load(at: root)
+        var toolBDispatchCount = 0
+        let toolBAllowed = AppAccessPolicyEnforcement.allowsAXObservationRequest(
+            state: policyReloadedByToolB, route: toolBRoute, target: toolATarget)
+        if toolBAllowed { toolBDispatchCount += 1 }
+        var controlDispatchCount = 0
+        let controlAllowed = AppAccessPolicyEnforcement.allowsAXObservationRequest(
+            state: policyReloadedByToolB, route: toolBRoute, target: controlTarget)
+        if controlAllowed { controlDispatchCount += 1 }
+        check("mac_menu_resolve reloads the shared store and blocks the revoked target before dispatch",
+              toolBRoute.requiredOperations == [.observation] && !toolBAllowed && toolBDispatchCount == 0)
+        check("revocation remains scoped to the target bundle ID",
+              controlAllowed && controlDispatchCount == 1)
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+
         let revokedResult = try runQueuedMutation(
             bundleIdentifier: targetBundleID, operations: mutationOperations, at: root,
             whileRequestQueued: { try AppAccessPolicyStore.save(revokedPolicy, at: root) })
