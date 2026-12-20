@@ -75,6 +75,14 @@ private enum AppAccessPolicyQueuedRevocationTests {
         let dispatchCount: Int
     }
 
+    private struct WindowActionMutationResult {
+        let policyReadWhileHoldingLock: Bool
+        let refOwnerMatches: Bool
+        let policyAllowsMutation: Bool
+        let dispatchCount: Int
+        let delivered: Bool
+    }
+
     private struct AXSelectionMutationResult {
         let policyReadWhileHoldingLock: Bool
         let refOwnerMatches: Bool
@@ -535,6 +543,30 @@ private enum AppAccessPolicyQueuedRevocationTests {
         let axRefIdentity = AppAccessPolicyAXProcessIdentity(
             pid: 410, processStartSeconds: 900, processStartMicroseconds: 21,
             bundleIdentifier: targetBundleID)
+
+        try AppAccessPolicyStore.save(initialPolicy, at: root)
+        let windowActionEntryState = AppAccessPolicyStore.load(at: root)
+        let revokedWindowAction = try runWindowActionMutation(
+            entryState: windowActionEntryState, action: "move", background: true,
+            targetIdentity: axRefIdentity, refOwnerIdentity: axRefIdentity, at: root,
+            beforePolicyRead: { try AppAccessPolicyStore.save(revokedPolicy, at: root) })
+        check("mac_window reloads its backgroundInput grant under the input lock before dispatch",
+              revokedWindowAction.policyReadWhileHoldingLock && revokedWindowAction.refOwnerMatches &&
+                !revokedWindowAction.policyAllowsMutation && revokedWindowAction.dispatchCount == 0 &&
+                !revokedWindowAction.delivered)
+        try AppAccessPolicyStore.save(foregroundKeyAllowedPolicy, at: root)
+        let focusActionEntryState = AppAccessPolicyStore.load(at: root)
+        let revokedAfterWindowMutation = try runWindowActionMutation(
+            entryState: focusActionEntryState, action: "focus", background: false,
+            targetIdentity: axRefIdentity, refOwnerIdentity: axRefIdentity, at: root,
+            mutationAlreadyDispatched: true,
+            beforePolicyRead: { try AppAccessPolicyStore.save(revokedMenuPolicy, at: root) })
+        check("mac_window policy refusal at a later dispatch retains prior delivery evidence",
+              revokedAfterWindowMutation.policyReadWhileHoldingLock &&
+                revokedAfterWindowMutation.refOwnerMatches &&
+                !revokedAfterWindowMutation.policyAllowsMutation &&
+                revokedAfterWindowMutation.dispatchCount == 0 &&
+                revokedAfterWindowMutation.delivered)
 
         for route in [ComputerUseInputRoute.backgroundEventGroups,
                       .foregroundEventGroups, .skyLightClick] {
@@ -4889,6 +4921,51 @@ private enum AppAccessPolicyQueuedRevocationTests {
                                       refOwnerMatches: refOwnerMatches,
                                       policyAllowsMutation: policyAllowsMutation,
                                       dispatchCount: allowed ? 1 : 0)
+    }
+
+    private static func runWindowActionMutation(entryState: AppAccessPolicyStoreState,
+                                                action: String,
+                                                background: Bool,
+                                                targetIdentity: AppAccessPolicyAXProcessIdentity?,
+                                                refOwnerIdentity: AppAccessPolicyAXProcessIdentity?,
+                                                at root: URL,
+                                                mutationAlreadyDispatched: Bool = false,
+                                                beforePolicyRead: () throws -> Void = {}) throws
+        -> WindowActionMutationResult {
+        let lock = SharedLock("app-access-window-action-\(UUID().uuidString)")
+        let cancellation = Cancellation()
+        defer { lock.unlock() }
+        guard try lock.lock(timeout: 1, cancellation: cancellation) else {
+            throw TestFailure.couldNotAcquireCurrentOwnerLock
+        }
+
+        try beforePolicyRead()
+        let policyReadWhileHoldingLock = lock.isHeld
+        let currentPolicy = AppAccessPolicyStore.load(at: root)
+        let refOwnerMatches: Bool
+        if let targetIdentity, let refOwnerIdentity {
+            refOwnerMatches = AppAccessPolicyEnforcement.matchesAXProcessIdentity(
+                targetIdentity, refOwnerIdentity)
+        } else {
+            refOwnerMatches = false
+        }
+        let route = AppAccessPolicyEnforcement.axObservationRoute(
+            tool: "mac_window", action: action, hasRef: true, background: background)
+        let policyAllowsMutation: Bool
+        if let route {
+            policyAllowsMutation = AppAccessPolicyEnforcement.allowsAXObservationRequestAfterEntry(
+                entryState: entryState, currentState: currentPolicy, route: route,
+                target: targetIdentity.map(AppAccessPolicyAXTargetResolution.identified) ?? .unavailable,
+                refOwner: refOwnerIdentity)
+        } else {
+            policyAllowsMutation = false
+        }
+        let allowed = policyReadWhileHoldingLock && refOwnerMatches && policyAllowsMutation
+        return WindowActionMutationResult(policyReadWhileHoldingLock: policyReadWhileHoldingLock,
+                                          refOwnerMatches: refOwnerMatches,
+                                          policyAllowsMutation: policyAllowsMutation,
+                                          dispatchCount: allowed ? 1 : 0,
+                                          delivered: mutationAlreadyDispatched || allowed)
     }
 
     private static func runAXSelectionMutation(entryState: AppAccessPolicyStoreState,

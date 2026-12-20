@@ -111,6 +111,21 @@ private enum FakeAXObservationGate {
     }
 }
 
+private enum FakeWindowActionGate {
+    static func dispatch(state: AppAccessPolicyStoreState,
+                         route: AppAccessPolicyAXObservationRoute,
+                         target: AppAccessPolicyAXTargetResolution,
+                         refOwner: AppAccessPolicyAXProcessIdentity? = nil,
+                         axReadCount: inout Int,
+                         dispatchCount: inout Int) -> Bool {
+        guard AppAccessPolicyEnforcement.allowsAXObservationRequest(
+            state: state, route: route, target: target, refOwner: refOwner) else { return false }
+        axReadCount += 1
+        dispatchCount += 1
+        return true
+    }
+}
+
 @main
 private enum AppAccessPolicyEnforcementTests {
     private static var failures = 0
@@ -151,7 +166,8 @@ private enum AppAccessPolicyEnforcementTests {
         check("AX route mapping covers tree, search, dialog, app-owned menus, Dock item, scoped window, and web setup",
               observationRoutes.allSatisfy { $0 != nil } &&
                 AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_window", action: "list", appScoped: false)?.requiredOperations == nil &&
-                AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_window", action: "focus", appScoped: true) == nil &&
+                AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_window", action: "focus", appScoped: true) != nil &&
+                AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_window", action: "not-an-action")?.requiredOperations == nil &&
                 AppAccessPolicyEnforcement.axObservationRoute(tool: "unknown") == nil)
         check("AX route mapping assigns menu and web setup mutation grants",
               AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_menu_resolve", openSubmenus: true)?.requiredOperations == [.observation, .foregroundInput] &&
@@ -167,6 +183,22 @@ private enum AppAccessPolicyEnforcementTests {
                                                          foregroundInput: true)
         ])
         let exactAXState = AppAccessPolicyStoreState.managed(exactAXGrants)
+        let windowActionGrantCases: [(String, Bool, [AppAccessPolicyOperation])] = [
+            ("focus", true, [.foregroundInput]),
+            ("move", false, [.foregroundInput]), ("move", true, [.backgroundInput]),
+            ("resize", false, [.foregroundInput]), ("resize", true, [.backgroundInput]),
+            ("minimize", false, [.foregroundInput]), ("minimize", true, [.backgroundInput]),
+            ("restore", false, [.foregroundInput]), ("restore", true, [.backgroundInput])
+        ]
+        check("mac_window maps focus to foregroundInput and other mutations to current foreground/background input",
+              windowActionGrantCases.allSatisfy { routeCase in
+                  AppAccessPolicyEnforcement.axObservationRoute(
+                    tool: "mac_window", action: routeCase.0, hasRef: true,
+                    background: routeCase.1)?.requiredOperations == routeCase.2
+              })
+        check("mac_window list remains observation-only",
+              AppAccessPolicyEnforcement.axObservationRoute(
+                tool: "mac_window", action: "list", appScoped: true)?.requiredOperations == [.observation])
         let treeRoute = AppAccessPolicyAXObservationRoute.uiTree(hasRootRef: false)
         var axReads = 0
         var axActions = 0
@@ -188,6 +220,84 @@ private enum AppAccessPolicyEnforcementTests {
               FakeAXObservationGate.dispatch(
                 state: exactAXState, route: treeRoute, target: .identified(exactAXIdentity),
                 axReadCount: &axReads, axActionCount: &axActions) && axReads == 1 && axActions == 0)
+        let foregroundWindowRoute = AppAccessPolicyEnforcement.axObservationRoute(
+            tool: "mac_window", action: "move", hasRef: true, background: false)!
+        let backgroundWindowRoute = AppAccessPolicyEnforcement.axObservationRoute(
+            tool: "mac_window", action: "move", hasRef: true, background: true)!
+        var windowAXReads = 0
+        var windowDispatches = 0
+        let foregroundOnlyWindowState = AppAccessPolicyStoreState.managed(try AppAccessPolicy(
+            grantsByBundleIdentifier: ["com.example.reader": AppAccessPolicyGrants(
+                observation: false, backgroundInput: false, foregroundInput: true)]))
+        let backgroundOnlyWindowState = AppAccessPolicyStoreState.managed(try AppAccessPolicy(
+            grantsByBundleIdentifier: ["com.example.reader": AppAccessPolicyGrants(
+                observation: false, backgroundInput: true, foregroundInput: false)]))
+        check("managed foreground mac_window route dispatches with only foregroundInput",
+              FakeWindowActionGate.dispatch(
+                state: foregroundOnlyWindowState, route: foregroundWindowRoute,
+                target: .identified(exactAXIdentity), refOwner: exactAXIdentity,
+                axReadCount: &windowAXReads, dispatchCount: &windowDispatches) &&
+                windowAXReads == 1 && windowDispatches == 1)
+        check("managed background mac_window route dispatches with only backgroundInput",
+              FakeWindowActionGate.dispatch(
+                state: backgroundOnlyWindowState, route: backgroundWindowRoute,
+                target: .identified(exactAXIdentity), refOwner: exactAXIdentity,
+                axReadCount: &windowAXReads, dispatchCount: &windowDispatches) &&
+                windowAXReads == 2 && windowDispatches == 2)
+        let focusWindowRoute = AppAccessPolicyEnforcement.axObservationRoute(
+            tool: "mac_window", action: "focus", hasRef: true, background: true)!
+        windowAXReads = 0
+        windowDispatches = 0
+        check("managed mac_window focus uses foregroundInput even when its target starts in the background",
+              FakeWindowActionGate.dispatch(
+                state: foregroundOnlyWindowState, route: focusWindowRoute,
+                target: .identified(exactAXIdentity), refOwner: exactAXIdentity,
+                axReadCount: &windowAXReads, dispatchCount: &windowDispatches) &&
+                !FakeWindowActionGate.dispatch(
+                    state: backgroundOnlyWindowState, route: focusWindowRoute,
+                    target: .identified(exactAXIdentity), refOwner: exactAXIdentity,
+                    axReadCount: &windowAXReads, dispatchCount: &windowDispatches) &&
+                windowAXReads == 1 && windowDispatches == 1)
+        let foregroundMinimizeRoute = AppAccessPolicyEnforcement.axObservationRoute(
+            tool: "mac_window", action: "minimize", hasRef: true, background: false)!
+        let backgroundMinimizeRoute = AppAccessPolicyEnforcement.axObservationRoute(
+            tool: "mac_window", action: "minimize", hasRef: true, background: true)!
+        check("frontmost mac_window minimize keeps its entry grant after the minimized target leaves foreground",
+              AppAccessPolicyEnforcement.allowsAXObservationRequestAfterEntry(
+                entryState: foregroundOnlyWindowState, currentState: foregroundOnlyWindowState,
+                route: foregroundMinimizeRoute, target: .identified(exactAXIdentity),
+                refOwner: exactAXIdentity) &&
+                !AppAccessPolicyEnforcement.allowsAXObservationRequestAfterEntry(
+                    entryState: foregroundOnlyWindowState, currentState: foregroundOnlyWindowState,
+                    route: backgroundMinimizeRoute, target: .identified(exactAXIdentity),
+                    refOwner: exactAXIdentity))
+        let wrongWindowRefIdentity = AppAccessPolicyAXProcessIdentity(
+            pid: exactAXIdentity.pid, processStartSeconds: exactAXIdentity.processStartSeconds + 1,
+            processStartMicroseconds: exactAXIdentity.processStartMicroseconds,
+            bundleIdentifier: exactAXIdentity.bundleIdentifier)
+        windowAXReads = 0
+        windowDispatches = 0
+        check("mac_window ref identity mismatch is rejected before its first AX read or action",
+              !FakeWindowActionGate.dispatch(
+                state: exactAXState, route: foregroundWindowRoute,
+                target: .identified(exactAXIdentity), refOwner: wrongWindowRefIdentity,
+                axReadCount: &windowAXReads, dispatchCount: &windowDispatches) &&
+                windowAXReads == 0 && windowDispatches == 0)
+        windowAXReads = 0
+        windowDispatches = 0
+        check("denied and unavailable mac_window grants leave reads and dispatches at zero",
+              !FakeWindowActionGate.dispatch(
+                state: .managed(try AppAccessPolicy(grantsByBundleIdentifier: [
+                    "com.example.reader": AppAccessPolicyGrants(
+                        observation: true, backgroundInput: false, foregroundInput: false)])),
+                route: foregroundWindowRoute, target: .identified(exactAXIdentity),
+                refOwner: exactAXIdentity, axReadCount: &windowAXReads,
+                dispatchCount: &windowDispatches) &&
+                !FakeWindowActionGate.dispatch(
+                    state: .unavailable, route: foregroundWindowRoute,
+                    target: .identified(exactAXIdentity), refOwner: exactAXIdentity,
+                    axReadCount: &windowAXReads, dispatchCount: &windowDispatches) &&
+                windowAXReads == 0 && windowDispatches == 0)
         let reusedPIDOwner = AppAccessPolicyAXProcessIdentity(
             pid: 410, processStartSeconds: 901, processStartMicroseconds: 21,
             bundleIdentifier: "com.example.reader")
