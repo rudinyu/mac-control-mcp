@@ -26,7 +26,7 @@
 
 ### ACC-PRE-01：登入桌面、TCC 與操作者安全檢查
 
-- **狀態：READY；本次結果：SKIP（2026-12-17；`user_idle_not_confirmed`）。**
+- **狀態：READY；最近結果：SKIP（2026-12-20；`screen_locked`）。**
 - **環境與前置條件：**登入中的一般使用者桌面；使用者明確確認桌面暫時閒置；有該專案最新本機 build 的 server。
 - **操作步驟：**先呼叫 `mac_status`；檢查解鎖、Screen Curtain、display、Accessibility、Screen Recording、前景 App 與游標位置；等待短間隔後再讀一次狀態，確認前景及游標穩定。只讀取 `mac_diagnostics`，不呼叫會要求權限的工具。
 - **通過／失敗判準：**所有必要狀態都有明確安全值且兩次前景／游標一致才可繼續；沒有產生輸入事件。狀態缺值、登入 session 不可見或任何授權缺失記 `SKIP`。
@@ -34,6 +34,8 @@
 - **證據欄位：**共用欄位中的 OS/server 版本、解鎖／curtain／display／TCC 布林值、前景與游標穩定布林值、reason code。
 
   **本次唯讀 preflight：**兩次 host `mac_status` 都回報 Accessibility 與 Screen Recording 已授權、螢幕解鎖、Screen Curtain 為 off、display 可用，前景與游標狀態穩定；host-permitted repo server 的 `mac_status` 亦回報相同桌面狀態。repo server 的唯讀 `mac_diagnostics` 回報 runtime `0.114.0`、TCC granted、ScreenCaptureKit／SkyLight 元件狀態為 `available`，但 `test_status=not_tested`；虛擬顯示器明確標為 `path_present_unverified`。它沒有提供 macOS 版本，安裝 Helper 版本仍未知。沒有擷取畫面、啟動 fixture 或送出輸入。操作者未明確確認桌面閒置，因此本案記為 `SKIP: user_idle_not_confirmed`。沒有變更 TCC 或系統設定。
+
+  **2026-12-20 唯讀 preflight：**MacControl `mac_status` 回報 `screen_locked=true`、前景為 `loginwindow`；Accessibility 與 Screen Recording 為 true、Screen Curtain 為 off、display 可用。依安全前置條件立即 `SKIP: screen_locked`；沒有啟動 GUI／fixture、讀取目標 App，或送出 AX、滑鼠、鍵盤操作。沒有改變權限或系統設定。
 
 ### CHAT-LINE-01：LINE 搜尋欄背景 AX 寫入、讀回與清理
 
