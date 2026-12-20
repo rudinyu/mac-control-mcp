@@ -428,17 +428,21 @@ def is_finite_number(value):
 
 
 def capture_fixture_window(mcp, bundle_id, window_ref, *, redactions=None, ocr=False,
-                           full_resolution=False, capture_method="auto",
+                           number_ocr_candidates=False, full_resolution=False, capture_method="auto",
                            tool_name="mac_screenshot_markup"):
     arguments = {"app": bundle_id, "background": True, "window": window_ref}
     if capture_method != "auto":
         arguments["capture_method"] = capture_method
     if tool_name == "mac_screenshot_markup":
         arguments.update({"full_resolution": full_resolution, "ocr": ocr})
+        if number_ocr_candidates:
+            if not ocr:
+                raise ValueError("Numbered OCR candidates require ocr=True")
+            arguments.update({"include_ocr_candidates": True, "number_ocr_candidates": True})
         if redactions is not None:
             arguments["redactions"] = redactions
     elif tool_name == "mac_screenshot":
-        if ocr or redactions is not None:
+        if ocr or number_ocr_candidates or redactions is not None:
             raise ValueError("mac_screenshot does not support OCR or redactions")
         arguments["full_resolution"] = full_resolution
     else:
