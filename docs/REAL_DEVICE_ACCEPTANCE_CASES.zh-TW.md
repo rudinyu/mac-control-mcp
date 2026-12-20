@@ -504,12 +504,12 @@
 
 ### CLIP-02：`mac_paste_clipboard` 單一合成來源與變更保護
 
-- **狀態：BLOCKED（來源與變更保護已有離線測試，尚無可安全保留操作者原 clipboard 的 live receiver runner）；本次結果：NOT RUN。**
-- **環境與前置條件：**CLIP-01 的 synthetic receiver 已可啟動；使用專用測試使用者，或操作者已確認一般 pasteboard 只含可丟棄的單一合成 PNG／RTF item。不得先備份／輸出使用者原 clipboard 內容。
-- **操作步驟：**在專用測試帳戶放入一個 synthetic PNG 或 RTF item；確認其 type 和 item count，不讀出／記錄 payload。以新 screenshot token 對合成 receiver 呼叫一次 `mac_paste_clipboard`。另在隔離 case 中讓 fixture 在讀取與貼上之間把 clipboard 換成另一個 synthetic item，驗證 changeCount 防護。
-- **通過／失敗判準：**恰好一個指定格式的 item 才可貼上；receiver 驗證像素 hash 或固定 formatting；多 item、缺格式、超限／無效內容或變更的 changeCount 在 paste dispatch 前拒絕，且保留較新的 synthetic clipboard。測試結束後清空專用測試 pasteboard，不觸碰其他使用者 session。
-- **停止／安全條件：**不是專用測試使用者、pasteboard 含非合成內容、內容 item 數不明或新值可能屬於使用者時立即停止，不清空、不還原、不覆寫。macOS 沒有 compare-and-swap，競態限制須保留在結果中。
-- **證據欄位：**format enum、item count、changeCount changed、pre-dispatch rejection reason、receiver hash/style match、paste dispatch count、test-account flag、cleanup verified；不記 payload、檔名或 clipboard 文字。
+- **狀態：READY（限定 opt-in 合成 receiver runner 與離線合約已實作；本次結果：NOT RUN）。**`tests/test_clipboard_source_fixture_runner.py` 的 9 項 offline contracts 與完整本機 `scripts/ci.sh` 通過。這不代表 live paste 或 payload consumption 已驗證。
+- **環境與前置條件：**只能在專用、可丟棄的測試使用者 session 執行。必須先由操作者明確設置 `MACCONTROL_RUN_CLIPBOARD_SOURCE_FIXTURE=1`、`MACCONTROL_CLIPBOARD_SOURCE_FIXTURE_USER_IDLE=1`、`MACCONTROL_CLIPBOARD_SOURCE_FIXTURE_DEDICATED_ACCOUNT=1`，並指定此 checkout `.build/` 內的本機 MCP server 及 `MACCONTROL_CLIPBOARD_SOURCE_FIXTURE_FORMAT=png` 或 `rtf`。runner 本身不會驗證目前 OS 帳戶是否為專用帳戶；環境聲明必須屬實。任何一項缺少時，在啟動 server、fixture、輸入或存取 general pasteboard 前安全 skip。
+- **操作步驟：**通過三項聲明後，runner 才啟動本機 MCP server；同一 session 的 `mac_status` 必須確認桌面解鎖、Curtain 關閉、既有 Accessibility／Screen Recording／display 可用、前景身份明確且游標穩定。runner 建立 UUID-scoped 合成 receiver，僅寫入一筆固定 PNG 或 RTF，記錄 changeCount metadata；確認 seed 未變後以新背景 screenshot token 點擊 receiver 一次，再取新 token 呼叫一次 `mac_paste_clipboard`。receiver 只回報收到一次 Command-V，不呼叫 `super.paste`、不讀或消費 clipboard payload。不得在真實 LINE／WeChat 或其他第三方對話測試。
+- **通過／失敗判準：**此限定 runner 的 PASS 只代表工具回傳的 format／byte-count 與一次事件 metadata 符合合約，且 receiver 收到恰好一次 Command-V；回應仍須 `delivered=unknown`、`verified=false`。它不驗證圖片像素／RTF 格式確實被接收端消費，不驗證 restore 後的 clipboard payload，也沒有受控地在讀取與貼上之間改變 changeCount。實際內容驗證與競態測試仍是 known issue。
+- **停止／安全條件：**非專用測試帳戶、任何前置狀態不明、前景／游標改變、seed changeCount 已變、目標 PID／bundle 不符或 fixture 清理未驗證時立即停止；不重試貼上。runner 不備份／匯出 seed 前的任何 clipboard payload；fixture 寫入 synthetic item 後不清空、不還原、不重寫。測試後 synthetic item 或更新後的 clipboard 可能仍留在專用帳戶，操作者須自行管理。macOS 沒有 clipboard compare-and-swap，changeCount 檢查與派送之間仍有競態窗口。
+- **證據欄位：**格式 enum、synthetic byte count、receiver Command-V event count、`delivered`／`verified`、`clipboard_restored`／`clipboard_change_preserved` 的 tool metadata、cleanup 固定值 `not_attempted`、synthetic item may remain、是否使用 guarded launch fallback；不記 payload、檔名、clipboard 文字或使用者原值。
 
 ### ADAPTER-01：OpenAI／Claude 格式的本機合成 request mapping
 
