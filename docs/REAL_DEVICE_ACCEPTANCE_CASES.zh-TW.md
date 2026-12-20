@@ -327,6 +327,8 @@
 
 - **2026-12-18 host-permitted 合成 GUI fixture 重試：**使用者確認閒置後，以本 repo 的 idle-gated runner 在登入桌面執行。read-only `.regular` fixture 完成直接 AX resolver checks，前景沒有被 fixture 改變；閉合 `File` submenu 仍不在 AX tree，MCP `mac_menu_resolve` assertion 安全 skipped，沒有送出 AXPress。之後以 mutation opt-in 啟動專用合成 receiver，macOS 未讓 fixture 成為可確認的前景，測試在任何 menu action 前中止。runner 清理 server、fixture child 與暫存 `.app`；結束後 `mac_list_apps` 查無 fixture process，`mac_status` 回報 Firefox 前景、桌面解鎖及 Curtain off。未操作真實 App、修改 TCC／權限／sandbox 或送出選單動作。此結果補上先前 sandbox subprocess 無登入 session 時未能取得的 host-permitted fixture 結果；production MCP closed-submenu／mutation path 仍是測試環境 known issue，不能宣稱通過或失效。
 
+- **2026-12-20 direct-AX runner preflight：**本機 fixture binary build／package 完成；opt-in runner 回報 `SKIP: the fixture's process-level Accessibility preflight is unavailable; no permission prompt or setting change was requested.`，在 child 啟動、AX tree 讀取及 resolver assertion 前停止。沒有提示或變更 TCC，也沒有送出 menu action；MacControl service 的唯讀狀態顯示桌面解鎖、Curtain off、Accessibility／Screen Recording 可用，但不代表 fixture process 已有 AX trust。測後 `mac_list_apps` 未列出 fixture process，並已移除本次唯一 `.build/menu-path-live-20261220.f5wuFu` 暫存目錄。這不構成 production resolver pass/fail；MENU-01 AX/MCP acceptance 仍是 environment known issue。
+
 ### MENU-02：合成 submenu 展開與 leaf receiver 計數
 
 - **狀態：LOCAL SYNTHETIC COVERAGE ADDED（0.108.23/build 156；離線 AppKit fixture 加入 deterministic path/action cases，opt-in AX/MCP fixture 加入 receiver-backed submenu／leaf cases）；2026-12-18 host-permitted mutation opt-in 未能確認 fixture 前景、未進入 AXPress；real-device 與 production AX/MCP acceptance：NOT RUN，KNOWN ISSUE。**menu runner 13/13、離線 `MenuPathTests` 與 `MenuPathAppKitIntegration` 通過；完整本機 `scripts/ci.sh` 的 host-permitted 重試 exit 0，GUI opt-in 預設跳過，詳見 MENU-01 的 local CI 重跑紀錄。
