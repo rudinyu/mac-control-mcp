@@ -388,6 +388,9 @@ MACCONTROL_RUN_OCCLUSION_GUI= MAC_CONTROL_SERVER= python3 -B "$project_dir/tests
 MACCONTROL_RUN_REGION_WAIT_GUI= MACCONTROL_REGION_WAIT_USER_IDLE= python3 -B "$project_dir/tests/test_region_wait_gui.py"
 python3 -B "$project_dir/tests/test_background_input_fixture_runner.py"
 python3 -B "$project_dir/tests/test_background_input_fixture.py" --focus-visual-contract
+# Numbered OCR screenshot metadata and receiver runner contracts are offline; the synthetic GUI remains opt-in.
+MACCONTROL_RUN_VISUAL_CANDIDATE_GUI= MACCONTROL_VISUAL_CANDIDATE_USER_IDLE= python3 -B "$project_dir/tests/test_visual_candidate_gui.py"
+python3 -B "$project_dir/tests/test_visual_candidate_gui.py" --contracts
 python3 -B "$project_dir/tests/test_clipboard_source_fixture_runner.py"
 python3 -B "$project_dir/tests/test_computer_client.py"
 python3 -B "$project_dir/tests/test_maccontrol_openai_loop.py"
