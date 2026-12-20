@@ -43,6 +43,8 @@ ROOT = Path(__file__).resolve().parents[1]
 BUILD_ROOT = ROOT / ".build"
 FIXTURE_SOURCE = ROOT / "tests" / "BackgroundInputFixture.swift"
 LSREGISTER = Path("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister")
+FIXTURE_BUNDLE_NAME = "BackgroundInputFixture.app"
+FIXTURE_BUNDLE_ID_PREFIX = "tw.com.eaman.MacControl.test.backgroundfixture."
 
 
 class MCPStdio:
@@ -294,6 +296,112 @@ def cursor_sample(mcp):
             or not is_finite_number(point.get("y")):
         return None
     return point["x"], point["y"]
+
+
+def _validated_fixture_bundle_path(app, bundle_id):
+    """Return the exact runner-created UUID fixture bundle path or refuse fallback launch."""
+    suffix = bundle_id.removeprefix(FIXTURE_BUNDLE_ID_PREFIX) \
+        if isinstance(bundle_id, str) and bundle_id.startswith(FIXTURE_BUNDLE_ID_PREFIX) else ""
+    if len(suffix) != 32 or any(character not in "0123456789abcdef" for character in suffix):
+        raise AssertionError("Refusing exact-path launch for a non-UUID fixture bundle ID")
+    try:
+        supplied = Path(app).absolute()
+        raw_build_root = BUILD_ROOT.absolute()
+        resolved = supplied.resolve(strict=True)
+        build_root = BUILD_ROOT.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError) as error:
+        raise AssertionError("The exact temporary fixture bundle path could not be verified") from error
+    if supplied.name != FIXTURE_BUNDLE_NAME or supplied.parent.parent != raw_build_root \
+            or not supplied.parent.name.startswith("background-input-fixture-") \
+            or supplied.is_symlink() or supplied.parent.is_symlink() \
+            or resolved != build_root / supplied.parent.name / FIXTURE_BUNDLE_NAME:
+        raise AssertionError("Refusing exact-path launch outside this runner's UUID-scoped temporary fixture")
+    try:
+        with (resolved / "Contents" / "Info.plist").open("rb") as stream:
+            info = plistlib.load(stream)
+    except (OSError, plistlib.InvalidFileException, ValueError) as error:
+        raise AssertionError("The temporary fixture bundle identity could not be verified") from error
+    if not isinstance(info, dict) or info.get("CFBundleIdentifier") != bundle_id \
+            or info.get("CFBundleExecutable") != "BackgroundInputFixture":
+        raise AssertionError("The exact temporary bundle does not contain the expected fixture identity")
+    return supplied
+
+
+def _fixture_app_records(mcp, bundle_id):
+    result = require_success(mcp, "mac_list_apps", {})
+    apps = result.get("apps")
+    if not isinstance(apps, list):
+        raise AssertionError("mac_list_apps did not return an app list while checking the fixture launch")
+    return [item for item in apps if isinstance(item, dict) and item.get("bundle_id") == bundle_id]
+
+
+def launch_fixture_with_app_not_found_fallback(
+    mcp, *, app, bundle_id, original_bundle, original_name, baseline_cursor,
+):
+    """Use mac_launch_app normally, or safely open only this UUID fixture after APP_NOT_FOUND."""
+    launched, error = mcp.call(
+        "mac_launch_app", {"bundle_id": bundle_id, "background": True}, timeout=60
+    )
+    if error is None:
+        if not isinstance(launched, dict) or launched.get("bundle_id") != bundle_id \
+                or launched.get("active") is not False:
+            raise AssertionError("Cold background launch did not confirm the fixture while preserving focus")
+        process_id = launched.get("pid")
+        if not isinstance(process_id, int) or isinstance(process_id, bool) or process_id <= 1:
+            raise AssertionError("Cold background launch returned no valid fixture PID")
+        return process_id, False
+
+    if not isinstance(error, dict) or error.get("code") != "APP_NOT_FOUND" \
+            or error.get("delivered") is not False:
+        code = error.get("code") if isinstance(error, dict) else "unknown"
+        delivered = error.get("delivered") if isinstance(error, dict) else "unknown"
+        message = error.get("message") if isinstance(error, dict) else "missing structured error"
+        raise AssertionError(
+            f"mac_launch_app fallback requires confirmed undelivered APP_NOT_FOUND; got {code}, delivered={delivered}: {message}"
+        )
+
+    fixture_app = _validated_fixture_bundle_path(app, bundle_id)
+    assert_front_unchanged(mcp, original_bundle, original_name, bundle_id)
+    if baseline_cursor is None or cursor_sample(mcp) != baseline_cursor:
+        raise AssertionError("The cursor changed or could not be confirmed after APP_NOT_FOUND; refusing fallback launch")
+    if _fixture_app_records(mcp, bundle_id):
+        raise AssertionError("The fixture appeared after APP_NOT_FOUND; refusing to launch a second instance")
+
+    try:
+        launch = subprocess.run(
+            ["/usr/bin/open", "-g", "-n", str(fixture_app)],
+            cwd=fixture_app.parent,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=15,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise AssertionError("Exact-path fallback launch timed out; refusing further fixture dispatch") from error
+    if launch.returncode != 0:
+        raise AssertionError(f"Exact-path background fixture launch failed with exit status {launch.returncode}")
+
+    deadline = time.monotonic() + 15
+    while True:
+        records = _fixture_app_records(mcp, bundle_id)
+        if len(records) > 1:
+            raise AssertionError("More than one app process matched the UUID fixture bundle after fallback launch")
+        if records:
+            process_id = records[0].get("pid")
+            if not isinstance(process_id, int) or isinstance(process_id, bool) or process_id <= 1 \
+                    or records[0].get("active") is not False:
+                raise AssertionError("Exact-path fallback did not confirm one valid, inactive fixture PID")
+            assert_front_unchanged(mcp, original_bundle, original_name, bundle_id)
+            if cursor_sample(mcp) != baseline_cursor:
+                raise AssertionError("The cursor changed or could not be confirmed after fallback launch")
+            return process_id, True
+        assert_front_unchanged(mcp, original_bundle, original_name, bundle_id)
+        if cursor_sample(mcp) != baseline_cursor:
+            raise AssertionError("The cursor changed or could not be confirmed while waiting for fallback launch")
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.1)
+    raise AssertionError("The exact-path fallback did not expose one matching fixture PID within 15 seconds")
 
 
 def cursor_motion_report(before, after):
@@ -1623,7 +1731,7 @@ def main():
     window_mode = os.environ.get("MACCONTROL_FIXTURE_WINDOW_MODE", "window").strip().lower()
     if window_mode not in {"window", "panel"}:
         raise SystemExit("MACCONTROL_FIXTURE_WINDOW_MODE must be 'window' or 'panel'")
-    bundle_id = f"tw.com.eaman.MacControl.test.backgroundfixture.{suffix}"
+    bundle_id = f"{FIXTURE_BUNDLE_ID_PREFIX}{suffix}"
     with tempfile.TemporaryDirectory(prefix="background-input-fixture-", dir=BUILD_ROOT) as temp_name:
         folder = Path(temp_name)
         app, fixture_executable = build_fixture(
@@ -1671,21 +1779,28 @@ def main():
             assert_front_unchanged(mcp, original_bundle, original_name, bundle_id)
 
             launch_attempted = True
-            cold_launch = require_success(mcp, "mac_launch_app", {"bundle_id": bundle_id, "background": True})
-            if cold_launch.get("bundle_id") != bundle_id or cold_launch.get("active") is not False:
-                raise AssertionError("Cold background launch did not confirm the fixture PID while preserving focus")
-            fixture_pid = cold_launch.get("pid")
-            if not isinstance(fixture_pid, int):
-                raise AssertionError("Cold background launch returned no fixture PID")
-            # A second call omits background to verify the default path for an already-running app.
-            reused = require_success(mcp, "mac_launch_app", {"bundle_id": bundle_id})
-            if reused.get("launched") is not False or reused.get("pid") != fixture_pid or reused.get("active") is not False:
-                raise AssertionError("Default background launch did not reuse the same non-active fixture process")
+            fixture_pid, used_launch_fallback = launch_fixture_with_app_not_found_fallback(
+                mcp, app=app, bundle_id=bundle_id,
+                original_bundle=original_bundle, original_name=original_name,
+                baseline_cursor=cursor_before,
+            )
+            if not used_launch_fallback:
+                # A second call omits background to verify the default path for an already-running app.
+                reused = require_success(mcp, "mac_launch_app", {"bundle_id": bundle_id})
+                if reused.get("launched") is not False or reused.get("pid") != fixture_pid \
+                        or reused.get("active") is not False:
+                    raise AssertionError("Default background launch did not reuse the same non-active fixture process")
             apps = [item for item in require_success(mcp, "mac_list_apps", {}).get("apps", [])
                     if item.get("bundle_id") == bundle_id]
             if len(apps) != 1 or apps[0].get("pid") != fixture_pid or apps[0].get("active"):
                 raise AssertionError("mac_list_apps did not report exactly the background fixture process")
             assert_front_unchanged(mcp, original_bundle, original_name, bundle_id)
+            if used_launch_fallback:
+                if cursor_sample(mcp) != cursor_before:
+                    raise AssertionError("The cursor changed before fixture acceptance could begin")
+                progress("mac_launch_app cold launch returned APP_NOT_FOUND; open -g -n launched the exact temporary fixture bundle; mac_launch_app cold launch and reuse were not validated")
+            else:
+                progress("mac_launch_app cold launch and existing-process reuse confirmed")
 
             receipt_path = folder / "fixture-receipt.json"
             if focus_visual_scenario is not None:
@@ -2285,7 +2400,9 @@ def main():
 
             keyboard_result = "legacy focused-field keyboard path verified" if keyboard_dispatched else "legacy field path refused without AX focus"
             pointer_result = ", ".join(cursor_observations)
-            print(f"PASS: isolated launch/window discovery, AX field and toggle checks, {keyboard_result}, stale/redacted/ambiguous/wrong-app guards, screenshot-positioned AXPress plus auto and explicit mouse paths, one Unicode plus Enter receipt from the custom responder, optional web accessibility status/read-back, physical pointer samples {pointer_result}")
+            launch_summary = "exact-path open -g -n fallback (mac_launch_app cold launch and reuse not validated)" \
+                if used_launch_fallback else "mac_launch_app cold launch and reuse"
+            print(f"PASS: {launch_summary}, window discovery, AX field and toggle checks, {keyboard_result}, stale/redacted/ambiguous/wrong-app guards, screenshot-positioned AXPress plus auto and explicit mouse paths, one Unicode plus Enter receipt from the custom responder, optional web accessibility status/read-back, physical pointer samples {pointer_result}")
             return 0
         finally:
             if launch_attempted:

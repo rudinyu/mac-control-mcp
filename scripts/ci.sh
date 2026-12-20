@@ -386,6 +386,7 @@ MACCONTROL_RUN_OCCLUSION_CRASH_RECOVERY= python3 -B "$project_dir/tests/test_occ
 MACCONTROL_RUN_OCCLUSION_GUI= MAC_CONTROL_SERVER= python3 -B "$project_dir/tests/test_window_occlusion_keep_alive.py"
 # Region-wait contract tests are offline; explicitly clear both opt-in GUI flags.
 MACCONTROL_RUN_REGION_WAIT_GUI= MACCONTROL_REGION_WAIT_USER_IDLE= python3 -B "$project_dir/tests/test_region_wait_gui.py"
+python3 -B "$project_dir/tests/test_background_input_fixture_runner.py"
 python3 -B "$project_dir/tests/test_background_input_fixture.py" --focus-visual-contract
 python3 -B "$project_dir/tests/test_computer_client.py"
 python3 -B "$project_dir/tests/test_maccontrol_openai_loop.py"
