@@ -7,7 +7,7 @@
 - **READY**：功能與測試入口已存在。只有滿足該案例列出的前置條件才可執行；此標籤不表示測試已通過。
 - **BLOCKED**：功能或 runner 存在，但目前有已知環境、授權或 fixture 阻礙。阻礙排除前只記為 `SKIP`，不可把未執行解讀為通過或產品失敗。
 - **NOT IMPLEMENTED**：功能或所需驗收介面尚未實作。不得以手動替代操作宣稱通過。
-- **本次結果**：以下案例一律為 `NOT RUN`；正式執行時另記 `PASS`、`FAIL` 或 `SKIP` 和固定原因碼。
+- **本次結果**：每個案例記錄截至文件更新時最近一次驗收結果；沒有實際執行者標為 `NOT RUN`，每次實際嘗試另記 `PASS`、`FAIL` 或 `SKIP` 和固定原因碼。
 
 ## 全案例安全條件
 
@@ -97,12 +97,14 @@
 
 ### INPUT-BG-01：合成 AppKit 背景 AX 與鍵鼠接收
 
-- **狀態：READY；本次結果：NOT RUN。**入口：[`tests/test_background_input_fixture.py`](../tests/test_background_input_fixture.py)。runner 對確認未送達的 `APP_NOT_FOUND` 有 exact-path fallback 合約測試；若 fallback 被使用，`mac_launch_app` 冷啟動與 reuse 不算驗收。
+- **狀態：PARTIAL PASS（2026-12-20；直接使用已連線 MacControl session 的一般 AppKit fixture）／standalone runner session known issue；AX-opaque full acceptance 未完成。**入口：[`tests/test_background_input_fixture.py`](../tests/test_background_input_fixture.py)。runner 對確認未送達的 `APP_NOT_FOUND` 有 exact-path fallback 合約測試；若 fallback 被使用，`mac_launch_app` 冷啟動與 reuse 不算驗收。
 - **環境與前置條件：**ACC-PRE-01 通過；`$PWD/.build/mac-control-mcp` 是新 build；測試以唯一暫存 AppKit fixture 執行。先確認桌面無人操作、前景 App 已知且游標穩定。
 - **操作步驟：**依 runner 頂端範例設定 `MACCONTROL_BACKGROUND_GUI_USER_IDLE=1`、`MACCONTROL_RUN_BACKGROUND_GUI=1`、`MAC_CONTROL_SERVER`。先確認本機 protocol initialization instructions contract，再以 fixture 的空白欄位／按鈕做 AX set/readback。AX-opaque 視覺路徑從同一個精確 App 的 `mac_computer_use action=screenshot`、`background:true` 開始；檢查影像後才用該張圖的新鮮 `screenshot_id` 執行一個動作，並檢查動作回傳影像後才繼續。每次沿用同一 App／視窗／模式，不重用過期 ID；後續 type/key 也用最新的 `mac_computer_use screenshot_id` 呼叫 `action=type`／`action=key`。`mac_computer_use screenshot_id` 不可交給 legacy `mac_mouse`／`mac_key`／`mac_type_text`；次要 legacy 路徑每次輸入前都要另取新鮮 `mac_screenshot`／`mac_screenshot_markup`，且其精確 `screenshot_id` 只用於一次對應 legacy 工具呼叫。再測背景 click、Unicode type 及 Enter receiver 計數，各動作後讀取獨立 receiver receipt。可以分別執行預設 AX 路徑及 `MACCONTROL_FIXTURE_COMPUTER_USE_ONLY=1` 的 AX-opaque 視覺路徑。先通過本機 protocol contract 與合成 AppKit fixture 才進行 LINE／WeChat acceptance；real-device acceptance 仍是最後階段。
 - **通過／失敗判準：**接收端逐項記錄預期值和精確事件數；背景輸入不改變實際前景 App 或實體游標；舊、錯 App、被遮蔽座標及已消耗 screenshot ID 均被拒絕。每種錯誤只有一次嘗試。
 - **停止／安全條件：**TCC 缺失、cursor 不穩、前景未知或 server 不在目前登入 session 時 `SKIP`。若 `mac_launch_app` 回 `APP_NOT_FOUND` 且明確 `delivered=false`，runner 才可驗證唯一 UUID fixture path／bundle identity、確認前景與游標未變且沒有同 bundle process，再用 `/usr/bin/open -g -n` 啟動；delivery 不明、身分不符、已有或多個 process、前景／游標變動或啟動結果不明時停止並清理。使用 fallback 時不宣稱 `mac_launch_app` 冷啟動或 reuse 通過。不可在真實 App 使用此組事件測試。
 - **證據欄位：**OS/server/fixture 版本、capture/input route、receiver click/type/key 計數、AX readback 布林值、stale/redaction/wrong-app guard 結果、foreground/pointer changed、cleanup verified。
+- **本次直接 MacControl session 部分驗收（2026-12-20）：**以唯一 UUID bundle 的標準 AppKit window fixture，`mac_launch_app(background:true)` 回報新程序且非 active；前後 `mac_status` 均為 unlocked、Curtain off、前景 ChatGPT、游標座標不變。背景 `mac_find` 找到唯一空白 `AXTextField`；`mac_ax_action(set_value)` 寫入合成標記，獨立 `mac_find` 精確讀回，再以 AX 清空並讀回空值，兩次都 verified。另以同 App `mac_computer_use(action=screenshot, background:true)` 檢視 520×312 視窗影像，再以該截圖的一次性 ID 點擊畫面上的合成目標；新影像顯示 `CLICK RECEIVED`。接著使用每次動作新回傳的 screenshot ID 輸入 `synthetic-20261220-你好` 並只送一次 Enter；後續畫面顯示 `ENTER: 1`，獨立 fixture receipt 記錄 click／mouse down／up 各 1、完整 Unicode text、text input event 2、Enter 1，`focused=true`、`window_is_key=false`。MacControl 回報每次背景動作前後前景均為 ChatGPT、`foreground_changed=false`；實體游標仍為原座標。測試後 fixture 收到 stop 檔並退出，Launch Services bundle 已解除登記，這次建立的 build／fixture 暫存目錄已刪除。這不是 AX-opaque mode，也沒有跑完 runner 的 stale screenshot／錯 App／遮蔽座標等完整拒絕案例。
+- **本次 standalone runner 嘗試（2026-12-20）：**以新編譯的 repo server 執行 opt-in runner；fixture 編譯完成後，MCP 子程序在桌面 preflight 失敗，未註冊或啟動 fixture，也未派送任何動作。該子程序的 `mac_status` 回報 `screen_locked=true`、`curtain_state=fault`、無 display、Accessibility／Screen Recording false，原因是「No macOS login session is available to this process」；同時已連線 MacControl service 的 `mac_status` 回報正常登入桌面。這是 standalone server subprocess 看不到登入 session 的 runner 環境限制；沒有對 fixture 或任何第三方 App 派送動作。記為 `KNOWN ISSUE: server_subprocess_no_login_session`，不可把它記為 runner PASS 或產品操作 FAIL。
 
 ## 截圖、觀察、遮蔽與診斷
 
