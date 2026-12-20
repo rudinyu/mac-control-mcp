@@ -18,7 +18,9 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
+from io import StringIO
 from pathlib import Path
 from select import select
 from uuid import uuid4
@@ -37,9 +39,31 @@ MCP_TIMEOUT_SECONDS = 15
 class SafeSkip(Exception):
     """The local state could not safely authorize a fixture run."""
 
+    def __init__(self, message: str, reason_code: str):
+        super().__init__(message)
+        self.reason_code = reason_code
+
 
 class AcceptanceFailure(RuntimeError):
-    pass
+    def __init__(self, message: str, reason_code: str):
+        super().__init__(message)
+        self.reason_code = reason_code
+
+
+def _reason_code_for(error: Exception) -> str:
+    if isinstance(error, (SafeSkip, AcceptanceFailure)):
+        return error.reason_code
+    if isinstance(error, subprocess.TimeoutExpired):
+        return "RUN-02"
+    if isinstance(error, OSError):
+        return "RUN-03"
+    if isinstance(error, ValueError):
+        return "RUN-04"
+    return "RUN-99"
+
+
+def _wrapped_reason_code(error: Exception, fallback: str) -> str:
+    return error.reason_code if isinstance(error, AcceptanceFailure) else fallback
 
 
 def _opt_in_state(environment: dict[str, str]) -> tuple[bool, str | None]:
@@ -71,7 +95,7 @@ def _group_exists(group_id: int) -> bool:
     except ProcessLookupError:
         return False
     except PermissionError as exc:
-        raise AcceptanceFailure("process-group cleanup could not be verified") from exc
+        raise AcceptanceFailure("process-group cleanup could not be verified", reason_code="CLEANUP-01") from exc
     return True
 
 
@@ -81,7 +105,7 @@ def _signal_group(group_id: int, requested_signal: int) -> None:
     except ProcessLookupError:
         pass
     except PermissionError as exc:
-        raise AcceptanceFailure("process-group cleanup was denied") from exc
+        raise AcceptanceFailure("process-group cleanup was denied", reason_code="CLEANUP-02") from exc
 
 
 def _stop_owned_process(process: subprocess.Popen[str], description: str) -> None:
@@ -95,34 +119,38 @@ def _stop_owned_process(process: subprocess.Popen[str], description: str) -> Non
             try:
                 process.wait(timeout=PROCESS_GRACE_SECONDS)
             except subprocess.TimeoutExpired as exc:
-                raise AcceptanceFailure(f"{description} parent did not exit after SIGKILL") from exc
+                raise AcceptanceFailure(
+                    f"{description} parent did not exit after SIGKILL", reason_code="CLEANUP-03"
+                ) from exc
     if _group_exists(group_id):
         _signal_group(group_id, signal.SIGKILL)
     deadline = time.monotonic() + PROCESS_GRACE_SECONDS
     while _group_exists(group_id) and time.monotonic() < deadline:
         time.sleep(0.05)
     if process.poll() is None or _group_exists(group_id):
-        raise AcceptanceFailure(f"{description} process exit was not verified")
+        raise AcceptanceFailure(f"{description} process exit was not verified", reason_code="CLEANUP-04")
     if process.stdout is not None:
         process.stdout.close()
 
 
 def _validate_preflight(status: dict) -> tuple[str, str, float, float]:
     if status.get("accessibility") is not True:
-        raise SafeSkip("server Accessibility permission is unavailable")
+        raise SafeSkip("server Accessibility permission is unavailable", reason_code="PREFLIGHT-01")
     if status.get("screen_locked") is not False:
-        raise SafeSkip("desktop is locked or its state is unknown")
+        raise SafeSkip("desktop is locked or its state is unknown", reason_code="PREFLIGHT-02")
     if status.get("display_available") is not True:
-        raise SafeSkip("no usable display is confirmed")
+        raise SafeSkip("no usable display is confirmed", reason_code="PREFLIGHT-03")
     if status.get("curtain_state") != "off":
-        raise SafeSkip("Screen Curtain is not confirmed off")
+        raise SafeSkip("Screen Curtain is not confirmed off", reason_code="PREFLIGHT-04")
     return _desktop_identity(status)
 
 
 def _require_fixture_gate(mcp: "MCPClient") -> None:
     allowed, _ = _opt_in_state(dict(os.environ))
     if not allowed or not mcp.preflight_passed:
-        raise AcceptanceFailure("fixture work blocked until exact opt-in and same-session preflight pass")
+        raise AcceptanceFailure(
+            "fixture work blocked until exact opt-in and same-session preflight pass", reason_code="GATE-01"
+        )
 
 
 class MCPClient:
@@ -144,7 +172,7 @@ class MCPClient:
                 "clientInfo": {"name": "mac-control-dock-acceptance", "version": "1"},
             })
             if not isinstance(response.get("result"), dict):
-                raise AcceptanceFailure("local MCP initialize did not return a result")
+                raise AcceptanceFailure("local MCP initialize did not return a result", reason_code="MCP-01")
             self.notify("notifications/initialized")
         except Exception:
             self.close()
@@ -152,7 +180,7 @@ class MCPClient:
 
     def notify(self, method: str) -> None:
         if self.process.stdin is None:
-            raise AcceptanceFailure("local MCP input closed")
+            raise AcceptanceFailure("local MCP input closed", reason_code="MCP-02")
         self.process.stdin.write(json.dumps({"jsonrpc": "2.0", "method": method}) + "\n")
         self.process.stdin.flush()
 
@@ -160,7 +188,7 @@ class MCPClient:
         request_id = self.next_id
         self.next_id += 1
         if self.process.stdin is None or self.process.stdout is None:
-            raise AcceptanceFailure("local MCP stdio is unavailable")
+            raise AcceptanceFailure("local MCP stdio is unavailable", reason_code="MCP-02")
         self.process.stdin.write(json.dumps({
             "jsonrpc": "2.0", "id": request_id, "method": method, "params": params,
         }, ensure_ascii=False) + "\n")
@@ -177,23 +205,26 @@ class MCPClient:
             try:
                 response = json.loads(line)
             except json.JSONDecodeError as exc:
-                raise AcceptanceFailure("local MCP returned a non-JSON stdio response") from exc
+                raise AcceptanceFailure("local MCP returned a non-JSON stdio response", reason_code="MCP-03") from exc
             if response.get("id") == request_id:
                 return response
-        raise AcceptanceFailure(f"local MCP {method} response timed out or closed")
+        raise AcceptanceFailure(f"local MCP {method} response timed out or closed", reason_code="MCP-04")
 
     def call_tool(self, name: str, arguments: dict) -> dict:
         if name == "mac_dock_app_item":
             allowed, _ = _opt_in_state(dict(os.environ))
             if not allowed or not self.preflight_passed:
-                raise AcceptanceFailure("Dock call blocked until exact opt-in and this session's safe preflight pass")
+                raise AcceptanceFailure(
+                    "Dock call blocked until exact opt-in and this session's safe preflight pass",
+                    reason_code="GATE-02",
+                )
         response = self.request("tools/call", {"name": name, "arguments": arguments})
         result = response.get("result")
         if not isinstance(result, dict) or result.get("isError") is True:
-            raise AcceptanceFailure(f"local MCP {name} call did not succeed")
+            raise AcceptanceFailure(f"local MCP {name} call did not succeed", reason_code="MCP-05")
         content = result.get("structuredContent")
         if not isinstance(content, dict):
-            raise AcceptanceFailure(f"local MCP {name} returned no structured content")
+            raise AcceptanceFailure(f"local MCP {name} returned no structured content", reason_code="MCP-06")
         return content
 
     def preflight(self) -> tuple[str, str, float, float]:
@@ -201,21 +232,25 @@ class MCPClient:
         first = _validate_preflight(status)
         second = _validate_preflight(self.call_tool("mac_status", {}))
         if second != first:
-            raise SafeSkip("frontmost app or cursor was not stable across two status samples")
+            raise SafeSkip(
+                "frontmost app or cursor was not stable across two status samples", reason_code="PREFLIGHT-05"
+            )
         self.desktop = second
         self.preflight_passed = True
         return second
 
     def assert_desktop_unchanged(self) -> None:
         if not self.preflight_passed or self.desktop is None:
-            raise AcceptanceFailure("same-session desktop preflight was not completed")
+            raise AcceptanceFailure("same-session desktop preflight was not completed", reason_code="PREFLIGHT-06")
         status = self.call_tool("mac_status", {})
         try:
             current = _validate_preflight(status)
         except SafeSkip as exc:
-            raise AcceptanceFailure("desktop preflight became unsafe during fixture execution") from exc
+            raise AcceptanceFailure(
+                "desktop preflight became unsafe during fixture execution", reason_code=exc.reason_code
+            ) from exc
         if current != self.desktop:
-            raise AcceptanceFailure("foreground, pointer, or desktop preflight state changed")
+            raise AcceptanceFailure("foreground, pointer, or desktop preflight state changed", reason_code="PREFLIGHT-07")
 
     def close(self) -> None:
         if self.closed:
@@ -228,7 +263,10 @@ class MCPClient:
             if self.process.stdout is not None:
                 self.process.stdout.close()
         except (OSError, AcceptanceFailure) as exc:
-            raise AcceptanceFailure(f"local MCP server cleanup was not verified: {exc}") from exc
+            raise AcceptanceFailure(
+                "local MCP server cleanup was not verified",
+                reason_code=_wrapped_reason_code(exc, "CLEANUP-05"),
+            ) from exc
 
 
 def _desktop_identity(status: dict) -> tuple[str, str, float, float]:
@@ -236,14 +274,14 @@ def _desktop_identity(status: dict) -> tuple[str, str, float, float]:
     bundle_id = status.get("frontmost_bundle_id")
     cursor = status.get("cursor_display")
     if not isinstance(name, str) or not name or not isinstance(bundle_id, str) or not bundle_id:
-        raise SafeSkip("frontmost app identity is unavailable")
+        raise SafeSkip("frontmost app identity is unavailable", reason_code="PREFLIGHT-08")
     if not isinstance(cursor, dict):
-        raise SafeSkip("cursor position is unavailable")
+        raise SafeSkip("cursor position is unavailable", reason_code="PREFLIGHT-09")
     x, y = cursor.get("x"), cursor.get("y")
     if (not isinstance(x, (int, float)) or isinstance(x, bool)
             or not isinstance(y, (int, float)) or isinstance(y, bool)
             or not math.isfinite(float(x)) or not math.isfinite(float(y))):
-        raise SafeSkip("cursor position is unavailable")
+        raise SafeSkip("cursor position is unavailable", reason_code="PREFLIGHT-09")
     return name, bundle_id, float(x), float(y)
 
 
@@ -297,12 +335,12 @@ def _launch_fixture(
     processes.append((process, bundle, False))
     try:
         if process.stdout is None:
-            raise AcceptanceFailure("synthetic app readiness pipe is unavailable")
+            raise AcceptanceFailure("synthetic app readiness pipe is unavailable", reason_code="FIXTURE-01")
         readable, _, _ = select([process.stdout], [], [], FIXTURE_TIMEOUT_SECONDS)
         if not readable or process.stdout.readline().strip() != "READY":
-            raise AcceptanceFailure("synthetic regular app did not report bounded readiness")
+            raise AcceptanceFailure("synthetic regular app did not report bounded readiness", reason_code="FIXTURE-02")
         if process.poll() is not None:
-            raise AcceptanceFailure("synthetic regular app exited during startup")
+            raise AcceptanceFailure("synthetic regular app exited during startup", reason_code="FIXTURE-03")
         return process
     except Exception as startup_error:
         try:
@@ -310,7 +348,8 @@ def _launch_fixture(
             processes[registry_index] = (process, bundle, True)
         except (OSError, AcceptanceFailure) as cleanup_error:
             raise AcceptanceFailure(
-                f"synthetic app startup failed and cleanup was not verified: {cleanup_error}"
+                "synthetic app startup failed and cleanup was not verified",
+                reason_code=_wrapped_reason_code(cleanup_error, "CLEANUP-06"),
             ) from startup_error
         raise
 
@@ -319,33 +358,53 @@ def _assert_fixture_apps(mcp: MCPClient, expected: list[tuple[str, str, int]]) -
     report = mcp.call_tool("mac_list_apps", {})
     apps = report.get("apps")
     if not isinstance(apps, list):
-        raise AcceptanceFailure("mac_list_apps returned no app list for the synthetic fixtures")
+        raise AcceptanceFailure(
+            "mac_list_apps returned no app list for the synthetic fixtures", reason_code="DOCK-04"
+        )
     for bundle_id, title, pid in expected:
         matches = [app for app in apps if isinstance(app, dict) and app.get("bundle_id") == bundle_id]
         if (len(matches) != 1 or matches[0].get("name") != title
                 or matches[0].get("pid") != pid or matches[0].get("active") is not False
                 or matches[0].get("activation_policy") != "regular"):
-            raise AcceptanceFailure("synthetic fixture identity, regular policy, or background state did not match")
+            raise AcceptanceFailure(
+                "synthetic fixture identity, regular policy, or background state did not match",
+                reason_code="DOCK-04",
+            )
     title_counts = {
         title: sum(isinstance(app, dict) and app.get("name") == title for app in apps)
         for _, title, _ in expected
     }
     if any(count != sum(1 for _, expected_title, _ in expected if expected_title == title)
            for title, count in title_counts.items()):
-        raise AcceptanceFailure("synthetic fixture localized-title count did not match the test case")
+        raise AcceptanceFailure(
+            "synthetic fixture localized-title count did not match the test case", reason_code="DOCK-04"
+        )
+
+
+def _assert_unique_bundle_result(
+    result: dict, bundle_id: str, pid: int, title: str
+) -> None:
+    item = result.get("item")
+    if (result.get("status") != "found" or result.get("complete") is not True
+            or result.get("bundle_id") != bundle_id or result.get("pid") != pid
+            or not isinstance(item, dict) or item.get("index", 0) < 1
+            or item.get("label") != title or item.get("label_truncated") is not False):
+        raise AcceptanceFailure(
+            "unique exact bundle query did not find one matching Dock item", reason_code="DOCK-01"
+        )
 
 
 def _build_fixture(mcp: MCPClient) -> Path:
     _require_fixture_gate(mcp)
     if not BUILD_ROOT.is_dir():
-        raise AcceptanceFailure("project .build directory is unavailable")
+        raise AcceptanceFailure("project .build directory is unavailable", reason_code="BUILD-01")
     build_root = Path(tempfile.mkdtemp(prefix="dock-app-item-acceptance.", dir=BUILD_ROOT))
     temporary = build_root / "tmp"
     temporary.mkdir()
     (build_root / "module-cache").mkdir()
     binary = build_root / "DockAppItemAcceptanceFixture"
     if binary.exists():
-        raise AcceptanceFailure("unique fixture output path already exists")
+        raise AcceptanceFailure("unique fixture output path already exists", reason_code="BUILD-02")
     environment = dict(os.environ)
     environment["TMPDIR"] = str(temporary)
     source = PROJECT_ROOT / "tests" / "DockAppItemAcceptanceFixture.swift"
@@ -356,7 +415,9 @@ def _build_fixture(mcp: MCPClient) -> Path:
         timeout=180, check=False,
     )
     if completed.returncode != 0 or not binary.is_file() or not os.access(binary, os.X_OK):
-        raise AcceptanceFailure("synthetic fixture compilation failed; unique .build output was retained")
+        raise AcceptanceFailure(
+            "synthetic fixture compilation failed; unique .build output was retained", reason_code="BUILD-03"
+        )
     return binary
 
 
@@ -375,7 +436,10 @@ def _run_acceptance(server: Path) -> int:
         try:
             client.preflight()
         except SafeSkip as exc:
-            print(f"SKIP: same-session preflight did not authorize fixture launch ({exc}); no fixture child or Dock call started.")
+            print(
+                "SKIP: same-session preflight did not authorize fixture launch "
+                f"(reason_code={_reason_code_for(exc)}); no fixture child or Dock call started."
+            )
             result_code = 0
         else:
             diagnostics = client.call_tool("mac_diagnostics", {})
@@ -394,12 +458,7 @@ def _run_acceptance(server: Path) -> int:
             client.assert_desktop_unchanged()
             unique_result = client.call_tool("mac_dock_app_item", {"app": unique_id})
             client.assert_desktop_unchanged()
-            unique_item = unique_result.get("item")
-            if (unique_result.get("status") != "found" or unique_result.get("complete") is not True
-                    or unique_result.get("bundle_id") != unique_id or unique_result.get("pid") != unique_process.pid
-                    or not isinstance(unique_item, dict) or unique_item.get("index", 0) < 1
-                    or unique_item.get("label") != unique_title or unique_item.get("label_truncated") is not False):
-                raise AcceptanceFailure("unique exact bundle query did not find one matching Dock item")
+            _assert_unique_bundle_result(unique_result, unique_id, unique_process.pid, unique_title)
             _stop_owned_process(unique_process, "unique synthetic app")
             processes[-1] = (unique_process, unique_bundle, True)
             shutil.rmtree(unique_bundle)
@@ -428,21 +487,28 @@ def _run_acceptance(server: Path) -> int:
                 isinstance(app, dict) and app.get("name") == duplicate_title for app in duplicate_apps
             )
             if duplicate_title_count != 2:
-                raise AcceptanceFailure("duplicate localized fixture title count was not exactly two")
+                raise AcceptanceFailure(
+                    "duplicate localized fixture title count was not exactly two", reason_code="DOCK-02"
+                )
             client.assert_desktop_unchanged()
             duplicate_result = client.call_tool("mac_dock_app_item", {"app": duplicate_a_id})
             client.assert_desktop_unchanged()
             if (duplicate_result.get("status") != "unknown" or duplicate_result.get("complete") is not False
                     or duplicate_result.get("item") is not None or duplicate_result.get("bundle_id") != duplicate_a_id
                     or duplicate_result.get("pid") != process_a.pid):
-                raise AcceptanceFailure("duplicate localized titles did not fail closed for the bundle ID query")
+                raise AcceptanceFailure(
+                    "duplicate localized titles did not fail closed for the bundle ID query", reason_code="DOCK-03"
+                )
             case_results.append({
                 "case": "duplicate_title_bundle", "status": "unknown", "complete": False,
                 "item_null": True, "bundle_targeted": True,
             })
             result_code = 0
-    except (OSError, ValueError, AcceptanceFailure, SafeSkip, subprocess.TimeoutExpired) as exc:
-        print(f"FAIL: synthetic Dock acceptance stopped safely ({type(exc).__name__}).", file=sys.stderr)
+    except Exception as exc:
+        print(
+            f"FAIL: synthetic Dock acceptance stopped safely (reason_code={_reason_code_for(exc)}).",
+            file=sys.stderr,
+        )
     finally:
         for index in range(len(processes) - 1, -1, -1):
             process, _, already_stopped = processes[index]
@@ -451,29 +517,29 @@ def _run_acceptance(server: Path) -> int:
             try:
                 _stop_owned_process(process, "synthetic app")
                 processes[index] = (process, processes[index][1], True)
-            except (OSError, AcceptanceFailure) as exc:
-                cleanup_errors.append(f"process exit unverified: {exc}")
+            except Exception as exc:
+                cleanup_errors.append(_wrapped_reason_code(exc, "CLEANUP-09"))
         for process, bundle, stopped in processes:
             if stopped and bundle in bundles:
                 try:
                     shutil.rmtree(bundle)
                     bundles.remove(bundle)
-                except OSError as exc:
-                    cleanup_errors.append(f"fixture bundle cleanup failed: {bundle}: {exc}")
+                except Exception as exc:
+                    cleanup_errors.append(_wrapped_reason_code(exc, "CLEANUP-10"))
         if temp_root is not None:
             try:
                 temp_root.rmdir()
-            except OSError:
+            except Exception:
                 if temp_root.exists():
-                    cleanup_errors.append(f"fixture root retained because owned bundle cleanup was incomplete: {temp_root}")
+                    cleanup_errors.append("CLEANUP-11")
         if client is not None:
             try:
                 client.close()
-            except AcceptanceFailure as exc:
-                cleanup_errors.append(str(exc))
+            except Exception as exc:
+                cleanup_errors.append(_wrapped_reason_code(exc, "CLEANUP-12"))
         if cleanup_errors:
-            for error in cleanup_errors:
-                print(f"FAIL: cleanup_unverified: {error}", file=sys.stderr)
+            for reason_code in cleanup_errors:
+                print(f"FAIL: cleanup_unverified (reason_code={reason_code}).", file=sys.stderr)
             result_code = 1
     if result_code == 0:
         base = {
@@ -493,6 +559,82 @@ def _run_acceptance(server: Path) -> int:
 
 
 class RunnerContractTests(unittest.TestCase):
+    def test_preflight_skip_output_keeps_specific_reason_code(self) -> None:
+        status = {
+            "accessibility": False, "screen_locked": None, "display_available": None,
+            "curtain_state": "unknown", "frontmost_app": "Private App",
+            "frontmost_bundle_id": "org.example.private", "cursor_display": {"x": 1, "y": 2},
+        }
+        with self.assertRaises(SafeSkip) as caught:
+            _validate_preflight(status)
+        self.assertEqual(caught.exception.reason_code, "PREFLIGHT-01")
+
+        client = mock.Mock()
+        client.preflight.side_effect = caught.exception
+        output = StringIO()
+        with mock.patch(__name__ + ".MCPClient", return_value=client), redirect_stdout(output):
+            self.assertEqual(_run_acceptance(Path("/private/fixture-path")), 0)
+        self.assertIn("reason_code=PREFLIGHT-01", output.getvalue())
+        for sensitive_value in ("Private App", "org.example.private", "/private/fixture-path"):
+            self.assertNotIn(sensitive_value, output.getvalue())
+
+    def test_dock_failure_and_cleanup_output_expose_codes_only(self) -> None:
+        bundle_id = "org.example.private.fixture"
+        title = "Private Fixture App"
+        pid = 48291
+        secret_path = "/private/tmp/private-fixture.app"
+        with self.assertRaises(AcceptanceFailure) as caught:
+            _assert_unique_bundle_result(
+                {
+                    "status": "found", "complete": True, "bundle_id": bundle_id, "pid": pid,
+                    "item": {"index": 1, "label": "Wrong Private Label", "label_truncated": False},
+                },
+                bundle_id,
+                pid,
+                title,
+            )
+        self.assertEqual(caught.exception.reason_code, "DOCK-01")
+
+        client = mock.Mock()
+        client.preflight.side_effect = AcceptanceFailure(
+            f"{bundle_id} pid={pid} path={secret_path} app_data={title}",
+            reason_code=caught.exception.reason_code,
+        )
+        client.close.side_effect = AcceptanceFailure(
+            f"cleanup denied for {bundle_id} pid={pid} path={secret_path} app_data={title}",
+            reason_code="CLEANUP-05",
+        )
+        output = StringIO()
+        with mock.patch(__name__ + ".MCPClient", return_value=client), redirect_stderr(output):
+            self.assertEqual(_run_acceptance(Path(secret_path)), 1)
+
+        self.assertIn("reason_code=DOCK-01", output.getvalue())
+        self.assertIn("reason_code=CLEANUP-05", output.getvalue())
+        for sensitive_value in (bundle_id, str(pid), secret_path, title, "Wrong Private Label"):
+            self.assertNotIn(sensitive_value, output.getvalue())
+
+        unexpected_client = mock.Mock()
+        unexpected_client.preflight.side_effect = RuntimeError(
+            f"unexpected {bundle_id} pid={pid} path={secret_path} app_data={title}"
+        )
+        unexpected_output = StringIO()
+        with mock.patch(__name__ + ".MCPClient", return_value=unexpected_client), redirect_stderr(unexpected_output):
+            self.assertEqual(_run_acceptance(Path(secret_path)), 1)
+        self.assertIn("reason_code=RUN-99", unexpected_output.getvalue())
+        for sensitive_value in (bundle_id, str(pid), secret_path, title):
+            self.assertNotIn(sensitive_value, unexpected_output.getvalue())
+
+    def test_invalid_server_path_error_does_not_echo_path(self) -> None:
+        secret_path = "/private/tmp/mac-control-secret-server"
+        output = StringIO()
+        with redirect_stderr(output), mock.patch(
+            __name__ + ".subprocess.Popen", side_effect=AssertionError("must not launch")
+        ):
+            result = main(["--server", secret_path], {RUN_ENV: "1", IDLE_ENV: "1"})
+        self.assertEqual(result, 2)
+        self.assertIn("reason_code=RUN-05", output.getvalue())
+        self.assertNotIn(secret_path, output.getvalue())
+
     def test_default_gate_skips_before_path_validation_or_process_start(self) -> None:
         with mock.patch("__main__.subprocess.Popen", side_effect=AssertionError("must not launch")):
             result = main(["/missing/binary"], {})
@@ -577,7 +719,10 @@ class RunnerContractTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {RUN_ENV: "1", IDLE_ENV: "1"}), \
                 mock.patch("__main__.subprocess.Popen", return_value=process), \
                 mock.patch("__main__.select", return_value=([], [], [])), \
-                mock.patch("__main__._stop_owned_process", side_effect=AcceptanceFailure("denied")):
+                mock.patch(
+                    "__main__._stop_owned_process",
+                    side_effect=AcceptanceFailure("denied", reason_code="CLEANUP-02"),
+                ):
             with self.assertRaisesRegex(AcceptanceFailure, "cleanup was not verified"):
                 _launch_fixture(Path("/synthetic.app"), client, processes)
         self.assertEqual(processes, [(process, Path("/synthetic.app"), False)])
@@ -616,7 +761,10 @@ class RunnerContractTests(unittest.TestCase):
         process.pid = 12345
         process.poll.return_value = None
         with mock.patch(__name__ + ".subprocess.Popen", side_effect=AssertionError("must not spawn")), \
-                mock.patch(__name__ + "._signal_group", side_effect=AcceptanceFailure("denied")):
+                mock.patch(
+                    __name__ + "._signal_group",
+                    side_effect=AcceptanceFailure("denied", reason_code="CLEANUP-02"),
+                ):
             with self.assertRaisesRegex(AcceptanceFailure, "denied"):
                 _stop_owned_process(process, "synthetic fixture")
 
@@ -637,8 +785,8 @@ def main(arguments: list[str] | None = None, environment: dict[str, str] | None 
         return 2
     try:
         server = _project_executable(args[1], "mac-control-mcp")
-    except ValueError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+    except ValueError:
+        print("ERROR: invalid local server path (reason_code=RUN-05).", file=sys.stderr)
         return 2
     return _run_acceptance(server)
 
