@@ -421,6 +421,7 @@ MACCONTROL_RUN_AX_TEXT_SELECTION_GUI= MACCONTROL_AX_TEXT_SELECTION_USER_IDLE= \
   python3 -B "$project_dir/tests/test_ax_text_selection_gui.py"
 # Browser workflow and local operation timeline tests are offline.
 python3 -B "$project_dir/tests/test_maccontrol_browser_workflow.py"
+python3 -B "$project_dir/tests/test_maccontrol_browser_workflow_stdio_e2e.py"
 python3 -B "$project_dir/tests/test_maccontrol_browser_workflow_io.py"
 python3 -B "$project_dir/tests/test_maccontrol_browser_snapshot_diff.py"
 python3 -B "$project_dir/tests/test_maccontrol_operation_timeline.py"
