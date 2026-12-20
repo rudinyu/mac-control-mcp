@@ -274,6 +274,8 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/BrowserHost/main.swift" "$project_dir/Sources/Shared/BrowserNativeWire.swift" \
   "$project_dir/Sources/Shared/Cancellation.swift" \
   -o "$project_dir/.build/mac-control-browser-host"
+node "$project_dir/tests/browser_extension_native_host_e2e.mjs" \
+  "$project_dir/.build/mac-control-browser-host"
 swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir"/Sources/Shared/*.swift "$project_dir/.build/generated/Version.swift" "$project_dir/tests/FakeMCPServer.swift" \
   -o "$project_dir/.build/fake-mcp-server"
