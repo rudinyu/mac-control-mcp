@@ -13,6 +13,16 @@ private enum AppAccessPolicyQueuedRevocationTests {
         let dispatchCount: Int
     }
 
+    private final class QueuedStopMutationOutcome: @unchecked Sendable {
+        // The worker writes before signaling completion; the caller reads only after that signal.
+        var cancellationObserved = false
+        var acquiredAfterStop = false
+        var policyReadCount = 0
+        var policyCheckCount = 0
+        var dispatchCount = 0
+        var unexpectedError = false
+    }
+
     private struct EventGroupRevocationResult {
         let completedGroups: Int
         let refusedBeforeGroup: Int?
@@ -4448,6 +4458,18 @@ private enum AppAccessPolicyQueuedRevocationTests {
         check("unchanged allowed grant dispatches exactly once",
               allowedControlResult.policyAllowsMutation && allowedControlResult.dispatchCount == 1)
 
+        let stopCancelledResult = try runQueuedMutationCancelledByStop(
+            bundleIdentifier: targetBundleID, operations: mutationOperations, at: root)
+        check("Stop follows confirmed shared-lock contention while the request remains incomplete",
+              stopCancelledResult.queuedBehindCurrentOwner && !stopCancelledResult.completedBeforeStop)
+        check("Stop cancellation is observed before the contended request acquires the input lock",
+              stopCancelledResult.cancellationObserved && !stopCancelledResult.acquiredAfterStop &&
+                stopCancelledResult.ownerStillHeldAfterStop && !stopCancelledResult.waiterHeldAfterStop)
+        check("Stop-cancelled queued input performs no policy read or policy check",
+              stopCancelledResult.policyReadCount == 0 && stopCancelledResult.policyCheckCount == 0)
+        check("Stop-cancelled queued input dispatches no simulated event",
+              stopCancelledResult.dispatchCount == 0 && !stopCancelledResult.unexpectedError)
+
         guard failures == 0 else {
             fputs("\(failures) queued app access policy checks failed\n", stderr)
             exit(1)
@@ -4519,6 +4541,96 @@ private enum AppAccessPolicyQueuedRevocationTests {
                                    policyReadWhileHoldingLock: policyReadWhileHoldingLock,
                                    policyAllowsMutation: policyAllowsMutation,
                                    dispatchCount: dispatchCount)
+    }
+
+    private static func runQueuedMutationCancelledByStop(
+        bundleIdentifier: String,
+        operations: [AppAccessPolicyOperation],
+        at root: URL
+    ) throws -> (
+        queuedBehindCurrentOwner: Bool,
+        completedBeforeStop: Bool,
+        cancellationObserved: Bool,
+        acquiredAfterStop: Bool,
+        ownerStillHeldAfterStop: Bool,
+        waiterHeldAfterStop: Bool,
+        policyReadCount: Int,
+        policyCheckCount: Int,
+        dispatchCount: Int,
+        unexpectedError: Bool
+    ) {
+        let lockName = "app-access-stop-cancel-\(UUID().uuidString)"
+        let currentOwnerLock = SharedLock(lockName)
+        let queuedRequestLock = SharedLock(lockName)
+        let cancellation = Cancellation()
+        defer {
+            currentOwnerLock.unlock()
+            queuedRequestLock.unlock()
+        }
+
+        guard try currentOwnerLock.lock(timeout: 1, cancellation: cancellation) else {
+            throw TestFailure.couldNotAcquireCurrentOwnerLock
+        }
+        let queuedBehindCurrentOwner = try !queuedRequestLock.tryLock()
+        guard queuedBehindCurrentOwner else {
+            queuedRequestLock.unlock()
+            throw TestFailure.requestWasNotQueued
+        }
+
+        let workerStarted = DispatchSemaphore(value: 0)
+        let workerObservedLockHeld = DispatchSemaphore(value: 0)
+        let workerCompleted = DispatchSemaphore(value: 0)
+        let outcome = QueuedStopMutationOutcome()
+        DispatchQueue.global(qos: .userInitiated).async {
+            workerStarted.signal()
+            do {
+                if try queuedRequestLock.tryLock() {
+                    queuedRequestLock.unlock()
+                    outcome.unexpectedError = true
+                } else {
+                    workerObservedLockHeld.signal()
+                    outcome.acquiredAfterStop = try queuedRequestLock.lock(
+                        timeout: 1, cancellation: cancellation)
+                    if outcome.acquiredAfterStop {
+                        if queuedRequestLock.isHeld {
+                            outcome.policyReadCount += 1
+                            let state = AppAccessPolicyStore.load(at: root)
+                            outcome.policyCheckCount += 1
+                            if allowsMutation(state, bundleIdentifier: bundleIdentifier, operations: operations) {
+                                outcome.dispatchCount += 1
+                            }
+                        }
+                        queuedRequestLock.unlock()
+                    }
+                }
+            } catch is CancelledError {
+                outcome.cancellationObserved = true
+            } catch {
+                outcome.unexpectedError = true
+            }
+            workerCompleted.signal()
+        }
+
+        guard workerStarted.wait(timeout: .now() + .seconds(1)) == .success else {
+            cancellation.cancel()
+            _ = workerCompleted.wait(timeout: .now() + .seconds(2))
+            throw TestFailure.queuedRequestDidNotStart
+        }
+        guard workerObservedLockHeld.wait(timeout: .now() + .seconds(1)) == .success else {
+            cancellation.cancel()
+            _ = workerCompleted.wait(timeout: .now() + .seconds(2))
+            throw TestFailure.queuedRequestDidNotObserveLockContention
+        }
+        let completedBeforeStop = workerCompleted.wait(timeout: .now() + .milliseconds(200)) == .success
+        cancellation.cancel()
+        guard workerCompleted.wait(timeout: .now() + .seconds(2)) == .success else {
+            throw TestFailure.queuedRequestDidNotStopAfterCancellation
+        }
+
+        return (queuedBehindCurrentOwner, completedBeforeStop, outcome.cancellationObserved,
+                outcome.acquiredAfterStop, currentOwnerLock.isHeld, queuedRequestLock.isHeld,
+                outcome.policyReadCount, outcome.policyCheckCount, outcome.dispatchCount,
+                outcome.unexpectedError)
     }
 
     private static func runWebAccessibilityMutation(
@@ -6130,6 +6242,9 @@ private enum AppAccessPolicyQueuedRevocationTests {
         case missingPolicyDirectory
         case requestWasNotQueued
         case queuedRequestDidNotAcquireLock
+        case queuedRequestDidNotStart
+        case queuedRequestDidNotObserveLockContention
+        case queuedRequestDidNotStopAfterCancellation
         case noEventGroups
         case missingNativeInputPolicyMapping
         case missingAXObservationRoute
