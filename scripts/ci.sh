@@ -429,6 +429,9 @@ python3 -B "$project_dir/tests/test_maccontrol_browser_workflow_stdio_e2e.py"
 python3 -B "$project_dir/tests/test_maccontrol_browser_workflow_io.py"
 python3 -B "$project_dir/tests/test_maccontrol_browser_snapshot_diff.py"
 python3 -B "$project_dir/tests/test_maccontrol_operation_timeline.py"
+# Run the production browser packager into a unique owner-only .build fixture and inspect its Chrome host manifest.
+# A private xcrun shim skips Safari packaging; this never installs or launches a browser.
+python3 -B "$project_dir/tests/test_browser_package_native_manifest.py"
 # Native AX search-field workflow uses only the caller-injected fake transport.
 python3 -B "$project_dir/tests/test_maccontrol_native_app_workflow.py"
 python3 -B "$project_dir/tests/test_maccontrol_native_search_recipes.py"
