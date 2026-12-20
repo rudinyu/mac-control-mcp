@@ -11,7 +11,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_menu_path_ax_integration as runner
@@ -123,6 +123,40 @@ class MenuPathAXIntegrationRunnerTests(unittest.TestCase):
         self.assertEqual(observed[0][1], server.resolve())
         self.assertTrue(observed[0][2])
         self.assertIn("PASS:", stdout.getvalue())
+
+    def test_menu_mutation_flag_is_passed_exactly_once_without_launching_fixture(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="menu-path-mutation-argv-") as temporary:
+            directory = Path(temporary)
+            binary = self.write_executable(directory, "menu-path-ax-integration", "pass\n")
+            server = self.write_executable(directory, "mac-control-mcp", "pass\n")
+            process = Mock()
+            process.pid = 12345
+            process.returncode = 0
+            process.communicate.return_value = ("MenuPathAXIntegration passed", None)
+
+            with patch.dict(os.environ, {runner.IDLE_ENVIRONMENT_VARIABLE: "1"}), patch.object(
+                runner.subprocess, "Popen", return_value=process
+            ) as popen, patch.object(runner, "_fixture_group_exists", return_value=False):
+                exit_code, output = runner._run_fixture(
+                    binary,
+                    server,
+                    enable_menu_mutations=True,
+                )
+
+        command = popen.call_args.args[0]
+        self.assertEqual(
+            command,
+            [
+                str(binary),
+                "--mac-control-server",
+                str(server),
+                "--include-menu-mutation-cases",
+            ],
+        )
+        self.assertEqual(command.count("--include-menu-mutation-cases"), 1)
+        popen.assert_called_once()
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(output, "MenuPathAXIntegration passed")
 
     def test_main_passes_companion_mac_control_server_to_fixture(self) -> None:
         with tempfile.TemporaryDirectory(prefix="menu-path-server-argument-") as temporary:
