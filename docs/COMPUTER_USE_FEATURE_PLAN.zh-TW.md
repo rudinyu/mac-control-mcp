@@ -49,7 +49,7 @@
 | PROMPT-01 Helper 可見操作提示 | IPC 與呈現資料合約完成／GUI acceptance NOT RUN | synthetic multi-session IPC、提示內容 allowlist 與程序競爭測試已通過；實際提示在桌面上的可見性、位置及不遮擋判位截圖尚未驗收。 |
 | VIS-01／VIS-02 截圖候選與 OCR 索引點選 | 本機合約完成／合成 GUI acceptance NOT RUN | 標記圖、候選 index 與一次性 token 的零派送及 receiver click 結果尚未用合成 AppKit 視窗驗收；只允許背景操作，不碰 LINE／WeChat。 |
 | REGION-01／REGION-02 有界區域等待 | 離線合約完成／GUI acceptance BLOCKED | 穩定性、snapshot cycle、timeout 與變更區域清單已有離線測試；GUI runner 曾因桌面解鎖／遮擋幾何無法證明而安全跳過，尚未核對實際文字穩定與 timeout。 |
-| AX-TEXT-01 原生文字選取與游標定位 | 本機合約完成／receiver acceptance BLOCKED | 精確範圍、重複文字與組合字合約已有測試；合成 editor 曾無法由 Launch Services 唯一找到（`APP_NOT_FOUND`），尚無 receiver readback。 |
+| AX-TEXT-01 原生文字選取與游標定位 | UTF-16 合約與 guarded fixture launch 完成／GUI receiver acceptance NOT RUN | 精確範圍、重複文字與組合字合約已有測試。runner 只在 `APP_NOT_FOUND` 且 `delivered:false` 時核對 UUID bundle 身分、既存程序、前景與游標，並以 `/usr/bin/open -g -n` 啟動唯一 fixture 一次；unknown outcome 不重試。6 項合成 launch contract tests 通過；receiver readback 仍待安全桌面的最後驗收。 |
 | MENU-02 明確 submenu 與 leaf action | 離線 AppKit integration 完成／production AX/MCP acceptance known issue | 合成 submenu、receiver 計數與拒絕歧義已驗證；opt-in live fixture 未能確認前景且未送 AXPress，production AX/MCP 路徑仍未驗收。 |
 | DIALOG-02／DIALOG-03 AXSheet／AXDialog 分類 | synthetic classifier 與 guidance contract 完成／live AX acceptance NOT RUN | 只驗證一般 sheet/dialog 分類與 owner binding；真實 AppKit surface、Open／Save 穩定識別仍未驗收，完整檔案操作另列於 DIALOG-01 known issue。 |
 | BROWSER-01／BROWSER-02／BROWSER-03 Chrome／Firefox 本機網站、導覽與下載 | fake API／wire contracts 完成／真實瀏覽器 acceptance NOT RUN | 隔離 profile、extension、localhost receiver、下載狀態與內容 hash 尚未端到端驗收；Safari 明確排除。 |
