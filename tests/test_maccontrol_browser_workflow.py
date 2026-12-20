@@ -582,6 +582,228 @@ class BrowserWorkflowTests(unittest.TestCase):
 
         self.assertEqual(fake.calls, [])
 
+    def test_wait_for_file_selected_polls_complete_snapshots_without_dispatch_or_file_data(self) -> None:
+        label = "WAIT_FILE_SELECTED_LABEL_PRIVATE"
+        filename = "WAIT_FILE_SELECTED_FILENAME_PRIVATE"
+        path = "WAIT_FILE_SELECTED_PATH_PRIVATE"
+        file_item = {
+            "role": "file", "text": label, "tag": "input", "type": "file",
+            "disabled": False,
+        }
+        fake = FakeBrowserMCP()
+        fake.snapshot_items_sequence = [
+            [{**file_item, "file_selected": False}],
+            [{**file_item, "file_selected": True}],
+        ]
+        fake.page_url = f"https://private.example.test/{path}?filename={filename}"
+        fake.page_title = filename
+        timeline = OperationTimeline()
+        clock = FakeClock()
+        runner = self.make_runner(fake, clock, timeline=timeline)
+        runner.register(BrowserWorkflow(
+            "wait_file_selected", "chrome", 17,
+            (WorkflowStep.wait_for_file_selected(
+                "selected", Locator("file", label), timeout_ms=200, poll_interval_ms=25,
+            ),),
+        ))
+
+        result = runner.run("wait_file_selected")
+
+        self.assertEqual(result.state, "completed")
+        self.assertEqual(result.steps[0].state, "observed")
+        self.assertIs(result.steps[0].observed, True)
+        self.assertNotIn("match_count", result.steps[0].as_dict())
+        self.assertNotIn("observation_count", result.steps[0].as_dict())
+        self.assertEqual(clock.now, 0.025)
+        self.assertEqual(fake.snapshot_count, 2)
+        self.assertEqual(fake.action_calls, [])
+        self.assertEqual([name for name, _, _ in fake.calls], [
+            "mac_browser_snapshot", "mac_browser_snapshot",
+        ])
+        self.assertTrue(all("include_content" not in arguments for _, arguments, _ in fake.calls))
+        events = tuple(timeline.replay())
+        self.assertEqual(len(events), 2)
+        self.assertTrue(all(
+            event.call_kind == "snapshot" and
+            event.step_kind == "wait_for_file_selected" and
+            event.action is None
+            for event in events
+        ))
+        serialized = json.dumps(result.as_dict(), sort_keys=True) + timeline.to_json()
+        for secret in (label, filename, path, "file_count", "bytes", "contents"):
+            self.assertNotIn(secret, serialized)
+        self.assertNotIn('"file_selected":', serialized)
+
+    def test_wait_for_file_selected_fails_closed_without_mutations(self) -> None:
+        label = "WAIT_FILE_SELECTED_FAILURE_LABEL_PRIVATE"
+        scenarios = (
+            "timeout", "ambiguous", "missing", "no_match", "not_file", "wrong_type",
+            "truncated", "wrong_browser", "wrong_tab", "mcp_error", "transport_error",
+            "cancelled", "file_metadata",
+        )
+        expected_reasons = {
+            "timeout": "condition_timeout",
+            "ambiguous": "ambiguous",
+            "missing": "file_selection_unconfirmed",
+            "no_match": "file_selection_unconfirmed",
+            "not_file": "file_selection_unconfirmed",
+            "wrong_type": "snapshot_unavailable",
+            "truncated": "snapshot_unavailable",
+            "wrong_browser": "snapshot_unavailable",
+            "wrong_tab": "snapshot_unavailable",
+            "mcp_error": "snapshot_unavailable",
+            "transport_error": "transport_error",
+            "cancelled": "cancelled",
+            "file_metadata": "snapshot_unavailable",
+        }
+        expected_states = {
+            "timeout": "condition_timeout",
+            "ambiguous": "ambiguous",
+            "missing": "file_selection_unconfirmed",
+            "no_match": "file_selection_unconfirmed",
+            "not_file": "file_selection_unconfirmed",
+            "wrong_type": "failed",
+            "truncated": "failed",
+            "wrong_browser": "failed",
+            "wrong_tab": "failed",
+            "mcp_error": "failed",
+            "transport_error": "failed",
+            "cancelled": "cancelled",
+            "file_metadata": "failed",
+        }
+        for scenario in scenarios:
+            with self.subTest(scenario=scenario):
+                file_item: dict[str, Any] = {
+                    "role": "file", "text": label, "tag": "input", "type": "file",
+                    "disabled": False, "file_selected": False,
+                }
+                fake = FakeBrowserMCP()
+                if scenario == "ambiguous":
+                    fake.snapshot_items_sequence = [[dict(file_item), dict(file_item)]]
+                elif scenario == "missing":
+                    file_item.pop("file_selected")
+                    fake.snapshot_items_sequence = [[file_item]]
+                elif scenario == "no_match":
+                    fake.snapshot_items_sequence = [[]]
+                elif scenario == "not_file":
+                    file_item.pop("type")
+                    file_item["tag"] = "button"
+                    file_item.pop("file_selected")
+                    fake.snapshot_items_sequence = [[file_item]]
+                elif scenario == "wrong_type":
+                    file_item["file_selected"] = 1
+                    fake.snapshot_items_sequence = [[file_item]]
+                elif scenario == "truncated":
+                    fake.truncated_snapshot = True
+                    fake.snapshot_items_sequence = [[file_item]]
+                elif scenario == "wrong_browser":
+                    fake.snapshot_browser = "chrome"
+                    fake.snapshot_items_sequence = [[file_item]]
+                elif scenario == "wrong_tab":
+                    fake.snapshot_tab_id = 18
+                    fake.snapshot_items_sequence = [[file_item]]
+                elif scenario == "mcp_error":
+                    fake.error_next_snapshot = True
+                elif scenario == "transport_error":
+                    fake.raise_next_snapshot = RuntimeError("WAIT_FILE_SELECTED_TRANSPORT_SECRET")
+                elif scenario == "file_metadata":
+                    file_item["file_count"] = "WAIT_FILE_SELECTED_COUNT_SECRET"
+                    file_item["files"] = [{
+                        "name": "WAIT_FILE_SELECTED_FILENAME_SECRET",
+                        "path": "WAIT_FILE_SELECTED_PATH_SECRET",
+                        "bytes": "WAIT_FILE_SELECTED_BYTES_SECRET",
+                    }]
+                    fake.snapshot_items_sequence = [[file_item]]
+                elif scenario == "timeout":
+                    fake.snapshot_items_sequence = [[file_item]]
+                elif scenario == "cancelled":
+                    fake.snapshot_items_sequence = [[file_item]]
+                timeline = OperationTimeline()
+                clock = FakeClock()
+                runner = self.make_runner(fake, clock, timeline=timeline)
+                runner.register(BrowserWorkflow(
+                    f"wait_file_selected_{scenario}", "firefox", 22,
+                    (WorkflowStep.wait_for_file_selected(
+                        "selected", Locator("file", label), timeout_ms=50, poll_interval_ms=25,
+                    ),),
+                ))
+                cancelled = (lambda: fake.snapshot_count >= 1) if scenario == "cancelled" else None
+
+                result = runner.run(f"wait_file_selected_{scenario}", cancelled=cancelled)
+
+                self.assertEqual(result.state, "stopped")
+                self.assertEqual(result.stop_reason, expected_reasons[scenario])
+                self.assertEqual(result.steps[0].state, expected_states[scenario])
+                self.assertEqual(fake.action_calls, [])
+                self.assertTrue(all(name == "mac_browser_snapshot" for name, _, _ in fake.calls))
+                serialized = json.dumps(result.as_dict(), sort_keys=True) + timeline.to_json()
+                for secret in (
+                    label, "WAIT_FILE_SELECTED_TRANSPORT_SECRET", "WAIT_FILE_SELECTED_COUNT_SECRET",
+                    "WAIT_FILE_SELECTED_FILENAME_SECRET", "WAIT_FILE_SELECTED_PATH_SECRET",
+                    "WAIT_FILE_SELECTED_BYTES_SECRET", "file_count", "files",
+                ):
+                    self.assertNotIn(secret, serialized)
+                self.assertTrue(all(
+                    event.call_kind == "snapshot" and
+                    event.step_kind == "wait_for_file_selected" and
+                    event.action is None
+                    for event in timeline.replay()
+                ))
+                if scenario in {"ambiguous", "missing", "no_match", "not_file", "wrong_type",
+                                "truncated", "wrong_browser", "wrong_tab", "mcp_error",
+                                "transport_error", "file_metadata"}:
+                    self.assertEqual(fake.snapshot_count, 1)
+                if scenario == "timeout":
+                    self.assertEqual(fake.snapshot_count, 2)
+                    self.assertIs(result.steps[0].observed, False)
+                if scenario == "cancelled":
+                    self.assertEqual(fake.snapshot_count, 1)
+
+    def test_wait_for_file_selected_json_is_opt_in_and_preserves_legacy_workflows(self) -> None:
+        legacy = BrowserWorkflow(
+            "legacy_wait", "chrome", 17,
+            (WorkflowStep.wait_for_locator("wait", role="file", label="Upload"),),
+        )
+        legacy_json = legacy.to_json(include_sensitive_text=True)
+        self.assertEqual(
+            BrowserWorkflow.from_json(legacy_json, tab_id=17).to_json(include_sensitive_text=True),
+            legacy_json,
+        )
+
+        label = "WAIT_FILE_SELECTED_JSON_LABEL_PRIVATE"
+        workflow = BrowserWorkflow(
+            "file_selected_json", "safari", 52,
+            (WorkflowStep.wait_for_file_selected(
+                "selected", Locator("file", label), timeout_ms=10_000, poll_interval_ms=250,
+            ),),
+        )
+        with self.assertRaises(WorkflowDefinitionError):
+            workflow.to_json()
+        encoded = workflow.to_json(include_sensitive_text=True)
+        payload = json.loads(encoded)
+        self.assertEqual(payload["steps"][0], {
+            "kind": "wait_for_file_selected",
+            "locator": {"label": label, "role": "file"},
+            "poll_interval_ms": 250,
+            "step_id": "selected",
+            "timeout_ms": 10_000,
+        })
+        restored = BrowserWorkflow.from_json(encoded, tab_id=53)
+        self.assertEqual(restored.steps[0], workflow.steps[0])
+        self.assertEqual(restored.to_json(include_sensitive_text=True), encoded)
+
+        malformed = json.loads(encoded)
+        malformed["steps"][0]["present"] = True
+        with self.assertRaises(WorkflowDefinitionError):
+            BrowserWorkflow.from_json(json.dumps(malformed), tab_id=17)
+
+        wrong_role = BrowserWorkflow(
+            "file_selected_wrong_role", "chrome", 17,
+            (WorkflowStep.wait_for_file_selected("selected", Locator("button", label)),),
+        )
+        with self.assertRaises(WorkflowDefinitionError):
+            self.make_runner(FakeBrowserMCP()).register(wrong_role)
+
     def test_action_zero_match_still_stops_when_skip_if_missing_is_default(self) -> None:
         fake = FakeBrowserMCP()
         fake.target_appears_after_snapshot_count = 99
@@ -3454,6 +3676,191 @@ class AsyncBrowserWorkflowTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(fake.snapshot_count, 1)
                     self.assertEqual(fake.action_calls, [])
                     self.assertEqual([name for name, _, _ in transport.calls], ["mac_browser_snapshot"])
+
+    async def test_async_wait_for_file_selected_polls_without_dispatch_or_file_data(self) -> None:
+        label = "ASYNC_WAIT_FILE_SELECTED_LABEL_PRIVATE"
+        filename = "ASYNC_WAIT_FILE_SELECTED_FILENAME_PRIVATE"
+        path = "ASYNC_WAIT_FILE_SELECTED_PATH_PRIVATE"
+        file_item = {
+            "role": "file", "text": label, "tag": "input", "type": "file",
+            "disabled": False,
+        }
+        fake = FakeBrowserMCP()
+        fake.snapshot_items_sequence = [
+            [{**file_item, "file_selected": False}],
+            [{**file_item, "file_selected": True}],
+        ]
+        fake.page_url = f"https://private.example.test/{path}?filename={filename}"
+        fake.page_title = filename
+        timeline = OperationTimeline()
+        runner, transport, clock = self.make_runner(fake, timeline=timeline)
+        runner.register(BrowserWorkflow(
+            "async_wait_file_selected", "safari", 52,
+            (WorkflowStep.wait_for_file_selected(
+                "selected", Locator("file", label), timeout_ms=200, poll_interval_ms=25,
+            ),),
+        ))
+
+        result = await runner.run("async_wait_file_selected")
+
+        self.assertEqual(result.state, "completed")
+        self.assertEqual(result.steps[0].state, "observed")
+        self.assertIs(result.steps[0].observed, True)
+        self.assertNotIn("match_count", result.steps[0].as_dict())
+        self.assertNotIn("observation_count", result.steps[0].as_dict())
+        self.assertEqual(clock.now, 0.025)
+        self.assertEqual(fake.snapshot_count, 2)
+        self.assertEqual(fake.action_calls, [])
+        self.assertEqual([name for name, _, _ in transport.calls], [
+            "mac_browser_snapshot", "mac_browser_snapshot",
+        ])
+        self.assertTrue(all("include_content" not in arguments for _, arguments, _ in transport.calls))
+        events = tuple(timeline.replay())
+        self.assertEqual(len(events), 2)
+        self.assertTrue(all(
+            event.call_kind == "snapshot" and
+            event.step_kind == "wait_for_file_selected" and
+            event.action is None
+            for event in events
+        ))
+        serialized = json.dumps(result.as_dict(), sort_keys=True) + timeline.to_json()
+        for secret in (label, filename, path, "file_count", "bytes", "contents"):
+            self.assertNotIn(secret, serialized)
+        self.assertNotIn('"file_selected":', serialized)
+
+    async def test_async_wait_for_file_selected_fails_closed_without_mutations(self) -> None:
+        label = "ASYNC_WAIT_FILE_SELECTED_FAILURE_LABEL_PRIVATE"
+        scenarios = (
+            "timeout", "ambiguous", "missing", "no_match", "wrong_type", "truncated",
+            "mismatched", "mcp_error", "transport_error", "cancelled", "file_metadata",
+        )
+        expected_reasons = {
+            "timeout": "condition_timeout",
+            "ambiguous": "ambiguous",
+            "missing": "file_selection_unconfirmed",
+            "no_match": "file_selection_unconfirmed",
+            "wrong_type": "snapshot_unavailable",
+            "truncated": "snapshot_unavailable",
+            "mismatched": "snapshot_unavailable",
+            "mcp_error": "snapshot_unavailable",
+            "transport_error": "transport_error",
+            "cancelled": "cancelled",
+            "file_metadata": "snapshot_unavailable",
+        }
+        for scenario in scenarios:
+            with self.subTest(scenario=scenario):
+                file_item: dict[str, Any] = {
+                    "role": "file", "text": label, "tag": "input", "type": "file",
+                    "disabled": False, "file_selected": False,
+                }
+                fake = FakeBrowserMCP()
+                if scenario == "ambiguous":
+                    fake.snapshot_items_sequence = [[dict(file_item), dict(file_item)]]
+                elif scenario == "missing":
+                    file_item.pop("file_selected")
+                    fake.snapshot_items_sequence = [[file_item]]
+                elif scenario == "no_match":
+                    fake.snapshot_items_sequence = [[]]
+                elif scenario == "wrong_type":
+                    file_item["file_selected"] = "true"
+                    fake.snapshot_items_sequence = [[file_item]]
+                elif scenario == "truncated":
+                    fake.truncated_snapshot = True
+                    fake.snapshot_items_sequence = [[file_item]]
+                elif scenario == "mismatched":
+                    fake.snapshot_browser = "chrome"
+                    fake.snapshot_tab_id = 53
+                    fake.snapshot_items_sequence = [[file_item]]
+                elif scenario == "mcp_error":
+                    fake.error_next_snapshot = True
+                elif scenario == "transport_error":
+                    fake.raise_next_snapshot = RuntimeError("ASYNC_WAIT_FILE_SELECTED_TRANSPORT_SECRET")
+                elif scenario == "file_metadata":
+                    file_item["file_count"] = "ASYNC_WAIT_FILE_SELECTED_COUNT_SECRET"
+                    file_item["files"] = [{
+                        "name": "ASYNC_WAIT_FILE_SELECTED_FILENAME_SECRET",
+                        "path": "ASYNC_WAIT_FILE_SELECTED_PATH_SECRET",
+                        "bytes": "ASYNC_WAIT_FILE_SELECTED_BYTES_SECRET",
+                    }]
+                    fake.snapshot_items_sequence = [[file_item]]
+                elif scenario in {"timeout", "cancelled"}:
+                    fake.snapshot_items_sequence = [[file_item]]
+                timeline = OperationTimeline()
+                runner, transport, _ = self.make_runner(fake, timeline=timeline)
+                runner.register(BrowserWorkflow(
+                    f"async_wait_file_selected_{scenario}", "firefox", 22,
+                    (WorkflowStep.wait_for_file_selected(
+                        "selected", Locator("file", label), timeout_ms=50, poll_interval_ms=25,
+                    ),),
+                ))
+                cancelled = (lambda: fake.snapshot_count >= 1) if scenario == "cancelled" else None
+
+                result = await runner.run(
+                    f"async_wait_file_selected_{scenario}", cancelled=cancelled
+                )
+
+                self.assertEqual(result.state, "stopped")
+                self.assertEqual(result.stop_reason, expected_reasons[scenario])
+                self.assertEqual(fake.action_calls, [])
+                self.assertTrue(all(name == "mac_browser_snapshot" for name, _, _ in transport.calls))
+                serialized = json.dumps(result.as_dict(), sort_keys=True) + timeline.to_json()
+                for secret in (
+                    label, "ASYNC_WAIT_FILE_SELECTED_TRANSPORT_SECRET",
+                    "ASYNC_WAIT_FILE_SELECTED_COUNT_SECRET", "ASYNC_WAIT_FILE_SELECTED_FILENAME_SECRET",
+                    "ASYNC_WAIT_FILE_SELECTED_PATH_SECRET", "ASYNC_WAIT_FILE_SELECTED_BYTES_SECRET",
+                    "file_count", "files",
+                ):
+                    self.assertNotIn(secret, serialized)
+                self.assertTrue(all(
+                    event.call_kind == "snapshot" and
+                    event.step_kind == "wait_for_file_selected" and
+                    event.action is None
+                    for event in timeline.replay()
+                ))
+                if scenario in {"ambiguous", "missing", "no_match", "wrong_type", "truncated",
+                                "mismatched", "mcp_error", "transport_error", "file_metadata"}:
+                    self.assertEqual(fake.snapshot_count, 1)
+                if scenario == "timeout":
+                    self.assertEqual(fake.snapshot_count, 2)
+                    self.assertIs(result.steps[0].observed, False)
+                if scenario == "cancelled":
+                    self.assertEqual(fake.snapshot_count, 1)
+
+    async def test_async_wait_for_file_selected_propagates_task_cancellation_without_dispatch(self) -> None:
+        started = asyncio.Event()
+        calls: list[str] = []
+        timeline = OperationTimeline()
+
+        async def blocked_snapshot(
+            name: str, _arguments: Mapping[str, Any], *, timeout: float
+        ) -> Mapping[str, Any]:
+            calls.append(name)
+            started.set()
+            await asyncio.Event().wait()
+            return {"isError": True}
+
+        runner = AsyncBrowserWorkflowRunner(blocked_snapshot, timeline=timeline)
+        runner.register(BrowserWorkflow(
+            "async_file_selected_task_cancel", "chrome", 17,
+            (WorkflowStep.wait_for_file_selected(
+                "selected", Locator("file", "ASYNC_FILE_SELECTED_TASK_CANCEL_LABEL_PRIVATE"),
+            ),),
+        ))
+        task = asyncio.create_task(runner.run("async_file_selected_task_cancel"))
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+        task.cancel("ASYNC_FILE_SELECTED_TASK_CANCEL_SENTINEL")
+
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+        self.assertEqual(calls, ["mac_browser_snapshot"])
+        event = next(timeline.replay())
+        self.assertEqual(
+            (event.call_kind, event.step_kind, event.action, event.state, event.failure_kind),
+            ("snapshot", "wait_for_file_selected", None, "transport_raised", "interrupted"),
+        )
+        self.assertNotIn("ASYNC_FILE_SELECTED_TASK_CANCEL_LABEL_PRIVATE", timeline.to_json())
+        self.assertNotIn("ASYNC_FILE_SELECTED_TASK_CANCEL_SENTINEL", timeline.to_json())
 
     async def test_async_action_skip_if_missing_fails_closed_for_ambiguity_invalid_snapshot_cancel_and_errors(self) -> None:
         scenarios = ("ambiguous", "truncated", "malformed", "mismatched", "mcp_error", "timeout", "transport_error", "cancelled")

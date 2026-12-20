@@ -32,7 +32,7 @@ _BROWSERS = {"chrome", "firefox", "safari"}
 _ACTIONS = {"click", "fill_text", "check", "uncheck", "select_option", "scroll_into_view"}
 _STEP_KINDS = {
     "locate", "action", "wait_visible_text", "readback", "navigate",
-    "wait_for_locator", "wait_for_snapshot_change",
+    "wait_for_locator", "wait_for_file_selected", "wait_for_snapshot_change",
 }
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _CONTENT_CURSOR = re.compile(r"bcp-[0-9a-f]{48}")
@@ -169,6 +169,25 @@ class WorkflowStep:
             timeout_ms=timeout_ms,
             poll_interval_ms=poll_interval_ms,
             present=present,
+        )
+
+    @classmethod
+    def wait_for_file_selected(
+        cls,
+        step_id: str,
+        locator: Locator,
+        *,
+        timeout_ms: int = 5_000,
+        poll_interval_ms: int = 100,
+    ) -> "WorkflowStep":
+        """Wait for one exact file input to report its selected state in fresh snapshots."""
+
+        return cls(
+            step_id=step_id,
+            kind="wait_for_file_selected",
+            locator=locator,
+            timeout_ms=timeout_ms,
+            poll_interval_ms=poll_interval_ms,
         )
 
     @classmethod
@@ -556,6 +575,62 @@ class BrowserWorkflowRunner:
                 if stop_reason is not None:
                     break
                 if not observed:
+                    record.state = "condition_timeout"
+                    stop_reason = "condition_timeout"
+                    break
+                continue
+
+            if step.kind == "wait_for_file_selected":
+                selected = False
+                while self._remaining(step_deadline) > 0:
+                    if self._is_cancelled(cancelled):
+                        record.state = "cancelled"
+                        stop_reason = "cancelled"
+                        break
+                    try:
+                        snapshot = self._snapshot(
+                            workflow,
+                            step_deadline,
+                            include_content=False,
+                            cancelled=cancelled,
+                            step_kind=step.kind,
+                            strict_controls=True,
+                        )
+                    except _RunnerStop as stop:
+                        record.state = stop.step_state
+                        stop_reason = stop.reason
+                        break
+                    matches = self._matching_items(snapshot["items"], step.locator)
+                    if len(matches) > 1:
+                        record.state = "ambiguous"
+                        stop_reason = "ambiguous"
+                        break
+                    if len(matches) != 1:
+                        record.state = "file_selection_unconfirmed"
+                        stop_reason = "file_selection_unconfirmed"
+                        break
+                    item = matches[0]
+                    if item.get("tag") != "input" or item.get("type") != "file":
+                        record.state = "file_selection_unconfirmed"
+                        stop_reason = "file_selection_unconfirmed"
+                        break
+                    file_selected = item.get("file_selected")
+                    if type(file_selected) is not bool:
+                        record.state = "file_selection_unconfirmed"
+                        stop_reason = "file_selection_unconfirmed"
+                        break
+                    record.observed = file_selected
+                    if file_selected is True:
+                        record.state = "observed"
+                        last_confirmed = step.step_id
+                        selected = True
+                        break
+                    remaining = self._remaining(step_deadline)
+                    if remaining > 0:
+                        self._sleep(min(step.poll_interval_ms / 1000, remaining))
+                if stop_reason is not None:
+                    break
+                if not selected:
                     record.state = "condition_timeout"
                     stop_reason = "condition_timeout"
                     break
@@ -1215,12 +1290,14 @@ class BrowserWorkflowRunner:
                 raise WorkflowDefinitionError("unsupported workflow step kind")
             if type(step.timeout_ms) is not int or not 1 <= step.timeout_ms <= _MAX_STEP_TIMEOUT_MS:
                 raise WorkflowDefinitionError(f"step timeout_ms must be between 1 and {_MAX_STEP_TIMEOUT_MS}")
-            if step.kind in {"locate", "action", "wait_for_locator"}:
+            if step.kind in {"locate", "action", "wait_for_locator", "wait_for_file_selected"}:
                 locator = step.locator
                 if not isinstance(locator, Locator) or not isinstance(locator.role, str) or not isinstance(locator.label, str):
                     raise WorkflowDefinitionError("locator steps require a role and label")
                 if not locator.role or len(locator.role) > 64 or not locator.label or len(locator.label) > 512:
                     raise WorkflowDefinitionError("role and label must be nonempty and bounded")
+                if step.kind == "wait_for_file_selected" and locator.role != "file":
+                    raise WorkflowDefinitionError("wait_for_file_selected role must be file")
             elif step.locator is not None:
                 raise WorkflowDefinitionError("only locator steps accept a locator")
             if step.require_file_selected is not None:
@@ -1250,7 +1327,9 @@ class BrowserWorkflowRunner:
                     raise WorkflowDefinitionError("expected_text must be nonempty and at most 400 characters")
             elif step.expected_text is not None:
                 raise WorkflowDefinitionError("only wait/readback steps accept expected_text")
-            if step.kind in {"wait_visible_text", "wait_for_locator", "wait_for_snapshot_change"}:
+            if step.kind in {
+                "wait_visible_text", "wait_for_locator", "wait_for_file_selected", "wait_for_snapshot_change"
+            }:
                 if type(step.poll_interval_ms) is not int or not 25 <= step.poll_interval_ms <= 1_000:
                     raise WorkflowDefinitionError("poll_interval_ms must be between 25 and 1000")
             elif step.poll_interval_ms != 100:
@@ -1322,7 +1401,9 @@ def _workflow_to_json(workflow: BrowserWorkflow, *, include_sensitive_text: bool
             item["text"] = step.text
         if step.expected_text is not None:
             item["expected_text"] = step.expected_text
-        if step.kind in {"wait_visible_text", "wait_for_locator", "wait_for_snapshot_change"}:
+        if step.kind in {
+            "wait_visible_text", "wait_for_locator", "wait_for_file_selected", "wait_for_snapshot_change"
+        }:
             item["poll_interval_ms"] = step.poll_interval_ms
         if step.kind in {"wait_visible_text", "wait_for_locator"} and step.present is False:
             item["present"] = False
@@ -1499,6 +1580,20 @@ def _workflow_step_from_json(value: Any) -> WorkflowStep:
             timeout_ms=item["timeout_ms"],
             poll_interval_ms=item["poll_interval_ms"],
             present=item.get("present", True),
+        )
+    if kind == "wait_for_file_selected":
+        item = _require_workflow_json_fields(
+            value, {"step_id", "kind", "timeout_ms", "poll_interval_ms", "locator"}
+        )
+        locator_data = _require_workflow_json_fields(item["locator"], {"role", "label"})
+        return WorkflowStep.wait_for_file_selected(
+            _require_workflow_json_string(item["step_id"]),
+            Locator(
+                _require_workflow_json_string(locator_data["role"]),
+                _require_workflow_json_string(locator_data["label"]),
+            ),
+            timeout_ms=item["timeout_ms"],
+            poll_interval_ms=item["poll_interval_ms"],
         )
     if kind == "wait_for_snapshot_change":
         fields = {"step_id", "kind", "timeout_ms", "poll_interval_ms"}
@@ -1779,6 +1874,62 @@ class AsyncBrowserWorkflowRunner(BrowserWorkflowRunner):
                 if stop_reason is not None:
                     break
                 if not observed:
+                    record.state = "condition_timeout"
+                    stop_reason = "condition_timeout"
+                    break
+                continue
+
+            if step.kind == "wait_for_file_selected":
+                selected = False
+                while self._remaining(step_deadline) > 0:
+                    if self._is_cancelled(cancelled):
+                        record.state = "cancelled"
+                        stop_reason = "cancelled"
+                        break
+                    try:
+                        snapshot = await self._snapshot(
+                            workflow,
+                            step_deadline,
+                            include_content=False,
+                            cancelled=cancelled,
+                            step_kind=step.kind,
+                            strict_controls=True,
+                        )
+                    except _RunnerStop as stop:
+                        record.state = stop.step_state
+                        stop_reason = stop.reason
+                        break
+                    matches = self._matching_items(snapshot["items"], step.locator)
+                    if len(matches) > 1:
+                        record.state = "ambiguous"
+                        stop_reason = "ambiguous"
+                        break
+                    if len(matches) != 1:
+                        record.state = "file_selection_unconfirmed"
+                        stop_reason = "file_selection_unconfirmed"
+                        break
+                    item = matches[0]
+                    if item.get("tag") != "input" or item.get("type") != "file":
+                        record.state = "file_selection_unconfirmed"
+                        stop_reason = "file_selection_unconfirmed"
+                        break
+                    file_selected = item.get("file_selected")
+                    if type(file_selected) is not bool:
+                        record.state = "file_selection_unconfirmed"
+                        stop_reason = "file_selection_unconfirmed"
+                        break
+                    record.observed = file_selected
+                    if file_selected is True:
+                        record.state = "observed"
+                        last_confirmed = step.step_id
+                        selected = True
+                        break
+                    remaining = self._remaining(step_deadline)
+                    if remaining > 0:
+                        await self._sleep(min(step.poll_interval_ms / 1000, remaining))
+                if stop_reason is not None:
+                    break
+                if not selected:
                     record.state = "condition_timeout"
                     stop_reason = "condition_timeout"
                     break

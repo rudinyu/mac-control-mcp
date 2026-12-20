@@ -51,7 +51,7 @@ _OPERATION_PATHS = frozenset({
 _CALL_KINDS = frozenset({"snapshot", "action"})
 _STEP_KINDS = frozenset({
     "locate", "action", "wait_visible_text", "readback", "navigate",
-    "wait_for_locator", "wait_for_snapshot_change",
+    "wait_for_locator", "wait_for_file_selected", "wait_for_snapshot_change",
 })
 _BROWSER_ACTIONS = frozenset({"click", "fill_text", "check", "uncheck", "select_option", "scroll_into_view", "navigate"})
 _COMPUTER_ACTIONS = frozenset({
