@@ -148,6 +148,7 @@
 - **停止／安全條件：**只對 runner 自建的合成 fixture 輸入，不操作真實 App。未知結果一律先觀察；不重播 click、type 或 Enter。preflight 失敗、目標 PID／視窗身分不符、前景意外改變或清理未完成時立即停止，不嘗試手動輸入或重試。
 - **證據欄位：**OS/server/fixture 版本、`delivered=unknown` 布林值、動作 enum 與計數、receiver click/text/Enter 計數、延遲標記觀察狀態序列、fresh screenshot ID 布林值、unknown 後 screenshot/action 計數、foreground changed、fixture cleanup、skip/failure reason；不保存合成文字或截圖。
 - **本次 fixture 嘗試（2026-12-18）：**先前 opt-in 執行在 fixture 註冊、啟動或輸入前，因 fixture MCP 子程序無法證明桌面未鎖而回報測試失敗。修正後將鎖定狀態未知／已鎖、顯示器不可用、Curtain 非關閉、Screen Recording／Accessibility 未確認或前景身分缺失分類為明確 `SKIP`，並在建立暫存 fixture 前檢查。重跑輸出 `SKIP (screen_lock_state_unknown_or_locked)`；沒有建立或註冊 fixture、呼叫 Launch Services、啟動 App、截圖或傳送輸入。測試前獨立 MacControl `mac_status` 顯示桌面未鎖、Curtain off、Accessibility 與 Screen Recording 可用，但該狀態不能取代 fixture MCP 子程序的同 session preflight。沒有變更 TCC 或系統設定；實際「一次 Enter 後只用截圖觀察」流程仍未執行，列為 fixture/server environment known issue。
+- **本次 fixture 嘗試（2026-12-21）：**依明確 opt-in 執行 `tests/test_delayed_enter_observation.py`，6 個 runner／preflight tests 通過，其中 live case 安全 `SKIP (screen_lock_state_unknown_or_locked)`。fixture 在建立或註冊前停止，沒有啟動 App、截圖或送出 click／文字／Enter。緊接著獨立 MacControl `mac_status` 顯示桌面未鎖、Curtain off、display、Accessibility 與 Screen Recording 可用、Claude 仍在前景；這不能替 runner 所用 MCP session 覆寫鎖定狀態缺失。沒有變更 TCC／系統設定；延遲 Enter 後只截圖觀察流程仍未執行，OBS-02 live acceptance 維持 known issue。
 
 ### WIN-01：已顯示視窗被遮住後仍持續更新
 
