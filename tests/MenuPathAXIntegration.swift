@@ -190,10 +190,13 @@ private final class FixtureProcess {
                     throw FixtureFailure("The synthetic mutation fixture did not become the confirmed frontmost app.")
                 }
             } else if mode == .foregroundReadOnly {
-                print("Synthetic read-only menu fixture became frontmost after the explicit idle-gated case started.")
-                guard fixtureFrontmostPID() == launchedPID else {
-                    throw FixtureFailure("The synthetic read-only fixture did not become the confirmed frontmost app.")
+                guard Self.waitForFrontmostPID(launchedPID, originalFrontmostPID: originalFrontmostPID) else {
+                    throw FixtureFailure(
+                        "The synthetic read-only fixture did not become the confirmed frontmost app " +
+                        "within the bounded activation wait; no menu action was sent."
+                    )
                 }
+                print("Synthetic read-only menu fixture became the confirmed frontmost app.")
             } else {
                 print("Background AppKit menu fixture child became ready.")
                 guard fixtureFrontmostPID() == originalFrontmostPID,
@@ -344,6 +347,21 @@ private final class FixtureProcess {
             Thread.sleep(forTimeInterval: 0.05)
         }
         return fixtureFrontmostPID() == originalFrontmostPID
+    }
+
+    private static func waitForFrontmostPID(
+        _ expectedPID: pid_t,
+        originalFrontmostPID: pid_t?,
+        timeout: TimeInterval = 2
+    ) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            let currentPID = fixtureFrontmostPID()
+            if currentPID == expectedPID { return true }
+            if let currentPID, currentPID != originalFrontmostPID { return false }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        return fixtureFrontmostPID() == expectedPID
     }
 
     private static func waitForReadiness(_ token: String, pid: pid_t, from pipe: Pipe) throws {
