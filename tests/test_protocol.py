@@ -2135,6 +2135,34 @@ class MCPProtocolTests(unittest.TestCase):
                 })
         curtain_status()
 
+
+class MacKeyPrePromptValidationSourceContractTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        source_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                   "..", "Sources", "MacControl", "MacControl.swift")
+        with open(source_path, encoding="utf-8") as source_file:
+            cls.source = source_file.read()
+
+    def test_field_without_background_is_rejected_before_prompt_and_direct_dispatch(self):
+        answer_start = self.source.index("func answer(tool name: String, arguments: [String: Any], cancellation: Cancellation)")
+        answer_end = self.source.index("private func validateToolArgumentNames", answer_start)
+        answer = self.source[answer_start:answer_end]
+        self.assertLess(answer.index("try validateToolArgumentNames(name, arguments)"),
+                        answer.index("OperationPromptPresentationPolicy.context"))
+
+        validation_start = self.source.index("private func validateToolArgumentNames(")
+        validation_end = self.source.index("\n    private func ", validation_start + len("private func validateToolArgumentNames("))
+        validation = self.source[validation_start:validation_end]
+        self.assertIn('if name == "mac_key", args["field"] != nil', validation)
+        self.assertIn("let background = try backgroundFlag(args)", validation)
+        self.assertIn("field is only used with background: true; no key was sent.", validation)
+
+        call_start = self.source.index("private func callTool(_ name: String, _ args: [String: Any])")
+        call_end = self.source.index("\n    private struct ", call_start)
+        self.assertIn("try validateToolArgumentNames(name, args)", self.source[call_start:call_end])
+
+
 class BackgroundMouseFallbackSourceContractTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
