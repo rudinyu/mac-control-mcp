@@ -97,11 +97,11 @@
 
 ### INPUT-BG-01：合成 AppKit 背景 AX 與鍵鼠接收
 
-- **狀態：READY；本次結果：NOT RUN。**入口：[`tests/test_background_input_fixture.py`](../tests/test_background_input_fixture.py)。
+- **狀態：READY；本次結果：NOT RUN。**入口：[`tests/test_background_input_fixture.py`](../tests/test_background_input_fixture.py)。runner 對確認未送達的 `APP_NOT_FOUND` 有 exact-path fallback 合約測試；若 fallback 被使用，`mac_launch_app` 冷啟動與 reuse 不算驗收。
 - **環境與前置條件：**ACC-PRE-01 通過；`$PWD/.build/mac-control-mcp` 是新 build；測試以唯一暫存 AppKit fixture 執行。先確認桌面無人操作、前景 App 已知且游標穩定。
 - **操作步驟：**依 runner 頂端範例設定 `MACCONTROL_BACKGROUND_GUI_USER_IDLE=1`、`MACCONTROL_RUN_BACKGROUND_GUI=1`、`MAC_CONTROL_SERVER`。先確認本機 protocol initialization instructions contract，再以 fixture 的空白欄位／按鈕做 AX set/readback。AX-opaque 視覺路徑從同一個精確 App 的 `mac_computer_use action=screenshot`、`background:true` 開始；檢查影像後才用該張圖的新鮮 `screenshot_id` 執行一個動作，並檢查動作回傳影像後才繼續。每次沿用同一 App／視窗／模式，不重用過期 ID；後續 type/key 也用最新的 `mac_computer_use screenshot_id` 呼叫 `action=type`／`action=key`。`mac_computer_use screenshot_id` 不可交給 legacy `mac_mouse`／`mac_key`／`mac_type_text`；次要 legacy 路徑每次輸入前都要另取新鮮 `mac_screenshot`／`mac_screenshot_markup`，且其精確 `screenshot_id` 只用於一次對應 legacy 工具呼叫。再測背景 click、Unicode type 及 Enter receiver 計數，各動作後讀取獨立 receiver receipt。可以分別執行預設 AX 路徑及 `MACCONTROL_FIXTURE_COMPUTER_USE_ONLY=1` 的 AX-opaque 視覺路徑。先通過本機 protocol contract 與合成 AppKit fixture 才進行 LINE／WeChat acceptance；real-device acceptance 仍是最後階段。
 - **通過／失敗判準：**接收端逐項記錄預期值和精確事件數；背景輸入不改變實際前景 App 或實體游標；舊、錯 App、被遮蔽座標及已消耗 screenshot ID 均被拒絕。每種錯誤只有一次嘗試。
-- **停止／安全條件：**TCC 缺失、cursor 不穩、前景未知、server 不在目前登入 session 或 Launch Services 找不到 fixture 時 `SKIP`。不可在真實 App 使用此組事件測試。
+- **停止／安全條件：**TCC 缺失、cursor 不穩、前景未知或 server 不在目前登入 session 時 `SKIP`。若 `mac_launch_app` 回 `APP_NOT_FOUND` 且明確 `delivered=false`，runner 才可驗證唯一 UUID fixture path／bundle identity、確認前景與游標未變且沒有同 bundle process，再用 `/usr/bin/open -g -n` 啟動；delivery 不明、身分不符、已有或多個 process、前景／游標變動或啟動結果不明時停止並清理。使用 fallback 時不宣稱 `mac_launch_app` 冷啟動或 reuse 通過。不可在真實 App 使用此組事件測試。
 - **證據欄位：**OS/server/fixture 版本、capture/input route、receiver click/type/key 計數、AX readback 布林值、stale/redaction/wrong-app guard 結果、foreground/pointer changed、cleanup verified。
 
 ## 截圖、觀察、遮蔽與診斷
@@ -486,20 +486,20 @@
 
 ### GESTURE-01：修飾鍵點擊、拖曳路徑與限時按住
 
-- **狀態：BLOCKED（實作與離線事件計畫存在；合成 GUI receiver acceptance 曾被 Launch Services `APP_NOT_FOUND` 阻擋）；本次結果：NOT RUN。**入口：[背景輸入 fixture](../tests/test_background_input_fixture.py)。
-- **環境與前置條件：**已確認可由 `mac_launch_app` 找到唯一暫存 fixture；合成清單／畫布有固定選取及筆畫計數；server 與 fixture 位於同一登入 desktop。
+- **狀態：READY FOR OPT-IN（runner-only launch fallback 有 10 個 local contract tests；GUI receiver acceptance 尚未執行）；本次結果：NOT RUN。**入口：[背景輸入 fixture](../tests/test_background_input_fixture.py)。
+- **環境與前置條件：**runner 建立唯一暫存 UUID fixture；`mac_launch_app` 正常啟動時照常驗證 cold launch／reuse，僅在確認未送達的 `APP_NOT_FOUND` 才使用 exact-path fallback。合成清單／畫布有固定選取及筆畫計數；server 與 fixture 位於同一登入 desktop。
 - **操作步驟：**先測 modifier click down/up mask，再測經過三個 synthetic waypoints 的 drag；分別以 hold_ms 測 click/key，取消前確認有 receiver reset。每次都使用 fresh screenshot ID；取消後執行一個乾淨 baseline click 檢查是否殘留按鍵或滑鼠按下。
 - **通過／失敗判準：**接收端 modifier mask、選取範圍、路點／單條筆畫、按下／放開次數和 hold duration 均與 case 一致；取消後所有代理持有輸入都釋放；失敗回報 unknown outcome 且不重送。
-- **停止／安全條件：**若 fixture LS registration 成功但 `mac_launch_app` 回 `APP_NOT_FOUND`，直接 `SKIP`，不重置 Launch Services、不反覆登記；不得改在真實 App 驗收。
+- **停止／安全條件：**若 `APP_NOT_FOUND` 的 delivery 不是明確 `false`，或 foreground／cursor／bundle identity／process count 無法確認，停止並安全清理；不重複登記、不重置 Launch Services database，也不改在真實 App 驗收。fallback 成功時只繼續驗收手勢 receiver，不把 `mac_launch_app` cold launch／reuse 記為通過。
 - **證據欄位：**OS/server/fixture 版本、gesture enum、receiver event counts、modifier mask match、release verified、cancel reason、foreground/pointer changed、cleanup。
 
 ### CLIP-01：合成 PNG／RTF 貼上與接收端驗證
 
-- **狀態：BLOCKED（paste API 與 synthetic payload tests 存在，live receiver fixture 受 Launch Services 已知問題影響）；本次結果：NOT RUN。**
+- **狀態：READY FOR OPT-IN（paste API 與 synthetic payload tests 存在；runner-only launch fallback 有合約測試，live receiver acceptance 尚未執行）；本次結果：NOT RUN。**
 - **環境與前置條件：**合成 AppKit receiver 可正常啟動；唯一合成 PNG／RTF 位於本次 `.build` 暫存目錄；接收欄位已確認焦點且不是密碼欄位；操作者準備了可安全還原的測試剪貼簿。
 - **操作步驟：**用最新 screenshot token 對 fixture 貼一次 PNG，再貼一次有固定 bold marker 的 RTF；receiver 檢查解碼 pixel hash 和 attributed text style。另在測試中途由另一個受控 fixture 改變剪貼簿，檢查不覆蓋較新資料。
 - **通過／失敗判準：**receiver 收到正確 image/style；結果不回傳 payload/path；clipboard 只在 changeCount 未變時還原；焦點改變、拒絕讀取或格式超限時送出次數為零。
-- **停止／安全條件：**不得使用使用者文件或一般 clipboard 內容；若無法確認 clipboard 原值／測試值或 Launch Services 無法啟動 receiver，立即 skip。macOS 無 compare-and-swap，並行剪貼簿變更時不宣稱可完全避免極窄競態。
+- **停止／安全條件：**不得使用使用者文件或一般 clipboard 內容；若無法確認 clipboard 原值／測試值，或 guarded fallback 無法確認 exact fixture launch，立即 skip。macOS 無 compare-and-swap，並行剪貼簿變更時不宣稱可完全避免極窄競態。
 - **證據欄位：**格式 enum、byte/pixel count bucket、receiver hash/style match、delivered/verified bool、clipboard changeCount changed、restore result、focus changed、cleanup。
 
 ### CLIP-02：`mac_paste_clipboard` 單一合成來源與變更保護
@@ -533,7 +533,7 @@
 
 - **登入 session 可見性：**本機 Codex sandbox 啟動的獨立 server 曾回報 `screen_locked=true`、`display_available=false`、`curtain_state=fault`，看不到 host MCP 工具所在的登入桌面。此時只 `SKIP`；host UI 狀態不可代替該 server 的 preflight，不得更改 sandbox 或繞過核准。
 - **Menu fixture process AX：**`MenuPathAXIntegration` 自己的 process-level `AXIsProcessTrusted()` 與 server 的 Accessibility 狀態分開。前者不可用時 runner 應在啟動 fixture child 前 `SKIP`；不得為 fixture 要求新權限或改 TCC。
-- **Launch Services 暫存 App：**已知 `LSRegisterURL` 回傳成功後，`NSWorkspace.urlsForApplications(withBundleIdentifier:)` 仍可能找不到暫存 bundle，`mac_launch_app` 回 `APP_NOT_FOUND`。停止該案、記 blocker 並做安全清理；不要反覆登記、reset/重建 Launch Services database 或更動系統設定。
+- **Launch Services 暫存 App：**production `mac_launch_app` 仍可能在 `LSRegisterURL` 成功後回 `APP_NOT_FOUND`。只有 `tests/test_background_input_fixture.py` 加入 runner-only guarded fallback：錯誤必須明確 `delivered=false`，且只對驗證過的唯一 UUID fixture bundle 使用 `/usr/bin/open -g -n`，前後都核對 process、foreground 與 cursor。這不改 production launch path，也不驗收其 cold launch／reuse；其他 runner 仍可能被該問題阻擋。任何不明結果都停止並安全清理，不反覆登記、不 reset/重建 Launch Services database，也不更動系統設定。
 - **Safari scope：**依使用者指示，Safari download tracking、browser upload 與其他 Safari-specific browser work 均不列入後續交付或實機驗收；既有程式碼維持不變。
 - **純視覺焦點：**目前 LINE／WeChat 的可視焦點證據不足；畫面上 caret 樣像素變化不能證明欄位已聚焦。純視覺正式路徑停止後，不打字、不選取、不清理、不按 Enter。AX 驗證路徑與 pure visual 路徑分別記錄。
 - **遮蔽／區域等待：**SkyLight private SPI、Stage Manager thumbnail、WindowServer 幾何與遮擋證明依 macOS/桌面狀態改變。任何不可證明情況屬 `SKIP/unsupported`，不能要求操作者移動視窗或切換 Space 以湊通過。
