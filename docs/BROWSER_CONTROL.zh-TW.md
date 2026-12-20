@@ -54,3 +54,35 @@ Safari app 與 app extension 共用 `group.tw.com.eaman.MacControlBrowser`。這
 `mac_browser_download` 會從指定的既有 `tab_id` 開始直接下載。來源頁面與下載目的地來源都必須已在擴充功能授權；Chrome／Firefox 的擴充功能 popup 還必須由使用者點擊「啟用瀏覽器下載追蹤」，授予選擇性的 `downloads` 權限。工具本身不會要求權限。它只把網址交給瀏覽器下載 API，因此使用該瀏覽器設定檔的 cookie，並遵照瀏覽器原有的下載資料夾、檔名衝突與存檔對話框設定。呼叫端不能指定檔名、路徑、headers 或 body。結果不會包含網址、query、fragment、檔名、本機路徑或檔案內容。成功開始後會回傳不透明的 `download_ref`；`mac_browser_download_status` 必須搭配同一個 browser 和 tab，才能回報進行中、完成、中斷或取消，以及已知的 byte 數。參照資料只放在暫存工作階段，最多 32 筆、保留不超過 30 分鐘；每次讀取狀態都會重新檢查目前頁面、原始來源和目的地授權，以及選擇性的 `downloads` 權限。狀態工具唯讀，不會開啟、取消、移除下載或讀取檔案。固定的 `browser_default_downloads` 標籤不代表某個檔案的實際路徑或下載位置。此增量不支援 Safari 下載追蹤。若下載開始或保存參照的結果不明，請先查看瀏覽器下載管理員再決定是否重試；MCP 呼叫若在送出後取消，依語意不會收到工具結果，也須先檢查下載管理員。
 
 動作結果包含 `delivered`、`outcome_unknown` 和 `verified`。若 `outcome_unknown` 為 true，`delivered` 會是 null，表示動作可能已送到頁面，但沒有收到回覆。重試前先讀取新快照並檢查頁面現況，避免重複點擊或送出表單。已確認在送出前失敗時，會回報 `delivered: false` 和 `outcome_unknown: false`。點擊已送出不代表頁面結果已確認；請再讀取新快照。多個 MacControl MCP 程序會透過使用者專屬的私有 Unix socket 共用目前的 owner。次要程序會把瀏覽器請求轉送給 owner；由 owner 保留 Native Messaging 與 Safari bridge socket，並序列化瀏覽器資料流存取。取消轉送中的請求會關閉該請求的連線，並取消 owner 的等待；已中止的 Chrome 或 Firefox 資料流會先退役，不會再供後續請求使用。擴充功能只會在 Native Messaging handshake 成功後回報 `connected`。Safari 則在成功收到輪詢回覆後才回報已連線，輪詢失敗時會回到未連線狀態。
+
+## 等待檔案輸入選取狀態
+
+SDK-free workflow 可在既有 browser/tab 上輪詢一個精確的 file input。呼叫端先以視覺操作完成原生選檔器，再用新步驟只觀察擴充功能快照：
+
+```python
+from clients.maccontrol_browser_workflow import (
+    BrowserWorkflow,
+    BrowserWorkflowRunner,
+    Locator,
+    WorkflowStep,
+)
+
+runner = BrowserWorkflowRunner(existing_tools_call)  # caller's existing MCP session
+workflow = BrowserWorkflow(
+    name="upload_ready",
+    browser="chrome",
+    tab_id=17,
+    steps=(
+        WorkflowStep.wait_for_file_selected(
+            "file_ready",
+            Locator("file", "Attach a file"),
+            timeout_ms=10_000,
+            poll_interval_ms=250,
+        ),
+    ),
+)
+runner.register(workflow)  # runner uses the caller's existing MCP transport
+result = runner.run("upload_ready")
+```
+
+`Locator("file", label)` 必須唯一對應同一分頁快照中的 `input[type=file]`；只有 exact boolean `file_selected: true` 才成功，`false` 會繼續輪詢。timeout 限 1–30,000 ms，poll interval 限 25–1,000 ms。缺少或無效欄位、多個相符控制項、截斷快照、分頁／browser identity 不符、取消或 transport 錯誤都會停止；擴充功能若省略 `file_selected` 也會停止。此步驟只使用完整快照，不會讀取或輸出檔名、路徑、檔案數、bytes 或內容，也不會派送瀏覽器動作。此功能目前只有離線 fake fixture 覆蓋；原生選檔器與真實瀏覽器驗收留待最後的 real-device 階段。

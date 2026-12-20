@@ -1047,6 +1047,40 @@ class OperationTimelineTests(unittest.TestCase):
                 state="transport_returned",
             )
 
+    def test_wait_for_file_selected_records_only_snapshot_transport_enum(self) -> None:
+        timeline = OperationTimeline()
+        event = timeline.record_browser_call(
+            call_kind="snapshot",
+            step_kind="wait_for_file_selected",
+            duration_ms=9,
+            state="transport_returned",
+        )
+        self.assertEqual(event.operation_path, "browser_dom")
+        self.assertIsNone(event.action)
+        exported = timeline.to_json()
+        self.assertEqual(
+            set(event.as_dict()),
+            {"sequence", "operation_path", "call_kind", "step_kind", "duration_ms", "state"},
+        )
+        self.assertEqual(OperationTimeline.from_json(exported).to_json(), exported)
+
+        with self.assertRaises(ValueError):
+            timeline.record_browser_call(
+                call_kind="action",
+                step_kind="wait_for_file_selected",
+                action="click",
+                duration_ms=0,
+                state="transport_returned",
+            )
+        with self.assertRaises(ValueError):
+            timeline.record_browser_call(
+                call_kind="snapshot",
+                step_kind="wait_for_file_selected",
+                action="click",
+                duration_ms=0,
+                state="transport_returned",
+            )
+
     def test_native_mcp_events_use_only_the_fixed_direct_tool_allowlist(self) -> None:
         timeline = OperationTimeline()
         for index, tool_name in enumerate(sorted(NATIVE_MCP_OPERATIONS)):
