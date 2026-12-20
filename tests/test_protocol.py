@@ -2028,7 +2028,7 @@ class MCPProtocolTests(unittest.TestCase):
         visual_start = source.index("private func backgroundVisualMouse(")
         visual_end = source.index("private func skyLightBackgroundMouse(", visual_start)
         event_route = source[visual_start:visual_end]
-        self.assertLess(event_route.index("validateBackgroundWindow(window, topology: topology)"),
+        self.assertLess(event_route.index("validateBackgroundMouseWindow(window, topology: topology"),
                         event_route.index("for (index, event) in events.enumerated()"))
         storage_start = source.index("coordinateCapture.numberedOCRCandidateScreenshotID = nil")
         storage_end = source.index("lastCapture = coordinateCapture", storage_start)
@@ -2134,6 +2134,159 @@ class MCPProtocolTests(unittest.TestCase):
                     "code": "SETUP_PROBLEM", "delivered": False, "retry": "user",
                 })
         curtain_status()
+
+class BackgroundMouseFallbackSourceContractTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        source_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                   "..", "Sources", "MacControl", "MacControl.swift")
+        with open(source_path, encoding="utf-8") as source_file:
+            source = source_file.read()
+        cls.source = source
+        ax_start = source.index("private func backgroundMouse(")
+        ax_end = source.index("private func requireCapturedAXMouseWindowStillCurrent", ax_start)
+        cls.background_mouse = source[ax_start:ax_end]
+        action_start = cls.background_mouse.index("outcome = try axAction(")
+        catch_start = cls.background_mouse.index("} catch {", action_start)
+        catch_end = cls.background_mouse.index("\n        guard outcome.delivered", catch_start)
+        cls.ax_failure_route = cls.background_mouse[catch_start:catch_end]
+
+        preflight_start = source.index("private func backgroundInputWindow(")
+        preflight_end = source.index("private func visualInputWindow(", preflight_start)
+        cls.background_input_window = source[preflight_start:preflight_end]
+        visual_input_end = source.index("private func visualMouseAuthorizationEntry(", preflight_end)
+        cls.visual_input_window = source[preflight_end:visual_input_end]
+        identity_start = source.index("private func requireScreenshotWindowIdentityStillCurrent(")
+        identity_end = source.index("private func validateScreenshotID(", identity_start)
+        cls.screenshot_window_identity = source[identity_start:identity_end]
+
+        dispatch_start = source.index("private func mouse(_ rawArgs: [String: Any])")
+        dispatch_end = source.index("private func recheckForegroundMousePolicy", dispatch_start)
+        cls.mouse_dispatch = source[dispatch_start:dispatch_end]
+        visual_start = source.index("private func backgroundVisualMouse(")
+        visual_end = source.index("private func skyLightBackgroundMouse(", visual_start)
+        cls.visual_mouse = source[visual_start:visual_end]
+        recheck_start = source.index("private func recheckVisualMousePolicy(")
+        recheck_end = source.index("private func recheckVisualInputPolicy(", recheck_start)
+        cls.visual_mouse_recheck = source[recheck_start:recheck_end]
+        keyboard_target_start = source.index("private func visualBackgroundTarget(")
+        keyboard_target_end = source.index("private func visualKeyboardRoute(", keyboard_target_start)
+        cls.visual_background_target = source[keyboard_target_start:keyboard_target_end]
+        visual_text_start = source.index("private func visualTypeText(")
+        visual_key_start = source.index("private func visualKey(", visual_text_start)
+        cls.visual_type_text = source[visual_text_start:visual_key_start]
+        visual_key_end = source.index("private func backgroundShortcutApp(", visual_key_start)
+        cls.visual_key = source[visual_key_start:visual_key_end]
+        type_dispatch_start = source.index("private func typeText(")
+        key_dispatch_start = source.index("private func key(", type_dispatch_start)
+        cls.type_dispatch = source[type_dispatch_start:key_dispatch_start]
+        key_dispatch_end = source.index("\n    private func ", key_dispatch_start + len("private func key("))
+        cls.key_dispatch = source[key_dispatch_start:key_dispatch_end]
+
+    def test_only_current_explicit_screenshot_allows_pre_dispatch_stale_ref_fallback(self):
+        route = self.ax_failure_route
+        fallback_start = route.index("if let failure, failure.kind == .staleRef")
+        fallback_end = route.index("\n            }", fallback_start)
+        stale_ref_fallback = route[fallback_start:fallback_end]
+
+        self.assertIn("failure.delivered != true", stale_ref_fallback)
+        self.assertIn('let screenshotID = args["screenshot_id"] as? String', stale_ref_fallback)
+        self.assertIn("screenshotID == capture.screenshotID", stale_ref_fallback)
+        self.assertIn("currentCapture.screenshotID == screenshotID", stale_ref_fallback)
+        self.assertIn("try validateScreenshotID(args, required: true)", stale_ref_fallback)
+        self.assertIn("try requireCapturedAXMouseWindowStillCurrent(window, element: windowElement, topology: topology)",
+                      stale_ref_fallback)
+        self.assertIn("throw AXMouseUnavailable()", stale_ref_fallback)
+
+    def test_pre_ax_stale_window_ref_requires_exact_identity_before_visual_route(self):
+        preflight = self.background_input_window
+        self.assertIn("allowStaleAXWindowRefForVisualFallback", preflight)
+        self.assertIn("failure.kind == .staleRef && failure.delivered != true", preflight)
+        self.assertIn("try validateScreenshotID(args, required: true)", preflight)
+        self.assertIn("try requireScreenshotWindowIdentityStillCurrent(window, topology: topology)", preflight)
+        self.assertIn("staleAXWindowRef = true", preflight)
+
+        identity = self.screenshot_window_identity
+        for condition in (
+            "displayGeometryList() == topology",
+            "processStartTime(target.pid)",
+            "screenshotFramesMatch(target.frame, target.screenWindow.frame)",
+            "$0.windowID == target.windowID",
+            "$0.owningApplication?.processID == target.pid",
+            "screenshotFramesMatch($0.frame, target.screenWindow.frame)",
+            "screenshotWindowTitlesMatch($0.title, target.title)",
+        ):
+            self.assertIn(condition, identity)
+        self.assertIn("target.captureMethod == .skyLight", identity)
+
+        self.assertIn("if input.staleAXWindowRef", self.mouse_dispatch)
+        self.assertIn("catch let failure as ToolFailure where failure.kind == .staleRef", self.mouse_dispatch)
+        self.assertIn("allowStaleAXWindowRef: true", self.mouse_dispatch)
+        self.assertIn("validateBackgroundMouseWindow(window, topology: topology", self.visual_mouse)
+        exact_recheck = self.visual_mouse.index(
+            "try requireScreenshotWindowIdentityStillCurrent(window, topology: topology)")
+        self.assertIn("allowStaleAXWindowRef: allowStaleAXWindowRef", self.visual_mouse_recheck)
+        final_token_check = self.visual_mouse.rindex("try validateScreenshotID(args, required: true)")
+        event_dispatch = self.visual_mouse.index("for (index, event) in events.enumerated()")
+        capture_consumption = self.visual_mouse.index("lastCapture = nil")
+        self.assertLess(exact_recheck, final_token_check)
+        self.assertLess(final_token_check, capture_consumption)
+        self.assertLess(capture_consumption, event_dispatch)
+
+    def test_explicit_screenshot_mouse_enables_stale_ref_fallback_but_sky_click_does_not(self):
+        sky_start = self.mouse_dispatch.index('if method == "sky_click"')
+        mouse_start = self.mouse_dispatch.index('if method == "mouse"', sky_start)
+        auto_start = self.mouse_dispatch.index("if background {", mouse_start)
+        sky_route = self.mouse_dispatch[sky_start:mouse_start]
+        mouse_route = self.mouse_dispatch[mouse_start:auto_start]
+
+        self.assertNotIn("allowStaleAXWindowRefForVisualFallback", sky_route)
+        self.assertIn("allowStaleAXWindowRefForVisualFallback: true", mouse_route)
+        self.assertIn("allowStaleAXWindowRef: true", mouse_route)
+        self.assertIn("requireScreenshotID: true", self.visual_input_window)
+        self.assertIn("allowStaleAXWindowRefForVisualFallback: allowStaleAXWindowRefForVisualFallback",
+                      self.visual_input_window)
+        self.assertIn("where allowStaleAXWindowRefForVisualFallback && !forSkyLightInput",
+                      self.background_input_window)
+
+    def test_screenshot_keyboard_fallback_revalidates_window_before_dispatch(self):
+        self.assertIn("if visual { return try visualTypeText(value, args: args, allowStaleAXWindowRef: true) }",
+                      self.type_dispatch)
+        self.assertIn("allowStaleAXWindowRef: true", self.key_dispatch)
+        self.assertIn("allowStaleAXWindowRef: Bool = false", self.visual_type_text)
+        self.assertIn("allowStaleAXWindowRef: Bool = false", self.visual_key)
+        self.assertIn("allowStaleAXWindowRefForVisualFallback: allowStaleAXWindowRef",
+                      self.visual_background_target)
+
+        for route in (self.visual_type_text, self.visual_key):
+            recheck = route.index("recheckVisualInputPolicy(")
+            exact_window = route.index("requireScreenshotWindowIdentityStillCurrent(window, topology: topology)")
+            consume = route.index("consumeVisualScreenshot(args)")
+            dispatch = route.index(".postToPid(target.processIdentifier)")
+            self.assertLess(recheck, exact_window)
+            self.assertLess(exact_window, consume)
+            self.assertLess(consume, dispatch)
+
+        sky_start = self.source.index("private func skyLightTypeText(")
+        sky_end = self.source.index("private func shouldUseWindowedSkyLightRoute(", sky_start)
+        sky_route = self.source[sky_start:sky_end]
+        self.assertIn("expectedRoute: expectedRoute", sky_route)
+        self.assertNotIn("allowStaleAXWindowRef: true", sky_route)
+
+    def test_other_ax_failures_throw_without_entering_visual_fallback(self):
+        route = self.ax_failure_route
+        stale_ref_fallback = route[route.index("if let failure, failure.kind == .staleRef"):]
+        self.assertIn("failure?.kind == .outcomeUnknown", stale_ref_fallback)
+        self.assertIn("failure?.delivered != false", stale_ref_fallback)
+        self.assertIn("throw error", stale_ref_fallback)
+        self.assertNotIn(".permissionDenied", stale_ref_fallback)
+        self.assertNotIn(".staleScreenshot", stale_ref_fallback)
+        self.assertIn("catch is AXMouseUnavailable", self.mouse_dispatch)
+        self.assertIn("return try backgroundVisualMouse(args, action: action, target: visualTarget, window: window,",
+                      self.mouse_dispatch)
+        self.assertLess(self.visual_mouse.index("try validateScreenshotID(args, required: true)"),
+                        self.visual_mouse.index("lastCapture = nil"))
+
 
 if __name__ == "__main__":
     if len(sys.argv) > 1:

@@ -436,6 +436,10 @@ private final class FixtureMouseTargetView: NSView {
     private var lifecycleCounts: [String: Int] = [:]
     private var lifecycleNotifications: [[String: Any]] = []
     private var nativeToggleCenterWindow: [String: Double]?
+    private var nativeToggleActionCount = 0
+    private var nativeToggleActionState: Bool?
+    private var nativeToggleActionWindowIsKey: Bool?
+    private var nativeToggleActionAppIsActive: Bool?
 
     init(frame: NSRect, receiptURL: URL, suffix: String, axOpaque: Bool,
          enterVisualDelayMilliseconds: Int = 0,
@@ -605,6 +609,14 @@ private final class FixtureMouseTargetView: NSView {
         writeReceipt()
     }
 
+    func recordNativeToggleAction(isOn: Bool, windowIsKey: Bool, appIsActive: Bool) {
+        nativeToggleActionCount += 1
+        nativeToggleActionState = isOn
+        nativeToggleActionWindowIsKey = windowIsKey
+        nativeToggleActionAppIsActive = appIsActive
+        writeReceipt()
+    }
+
     func recordLifecycleNotification(_ name: String) {
         let count = (lifecycleCounts[name] ?? 0) + 1
         lifecycleCounts[name] = count
@@ -642,6 +654,10 @@ private final class FixtureMouseTargetView: NSView {
             "expected_target_rect_window": ["x": windowRect.minX, "y": windowRect.minY,
                                             "width": windowRect.width, "height": windowRect.height],
             "native_toggle_center_window": nativeToggleCenterWindow as Any? ?? NSNull(),
+            "native_toggle_action_count": nativeToggleActionCount,
+            "native_toggle_action_state": nativeToggleActionState as Any? ?? NSNull(),
+            "native_toggle_action_window_is_key": nativeToggleActionWindowIsKey as Any? ?? NSNull(),
+            "native_toggle_action_app_is_active": nativeToggleActionAppIsActive as Any? ?? NSNull(),
             "fixture_window_number": window?.windowNumber ?? 0,
             "window_is_visible": window?.isVisible ?? false,
             "window_is_on_active_space": window?.isOnActiveSpace ?? false,
@@ -972,9 +988,11 @@ private final class BackgroundFixtureDelegate: NSObject, NSApplicationDelegate {
         let axOpaque = Bundle.main.object(forInfoDictionaryKey: "MACCONTROLFixtureAXOpaque") as? Bool ?? false
         let visualTarget: FixtureMouseTargetView?
         let fieldA: NSTextField?
+        let nativeToggle: NSButton?
         if compactMode {
             visualTarget = nil
             fieldA = nil
+            nativeToggle = nil
         } else {
             let fieldAView = NSTextField(string: "")
             fieldAView.frame = NSRect(x: 150, y: 184, width: 340, height: 28)
@@ -1003,8 +1021,13 @@ private final class BackgroundFixtureDelegate: NSObject, NSApplicationDelegate {
             content.addSubview(toggle)
             visualTarget = target
             fieldA = fieldAView
+            nativeToggle = toggle
         }
         window.contentView = content
+        if let visualTarget, let nativeToggle {
+            let center = NSPoint(x: nativeToggle.bounds.midX, y: nativeToggle.bounds.midY)
+            visualTarget.recordNativeToggleCenterWindow(nativeToggle.convert(center, to: nil))
+        }
         // In visual-only acceptance mode the app deliberately exposes no AX windows. The
         // screenshot and input test must still work using rendered pixels and the responder.
         NSApplication.shared.setAccessibilityWindows(axOpaque ? [] : [window])
@@ -1109,6 +1132,9 @@ private final class BackgroundFixtureDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func toggleChanged(_ sender: NSButton) {
         sender.title = sender.state == .on ? "Fixture toggle is on" : "Toggle fixture state"
+        visualTarget?.recordNativeToggleAction(isOn: sender.state == .on,
+                                               windowIsKey: sender.window?.isKeyWindow ?? false,
+                                               appIsActive: NSApplication.shared.isActive)
     }
 
     private func processOcclusionCommand(suffix: String) {

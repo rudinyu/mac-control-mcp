@@ -177,6 +177,20 @@ def find_ref(mcp, bundle_id, label, role):
     return candidates[0]["ref"]
 
 
+def current_fixture_window_ref(mcp, bundle_id, title):
+    result = require_success(mcp, "mac_find", {
+        "app": bundle_id, "role": "AXWindow", "text": title, "exact": True, "limit": 2,
+    }, timeout=20)
+    matches = [node for node in result.get("matches", [])
+               if node.get("role") == "AXWindow" and node.get("title") == title
+               and isinstance(node.get("ref"), str)]
+    if len(matches) != 1 or result.get("complete") is not True \
+            or result.get("stopped_by") not in (None, ""):
+        raise AssertionError(f"Expected one current AXWindow ref for fixture title {title!r}; "
+                             f"matches={len(matches)}, complete={result.get('complete')!r}")
+    return matches[0]["ref"]
+
+
 def find_fixture_ax_window_ref(mcp, bundle_id, title):
     result, error = mcp.call("mac_find", {
         "app": bundle_id, "role": "AXWindow", "text": title, "exact": True, "limit": 2,
@@ -203,7 +217,24 @@ def find_fixture_ax_window_ref(mcp, bundle_id, title):
 
 
 def window_tree(mcp, bundle_id, window_ref):
-    return require_success(mcp, "mac_ui_tree", {"app": bundle_id, "root": window_ref, "max_depth": 6})
+    current_ref = window_ref() if callable(window_ref) else window_ref
+    return require_success(mcp, "mac_ui_tree", {"app": bundle_id, "root": current_ref, "max_depth": 6})
+
+
+def call_with_fresh_ref(mcp, tool, arguments, label, role, *, ref_key="ref", timeout=60):
+    bundle_id = arguments.get("app")
+    if not isinstance(bundle_id, str) or not bundle_id:
+        raise ValueError(f"{tool} with a fresh {role} ref requires an app bundle ID")
+    current_ref = find_ref(mcp, bundle_id, label, role)
+    return mcp.call(tool, {**arguments, ref_key: current_ref}, timeout)
+
+
+def require_success_with_fresh_ref(mcp, tool, arguments, label, role, *, ref_key="ref", timeout=60):
+    result, error = call_with_fresh_ref(
+        mcp, tool, arguments, label, role, ref_key=ref_key, timeout=timeout)
+    if error is not None:
+        raise AssertionError(f"{tool} failed: {error.get('code')}: {error.get('message')}")
+    return result
 
 
 def focused_element(mcp, bundle_id):
@@ -222,6 +253,41 @@ def find_tree_value(node, label):
         if result is not None:
             return result
     return None
+
+
+def wait_for_fixture_ax_value(mcp, bundle_id, window_ref, label, accepted_values,
+                              *, timeout=3.0, poll_interval=0.05):
+    """Poll fresh AX snapshots for an app state change after asynchronous window input."""
+    if timeout <= 0 or poll_interval < 0:
+        raise ValueError("AX readback timeout must be positive and poll interval cannot be negative")
+    accepted = {str(value).lower() for value in accepted_values}
+    if not accepted:
+        raise ValueError("AX readback needs at least one accepted value")
+
+    deadline = time.monotonic() + timeout
+    latest_value = None
+    while True:
+        tree = window_tree(mcp, bundle_id, window_ref)
+        latest_value = find_tree_value(tree.get("tree"), label)
+        if latest_value is not None and str(latest_value).lower() in accepted:
+            return latest_value
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(poll_interval, remaining))
+    raise AssertionError(f"AX value for fixture control {label!r} did not settle to {sorted(accepted)!r}; "
+                         f"last value was {latest_value!r}")
+
+
+def click_fixture_checkbox_from_screenshot(mcp, bundle_id, point, screenshot_id):
+    result = require_success(mcp, "mac_mouse", {
+        "action": "click", **point, "app": bundle_id, "background": True,
+        "screenshot_id": screenshot_id,
+    })
+    if result.get("method") != "mouse" or result.get("event_posted") is not True \
+            or result.get("verified") is not False:
+        raise AssertionError("Native checkbox auto mode did not report its screenshot-authorized mouse fallback")
+    return result
 
 
 def has_label(node, label):
@@ -430,7 +496,8 @@ def is_finite_number(value):
 def capture_fixture_window(mcp, bundle_id, window_ref, *, redactions=None, ocr=False,
                            number_ocr_candidates=False, full_resolution=False, capture_method="auto",
                            tool_name="mac_screenshot_markup"):
-    arguments = {"app": bundle_id, "background": True, "window": window_ref}
+    current_ref = window_ref() if callable(window_ref) else window_ref
+    arguments = {"app": bundle_id, "background": True, "window": current_ref}
     if capture_method != "auto":
         arguments["capture_method"] = capture_method
     if tool_name == "mac_screenshot_markup":
@@ -470,7 +537,7 @@ def capture_fixture_window(mcp, bundle_id, window_ref, *, redactions=None, ocr=F
     if not isinstance(metadata, dict):
         raise AssertionError("Background fixture screenshot returned invalid metadata")
     if metadata.get("coordinate_space") != "window" or metadata.get("background") is not True \
-            or metadata.get("window") != window_ref or metadata.get("full_resolution") is not full_resolution \
+            or metadata.get("window") != current_ref or metadata.get("full_resolution") is not full_resolution \
             or (tool_name == "mac_screenshot_markup" and metadata.get("ocr") is not ocr):
         raise AssertionError("Fixture screenshot lost its background-window coordinate contract")
     if capture_method == "skylight" and metadata.get("capture_method") != "skylight":
@@ -1140,10 +1207,14 @@ def fixture_processes_on_timeout(mcp, bundle_id, expected_pid):
 
 
 def wait_fixture_receipt(path, *, mouse_down, mouse_up, clicks, scroll_count=0, text, enters, focused=None,
+                         native_toggle_action_count=None, native_toggle_action_state=None,
+                         native_toggle_action_window_is_key=None, native_toggle_action_app_is_active=None,
                          mcp=None, bundle_id=None, expected_pid=None, timeout=8, settle=0.25):
     expected_counts = {"mouse_down_count": mouse_down, "mouse_up_count": mouse_up,
                        "click_count": clicks, "scroll_wheel_count": scroll_count,
                        "enter_count": enters}
+    if native_toggle_action_count is not None:
+        expected_counts["native_toggle_action_count"] = native_toggle_action_count
     deadline = time.monotonic() + timeout
     matched_at = None
     latest = None
@@ -1161,7 +1232,13 @@ def wait_fixture_receipt(path, *, mouse_down, mouse_up, clicks, scroll_count=0, 
             if isinstance(actual_text, str) and not text.startswith(actual_text):
                 raise AssertionError("The true responder received unexpected Unicode text")
             exact = all(latest.get(key) == value for key, value in expected_counts.items()) \
-                and actual_text == text and (focused is None or latest.get("focused") is focused)
+                and actual_text == text and (focused is None or latest.get("focused") is focused) \
+                and (native_toggle_action_state is None
+                     or latest.get("native_toggle_action_state") is native_toggle_action_state) \
+                and (native_toggle_action_window_is_key is None
+                     or latest.get("native_toggle_action_window_is_key") is native_toggle_action_window_is_key) \
+                and (native_toggle_action_app_is_active is None
+                     or latest.get("native_toggle_action_app_is_active") is native_toggle_action_app_is_active)
             if exact:
                 if matched_at is None:
                     matched_at = time.monotonic()
@@ -1873,7 +1950,9 @@ def main():
                     completeness = window_list.get("complete") if isinstance(window_list, dict) else None
                     diagnostics["window_list_complete"] = completeness is True
                     raise AssertionError(f"No unique fixture window was discoverable; diagnostics={diagnostics!r}")
-            window_ref = windows[0]["ref"]
+            # mac_window's ref belongs to the observation that found the window. Keep a resolver
+            # instead, so each later tree or screenshot uses a ref from the latest AX search.
+            window_ref = lambda: current_fixture_window_ref(mcp, bundle_id, title)
             assert_front_unchanged(mcp, original_bundle, original_name, bundle_id)
             progress("background launch, reuse, app list, and window discovery confirmed")
 
@@ -1888,9 +1967,8 @@ def main():
 
             field_a_label = f"Codex fixture input A {suffix}"
             field_b_label = f"Codex fixture input B {suffix}"
-            field_a = find_ref(mcp, bundle_id, field_a_label, "AXTextField")
-            field_b = find_ref(mcp, bundle_id, field_b_label, "AXTextField")
-            toggle_ref = find_ref(mcp, bundle_id, f"Codex fixture toggle {suffix}", "AXCheckBox")
+            # Read the initial state before any control searches. Each AX observation can replace
+            # the previous snapshot, so later operations reacquire both root and control refs.
             before = window_tree(mcp, bundle_id, window_ref)
             if find_tree_value(before.get("tree"), field_b_label) not in ("", None):
                 raise AssertionError("Fixture input B was not empty before the wrong-field check")
@@ -1901,8 +1979,9 @@ def main():
 
             # An app-named AX action defaults to background mode. Set field B directly through AX,
             # then read it independently while checking that the foreground process stayed unchanged.
-            ax_set = require_success(mcp, "mac_ax_action", {"app": bundle_id, "ref": field_b,
-                                                               "action": "set_value", "value": "AX-SET-VALUE"})
+            ax_set = require_success_with_fresh_ref(
+                mcp, "mac_ax_action", {"app": bundle_id, "action": "set_value", "value": "AX-SET-VALUE"},
+                field_b_label, "AXTextField")
             if ax_set.get("delivered") is not True or ax_set.get("verified") is not True:
                 raise AssertionError("Background AX set_value did not verify field B's requested value")
             if ax_set.get("foreground_app_before") != original_name or ax_set.get("foreground_app_after") != original_name \
@@ -1924,14 +2003,17 @@ def main():
 
             # Direct background AX toggle actions run before any keyboard operation. Read each result
             # independently, then restore the off state so the screenshot-coordinate click has its own effect.
-            pressed_ax = require_success(mcp, "mac_ax_action", {"app": bundle_id, "ref": toggle_ref, "action": "press"})
+            toggle_label = f"Codex fixture toggle {suffix}"
+            pressed_ax = require_success_with_fresh_ref(
+                mcp, "mac_ax_action", {"app": bundle_id, "action": "press"}, toggle_label, "AXCheckBox")
             if pressed_ax.get("delivered") is not True or pressed_ax.get("verified") is not False:
                 raise AssertionError("Direct background AX press did not report AX delivery without inventing state verification")
             checked_tree = window_tree(mcp, bundle_id, window_ref)
             if str(find_tree_value(checked_tree.get("tree"), f"Codex fixture toggle {suffix}")).lower() not in {"1", "true"}:
                 raise AssertionError("Independent read-back after direct background AX press did not show the checkbox on")
             assert_front_unchanged(mcp, original_bundle, original_name, bundle_id)
-            unchecked = require_success(mcp, "mac_ax_action", {"app": bundle_id, "ref": toggle_ref, "action": "uncheck"})
+            unchecked = require_success_with_fresh_ref(
+                mcp, "mac_ax_action", {"app": bundle_id, "action": "uncheck"}, toggle_label, "AXCheckBox")
             if unchecked.get("delivered") is not True or unchecked.get("verified") is not True:
                 raise AssertionError("Direct background AX uncheck did not verify the checkbox state")
             unchecked_tree = window_tree(mcp, bundle_id, window_ref)
@@ -1941,8 +2023,10 @@ def main():
             progress("direct background AX press/read-back and uncheck restoration confirmed")
 
             # A mismatched expected ref must fail before any event is posted and leave B untouched.
-            _, mismatch = mcp.call("mac_type_text", {"app": bundle_id, "background": True,
-                                                       "field": field_b, "text": "MUST_NOT_APPEAR"})
+            _, mismatch = call_with_fresh_ref(
+                mcp, "mac_type_text", {"app": bundle_id, "background": True,
+                                        "text": "MUST_NOT_APPEAR"},
+                field_b_label, "AXTextField", ref_key="field")
             if mismatch is None or mismatch.get("code") != "FOCUS_LOST" or mismatch.get("delivered") is not False \
                     or "event_posted" in mismatch:
                 raise AssertionError("A wrong field ref did not fail closed before dispatch")
@@ -1954,8 +2038,10 @@ def main():
 
             keyboard_dispatched = False
             if has_label(focused_element(mcp, bundle_id), field_a_label):
-                typed, type_error = mcp.call("mac_type_text", {"app": bundle_id, "background": True,
-                                                                 "field": field_a, "text": "BG-FIXTURE-OK"})
+                typed, type_error = call_with_fresh_ref(
+                    mcp, "mac_type_text", {"app": bundle_id, "background": True,
+                                            "text": "BG-FIXTURE-OK"},
+                    field_a_label, "AXTextField", ref_key="field")
                 if type_error is not None:
                     raise AssertionError(f"Focused background field input failed: {type_error.get('code')}: {type_error.get('message')}")
                 if typed.get("event_posted") is not True or typed.get("verified") is not True:
@@ -1966,8 +2052,9 @@ def main():
                 assert_front_unchanged(mcp, original_bundle, original_name, bundle_id)
                 progress("background field text posted and read back")
 
-                pressed, key_error = mcp.call("mac_key", {"app": bundle_id, "background": True,
-                                                            "field": field_a, "key": "enter"})
+                pressed, key_error = call_with_fresh_ref(
+                    mcp, "mac_key", {"app": bundle_id, "background": True, "key": "enter"},
+                    field_a_label, "AXTextField", ref_key="field")
                 if key_error is not None:
                     raise AssertionError(f"Background Enter failed: {key_error.get('code')}: {key_error.get('message')}")
                 if pressed.get("event_posted") is not True or not isinstance(pressed.get("verified"), bool) \
@@ -1983,10 +2070,11 @@ def main():
                 # The inactive AppKit fixture may expose no AX focused element. Verify both APIs refuse before
                 # dispatch; never manufacture focus or claim that the keyboard path was exercised.
                 for tool, arguments in (
-                    ("mac_type_text", {"app": bundle_id, "background": True, "field": field_a, "text": "BG-FIXTURE-OK"}),
-                    ("mac_key", {"app": bundle_id, "background": True, "field": field_a, "key": "enter"}),
+                    ("mac_type_text", {"app": bundle_id, "background": True, "text": "BG-FIXTURE-OK"}),
+                    ("mac_key", {"app": bundle_id, "background": True, "key": "enter"}),
                 ):
-                    _, error = mcp.call(tool, arguments)
+                    _, error = call_with_fresh_ref(
+                        mcp, tool, arguments, field_a_label, "AXTextField", ref_key="field")
                     if error is None or error.get("code") != "FOCUS_LOST" or error.get("delivered") is not False \
                             or "event_posted" in error:
                         raise AssertionError(f"{tool} without A reported focused did not fail before dispatch")
@@ -2173,11 +2261,14 @@ def main():
             checkbox_receipt = await_receipt(mouse_down=2, mouse_up=2, clicks=2,
                                              text=unicode_text, enters=1)
             native_toggle_center = checkbox_receipt.get("native_toggle_center_window")
+            native_toggle_action_count = checkbox_receipt.get("native_toggle_action_count")
             target_window = checkbox_receipt.get("expected_target_rect_window")
             toggle_label = f"Codex fixture toggle {suffix}"
             window_frame = checkbox_capture.get("window_frame")
             if not isinstance(native_toggle_center, dict) or not isinstance(target_window, dict) \
                     or not isinstance(window_frame, dict) \
+                    or not isinstance(native_toggle_action_count, int) \
+                    or isinstance(native_toggle_action_count, bool) or native_toggle_action_count < 0 \
                     or not all(is_finite_number(native_toggle_center.get(key)) for key in ("x", "y")) \
                     or not all(is_finite_number(target_window.get(key)) for key in ("x", "y", "width", "height")) \
                     or not is_positive_finite_number(target_window.get("width")) \
@@ -2197,24 +2288,33 @@ def main():
                     and 0 <= checkbox_point["y"] < checkbox_capture["height"]):
                 raise AssertionError("Native checkbox center did not map inside the calibrated window screenshot")
             cursor_before_ax = cursor_sample(mcp)
-            ax_clicked = require_success(mcp, "mac_mouse", {
-                "action": "click", **checkbox_point, "app": bundle_id, "background": True,
-                "screenshot_id": checkbox_capture["screenshot_id"]
-            })
+            ax_clicked = click_fixture_checkbox_from_screenshot(
+                mcp, bundle_id, checkbox_point, checkbox_capture["screenshot_id"])
             cursor_after_ax = cursor_sample(mcp)
             cursor_observations.append(cursor_motion_report(cursor_before_ax, cursor_after_ax))
-            if ax_clicked.get("method") != "ax_press" or ax_clicked.get("event_posted") is not False \
-                    or ax_clicked.get("delivered") is not True:
-                raise AssertionError("Screenshot-coordinate auto mode did not use AXPress on the native checkbox")
-            assert_reported_foreground_unchanged(ax_clicked, "Native checkbox AXPress")
+            assert_reported_foreground_unchanged(ax_clicked, "Native checkbox screenshot mouse fallback")
             assert_front_unchanged(mcp, original_bundle, original_name, bundle_id)
-            after_ax_click = window_tree(mcp, bundle_id, window_ref)
-            toggle_value = find_tree_value(after_ax_click.get("tree"), toggle_label)
-            if str(toggle_value).lower() not in {"1", "true"}:
-                raise AssertionError("AXPress did not toggle the native checkbox exactly once")
-            await_receipt(mouse_down=2, mouse_up=2, clicks=2, text=unicode_text, enters=1)
+            try:
+                await_receipt(
+                    mouse_down=2, mouse_up=2, clicks=2, text=unicode_text, enters=1,
+                    native_toggle_action_count=native_toggle_action_count + 1,
+                    native_toggle_action_state=True,
+                    native_toggle_action_app_is_active=False)
+            except AssertionError as error:
+                raise AssertionError(
+                    f"Native checkbox target-action receipt did not confirm one background toggle; "
+                    f"screenshot_point={checkbox_point!r}, target_pixel_center="
+                    f"({checkbox_target['x']}, {checkbox_target['y']}), window_center="
+                    f"{native_toggle_center!r}, scale=({scale_x}, {scale_y}). {error}"
+                ) from error
+            try:
+                wait_for_fixture_ax_value(mcp, bundle_id, window_ref, toggle_label, {"1", "true"})
+            except AssertionError as error:
+                raise AssertionError(
+                    f"Native checkbox target action was confirmed, but its AX value did not become true: {error}"
+                ) from error
             assert_front_unchanged(mcp, original_bundle, original_name, bundle_id)
-            progress("fixture-derived native checkbox center used AXPress with no mouse events")
+            progress("fresh screenshot auto mode used one mouse fallback to toggle the native checkbox")
 
             # Explicit SkyLight requests use the same private fixture window, with every failure
             # checked against its private responder receipt before one permitted click is sent.
