@@ -18,9 +18,9 @@
 
 **MENU-01 本機 production result-mapping fixture（0.116.2/build 205；2026-12-17）：**`mac_menu_resolve` 現在與預設 `scripts/ci.sh` 執行的 in-memory AppKit fixture 共用 production `MenuPathToolResultMapping`；測試仍以 test-side NSMenu/AX reader adapter 提供合成樹，不啟動 app bundle、GUI、Accessibility API 或 MCP server。它核對 exact `File → Export` path/ref/role summary、read-only defaults、submenu attempt/ack summary、leaf attempt/ack 與 effect-unverified 欄位，以及重複 label ambiguity 時沒有 target/action effect。這只驗證 resolver-to-result mapping，不驗證 production AX reader、live MCP handler 或一般 `.regular` app 的 AXMenuBar 可見性；這些仍待有授權且安全的專用 macOS fixture 驗收，沒有變更 TCC、前景或權限。
 
-## 尚未完成項目與 known issues（基準 2026-12-18；TL-02 更新 2026-12-20）
+## 尚未完成項目與 known issues（基準 2026-12-20；驗收案例對照更新）
 
-以下是目前仍未達到完成驗收標準的部分。詳細步驟見[實機與整合驗收案例](REAL_DEVICE_ACCEPTANCE_CASES.zh-TW.md)；實機操作保留到最後階段，Safari 則依使用者指示排除。
+以下是目前仍未達到完成驗收標準的部分，包含尚未跑完的本機 GUI fixture、瀏覽器整合與實機案例。詳細步驟見[實機與整合驗收案例](REAL_DEVICE_ACCEPTANCE_CASES.zh-TW.md)；所有 GUI／實機操作保留到功能實作與本機非 GUI 驗證完成後的最後階段，Safari 則依使用者指示排除。`ACC-PRE-01` 是每次 GUI 驗收共用的安全前置檢查，不計為產品功能。
 
 | 項目 | 狀態 | 尚缺內容 |
 | --- | --- | --- |
@@ -42,7 +42,22 @@
 | ADAPTER-02 真實客戶端相容性 | 四路徑本機 SDK 相容測試 14/14 通過（Python 3.15.3、openai 3.73.0、anthropic 2.22.0、httpx2 2.18.1；2026-12-18）／provider live known issue | 官方 SDK MockTransport probe 及 bounded loop → local stdio fixture 測試涵蓋 OpenAI／Anthropic × sync／async 四種路徑；以臨時 venv 安裝 optional SDK 後全數通過，沒有修改 repo dependencies。測試只使用 MockTransport 與合成 MCP stdio child，不連線 provider；真實 provider／模型／API 相容性需要憑證及額外 API／workspace credits，本次未呼叫也未使用。GUI/provider acceptance 尚未驗收。 |
 | 第 15 項 LINE／WeChat 原生搜尋配方 | 本機配方、Swift bundle-version resolver 與 runtime guard 合成測試完成／實機驗收待最後階段 | 固定 app 名稱、觀察版本和欄位 locator；`mac_find` 只讀回報目前 bundle 版本，配方僅在版本精確吻合時執行背景 AX 寫入、等待與獨立讀回，缺漏或不符則交接新截圖且零 mutation。Locale 仍由 exact label locator 判斷，不自動偵測；real-device UI acceptance 尚未執行。 |
 | 第 18 項跨 App 圖片與格式化文字貼上 | 本機 payload 與剪貼簿安全合約完成／合成 receiver GUI acceptance known issue | `mac_paste_file`／`mac_paste_clipboard` 的格式、大小、焦點、截圖 token 與剪貼簿 changeCount 合約已有離線測試。CLIP-01／02 的[實機驗收案例](REAL_DEVICE_ACCEPTANCE_CASES.zh-TW.md)以合成 PNG／RTF 和專用測試剪貼簿驗證 receiver；尚未執行，暫受合成 App 的 Launch Services `APP_NOT_FOUND` 阻擋。不得使用使用者檔案或一般剪貼簿內容。 |
-| 實機驗收 | 部分執行（2026-12-17） | LINE 唯讀 AX 找到空白搜尋欄，但搜尋不完整（`read_error`）；背景截圖因 WindowServer 視窗 owner／frame 不符而回 `ACTION_UNSUPPORTED`，沒有寫入或視覺輸入。WeChat 唯一且空白的 `Search` `AXTextArea` 背景 AX 寫入、獨立讀回及清空成功。測試期間前景曾由 Finder 變成 ReGlyph 再回 Finder，游標位置亦變動；沒有明確閒置確認或 App／macOS 版本。兩款 App 的背景截圖皆不可用，未做滑鼠／鍵盤 fallback。其餘 LINE／WeChat 視覺路徑、桌面、瀏覽器與跨程序案例仍未全部執行；合成測試不取代實機結果。詳見[實機驗收紀錄](REAL_DEVICE_ACCEPTANCE_CASES.zh-TW.md)。 |
+| CHAT-LINE-01／CHAT-WECHAT-01 聊天 App 實機驗收 | 部分執行（2026-12-17） | LINE 唯讀 AX 找到空白搜尋欄，但搜尋不完整（`read_error`）；WeChat 唯一且空白的 `Search` `AXTextArea` 背景 AX 寫入、獨立讀回及清空成功。兩款 App 的背景截圖皆不可用，未做滑鼠／鍵盤 fallback；沒有操作對話或送出訊息。詳見[實機驗收紀錄](REAL_DEVICE_ACCEPTANCE_CASES.zh-TW.md)。 |
+| INPUT-BG-01 合成 AppKit 背景輸入 | fixture 與 runner 已有／GUI acceptance NOT RUN | AX 寫入、接收端計數、背景鍵鼠及一次 Enter 的合成 receiver 驗收尚未在一般登入桌面完成；必須使用隔離 fixture，不能以真實聊天 App 代替。 |
+| CHAT-VIS-01／CHAT-VIS-02 聊天 App 視覺診斷／焦點閘門 | 背景截圖 unavailable／焦點證據 BLOCKED | WeChat 背景截圖曾回 `ACTION_UNSUPPORTED`，沒有 OCR 影像；純畫面欄位焦點仍無獨立證據，保持 fail closed。 |
+| AUTH-01 逐 App 授權與本機停止 | 部分本機實作／安全撤銷與停止驗收待做 | managed policy、授權 UI、native/browser gates 與 queued-input Stop 已有本機合約；跨工具撤權、排隊中的操作停止，以及 Chrome／Firefox 導覽與下載遇到程序重啟或 grant 撤銷時的實際交互尚未驗收。 |
+| PROMPT-01 Helper 可見操作提示 | IPC 與呈現資料合約完成／GUI acceptance NOT RUN | synthetic multi-session IPC、提示內容 allowlist 與程序競爭測試已通過；實際提示在桌面上的可見性、位置及不遮擋判位截圖尚未驗收。 |
+| VIS-01／VIS-02 截圖候選與 OCR 索引點選 | 本機合約完成／合成 GUI acceptance NOT RUN | 標記圖、候選 index 與一次性 token 的零派送及 receiver click 結果尚未用合成 AppKit 視窗驗收；只允許背景操作，不碰 LINE／WeChat。 |
+| REGION-01／REGION-02 有界區域等待 | 離線合約完成／GUI acceptance BLOCKED | 穩定性、snapshot cycle、timeout 與變更區域清單已有離線測試；GUI runner 曾因桌面解鎖／遮擋幾何無法證明而安全跳過，尚未核對實際文字穩定與 timeout。 |
+| AX-TEXT-01 原生文字選取與游標定位 | 本機合約完成／receiver acceptance BLOCKED | 精確範圍、重複文字與組合字合約已有測試；合成 editor 曾無法由 Launch Services 唯一找到（`APP_NOT_FOUND`），尚無 receiver readback。 |
+| MENU-02 明確 submenu 與 leaf action | 離線 AppKit integration 完成／production AX/MCP acceptance known issue | 合成 submenu、receiver 計數與拒絕歧義已驗證；opt-in live fixture 未能確認前景且未送 AXPress，production AX/MCP 路徑仍未驗收。 |
+| DIALOG-02／DIALOG-03 AXSheet／AXDialog 分類 | synthetic classifier 與 guidance contract 完成／live AX acceptance NOT RUN | 只驗證一般 sheet/dialog 分類與 owner binding；真實 AppKit surface、Open／Save 穩定識別仍未驗收，完整檔案操作另列於 DIALOG-01 known issue。 |
+| BROWSER-01／BROWSER-02／BROWSER-03 Chrome／Firefox 本機網站、導覽與下載 | fake API／wire contracts 完成／真實瀏覽器 acceptance NOT RUN | 隔離 profile、extension、localhost receiver、下載狀態與內容 hash 尚未端到端驗收；Safari 明確排除。 |
+| WORKFLOW-02 snapshot diff 與穩定等待 | sync／async fake transport 完成／browser-launched E2E known issue | socket seam 及 native host→synthetic broker 已驗證；browser-launched host、manifest/profile、extension 到 MCP fixture 的流程仍未跑。 |
+| TL-01 transport timeline 與離線 replay | 85 項離線測試 PASS／live MCP source acceptance NOT RUN | replay 零派送及 redacted-frame contract 已通過；實際 MCP response／screenshot source 關聯仍留待合成 GUI 階段驗收。 |
+| GESTURE-01 修飾鍵、拖曳路徑與限時按住 | 離線事件測試完成／GUI receiver acceptance BLOCKED | click／drag／hold 的事件順序與取消清理已有測試；合成 receiver 曾被 Launch Services `APP_NOT_FOUND` 阻擋。文字按住與實體 `cursor_position` 仍是明確限制。 |
+| CLIP-01／CLIP-02 PNG／RTF 貼上及 clipboard 來源 | payload／changeCount contracts PASS／GUI receiver known issue | synthetic receiver 及安全還原流程尚未端到端驗收；Launch Services fixture 發現與一般剪貼簿不得讀出使用者內容是目前限制。 |
+| ADAPTER-01 OpenAI／Claude request mapping | fake request mapping tests PASS／opt-in GUI acceptance NOT RUN | provider-shaped 請求的本機 mapping 已測；同一 MCP session 對合成 receiver 的 GUI 結果尚未驗收。 |
 
 **2026-12-18 MENU-01 唯讀 GUI fixture 嘗試：**完整本機 `scripts/ci.sh` 在隔離 checkout 的 host-permitted 重跑 exit 0。依已確認閒置狀態執行一般 `.regular` fixture 時，runner 在啟動 fixture child 前安全 `SKIP`：隔離 server 的 `mac_status` 明確回報「No macOS login session is available to this process」，並將 `screen_locked=true`、`curtain_state=fault`、`display_available=false`、`accessibility=false` 和 `screen_recording=false`。同時外層 MacControl `mac_status` 回報登入桌面可用、Accessibility／Screen Recording true、Curtain off。沒有啟動 fixture child、讀取 AX menu 或送出 AXPress；runner 確認 server 收尾並清除暫存 `.app`，沒有改權限、TCC 或 sandbox，前景維持 Claude。這是本機 sandbox 子程序無登入桌面 session 的環境 known issue；沒有用 host execution 重跑 GUI，也不能據此判定 production resolver。
 
