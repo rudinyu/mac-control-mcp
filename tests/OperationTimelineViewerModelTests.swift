@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 @main
 private struct OperationTimelineViewerModelTests {
@@ -7,11 +8,23 @@ private struct OperationTimelineViewerModelTests {
 
     @MainActor
     static func main() throws {
+        if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--read-boundary" {
+            do {
+                _ = try OperationTimelineViewerFileReader.readBoundedFile(
+                    URL(fileURLWithPath: CommandLine.arguments[2])
+                )
+                Darwin.exit(0)
+            } catch {
+                Darwin.exit(1)
+            }
+        }
+
         do { try testVersionsOneThroughFour() } catch { throw TestFailure("Version compatibility failed: \(error)") }
         do { try testModelLoadAndClear() } catch { throw TestFailure("Model load/clear failed: \(error)") }
+        do { try testBoundedFileReader() } catch { throw TestFailure("Bounded file reader failed: \(error)") }
         do { try testStrictEnvelopeAndEventShapes() } catch { throw TestFailure("Shape checks failed: \(error)") }
         do { try testBoundsAndFrameValidation() } catch { throw TestFailure("Bounds/frame checks failed: \(error)") }
-        print("OperationTimelineViewerModelTests passed: v1-v4 import compatibility, clear, exact shapes, duplicate keys, size/event/frame limits, and masked PNG validation.")
+        print("OperationTimelineViewerModelTests passed: v1-v4 import compatibility, bounded regular-file reads, symlink/directory/FIFO/oversize rejection, clear, exact shapes, duplicate keys, size/event/frame limits, and masked PNG validation.")
     }
 
     private static func testVersionsOneThroughFour() throws {
@@ -77,6 +90,72 @@ private struct OperationTimelineViewerModelTests {
         model.clear()
         guard model.document == nil, !model.hasImportError else {
             throw TestFailure("Clear did not release the in-memory view state.")
+        }
+    }
+
+    private static func testBoundedFileReader() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("operation-timeline-file-reader-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let validFile = directory.appendingPathComponent("valid.json")
+        let validData = Data("synthetic timeline export".utf8)
+        try validData.write(to: validFile)
+        guard try OperationTimelineViewerFileReader.readBoundedFile(validFile) == validData else {
+            throw TestFailure("The bounded reader changed regular-file bytes.")
+        }
+
+        let symbolicLink = directory.appendingPathComponent("linked.json")
+        try FileManager.default.createSymbolicLink(at: symbolicLink, withDestinationURL: validFile)
+        try expectInvalidFileRead(symbolicLink, "symbolic link")
+
+        let nestedDirectory = directory.appendingPathComponent("nested", isDirectory: true)
+        try FileManager.default.createDirectory(at: nestedDirectory, withIntermediateDirectories: false)
+        try expectInvalidFileRead(nestedDirectory, "directory")
+
+        let fifo = directory.appendingPathComponent("timeline.fifo")
+        let fifoCreated = fifo.withUnsafeFileSystemRepresentation { path -> Bool in
+            guard let path else { return false }
+            return Darwin.mkfifo(path, mode_t(0o600)) == 0
+        }
+        guard fifoCreated else { throw TestFailure("Could not create the isolated FIFO fixture.") }
+        try expectFIFOReadFailsWithoutBlocking(fifo)
+
+        let oversizedFile = directory.appendingPathComponent("oversized.json")
+        try Data(repeating: 0, count: OperationTimelineViewerFileReader.maxBytes + 1).write(to: oversizedFile)
+        try expectInvalidFileRead(oversizedFile, "oversized regular file")
+    }
+
+    private static func expectFIFOReadFailsWithoutBlocking(_ url: URL) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: CommandLine.arguments[0]).absoluteURL
+        process.arguments = ["--read-boundary", url.path]
+        try process.run()
+
+        let deadline = Date().addingTimeInterval(2)
+        while process.isRunning && Date() < deadline { usleep(10_000) }
+        if process.isRunning {
+            process.terminate()
+            process.waitUntilExit()
+            throw TestFailure("The bounded reader blocked on a FIFO.")
+        }
+        guard process.terminationStatus != 0 else {
+            throw TestFailure("The bounded reader accepted a FIFO.")
+        }
+    }
+
+    private static func expectInvalidFileRead(_ url: URL, _ description: String) throws {
+        do {
+            _ = try OperationTimelineViewerFileReader.readBoundedFile(url)
+            throw TestFailure("The bounded reader accepted a \(description).")
+        } catch OperationTimelineViewerImportError.invalidExport {
+            return
+        } catch let failure as TestFailure {
+            throw failure
+        } catch {
+            throw TestFailure("The bounded reader exposed a non-generic failure for a \(description).")
         }
     }
 
