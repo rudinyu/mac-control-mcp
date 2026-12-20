@@ -662,4 +662,6 @@
 
 **本次 MENU-01 mutation runner argv 回歸測試（0.128.4／build 236；2026-12-21）：**新增 hermetic runner test，以 mock `Popen` 確認 opt-in `--include-menu-mutation-cases` 在 argv 中恰好一次；runner focused suite 14 項：PASS，沒有啟動 fixture。已授權的唯讀 live fixture 嘗試因 fixture process-level Accessibility trust 不可用，在啟動任何 child 前安全略過；未觸發權限提示或變更權限。production AX/MCP fixture acceptance 仍為 **NOT RUN**，不宣稱通過。
 
+**2026-12-21 MENU-01 閒置桌面重試：**使用者再次確認 Mac 閒置後，以 `MACCONTROL_RUN_MENU_PATH_AX_INTEGRATION=1 MACCONTROL_MENU_PATH_AX_USER_IDLE=1` 執行目前 main 的唯讀 runner。runner 回報 `SKIP: the desktop state is not safe for the local fixture; no child was started or settings changed.`；因此沒有啟動 fixture child、讀取 AX 或操作選單，也沒有修改設定。外層 `mac_status` 前後皆回報解鎖、Curtain off、display／Accessibility 可用，ChatGPT 維持前景。runner 內部桌面 preflight 與外層狀態不一致仍是 environment known issue；production AX/MCP acceptance 維持 **NOT RUN**。
+
 **本次 INPUT-BG-01 AXPress fallback allowlist 合約測試（0.128.5／build 237；2026-12-21）：**`AXError.actionUnsupported`、`AXError.notImplemented`、`AXError.illegalArgument` 是唯一可轉為 `AXMouseUnavailable` 的 AXPress 錯誤，且僅限 `.unsupported`、確認未送達的 failure。聚焦 positive source-contract regression：PASS；完整本機 `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer sh scripts/ci.sh` 在隔離 `/private/tmp` snapshot 通過（sandbox 初次因 SwiftUI macro `sandbox_apply` 失敗，依規則以相同 toolchain host-permitted 重跑 exit 0）。這是合約覆蓋，不代表 live GUI 或 receiver acceptance。
