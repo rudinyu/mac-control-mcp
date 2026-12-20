@@ -48,26 +48,32 @@ enum Installer {
     // Launch Services and TCC treat it as the same Developer ID app at its new, independent location.
     @discardableResult
     static func installControlHelper() throws -> Bool {
+        try installControlHelper(source: paths.bundledControlHelperApp, destination: paths.controlHelperApp)
+    }
+
+    // The path-taking entry point keeps the production installer testable with private synthetic bundles.
+    @discardableResult
+    static func installControlHelper(source: URL, destination: URL) throws -> Bool {
         let fm = FileManager.default
-        let source = paths.bundledControlHelperApp
-        let destination = paths.controlHelperApp
+        let sourceServer = source.appendingPathComponent("Contents/MacOS/mac-control-mcp")
+        let support = destination.deletingLastPathComponent()
         guard let sourceBundle = Bundle(url: source),
               sourceBundle.bundleIdentifier == PrivacyPane.helperBundleID,
               let version = sourceBundle.infoDictionary?["CFBundleVersion"] as? String,
-              fm.isExecutableFile(atPath: paths.bundledControlServer.path) else {
+              fm.isExecutableFile(atPath: sourceServer.path) else {
             throw InstallFailure(description: String(localized: "MacControlHelper.app is missing or invalid in MacControl.app. Reinstall MacControl and try again."))
         }
 
-        if let installedBundle = Bundle(url: destination),
-           installedBundle.bundleIdentifier == PrivacyPane.helperBundleID,
-           installedBundle.infoDictionary?["CFBundleVersion"] as? String == version,
-           fm.isExecutableFile(atPath: paths.controlServer.path) {
+        let installedInfo = bundleInfoDictionary(at: destination)
+        if installedInfo?["CFBundleIdentifier"] as? String == PrivacyPane.helperBundleID,
+           installedInfo?["CFBundleVersion"] as? String == version,
+           fm.isExecutableFile(atPath: destination.appendingPathComponent("Contents/MacOS/mac-control-mcp").path) {
             return false
         }
 
-        try fm.createDirectory(at: paths.support, withIntermediateDirectories: true)
-        let staging = paths.support.appendingPathComponent("MacControlHelper-\(UUID().uuidString).app")
-        let previous = paths.support.appendingPathComponent("MacControlHelper-previous-\(UUID().uuidString).app")
+        try fm.createDirectory(at: support, withIntermediateDirectories: true)
+        let staging = support.appendingPathComponent("MacControlHelper-\(UUID().uuidString).app")
+        let previous = support.appendingPathComponent("MacControlHelper-previous-\(UUID().uuidString).app")
         defer {
             try? fm.removeItem(at: staging)
             try? fm.removeItem(at: previous)
@@ -91,6 +97,14 @@ enum Installer {
         }
         if hadPrevious { try? fm.removeItem(at: previous) }
         return !hadPrevious
+    }
+
+    private static func bundleInfoDictionary(at bundle: URL) -> [String: Any]? {
+        let infoURL = bundle.appendingPathComponent("Contents/Info.plist")
+        guard let data = try? Data(contentsOf: infoURL),
+              let propertyList = try? PropertyListSerialization.propertyList(from: data, format: nil),
+              let info = propertyList as? [String: Any] else { return nil }
+        return info
     }
 
     // MARK: Running programs

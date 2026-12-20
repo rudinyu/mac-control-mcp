@@ -18,6 +18,8 @@ xcrun --sdk macosx clang -fobjc-arc -target "$(uname -m)-apple-macos14" -isysroo
 # The Objective-C dump mode reads only static tables; it never resolves private runtime classes.
 parity_build_dir=$(mktemp -d "$project_dir/.build/virtual-display-abi-parity.XXXXXX")
 trap 'rm -rf "$parity_build_dir"' EXIT
+installer_helper_build_dir=$(mktemp -d "$project_dir/.build/installer-helper-refresh.XXXXXX")
+trap 'rm -rf "$parity_build_dir" "$installer_helper_build_dir"' EXIT
 host_arch=$(uname -m)
 swiftc -module-cache-path "$parity_build_dir/module-cache" -target "$host_arch-apple-macos14" -sdk "$sdk" -parse-as-library \
   "$project_dir/Sources/Shared/CurtainState.swift" \
@@ -288,6 +290,9 @@ swiftc -module-cache-path "$cache" -parse-as-library \
     "$project_dir/tests/AppLogicTests.swift" \
     -o "$project_dir/.build/app-logic-tests"
 )
+swiftc -module-cache-path "$installer_helper_build_dir/module-cache" -parse-as-library \
+  "$project_dir/App/Sources/Installer.swift" "$project_dir/tests/InstallerHelperRefreshTests.swift" \
+  -o "$installer_helper_build_dir/installer-helper-refresh-tests"
 
 "$project_dir/.build/text-selection-tests"
 "$project_dir/.build/terminal-text-tests"
@@ -343,6 +348,7 @@ python3 -B "$project_dir/tests/test_browser_native_host_bridge_e2e.py" \
 sh "$project_dir/scripts/check-localization.sh"
 "$project_dir/.build/container-runtime-tests"
 "$project_dir/.build/app-logic-tests"
+"$installer_helper_build_dir/installer-helper-refresh-tests"
 # Exercise the timeline viewer's strict JSON/frame parser and in-memory model without opening a window or file panel.
 swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/App/Sources/OperationTimelineViewer.swift" \
