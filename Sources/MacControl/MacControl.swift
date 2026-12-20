@@ -7179,6 +7179,65 @@ private final class MacControlServer: MCPServer {
         return ref
     }
 
+    // Revalidates the screenshot's non-AX window identity when its captured AXWindow ref has expired.
+    // This cannot authorize AX input; it only lets an already screenshot-bound visual input route
+    // continue when process, display, ScreenCaptureKit window, owner, title, and geometry still match.
+    private func requireScreenshotWindowIdentityStillCurrent(_ target: ScreenshotWindowTarget,
+                                                               topology: [DisplayGeometry]) throws {
+        guard displayGeometryList() == topology else {
+            throw ToolFailure("The display topology changed during capture; take another screenshot before using coordinates.", .staleScreenshot)
+        }
+        guard let processStart = processStartTime(target.pid),
+              processStart.tv_sec == target.processStart.tv_sec,
+              processStart.tv_usec == target.processStart.tv_usec else {
+            throw ToolFailure("The target app quit or relaunched during capture; take another screenshot.", .staleScreenshot)
+        }
+        guard target.accessibilityWindowID == nil || target.accessibilityWindowID == target.windowID else {
+            throw ToolFailure("The captured Accessibility and ScreenCaptureKit window IDs no longer agree; take another screenshot.", .staleScreenshot)
+        }
+        if target.accessibilityWindowID == nil,
+           !screenshotFramesMatch(target.frame, target.screenWindow.frame) {
+            throw ToolFailure("The captured Accessibility and ScreenCaptureKit geometry no longer agrees; take another screenshot.", .staleScreenshot)
+        }
+
+        if target.captureMethod == .skyLight {
+            guard target.accessibilityWindowID == target.windowID,
+                  target.accessibilityMinimized == false,
+                  NSRunningApplication(processIdentifier: target.pid)?.isHidden == false,
+                  let capturedQuartz = target.quartzWindow,
+                  capturedQuartz.isEligibleForPrivateCapture,
+                  let currentQuartz = SkyLightWindowCapture.publicQuartzWindow(windowID: target.windowID,
+                                                                               ownerPID: target.pid),
+                  currentQuartz.isEligibleForPrivateCapture,
+                  currentQuartz.sharingState == capturedQuartz.sharingState,
+                  screenshotFramesMatch(currentQuartz.frame, capturedQuartz.frame) else {
+                throw ToolFailure("The selected window no longer has the same exact capture identity and public permission; no coordinate baseline was kept.", .staleScreenshot)
+            }
+        }
+
+        let content = try screenshotShareableContent()
+        let matches = content.windows.filter {
+            $0.windowID == target.windowID
+                && $0.owningApplication?.processID == target.pid
+                && screenshotFramesMatch($0.frame, target.screenWindow.frame)
+                && screenshotWindowTitlesMatch($0.title, target.title)
+        }
+        guard matches.count == 1 else {
+            throw ToolFailure("The exact screenshot window is no longer uniquely present with the same owner, title, and geometry; take another screenshot.", .staleScreenshot)
+        }
+
+        if target.element == nil {
+            let visible = onScreenQuartzWindows().filter {
+                $0.pid == target.pid && $0.windowID == target.windowID
+                    && screenshotFramesMatch($0.frame, target.frame)
+                    && screenshotWindowTitlesMatch($0.title, target.title)
+            }
+            guard visible.count == 1 else {
+                throw ToolFailure("The captured custom window is no longer the same unique visible window; no background input was sent.", .staleScreenshot)
+            }
+        }
+    }
+
     private func validateScreenshotID(_ args: [String: Any], required: Bool) throws {
         guard let capture = lastCapture else {
             throw ToolFailure("Call mac_screenshot or mac_screenshot_markup before background mouse input.", .staleScreenshot)
@@ -7199,8 +7258,9 @@ private final class MacControlServer: MCPServer {
 
     private func backgroundInputWindow(_ args: [String: Any], requireScreenshotID: Bool,
                                        forSkyLightInput: Bool = false,
+                                       allowStaleAXWindowRefForVisualFallback: Bool = false,
                                        policyTool: String)
-        throws -> (target: NSRunningApplication, window: ScreenshotWindowTarget) {
+        throws -> (target: NSRunningApplication, window: ScreenshotWindowTarget, staleAXWindowRef: Bool) {
         guard try backgroundFlag(args) else {
             throw ToolFailure("Background window input requires background:true.")
         }
@@ -7245,16 +7305,28 @@ private final class MacControlServer: MCPServer {
         try requireAccessibility()
         try requireUnlocked()
         try requireCurtainOff("background window input")
-        _ = try validateBackgroundWindow(window, topology: topology)
-        return (target, window)
+        var staleAXWindowRef = false
+        do {
+            _ = try validateBackgroundWindow(window, topology: topology)
+        } catch let failure as ToolFailure
+            where allowStaleAXWindowRefForVisualFallback && !forSkyLightInput
+                && failure.kind == .staleRef && failure.delivered != true {
+            try validateScreenshotID(args, required: true)
+            try requireScreenshotWindowIdentityStillCurrent(window, topology: topology)
+            staleAXWindowRef = true
+        }
+        return (target, window, staleAXWindowRef)
     }
 
     // Shared with background keyboard tools. It validates a named app and the exact screenshot before a
     // caller targets the captured window, without activating the app or posting any event itself.
     private func visualInputWindow(_ args: [String: Any], forSkyLightInput: Bool = false,
+                                   allowStaleAXWindowRefForVisualFallback: Bool = false,
                                    policyTool: String) throws
-        -> (target: NSRunningApplication, window: ScreenshotWindowTarget) {
-        try backgroundInputWindow(args, requireScreenshotID: true, forSkyLightInput: forSkyLightInput,
+        -> (target: NSRunningApplication, window: ScreenshotWindowTarget, staleAXWindowRef: Bool) {
+        try backgroundInputWindow(args, requireScreenshotID: true,
+                                  forSkyLightInput: forSkyLightInput,
+                                  allowStaleAXWindowRefForVisualFallback: allowStaleAXWindowRefForVisualFallback,
                                   policyTool: policyTool)
     }
 
@@ -7285,7 +7357,7 @@ private final class MacControlServer: MCPServer {
         (target: NSRunningApplication, window: ScreenshotWindowTarget, capture: CaptureSize,
          foreground: NSRunningApplication, focusedWindow: AXUIElement?, responder: AXUIElement?,
          keyWindowConfirmed: Bool) {
-        let (target, window) = try visualInputWindow(args, forSkyLightInput: true, policyTool: policyTool)
+        let (target, window, _) = try visualInputWindow(args, forSkyLightInput: true, policyTool: policyTool)
         let route = requireKeyboardRoute ? try visualKeyboardRoute(target, window) : nil
         guard let capture = lastCapture, capture.screenshotID == (args["screenshot_id"] as? String),
               case .window = capture.coordinates else {
@@ -8687,6 +8759,17 @@ private final class MacControlServer: MCPServer {
             outcome = try axAction(["action": "press", "ref": hitRef, "app": appQuery, "background": true])
         } catch {
             let failure = error as? ToolFailure
+            if let failure, failure.kind == .staleRef, failure.delivered != true,
+               let screenshotID = args["screenshot_id"] as? String,
+               screenshotID == capture.screenshotID,
+               let currentCapture = lastCapture,
+               currentCapture.screenshotID == screenshotID {
+                // A stale AX ref is known not to have dispatched. Only fall back while the exact
+                // screenshot requested by the caller and its captured window are still current.
+                try validateScreenshotID(args, required: true)
+                try requireCapturedAXMouseWindowStillCurrent(window, element: windowElement, topology: topology)
+                throw AXMouseUnavailable()
+            }
             let provenNotSentAXErrors: Set<Int> = [
                 Int(AXError.actionUnsupported.rawValue),
                 Int(AXError.notImplemented.rawValue),
@@ -8724,6 +8807,17 @@ private final class MacControlServer: MCPServer {
               let currentFrame = frame(of: current.element),
               screenshotFramesMatch(currentFrame, window.frame) else {
             throw ToolFailure("The captured window or its AX frame changed during the point hit-test; take a new screenshot before input.", .staleScreenshot)
+        }
+    }
+
+    private func validateBackgroundMouseWindow(_ window: ScreenshotWindowTarget,
+                                               topology: [DisplayGeometry],
+                                               allowStaleAXWindowRef: Bool) throws {
+        do {
+            _ = try validateBackgroundWindow(window, topology: topology)
+        } catch let failure as ToolFailure
+            where allowStaleAXWindowRef && failure.kind == .staleRef && failure.delivered != true {
+            try requireScreenshotWindowIdentityStillCurrent(window, topology: topology)
         }
     }
 
@@ -8818,10 +8912,12 @@ private final class MacControlServer: MCPServer {
     private func backgroundVisualMouse(_ args: [String: Any], action: String,
                                        target: NSRunningApplication,
                                        window: ScreenshotWindowTarget,
-                                       authorizationEntry: VisualMouseAuthorizationEntry?) throws -> [String: Any] {
+                                       authorizationEntry: VisualMouseAuthorizationEntry?,
+                                       allowStaleAXWindowRef: Bool = false) throws -> [String: Any] {
         guard let capture = lastCapture else {
             throw ToolFailure("The screenshot baseline expired before mouse input; no event was sent.", .staleScreenshot)
         }
+        try validateScreenshotID(args, required: true)
         guard case .window(_, let topology) = capture.coordinates else {
             throw ToolFailure("A window-targeted mouse event requires a background window screenshot.", .staleScreenshot)
         }
@@ -8835,7 +8931,8 @@ private final class MacControlServer: MCPServer {
         try requireUnredactedMousePath(action: action, start: start, end: end, capture: capture)
         try requireUnlocked()
         try requireCurtainOff("background mouse input")
-        _ = try validateBackgroundWindow(window, topology: topology)
+        try validateBackgroundMouseWindow(window, topology: topology,
+                                          allowStaleAXWindowRef: allowStaleAXWindowRef)
         try cancellation.check()
         var events = try backgroundMouseEvents(action: action, start: start, end: end,
                                                capture: capture, window: window)
@@ -8846,7 +8943,8 @@ private final class MacControlServer: MCPServer {
         }
         try requireUnlocked()
         try requireCurtainOff("background mouse input")
-        _ = try validateBackgroundWindow(window, topology: topology)
+        try validateBackgroundMouseWindow(window, topology: topology,
+                                          allowStaleAXWindowRef: allowStaleAXWindowRef)
         try cancellation.check()
         guard let before = focusedApp(), !before.isTerminated,
               before.processIdentifier != target.processIdentifier else {
@@ -8857,8 +8955,13 @@ private final class MacControlServer: MCPServer {
                 args, target: target, window: window, entry: authorizationEntry, action: action,
                 actionDescription: action == "move" ? "move" : (action == "right_click" ? "right click" :
                     (action == "double_click" ? "double click" : (action == "drag" ? "drag" : "click"))),
-                requireKnownBackgroundForeground: action != "click")
+                requireKnownBackgroundForeground: action != "click",
+                allowStaleAXWindowRef: allowStaleAXWindowRef)
         }
+        if allowStaleAXWindowRef {
+            try requireScreenshotWindowIdentityStillCurrent(window, topology: topology)
+        }
+        try validateScreenshotID(args, required: true)
         // The UI may change without moving the window. Never reuse these coordinates after any mouse event.
         lastCapture = nil
         for (index, event) in events.enumerated() {
@@ -9199,30 +9302,46 @@ private final class MacControlServer: MCPServer {
                                                       background: background)
         if method == "sky_click" {
             guard background else { throw ToolFailure("method=sky_click requires background:true.") }
-            let (visualTarget, window) = try visualInputWindow(args, forSkyLightInput: true,
-                                                               policyTool: "mac_mouse")
+            let (visualTarget, window, _) = try visualInputWindow(args, forSkyLightInput: true,
+                                                                  policyTool: "mac_mouse")
             return try skyLightBackgroundMouse(args, action: action, target: visualTarget, window: window)
         }
         if method == "mouse" {
             guard background else { throw ToolFailure("method=mouse is only available with background:true.") }
-            let (visualTarget, window) = try visualInputWindow(args, policyTool: "mac_mouse")
+            let (visualTarget, window, _) = try visualInputWindow(
+                args, allowStaleAXWindowRefForVisualFallback: true, policyTool: "mac_mouse")
             let authorizationEntry = action == "move" || action == "click" || action == "double_click" || action == "right_click" || action == "drag"
                 ? visualMouseAuthorizationEntry(target: visualTarget, window: window) : nil
             return try backgroundVisualMouse(args, action: action, target: visualTarget, window: window,
-                                             authorizationEntry: authorizationEntry)
+                                             authorizationEntry: authorizationEntry,
+                                             allowStaleAXWindowRef: true)
         }
         if background {
-            let (visualTarget, window) = try backgroundInputWindow(
-                args, requireScreenshotID: false, policyTool: "mac_mouse")
+            let input = try backgroundInputWindow(
+                args, requireScreenshotID: false,
+                allowStaleAXWindowRefForVisualFallback: true, policyTool: "mac_mouse")
+            let visualTarget = input.target
+            let window = input.window
             let authorizationEntry = action == "move" || action == "click" || action == "double_click" || action == "right_click" || action == "drag"
                 ? visualMouseAuthorizationEntry(target: visualTarget, window: window) : nil
+            if input.staleAXWindowRef {
+                return try backgroundVisualMouse(args, action: action, target: visualTarget, window: window,
+                                                 authorizationEntry: authorizationEntry,
+                                                 allowStaleAXWindowRef: true)
+            }
             do {
                 return try backgroundMouse(args, action: action, target: visualTarget)
             } catch is AXMouseUnavailable {
                 // AXPress is attempted only after all identity, window, redaction, and lock checks. Only an
                 // explicit no-target result or AX error that proves no action ran reaches this fallback.
                 return try backgroundVisualMouse(args, action: action, target: visualTarget, window: window,
-                                                 authorizationEntry: authorizationEntry)
+                                                 authorizationEntry: authorizationEntry,
+                                                 allowStaleAXWindowRef: true)
+            } catch let failure as ToolFailure where failure.kind == .staleRef && failure.delivered != true {
+                try validateScreenshotID(args, required: true)
+                return try backgroundVisualMouse(args, action: action, target: visualTarget, window: window,
+                                                 authorizationEntry: authorizationEntry,
+                                                 allowStaleAXWindowRef: true)
             }
         }
         let capture = lastCapture
@@ -9450,7 +9569,7 @@ private final class MacControlServer: MCPServer {
             return try skyLightTypeText(value, args: args)
         }
         let visual = try visualInputRequested(args)
-        if visual { return try visualTypeText(value, args: args) }
+        if visual { return try visualTypeText(value, args: args, allowStaleAXWindowRef: true) }
         if background {
             let entryPolicyState = AppAccessPolicyStore.load()
             let entryTarget = try nativeInputTarget(
@@ -9705,8 +9824,8 @@ private final class MacControlServer: MCPServer {
         }
 
         try validateScreenshotID(args, required: true)
-        let (target, window) = try backgroundInputWindow(args, requireScreenshotID: true,
-                                                         policyTool: toolName)
+        let (target, window, _) = try backgroundInputWindow(args, requireScreenshotID: true,
+                                                            policyTool: toolName)
         guard let capture = lastCapture, capture.screenshotID == screenshotID,
               case .window(_, let topology) = capture.coordinates else {
             throw ToolFailure("\(toolName) requires the exact latest background window screenshot; no clipboard or input was changed.", .staleScreenshot)
@@ -10146,7 +10265,10 @@ private final class MacControlServer: MCPServer {
         }
         let visual = try visualInputRequested(args)
         if background {
-            if visual { return try visualKey(keyName, code: code, modifiers: names, flags: flags, args: args) }
+            if visual {
+                return try visualKey(keyName, code: code, modifiers: names, flags: flags,
+                                     args: args, allowStaleAXWindowRef: true)
+            }
             let entryPolicyState = AppAccessPolicyStore.load()
             if names.contains(where: { ["cmd", "ctrl"].contains($0) }) {
                 guard args["field"] == nil else {
@@ -10324,10 +10446,13 @@ private final class MacControlServer: MCPServer {
 
     private func visualBackgroundTarget(_ args: [String: Any],
                                         policyTool: String,
-                                        expectedRoute: VisualKeyboardExpectation? = nil) throws ->
+                                        expectedRoute: VisualKeyboardExpectation? = nil,
+                                        allowStaleAXWindowRef: Bool = false) throws ->
         (target: NSRunningApplication, window: ScreenshotWindowTarget,
-         foregroundBefore: NSRunningApplication, focusedElement: AXUIElement?) {
-        let (target, window) = try visualInputWindow(args, policyTool: policyTool)
+         foregroundBefore: NSRunningApplication, focusedElement: AXUIElement?, staleAXWindowRef: Bool) {
+        let (target, window, staleAXWindowRef) = try visualInputWindow(
+            args, allowStaleAXWindowRefForVisualFallback: allowStaleAXWindowRef,
+            policyTool: policyTool)
         if let expectedRoute,
            (target.processIdentifier != expectedRoute.targetPID || window.windowID != expectedRoute.windowID) {
             throw visualKeyboardFailure("The screenshot no longer identifies the exact app window selected for the visual key attempt; no key was sent.", .staleScreenshot, appName: target.localizedName ?? window.appName)
@@ -10340,7 +10465,7 @@ private final class MacControlServer: MCPServer {
         if let expectedRoute, !sameVisualResponder(expectedRoute.responder, route.focusedElement) {
             throw visualKeyboardFailure("The keyboard responder changed after the visual target was selected; no key was sent.", .focusLost, appName: target.localizedName ?? window.appName)
         }
-        return (target, window, route.foregroundApp, route.focusedElement)
+        return (target, window, route.foregroundApp, route.focusedElement, staleAXWindowRef)
     }
 
     // The visual path validates this exact current key window or the app's unique visible window before
@@ -10995,7 +11120,8 @@ private final class MacControlServer: MCPServer {
 
     private func visualTypeText(_ value: String, args: [String: Any],
                                 expectedRoute: VisualKeyboardExpectation? = nil,
-                                entryPolicyState: AppAccessPolicyStoreState? = nil) throws -> [String: Any] {
+                                entryPolicyState: AppAccessPolicyStoreState? = nil,
+                                allowStaleAXWindowRef: Bool = false) throws -> [String: Any] {
         let requestEntryPolicyState = entryPolicyState ??
             (expectedRoute == nil ? AppAccessPolicyStore.load() : nil)
         var chunks: [String] = []
@@ -11013,9 +11139,18 @@ private final class MacControlServer: MCPServer {
         }
         if !chunk.isEmpty { chunks.append(chunk) }
 
-        let (target, window, foregroundBefore, initialResponder) = try visualBackgroundTarget(
-            args, policyTool: "mac_type_text", expectedRoute: expectedRoute)
+        let (target, window, foregroundBefore, initialResponder, staleAXWindowRef) = try visualBackgroundTarget(
+            args, policyTool: "mac_type_text", expectedRoute: expectedRoute,
+            allowStaleAXWindowRef: allowStaleAXWindowRef)
         let expectedScreenshotID = args["screenshot_id"] as? String
+        var staleAXWindowTopology: [DisplayGeometry]?
+        if staleAXWindowRef {
+            guard let capture = lastCapture, capture.screenshotID == expectedScreenshotID,
+                  case .window(_, let topology) = capture.coordinates else {
+                throw visualKeyboardFailure("The screenshot window could not be retained for exact keyboard revalidation; no text was sent.", .staleScreenshot, appName: target.localizedName ?? window.appName)
+            }
+            staleAXWindowTopology = topology
+        }
         let expectedTargetIdentity = appAccessPolicyIdentity(target)?.identity
         var events: [(downSource: NSEvent, down: CGEvent, upSource: NSEvent, up: CGEvent)] = []
         for piece in chunks {
@@ -11074,6 +11209,13 @@ private final class MacControlServer: MCPServer {
                         requireScreenshotBaseline: firstPair,
                         operation: firstPair ? "the text chunk was sent" : "the next text chunk was sent",
                         entryPolicyState: requestEntryPolicyState)
+                    if staleAXWindowRef {
+                        if firstPair { try validateScreenshotID(args, required: true) }
+                        guard let topology = staleAXWindowTopology else {
+                            throw visualKeyboardFailure("The screenshot window could not be revalidated; no text was sent.", .staleScreenshot, appName: target.localizedName ?? window.appName)
+                        }
+                        try requireScreenshotWindowIdentityStillCurrent(window, topology: topology)
+                    }
                     if firstPair {
                         // Legacy and managed visual input both claim the one-use screenshot
                         // before down. A stale-token refusal must not leave an unmatched down.
@@ -11106,12 +11248,22 @@ private final class MacControlServer: MCPServer {
     private func visualKey(_ keyName: String, code: CGKeyCode, modifiers: [String], flags: CGEventFlags,
                            args: [String: Any],
                            expectedRoute: VisualKeyboardExpectation? = nil,
-                           entryPolicyState: AppAccessPolicyStoreState? = nil) throws -> [String: Any] {
+                           entryPolicyState: AppAccessPolicyStoreState? = nil,
+                           allowStaleAXWindowRef: Bool = false) throws -> [String: Any] {
         let requestEntryPolicyState = entryPolicyState ??
             (expectedRoute == nil ? AppAccessPolicyStore.load() : nil)
         let expectedScreenshotID = args["screenshot_id"] as? String
-        let (target, window, foregroundBefore, initialResponder) = try visualBackgroundTarget(
-            args, policyTool: "mac_key", expectedRoute: expectedRoute)
+        let (target, window, foregroundBefore, initialResponder, staleAXWindowRef) = try visualBackgroundTarget(
+            args, policyTool: "mac_key", expectedRoute: expectedRoute,
+            allowStaleAXWindowRef: allowStaleAXWindowRef)
+        var staleAXWindowTopology: [DisplayGeometry]?
+        if staleAXWindowRef {
+            guard let capture = lastCapture, capture.screenshotID == expectedScreenshotID,
+                  case .window(_, let topology) = capture.coordinates else {
+                throw visualKeyboardFailure("The screenshot window could not be retained for exact keyboard revalidation; no key was sent.", .staleScreenshot, appName: target.localizedName ?? window.appName)
+            }
+            staleAXWindowTopology = topology
+        }
         let expectedTargetIdentity = appAccessPolicyIdentity(target)?.identity
         guard let characters = visualKeyCharacters(keyName, code: code, flags: flags) else {
             throw visualKeyboardFailure("Could not translate the key for the current keyboard layout; no key was sent.", .unsupported, appName: target.localizedName ?? window.appName)
@@ -11157,6 +11309,13 @@ private final class MacControlServer: MCPServer {
                 expectedIdentity: expectedTargetIdentity,
                 requireScreenshotBaseline: true, operation: "the key was sent",
                 entryPolicyState: requestEntryPolicyState)
+            if staleAXWindowRef {
+                try validateScreenshotID(args, required: true)
+                guard let topology = staleAXWindowTopology else {
+                    throw visualKeyboardFailure("The screenshot window could not be revalidated; no key was sent.", .staleScreenshot, appName: name)
+                }
+                try requireScreenshotWindowIdentityStillCurrent(window, topology: topology)
+            }
             // Claim the one-use screenshot before down in both managed and legacy modes so
             // a stale-token failure cannot leave the key pair half sent.
             guard consumeVisualScreenshot(args) else {
@@ -11357,7 +11516,8 @@ private final class MacControlServer: MCPServer {
                                           entry: VisualMouseAuthorizationEntry?,
                                           action: String,
                                           actionDescription: String,
-                                          requireKnownBackgroundForeground: Bool) throws -> Bool {
+                                          requireKnownBackgroundForeground: Bool,
+                                          allowStaleAXWindowRef: Bool = false) throws -> Bool {
         let policyState = AppAccessPolicyStore.load()
         if case .legacy = policyState { return false }
 
@@ -11403,7 +11563,8 @@ private final class MacControlServer: MCPServer {
             throw deny()
         }
 
-        _ = try validateBackgroundWindow(window, topology: topology)
+        try validateBackgroundMouseWindow(window, topology: topology,
+                                          allowStaleAXWindowRef: allowStaleAXWindowRef)
 
         let latestPolicy = AppAccessPolicyStore.load()
         if case .legacy = latestPolicy { return false }

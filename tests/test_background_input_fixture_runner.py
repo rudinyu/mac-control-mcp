@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import plistlib
 import sys
 import tempfile
@@ -38,6 +40,86 @@ class FakeMCP:
         raise AssertionError(f"unexpected tool call: {name}")
 
 
+class SnapshotReplacingMCP:
+    """Each AX observation retires the preceding snapshot's refs."""
+
+    def __init__(self):
+        self.snapshot = 0
+        self.current_ref = "window-list-old.1"
+        self.calls: list[tuple[str, dict]] = []
+
+    def call(self, name, arguments, timeout=60):
+        self.calls.append((name, arguments))
+        if name == "mac_find":
+            self.snapshot += 1
+            self.current_ref = f"snapshot-{self.snapshot}.1"
+            text = arguments.get("text", "")
+            role = arguments.get("role") or ("AXCheckBox" if "toggle" in text else "AXTextField")
+            node = {"ref": self.current_ref, "role": role}
+            if role == "AXWindow":
+                node["title"] = text
+            return {"matches": [node], "complete": True, "stopped_by": None}, None
+        if name == "mac_ui_tree":
+            if arguments.get("root") != self.current_ref:
+                return None, {"code": "STALE_REF", "message": "window ref was replaced"}
+            self.snapshot += 1
+            self.current_ref = f"snapshot-{self.snapshot}.1"
+            return {"tree": {"role": "AXWindow", "ref": arguments["root"],
+                             "title": "Codex Background Input Fixture test"}}, None
+        if name in {"mac_ax_action", "mac_type_text", "mac_key"}:
+            action_ref = arguments.get("ref", arguments.get("field"))
+            if action_ref != self.current_ref:
+                return None, {"code": "STALE_REF", "message": "control ref was replaced"}
+            return {"delivered": True, "verified": True}, None
+        raise AssertionError(f"unexpected tool call: {name}")
+
+    def request(self, method, payload, timeout=60):
+        name = payload["name"]
+        arguments = payload["arguments"]
+        self.calls.append((name, arguments))
+        if name != "mac_screenshot" or arguments.get("window") != self.current_ref:
+            return {"isError": True, "content": [{"type": "text", "text": "stale window ref"}]}
+        image = base64.b64encode(b"\xff\xd8\xff\xd9").decode("ascii")
+        return {
+            "isError": False,
+            "content": [{"type": "image", "mimeType": "image/jpeg", "data": image}],
+            "structuredContent": {
+                "coordinate_space": "window", "background": True, "window": self.current_ref,
+                "full_resolution": arguments["full_resolution"], "capture_method": "screen_capture_kit",
+                "screenshot_id": "fresh-shot", "window_frame": {"width": 320, "height": 200},
+            },
+        }
+
+
+class NativeCheckboxFallbackMCP(SnapshotReplacingMCP):
+    """Model the automatic mouse fallback when a native AX snapshot is stale."""
+
+    def __init__(self):
+        super().__init__()
+        self.last_screenshot_id = None
+        self.mouse_dispatch_count = 0
+        self.ax_snapshot_is_stale = True
+
+    def call(self, name, arguments, timeout=60):
+        if name == "mac_mouse":
+            self.calls.append((name, arguments))
+            self.mouse_dispatch_count += 1
+            if "method" in arguments:
+                return None, {"code": "INVALID_INPUT", "message": "the fixture must exercise auto mode"}
+            if arguments.get("screenshot_id") != self.last_screenshot_id:
+                return None, {"code": "STALE_SCREENSHOT", "message": "screenshot is not current"}
+            if not self.ax_snapshot_is_stale:
+                return {"method": "ax_press", "event_posted": False, "verified": False}, None
+            return {"method": "mouse", "event_posted": True, "verified": False}, None
+        return super().call(name, arguments, timeout)
+
+    def request(self, method, payload, timeout=60):
+        result = super().request(method, payload, timeout)
+        if not result.get("isError"):
+            self.last_screenshot_id = result["structuredContent"]["screenshot_id"]
+        return result
+
+
 class BackgroundInputFixtureRunnerTests(unittest.TestCase):
     bundle_id = f"{runner.FIXTURE_BUNDLE_ID_PREFIX}{'a' * 32}"
     original_bundle = "com.example.foreground"
@@ -70,6 +152,112 @@ class BackgroundInputFixtureRunnerTests(unittest.TestCase):
             app_lists=app_lists,
             statuses=statuses,
         )
+
+    def test_window_tree_and_capture_reacquire_after_snapshot_replacement(self) -> None:
+        mcp = SnapshotReplacingMCP()
+        title = "Codex Background Input Fixture test"
+        current_window = lambda: runner.current_fixture_window_ref(mcp, self.bundle_id, title)
+
+        tree = runner.window_tree(mcp, self.bundle_id, current_window)
+        self.assertEqual(tree["tree"]["role"], "AXWindow")
+        self.assertEqual([name for name, _ in mcp.calls], ["mac_find", "mac_ui_tree"])
+        self.assertEqual(mcp.calls[1][1]["root"], "snapshot-1.1")
+
+        metadata, image = runner.capture_fixture_window(
+            mcp, self.bundle_id, current_window, tool_name="mac_screenshot")
+        self.assertEqual(image, b"\xff\xd8\xff\xd9")
+        self.assertEqual(metadata["window"], mcp.current_ref)
+        self.assertEqual([name for name, _ in mcp.calls],
+                         ["mac_find", "mac_ui_tree", "mac_find", "mac_screenshot"])
+        self.assertEqual(mcp.calls[-1][1]["window"], "snapshot-3.1")
+
+    def test_control_action_uses_the_ref_from_its_latest_search(self) -> None:
+        mcp = SnapshotReplacingMCP()
+        result = runner.require_success_with_fresh_ref(
+            mcp, "mac_ax_action", {"app": self.bundle_id, "action": "press"},
+            "Codex fixture toggle test", "AXCheckBox")
+
+        self.assertTrue(result["delivered"])
+        self.assertEqual([name for name, _ in mcp.calls], ["mac_find", "mac_ax_action"])
+        self.assertEqual(mcp.calls[-1][1]["ref"], mcp.current_ref)
+
+    def test_native_checkbox_auto_route_uses_fresh_screenshot_mouse_fallback(self) -> None:
+        mcp = NativeCheckboxFallbackMCP()
+        title = "Codex Background Input Fixture test"
+        current_window = lambda: runner.current_fixture_window_ref(mcp, self.bundle_id, title)
+        metadata, _ = runner.capture_fixture_window(
+            mcp, self.bundle_id, current_window, tool_name="mac_screenshot")
+
+        result = runner.click_fixture_checkbox_from_screenshot(
+            mcp, self.bundle_id, {"x": 120.0, "y": 45.0}, metadata["screenshot_id"])
+
+        self.assertEqual(result["method"], "mouse")
+        self.assertEqual(mcp.mouse_dispatch_count, 1)
+        self.assertEqual(
+            [name for name, _ in mcp.calls],
+            ["mac_find", "mac_screenshot", "mac_mouse"],
+        )
+        self.assertNotIn("method", mcp.calls[-1][1])
+        self.assertEqual(mcp.calls[-1][1]["screenshot_id"], metadata["screenshot_id"])
+
+    def test_native_checkbox_route_does_not_retry_a_stale_screenshot(self) -> None:
+        mcp = NativeCheckboxFallbackMCP()
+        title = "Codex Background Input Fixture test"
+        current_window = lambda: runner.current_fixture_window_ref(mcp, self.bundle_id, title)
+        metadata, _ = runner.capture_fixture_window(
+            mcp, self.bundle_id, current_window, tool_name="mac_screenshot")
+
+        with self.assertRaisesRegex(AssertionError, "mac_mouse failed: STALE_SCREENSHOT"):
+            runner.click_fixture_checkbox_from_screenshot(
+                mcp, self.bundle_id, {"x": 120.0, "y": 45.0}, "replaced-shot")
+
+        self.assertEqual(mcp.mouse_dispatch_count, 1)
+        self.assertEqual([name for name, _ in mcp.calls], ["mac_find", "mac_screenshot", "mac_mouse"])
+
+    def test_ax_value_waiter_accepts_delayed_readback_and_fails_when_unchanged(self) -> None:
+        label = "Codex fixture toggle test"
+
+        def tree(value):
+            return {"tree": {"role": "AXWindow", "children": [{"title": label, "value": value}]}}
+
+        with patch.object(runner, "window_tree", side_effect=[tree(0), tree(1)]) as read_tree:
+            value = runner.wait_for_fixture_ax_value(
+                object(), self.bundle_id, "window-ref", label, {"1", "true"},
+                timeout=0.1, poll_interval=0)
+        self.assertEqual(value, 1)
+        self.assertEqual(read_tree.call_count, 2)
+
+        with patch.object(runner, "window_tree", return_value=tree(0)):
+            with self.assertRaisesRegex(AssertionError, "last value was 0"):
+                runner.wait_for_fixture_ax_value(
+                    object(), self.bundle_id, "window-ref", label, {"1", "true"},
+                    timeout=0.01, poll_interval=0.001)
+
+    def test_checkbox_acceptance_requires_target_action_receipt(self) -> None:
+        receipt = {
+            "mouse_down_count": 2, "mouse_up_count": 2, "click_count": 2,
+            "scroll_wheel_count": 0, "enter_count": 1, "text": "fixture text",
+            "native_toggle_action_count": 3, "native_toggle_action_state": True,
+            "native_toggle_action_window_is_key": False,
+            "native_toggle_action_app_is_active": False,
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "fixture-receipt.json"
+            path.write_text(json.dumps(receipt), encoding="utf-8")
+            settled = runner.wait_fixture_receipt(
+                path, mouse_down=2, mouse_up=2, clicks=2, text="fixture text", enters=1,
+                native_toggle_action_count=3, native_toggle_action_state=True,
+                native_toggle_action_app_is_active=False, timeout=0.2, settle=0)
+            self.assertEqual(settled["native_toggle_action_count"], 3)
+
+            receipt["native_toggle_action_count"] = 2
+            receipt["native_toggle_action_state"] = False
+            path.write_text(json.dumps(receipt), encoding="utf-8")
+            with self.assertRaisesRegex(AssertionError, "native_toggle_action_count"):
+                runner.wait_fixture_receipt(
+                    path, mouse_down=2, mouse_up=2, clicks=2, text="fixture text", enters=1,
+                    native_toggle_action_count=3, native_toggle_action_state=True,
+                    native_toggle_action_app_is_active=False, timeout=0.01, settle=0)
 
     def test_successful_mac_launch_app_path_is_preserved(self) -> None:
         mcp = self.fake_mcp(launch_result={
