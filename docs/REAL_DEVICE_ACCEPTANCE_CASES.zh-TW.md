@@ -292,11 +292,11 @@
 
 ### AX-TEXT-01：合成文字編輯器精確選取範圍／游標位置
 
-- **狀態：BLOCKED（目前 live AX runner 尚未完成 receiver acceptance，且 Launch Services fixture 曾無法由 `NSWorkspace` 找到）；本次結果：NOT RUN。**入口：[`tests/test_ax_text_selection_gui.py`](../tests/test_ax_text_selection_gui.py)。
+- **狀態：NOT RUN（live receiver acceptance 尚未執行）。**runner 有 guarded exact-path fallback：只有 `mac_launch_app` 明確回 `APP_NOT_FOUND` 且 `delivered:false`，並確認桌面、前景、游標與唯一 UUID fixture path 均未變時，才用 `/usr/bin/open -g -n` 啟動一次。使用 fallback 時不代表 `mac_launch_app` cold launch／reuse 已驗收。入口：[`tests/test_ax_text_selection_gui.py`](../tests/test_ax_text_selection_gui.py)。
 - **環境與前置條件：**閒置、解鎖桌面；已授權 Accessibility；server 與 fixture 必須處於同一登入 session；合成編輯器含兩處相同短句、繁中、組合字與 emoji；焦點由 fixture 自行設定並確認。
 - **操作步驟：**依檔頭 opt-in flags 執行 `MACCONTROL_RUN_AX_TEXT_SELECTION_GUI=1 MACCONTROL_AX_TEXT_SELECTION_USER_IDLE=1 MAC_CONTROL_SERVER="$PWD/.build/mac-control-mcp" python3 -B tests/test_ax_text_selection_gui.py`。僅操作合成欄位，選取第二個完全相同的目標範圍，再把游標放在指定 UTF-16 邊界。
 - **通過／失敗判準：**receiver 確認選取 range 及前後原文，範圍不以 UTF-8 byte 或 Unicode scalar 誤算；沒有輸入或欄位值變化。無法證明目前 focused ref／tree 完整時 `SKIP`。
-- **停止／安全條件：**不嘗試把背景欄位聚焦；若 LS register 成功但 app launch 回 `APP_NOT_FOUND`，直接記 blocker，不重試 register 或 reset LS database。
+- **停止／安全條件：**不嘗試把背景欄位聚焦；只有精確 `APP_NOT_FOUND` + `delivered:false` 才可走一次 validated exact-path fallback。unknown delivery、已有 fixture process、身分／前景／游標改變或 fallback 結果不明時停止，不再啟動、重註冊或 reset Launch Services database。
 - **證據欄位：**OS/server/fixture 版本、UTF-16 expected/actual range match 布林值、focused ref matched、field changed、cleanup／foreground／pointer state、skip reason。
 
 ### MENU-01：唯讀 `File → Export` 完整 menu path

@@ -32,7 +32,9 @@ import time
 import unittest
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -54,6 +56,9 @@ PROTECTED_BUNDLE_IDS = {
 }
 TREE_STOP_CODES = {"element_limit", "time_limit", "app_not_answering", "read_error"}
 FIND_STOP_CODES = TREE_STOP_CODES | {"match_limit"}
+FIXTURE_BUNDLE_NAME = "AXTextSelectionFixture.app"
+FIXTURE_EXECUTABLE_NAME = "AXTextSelectionFixture"
+FIXTURE_BUNDLE_ID_PREFIX = "tw.com.eaman.MacControl.test.axtextselection."
 ALLOWED_TOOL_CALLS = {
     "mac_status", "mac_list_apps", "mac_launch_app", "mac_find", "mac_ui_tree",
     "mac_ax_select_text",
@@ -201,7 +206,7 @@ def validate_server_path() -> Path:
 
 def build_fixture(folder: Path, bundle_id: str, control_path: Path,
                   response_path: Path) -> tuple[Path, Path]:
-    app = folder / "AXTextSelectionFixture.app"
+    app = folder / FIXTURE_BUNDLE_NAME
     contents = app / "Contents"
     executable_dir = contents / "MacOS"
     executable_dir.mkdir(parents=True)
@@ -232,6 +237,139 @@ def build_fixture(folder: Path, bundle_id: str, control_path: Path,
     with info_path.open("wb") as stream:
         plistlib.dump(info, stream)
     return app, executable
+
+
+def _validated_fixture_app_path(app: Path, bundle_id: str) -> Path:
+    """Accept only the exact UUID app bundle created by this runner under .build."""
+    suffix = bundle_id.removeprefix(FIXTURE_BUNDLE_ID_PREFIX) \
+        if isinstance(bundle_id, str) and bundle_id.startswith(FIXTURE_BUNDLE_ID_PREFIX) else ""
+    if len(suffix) != 32 or any(character not in "0123456789abcdef" for character in suffix):
+        raise AssertionError("Refusing exact-path launch for a non-UUID AX text fixture bundle ID")
+    try:
+        supplied = Path(app).absolute()
+        raw_build_root = BUILD_ROOT.absolute()
+        resolved = supplied.resolve(strict=True)
+        build_root = BUILD_ROOT.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError) as error:
+        raise AssertionError("The exact AX text fixture bundle path could not be verified") from error
+    expected_folder_prefix = f"ax-text-selection-{suffix[:8]}-"
+    if BUILD_ROOT.is_symlink() or supplied.name != FIXTURE_BUNDLE_NAME \
+            or supplied.parent.parent != raw_build_root \
+            or not supplied.parent.name.startswith(expected_folder_prefix) \
+            or supplied.is_symlink() or supplied.parent.is_symlink() \
+            or resolved != build_root / supplied.parent.name / FIXTURE_BUNDLE_NAME:
+        raise AssertionError("Refusing exact-path launch outside this runner's UUID-scoped temporary fixture")
+    try:
+        with (resolved / "Contents" / "Info.plist").open("rb") as stream:
+            info = plistlib.load(stream)
+    except (OSError, plistlib.InvalidFileException, ValueError) as error:
+        raise AssertionError("The exact AX text fixture bundle identity could not be verified") from error
+    if not isinstance(info, dict) or info.get("CFBundleIdentifier") != bundle_id \
+            or info.get("CFBundleExecutable") != FIXTURE_EXECUTABLE_NAME:
+        raise AssertionError("The exact AX text fixture bundle has an unexpected identity")
+    return supplied
+
+
+def _fixture_app_records(mcp: MCPStdio, bundle_id: str) -> list[dict[str, Any]]:
+    result = require_success(mcp, "mac_list_apps", {})
+    apps = result.get("apps")
+    if not isinstance(apps, list):
+        raise AssertionError("mac_list_apps returned no app list while checking the AX text fixture")
+    return find_app({"apps": apps}, bundle_id)
+
+
+def _require_launch_desktop_unchanged(
+    mcp: MCPStdio, *, original_bundle: str, original_name: str,
+    baseline_cursor: tuple[float, float],
+) -> None:
+    status = require_success(mcp, "mac_status", {})
+    if status.get("screen_locked") is not False or status.get("curtain_state") != "off":
+        raise unittest.SkipTest("The desktop lock or Screen Curtain state changed; stopping safely")
+    if status.get("frontmost_bundle_id") != original_bundle \
+            or status.get("frontmost_app") != original_name \
+            or sample_cursor(status) != baseline_cursor:
+        raise unittest.SkipTest("The foreground or pointer changed; stopping without another fixture launch")
+
+
+def launch_fixture_with_app_not_found_fallback(
+    mcp: MCPStdio, *, app: Path, bundle_id: str, original_bundle: str,
+    original_name: str, baseline_cursor: tuple[float, float],
+    on_launch_attempt,
+) -> tuple[dict[str, Any], bool]:
+    """Use mac_launch_app, or open only the exact UUID fixture after confirmed no delivery."""
+    launched, error = mcp.call(
+        "mac_launch_app", {"bundle_id": bundle_id, "background": True}, timeout=60
+    )
+    if error is None:
+        on_launch_attempt()
+        if not isinstance(launched, dict) or launched.get("bundle_id") != bundle_id \
+                or launched.get("active") is not False \
+                or type(launched.get("pid")) is not int or launched["pid"] <= 1:
+            raise AssertionError("mac_launch_app did not confirm one inactive AX text fixture process")
+        return launched, False
+
+    code = error.get("code") if isinstance(error, dict) else None
+    delivered = error.get("delivered") if isinstance(error, dict) else None
+    if code == "OUTCOME_UNKNOWN":
+        on_launch_attempt()
+        raise AssertionError("mac_launch_app outcome is unknown; refusing to start another fixture process")
+    if code != "APP_NOT_FOUND" or delivered is not False:
+        raise AssertionError(
+            f"Exact-path fixture fallback requires confirmed undelivered APP_NOT_FOUND; got {code}, delivered={delivered}"
+        )
+
+    fixture_app = _validated_fixture_app_path(app, bundle_id)
+    _require_launch_desktop_unchanged(
+        mcp, original_bundle=original_bundle, original_name=original_name,
+        baseline_cursor=baseline_cursor,
+    )
+    if _fixture_app_records(mcp, bundle_id):
+        raise AssertionError("An AX text fixture process appeared after APP_NOT_FOUND; refusing a second launch")
+
+    on_launch_attempt()
+    try:
+        launch = subprocess.run(
+            ["/usr/bin/open", "-g", "-n", str(fixture_app)],
+            cwd=fixture_app.parent,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=15,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise AssertionError("Exact-path AX text fixture launch timed out; refusing another launch") from error
+    if launch.returncode != 0:
+        raise AssertionError(f"Exact-path AX text fixture launch failed with exit status {launch.returncode}")
+
+    deadline = time.monotonic() + 15
+    while True:
+        records = _fixture_app_records(mcp, bundle_id)
+        if len(records) > 1:
+            raise AssertionError("More than one process matched the UUID AX text fixture after fallback launch")
+        if records:
+            record = records[0]
+            process_id = record.get("pid")
+            if type(process_id) is not int or process_id <= 1 or record.get("active") is not False:
+                raise AssertionError("Exact-path fallback did not confirm one valid, inactive AX text fixture PID")
+            _require_launch_desktop_unchanged(
+                mcp, original_bundle=original_bundle, original_name=original_name,
+                baseline_cursor=baseline_cursor,
+            )
+            return {
+                "bundle_id": bundle_id,
+                "pid": process_id,
+                "active": False,
+                "hidden": record.get("hidden"),
+            }, True
+        _require_launch_desktop_unchanged(
+            mcp, original_bundle=original_bundle, original_name=original_name,
+            baseline_cursor=baseline_cursor,
+        )
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.1)
+    raise AssertionError("Exact-path fallback did not expose one matching AX text fixture PID within 15 seconds")
 
 
 def write_command(path: Path, command: str) -> str:
@@ -540,6 +678,189 @@ class AXTextSelectionPureTests(unittest.TestCase):
                          (second_start + target_length, 0))
 
 
+class FakeFixtureLaunchMCP:
+    def __init__(self, *, launch_result=None, launch_error=None, app_lists=(), statuses=()):
+        self.launch_result = launch_result
+        self.launch_error = launch_error
+        self.app_lists = list(app_lists)
+        self.statuses = list(statuses)
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    def call(self, name: str, arguments: dict[str, Any], timeout: float = 30):
+        self.calls.append((name, arguments))
+        if name == "mac_launch_app":
+            return self.launch_result, self.launch_error
+        if name == "mac_status":
+            if not self.statuses:
+                raise AssertionError("unexpected mac_status request")
+            status = self.statuses.pop(0) if len(self.statuses) > 1 else self.statuses[0]
+            return status, None
+        if name == "mac_list_apps":
+            if not self.app_lists:
+                raise AssertionError("unexpected mac_list_apps request")
+            return {"apps": self.app_lists.pop(0)}, None
+        raise AssertionError(f"unexpected MCP tool call: {name}")
+
+
+class AXFixtureLaunchFallbackTests(unittest.TestCase):
+    bundle_id = f"{FIXTURE_BUNDLE_ID_PREFIX}{'a' * 32}"
+    original_bundle = "com.example.foreground"
+    original_name = "Known Foreground"
+    cursor = (31.5, 72.0)
+    status = {
+        "screen_locked": False,
+        "curtain_state": "off",
+        "frontmost_bundle_id": original_bundle,
+        "frontmost_app": original_name,
+        "cursor_display": {"x": cursor[0], "y": cursor[1]},
+    }
+
+    def make_fixture_app(self, build_root: Path, *, bundle_id: str | None = None) -> Path:
+        suffix = (bundle_id or self.bundle_id).removeprefix(FIXTURE_BUNDLE_ID_PREFIX)
+        folder = build_root / f"ax-text-selection-{suffix[:8]}-fixture"
+        app = folder / FIXTURE_BUNDLE_NAME
+        executable_dir = app / "Contents" / "MacOS"
+        executable_dir.mkdir(parents=True)
+        (executable_dir / FIXTURE_EXECUTABLE_NAME).write_text("fixture", encoding="utf-8")
+        with (app / "Contents" / "Info.plist").open("wb") as stream:
+            plistlib.dump({
+                "CFBundleIdentifier": bundle_id or self.bundle_id,
+                "CFBundleExecutable": FIXTURE_EXECUTABLE_NAME,
+                "CFBundlePackageType": "APPL",
+            }, stream)
+        return app
+
+    def launch(self, mcp, app, attempts):
+        return launch_fixture_with_app_not_found_fallback(
+            mcp, app=app, bundle_id=self.bundle_id,
+            original_bundle=self.original_bundle, original_name=self.original_name,
+            baseline_cursor=self.cursor,
+            on_launch_attempt=lambda: attempts.append(True),
+        )
+
+    def test_successful_mac_launch_app_path_is_preserved(self) -> None:
+        launched = {"bundle_id": self.bundle_id, "pid": 420, "active": False}
+        mcp = FakeFixtureLaunchMCP(launch_result=launched)
+        attempts: list[bool] = []
+
+        with patch.object(subprocess, "run", side_effect=AssertionError("fallback must not run")):
+            result, used_fallback = self.launch(mcp, Path("unused"), attempts)
+
+        self.assertEqual(result, launched)
+        self.assertFalse(used_fallback)
+        self.assertEqual(attempts, [True])
+        self.assertEqual([name for name, _ in mcp.calls], ["mac_launch_app"])
+
+    def test_confirmed_app_not_found_opens_only_the_validated_bundle_in_background(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ax-text-launch-contract-") as temporary:
+            build_root = Path(temporary)
+            app = self.make_fixture_app(build_root)
+            record = {"bundle_id": self.bundle_id, "pid": 421, "active": False, "hidden": False}
+            mcp = FakeFixtureLaunchMCP(
+                launch_error={"code": "APP_NOT_FOUND", "delivered": False},
+                app_lists=[[], [record]], statuses=[self.status, self.status],
+            )
+            attempts: list[bool] = []
+
+            def run_open(*args, **kwargs):
+                self.assertEqual(attempts, [True])
+                return SimpleNamespace(returncode=0)
+
+            with patch.dict(globals(), {"BUILD_ROOT": build_root}), patch.object(
+                subprocess, "run", side_effect=run_open
+            ) as open_app:
+                result, used_fallback = self.launch(mcp, app, attempts)
+
+        self.assertEqual(result, {"bundle_id": self.bundle_id, "pid": 421,
+                                  "active": False, "hidden": False})
+        self.assertTrue(used_fallback)
+        self.assertEqual(attempts, [True])
+        open_app.assert_called_once()
+        self.assertEqual(open_app.call_args.args[0], ["/usr/bin/open", "-g", "-n", str(app)])
+        self.assertEqual(open_app.call_args.kwargs["cwd"], app.parent)
+        self.assertEqual(open_app.call_args.kwargs["timeout"], 15)
+        self.assertEqual([name for name, _ in mcp.calls], [
+            "mac_launch_app", "mac_status", "mac_list_apps", "mac_list_apps", "mac_status",
+        ])
+
+    def test_unknown_or_different_launch_failures_never_use_exact_path_fallback(self) -> None:
+        errors = (
+            ({"code": "APP_NOT_FOUND", "delivered": None}, "APP_NOT_FOUND"),
+            ({"code": "PERMISSION_DENIED", "delivered": False}, "PERMISSION_DENIED"),
+        )
+        for error, expected in errors:
+            with self.subTest(error=error):
+                mcp = FakeFixtureLaunchMCP(launch_error=error)
+                attempts: list[bool] = []
+                with patch.object(subprocess, "run", side_effect=AssertionError("fallback must not run")):
+                    with self.assertRaisesRegex(AssertionError, expected):
+                        self.launch(mcp, Path("unused"), attempts)
+                self.assertEqual(attempts, [])
+                self.assertEqual([name for name, _ in mcp.calls], ["mac_launch_app"])
+
+    def test_unknown_launch_outcome_marks_process_for_cleanup_without_retry(self) -> None:
+        mcp = FakeFixtureLaunchMCP(launch_error={"code": "OUTCOME_UNKNOWN", "delivered": None})
+        attempts: list[bool] = []
+        with patch.object(subprocess, "run", side_effect=AssertionError("unknown outcome must not retry")):
+            with self.assertRaisesRegex(AssertionError, "outcome is unknown"):
+                self.launch(mcp, Path("unused"), attempts)
+        self.assertEqual(attempts, [True])
+        self.assertEqual([name for name, _ in mcp.calls], ["mac_launch_app"])
+
+    def test_existing_process_or_changed_foreground_refuses_fallback_before_open(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ax-text-launch-contract-") as temporary:
+            build_root = Path(temporary)
+            app = self.make_fixture_app(build_root)
+            existing = {"bundle_id": self.bundle_id, "pid": 430, "active": False}
+            cases = (
+                ([self.status], [[existing]], "appeared after APP_NOT_FOUND"),
+                ([{**self.status, "frontmost_bundle_id": "com.example.changed"}], [], "foreground or pointer changed"),
+                ([{**self.status, "cursor_display": {"x": 33.0, "y": 72.0}}], [], "foreground or pointer changed"),
+            )
+            for statuses, app_lists, expected in cases:
+                with self.subTest(expected=expected):
+                    mcp = FakeFixtureLaunchMCP(
+                        launch_error={"code": "APP_NOT_FOUND", "delivered": False},
+                        app_lists=app_lists, statuses=statuses,
+                    )
+                    attempts: list[bool] = []
+                    with patch.dict(globals(), {"BUILD_ROOT": build_root}), patch.object(
+                        subprocess, "run", side_effect=AssertionError("unsafe fallback must not open")
+                    ):
+                        with self.assertRaisesRegex((AssertionError, unittest.SkipTest), expected):
+                            self.launch(mcp, app, attempts)
+                    self.assertEqual(attempts, [])
+
+    def test_fallback_requires_exact_uuid_bundle_and_inactive_process(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ax-text-launch-contract-") as temporary:
+            build_root = Path(temporary) / "build"
+            build_root.mkdir()
+            outside_app = self.make_fixture_app(Path(temporary) / "outside")
+            mcp = FakeFixtureLaunchMCP(
+                launch_error={"code": "APP_NOT_FOUND", "delivered": False},
+                statuses=[self.status],
+            )
+            attempts: list[bool] = []
+            with patch.dict(globals(), {"BUILD_ROOT": build_root}), patch.object(
+                subprocess, "run", side_effect=AssertionError("unsafe bundle must not open")
+            ):
+                with self.assertRaisesRegex(AssertionError, "outside this runner"):
+                    self.launch(mcp, outside_app, attempts)
+            self.assertEqual(attempts, [])
+
+            app = self.make_fixture_app(build_root)
+            active_record = {"bundle_id": self.bundle_id, "pid": 431, "active": True}
+            active_mcp = FakeFixtureLaunchMCP(
+                launch_error={"code": "APP_NOT_FOUND", "delivered": False},
+                app_lists=[[], [active_record]], statuses=[self.status],
+            )
+            with patch.dict(globals(), {"BUILD_ROOT": build_root}), patch.object(
+                subprocess, "run", return_value=SimpleNamespace(returncode=0)
+            ):
+                with self.assertRaisesRegex(AssertionError, "inactive AX text fixture PID"):
+                    self.launch(active_mcp, app, attempts)
+
+
 class AXFocusedEditorClassificationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.field = {"role": "AXTextArea", "value": FIXTURE_VALUE, "ref": "a1b2c3.1"}
@@ -779,7 +1100,7 @@ class AXTextSelectionLiveAcceptance(unittest.TestCase):
         server = validate_server_path()
 
         suffix = uuid.uuid4().hex
-        bundle_id = f"tw.com.eaman.MacControl.test.axtextselection.{suffix}"
+        bundle_id = f"{FIXTURE_BUNDLE_ID_PREFIX}{suffix}"
         folder = Path(tempfile.mkdtemp(prefix=f"ax-text-selection-{suffix[:8]}-", dir=BUILD_ROOT))
         control_path = folder / "fixture-command.json"
         response_path = folder / "fixture-response.json"
@@ -846,14 +1167,20 @@ class AXTextSelectionLiveAcceptance(unittest.TestCase):
             subprocess.run([str(LSREGISTER), "-f", str(app)], check=True,
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-            launch_may_have_started = True
-            launched, launch_error = mcp.call("mac_launch_app", {"bundle_id": bundle_id, "background": True})
-            if launch_error is not None:
-                launch_may_have_started = launch_error.get("code") == "OUTCOME_UNKNOWN"
-                raise AssertionError(f"Background fixture launch failed: {launch_error.get('code')}")
-            if launched.get("bundle_id") != bundle_id or launched.get("active") is not False \
-                    or type(launched.get("pid")) is not int or launched["pid"] <= 0:
-                self.fail("Launch Services did not confirm one inactive fixture process")
+            def mark_launch_may_have_started() -> None:
+                nonlocal launch_may_have_started
+                launch_may_have_started = True
+
+            launched, used_fallback = launch_fixture_with_app_not_found_fallback(
+                mcp, app=app, bundle_id=bundle_id, original_bundle=original_bundle,
+                original_name=original_name, baseline_cursor=original_cursor,
+                on_launch_attempt=mark_launch_may_have_started,
+            )
+            if used_fallback:
+                print(
+                    "INFO: exact-path /usr/bin/open fallback was used; this run does not validate "
+                    "mac_launch_app cold launch or reuse.", flush=True,
+                )
             fixture_pid = launched["pid"]
 
             require_original_foreground(mcp, bundle_id=original_bundle, name=original_name,
