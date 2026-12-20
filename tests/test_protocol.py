@@ -2198,6 +2198,29 @@ class BackgroundMouseFallbackSourceContractTests(unittest.TestCase):
                       stale_ref_fallback)
         self.assertIn("throw AXMouseUnavailable()", stale_ref_fallback)
 
+    def test_ax_press_fallback_allowlist_requires_proven_unsupported_error(self):
+        route = self.ax_failure_route
+        allowlist_match = re.search(
+            r"let provenNotSentAXErrors:\s*Set<Int>\s*=\s*\[(.*?)\]",
+            route,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(allowlist_match)
+        self.assertEqual(
+            re.sub(r"\s+", "", allowlist_match.group(1)),
+            "Int(AXError.actionUnsupported.rawValue),"
+            "Int(AXError.notImplemented.rawValue),"
+            "Int(AXError.illegalArgument.rawValue)",
+        )
+
+        unsupported_start = route.index("if let failure, failure.kind == .unsupported")
+        unsupported_end = route.index("\n            }", unsupported_start)
+        unsupported_fallback = route[unsupported_start:unsupported_end]
+        self.assertIn("failure.delivered != true", unsupported_fallback)
+        self.assertIn('failure.details["ax_error"] as? Int', unsupported_fallback)
+        self.assertIn("provenNotSentAXErrors.contains(axError)", unsupported_fallback)
+        self.assertIn("throw AXMouseUnavailable()", unsupported_fallback)
+
     def test_pre_ax_stale_window_ref_requires_exact_identity_before_visual_route(self):
         preflight = self.background_input_window
         self.assertIn("allowStaleAXWindowRefForVisualFallback", preflight)
