@@ -155,11 +155,13 @@ enum AppAccessPolicyAXObservationRoute: Equatable {
     case windowList(appScoped: Bool)
     case menuResolve(openSubmenus: Bool, pressTarget: Bool)
     case prepareWebAccessibility
+    case windowAction(action: String, background: Bool, hasRef: Bool)
 
     var requiresRefOwner: Bool {
         switch self {
         case .uiTree(let hasRootRef), .find(let hasRootRef), .wait(let hasRootRef): hasRootRef
         case .dialogInspect: true
+        case .windowAction(_, _, let hasRef): hasRef
         case .menuBarExtras, .dockApplicationItem, .windowList, .menuResolve, .prepareWebAccessibility: false
         }
     }
@@ -174,6 +176,10 @@ enum AppAccessPolicyAXObservationRoute: Equatable {
             return openSubmenus || pressTarget ? [.observation, .foregroundInput] : [.observation]
         case .prepareWebAccessibility:
             return [.observation, .backgroundInput]
+        case .windowAction(let action, let background, _):
+            return AppAccessPolicyEnforcement.requiredNativeInputOperations(
+                tool: "mac_window", background: background,
+                consumesScreenshotBaseline: false, action: action)
         }
     }
 }
@@ -435,19 +441,23 @@ enum AppAccessPolicyEnforcement {
                                    action: String? = nil,
                                    hasRef: Bool = false,
                                    appScoped: Bool = false,
+                                   background: Bool = false,
                                    openSubmenus: Bool = false,
                                    pressTarget: Bool = false) -> AppAccessPolicyAXObservationRoute? {
         switch tool {
-        case "mac_ui_tree": .uiTree(hasRootRef: hasRef)
-        case "mac_find": .find(hasRootRef: hasRef)
-        case "mac_wait": .wait(hasRootRef: hasRef)
-        case "mac_dialog_inspect": .dialogInspect
-        case "mac_menu_bar_extras": .menuBarExtras
-        case "mac_dock_app_item": .dockApplicationItem
-        case "mac_window": action == "list" ? .windowList(appScoped: appScoped) : nil
-        case "mac_menu_resolve": .menuResolve(openSubmenus: openSubmenus, pressTarget: pressTarget)
-        case "mac_prepare_web_accessibility": .prepareWebAccessibility
-        default: nil
+        case "mac_ui_tree": return .uiTree(hasRootRef: hasRef)
+        case "mac_find": return .find(hasRootRef: hasRef)
+        case "mac_wait": return .wait(hasRootRef: hasRef)
+        case "mac_dialog_inspect": return .dialogInspect
+        case "mac_menu_bar_extras": return .menuBarExtras
+        case "mac_dock_app_item": return .dockApplicationItem
+        case "mac_window":
+            guard let action else { return nil }
+            if action == "list" { return .windowList(appScoped: appScoped) }
+            return .windowAction(action: action, background: background, hasRef: hasRef)
+        case "mac_menu_resolve": return .menuResolve(openSubmenus: openSubmenus, pressTarget: pressTarget)
+        case "mac_prepare_web_accessibility": return .prepareWebAccessibility
+        default: return nil
         }
     }
 
@@ -571,6 +581,11 @@ enum AppAccessPolicyEnforcement {
         case "mac_ax_action":
             guard !consumesScreenshotBaseline, let action else { return nil }
             if ["focus", "raise"].contains(action) { return [.foregroundInput] }
+            return [background ? .backgroundInput : .foregroundInput]
+        case "mac_window":
+            guard !consumesScreenshotBaseline, let action else { return nil }
+            if action == "focus" { return [.foregroundInput] }
+            guard ["move", "resize", "minimize", "restore"].contains(action) else { return nil }
             return [background ? .backgroundInput : .foregroundInput]
         case "mac_ax_select_text":
             // The route is based on whether the ref-owning process is frontmost. The tool never activates it.

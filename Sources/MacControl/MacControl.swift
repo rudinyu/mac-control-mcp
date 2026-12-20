@@ -5919,6 +5919,108 @@ private final class MacControlServer: MCPServer {
         }
     }
 
+    /// Resolves a mac_window mutation target before any Accessibility element read, then applies
+    /// the exact action and foreground/background grant for that verified process.
+    private func requireWindowActionPolicyTarget(_ args: [String: Any], action: String,
+                                                 state: AppAccessPolicyStoreState)
+        throws -> (target: ManagedAXPolicyTarget?, background: Bool) {
+        if case .legacy = state { return (nil, false) }
+
+        func deny() -> ToolFailure {
+            ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+        }
+
+        guard case .managed = state else { throw deny() }
+        let target: ManagedAXPolicyTarget
+        do {
+            if args["window"] != nil {
+                guard let resolved = try managedAXPolicyTarget(args, state: state, referenceKey: "window") else {
+                    throw deny()
+                }
+                target = resolved
+            } else {
+                guard let application = try targetApp(args),
+                      let resolved = appAccessPolicyIdentity(application),
+                      let bundleIdentifier = resolved.identity.bundleIdentifier else { throw deny() }
+                target = ManagedAXPolicyTarget(application: resolved.application,
+                                               bundleIdentifier: bundleIdentifier,
+                                               identity: resolved.identity, refOwnerIdentity: nil)
+            }
+        } catch {
+            throw deny()
+        }
+
+        let background = action == "focus" ? false : try windowActionIsBackground(target)
+        guard let route = AppAccessPolicyEnforcement.axObservationRoute(
+            tool: "mac_window", action: action, hasRef: args["window"] != nil,
+            background: background),
+              AppAccessPolicyEnforcement.allowsAXObservationRequest(
+                state: state, route: route, target: .identified(target.identity),
+                refOwner: target.refOwnerIdentity) else { throw deny() }
+        return (target, background)
+    }
+
+    /// Uses the verified workspace frontmost process, without querying Accessibility before the
+    /// per-app grant. Unknown frontmost identity fails closed for non-focus window actions.
+    private func windowActionIsBackground(_ target: ManagedAXPolicyTarget) throws -> Bool {
+        func deny() -> ToolFailure {
+            ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+        }
+        guard let frontmost = frontmostFromWorkspace(),
+              let currentFrontmost = appAccessPolicyIdentity(frontmost) else { throw deny() }
+        return !AppAccessPolicyEnforcement.matchesAXProcessIdentity(target.identity,
+                                                                    currentFrontmost.identity)
+    }
+
+    /// Rechecks the entry-selected grant class and exact process identity immediately before each
+    /// window mutation or activation. A self-induced foreground change cannot change the route.
+    /// A request that entered in legacy mode remains legacy-only unless it had a verified target
+    /// snapshot that can satisfy a newly managed policy.
+    private func requireCurrentWindowActionPolicy(_ args: [String: Any],
+                                                  entryState: AppAccessPolicyStoreState,
+                                                  entryTarget: ManagedAXPolicyTarget?,
+                                                  action: String,
+                                                  background: Bool,
+                                                  mutationAlreadyDispatched: Bool = false) throws {
+        let currentState = AppAccessPolicyStore.load()
+        let hasRef = args["window"] != nil
+
+        func deny() -> ToolFailure {
+            ToolFailure("The requested operation is blocked by the local app access policy.",
+                        .permissionDenied, delivered: mutationAlreadyDispatched ? true : nil)
+        }
+
+        guard let target = entryTarget else {
+            guard let route = AppAccessPolicyEnforcement.axObservationRoute(
+                tool: "mac_window", action: action, hasRef: hasRef),
+                  AppAccessPolicyEnforcement.allowsAXObservationRequestAfterEntry(
+                    entryState: entryState, currentState: currentState, route: route,
+                    target: .unavailable) else { throw deny() }
+            return
+        }
+
+        guard case .managed = currentState else { throw deny() }
+        let refreshedTarget: ManagedAXPolicyTarget
+        if target.refOwnerIdentity != nil {
+            guard let currentTarget = try managedAXPolicyTarget(
+                args, state: currentState, referenceKey: "window") else { throw deny() }
+            refreshedTarget = currentTarget
+        } else {
+            guard let current = appAccessPolicyIdentity(target.application),
+                  let bundleIdentifier = current.identity.bundleIdentifier else { throw deny() }
+            refreshedTarget = ManagedAXPolicyTarget(application: current.application,
+                                                    bundleIdentifier: bundleIdentifier,
+                                                    identity: current.identity, refOwnerIdentity: nil)
+        }
+        guard refreshedTarget.identity == target.identity else { throw deny() }
+        guard let route = AppAccessPolicyEnforcement.axObservationRoute(
+            tool: "mac_window", action: action, hasRef: hasRef, background: background),
+              AppAccessPolicyEnforcement.allowsAXObservationRequestAfterEntry(
+                entryState: entryState, currentState: currentState, route: route,
+                target: .identified(refreshedTarget.identity),
+                refOwner: refreshedTarget.refOwnerIdentity) else { throw deny() }
+    }
+
     /// Prepares a no-ref managed route's snapshot without AX reads, then verifies it still names
     /// the exact process that received the grant before the route starts reading elements.
     private func requireManagedAXPolicyOwnerSnapshot(_ target: ManagedAXPolicyTarget?,
@@ -8097,6 +8199,18 @@ private final class MacControlServer: MCPServer {
         return !cancellation.isCancelled && focusedApp()?.processIdentifier == app.processIdentifier
     }
 
+    private func waitUntilFocused(_ app: NSRunningApplication,
+                                  beforeEachObservation: () throws -> Void) throws -> Bool {
+        let deadline = Date().addingTimeInterval(activationTimeout)
+        while Date() < deadline, !cancellation.isCancelled {
+            try beforeEachObservation()
+            if focusedApp()?.processIdentifier == app.processIdentifier { return true }
+            RunLoop.current.run(until: Date().addingTimeInterval(focusPollInterval))
+        }
+        try beforeEachObservation()
+        return !cancellation.isCancelled && focusedApp()?.processIdentifier == app.processIdentifier
+    }
+
     private func focusFailure(_ target: NSRunningApplication, _ current: NSRunningApplication?) -> ToolFailure {
         let name = target.localizedName ?? "the app"
         guard let current else {
@@ -8105,20 +8219,32 @@ private final class MacControlServer: MCPServer {
         return ToolFailure("\(current.localizedName ?? "Another app") has focus instead of \(name); no input was sent.", .focusLost)
     }
 
-    private func bringToFront(_ app: NSRunningApplication) throws {
+    private func bringToFront(_ app: NSRunningApplication,
+                             beforeEachMutation: () throws -> Void = {},
+                             willDispatchMutation: () -> Void = {}) throws {
+        try beforeEachMutation()
         if focusedApp()?.processIdentifier == app.processIdentifier { return }
         // activate() can return false yet still take effect, so waitUntilFocused is the real check.
-        if app.isHidden { _ = app.unhide() }
+        if app.isHidden {
+            try beforeEachMutation()
+            willDispatchMutation()
+            _ = app.unhide()
+        }
+        try beforeEachMutation()
+        willDispatchMutation()
         _ = app.activate()
-        if waitUntilFocused(app) { return }
+        if try waitUntilFocused(app, beforeEachObservation: beforeEachMutation) { return }
         // With Stage Manager, or when the app has no open window, activate() may leave it behind. Opening
         // it again through Launch Services sends the reopen event that clicking its Dock icon does.
         if let url = app.bundleURL {
+            try beforeEachMutation()
+            willDispatchMutation()
             let configuration = NSWorkspace.OpenConfiguration()
             configuration.activates = true
             NSWorkspace.shared.openApplication(at: url, configuration: configuration) { _, _ in }
-            if waitUntilFocused(app) { return }
+            if try waitUntilFocused(app, beforeEachObservation: beforeEachMutation) { return }
         }
+        try beforeEachMutation()
         throw focusFailure(app, focusedApp())
     }
 
@@ -14573,17 +14699,30 @@ private final class MacControlServer: MCPServer {
         guard args["window"] != nil || args["app"] != nil else {
             throw ToolFailure("Give window, a ref from mac_window list, or app to use its focused window.")
         }
+        let appAccessPolicyEntryState = AppAccessPolicyStore.load()
+        let policyContext = try requireWindowActionPolicyTarget(
+            args, action: action, state: appAccessPolicyEntryState)
+        let policyTarget = policyContext.target
+        let policyBackground = policyContext.background
         let element: AXUIElement
         let pid: pid_t
         let refName: String
         if args["window"] != nil {
-            let ref = try resolveRef(args, key: "window", outcome: "nothing was sent")
+            try requireCurrentWindowActionPolicy(args, entryState: appAccessPolicyEntryState,
+                                                 entryTarget: policyTarget, action: action,
+                                                 background: policyBackground)
+            let ref = try resolveRef(args, key: "window", outcome: "nothing was sent",
+                                     exactTarget: policyTarget?.application,
+                                     verifyOwnerPID: policyTarget != nil)
             guard ref.role == kAXWindowRole else {
                 throw ToolFailure("Ref \(args["window"] as? String ?? "") has role \(ref.role), not AXWindow. Use a ref from mac_window list.")
             }
             (element, pid, refName) = (ref.element, ref.pid, args["window"] as? String ?? "")
         } else {
-            let app = try targetApp(args)!
+            let app = try policyTarget?.application ?? targetApp(args)!
+            try requireCurrentWindowActionPolicy(args, entryState: appAccessPolicyEntryState,
+                                                 entryTarget: policyTarget, action: action,
+                                                 background: policyBackground)
             try requireAccessibility()
             let appElement = AXUIElementCreateApplication(app.processIdentifier)
             let discovery = discoverWindows(appElement)
@@ -14601,23 +14740,63 @@ private final class MacControlServer: MCPServer {
         guard let app = NSRunningApplication(processIdentifier: pid) else {
             throw ToolFailure("The app has quit; nothing was sent.", .staleRef)
         }
+        try requireCurrentWindowActionPolicy(args, entryState: appAccessPolicyEntryState,
+                                             entryTarget: policyTarget, action: action,
+                                             background: policyBackground)
         let name = app.localizedName ?? "The app"
         let label = refName.isEmpty ? "the focused window" : "window \(refName)"
         let appElement = AXUIElementCreateApplication(pid)
+        var mutationWasDispatched = false
         func set(_ attribute: String, _ value: CFTypeRef) throws {
+            try requireCurrentWindowActionPolicy(args, entryState: appAccessPolicyEntryState,
+                                                 entryTarget: policyTarget, action: action,
+                                                 background: policyBackground,
+                                                 mutationAlreadyDispatched: mutationWasDispatched)
             guard isSettable(element, attribute as CFString) else {
                 throw ToolFailure("\(name) does not let \(label) be changed this way (\(attribute) is fixed); nothing was sent.", .unsupported)
             }
+            try requireCurrentWindowActionPolicy(args, entryState: appAccessPolicyEntryState,
+                                                 entryTarget: policyTarget, action: action,
+                                                 background: policyBackground,
+                                                 mutationAlreadyDispatched: mutationWasDispatched)
+            mutationWasDispatched = true
             let error = AXUIElementSetAttributeValue(element, attribute as CFString, value)
             guard error == .success else { throw axFailure(error, action, refName: refName, appName: name) }
         }
         switch action {
         case "focus":
             if boolState(element, kAXMinimizedAttribute) == true { try set(kAXMinimizedAttribute, kCFBooleanFalse) }
+            try requireCurrentWindowActionPolicy(args, entryState: appAccessPolicyEntryState,
+                                                 entryTarget: policyTarget, action: action,
+                                                 background: policyBackground,
+                                                 mutationAlreadyDispatched: mutationWasDispatched)
+            mutationWasDispatched = true
             let raised = AXUIElementPerformAction(element, kAXRaiseAction as CFString)
             guard raised == .success else { throw axFailure(raised, "focus", refName: refName, appName: name, actionMayHaveRun: true) }
-            try bringToFront(app)
-            guard settles({ elementAttribute(appElement, kAXFocusedWindowAttribute as CFString).map { CFEqual($0, element) } ?? false }) else {
+            try bringToFront(app, beforeEachMutation: {
+                try requireCurrentWindowActionPolicy(args, entryState: appAccessPolicyEntryState,
+                                                     entryTarget: policyTarget, action: action,
+                                                     background: policyBackground,
+                                                     mutationAlreadyDispatched: mutationWasDispatched)
+            }, willDispatchMutation: { mutationWasDispatched = true })
+            var observationPolicyFailure: ToolFailure?
+            let focused = settles({
+                do {
+                    try requireCurrentWindowActionPolicy(args, entryState: appAccessPolicyEntryState,
+                                                         entryTarget: policyTarget, action: action,
+                                                         background: policyBackground,
+                                                         mutationAlreadyDispatched: mutationWasDispatched)
+                    return elementAttribute(appElement, kAXFocusedWindowAttribute as CFString)
+                        .map { CFEqual($0, element) } ?? false
+                } catch let failure as ToolFailure {
+                    observationPolicyFailure = failure
+                    return false
+                } catch {
+                    return false
+                }
+            })
+            if let observationPolicyFailure { throw observationPolicyFailure }
+            guard focused else {
                 throw ToolFailure("\(name) came to the front, but \(label) did not become its focused window. Call mac_window list to check.", .outcomeUnknown, delivered: true)
             }
         case "move", "resize":
@@ -14629,6 +14808,10 @@ private final class MacControlServer: MCPServer {
         case "minimize", "restore":
             let wanted = action == "minimize"
             if boolState(element, kAXMinimizedAttribute) == wanted {
+                try requireCurrentWindowActionPolicy(args, entryState: appAccessPolicyEntryState,
+                                                     entryTarget: policyTarget, action: action,
+                                                     background: policyBackground,
+                                                     mutationAlreadyDispatched: mutationWasDispatched)
                 var result = describeWindow(element, app: app, appElement: appElement)
                 result["action"] = action
                 result["delivered"] = false
@@ -14637,19 +14820,58 @@ private final class MacControlServer: MCPServer {
             }
             try set(kAXMinimizedAttribute, wanted ? kCFBooleanTrue : kCFBooleanFalse)
             // The Dock animation takes a moment.
-            guard settles({ boolState(element, kAXMinimizedAttribute) == wanted }) || settles({ boolState(element, kAXMinimizedAttribute) == wanted }) else {
+            var observationPolicyFailure: ToolFailure?
+            let settled = settles({
+                do {
+                    try requireCurrentWindowActionPolicy(args, entryState: appAccessPolicyEntryState,
+                                                         entryTarget: policyTarget, action: action,
+                                                         background: policyBackground,
+                                                         mutationAlreadyDispatched: mutationWasDispatched)
+                    return boolState(element, kAXMinimizedAttribute) == wanted
+                } catch let failure as ToolFailure {
+                    observationPolicyFailure = failure
+                    return false
+                } catch {
+                    return false
+                }
+            }) || settles({
+                do {
+                    try requireCurrentWindowActionPolicy(args, entryState: appAccessPolicyEntryState,
+                                                         entryTarget: policyTarget, action: action,
+                                                         background: policyBackground,
+                                                         mutationAlreadyDispatched: mutationWasDispatched)
+                    return boolState(element, kAXMinimizedAttribute) == wanted
+                } catch let failure as ToolFailure {
+                    observationPolicyFailure = failure
+                    return false
+                } catch {
+                    return false
+                }
+            })
+            if let observationPolicyFailure { throw observationPolicyFailure }
+            guard settled else {
                 throw ToolFailure("\(name) accepted \(action) for \(label), but it has not changed yet. Call mac_window list to check.", .outcomeUnknown, delivered: true)
             }
         default: break
         }
+        try requireCurrentWindowActionPolicy(args, entryState: appAccessPolicyEntryState,
+                                             entryTarget: policyTarget, action: action,
+                                             background: policyBackground,
+                                             mutationAlreadyDispatched: mutationWasDispatched)
         var result = describeWindow(element, app: app, appElement: appElement)
         result["action"] = action
         result["delivered"] = true
-        if action == "move" || action == "resize", let actual = frame(of: element) {
-            let asked = action == "move"
-                ? (abs(actual.origin.x - numbers["x"]!) <= 1 && abs(actual.origin.y - numbers["y"]!) <= 1)
-                : (abs(actual.width - numbers["width"]!) <= 1 && abs(actual.height - numbers["height"]!) <= 1)
-            result["as_requested"] = asked
+        if action == "move" || action == "resize" {
+            try requireCurrentWindowActionPolicy(args, entryState: appAccessPolicyEntryState,
+                                                 entryTarget: policyTarget, action: action,
+                                                 background: policyBackground,
+                                                 mutationAlreadyDispatched: mutationWasDispatched)
+            if let actual = frame(of: element) {
+                let asked = action == "move"
+                    ? (abs(actual.origin.x - numbers["x"]!) <= 1 && abs(actual.origin.y - numbers["y"]!) <= 1)
+                    : (abs(actual.width - numbers["width"]!) <= 1 && abs(actual.height - numbers["height"]!) <= 1)
+                result["as_requested"] = asked
+            }
         }
         return result
     }
