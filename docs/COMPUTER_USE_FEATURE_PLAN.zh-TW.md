@@ -669,3 +669,5 @@
 **本次 AUTH-01 跨工具授權撤銷合約（0.128.6／build 238；2026-12-21）：**新增一般本機 runner case：合成 `mac_ui_tree` 先以目標 App 的 observation grant dispatch 一次，隨後透過正式 `AppAccessPolicyStore` 撤銷該 grant；不同的 `mac_menu_resolve` 路徑從同一私有暫存 store 重新載入後，在 fake dispatch 前拒絕，且另一個合成 App 的 grant 仍可通過。此測試驗證正式 route mapping、持久 store 與 policy enforcement 的跨工具 component contract，沒有呼叫 MCP handler、AX API、GUI 或第三方 App；live cross-tool GUI acceptance 仍未執行。
 
 **2026-12-21 MENU-01 閒置確認後前置檢查：**使用者確認 Mac 閒置並授權執行 synthetic MenuPath fixture；緊接著的唯讀 `mac_status` 卻回報 `screen_locked=true`、前景 `loginwindow`。依 GUI preflight 規則沒有啟動 runner／fixture、讀取 AX 或操作選單，未改權限或桌面設定。此結果記為桌面狀態不一致的 environment known issue；MENU-01 production AX/MCP acceptance 維持 **NOT RUN**。
+
+**本次 `mac_key.field` 提示前參數檢查（0.128.7／build 239；2026-12-21）：**`mac_key` 帶有 `field` 但未設 `background:true` 時，現在會在顯示操作提示前拒絕；`callTool()` 仍使用同一驗證。聚焦本機 source-contract test：PASS，確認提示前順序與直接分派驗證接線。這只驗證本機原始碼合約，不代表 live GUI acceptance；live GUI acceptance **NOT RUN**。

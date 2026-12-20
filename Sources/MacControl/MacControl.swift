@@ -2060,6 +2060,12 @@ private final class MacControlServer: MCPServer {
                 throw ToolFailure("\(name) does not take \(unknown.sorted().joined(separator: ", ")). It accepts: \(accepted.isEmpty ? "no parameters" : accepted).")
             }
         }
+        if name == "mac_key", args["field"] != nil {
+            let background = try backgroundFlag(args)
+            guard background else {
+                throw ToolFailure("field is only used with background: true; no key was sent.")
+            }
+        }
         if name == "mac_dialog_inspect" {
             guard let app = args["app"] as? String,
                   !app.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
