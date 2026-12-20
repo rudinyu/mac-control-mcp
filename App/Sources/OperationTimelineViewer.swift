@@ -49,7 +49,7 @@ enum OperationTimelineViewerImportError: Error {
 
 enum OperationTimelineViewerParser {
     private static let schema = "maccontrol.operation-timeline"
-    private static let maxJSONBytes = 6 * 1_024 * 1_024
+    private static let maxJSONBytes = OperationTimelineViewerFileReader.maxBytes
     private static let maxEvents = 256
     private static let maxDurationMilliseconds = 86_400_000
     private static let maxFrameDimension = 4_096
@@ -625,14 +625,18 @@ final class OperationTimelineViewerModel: ObservableObject {
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
-            _ = load(try readBoundedFile(url))
+            _ = load(try OperationTimelineViewerFileReader.readBoundedFile(url))
         } catch {
             document = nil
             hasImportError = true
         }
     }
+}
 
-    private func readBoundedFile(_ url: URL) throws -> Data {
+enum OperationTimelineViewerFileReader {
+    static let maxBytes = 6 * 1_024 * 1_024
+
+    static func readBoundedFile(_ url: URL) throws -> Data {
         var descriptor: Int32 = -1
         url.withUnsafeFileSystemRepresentation { path in
             guard let path else { return }
@@ -645,7 +649,7 @@ final class OperationTimelineViewerModel: ObservableObject {
         guard Darwin.fstat(descriptor, &info) == 0,
               (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
               info.st_size >= 0,
-              info.st_size <= off_t(6 * 1_024 * 1_024) else {
+              info.st_size <= off_t(maxBytes) else {
             throw OperationTimelineViewerImportError.invalidExport
         }
 
@@ -653,7 +657,7 @@ final class OperationTimelineViewerModel: ObservableObject {
         result.reserveCapacity(Int(info.st_size))
         var buffer = [UInt8](repeating: 0, count: 64 * 1_024)
         while true {
-            let remaining = 6 * 1_024 * 1_024 + 1 - result.count
+            let remaining = maxBytes + 1 - result.count
             guard remaining > 0 else { throw OperationTimelineViewerImportError.invalidExport }
             let count = Darwin.read(descriptor, &buffer, min(buffer.count, remaining))
             if count == 0 { break }
@@ -662,7 +666,7 @@ final class OperationTimelineViewerModel: ObservableObject {
                 throw OperationTimelineViewerImportError.invalidExport
             }
             result.append(contentsOf: buffer.prefix(count))
-            guard result.count <= 6 * 1_024 * 1_024 else {
+            guard result.count <= maxBytes else {
                 throw OperationTimelineViewerImportError.invalidExport
             }
         }
