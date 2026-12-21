@@ -670,6 +670,8 @@
 
 **2026-12-21 MENU-01 閒置確認後前置檢查：**使用者確認 Mac 閒置並授權執行 synthetic MenuPath fixture；緊接著的唯讀 `mac_status` 卻回報 `screen_locked=true`、前景 `loginwindow`。依 GUI preflight 規則沒有啟動 runner／fixture、讀取 AX 或操作選單，未改權限或桌面設定。此結果記為桌面狀態不一致的 environment known issue；MENU-01 production AX/MCP acceptance 維持 **NOT RUN**。
 
+**2026-12-21 MENU-01 合成 fixture 再試：**新鮮的外層 `mac_status` 回報桌面解鎖、Curtain off、ChatGPT 前景；唯讀 `MACCONTROL_RUN_MENU_PATH_AX_INTEGRATION=1` runner 仍回報桌面前置條件不安全，並在啟動 child 前安全略過，沒有讀 AX 或操作選單。外層狀態與 fixture preflight 不一致再次出現，列為 environment known issue；production AX/MCP acceptance 仍為 **NOT RUN**。
+
 **本次 `mac_key.field` 提示前參數檢查（0.128.7／build 239；2026-12-21）：**`mac_key` 帶有 `field` 但未設 `background:true` 時，現在會在顯示操作提示前拒絕；`callTool()` 仍使用同一驗證。聚焦本機 source-contract test：PASS，確認提示前順序與直接分派驗證接線。這只驗證本機原始碼合約，不代表 live GUI acceptance；live GUI acceptance **NOT RUN**。
 
 **本次 MENU-01 fixture 前景等待 known issue（0.128.8／build 240；2026-12-21）：**兩次 host-permitted 嘗試各使用新的 fixture／server 路徑。一般 `.regular` 背景 production `mac_menu_resolve` 無法匹配閉合 `File → Export`，其 assertion 安全略過；前景 fixture 未通過有界 frontmost-PID 確認，沒有送出 AXPress 或其他 menu action。下一次明確確認閒置後，`mac_status` 回報鎖定的 `loginwindow`，該次安全未啟動 fixture。之後新的即時 preflight 顯示解鎖、Curtain off、Claude 前景，截圖未見系統驗證提示；獲授權的 read-only runner 啟動後仍在有界 frontmost-PID 確認失敗，並在任何 menu action 前退出。測後 `mac_list_apps` 查無 fixture，`mac_status` 仍顯示 Claude 前景、桌面解鎖。runner 預設 contract suite 14/14、host-permitted 完整 `scripts/ci.sh`：PASS；production live AX/MCP acceptance 仍為 **NOT RUN**。
