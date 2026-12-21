@@ -13,6 +13,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from clients.maccontrol_native_app_workflow import (
+    _async_task_cancellation_pending,
     ACTION_TOOL,
     DIALOG_CANCEL_VISUAL_GUIDANCE,
     DIALOG_CONFIRM_VISUAL_GUIDANCE,
@@ -1651,6 +1652,28 @@ class NativeOpenPanelReceiverReceiptWorkflowTests(unittest.TestCase):
 
 
 class AsyncNativeOpenPanelReceiverReceiptWorkflowTests(unittest.IsolatedAsyncioTestCase):
+    async def test_pending_task_cancellation_probe_supports_python39_and_preserves_delivery(self) -> None:
+        pending_states: list[bool] = []
+        cancellation_delivered: list[bool] = []
+
+        async def cancel_current_task() -> bool:
+            task = asyncio.current_task()
+            self.assertIsNotNone(task)
+            task.cancel()
+            pending_states.append(_async_task_cancellation_pending())
+            try:
+                await asyncio.sleep(0)
+            except asyncio.CancelledError:
+                cancellation_delivered.append(True)
+                return True
+            return False
+
+        completed = await asyncio.create_task(cancel_current_task())
+
+        self.assertTrue(completed)
+        self.assertEqual(pending_states, [True])
+        self.assertEqual(cancellation_delivered, [True])
+
     async def test_async_synthetic_receiver_receipt_runs_once_after_panel_closure(self) -> None:
         receiver_state = {
             "receipt_present": True,

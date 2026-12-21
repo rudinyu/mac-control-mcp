@@ -2099,7 +2099,14 @@ async def _call_open_panel_receiver_observer_async(
 
 def _async_task_cancellation_pending() -> bool:
     task = asyncio.current_task()
-    return task is not None and task.cancelling() > 0
+    if task is None:
+        return False
+    cancelling = getattr(task, "cancelling", None)
+    if callable(cancelling):
+        return cancelling() > 0
+    # Task.cancelling() was added after the repository's supported Python 3.9
+    # baseline. CPython 3.9/3.10 expose an undelivered cancellation here.
+    return getattr(task, "_must_cancel", False) is True
 
 
 def run_native_open_panel_receiver_receipt_workflow(
