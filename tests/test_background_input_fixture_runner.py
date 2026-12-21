@@ -259,6 +259,139 @@ class BackgroundInputFixtureRunnerTests(unittest.TestCase):
                     native_toggle_action_count=3, native_toggle_action_state=True,
                     native_toggle_action_app_is_active=False, timeout=0.01, settle=0)
 
+    def test_receipt_waiter_can_require_held_input_release_counts(self) -> None:
+        receipt = {
+            "mouse_down_count": 1, "mouse_up_count": 1, "click_count": 1,
+            "scroll_wheel_count": 0, "enter_count": 0, "text": " ",
+            "mouse_hold_duration_count": 1,
+            "receiver_key_down_count": 1, "receiver_key_up_count": 1,
+            "receiver_key_hold_duration_count": 1,
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "fixture-receipt.json"
+            path.write_text(json.dumps(receipt), encoding="utf-8")
+            settled = runner.wait_fixture_receipt(
+                path, mouse_down=1, mouse_up=1, clicks=1, text=" ", enters=0,
+                additional_counts={
+                    "mouse_hold_duration_count": 1,
+                    "receiver_key_down_count": 1,
+                    "receiver_key_up_count": 1,
+                    "receiver_key_hold_duration_count": 1,
+                }, timeout=0.2, settle=0)
+            self.assertEqual(settled["receiver_key_up_count"], 1)
+
+            receipt["receiver_key_up_count"] = 0
+            path.write_text(json.dumps(receipt), encoding="utf-8")
+            with self.assertRaisesRegex(AssertionError, "receiver_key_up_count"):
+                runner.wait_fixture_receipt(
+                    path, mouse_down=1, mouse_up=1, clicks=1, text=" ", enters=0,
+                    additional_counts={"receiver_key_up_count": 1}, timeout=0.01, settle=0)
+
+    def test_receiver_drag_receipt_requires_ordered_start_waypoints_and_end(self) -> None:
+        target = {"x": 100.0, "y": 200.0, "width": 200.0, "height": 100.0}
+        receipt = {"expected_target_rect_window": {
+            "x": 10.0, "y": 20.0, "width": 100.0, "height": 50.0,
+        }}
+        start = {"x": 130, "y": 220}
+        waypoints = [{"x": 160, "y": 260}, {"x": 210, "y": 230}, {"x": 250, "y": 270}]
+        end = {"x": 240, "y": 245}
+
+        def event(kind, point):
+            x, y = runner.target_point_to_window_local(point, target, receipt)
+            return {"type": kind, "window_number": 91,
+                    "window_local_x": x, "window_local_y": y,
+                    "receiver_uptime_seconds": 12.0}
+
+        receipt["receiver_mouse_gesture_events"] = [
+            {"type": "leftMouseDown", "window_number": 90},
+            {"type": "leftMouseUp", "window_number": 90},
+            event("leftMouseDown", start),
+            event("leftMouseDragged", waypoints[0]),
+            event("leftMouseDragged", {"x": 180, "y": 240}),
+            event("leftMouseDragged", waypoints[1]),
+            event("leftMouseDragged", waypoints[2]),
+            event("leftMouseUp", end),
+        ]
+        gesture = runner.assert_receiver_drag_receipt(
+            receipt, previous_event_count=2, target=target, start=start,
+            waypoints=waypoints, end=end, window_number=91)
+        self.assertEqual(gesture[0]["type"], "leftMouseDown")
+        self.assertEqual(gesture[-1]["type"], "leftMouseUp")
+
+        receipt["receiver_mouse_gesture_events"][5], receipt["receiver_mouse_gesture_events"][6] = \
+            receipt["receiver_mouse_gesture_events"][6], receipt["receiver_mouse_gesture_events"][5]
+        with self.assertRaisesRegex(AssertionError, "waypoint 3 in order"):
+            runner.assert_receiver_drag_receipt(
+                receipt, previous_event_count=2, target=target, start=start,
+                waypoints=waypoints, end=end, window_number=91)
+
+        malformed = {"expected_target_rect_window": receipt["expected_target_rect_window"]}
+        malformed["receiver_mouse_gesture_events"] = [
+            event("leftMouseDown", start),
+            {"type": "leftMouseDragged", "window_number": 91,
+             "window_local_x": "not-a-coordinate", "window_local_y": None,
+             "receiver_uptime_seconds": 12.0},
+            event("leftMouseDragged", waypoints[1]),
+            event("leftMouseDragged", waypoints[2]),
+            event("leftMouseUp", end),
+        ]
+        with self.assertRaisesRegex(AssertionError, "waypoint 1 in order"):
+            runner.assert_receiver_drag_receipt(
+                malformed, previous_event_count=0, target=target, start=start,
+                waypoints=waypoints, end=end, window_number=91)
+
+    def test_receiver_hold_duration_requires_one_matched_pair_in_the_requested_range(self) -> None:
+        receipt = {
+            "mouse_hold_durations_seconds": [0.001, 0.201],
+            "receiver_key_hold_durations": [
+                {"key_code": 49, "duration_seconds": 0.199},
+            ],
+        }
+        mouse_duration = runner.assert_recent_hold_duration(
+            receipt, "mouse_hold_durations_seconds", 1, label="mouse")
+        key_duration = runner.assert_recent_hold_duration(
+            receipt, "receiver_key_hold_durations", 0, label="ordinary key", key_code=49)
+        self.assertAlmostEqual(mouse_duration, 0.201)
+        self.assertAlmostEqual(key_duration, 0.199)
+        with self.assertRaisesRegex(AssertionError, "down/up duration"):
+            runner.assert_recent_hold_duration(
+                {"mouse_hold_durations_seconds": [0.001, 0.02]},
+                "mouse_hold_durations_seconds", 1, label="mouse")
+
+    def test_fixture_source_receipts_drag_and_monotonic_hold_durations(self) -> None:
+        source = Path(runner.__file__).with_name("BackgroundInputFixture.swift").read_text(encoding="utf-8")
+        for evidence in (
+                "override func mouseDragged(with event: NSEvent)",
+                'recordMouseGestureEvent(event, type: "leftMouseDragged")',
+                "receiver_mouse_gesture_events",
+                "mouse_hold_durations_seconds",
+                "receiver_key_hold_durations",
+                "receiver_key_up_count",
+                "event.timestamp - mouseDownEventTimestamp",
+                "event.timestamp - $0",
+                "ProcessInfo.processInfo.systemUptime",
+                "override func keyUp(with event: NSEvent)",
+                ".leftMouseDragged",
+        ):
+            with self.subTest(evidence=evidence):
+                self.assertIn(evidence, source)
+
+    def test_key_autorepeat_preserves_first_down_timestamp_until_key_up(self) -> None:
+        source = Path(runner.__file__).with_name("BackgroundInputFixture.swift").read_text(encoding="utf-8")
+        key_down = source.split("override func keyDown(with event: NSEvent) {", 1)[1].split(
+            "override func keyUp(with event: NSEvent)", 1)[0]
+        guard = "if receiverKeyDownUptimes[event.keyCode] == nil {"
+        self.assertIn(guard, key_down)
+        first_down_tracking = key_down.split(guard, 1)[1].split("\n        }", 1)[0]
+        self.assertIn("receiverKeyDownUptimes[event.keyCode] = ProcessInfo.processInfo.systemUptime",
+                      first_down_tracking)
+        self.assertIn("receiverKeyDownEventTimestamps[event.keyCode] = event.timestamp",
+                      first_down_tracking)
+
+        key_up = source.split("override func keyUp(with event: NSEvent)", 1)[1].split(
+            "private func recordMouseGestureEvent", 1)[0]
+        self.assertIn("receiverKeyDownEventTimestamps.removeValue(forKey: event.keyCode)", key_up)
+
     def test_successful_mac_launch_app_path_is_preserved(self) -> None:
         mcp = self.fake_mcp(launch_result={
             "bundle_id": self.bundle_id, "pid": 420, "active": False,
