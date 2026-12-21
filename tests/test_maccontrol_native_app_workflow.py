@@ -17,6 +17,7 @@ from clients.maccontrol_native_app_workflow import (
     ACTION_TOOL,
     DIALOG_CANCEL_VISUAL_GUIDANCE,
     DIALOG_CONFIRM_VISUAL_GUIDANCE,
+    DIALOG_SAVE_BASENAME_VISUAL_GUIDANCE,
     DIALOG_INSPECT_TOOL,
     FIND_TOOL,
     UI_TREE_TOOL,
@@ -26,6 +27,7 @@ from clients.maccontrol_native_app_workflow import (
     NativeDialogCancelWorkflowInputError,
     NativeOpenPanelConfirmWorkflowInputError,
     NativeOpenPanelReceiverReceiptWorkflowInputError,
+    NativeSavePanelBasenameWorkflowInputError,
     NativeSearchWorkflowInputError,
     run_native_dialog_cancel_workflow,
     run_native_dialog_cancel_workflow_async,
@@ -33,6 +35,8 @@ from clients.maccontrol_native_app_workflow import (
     run_native_open_panel_confirm_workflow_async,
     run_native_open_panel_receiver_receipt_workflow,
     run_native_open_panel_receiver_receipt_workflow_async,
+    run_native_save_panel_basename_workflow,
+    run_native_save_panel_basename_workflow_async,
     run_native_search_field_workflow,
     run_native_search_field_workflow_async,
 )
@@ -48,6 +52,8 @@ SHEET_REF = "owner01.2"
 CONFIRM_BUTTON_REF = "owner01.3"
 EXPECTED_BASENAME = "SYNTHETIC_EXPECTED_BASENAME.txt"
 CONFIRM_BUTTON_LABEL = "Open"
+SAVE_FILENAME_FIELD_LABEL = "Save As:"
+SAVE_FILENAME_FIELD_REF = "owner01.3"
 _MISSING = object()
 
 
@@ -265,6 +271,45 @@ def open_confirm_tree_reply(
     )
 
 
+def save_panel_tree_reply(
+    *,
+    value: str = "",
+    field_label: str = SAVE_FILENAME_FIELD_LABEL,
+    field_ref: str = SAVE_FILENAME_FIELD_REF,
+    field_role: str = "AXTextField",
+    field_actions: list[str] | None = None,
+    extra_fields: list[Mapping[str, Any]] | None = None,
+    complete: bool = True,
+    truncated: bool = False,
+    app: str = APP,
+    root: str = OWNER_REF,
+    owner_ref: str | None = OWNER_REF,
+    sheet_ref: str | None = SHEET_REF,
+) -> dict[str, Any]:
+    field: dict[str, Any] = {
+        "role": field_role,
+        "title": field_label,
+        "description": "",
+        "value": value,
+        "ref": field_ref,
+        "actions": list(field_actions if field_actions is not None else ["set_value"]),
+    }
+    sheet = {
+        "role": "AXSheet",
+        "ref": sheet_ref,
+        "actions": ["cancel"],
+        "children": [field, *(extra_fields or [])],
+    }
+    return tree_reply(
+        app=app,
+        root=root,
+        complete=complete,
+        truncated=truncated,
+        sheets=[sheet],
+        owner_ref=owner_ref,
+    )
+
+
 def run_cancel(transport: Any, **overrides: Any):
     arguments = {
         "app": APP,
@@ -311,6 +356,30 @@ async def run_confirm_async(transport: Any, **overrides: Any):
     }
     arguments.update(overrides)
     return await run_native_open_panel_confirm_workflow_async(transport, **arguments)
+
+
+def run_save_panel(transport: Any, **overrides: Any):
+    arguments = {
+        "app": APP,
+        "owner_window_ref": OWNER_REF,
+        "expected_filename_field_label": SAVE_FILENAME_FIELD_LABEL,
+        "expected_basename": EXPECTED_BASENAME,
+        "request_timeout_seconds": 3.0,
+    }
+    arguments.update(overrides)
+    return run_native_save_panel_basename_workflow(transport, **arguments)
+
+
+async def run_save_panel_async(transport: Any, **overrides: Any):
+    arguments = {
+        "app": APP,
+        "owner_window_ref": OWNER_REF,
+        "expected_filename_field_label": SAVE_FILENAME_FIELD_LABEL,
+        "expected_basename": EXPECTED_BASENAME,
+        "request_timeout_seconds": 3.0,
+    }
+    arguments.update(overrides)
+    return await run_native_save_panel_basename_workflow_async(transport, **arguments)
 
 
 def run_confirm_with_receiver(transport: Any, observer: Any, **overrides: Any):
@@ -1476,6 +1545,214 @@ class AsyncNativeOpenPanelConfirmWorkflowTests(unittest.IsolatedAsyncioTestCase)
             ACTION_TOOL, DIALOG_INSPECT_TOOL,
         ])
         self.assertEqual(sum(call[0] == ACTION_TOOL for call in transport.calls), 1)
+
+
+class NativeSavePanelBasenameWorkflowTests(unittest.TestCase):
+    def test_sync_success_requires_stable_owner_bound_panel_and_verifies_once(self) -> None:
+        transport = FakeTransport([
+            dialog_reply(panel_kind="save_panel"), save_panel_tree_reply(value="old.txt"),
+            dialog_reply(panel_kind="save_panel"), save_panel_tree_reply(value="old.txt"),
+            action_reply(), save_panel_tree_reply(value=EXPECTED_BASENAME),
+        ])
+
+        result = run_save_panel(transport)
+
+        self.assertEqual(result.status, "verified")
+        self.assertTrue(result.action_attempted)
+        self.assertTrue(result.observed)
+        self.assertTrue(result.verified)
+        self.assertEqual([call[0] for call in transport.calls], [
+            DIALOG_INSPECT_TOOL, UI_TREE_TOOL, DIALOG_INSPECT_TOOL,
+            UI_TREE_TOOL, ACTION_TOOL, UI_TREE_TOOL,
+        ])
+        self.assertEqual(transport.calls[4][1], {
+            "app": APP, "ref": SAVE_FILENAME_FIELD_REF, "action": "set_value",
+            "value": EXPECTED_BASENAME, "background": True,
+        })
+        self.assertEqual(transport.calls[-1][1], {"app": APP, "root": OWNER_REF})
+        encoded = json.dumps(result.as_dict(), sort_keys=True)
+        self.assertNotIn(EXPECTED_BASENAME, encoded)
+        self.assertNotIn(SAVE_FILENAME_FIELD_REF, encoded)
+        self.assertNotIn(OWNER_REF, encoded)
+
+    def test_wrong_panel_owner_tree_or_field_evidence_fails_before_action(self) -> None:
+        duplicate = {
+            "role": "AXTextField", "title": SAVE_FILENAME_FIELD_LABEL,
+            "description": "", "value": "private.txt", "ref": "owner01.4",
+            "actions": ["set_value"],
+        }
+        cases = (
+            ("wrong panel", [dialog_reply(panel_kind="open_panel")], "needs_review"),
+            ("wrong owner", [dialog_reply(owner_match=False)], "needs_review"),
+            ("unavailable dialog", [dialog_reply(status="unavailable", surface_kind="unknown",
+                                                   panel_kind="unknown", owner_match=None)], "visual_handoff"),
+            ("incomplete tree", [dialog_reply(panel_kind="save_panel"),
+                                  save_panel_tree_reply(complete=False)], "visual_handoff"),
+            ("duplicate field", [dialog_reply(panel_kind="save_panel"),
+                                  save_panel_tree_reply(extra_fields=[duplicate])], "visual_handoff"),
+            ("missing field", [dialog_reply(panel_kind="save_panel"),
+                                save_panel_tree_reply(field_label="Other")], "visual_handoff"),
+            ("unsupported action", [dialog_reply(panel_kind="save_panel"),
+                                     save_panel_tree_reply(field_actions=["press"])], "visual_handoff"),
+        )
+        for label, responses, expected_status in cases:
+            with self.subTest(label=label):
+                transport = FakeTransport(responses)
+                result = run_save_panel(transport)
+                self.assertEqual(result.status, expected_status)
+                self.assertFalse(result.action_attempted)
+                self.assertFalse(any(call[0] == ACTION_TOOL for call in transport.calls))
+                if expected_status == "visual_handoff":
+                    self.assertEqual(result.fallback, VISUAL_FALLBACK)
+                    self.assertEqual(result.fallback_guidance, DIALOG_SAVE_BASENAME_VISUAL_GUIDANCE)
+                    self.assertTrue(result.fallback_guidance.endswith("Never press Save."))
+                    rendered = json.dumps(result.as_dict())
+                    for private in (EXPECTED_BASENAME, SAVE_FILENAME_FIELD_LABEL, OWNER_REF, SHEET_REF):
+                        self.assertNotIn(private, rendered)
+
+    def test_pre_dispatch_drift_invalid_input_and_cancellation_fail_closed(self) -> None:
+        drift = FakeTransport([
+            dialog_reply(panel_kind="save_panel"), save_panel_tree_reply(value="one.txt"),
+            dialog_reply(panel_kind="save_panel"), save_panel_tree_reply(value="two.txt"),
+        ])
+        result = run_save_panel(drift)
+        self.assertEqual(result.status, "visual_handoff")
+        self.assertEqual(result.fallback, VISUAL_FALLBACK)
+        self.assertFalse(any(call[0] == ACTION_TOOL for call in drift.calls))
+
+        untouched = FakeTransport([])
+        for basename in ("", ".", "..", "folder/file.txt", r"folder\file.txt", " name.txt"):
+            with self.subTest(basename=basename):
+                with self.assertRaises(NativeSavePanelBasenameWorkflowInputError):
+                    run_save_panel(untouched, expected_basename=basename)
+        with self.assertRaises(NativeSavePanelBasenameWorkflowInputError):
+            run_save_panel(untouched, expected_filename_field_label="")
+        with self.assertRaises(NativeSavePanelBasenameWorkflowInputError):
+            run_save_panel(untouched, request_timeout_seconds=float("inf"))
+        result = run_save_panel(untouched, cancelled=lambda: True)
+        self.assertEqual(result.status, "cancelled")
+        self.assertEqual(untouched.calls, [])
+
+    def test_action_uncertainty_gets_exactly_one_tree_observation(self) -> None:
+        cases = (
+            (RuntimeError("private raw error"), EXPECTED_BASENAME, "verified"),
+            (tool_error(
+                "ACTION_UNSUPPORTED", delivered=False,
+                message="The element does not offer set_value now; no action was sent.",
+            ), "old.txt", "visual_handoff"),
+            (action_reply(), "other.txt", "outcome_unknown"),
+            (tool_error(
+                "ACTION_UNSUPPORTED", delivered=False,
+                message="The element does not offer set_value now; no action was sent.",
+            ), EXPECTED_BASENAME, "outcome_unknown"),
+            (tool_error(
+                "ACTION_UNSUPPORTED", delivered=False,
+                message="set_value is refused for password fields; no value was changed.",
+            ), "old.txt", "outcome_unknown"),
+        )
+        for action_response, readback_value, expected_status in cases:
+            with self.subTest(expected_status=expected_status):
+                transport = FakeTransport([
+                    dialog_reply(panel_kind="save_panel"), save_panel_tree_reply(value="old.txt"),
+                    dialog_reply(panel_kind="save_panel"), save_panel_tree_reply(value="old.txt"),
+                    action_response, save_panel_tree_reply(value=readback_value),
+                ])
+                result = run_save_panel(transport)
+                self.assertEqual(result.status, expected_status)
+                self.assertTrue(result.action_attempted)
+                self.assertEqual(sum(call[0] == ACTION_TOOL for call in transport.calls), 1)
+                self.assertEqual(sum(call[0] == UI_TREE_TOOL for call in transport.calls), 3)
+                self.assertEqual([call[0] for call in transport.calls][-1], UI_TREE_TOOL)
+                self.assertNotIn("private raw error", json.dumps(result.as_dict()))
+                if expected_status == "visual_handoff":
+                    self.assertEqual(result.fallback, VISUAL_FALLBACK)
+                    self.assertEqual(result.fallback_guidance, DIALOG_SAVE_BASENAME_VISUAL_GUIDANCE)
+                    self.assertTrue(result.observed)
+                else:
+                    self.assertIsNone(result.fallback)
+
+
+class AsyncNativeSavePanelBasenameWorkflowTests(unittest.IsolatedAsyncioTestCase):
+    async def test_async_success_uses_same_stability_gate_and_one_readback(self) -> None:
+        transport = FakeAsyncTransport([
+            dialog_reply(panel_kind="save_panel"), save_panel_tree_reply(value="old.txt"),
+            dialog_reply(panel_kind="save_panel"), save_panel_tree_reply(value="old.txt"),
+            action_reply(), save_panel_tree_reply(value=EXPECTED_BASENAME),
+        ])
+
+        result = await run_save_panel_async(transport)
+
+        self.assertEqual(result.status, "verified")
+        self.assertTrue(result.verified)
+        self.assertEqual([call[0] for call in transport.calls], [
+            DIALOG_INSPECT_TOOL, UI_TREE_TOOL, DIALOG_INSPECT_TOOL,
+            UI_TREE_TOOL, ACTION_TOOL, UI_TREE_TOOL,
+        ])
+        self.assertEqual(transport.calls[4][1]["action"], "set_value")
+
+    async def test_async_pre_dispatch_evidence_gap_returns_private_visual_guidance(self) -> None:
+        transport = FakeAsyncTransport([
+            dialog_reply(panel_kind="save_panel"), save_panel_tree_reply(complete=False),
+        ])
+
+        result = await run_save_panel_async(transport)
+
+        self.assertEqual(result.status, "visual_handoff")
+        self.assertFalse(result.action_attempted)
+        self.assertEqual(result.fallback, VISUAL_FALLBACK)
+        self.assertEqual(result.fallback_guidance, DIALOG_SAVE_BASENAME_VISUAL_GUIDANCE)
+        for required in ("background:true", "screenshot_id", "inspect a fresh screenshot after every action",
+                         "Never press Save"):
+            self.assertIn(required, result.fallback_guidance)
+        rendered = json.dumps(result.as_dict()) + repr(result)
+        for private in (EXPECTED_BASENAME, SAVE_FILENAME_FIELD_LABEL, OWNER_REF, SHEET_REF):
+            self.assertNotIn(private, rendered)
+        self.assertEqual([call[0] for call in transport.calls], [DIALOG_INSPECT_TOOL, UI_TREE_TOOL])
+
+    async def test_async_exact_unsupported_action_hands_off_only_after_unchanged_readback(self) -> None:
+        transport = FakeAsyncTransport([
+            dialog_reply(panel_kind="save_panel"), save_panel_tree_reply(value="old.txt"),
+            dialog_reply(panel_kind="save_panel"), save_panel_tree_reply(value="old.txt"),
+            tool_error(
+                "ACTION_UNSUPPORTED", delivered=False,
+                message="The element does not offer set_value now; no action was sent.",
+            ),
+            save_panel_tree_reply(value="old.txt"),
+        ])
+
+        result = await run_save_panel_async(transport)
+
+        self.assertEqual(result.status, "visual_handoff")
+        self.assertTrue(result.action_attempted)
+        self.assertTrue(result.observed)
+        self.assertEqual(result.fallback, VISUAL_FALLBACK)
+        self.assertEqual(result.fallback_guidance, DIALOG_SAVE_BASENAME_VISUAL_GUIDANCE)
+        self.assertEqual(sum(call[0] == ACTION_TOOL for call in transport.calls), 1)
+        self.assertEqual([call[0] for call in transport.calls][-1], UI_TREE_TOOL)
+
+    async def test_async_cancel_before_call_and_during_action_never_retry(self) -> None:
+        untouched = FakeAsyncTransport([])
+        cancelled = await run_save_panel_async(untouched, cancelled=lambda: True)
+        self.assertEqual(cancelled.status, "cancelled")
+        self.assertEqual(untouched.calls, [])
+
+        transport = CancelableActionTransport([
+            dialog_reply(panel_kind="save_panel"), save_panel_tree_reply(value="old.txt"),
+            dialog_reply(panel_kind="save_panel"), save_panel_tree_reply(value="old.txt"),
+            save_panel_tree_reply(value=EXPECTED_BASENAME),
+        ])
+        task = asyncio.create_task(run_save_panel_async(transport))
+        await asyncio.wait_for(transport.action_started.wait(), timeout=1.0)
+        task.cancel()
+        result = await task
+
+        self.assertEqual(result.status, "cancelled")
+        self.assertTrue(result.action_attempted)
+        self.assertTrue(result.observed)
+        self.assertFalse(result.verified)
+        self.assertEqual(sum(call[0] == ACTION_TOOL for call in transport.calls), 1)
+        self.assertEqual(sum(call[0] == UI_TREE_TOOL for call in transport.calls), 3)
+        self.assertEqual([call[0] for call in transport.calls][-1], UI_TREE_TOOL)
 
 
 class NativeOpenPanelReceiverReceiptWorkflowTests(unittest.TestCase):
