@@ -162,7 +162,151 @@ struct ClipboardFileTransferTests {
             print("Private named-pasteboard receiver integration skipped; NSPasteboard.general is never accessed by this test.")
         }
 
+        if ProcessInfo.processInfo.environment["MACCONTROL_RUN_NAMED_PASTEBOARD_SOURCE_TESTS"] == "1" {
+            try testNamedPasteboardSourceRead(pngData: pngData, rtfData: rtfData)
+            print("Named-pasteboard source integration passed.")
+        } else {
+            print("Named-pasteboard source integration skipped; it uses only a UUID-unique synthetic pasteboard.")
+        }
+
         print("Clipboard file transfer tests passed")
+    }
+
+    private static func testNamedPasteboardSourceRead(pngData: Data, rtfData: Data) throws {
+        let pasteboard = uniqueNamedPasteboard()
+        defer {
+            pasteboard.clearContents()
+            pasteboard.releaseGlobally()
+        }
+
+        let markerType = NSPasteboard.PasteboardType("com.rudinyu.mac-control-mcp.clipboard-tests.marker")
+        let markerData = Data("synthetic-source-marker".utf8)
+        let expectedData: [NSPasteboard.PasteboardType: Data] = [
+            .png: pngData,
+            NSPasteboard.PasteboardType("public.rtf"): rtfData,
+            markerType: markerData,
+        ]
+
+        let sourceItem = NSPasteboardItem()
+        for (type, data) in expectedData {
+            precondition(sourceItem.setData(data, forType: type))
+        }
+        precondition(pasteboard.writeObjects([sourceItem]))
+
+        let baseline = try captureNamedPasteboardSourceBaseline(
+            pasteboard, expectedData: expectedData)
+        let sourceChangeCount = baseline.changeCount
+        try assertNamedPasteboardSourceUnchanged(
+            pasteboard, baseline: baseline, expectedData: expectedData, stage: .initial)
+
+        let png = try ClipboardFilePayload.readClipboard(formatName: "png", from: pasteboard)
+        precondition(png.format == .png && png.data == pngData,
+                     "the production source reader must return the exact synthetic PNG bytes")
+        precondition(png.sourceChangeCount == sourceChangeCount,
+                     "the PNG payload must bind to the source board change count")
+        try assertNamedPasteboardSourceUnchanged(
+            pasteboard, baseline: baseline, expectedData: expectedData, stage: .afterPNG)
+
+        let rtf = try ClipboardFilePayload.readClipboard(formatName: "rtf", from: pasteboard)
+        precondition(rtf.format == .rtf && rtf.data == rtfData,
+                     "the production source reader must return the exact synthetic RTF bytes")
+        precondition(rtf.sourceChangeCount == sourceChangeCount,
+                     "the RTF payload must bind to the source board change count")
+        try assertNamedPasteboardSourceUnchanged(
+            pasteboard, baseline: baseline, expectedData: expectedData, stage: .afterRTF)
+    }
+
+    private struct NamedPasteboardSourceBaseline {
+        let changeCount: Int
+        let types: Set<NSPasteboard.PasteboardType>
+        let dataByType: [NSPasteboard.PasteboardType: Data]
+    }
+
+    private enum NamedPasteboardSourceStage: String {
+        case initial
+        case afterPNG = "after-png"
+        case afterRTF = "after-rtf"
+    }
+
+    private enum NamedPasteboardSourceInvariant: String {
+        case changeCountBefore
+        case itemsUnavailable
+        case itemCount
+        case requiredTypesMissing
+        case baselineDataUnavailable
+        case typesChanged
+        case expectedDataChanged
+        case baselineDataChanged
+        case changeCountAfter
+    }
+
+    private static func captureNamedPasteboardSourceBaseline(
+        _ pasteboard: NSPasteboard,
+        expectedData: [NSPasteboard.PasteboardType: Data]) throws -> NamedPasteboardSourceBaseline {
+        let changeCount = pasteboard.changeCount
+        guard let items = pasteboard.pasteboardItems else {
+            throw namedPasteboardSourceFailure(stage: .initial, invariant: .itemsUnavailable)
+        }
+        guard items.count == 1 else {
+            throw namedPasteboardSourceFailure(stage: .initial, invariant: .itemCount)
+        }
+
+        let types = Set(items[0].types)
+        guard Set(expectedData.keys).isSubset(of: types) else {
+            throw namedPasteboardSourceFailure(stage: .initial, invariant: .requiredTypesMissing)
+        }
+
+        var dataByType: [NSPasteboard.PasteboardType: Data] = [:]
+        for type in types {
+            guard let data = items[0].data(forType: type) else {
+                throw namedPasteboardSourceFailure(stage: .initial, invariant: .baselineDataUnavailable)
+            }
+            dataByType[type] = data
+        }
+        guard expectedData.allSatisfy({ type, data in dataByType[type] == data }) else {
+            throw namedPasteboardSourceFailure(stage: .initial, invariant: .expectedDataChanged)
+        }
+        guard pasteboard.changeCount == changeCount else {
+            throw namedPasteboardSourceFailure(stage: .initial, invariant: .changeCountAfter)
+        }
+        return NamedPasteboardSourceBaseline(changeCount: changeCount, types: types,
+                                             dataByType: dataByType)
+    }
+
+    private static func assertNamedPasteboardSourceUnchanged(
+        _ pasteboard: NSPasteboard,
+        baseline: NamedPasteboardSourceBaseline,
+        expectedData: [NSPasteboard.PasteboardType: Data],
+        stage: NamedPasteboardSourceStage) throws {
+        guard pasteboard.changeCount == baseline.changeCount else {
+            throw namedPasteboardSourceFailure(stage: stage, invariant: .changeCountBefore)
+        }
+        guard let items = pasteboard.pasteboardItems else {
+            throw namedPasteboardSourceFailure(stage: stage, invariant: .itemsUnavailable)
+        }
+        guard items.count == 1 else {
+            throw namedPasteboardSourceFailure(stage: stage, invariant: .itemCount)
+        }
+        guard Set(items[0].types) == baseline.types else {
+            throw namedPasteboardSourceFailure(stage: stage, invariant: .typesChanged)
+        }
+        guard expectedData.allSatisfy({ type, data in items[0].data(forType: type) == data }) else {
+            throw namedPasteboardSourceFailure(stage: stage, invariant: .expectedDataChanged)
+        }
+        guard baseline.dataByType.allSatisfy({ type, data in items[0].data(forType: type) == data }) else {
+            throw namedPasteboardSourceFailure(stage: stage, invariant: .baselineDataChanged)
+        }
+        guard pasteboard.changeCount == baseline.changeCount else {
+            throw namedPasteboardSourceFailure(stage: stage, invariant: .changeCountAfter)
+        }
+    }
+
+    private static func namedPasteboardSourceFailure(
+        stage: NamedPasteboardSourceStage,
+        invariant: NamedPasteboardSourceInvariant) -> NSError {
+        NSError(domain: "ClipboardFileTransferTests", code: 4,
+                userInfo: [NSLocalizedDescriptionKey:
+                            "Named source board invariant failed: stage=\(stage.rawValue); check=\(invariant.rawValue)."])
     }
 
     private static func testNamedPasteboardReceiverAndRestore(png: ClipboardFilePayload,
