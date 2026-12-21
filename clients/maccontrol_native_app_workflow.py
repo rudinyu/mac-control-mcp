@@ -47,6 +47,13 @@ DIALOG_SAVE_BASENAME_VISUAL_GUIDANCE = (
     "visual action, perform one action at a time, and inspect a fresh screenshot after every action. "
     "Never press Save."
 )
+DIALOG_SAVE_CONFIRM_VISUAL_GUIDANCE = (
+    "Capture a fresh mac_computer_use screenshot of the same app with background:true and inspect it. "
+    "The caller must visually verify the exact owner-bound Save panel and localized confirmation button; if either is "
+    "not unambiguous, stop without input. Any visual action requires caller authorization and a fresh "
+    "screenshot_id. Perform one action, inspect a fresh screenshot, and stop if another confirmation "
+    "appears. Do not retry, press any other control, or handle a second overwrite confirmation."
+)
 
 _MAX_QUERY_UTF16_UNITS = 200
 _MAX_LOCATOR_CHARS = 200
@@ -91,6 +98,10 @@ class NativeOpenPanelReceiverReceiptWorkflowInputError(ValueError):
 
 class NativeSavePanelBasenameWorkflowInputError(ValueError):
     """An invalid Save-panel basename request with fixed safe messages."""
+
+
+class NativeSavePanelConfirmWorkflowInputError(ValueError):
+    """An invalid or unauthorized Save-panel confirmation request."""
 
 
 @dataclass(frozen=True)
@@ -209,6 +220,30 @@ class NativeSavePanelBasenameResult:
             "status": self.status,
             "action_attempted": self.action_attempted,
             "observed": self.observed,
+            "verified": self.verified,
+        }
+        if self.fallback is not None:
+            result["fallback"] = self.fallback
+            result["fallback_guidance"] = self.fallback_guidance
+        return result
+
+
+@dataclass(frozen=True)
+class NativeSavePanelConfirmResult:
+    """Privacy-preserving result that reports only whether the Save panel closed."""
+
+    status: str
+    action_attempted: bool = False
+    panel_closed: bool | None = None
+    verified: bool = False
+    fallback: str | None = None
+    fallback_guidance: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "status": self.status,
+            "action_attempted": self.action_attempted,
+            "panel_closed": self.panel_closed,
             "verified": self.verified,
         }
         if self.fallback is not None:
@@ -340,6 +375,37 @@ class _SavePanelBasenameRequest:
 
 
 @dataclass(frozen=True)
+class _SavePanelConfirmRequest:
+    app: str
+    owner_window_ref: str
+    expected_filename_field_label: str
+    expected_basename: str
+    save_button_label: str
+    request_timeout_seconds: float
+    cancelled: Callable[[], bool] | None
+
+    @property
+    def expected_panel_kind(self) -> str:
+        return "save_panel"
+
+    @property
+    def inspect_arguments(self) -> dict[str, Any]:
+        return {
+            "app": self.app,
+            "owner_window_ref": self.owner_window_ref,
+            "include_filenames": False,
+        }
+
+    @property
+    def readback_arguments(self) -> dict[str, Any]:
+        return self.inspect_arguments
+
+    @property
+    def tree_arguments(self) -> dict[str, Any]:
+        return {"app": self.app, "root": self.owner_window_ref}
+
+
+@dataclass(frozen=True)
 class _OpenPanelConfirmTreeObservation:
     app: str
     bundle_id: str
@@ -357,6 +423,17 @@ class _SavePanelBasenameTreeObservation:
     sheet_ref: str
     field_ref: str
     value_matches: bool
+    tree: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class _SavePanelConfirmTreeObservation:
+    app: str
+    bundle_id: str
+    snapshot: str
+    sheet_ref: str
+    field_ref: str
+    button_ref: str
     tree: Mapping[str, Any]
 
 
@@ -1273,8 +1350,57 @@ def _save_panel_basename_request(
     )
 
 
+def _save_panel_confirm_request(
+    transport: Any,
+    *,
+    confirm_save: Any,
+    app: Any,
+    owner_window_ref: Any,
+    expected_filename_field_label: Any,
+    expected_basename: Any,
+    save_button_label: Any,
+    request_timeout_seconds: Any,
+    cancelled: Any,
+) -> _SavePanelConfirmRequest:
+    if confirm_save is not True:
+        raise NativeSavePanelConfirmWorkflowInputError("confirm_save must be exactly True")
+    try:
+        base = _save_panel_basename_request(
+            transport,
+            app=app,
+            owner_window_ref=owner_window_ref,
+            expected_filename_field_label=expected_filename_field_label,
+            expected_basename=expected_basename,
+            request_timeout_seconds=request_timeout_seconds,
+            cancelled=cancelled,
+        )
+    except NativeSavePanelBasenameWorkflowInputError as error:
+        raise NativeSavePanelConfirmWorkflowInputError(str(error)) from None
+    if (type(save_button_label) is not str or not save_button_label or
+            save_button_label != save_button_label.strip() or "\x00" in save_button_label or
+            len(save_button_label) > _MAX_CONFIRM_LABEL_CHARS or
+            any(ord(character) < 0x20 or 0x7F <= ord(character) <= 0x9F for character in save_button_label)):
+        raise NativeSavePanelConfirmWorkflowInputError(
+            "save_button_label must be bounded exact localized button text",
+        )
+    try:
+        if len(save_button_label.encode("utf-8", errors="strict")) > _MAX_CONFIRM_LABEL_CHARS * 4:
+            raise NativeSavePanelConfirmWorkflowInputError("save_button_label exceeds the supported bound")
+    except UnicodeEncodeError:
+        raise NativeSavePanelConfirmWorkflowInputError("save_button_label must be valid Unicode") from None
+    return _SavePanelConfirmRequest(
+        app=base.app,
+        owner_window_ref=base.owner_window_ref,
+        expected_filename_field_label=base.expected_filename_field_label,
+        expected_basename=base.expected_basename,
+        save_button_label=save_button_label,
+        request_timeout_seconds=base.request_timeout_seconds,
+        cancelled=base.cancelled,
+    )
+
+
 def _dialog_cancelled(
-    request: _DialogCancelRequest | _OpenPanelConfirmRequest | _SavePanelBasenameRequest,
+    request: _DialogCancelRequest | _OpenPanelConfirmRequest | _SavePanelBasenameRequest | _SavePanelConfirmRequest,
 ) -> bool:
     if request.cancelled is None:
         return False
@@ -1286,7 +1412,7 @@ def _dialog_cancelled(
 
 def _dialog_inspect_call(
     transport: ToolsCallTransport,
-    request: _DialogCancelRequest | _OpenPanelConfirmRequest | _SavePanelBasenameRequest,
+    request: _DialogCancelRequest | _OpenPanelConfirmRequest | _SavePanelBasenameRequest | _SavePanelConfirmRequest,
     *,
     readback: bool = False,
 ) -> _Reply:
@@ -1304,7 +1430,7 @@ def _dialog_inspect_call(
 
 async def _dialog_inspect_call_async(
     transport: AsyncToolsCallTransport,
-    request: _DialogCancelRequest | _OpenPanelConfirmRequest | _SavePanelBasenameRequest,
+    request: _DialogCancelRequest | _OpenPanelConfirmRequest | _SavePanelBasenameRequest | _SavePanelConfirmRequest,
     *,
     readback: bool = False,
 ) -> _Reply:
@@ -1324,7 +1450,7 @@ async def _dialog_inspect_call_async(
 
 def _ui_tree_call(
     transport: ToolsCallTransport,
-    request: _DialogCancelRequest | _OpenPanelConfirmRequest | _SavePanelBasenameRequest,
+    request: _DialogCancelRequest | _OpenPanelConfirmRequest | _SavePanelBasenameRequest | _SavePanelConfirmRequest,
 ) -> _Reply:
     try:
         return _reply(transport(UI_TREE_TOOL, request.tree_arguments, timeout=request.request_timeout_seconds))
@@ -1336,7 +1462,7 @@ def _ui_tree_call(
 
 async def _ui_tree_call_async(
     transport: AsyncToolsCallTransport,
-    request: _DialogCancelRequest | _OpenPanelConfirmRequest | _SavePanelBasenameRequest,
+    request: _DialogCancelRequest | _OpenPanelConfirmRequest | _SavePanelBasenameRequest | _SavePanelConfirmRequest,
 ) -> _Reply:
     try:
         return _reply(await transport(UI_TREE_TOOL, request.tree_arguments, timeout=request.request_timeout_seconds))
@@ -1349,7 +1475,8 @@ async def _ui_tree_call_async(
 
 
 def _dialog_summary_kind(
-    reply: _Reply, request: _DialogCancelRequest | _OpenPanelConfirmRequest | _SavePanelBasenameRequest,
+    reply: _Reply,
+    request: _DialogCancelRequest | _OpenPanelConfirmRequest | _SavePanelBasenameRequest | _SavePanelConfirmRequest,
 ) -> str:
     if reply.data is None:
         return "incomplete"
@@ -1665,6 +1792,62 @@ def _save_panel_basename_tree_observation(
     )
 
 
+def _save_panel_confirm_tree_observation(
+    reply: _Reply, request: _SavePanelConfirmRequest,
+) -> tuple[str, _SavePanelConfirmTreeObservation | None]:
+    kind, owner_tree = _owner_rooted_tree_observation(
+        reply, app=request.app, owner_window_ref=request.owner_window_ref, require_owner_ref=True,
+    )
+    if kind != "ready" or owner_tree is None:
+        return kind, None
+    tree = owner_tree.tree
+    if not _tree_subtree_complete(tree) or not _tree_refs_are_unique(tree):
+        return "incomplete", None
+    sheets = [child for child in tree["children"] if child.get("role") == "AXSheet"]
+    if len(sheets) != 1:
+        return "unsupported", None
+    sheet = sheets[0]
+    sheet_ref = sheet.get("ref")
+    if (type(sheet_ref) is not str or sheet_ref == request.owner_window_ref or
+            not sheet_ref.startswith(owner_tree.snapshot + ".") or
+            not _tree_subtree_complete(sheet)):
+        return "incomplete", None
+    fields = _exact_label_text_fields(sheet, request.expected_filename_field_label)
+    buttons = _exact_label_buttons(sheet, request.save_button_label)
+    if len(fields) != 1 or len(buttons) != 1:
+        return "unsupported", None
+    field, button = fields[0], buttons[0]
+    field_ref = field.get("ref")
+    button_ref = button.get("ref")
+    if (type(field_ref) is not str or field_ref == request.owner_window_ref or field_ref == sheet_ref or
+            not field_ref.startswith(owner_tree.snapshot + ".") or type(field.get("value")) is not str or
+            type(button_ref) is not str or button_ref == request.owner_window_ref or button_ref == sheet_ref or
+            not button_ref.startswith(owner_tree.snapshot + ".") or type(button.get("actions")) is not list):
+        return "incomplete", None
+    if field["value"] != request.expected_basename:
+        return "value_mismatch", None
+    if "press" not in button["actions"]:
+        return "unsupported", None
+    return "ready", _SavePanelConfirmTreeObservation(
+        app=owner_tree.app, bundle_id=owner_tree.bundle_id, snapshot=owner_tree.snapshot,
+        sheet_ref=sheet_ref, field_ref=field_ref, button_ref=button_ref, tree=tree,
+    )
+
+
+def _same_save_panel_confirm_tree(
+    first: _SavePanelConfirmTreeObservation, second: _SavePanelConfirmTreeObservation,
+) -> bool:
+    return (
+        first.app == second.app
+        and first.bundle_id == second.bundle_id
+        and first.snapshot == second.snapshot
+        and first.sheet_ref == second.sheet_ref
+        and first.field_ref == second.field_ref
+        and first.button_ref == second.button_ref
+        and first.tree == second.tree
+    )
+
+
 def _same_save_panel_basename_tree(
     first: _SavePanelBasenameTreeObservation, second: _SavePanelBasenameTreeObservation,
 ) -> bool:
@@ -1858,6 +2041,30 @@ async def _press_action_call_async(
         return False
 
 
+def _save_panel_confirm_action_call(
+    transport: ToolsCallTransport, request: _SavePanelConfirmRequest, ref: str,
+) -> bool:
+    arguments = {"app": request.app, "ref": ref, "action": "press", "background": True}
+    try:
+        raw = transport(ACTION_TOOL, arguments, timeout=request.request_timeout_seconds)
+        return _exact_unsupported_action_error(raw, "press")
+    except Exception:
+        return False
+
+
+async def _save_panel_confirm_action_call_async(
+    transport: AsyncToolsCallTransport, request: _SavePanelConfirmRequest, ref: str,
+) -> bool:
+    arguments = {"app": request.app, "ref": ref, "action": "press", "background": True}
+    try:
+        raw = await transport(ACTION_TOOL, arguments, timeout=request.request_timeout_seconds)
+        return _exact_unsupported_action_error(raw, "press")
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        return False
+
+
 def _save_panel_action_reply(raw: Any) -> _Reply:
     reply = _reply(raw)
     if reply.error_code != "ACTION_UNSUPPORTED":
@@ -1956,9 +2163,46 @@ def _after_save_panel_basename_action(
     )
 
 
+def _save_panel_confirm_visual_handoff(
+    *, action_attempted: bool = False,
+) -> NativeSavePanelConfirmResult:
+    return NativeSavePanelConfirmResult(
+        status="visual_handoff",
+        action_attempted=action_attempted,
+        panel_closed=False if action_attempted else None,
+        fallback=VISUAL_FALLBACK,
+        fallback_guidance=DIALOG_SAVE_CONFIRM_VISUAL_GUIDANCE,
+    )
+
+
+def _after_save_panel_confirm(
+    reply: _Reply,
+    request: _SavePanelConfirmRequest,
+    *,
+    exact_unsupported: bool,
+    was_cancelled: bool,
+) -> NativeSavePanelConfirmResult:
+    kind = _dialog_summary_kind(reply, request)
+    if kind == "closed":
+        return NativeSavePanelConfirmResult(
+            status="verified", action_attempted=True, panel_closed=True, verified=True,
+        )
+    if was_cancelled:
+        return NativeSavePanelConfirmResult(
+            status="cancelled", action_attempted=True,
+            panel_closed=False if kind == "matching" else None,
+        )
+    if exact_unsupported and kind == "matching":
+        return _save_panel_confirm_visual_handoff(action_attempted=True)
+    return NativeSavePanelConfirmResult(
+        status="outcome_unknown", action_attempted=True,
+        panel_closed=False if kind == "matching" else None,
+    )
+
+
 async def _observe_dialog_after_action_async(
     transport: AsyncToolsCallTransport,
-    request: _DialogCancelRequest | _OpenPanelConfirmRequest,
+    request: _DialogCancelRequest | _OpenPanelConfirmRequest | _SavePanelConfirmRequest,
     *,
     readback: bool = False,
 ) -> tuple[_Reply, bool]:
@@ -2769,19 +3013,206 @@ async def run_native_save_panel_basename_workflow_async(
     )
 
 
+def run_native_save_panel_confirm_workflow(
+    transport: ToolsCallTransport,
+    *,
+    confirm_save: bool,
+    app: str,
+    owner_window_ref: str,
+    expected_filename_field_label: str,
+    expected_basename: str,
+    save_button_label: str,
+    request_timeout_seconds: float = 10.0,
+    cancelled: Callable[[], bool] | None = None,
+) -> NativeSavePanelConfirmResult:
+    """Press one authorized Save button and verify only owner-bound panel closure."""
+
+    request = _save_panel_confirm_request(
+        transport,
+        confirm_save=confirm_save,
+        app=app,
+        owner_window_ref=owner_window_ref,
+        expected_filename_field_label=expected_filename_field_label,
+        expected_basename=expected_basename,
+        save_button_label=save_button_label,
+        request_timeout_seconds=request_timeout_seconds,
+        cancelled=cancelled,
+    )
+    if _dialog_cancelled(request):
+        return NativeSavePanelConfirmResult(status="cancelled")
+    inspected = _dialog_inspect_call(transport, request)
+    if _dialog_cancelled(request):
+        return NativeSavePanelConfirmResult(status="cancelled")
+    if inspected.error_code == "TIMEOUT":
+        return NativeSavePanelConfirmResult(status="outcome_unknown")
+    inspected_kind = _dialog_summary_kind(inspected, request)
+    if inspected_kind == "incomplete":
+        return _save_panel_confirm_visual_handoff()
+    if inspected_kind != "matching":
+        return NativeSavePanelConfirmResult(status="needs_review")
+
+    first_reply = _ui_tree_call(transport, request)
+    if _dialog_cancelled(request):
+        return NativeSavePanelConfirmResult(status="cancelled")
+    if first_reply.error_code == "TIMEOUT":
+        return NativeSavePanelConfirmResult(status="outcome_unknown")
+    first_kind, first_tree = _save_panel_confirm_tree_observation(first_reply, request)
+    if first_kind == "target_mismatch" or first_kind == "value_mismatch":
+        return NativeSavePanelConfirmResult(status="needs_review")
+    if first_kind != "ready" or first_tree is None:
+        return _save_panel_confirm_visual_handoff()
+
+    rechecked = _dialog_inspect_call(transport, request)
+    if _dialog_cancelled(request):
+        return NativeSavePanelConfirmResult(status="cancelled")
+    if rechecked.error_code == "TIMEOUT":
+        return NativeSavePanelConfirmResult(status="outcome_unknown")
+    rechecked_kind = _dialog_summary_kind(rechecked, request)
+    if rechecked_kind == "incomplete":
+        return _save_panel_confirm_visual_handoff()
+    if rechecked_kind != "matching":
+        return NativeSavePanelConfirmResult(status="needs_review")
+    second_reply = _ui_tree_call(transport, request)
+    if _dialog_cancelled(request):
+        return NativeSavePanelConfirmResult(status="cancelled")
+    if second_reply.error_code == "TIMEOUT":
+        return NativeSavePanelConfirmResult(status="outcome_unknown")
+    second_kind, second_tree = _save_panel_confirm_tree_observation(second_reply, request)
+    if second_kind == "target_mismatch" or second_kind == "value_mismatch":
+        return NativeSavePanelConfirmResult(status="needs_review")
+    if second_kind != "ready" or second_tree is None:
+        return _save_panel_confirm_visual_handoff()
+    if not _same_save_panel_confirm_tree(first_tree, second_tree):
+        return _save_panel_confirm_visual_handoff()
+    if _dialog_cancelled(request):
+        return NativeSavePanelConfirmResult(status="cancelled")
+
+    exact_unsupported = _save_panel_confirm_action_call(transport, request, second_tree.button_ref)
+    readback = _dialog_inspect_call(transport, request, readback=True)
+    return _after_save_panel_confirm(
+        readback, request, exact_unsupported=exact_unsupported,
+        was_cancelled=_dialog_cancelled(request),
+    )
+
+
+async def run_native_save_panel_confirm_workflow_async(
+    transport: AsyncToolsCallTransport,
+    *,
+    confirm_save: bool,
+    app: str,
+    owner_window_ref: str,
+    expected_filename_field_label: str,
+    expected_basename: str,
+    save_button_label: str,
+    request_timeout_seconds: float = 10.0,
+    cancelled: Callable[[], bool] | None = None,
+) -> NativeSavePanelConfirmResult:
+    """Async counterpart using the caller's existing async MCP transport."""
+
+    request = _save_panel_confirm_request(
+        transport,
+        confirm_save=confirm_save,
+        app=app,
+        owner_window_ref=owner_window_ref,
+        expected_filename_field_label=expected_filename_field_label,
+        expected_basename=expected_basename,
+        save_button_label=save_button_label,
+        request_timeout_seconds=request_timeout_seconds,
+        cancelled=cancelled,
+    )
+    if _dialog_cancelled(request) or _async_task_cancellation_pending():
+        return NativeSavePanelConfirmResult(status="cancelled")
+    try:
+        inspected = await _dialog_inspect_call_async(transport, request)
+    except asyncio.CancelledError:
+        return NativeSavePanelConfirmResult(status="cancelled")
+    if _dialog_cancelled(request):
+        return NativeSavePanelConfirmResult(status="cancelled")
+    if inspected.error_code == "TIMEOUT":
+        return NativeSavePanelConfirmResult(status="outcome_unknown")
+    inspected_kind = _dialog_summary_kind(inspected, request)
+    if inspected_kind == "incomplete":
+        return _save_panel_confirm_visual_handoff()
+    if inspected_kind != "matching":
+        return NativeSavePanelConfirmResult(status="needs_review")
+
+    try:
+        first_reply = await _ui_tree_call_async(transport, request)
+    except asyncio.CancelledError:
+        return NativeSavePanelConfirmResult(status="cancelled")
+    if _dialog_cancelled(request):
+        return NativeSavePanelConfirmResult(status="cancelled")
+    if first_reply.error_code == "TIMEOUT":
+        return NativeSavePanelConfirmResult(status="outcome_unknown")
+    first_kind, first_tree = _save_panel_confirm_tree_observation(first_reply, request)
+    if first_kind == "target_mismatch" or first_kind == "value_mismatch":
+        return NativeSavePanelConfirmResult(status="needs_review")
+    if first_kind != "ready" or first_tree is None:
+        return _save_panel_confirm_visual_handoff()
+
+    try:
+        rechecked = await _dialog_inspect_call_async(transport, request)
+    except asyncio.CancelledError:
+        return NativeSavePanelConfirmResult(status="cancelled")
+    if _dialog_cancelled(request):
+        return NativeSavePanelConfirmResult(status="cancelled")
+    if rechecked.error_code == "TIMEOUT":
+        return NativeSavePanelConfirmResult(status="outcome_unknown")
+    rechecked_kind = _dialog_summary_kind(rechecked, request)
+    if rechecked_kind == "incomplete":
+        return _save_panel_confirm_visual_handoff()
+    if rechecked_kind != "matching":
+        return NativeSavePanelConfirmResult(status="needs_review")
+    try:
+        second_reply = await _ui_tree_call_async(transport, request)
+    except asyncio.CancelledError:
+        return NativeSavePanelConfirmResult(status="cancelled")
+    if _dialog_cancelled(request):
+        return NativeSavePanelConfirmResult(status="cancelled")
+    if second_reply.error_code == "TIMEOUT":
+        return NativeSavePanelConfirmResult(status="outcome_unknown")
+    second_kind, second_tree = _save_panel_confirm_tree_observation(second_reply, request)
+    if second_kind == "target_mismatch" or second_kind == "value_mismatch":
+        return NativeSavePanelConfirmResult(status="needs_review")
+    if second_kind != "ready" or second_tree is None:
+        return _save_panel_confirm_visual_handoff()
+    if not _same_save_panel_confirm_tree(first_tree, second_tree):
+        return _save_panel_confirm_visual_handoff()
+    if _dialog_cancelled(request):
+        return NativeSavePanelConfirmResult(status="cancelled")
+
+    try:
+        exact_unsupported = await _save_panel_confirm_action_call_async(
+            transport, request, second_tree.button_ref,
+        )
+        action_cancelled = False
+    except asyncio.CancelledError:
+        exact_unsupported = False
+        action_cancelled = True
+    readback, readback_cancelled = await _observe_dialog_after_action_async(
+        transport, request, readback=True,
+    )
+    return _after_save_panel_confirm(
+        readback, request, exact_unsupported=exact_unsupported,
+        was_cancelled=(action_cancelled or readback_cancelled or _dialog_cancelled(request)),
+    )
+
+
 __all__ = [
     "ACTION_TOOL", "DIALOG_CANCEL_VISUAL_GUIDANCE", "DIALOG_CONFIRM_VISUAL_GUIDANCE",
-    "DIALOG_SAVE_BASENAME_VISUAL_GUIDANCE", "DIALOG_INSPECT_TOOL",
+    "DIALOG_SAVE_BASENAME_VISUAL_GUIDANCE", "DIALOG_SAVE_CONFIRM_VISUAL_GUIDANCE", "DIALOG_INSPECT_TOOL",
     "FIND_TOOL", "UI_TREE_TOOL", "VISUAL_FALLBACK", "VISUAL_FALLBACK_GUIDANCE", "WAIT_TOOL",
     "AsyncToolsCallTransport",
     "NativeDialogCancelResult", "NativeDialogCancelWorkflowInputError", "NativeSearchFieldResult",
     "NativeOpenPanelConfirmResult", "NativeOpenPanelConfirmWorkflowInputError",
     "NativeOpenPanelReceiverReceiptResult", "NativeOpenPanelReceiverReceiptWorkflowInputError",
     "NativeSavePanelBasenameResult", "NativeSavePanelBasenameWorkflowInputError",
+    "NativeSavePanelConfirmResult", "NativeSavePanelConfirmWorkflowInputError",
     "NativeSearchWorkflowInputError",
     "ToolsCallTransport", "run_native_dialog_cancel_workflow", "run_native_dialog_cancel_workflow_async",
     "run_native_open_panel_confirm_workflow", "run_native_open_panel_confirm_workflow_async",
     "run_native_open_panel_receiver_receipt_workflow", "run_native_open_panel_receiver_receipt_workflow_async",
     "run_native_save_panel_basename_workflow", "run_native_save_panel_basename_workflow_async",
+    "run_native_save_panel_confirm_workflow", "run_native_save_panel_confirm_workflow_async",
     "run_native_search_field_workflow", "run_native_search_field_workflow_async",
 ]
