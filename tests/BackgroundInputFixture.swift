@@ -425,7 +425,7 @@ private final class FixtureMouseTargetView: NSView {
     private var mouseUpModifierMasks: [Int] = []
     private var receiverMouseGestureEvents: [[String: Any]] = []
     private var mouseHoldDurationsSeconds: [Double] = []
-    private var mouseDownEventTimestamp: Double?
+    private var mouseDownReceiverUptime: Double?
     private var scrollWheelCount = 0
     private var scrollWheelEvents: [[String: Any]] = []
     private var enterCount = 0
@@ -511,11 +511,12 @@ private final class FixtureMouseTargetView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        let receiverUptime = ProcessInfo.processInfo.systemUptime
         mouseDownCount += 1
         mouseDownModifierMasks.append(Int(event.modifierFlags.rawValue))
         awaitingMouseUp = true
-        mouseDownEventTimestamp = event.timestamp
-        recordMouseGestureEvent(event, type: "leftMouseDown")
+        mouseDownReceiverUptime = receiverUptime
+        recordMouseGestureEvent(event, type: "leftMouseDown", receiverUptime: receiverUptime)
         _ = window?.makeFirstResponder(self)
         writeReceipt()
     }
@@ -527,14 +528,14 @@ private final class FixtureMouseTargetView: NSView {
 
     override func mouseUp(with event: NSEvent) {
         guard awaitingMouseUp else { return }
+        let receiverUptime = ProcessInfo.processInfo.systemUptime
         awaitingMouseUp = false
         mouseUpCount += 1
         mouseUpModifierMasks.append(Int(event.modifierFlags.rawValue))
-        let receiverUptime = ProcessInfo.processInfo.systemUptime
-        if let mouseDownEventTimestamp {
-            mouseHoldDurationsSeconds.append(event.timestamp - mouseDownEventTimestamp)
+        if let mouseDownReceiverUptime {
+            mouseHoldDurationsSeconds.append(receiverUptime - mouseDownReceiverUptime)
         }
-        mouseDownEventTimestamp = nil
+        mouseDownReceiverUptime = nil
         recordMouseGestureEvent(event, type: "leftMouseUp", receiverUptime: receiverUptime)
         clickCount += 1
         needsDisplay = true
@@ -560,9 +561,10 @@ private final class FixtureMouseTargetView: NSView {
     }
 
     override func keyDown(with event: NSEvent) {
+        let receiverUptime = ProcessInfo.processInfo.systemUptime
         receiverKeyDownCount += 1
         if receiverKeyDownUptimes[event.keyCode] == nil {
-            receiverKeyDownUptimes[event.keyCode] = ProcessInfo.processInfo.systemUptime
+            receiverKeyDownUptimes[event.keyCode] = receiverUptime
             receiverKeyDownEventTimestamps[event.keyCode] = event.timestamp
         }
         if event.keyCode == 36 || event.keyCode == 76 || event.characters?.contains("\r") == true {
@@ -586,8 +588,8 @@ private final class FixtureMouseTargetView: NSView {
     }
 
     override func keyUp(with event: NSEvent) {
-        receiverKeyUpCount += 1
         let receiverUptime = ProcessInfo.processInfo.systemUptime
+        receiverKeyUpCount += 1
         if let keyDownReceiverUptime = receiverKeyDownUptimes.removeValue(forKey: event.keyCode) {
             let keyDownEventTimestamp = receiverKeyDownEventTimestamps.removeValue(forKey: event.keyCode)
             receiverKeyHoldDurations.append([
@@ -596,7 +598,7 @@ private final class FixtureMouseTargetView: NSView {
                 "key_up_event_timestamp_seconds": event.timestamp,
                 "key_down_receiver_uptime_seconds": keyDownReceiverUptime,
                 "key_up_receiver_uptime_seconds": receiverUptime,
-                "duration_seconds": keyDownEventTimestamp.map { event.timestamp - $0 } as Any? ?? NSNull()
+                "duration_seconds": receiverUptime - keyDownReceiverUptime
             ])
             if receiverKeyHoldDurations.count > 32 { receiverKeyHoldDurations.removeFirst() }
         }

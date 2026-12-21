@@ -328,12 +328,22 @@ def target_point_to_window_local(point, target, receipt):
             not is_finite_number(target_rect.get(key)) for key in ("x", "y", "width", "height")) \
             or target_rect["width"] <= 0 or target_rect["height"] <= 0:
         raise AssertionError("The fixture receipt omitted its target window-local rectangle")
-    relative_x = (point["x"] - target["x"]) / target["width"]
-    relative_y = (point["y"] - target["y"]) / target["height"]
+    relative_x = (point["x"] - target["x"]) / target["width"] + 0.5
+    relative_y = (point["y"] - target["y"]) / target["height"] + 0.5
     if not 0 <= relative_x <= 1 or not 0 <= relative_y <= 1:
         raise AssertionError("A screenshot-anchored gesture point was outside the detected target")
     return (target_rect["x"] + relative_x * target_rect["width"],
             target_rect["y"] + (1 - relative_y) * target_rect["height"])
+
+
+def fixture_target_point(target, relative_x, relative_y, *, image_width, image_height):
+    point = {
+        "x": int(round(target["x"] + (relative_x - 0.5) * target["width"])),
+        "y": int(round(target["y"] + (relative_y - 0.5) * target["height"])),
+    }
+    if not 0 <= point["x"] < image_width or not 0 <= point["y"] < image_height:
+        raise AssertionError("A relative fixture target point fell outside the exact screenshot")
+    return point
 
 
 def assert_receiver_point(event, expected, *, window_number, label, tolerance=2.0):
@@ -1320,10 +1330,9 @@ def run_computer_use_acceptance(mcp, *, fixture_executable, app, suffix, bundle_
     remember_gesture_frame(gesture_capture, double_clicked["screenshot_id"], "Gesture setup screenshot")
 
     def target_point(relative_x, relative_y):
-        return {
-            "x": int(round(gesture_target["x"] + gesture_target["width"] * relative_x)),
-            "y": int(round(gesture_target["y"] + gesture_target["height"] * relative_y)),
-        }
+        return fixture_target_point(
+            gesture_target, relative_x, relative_y,
+            image_width=gesture_capture["width"], image_height=gesture_capture["height"])
 
     drag_start = target_point(0.18, 0.28)
     drag_waypoints = [target_point(0.38, 0.72), target_point(0.62, 0.30), target_point(0.82, 0.68)]
@@ -1355,9 +1364,7 @@ def run_computer_use_acceptance(mcp, *, fixture_executable, app, suffix, bundle_
         enters=after_token_replay["enter_count"], focused=True,
         additional_counts={"mouse_hold_duration_count": len(after_token_replay["mouse_hold_durations_seconds"]) + 1},
         mcp=mcp, bundle_id=bundle_id, expected_pid=fixture_pid)
-    expected_drag_ground_truth = fixture_input_ground_truth(after_token_replay)
-    for key in ("mouse_down_count", "mouse_up_count", "click_count"):
-        expected_drag_ground_truth[key] += 1
+    expected_drag_ground_truth = expected_ground_truth_after_unmodified_mouse_gesture(after_token_replay)
     if fixture_input_ground_truth(drag_receipt) != expected_drag_ground_truth \
             or drag_receipt.get("mouse_button_is_down") is not False \
             or drag_receipt.get("receiver_held_key_codes") != []:
@@ -1402,9 +1409,7 @@ def run_computer_use_acceptance(mcp, *, fixture_executable, app, suffix, bundle_
         additional_counts={"mouse_hold_duration_count": len(drag_receipt["mouse_hold_durations_seconds"]) + 1,
                            "receiver_mouse_gesture_event_count": held_click_event_count_before + 2},
         mcp=mcp, bundle_id=bundle_id, expected_pid=fixture_pid)
-    expected_click_ground_truth = fixture_input_ground_truth(drag_receipt)
-    for key in ("mouse_down_count", "mouse_up_count", "click_count"):
-        expected_click_ground_truth[key] += 1
+    expected_click_ground_truth = expected_ground_truth_after_unmodified_mouse_gesture(drag_receipt)
     if fixture_input_ground_truth(held_click_receipt) != expected_click_ground_truth \
             or held_click_receipt.get("mouse_button_is_down") is not False \
             or held_click_receipt.get("receiver_held_key_codes") != []:
@@ -1558,6 +1563,18 @@ def fixture_input_ground_truth(receipt):
         "receiver_key_down_count", "text_input_event_count", "text",
     )
     return {key: receipt.get(key) for key in fields}
+
+
+def expected_ground_truth_after_unmodified_mouse_gesture(receipt):
+    expected = fixture_input_ground_truth(receipt)
+    for key in ("mouse_down_count", "mouse_up_count", "click_count"):
+        expected[key] += 1
+    for key in ("mouse_down_modifier_masks", "mouse_up_modifier_masks"):
+        masks = expected[key]
+        if not isinstance(masks, list):
+            raise AssertionError(f"The fixture receipt omitted its {key} list")
+        expected[key] = [*masks, 0]
+    return expected
 
 
 def assert_input_refused(error, label, input_kind="mouse"):
