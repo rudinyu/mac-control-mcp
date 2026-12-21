@@ -878,7 +878,18 @@ def run_computer_use_acceptance(mcp, *, fixture_executable, app, suffix, bundle_
                     "y": initial_target["y"], "background": True, "full_resolution": True}
     refuse({**initial_base, "screenshot_id": "wrong-" + initial["screenshot_id"]},
            "STALE_SCREENSHOT", "wrong screenshot ID")
-    refuse({**initial_base, "method": "sky_click", "modifiers": ["shift"]},
+    modifier_capture, modifier_image, error = computer_use_request(
+        mcp, bundle_id, "screenshot", background=True, full_resolution=True)
+    if error is not None:
+        raise AssertionError(f"Fresh screenshot before SkyLight modifier refusal failed: {error.get('code')}")
+    modifier_target = assert_computer_use_frame(
+        fixture_executable, app, suffix, modifier_capture, modifier_image, fixture_pid=fixture_pid)
+    if modifier_target["clicked"] or modifier_target["text_visible"] or modifier_target["enter_visible"]:
+        raise AssertionError("SkyLight modifier refusal started from an already changed target")
+    modifier_base = {"screenshot_id": modifier_capture["screenshot_id"],
+                     "x": modifier_target["x"], "y": modifier_target["y"],
+                     "background": True, "full_resolution": True}
+    refuse({**modifier_base, "method": "sky_click", "modifiers": ["shift"]},
            "ACTION_UNSUPPORTED", "SkyLight click with a mouse modifier")
     for change, expected, label in [
         ({"app": original_bundle}, "STALE_SCREENSHOT", "screenshot ID paired with another running app"),
@@ -1039,19 +1050,6 @@ def run_computer_use_acceptance(mcp, *, fixture_executable, app, suffix, bundle_
             or not type_target["text_visible"] or type_target["enter_visible"] \
             or type_receipt.get("text") != unicode_text or type_receipt.get("click_count") != 1:
         raise AssertionError("Unicode input did not return a new frame with exactly one AppKit text receipt")
-    typed_ground_truth = fixture_input_ground_truth(type_receipt)
-    _, _, consumed_token_error = computer_use_request(
-        mcp, bundle_id, "type", screenshot_id=clicked["screenshot_id"],
-        text="duplicate-must-not-be-entered", background=True, full_resolution=True)
-    if consumed_token_error is None or consumed_token_error.get("code") != "STALE_SCREENSHOT":
-        raise AssertionError(f"Reusing the click screenshot token after typing was not refused: {consumed_token_error!r}")
-    assert_input_refused(consumed_token_error, "Reusing a consumed click screenshot token", input_kind="keyboard")
-    after_token_replay = wait_fixture_receipt(
-        receipt_path, mouse_down=1, mouse_up=1, clicks=1, scroll_count=accepted_scroll_count,
-        text=unicode_text, enters=0, focused=True, mcp=mcp, bundle_id=bundle_id,
-        expected_pid=fixture_pid)
-    if fixture_input_ground_truth(after_token_replay) != typed_ground_truth:
-        raise AssertionError("Reusing a consumed screenshot token changed the fixture input receipt")
     progress("one Unicode input matched the AppKit receipt and appeared in the returned frame")
 
     pointer_before = cursor_sample(mcp)
@@ -1181,6 +1179,22 @@ def run_computer_use_acceptance(mcp, *, fixture_executable, app, suffix, bundle_
             or not double_click_target["clicked"] or not double_click_target["text_visible"] \
             or not double_click_target["enter_visible"]:
         raise AssertionError("Modifier double-click did not return a fresh frame with the fixture state intact")
+
+    # Check the consumed click token only after all authorized input is complete. The failed replay
+    # invalidates screenshot session state, so it must not precede the Enter or double-click checks.
+    _, _, consumed_token_error = computer_use_request(
+        mcp, bundle_id, "type", screenshot_id=clicked["screenshot_id"],
+        text="duplicate-must-not-be-entered", background=True, full_resolution=True)
+    if consumed_token_error is None or consumed_token_error.get("code") != "STALE_SCREENSHOT":
+        raise AssertionError(f"Reusing the click screenshot token after typing was not refused: {consumed_token_error!r}")
+    assert_input_refused(consumed_token_error, "Reusing a consumed click screenshot token", input_kind="keyboard")
+    after_token_replay = wait_fixture_receipt(
+        receipt_path, mouse_down=3, mouse_up=3, clicks=3, scroll_count=accepted_scroll_count,
+        text=unicode_text, enters=1, focused=True, mcp=mcp, bundle_id=bundle_id,
+        expected_pid=fixture_pid)
+    if fixture_input_ground_truth(after_token_replay) != fixture_input_ground_truth(double_click_receipt):
+        raise AssertionError("Reusing a consumed screenshot token changed the final fixture input receipt")
+    assert_front_unchanged(mcp, original_bundle, original_name, bundle_id)
     progress("background single/double click reached the AppKit responder with the exact modifier masks")
 
     ax_calls = [name for name in mcp.tool_calls[calls_before:] if name in forbidden]
