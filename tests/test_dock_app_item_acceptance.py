@@ -34,6 +34,9 @@ BUILD_ROOT = PROJECT_ROOT / ".build"
 FIXTURE_TIMEOUT_SECONDS = 15
 PROCESS_GRACE_SECONDS = 3
 MCP_TIMEOUT_SECONDS = 15
+DOCK_NOT_FOUND_STATUSES = frozenset({"none", "unknown", "unavailable"})
+INVALID_DOCK_STATUS = "invalid_response"
+DOCK_DIAGNOSTIC_STATUSES = DOCK_NOT_FOUND_STATUSES | {INVALID_DOCK_STATUS}
 
 
 class SafeSkip(Exception):
@@ -45,9 +48,14 @@ class SafeSkip(Exception):
 
 
 class AcceptanceFailure(RuntimeError):
-    def __init__(self, message: str, reason_code: str):
+    def __init__(self, message: str, reason_code: str, dock_status: str | None = None):
         super().__init__(message)
         self.reason_code = reason_code
+        self.dock_status = (
+            dock_status
+            if isinstance(dock_status, str) and dock_status in DOCK_DIAGNOSTIC_STATUSES
+            else None
+        )
 
 
 def _reason_code_for(error: Exception) -> str:
@@ -381,12 +389,25 @@ def _assert_fixture_apps(mcp: MCPClient, expected: list[tuple[str, str, int]]) -
         )
 
 
+def _safe_dock_status(result: object) -> str:
+    if not isinstance(result, dict):
+        return INVALID_DOCK_STATUS
+    status = result.get("status")
+    complete = result.get("complete")
+    if isinstance(status, str) and status == "none" and complete is True:
+        return "none"
+    if isinstance(status, str) and status in {"unknown", "unavailable"} and complete is False:
+        return status
+    return INVALID_DOCK_STATUS
+
+
 def _assert_unique_bundle_result(
-    result: dict | None, bundle_id: str, pid: int, title: str
+    result: object, bundle_id: str, pid: int, title: str
 ) -> None:
     if not isinstance(result, dict) or result.get("status") != "found":
         raise AcceptanceFailure(
-            "unique exact bundle query returned no item", reason_code="DOCK-05"
+            "unique exact bundle query returned no item", reason_code="DOCK-05",
+            dock_status=_safe_dock_status(result),
         )
     if result.get("complete") is not True:
         raise AcceptanceFailure(
@@ -520,8 +541,14 @@ def _run_acceptance(server: Path) -> int:
             })
             result_code = 0
     except Exception as exc:
+        dock_status = (
+            f", dock_status={exc.dock_status}"
+            if isinstance(exc, AcceptanceFailure) and exc.dock_status is not None
+            else ""
+        )
         print(
-            f"FAIL: synthetic Dock acceptance stopped safely (reason_code={_reason_code_for(exc)}).",
+            f"FAIL: synthetic Dock acceptance stopped safely "
+            f"(reason_code={_reason_code_for(exc)}{dock_status}).",
             file=sys.stderr,
         )
     finally:
@@ -638,6 +665,84 @@ class RunnerContractTests(unittest.TestCase):
         self.assertIn("reason_code=RUN-99", unexpected_output.getvalue())
         for sensitive_value in (bundle_id, str(pid), secret_path, title):
             self.assertNotIn(sensitive_value, unexpected_output.getvalue())
+
+    def test_not_found_status_output_is_enum_only_and_privacy_safe(self) -> None:
+        bundle_id = "org.example.private.fixture"
+        title = "Private Fixture App"
+        pid = 48291
+        secret_path = "/private/tmp/private-fixture-server"
+        private_message = "private AX evidence for org.example.private.fixture"
+        cases = (
+            ({"status": "none", "complete": True}, "none"),
+            ({"status": "unknown", "complete": False}, "unknown"),
+            ({"status": "unavailable", "complete": False}, "unavailable"),
+            ({"status": "none", "complete": False}, INVALID_DOCK_STATUS),
+            ({"status": "unknown", "complete": True}, INVALID_DOCK_STATUS),
+            ({"status": "unavailable", "complete": 1}, INVALID_DOCK_STATUS),
+            ({"status": "unexpected private status", "complete": False}, INVALID_DOCK_STATUS),
+            ({"message": private_message}, INVALID_DOCK_STATUS),
+            (None, INVALID_DOCK_STATUS),
+            (["unavailable", private_message], INVALID_DOCK_STATUS),
+        )
+
+        for dock_result, expected_status in cases:
+            with self.subTest(expected_status=expected_status, result_type=type(dock_result).__name__):
+                client = mock.Mock()
+                setattr(client, "assert_desktop_unchanged", mock.Mock())
+                client.call_tool.side_effect = [
+                    {"runtime": {"version": "fixture-test"}},
+                    dock_result,
+                ]
+                process = mock.Mock()
+                process.pid = pid
+                temporary_bundle = Path("/private/tmp/Private Fixture App.app")
+                output = StringIO()
+                with mock.patch(__name__ + ".MCPClient", return_value=client), \
+                        mock.patch(__name__ + "._build_fixture", return_value=Path("/private/tmp/fixture-bin")), \
+                        mock.patch(
+                            __name__ + "._package_fixture",
+                            return_value=(temporary_bundle, bundle_id),
+                        ), \
+                        mock.patch(__name__ + "._launch_fixture", return_value=process), \
+                        mock.patch(__name__ + "._assert_fixture_apps"), \
+                        mock.patch(__name__ + "._stop_owned_process"), \
+                        mock.patch(__name__ + ".shutil.rmtree"), \
+                        redirect_stderr(output):
+                    self.assertEqual(_run_acceptance(Path(secret_path)), 1)
+
+                emitted = output.getvalue()
+                self.assertIn(f"reason_code=DOCK-05, dock_status={expected_status}", emitted)
+                self.assertEqual(
+                    sum(call.args[0] == "mac_dock_app_item" for call in client.call_tool.call_args_list),
+                    1,
+                )
+                for sensitive_value in (
+                    bundle_id, title, str(pid), secret_path, str(temporary_bundle), private_message,
+                    "unexpected private status",
+                ):
+                    self.assertNotIn(sensitive_value, emitted)
+
+    def test_not_found_status_contract_maps_only_known_enum_values(self) -> None:
+        cases = (
+            ({"status": "none", "complete": True}, "none"),
+            ({"status": "unknown", "complete": False}, "unknown"),
+            ({"status": "unavailable", "complete": False}, "unavailable"),
+            ({"status": "found", "complete": True}, INVALID_DOCK_STATUS),
+            ({"status": "none"}, INVALID_DOCK_STATUS),
+            ({"status": "none", "complete": False}, INVALID_DOCK_STATUS),
+            ({"status": "unknown", "complete": True}, INVALID_DOCK_STATUS),
+            ({"status": "unavailable", "complete": None}, INVALID_DOCK_STATUS),
+            ({"status": "none", "complete": 1}, INVALID_DOCK_STATUS),
+            ({"status": "none ", "complete": True}, INVALID_DOCK_STATUS),
+            ({"status": None, "complete": False}, INVALID_DOCK_STATUS),
+            ({}, INVALID_DOCK_STATUS),
+            (None, INVALID_DOCK_STATUS),
+            ({"status": ["unknown"], "complete": False}, INVALID_DOCK_STATUS),
+        )
+        for result, expected in cases:
+            with self.subTest(result=result):
+                self.assertEqual(_safe_dock_status(result), expected)
+        self.assertIsNone(AcceptanceFailure("private", "DOCK-05", "private status").dock_status)
 
     def test_unique_bundle_failure_branches_have_stable_safe_codes(self) -> None:
         bundle_id = "org.example.private.fixture"
