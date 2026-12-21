@@ -8,10 +8,11 @@ visual input. Results contain only fixed status values and booleans.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import math
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -75,6 +76,10 @@ class NativeDialogCancelWorkflowInputError(ValueError):
 
 class NativeOpenPanelConfirmWorkflowInputError(ValueError):
     """An invalid Open-panel confirmation request without caller-provided text in the message."""
+
+
+class NativeOpenPanelReceiverReceiptWorkflowInputError(ValueError):
+    """An invalid Open-panel receiver receipt request with fixed safe messages."""
 
 
 @dataclass(frozen=True)
@@ -144,6 +149,32 @@ class NativeOpenPanelConfirmResult:
             "action_attempted": self.action_attempted,
             "panel_closed": self.panel_closed,
             "verified": self.verified,
+        }
+        if self.fallback is not None:
+            result["fallback"] = self.fallback
+            result["fallback_guidance"] = self.fallback_guidance
+        return result
+
+
+@dataclass(frozen=True)
+class NativeOpenPanelReceiverReceiptResult:
+    """Privacy-preserving result separating panel closure from receiver receipt."""
+
+    status: str
+    panel_status: str
+    panel_confirmed: bool = False
+    receiver_verified: bool | None = None
+    action_attempted: bool = False
+    fallback: str | None = None
+    fallback_guidance: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "status": self.status,
+            "panel_status": self.panel_status,
+            "panel_confirmed": self.panel_confirmed,
+            "receiver_verified": self.receiver_verified,
+            "action_attempted": self.action_attempted,
         }
         if self.fallback is not None:
             result["fallback"] = self.fallback
@@ -1956,13 +1987,273 @@ async def run_native_open_panel_confirm_workflow_async(
     )
 
 
+def _open_panel_receiver_receipt_request(
+    transport: Any,
+    *,
+    app: Any,
+    owner_window_ref: Any,
+    expected_panel_kind: Any,
+    expected_basename: Any,
+    confirm_button_label: Any,
+    request_timeout_seconds: Any,
+    cancelled: Any,
+    receiver_observer: Any,
+) -> _OpenPanelConfirmRequest:
+    if not callable(receiver_observer):
+        raise NativeOpenPanelReceiverReceiptWorkflowInputError(
+            "receiver_observer must be a callable read-only receipt observer",
+        )
+    return _open_panel_confirm_request(
+        transport,
+        app=app,
+        owner_window_ref=owner_window_ref,
+        expected_panel_kind=expected_panel_kind,
+        expected_basename=expected_basename,
+        confirm_button_label=confirm_button_label,
+        request_timeout_seconds=request_timeout_seconds,
+        cancelled=cancelled,
+    )
+
+
+def _open_panel_receipt_result_without_observer(
+    panel_result: NativeOpenPanelConfirmResult,
+) -> NativeOpenPanelReceiverReceiptResult:
+    allowed_panel_statuses = {"cancelled", "needs_review", "visual_handoff", "outcome_unknown"}
+    if panel_result.status in allowed_panel_statuses:
+        panel_status = panel_result.status
+    else:
+        panel_status = "outcome_unknown"
+    return NativeOpenPanelReceiverReceiptResult(
+        status=panel_status,
+        panel_status=panel_status,
+        panel_confirmed=False,
+        action_attempted=panel_result.action_attempted is True,
+        fallback=panel_result.fallback,
+        fallback_guidance=panel_result.fallback_guidance,
+    )
+
+
+def _open_panel_is_confirmed(panel_result: NativeOpenPanelConfirmResult) -> bool:
+    return (
+        panel_result.status == "verified"
+        and panel_result.panel_closed is True
+        and panel_result.verified is True
+    )
+
+
+def _open_panel_receiver_receipt_result(
+    receiver_verified: bool | None,
+    *,
+    action_attempted: bool,
+) -> NativeOpenPanelReceiverReceiptResult:
+    if receiver_verified is True:
+        status = "receiver_verified"
+    elif receiver_verified is False:
+        status = "receiver_not_confirmed"
+    else:
+        status = "outcome_unknown"
+    return NativeOpenPanelReceiverReceiptResult(
+        status=status,
+        panel_status="verified",
+        panel_confirmed=True,
+        receiver_verified=receiver_verified,
+        action_attempted=action_attempted,
+    )
+
+
+def _call_open_panel_receiver_observer(receiver_observer: Callable[[], bool]) -> bool | None:
+    try:
+        receipt = receiver_observer()
+    except (Exception, asyncio.CancelledError):
+        return None
+    if type(receipt) is bool:
+        return receipt
+    if inspect.iscoroutine(receipt):
+        receipt.close()
+    return None
+
+
+async def _call_open_panel_receiver_observer_async(
+    receiver_observer: Callable[[], bool | Awaitable[bool]],
+) -> bool | None:
+    try:
+        receipt = receiver_observer()
+        if inspect.isawaitable(receipt):
+            observer_task = asyncio.ensure_future(receipt)
+            while True:
+                try:
+                    receipt = await asyncio.shield(observer_task)
+                    break
+                except asyncio.CancelledError:
+                    if not observer_task.done():
+                        continue
+                    try:
+                        receipt = observer_task.result()
+                    except (Exception, asyncio.CancelledError):
+                        return None
+                    break
+    except (Exception, asyncio.CancelledError):
+        return None
+    return receipt if type(receipt) is bool else None
+
+
+def _async_task_cancellation_pending() -> bool:
+    task = asyncio.current_task()
+    return task is not None and task.cancelling() > 0
+
+
+def run_native_open_panel_receiver_receipt_workflow(
+    transport: ToolsCallTransport,
+    *,
+    app: str,
+    owner_window_ref: str,
+    expected_panel_kind: str,
+    expected_basename: str,
+    confirm_button_label: str,
+    receiver_observer: Callable[[], bool],
+    request_timeout_seconds: float = 10.0,
+    cancelled: Callable[[], bool] | None = None,
+) -> NativeOpenPanelReceiverReceiptResult:
+    """Confirm an Open panel, then inspect caller-owned receiver receipt state.
+
+    The observer must be a read-only caller-owned check of receiver-side evidence:
+    exact True means receipt is verified and exact False means it is not confirmed.
+    It takes no arguments; callers that need app-specific context may close over it.
+    The observer must be a finite, bounded check. request_timeout_seconds bounds only
+    MCP transport calls and does not cover the observer; the caller must enforce its
+    own observer bound.
+    The callback runs once only after a verified panel-closure readback. This wrapper
+    returns only fixed statuses and booleans and never serializes receiver data.
+    """
+
+    request = _open_panel_receiver_receipt_request(
+        transport,
+        app=app,
+        owner_window_ref=owner_window_ref,
+        expected_panel_kind=expected_panel_kind,
+        expected_basename=expected_basename,
+        confirm_button_label=confirm_button_label,
+        request_timeout_seconds=request_timeout_seconds,
+        cancelled=cancelled,
+        receiver_observer=receiver_observer,
+    )
+    if _dialog_cancelled(request):
+        return NativeOpenPanelReceiverReceiptResult(status="cancelled", panel_status="cancelled")
+
+    panel_result = run_native_open_panel_confirm_workflow(
+        transport,
+        app=app,
+        owner_window_ref=owner_window_ref,
+        expected_panel_kind=expected_panel_kind,
+        expected_basename=expected_basename,
+        confirm_button_label=confirm_button_label,
+        request_timeout_seconds=request_timeout_seconds,
+        cancelled=cancelled,
+    )
+    if not _open_panel_is_confirmed(panel_result):
+        return _open_panel_receipt_result_without_observer(panel_result)
+    if _dialog_cancelled(request):
+        return NativeOpenPanelReceiverReceiptResult(
+            status="cancelled",
+            panel_status="verified",
+            panel_confirmed=True,
+            action_attempted=panel_result.action_attempted is True,
+        )
+
+    receiver_verified = _call_open_panel_receiver_observer(receiver_observer)
+    return _open_panel_receiver_receipt_result(
+        receiver_verified,
+        action_attempted=panel_result.action_attempted is True,
+    )
+
+
+async def run_native_open_panel_receiver_receipt_workflow_async(
+    transport: AsyncToolsCallTransport,
+    *,
+    app: str,
+    owner_window_ref: str,
+    expected_panel_kind: str,
+    expected_basename: str,
+    confirm_button_label: str,
+    receiver_observer: Callable[[], bool | Awaitable[bool]],
+    request_timeout_seconds: float = 10.0,
+    cancelled: Callable[[], bool] | None = None,
+) -> NativeOpenPanelReceiverReceiptResult:
+    """Async counterpart that waits out an observer once it has started.
+
+    The observer must be a finite, bounded, read-only caller-owned check.
+    request_timeout_seconds bounds only MCP transport calls and does not cover the
+    observer. Once started, the workflow shields and awaits it to preserve a strict
+    boolean result, so callers must enforce the observer's own finite bound.
+    """
+
+    request = _open_panel_receiver_receipt_request(
+        transport,
+        app=app,
+        owner_window_ref=owner_window_ref,
+        expected_panel_kind=expected_panel_kind,
+        expected_basename=expected_basename,
+        confirm_button_label=confirm_button_label,
+        request_timeout_seconds=request_timeout_seconds,
+        cancelled=cancelled,
+        receiver_observer=receiver_observer,
+    )
+    if _dialog_cancelled(request) or _async_task_cancellation_pending():
+        return NativeOpenPanelReceiverReceiptResult(status="cancelled", panel_status="cancelled")
+
+    transport_cancelled = False
+
+    async def tracked_transport(
+        tool_name: str,
+        arguments: Mapping[str, Any],
+        *,
+        timeout: float,
+    ) -> Mapping[str, Any]:
+        nonlocal transport_cancelled
+        try:
+            return await transport(tool_name, arguments, timeout=timeout)
+        except asyncio.CancelledError:
+            transport_cancelled = True
+            raise
+
+    panel_result = await run_native_open_panel_confirm_workflow_async(
+        tracked_transport,
+        app=app,
+        owner_window_ref=owner_window_ref,
+        expected_panel_kind=expected_panel_kind,
+        expected_basename=expected_basename,
+        confirm_button_label=confirm_button_label,
+        request_timeout_seconds=request_timeout_seconds,
+        cancelled=cancelled,
+    )
+    if not _open_panel_is_confirmed(panel_result):
+        return _open_panel_receipt_result_without_observer(panel_result)
+    if (_dialog_cancelled(request) or transport_cancelled or
+            _async_task_cancellation_pending()):
+        return NativeOpenPanelReceiverReceiptResult(
+            status="cancelled",
+            panel_status="verified",
+            panel_confirmed=True,
+            action_attempted=panel_result.action_attempted is True,
+        )
+
+    receiver_verified = await _call_open_panel_receiver_observer_async(receiver_observer)
+    return _open_panel_receiver_receipt_result(
+        receiver_verified,
+        action_attempted=panel_result.action_attempted is True,
+    )
+
+
 __all__ = [
     "ACTION_TOOL", "DIALOG_CANCEL_VISUAL_GUIDANCE", "DIALOG_CONFIRM_VISUAL_GUIDANCE", "DIALOG_INSPECT_TOOL",
     "FIND_TOOL", "UI_TREE_TOOL", "VISUAL_FALLBACK", "VISUAL_FALLBACK_GUIDANCE", "WAIT_TOOL",
     "AsyncToolsCallTransport",
     "NativeDialogCancelResult", "NativeDialogCancelWorkflowInputError", "NativeSearchFieldResult",
-    "NativeOpenPanelConfirmResult", "NativeOpenPanelConfirmWorkflowInputError", "NativeSearchWorkflowInputError",
+    "NativeOpenPanelConfirmResult", "NativeOpenPanelConfirmWorkflowInputError",
+    "NativeOpenPanelReceiverReceiptResult", "NativeOpenPanelReceiverReceiptWorkflowInputError",
+    "NativeSearchWorkflowInputError",
     "ToolsCallTransport", "run_native_dialog_cancel_workflow", "run_native_dialog_cancel_workflow_async",
     "run_native_open_panel_confirm_workflow", "run_native_open_panel_confirm_workflow_async",
+    "run_native_open_panel_receiver_receipt_workflow", "run_native_open_panel_receiver_receipt_workflow_async",
     "run_native_search_field_workflow", "run_native_search_field_workflow_async",
 ]

@@ -24,11 +24,14 @@ from clients.maccontrol_native_app_workflow import (
     WAIT_TOOL,
     NativeDialogCancelWorkflowInputError,
     NativeOpenPanelConfirmWorkflowInputError,
+    NativeOpenPanelReceiverReceiptWorkflowInputError,
     NativeSearchWorkflowInputError,
     run_native_dialog_cancel_workflow,
     run_native_dialog_cancel_workflow_async,
     run_native_open_panel_confirm_workflow,
     run_native_open_panel_confirm_workflow_async,
+    run_native_open_panel_receiver_receipt_workflow,
+    run_native_open_panel_receiver_receipt_workflow_async,
     run_native_search_field_workflow,
     run_native_search_field_workflow_async,
 )
@@ -307,6 +310,57 @@ async def run_confirm_async(transport: Any, **overrides: Any):
     }
     arguments.update(overrides)
     return await run_native_open_panel_confirm_workflow_async(transport, **arguments)
+
+
+def run_confirm_with_receiver(transport: Any, observer: Any, **overrides: Any):
+    arguments = {
+        "app": APP,
+        "owner_window_ref": OWNER_REF,
+        "expected_panel_kind": "open_panel",
+        "expected_basename": EXPECTED_BASENAME,
+        "confirm_button_label": CONFIRM_BUTTON_LABEL,
+        "request_timeout_seconds": 3.0,
+    }
+    arguments.update(overrides)
+    return run_native_open_panel_receiver_receipt_workflow(
+        transport, receiver_observer=observer, **arguments,
+    )
+
+
+async def run_confirm_with_receiver_async(transport: Any, observer: Any, **overrides: Any):
+    arguments = {
+        "app": APP,
+        "owner_window_ref": OWNER_REF,
+        "expected_panel_kind": "open_panel",
+        "expected_basename": EXPECTED_BASENAME,
+        "confirm_button_label": CONFIRM_BUTTON_LABEL,
+        "request_timeout_seconds": 3.0,
+    }
+    arguments.update(overrides)
+    return await run_native_open_panel_receiver_receipt_workflow_async(
+        transport, receiver_observer=observer, **arguments,
+    )
+
+
+def confirmed_open_panel_responses() -> list[dict[str, Any]]:
+    return [
+        open_panel_selection_reply(), open_confirm_tree_reply(),
+        open_panel_selection_reply(), open_confirm_tree_reply(),
+        success_reply({"delivered": True, "verified": True}),
+        dialog_reply(status="none", surface_kind="none", panel_kind="none", owner_match=False),
+    ]
+
+
+class SyntheticReceiverStateObserver:
+    """Read-only synthetic receipt source used by local workflow tests."""
+
+    def __init__(self, receiver_state: Mapping[str, Any]):
+        self.receiver_state = receiver_state
+        self.calls = 0
+
+    def __call__(self) -> bool:
+        self.calls += 1
+        return self.receiver_state["receipt_present"] is True
 
 
 class FakeTransport:
@@ -1421,6 +1475,393 @@ class AsyncNativeOpenPanelConfirmWorkflowTests(unittest.IsolatedAsyncioTestCase)
             ACTION_TOOL, DIALOG_INSPECT_TOOL,
         ])
         self.assertEqual(sum(call[0] == ACTION_TOOL for call in transport.calls), 1)
+
+
+class NativeOpenPanelReceiverReceiptWorkflowTests(unittest.TestCase):
+    def test_sync_synthetic_receiver_receipt_runs_once_after_panel_closure(self) -> None:
+        receiver_state = {
+            "receipt_present": True,
+            "raw_receiver_data": "SYNTHETIC_RECEIVER_PAYLOAD_SENTINEL",
+            "path": "/SYNTHETIC_RECEIVER_PATH_SENTINEL/item.txt",
+        }
+        observer = SyntheticReceiverStateObserver(receiver_state)
+        transport = FakeTransport(confirmed_open_panel_responses())
+
+        result = run_confirm_with_receiver(transport, observer)
+
+        self.assertEqual(result.status, "receiver_verified")
+        self.assertEqual(result.panel_status, "verified")
+        self.assertTrue(result.panel_confirmed)
+        self.assertIs(result.receiver_verified, True)
+        self.assertEqual(observer.calls, 1)
+        self.assertEqual([call[0] for call in transport.calls], [
+            DIALOG_INSPECT_TOOL, UI_TREE_TOOL, DIALOG_INSPECT_TOOL, UI_TREE_TOOL,
+            ACTION_TOOL, DIALOG_INSPECT_TOOL,
+        ])
+        rendered = json.dumps(result.as_dict()) + repr(result)
+        for secret in (
+            EXPECTED_BASENAME, receiver_state["raw_receiver_data"], receiver_state["path"],
+        ):
+            self.assertNotIn(secret, rendered)
+
+    def test_sync_false_exception_and_malformed_receipts_are_distinguished_safely(self) -> None:
+        false_observer = SyntheticReceiverStateObserver({"receipt_present": False})
+        false_result = run_confirm_with_receiver(
+            FakeTransport(confirmed_open_panel_responses()), false_observer,
+        )
+        self.assertEqual(false_result.status, "receiver_not_confirmed")
+        self.assertTrue(false_result.panel_confirmed)
+        self.assertIs(false_result.receiver_verified, False)
+        self.assertEqual(false_observer.calls, 1)
+
+        exception_secret = "SYNTHETIC_OBSERVER_EXCEPTION_DETAILS_SENTINEL"
+        def raises_with_private_details() -> bool:
+            raise RuntimeError(exception_secret)
+
+        calls = [0]
+        def observed_exception() -> bool:
+            calls[0] += 1
+            return raises_with_private_details()
+
+        exception_result = run_confirm_with_receiver(
+            FakeTransport(confirmed_open_panel_responses()), observed_exception,
+        )
+        self.assertEqual(exception_result.status, "outcome_unknown")
+        self.assertTrue(exception_result.panel_confirmed)
+        self.assertIsNone(exception_result.receiver_verified)
+        self.assertEqual(calls[0], 1)
+        self.assertNotIn(exception_secret, json.dumps(exception_result.as_dict()) + repr(exception_result))
+
+        for malformed in (1, "yes", [], {"receipt": "SYNTHETIC_RAW_RECEIPT_SENTINEL"}):
+            with self.subTest(malformed_type=type(malformed).__name__):
+                malformed_calls = [0]
+
+                def returns_malformed(value: Any = malformed) -> Any:
+                    malformed_calls[0] += 1
+                    return value
+
+                result = run_confirm_with_receiver(
+                    FakeTransport(confirmed_open_panel_responses()), returns_malformed,
+                )
+                self.assertEqual(result.status, "outcome_unknown")
+                self.assertTrue(result.panel_confirmed)
+                self.assertIsNone(result.receiver_verified)
+                self.assertEqual(malformed_calls[0], 1)
+                self.assertNotIn("SYNTHETIC_RAW_RECEIPT_SENTINEL", json.dumps(result.as_dict()))
+
+    def test_sync_never_calls_observer_for_unconfirmed_panel_or_cancellation(self) -> None:
+        cases = [
+            ("selection mismatch", [open_panel_selection_reply(filename="OTHER.txt")], "needs_review"),
+            ("visual handoff", [open_panel_selection_reply(), open_confirm_tree_reply(complete=False)], "visual_handoff"),
+            (
+                "action outcome unknown",
+                [open_panel_selection_reply(), open_confirm_tree_reply(),
+                 open_panel_selection_reply(), open_confirm_tree_reply(),
+                 tool_error("OUTCOME_UNKNOWN", delivered="unknown"), dialog_reply()],
+                "outcome_unknown",
+            ),
+            (
+                "panel remains open",
+                [open_panel_selection_reply(), open_confirm_tree_reply(),
+                 open_panel_selection_reply(), open_confirm_tree_reply(),
+                 success_reply({"delivered": True, "verified": True}), dialog_reply()],
+                "outcome_unknown",
+            ),
+        ]
+        for label, responses, expected_status in cases:
+            with self.subTest(label=label):
+                observer_calls = [0]
+
+                def observer() -> bool:
+                    observer_calls[0] += 1
+                    return True
+
+                transport = FakeTransport(responses)
+                result = run_confirm_with_receiver(transport, observer)
+                self.assertEqual(result.status, expected_status)
+                self.assertFalse(result.panel_confirmed)
+                self.assertIsNone(result.receiver_verified)
+                self.assertEqual(observer_calls[0], 0)
+                self.assertEqual(sum(call[0] == ACTION_TOOL for call in transport.calls),
+                                 1 if expected_status == "outcome_unknown" and label in {
+                                     "action outcome unknown", "panel remains open",
+                                 } else 0)
+
+        observer_calls = [0]
+        transport = FakeTransport([])
+        cancelled = run_confirm_with_receiver(
+            transport,
+            lambda: observer_calls.__setitem__(0, observer_calls[0] + 1) or True,
+            cancelled=lambda: True,
+        )
+        self.assertEqual(cancelled.status, "cancelled")
+        self.assertFalse(cancelled.panel_confirmed)
+        self.assertEqual(observer_calls[0], 0)
+        self.assertEqual(transport.calls, [])
+
+    def test_sync_cancellation_after_panel_closure_skips_observer(self) -> None:
+        observer_calls = [0]
+        transport = FakeTransport(confirmed_open_panel_responses())
+        result = run_confirm_with_receiver(
+            transport,
+            lambda: observer_calls.__setitem__(0, observer_calls[0] + 1) or True,
+            cancelled=lambda: len(transport.calls) >= 6,
+        )
+
+        self.assertEqual(result.status, "cancelled")
+        self.assertEqual(result.panel_status, "verified")
+        self.assertTrue(result.panel_confirmed)
+        self.assertIsNone(result.receiver_verified)
+        self.assertEqual(observer_calls[0], 0)
+
+    def test_sync_preserves_receipt_when_cancellation_starts_after_observer(self) -> None:
+        cancelled_state = [False]
+        observer_calls = [0]
+
+        def observer() -> bool:
+            observer_calls[0] += 1
+            cancelled_state[0] = True
+            return False
+
+        result = run_confirm_with_receiver(
+            FakeTransport(confirmed_open_panel_responses()),
+            observer,
+            cancelled=lambda: cancelled_state[0],
+        )
+
+        self.assertEqual(result.status, "receiver_not_confirmed")
+        self.assertTrue(result.panel_confirmed)
+        self.assertIs(result.receiver_verified, False)
+        self.assertEqual(observer_calls[0], 1)
+
+    def test_observer_bound_contract_and_invalid_input_are_explicit(self) -> None:
+        sync_contract = run_native_open_panel_receiver_receipt_workflow.__doc__ or ""
+        async_contract = run_native_open_panel_receiver_receipt_workflow_async.__doc__ or ""
+        self.assertIn("finite, bounded", sync_contract)
+        self.assertIn("request_timeout_seconds bounds only", sync_contract)
+        self.assertIn("does not cover the observer", sync_contract)
+        self.assertIn("finite, bounded", async_contract)
+        self.assertIn("does not cover the", async_contract)
+        self.assertIn("awaits it to preserve a strict", async_contract)
+
+        transport = FakeTransport([])
+        with self.assertRaises(NativeOpenPanelReceiverReceiptWorkflowInputError):
+            run_confirm_with_receiver(transport, None)
+        self.assertEqual(transport.calls, [])
+
+
+class AsyncNativeOpenPanelReceiverReceiptWorkflowTests(unittest.IsolatedAsyncioTestCase):
+    async def test_async_synthetic_receiver_receipt_runs_once_after_panel_closure(self) -> None:
+        receiver_state = {
+            "receipt_present": True,
+            "raw_receiver_data": "SYNTHETIC_ASYNC_RECEIVER_PAYLOAD_SENTINEL",
+            "path": "/SYNTHETIC_ASYNC_RECEIVER_PATH_SENTINEL/item.txt",
+        }
+        observer_calls = [0]
+
+        async def observer() -> bool:
+            observer_calls[0] += 1
+            return receiver_state["receipt_present"] is True
+
+        transport = FakeAsyncTransport(confirmed_open_panel_responses())
+        result = await run_confirm_with_receiver_async(transport, observer)
+
+        self.assertEqual(result.status, "receiver_verified")
+        self.assertEqual(result.panel_status, "verified")
+        self.assertTrue(result.panel_confirmed)
+        self.assertIs(result.receiver_verified, True)
+        self.assertEqual(observer_calls[0], 1)
+        self.assertEqual([call[0] for call in transport.calls], [
+            DIALOG_INSPECT_TOOL, UI_TREE_TOOL, DIALOG_INSPECT_TOOL, UI_TREE_TOOL,
+            ACTION_TOOL, DIALOG_INSPECT_TOOL,
+        ])
+        rendered = json.dumps(result.as_dict()) + repr(result)
+        for secret in (
+            EXPECTED_BASENAME, receiver_state["raw_receiver_data"], receiver_state["path"],
+        ):
+            self.assertNotIn(secret, rendered)
+
+    async def test_async_false_exception_and_malformed_receipts_map_to_fixed_results(self) -> None:
+        false_calls = [0]
+
+        async def false_observer() -> bool:
+            false_calls[0] += 1
+            return False
+
+        false_result = await run_confirm_with_receiver_async(
+            FakeAsyncTransport(confirmed_open_panel_responses()), false_observer,
+        )
+        self.assertEqual(false_result.status, "receiver_not_confirmed")
+        self.assertTrue(false_result.panel_confirmed)
+        self.assertIs(false_result.receiver_verified, False)
+        self.assertEqual(false_calls[0], 1)
+
+        exception_secret = "SYNTHETIC_ASYNC_OBSERVER_EXCEPTION_DETAILS_SENTINEL"
+        exception_calls = [0]
+
+        async def raises_with_private_details() -> bool:
+            exception_calls[0] += 1
+            raise RuntimeError(exception_secret)
+
+        exception_result = await run_confirm_with_receiver_async(
+            FakeAsyncTransport(confirmed_open_panel_responses()), raises_with_private_details,
+        )
+        self.assertEqual(exception_result.status, "outcome_unknown")
+        self.assertTrue(exception_result.panel_confirmed)
+        self.assertIsNone(exception_result.receiver_verified)
+        self.assertEqual(exception_calls[0], 1)
+        self.assertNotIn(exception_secret, json.dumps(exception_result.as_dict()) + repr(exception_result))
+
+        for malformed in (1, "yes", [], {"receipt": "SYNTHETIC_ASYNC_RAW_RECEIPT_SENTINEL"}):
+            with self.subTest(malformed_type=type(malformed).__name__):
+                malformed_calls = [0]
+
+                async def returns_malformed(value: Any = malformed) -> Any:
+                    malformed_calls[0] += 1
+                    return value
+
+                result = await run_confirm_with_receiver_async(
+                    FakeAsyncTransport(confirmed_open_panel_responses()), returns_malformed,
+                )
+                self.assertEqual(result.status, "outcome_unknown")
+                self.assertTrue(result.panel_confirmed)
+                self.assertIsNone(result.receiver_verified)
+                self.assertEqual(malformed_calls[0], 1)
+                self.assertNotIn("SYNTHETIC_ASYNC_RAW_RECEIPT_SENTINEL", json.dumps(result.as_dict()))
+
+    async def test_async_never_calls_observer_for_unconfirmed_panel_or_cancellation(self) -> None:
+        cases = [
+            ("selection mismatch", [open_panel_selection_reply(filename="OTHER.txt")], "needs_review"),
+            ("visual handoff", [open_panel_selection_reply(), open_confirm_tree_reply(complete=False)], "visual_handoff"),
+            (
+                "action outcome unknown",
+                [open_panel_selection_reply(), open_confirm_tree_reply(),
+                 open_panel_selection_reply(), open_confirm_tree_reply(),
+                 tool_error("OUTCOME_UNKNOWN", delivered="unknown"), dialog_reply()],
+                "outcome_unknown",
+            ),
+            (
+                "panel remains open",
+                [open_panel_selection_reply(), open_confirm_tree_reply(),
+                 open_panel_selection_reply(), open_confirm_tree_reply(),
+                 success_reply({"delivered": True, "verified": True}), dialog_reply()],
+                "outcome_unknown",
+            ),
+        ]
+        for label, responses, expected_status in cases:
+            with self.subTest(label=label):
+                observer_calls = [0]
+
+                async def observer() -> bool:
+                    observer_calls[0] += 1
+                    return True
+
+                transport = FakeAsyncTransport(responses)
+                result = await run_confirm_with_receiver_async(transport, observer)
+                self.assertEqual(result.status, expected_status)
+                self.assertFalse(result.panel_confirmed)
+                self.assertIsNone(result.receiver_verified)
+                self.assertEqual(observer_calls[0], 0)
+                self.assertEqual(sum(call[0] == ACTION_TOOL for call in transport.calls),
+                                 1 if expected_status == "outcome_unknown" and label in {
+                                     "action outcome unknown", "panel remains open",
+                                 } else 0)
+
+        observer_calls = [0]
+        transport = FakeAsyncTransport([])
+        cancelled = await run_confirm_with_receiver_async(
+            transport,
+            lambda: observer_calls.__setitem__(0, observer_calls[0] + 1) or True,
+            cancelled=lambda: True,
+        )
+        self.assertEqual(cancelled.status, "cancelled")
+        self.assertFalse(cancelled.panel_confirmed)
+        self.assertEqual(observer_calls[0], 0)
+        self.assertEqual(transport.calls, [])
+
+        observer_calls_after_panel = [0]
+        transport_after_panel = FakeAsyncTransport(confirmed_open_panel_responses())
+        cancelled_after_panel = await run_confirm_with_receiver_async(
+            transport_after_panel,
+            lambda: observer_calls_after_panel.__setitem__(0, observer_calls_after_panel[0] + 1) or True,
+            cancelled=lambda: len(transport_after_panel.calls) >= 6,
+        )
+        self.assertEqual(cancelled_after_panel.status, "cancelled")
+        self.assertTrue(cancelled_after_panel.panel_confirmed)
+        self.assertIsNone(cancelled_after_panel.receiver_verified)
+        self.assertEqual(observer_calls_after_panel[0], 0)
+
+    async def test_async_preserves_result_after_observer_starts_even_if_task_is_cancelled(self) -> None:
+        observer_started = asyncio.Event()
+        finish_observer = asyncio.Event()
+        observer_calls = [0]
+
+        async def observer() -> bool:
+            observer_calls[0] += 1
+            observer_started.set()
+            await finish_observer.wait()
+            return False
+
+        transport = FakeAsyncTransport(confirmed_open_panel_responses())
+        task = asyncio.create_task(run_confirm_with_receiver_async(transport, observer))
+        await asyncio.wait_for(observer_started.wait(), timeout=1.0)
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        finish_observer.set()
+        result = await task
+
+        self.assertEqual(result.status, "receiver_not_confirmed")
+        self.assertTrue(result.panel_confirmed)
+        self.assertIs(result.receiver_verified, False)
+        self.assertEqual(observer_calls[0], 1)
+        self.assertEqual(sum(call[0] == ACTION_TOOL for call in transport.calls), 1)
+
+    async def test_async_confirmation_cancellation_skips_observer_even_after_closed_readback(self) -> None:
+        responses = [
+            open_panel_selection_reply(), open_confirm_tree_reply(),
+            open_panel_selection_reply(), open_confirm_tree_reply(),
+            dialog_reply(status="none", surface_kind="none", panel_kind="none", owner_match=False),
+        ]
+        observer_calls = [0]
+
+        async def observer() -> bool:
+            observer_calls[0] += 1
+            return True
+
+        transport = CancelableActionTransport(responses)
+        task = asyncio.create_task(run_confirm_with_receiver_async(transport, observer))
+        await asyncio.wait_for(transport.action_started.wait(), timeout=1.0)
+        task.cancel()
+        result = await task
+
+        self.assertEqual(result.status, "cancelled")
+        self.assertEqual(result.panel_status, "verified")
+        self.assertTrue(result.panel_confirmed)
+        self.assertIsNone(result.receiver_verified)
+        self.assertEqual(observer_calls[0], 0)
+        self.assertEqual(sum(call[0] == ACTION_TOOL for call in transport.calls), 1)
+
+        transport_raised_cancel = FakeAsyncTransport([
+            open_panel_selection_reply(), open_confirm_tree_reply(),
+            open_panel_selection_reply(), open_confirm_tree_reply(),
+            asyncio.CancelledError(),
+            dialog_reply(status="none", surface_kind="none", panel_kind="none", owner_match=False),
+        ])
+        transport_cancelled_result = await run_confirm_with_receiver_async(
+            transport_raised_cancel, observer,
+        )
+        self.assertEqual(transport_cancelled_result.status, "cancelled")
+        self.assertEqual(transport_cancelled_result.panel_status, "verified")
+        self.assertTrue(transport_cancelled_result.panel_confirmed)
+        self.assertIsNone(transport_cancelled_result.receiver_verified)
+        self.assertEqual(observer_calls[0], 0)
+
+    async def test_async_rejects_non_callable_observer_without_transport_calls(self) -> None:
+        transport = FakeAsyncTransport([])
+        with self.assertRaises(NativeOpenPanelReceiverReceiptWorkflowInputError):
+            await run_confirm_with_receiver_async(transport, None)
+        self.assertEqual(transport.calls, [])
 
 
 if __name__ == "__main__":
