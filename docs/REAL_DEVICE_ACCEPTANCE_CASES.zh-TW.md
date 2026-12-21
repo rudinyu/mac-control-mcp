@@ -295,6 +295,7 @@
 - **通過／失敗判準：**回報只使用 schema 的固定狀態／原因 enum；狀態未知時保持 unknown；不打開權限提示、不建立 extension 連線。Safari 登記狀態不得解讀成可達或已連線。
 - **停止／安全條件：**任何權限 prompt 出現即取消並記 `FAIL: unexpected_prompt`；不得選取「允許」或變更設定。
 - **證據欄位：**OS/server 版本、diagnostic fields 的固定 enum／布林值、prompt_count、extension_request_count、敏感欄位輸出檢查。
+- **2026-12-21 sandboxed DIAG-01 synthetic bridge runner：**外層 MacControl `mac_status` 回報桌面解鎖、Curtain off、display／Accessibility／Screen Recording 可用，WeChat 在前景。執行 `python3 -B tests/test_browser_diagnostics_bridge_integration.py .build/mac-control-mcp` 時，repo-built child server 的唯讀 `mac_curtain_status` 回報 `state=fault`、`native_screen_locked=true`、`display_count=0`；runner 因此安全 `SKIP`，exit 0，未進入 `tools/list`／`mac_diagnostics`，未連接合成 Chrome／Firefox peer。沒有操作 WeChat、啟動瀏覽器或變更設定。child server 與外層 desktop preflight 不一致仍為 environment known issue；DIAG-01 request／response acceptance 維持 **NOT RUN**。
 
 ## AX 文字、選單與檔案對話框
 
@@ -306,6 +307,7 @@
 - **通過／失敗判準：**receiver 確認選取 range 及前後原文，範圍不以 UTF-8 byte 或 Unicode scalar 誤算；沒有輸入或欄位值變化。無法證明目前 focused ref／tree 完整時 `SKIP`。
 - **停止／安全條件：**不嘗試把背景欄位聚焦；只有精確 `APP_NOT_FOUND` + `delivered:false` 才可走一次 validated exact-path fallback。unknown delivery、已有 fixture process、身分／前景／游標改變或 fallback 結果不明時停止，不再啟動、重註冊或 reset Launch Services database。
 - **證據欄位：**OS/server/fixture 版本、UTF-16 expected/actual range match 布林值、focused ref matched、field changed、cleanup／foreground／pointer state、skip reason。
+- **2026-12-21 sandboxed AX-TEXT-01 opt-in：**執行 `MACCONTROL_RUN_AX_TEXT_SELECTION_GUI=1 MACCONTROL_AX_TEXT_SELECTION_USER_IDLE=1 MAC_CONTROL_SERVER="$PWD/.build/mac-control-mcp" python3 -B tests/test_ax_text_selection_gui.py`。24 項測試中 23 項通過；live case 因 runner 所連 MCP session 的 `mac_status` 未能確認桌面已解鎖而安全 skip。停止點在 UUID fixture app 建置、Launch Services 註冊、啟動與 `mac_ax_select_text` 呼叫之前；沒有對編輯器輸入。合成 receiver acceptance 仍為 **NOT RUN**，本機 server 的 desktop preflight 與外層 MacControl 狀態不一致列為 environment known issue。
 
 ### MENU-01：唯讀 `File → Export` 完整 menu path
 
@@ -342,6 +344,7 @@
 - **2026-12-21 host-permitted MENU-01 fixture follow-up：**兩次 host-permitted 嘗試各使用新的 fixture／server 路徑。一般 `.regular` 背景 production `mac_menu_resolve` 無法匹配閉合 `File → Export`，read-only assertion 安全略過；前景 fixture 未通過有界 frontmost-PID 確認，沒有送出任何 menu AXPress／action。之後明確確認閒置後，`mac_status` 回報鎖定且前景為 `loginwindow`，因此沒有再啟動 fixture。runner 預設 contract suite 14/14、host-permitted 完整 `scripts/ci.sh`：PASS；production live AX/MCP acceptance 仍為 **NOT RUN**。
 - **2026-12-21 即時 preflight 後的 read-only MENU-01 重試：**`mac_status` 確認桌面解鎖、Curtain off、Claude 前景，Screen Recording／Accessibility 可用；新截圖未見系統驗證提示。經使用者先前授權的 read-only runner 啟動合成 fixture。背景 `.regular` App 暴露 `AXMenuBar`，但閉合 `File` submenu 不可見，production `mac_menu_resolve` assertion 安全略過；前景 fixture 未在 2 秒 bounded wait 內通過 exact frontmost PID 確認，因此 runner 在任何 menu AXPress 或其他 menu action 前以 exit 1 結束。測後 `mac_status` 仍顯示 Claude 前景且桌面解鎖，`mac_list_apps` 查無 fixture。沒有觸發系統驗證提示、操作真實 App／對話或修改權限。Claude 畫面其後顯示另一項工作正在執行，因此未再重試。production live AX/MCP acceptance 仍為 **NOT RUN**。
 - **2026-12-21 repo-built MENU-01 runner preflight mismatch：**依明確 read-only／idle opt-in 執行 `MACCONTROL_RUN_MENU_PATH_AX_INTEGRATION=1 MACCONTROL_MENU_PATH_AX_USER_IDLE=1 python3 -B tests/test_menu_path_ax_integration.py .build/menu-path-ax-integration`；runner 回報 `SKIP: the desktop state is not safe for the local fixture; no child was started or settings changed.`，exit 0。緊接著的外層 MacControl `mac_status` 在測前、測後都顯示桌面解鎖、Curtain off、display／Accessibility／Screen Recording 可用；這不能覆寫 runner 所用 server session 的 preflight。沒有建立或啟動 fixture child、讀 AX menu、呼叫 `mac_menu_resolve`、送出 menu action 或變更設定；唯一 package 暫存目錄已清理。這是 child server preflight 與外層 host 狀態不一致的 environment known issue，不代表 resolver pass/fail；MENU-01 production AX/MCP acceptance 仍為 **NOT RUN**。
+- **2026-12-21 sandboxed read-only MENU-01 retry：**外層 MacControl `mac_status` 回報桌面解鎖、Curtain off、display／Accessibility／Screen Recording 可用，Chrome 在前景；以同一 repo fixture binary 和 `MACCONTROL_RUN_MENU_PATH_AX_INTEGRATION=1 MACCONTROL_MENU_PATH_AX_USER_IDLE=1` 執行 runner。runner 再次回報桌面前置狀態不安全並 exit 0；沒有啟動 fixture child、讀 AX、呼叫 `mac_menu_resolve`、送出 menu action 或變更設定。外層狀態與 runner 自己的 preflight 仍不一致，記為 environment known issue；production AX/MCP acceptance 維持 **NOT RUN**。
 
 ### MENU-02：合成 submenu 展開與 leaf receiver 計數
 
