@@ -288,7 +288,7 @@ class BackgroundInputFixtureRunnerTests(unittest.TestCase):
                     additional_counts={"receiver_key_up_count": 1}, timeout=0.01, settle=0)
 
     def test_receiver_drag_receipt_requires_ordered_start_waypoints_and_end(self) -> None:
-        target = {"x": 100.0, "y": 200.0, "width": 200.0, "height": 100.0}
+        target = {"x": 200.0, "y": 250.0, "width": 200.0, "height": 100.0}
         receipt = {"expected_target_rect_window": {
             "x": 10.0, "y": 20.0, "width": 100.0, "height": 50.0,
         }}
@@ -340,11 +340,77 @@ class BackgroundInputFixtureRunnerTests(unittest.TestCase):
                 malformed, previous_event_count=0, target=target, start=start,
                 waypoints=waypoints, end=end, window_number=91)
 
+    def test_fixture_target_points_use_center_coordinates_and_stay_in_screenshot(self) -> None:
+        target = {"x": 800.0, "y": 300.0, "width": 400.0, "height": 200.0}
+        point = runner.fixture_target_point(
+            target, 0.75, 0.25, image_width=1040, image_height=624)
+
+        self.assertEqual(point, {"x": 900, "y": 250})
+        self.assertLess(point["x"], 1040)
+        self.assertLess(point["y"], 624)
+        receipt = {"expected_target_rect_window": {
+            "x": 10.0, "y": 20.0, "width": 200.0, "height": 100.0,
+        }}
+        self.assertEqual(
+            runner.target_point_to_window_local(point, target, receipt), (160.0, 95.0))
+
+    def test_unmodified_drag_ground_truth_appends_zero_modifier_masks(self) -> None:
+        receipt = {
+            "first_responder_is_target": True,
+            "window_is_key": False,
+            "mouse_down_count": 3,
+            "mouse_up_count": 3,
+            "click_count": 3,
+            "mouse_down_modifier_masks": [0x00020000, 0x000C0000, 0x000C0000],
+            "mouse_up_modifier_masks": [0x00020000, 0x000C0000, 0x000C0000],
+            "receiver_key_down_count": 2,
+            "text_input_event_count": 1,
+            "text": "AX-opaque-雪-✓",
+        }
+
+        expected = runner.expected_ground_truth_after_unmodified_mouse_gesture(receipt)
+
+        self.assertEqual(expected["mouse_down_count"], 4)
+        self.assertEqual(expected["mouse_up_count"], 4)
+        self.assertEqual(expected["click_count"], 4)
+        self.assertEqual(expected["mouse_down_modifier_masks"], [0x00020000, 0x000C0000, 0x000C0000, 0])
+        self.assertEqual(expected["mouse_up_modifier_masks"], [0x00020000, 0x000C0000, 0x000C0000, 0])
+        self.assertEqual(receipt["mouse_down_modifier_masks"], [0x00020000, 0x000C0000, 0x000C0000])
+        self.assertEqual(receipt["mouse_up_modifier_masks"], [0x00020000, 0x000C0000, 0x000C0000])
+
+    def test_unmodified_held_click_ground_truth_appends_zero_modifier_masks(self) -> None:
+        prior_masks = [0x00020000, 0x000C0000, 0x000C0000, 0]
+        receipt = {
+            "first_responder_is_target": True,
+            "window_is_key": False,
+            "mouse_down_count": 4,
+            "mouse_up_count": 4,
+            "click_count": 4,
+            "mouse_down_modifier_masks": list(prior_masks),
+            "mouse_up_modifier_masks": list(prior_masks),
+            "receiver_key_down_count": 2,
+            "text_input_event_count": 1,
+            "text": "AX-opaque-雪-✓",
+        }
+
+        expected = runner.expected_ground_truth_after_unmodified_mouse_gesture(receipt)
+
+        self.assertEqual(expected["mouse_down_count"], 5)
+        self.assertEqual(expected["mouse_up_count"], 5)
+        self.assertEqual(expected["click_count"], 5)
+        self.assertEqual(expected["mouse_down_modifier_masks"], [*prior_masks, 0])
+        self.assertEqual(expected["mouse_up_modifier_masks"], [*prior_masks, 0])
+        self.assertEqual(receipt["mouse_down_modifier_masks"], prior_masks)
+        self.assertEqual(receipt["mouse_up_modifier_masks"], prior_masks)
+
     def test_receiver_hold_duration_requires_one_matched_pair_in_the_requested_range(self) -> None:
         receipt = {
             "mouse_hold_durations_seconds": [0.001, 0.201],
             "receiver_key_hold_durations": [
-                {"key_code": 49, "duration_seconds": 0.199},
+                {"key_code": 49,
+                 "key_down_receiver_uptime_seconds": 20.0,
+                 "key_up_receiver_uptime_seconds": 20.199,
+                 "duration_seconds": 0.199},
             ],
         }
         mouse_duration = runner.assert_recent_hold_duration(
@@ -353,6 +419,10 @@ class BackgroundInputFixtureRunnerTests(unittest.TestCase):
             receipt, "receiver_key_hold_durations", 0, label="ordinary key", key_code=49)
         self.assertAlmostEqual(mouse_duration, 0.201)
         self.assertAlmostEqual(key_duration, 0.199)
+        self.assertAlmostEqual(
+            key_duration,
+            receipt["receiver_key_hold_durations"][0]["key_up_receiver_uptime_seconds"]
+            - receipt["receiver_key_hold_durations"][0]["key_down_receiver_uptime_seconds"])
         with self.assertRaisesRegex(AssertionError, "down/up duration"):
             runner.assert_recent_hold_duration(
                 {"mouse_hold_durations_seconds": [0.001, 0.02]},
@@ -367,14 +437,17 @@ class BackgroundInputFixtureRunnerTests(unittest.TestCase):
                 "mouse_hold_durations_seconds",
                 "receiver_key_hold_durations",
                 "receiver_key_up_count",
-                "event.timestamp - mouseDownEventTimestamp",
-                "event.timestamp - $0",
+                "mouseDownReceiverUptime = receiverUptime",
+                "mouseHoldDurationsSeconds.append(receiverUptime - mouseDownReceiverUptime)",
+                '"duration_seconds": receiverUptime - keyDownReceiverUptime',
                 "ProcessInfo.processInfo.systemUptime",
                 "override func keyUp(with event: NSEvent)",
                 ".leftMouseDragged",
         ):
             with self.subTest(evidence=evidence):
                 self.assertIn(evidence, source)
+        self.assertNotIn("event.timestamp - mouseDownEventTimestamp", source)
+        self.assertNotIn("event.timestamp - $0", source)
 
     def test_key_autorepeat_preserves_first_down_timestamp_until_key_up(self) -> None:
         source = Path(runner.__file__).with_name("BackgroundInputFixture.swift").read_text(encoding="utf-8")
@@ -382,15 +455,16 @@ class BackgroundInputFixtureRunnerTests(unittest.TestCase):
             "override func keyUp(with event: NSEvent)", 1)[0]
         guard = "if receiverKeyDownUptimes[event.keyCode] == nil {"
         self.assertIn(guard, key_down)
+        self.assertIn("let receiverUptime = ProcessInfo.processInfo.systemUptime", key_down)
         first_down_tracking = key_down.split(guard, 1)[1].split("\n        }", 1)[0]
-        self.assertIn("receiverKeyDownUptimes[event.keyCode] = ProcessInfo.processInfo.systemUptime",
-                      first_down_tracking)
+        self.assertIn("receiverKeyDownUptimes[event.keyCode] = receiverUptime", first_down_tracking)
         self.assertIn("receiverKeyDownEventTimestamps[event.keyCode] = event.timestamp",
                       first_down_tracking)
 
         key_up = source.split("override func keyUp(with event: NSEvent)", 1)[1].split(
             "private func recordMouseGestureEvent", 1)[0]
         self.assertIn("receiverKeyDownEventTimestamps.removeValue(forKey: event.keyCode)", key_up)
+        self.assertIn("receiverUptime - keyDownReceiverUptime", key_up)
 
     def test_successful_mac_launch_app_path_is_preserved(self) -> None:
         mcp = self.fake_mcp(launch_result={
