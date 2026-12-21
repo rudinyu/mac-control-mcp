@@ -400,7 +400,9 @@ private enum FixtureFocusVisualScenario: String, CaseIterable {
             "receipt_ground_truth_fields": [
                 "first_responder_is_target", "window_is_key", "mouse_down_count",
                 "mouse_up_count", "click_count", "mouse_down_modifier_masks",
-                "mouse_up_modifier_masks", "receiver_key_down_count",
+                "mouse_up_modifier_masks", "receiver_mouse_gesture_events",
+                "mouse_hold_durations_seconds", "receiver_key_down_count",
+                "receiver_key_up_count", "receiver_key_hold_durations",
                 "text_input_event_count", "text", "initial_responder_set_request_succeeded"
             ]
         ]
@@ -421,13 +423,20 @@ private final class FixtureMouseTargetView: NSView {
     private var clickCount = 0
     private var mouseDownModifierMasks: [Int] = []
     private var mouseUpModifierMasks: [Int] = []
+    private var receiverMouseGestureEvents: [[String: Any]] = []
+    private var mouseHoldDurationsSeconds: [Double] = []
+    private var mouseDownEventTimestamp: Double?
     private var scrollWheelCount = 0
     private var scrollWheelEvents: [[String: Any]] = []
     private var enterCount = 0
     private var visibleEnterCount = 0
     private var enteredText = ""
     private var receiverKeyDownCount = 0
+    private var receiverKeyUpCount = 0
     private var textInputEventCount = 0
+    private var receiverKeyDownUptimes: [UInt16: Double] = [:]
+    private var receiverKeyDownEventTimestamps: [UInt16: Double] = [:]
+    private var receiverKeyHoldDurations: [[String: Any]] = []
     private var awaitingMouseUp = false
     private var observedMouseEvents: [[String: Any]] = []
     private var observedKeyboardEvents: [[String: Any]] = []
@@ -505,7 +514,14 @@ private final class FixtureMouseTargetView: NSView {
         mouseDownCount += 1
         mouseDownModifierMasks.append(Int(event.modifierFlags.rawValue))
         awaitingMouseUp = true
+        mouseDownEventTimestamp = event.timestamp
+        recordMouseGestureEvent(event, type: "leftMouseDown")
         _ = window?.makeFirstResponder(self)
+        writeReceipt()
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        recordMouseGestureEvent(event, type: "leftMouseDragged")
         writeReceipt()
     }
 
@@ -514,6 +530,12 @@ private final class FixtureMouseTargetView: NSView {
         awaitingMouseUp = false
         mouseUpCount += 1
         mouseUpModifierMasks.append(Int(event.modifierFlags.rawValue))
+        let receiverUptime = ProcessInfo.processInfo.systemUptime
+        if let mouseDownEventTimestamp {
+            mouseHoldDurationsSeconds.append(event.timestamp - mouseDownEventTimestamp)
+        }
+        mouseDownEventTimestamp = nil
+        recordMouseGestureEvent(event, type: "leftMouseUp", receiverUptime: receiverUptime)
         clickCount += 1
         needsDisplay = true
         _ = window?.makeFirstResponder(self)
@@ -539,6 +561,10 @@ private final class FixtureMouseTargetView: NSView {
 
     override func keyDown(with event: NSEvent) {
         receiverKeyDownCount += 1
+        if receiverKeyDownUptimes[event.keyCode] == nil {
+            receiverKeyDownUptimes[event.keyCode] = ProcessInfo.processInfo.systemUptime
+            receiverKeyDownEventTimestamps[event.keyCode] = event.timestamp
+        }
         if event.keyCode == 36 || event.keyCode == 76 || event.characters?.contains("\r") == true {
             enterCount += 1
             let receivedEnterCount = enterCount
@@ -559,6 +585,38 @@ private final class FixtureMouseTargetView: NSView {
         writeReceipt()
     }
 
+    override func keyUp(with event: NSEvent) {
+        receiverKeyUpCount += 1
+        let receiverUptime = ProcessInfo.processInfo.systemUptime
+        if let keyDownReceiverUptime = receiverKeyDownUptimes.removeValue(forKey: event.keyCode) {
+            let keyDownEventTimestamp = receiverKeyDownEventTimestamps.removeValue(forKey: event.keyCode)
+            receiverKeyHoldDurations.append([
+                "key_code": Int(event.keyCode),
+                "key_down_event_timestamp_seconds": keyDownEventTimestamp as Any? ?? NSNull(),
+                "key_up_event_timestamp_seconds": event.timestamp,
+                "key_down_receiver_uptime_seconds": keyDownReceiverUptime,
+                "key_up_receiver_uptime_seconds": receiverUptime,
+                "duration_seconds": keyDownEventTimestamp.map { event.timestamp - $0 } as Any? ?? NSNull()
+            ])
+            if receiverKeyHoldDurations.count > 32 { receiverKeyHoldDurations.removeFirst() }
+        }
+        writeReceipt()
+    }
+
+    private func recordMouseGestureEvent(_ event: NSEvent, type: String,
+                                         receiverUptime: Double = ProcessInfo.processInfo.systemUptime) {
+        let point = event.locationInWindow
+        receiverMouseGestureEvents.append([
+            "type": type,
+            "window_number": event.windowNumber,
+            "window_local_x": Double(point.x),
+            "window_local_y": Double(point.y),
+            "event_timestamp_seconds": event.timestamp,
+            "receiver_uptime_seconds": receiverUptime
+        ])
+        if receiverMouseGestureEvents.count > 128 { receiverMouseGestureEvents.removeFirst() }
+    }
+
     func recordObservedInputEvent(_ event: NSEvent) {
         let name: String
         switch event.type {
@@ -574,9 +632,10 @@ private final class FixtureMouseTargetView: NSView {
                 "type": name,
                 "window_number": event.windowNumber,
                 "window_local_x": point.x,
-                "window_local_y": point.y
+                "window_local_y": point.y,
+                "event_timestamp_seconds": event.timestamp
             ])
-            if observedMouseEvents.count > 24 { observedMouseEvents.removeFirst() }
+            if observedMouseEvents.count > 64 { observedMouseEvents.removeFirst() }
         } else {
             let characters = event.characters
             observedKeyboardEvents.append([
@@ -584,7 +643,9 @@ private final class FixtureMouseTargetView: NSView {
                 "window_number": event.windowNumber,
                 "characters": characters ?? "",
                 "characters_length": characters?.utf16.count ?? 0,
-                "key_code": Int(event.keyCode)
+                "key_code": Int(event.keyCode),
+                "event_timestamp_seconds": event.timestamp,
+                "receiver_uptime_seconds": ProcessInfo.processInfo.systemUptime
             ])
             if observedKeyboardEvents.count > 32 { observedKeyboardEvents.removeFirst() }
         }
@@ -642,11 +703,20 @@ private final class FixtureMouseTargetView: NSView {
             "click_count": clickCount,
             "mouse_down_modifier_masks": mouseDownModifierMasks,
             "mouse_up_modifier_masks": mouseUpModifierMasks,
+            "receiver_mouse_gesture_events": receiverMouseGestureEvents,
+            "receiver_mouse_gesture_event_count": receiverMouseGestureEvents.count,
+            "mouse_hold_durations_seconds": mouseHoldDurationsSeconds,
+            "mouse_hold_duration_count": mouseHoldDurationsSeconds.count,
             "scroll_wheel_count": scrollWheelCount,
             "scroll_wheel_events": scrollWheelEvents,
             "text": enteredText,
             "receiver_key_down_count": receiverKeyDownCount,
+            "receiver_key_up_count": receiverKeyUpCount,
+            "receiver_held_key_codes": receiverKeyDownUptimes.keys.sorted().map(Int.init),
+            "receiver_key_hold_durations": receiverKeyHoldDurations,
+            "receiver_key_hold_duration_count": receiverKeyHoldDurations.count,
             "text_input_event_count": textInputEventCount,
+            "mouse_button_is_down": awaitingMouseUp,
             "enter_count": enterCount,
             "focused": window?.firstResponder === self,
             "expected_target_rect_content": ["x": expectedTargetFrame.minX, "y": expectedTargetFrame.minY,
@@ -1070,7 +1140,7 @@ private final class BackgroundFixtureDelegate: NSObject, NSApplicationDelegate {
                 visualTarget?.recordLifecycleNotification(label)
             })
         }
-        mouseEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp, .keyDown, .keyUp]) { [weak self] event in
+        mouseEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .keyDown, .keyUp]) { [weak self] event in
             self?.visualTarget?.recordObservedInputEvent(event)
             return event
         }

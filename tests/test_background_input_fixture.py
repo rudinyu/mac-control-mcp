@@ -311,6 +311,101 @@ def assert_reported_foreground_unchanged(result, label):
             raise AssertionError(f"{label} reported a changed foreground app")
 
 
+def assert_background_operation_invariants(mcp, result, *, original_bundle, original_name,
+                                           fixture_bundle, cursor_before, cursor_after, label):
+    if cursor_before is None or cursor_after != cursor_before:
+        raise AssertionError(f"{label} changed or failed to confirm the physical pointer position")
+    if result.get("foreground_app_before") != original_name \
+            or result.get("foreground_app_after") != original_name \
+            or result.get("foreground_changed") is not False:
+        raise AssertionError(f"{label} did not report the original foreground app unchanged")
+    assert_front_unchanged(mcp, original_bundle, original_name, fixture_bundle)
+
+
+def target_point_to_window_local(point, target, receipt):
+    target_rect = receipt.get("expected_target_rect_window")
+    if not isinstance(target_rect, dict) or any(
+            not is_finite_number(target_rect.get(key)) for key in ("x", "y", "width", "height")) \
+            or target_rect["width"] <= 0 or target_rect["height"] <= 0:
+        raise AssertionError("The fixture receipt omitted its target window-local rectangle")
+    relative_x = (point["x"] - target["x"]) / target["width"]
+    relative_y = (point["y"] - target["y"]) / target["height"]
+    if not 0 <= relative_x <= 1 or not 0 <= relative_y <= 1:
+        raise AssertionError("A screenshot-anchored gesture point was outside the detected target")
+    return (target_rect["x"] + relative_x * target_rect["width"],
+            target_rect["y"] + (1 - relative_y) * target_rect["height"])
+
+
+def assert_receiver_point(event, expected, *, window_number, label, tolerance=2.0):
+    if not isinstance(event, dict) or event.get("window_number") != window_number:
+        raise AssertionError(f"The {label} receipt did not name the screenshot-selected AppKit window")
+    actual_x, actual_y = event.get("window_local_x"), event.get("window_local_y")
+    if not is_finite_number(actual_x) or not is_finite_number(actual_y) \
+            or abs(actual_x - expected[0]) > tolerance or abs(actual_y - expected[1]) > tolerance:
+        raise AssertionError(f"The AppKit receiver got the wrong {label} point: {event!r}")
+
+
+def receiver_event_matches_point(event, expected, *, tolerance=2.0):
+    if not isinstance(event, dict):
+        return False
+    actual_x, actual_y = event.get("window_local_x"), event.get("window_local_y")
+    return is_finite_number(actual_x) and is_finite_number(actual_y) \
+        and abs(actual_x - expected[0]) <= tolerance and abs(actual_y - expected[1]) <= tolerance
+
+
+def assert_receiver_drag_receipt(receipt, *, previous_event_count, target, start, waypoints, end,
+                                 window_number):
+    events = receipt.get("receiver_mouse_gesture_events")
+    if not isinstance(events, list) or len(events) <= previous_event_count:
+        raise AssertionError("The AppKit drag responder returned no ordered gesture receipt")
+    gesture = events[previous_event_count:]
+    if any(not isinstance(event, dict) for event in gesture) \
+            or len(gesture) < len(waypoints) + 2 or gesture[0].get("type") != "leftMouseDown" \
+            or gesture[-1].get("type") != "leftMouseUp" \
+            or any(event.get("type") != "leftMouseDragged" for event in gesture[1:-1]):
+        raise AssertionError("The AppKit drag receipt did not contain one ordered down/drag/up gesture")
+    uptimes = [event.get("receiver_uptime_seconds") for event in gesture]
+    if any(not is_finite_number(value) for value in uptimes) \
+            or any(right < left for left, right in zip(uptimes, uptimes[1:])):
+        raise AssertionError("The AppKit gesture receipt did not preserve monotonic receiver order")
+
+    start_local = target_point_to_window_local(start, target, receipt)
+    end_local = target_point_to_window_local(end, target, receipt)
+    assert_receiver_point(gesture[0], start_local, window_number=window_number, label="drag start")
+    assert_receiver_point(gesture[-1], end_local, window_number=window_number, label="drag end")
+
+    next_index = 1
+    for waypoint_index, waypoint in enumerate(waypoints, start=1):
+        expected_local = target_point_to_window_local(waypoint, target, receipt)
+        match_index = next((index for index in range(next_index, len(gesture) - 1)
+                            if receiver_event_matches_point(gesture[index], expected_local)), None)
+        if match_index is None:
+            raise AssertionError(f"The AppKit receiver did not report drag waypoint {waypoint_index} in order")
+        assert_receiver_point(gesture[match_index], expected_local, window_number=window_number,
+                              label=f"drag waypoint {waypoint_index}")
+        next_index = match_index + 1
+    if any(event.get("window_number") != window_number for event in gesture):
+        raise AssertionError("The AppKit drag points crossed into another native window")
+    return gesture
+
+
+def assert_recent_hold_duration(receipt, field, previous_count, *, label, key_code=None,
+                                minimum_seconds=0.15, maximum_seconds=0.8):
+    durations = receipt.get(field)
+    if not isinstance(durations, list) or len(durations) != previous_count + 1:
+        raise AssertionError(f"The receiver did not report exactly one new {label} down/up duration")
+    latest = durations[-1]
+    if key_code is None:
+        duration = latest
+    else:
+        if not isinstance(latest, dict) or latest.get("key_code") != key_code:
+            raise AssertionError(f"The receiver did not pair the held {label} key by key code")
+        duration = latest.get("duration_seconds")
+    if not is_finite_number(duration) or not minimum_seconds <= duration <= maximum_seconds:
+        raise AssertionError(f"The received {label} down/up duration was outside the held interval: {duration!r}")
+    return duration
+
+
 def assert_web_accessibility_compatibility(mcp, bundle_id, original_bundle, original_name):
     arguments = {"app": bundle_id, "max_depth": 1}
     ordinary = require_success(mcp, "mac_ui_tree", arguments)
@@ -1195,13 +1290,196 @@ def run_computer_use_acceptance(mcp, *, fixture_executable, app, suffix, bundle_
     if fixture_input_ground_truth(after_token_replay) != fixture_input_ground_truth(double_click_receipt):
         raise AssertionError("Reusing a consumed screenshot token changed the final fixture input receipt")
     assert_front_unchanged(mcp, original_bundle, original_name, bundle_id)
-    progress("background single/double click reached the AppKit responder with the exact modifier masks")
+
+    # Cover the screenshot-anchored drag and held-input receiver contract with new, one-use frames.
+    gesture_hold_ms = 200
+    used_gesture_screenshot_ids = {double_clicked["screenshot_id"]}
+
+    def remember_gesture_frame(metadata, previous_id, label):
+        screenshot_id = metadata.get("screenshot_id")
+        if not isinstance(screenshot_id, str) or not screenshot_id \
+                or screenshot_id == previous_id or screenshot_id in used_gesture_screenshot_ids:
+            raise AssertionError(f"{label} did not return a fresh one-use screenshot_id")
+        used_gesture_screenshot_ids.add(screenshot_id)
+
+    screenshot_pointer_before = cursor_sample(mcp)
+    gesture_capture, gesture_image, error = computer_use_request(
+        mcp, bundle_id, "screenshot", background=True, full_resolution=True)
+    screenshot_pointer_after = cursor_sample(mcp)
+    if error is not None:
+        raise AssertionError(f"Fresh screenshot before the gesture contract failed: {error.get('code')}")
+    assert_background_operation_invariants(
+        mcp, gesture_capture, original_bundle=original_bundle, original_name=original_name,
+        fixture_bundle=bundle_id, cursor_before=screenshot_pointer_before,
+        cursor_after=screenshot_pointer_after, label="Gesture setup screenshot")
+    pointer_observations.append(cursor_motion_report(screenshot_pointer_before, screenshot_pointer_after))
+    gesture_target = assert_computer_use_frame(
+        fixture_executable, app, suffix, gesture_capture, gesture_image, fixture_pid=fixture_pid)
+    if not gesture_target["clicked"] or not gesture_target["text_visible"] or not gesture_target["enter_visible"]:
+        raise AssertionError("The gesture setup frame did not preserve the exact prior visual state")
+    remember_gesture_frame(gesture_capture, double_clicked["screenshot_id"], "Gesture setup screenshot")
+
+    def target_point(relative_x, relative_y):
+        return {
+            "x": int(round(gesture_target["x"] + gesture_target["width"] * relative_x)),
+            "y": int(round(gesture_target["y"] + gesture_target["height"] * relative_y)),
+        }
+
+    drag_start = target_point(0.18, 0.28)
+    drag_waypoints = [target_point(0.38, 0.72), target_point(0.62, 0.30), target_point(0.82, 0.68)]
+    drag_end = target_point(0.78, 0.47)
+    drag_path = [{"x": point["x"], "y": point["y"]} for point in drag_waypoints]
+    drag_event_count_before = len(after_token_replay.get("receiver_mouse_gesture_events", []))
+    drag_pointer_before = cursor_sample(mcp)
+    dragged, drag_image, error = computer_use_request(
+        mcp, bundle_id, "drag", screenshot_id=gesture_capture["screenshot_id"],
+        x=drag_start["x"], y=drag_start["y"], to_x=drag_end["x"], to_y=drag_end["y"],
+        path=drag_path, background=True, full_resolution=True)
+    drag_pointer_after = cursor_sample(mcp)
+    if error is not None:
+        raise AssertionError(f"AX-opaque three-waypoint drag failed: {error.get('code')}: {error.get('message')}")
+    assert_background_operation_invariants(
+        mcp, dragged, original_bundle=original_bundle, original_name=original_name,
+        fixture_bundle=bundle_id, cursor_before=drag_pointer_before,
+        cursor_after=drag_pointer_after, label="AX-opaque three-waypoint drag")
+    pointer_observations.append(cursor_motion_report(drag_pointer_before, drag_pointer_after))
+    if dragged.get("event_posted") is not True or dragged.get("delivered") != "unknown" \
+            or dragged.get("verified") is not False:
+        raise AssertionError("The three-waypoint drag did not preserve unverified event-post evidence")
+    remember_gesture_frame(dragged, gesture_capture["screenshot_id"], "Three-waypoint drag")
+    drag_receipt = wait_fixture_receipt(
+        receipt_path, mouse_down=after_token_replay["mouse_down_count"] + 1,
+        mouse_up=after_token_replay["mouse_up_count"] + 1,
+        clicks=after_token_replay["click_count"] + 1,
+        scroll_count=accepted_scroll_count, text=after_token_replay["text"],
+        enters=after_token_replay["enter_count"], focused=True,
+        additional_counts={"mouse_hold_duration_count": len(after_token_replay["mouse_hold_durations_seconds"]) + 1},
+        mcp=mcp, bundle_id=bundle_id, expected_pid=fixture_pid)
+    expected_drag_ground_truth = fixture_input_ground_truth(after_token_replay)
+    for key in ("mouse_down_count", "mouse_up_count", "click_count"):
+        expected_drag_ground_truth[key] += 1
+    if fixture_input_ground_truth(drag_receipt) != expected_drag_ground_truth \
+            or drag_receipt.get("mouse_button_is_down") is not False \
+            or drag_receipt.get("receiver_held_key_codes") != []:
+        raise AssertionError("The drag changed unrelated receiver state or left an input held")
+    drag_window_number = drag_receipt.get("fixture_window_number")
+    if drag_window_number != dragged.get("window_id"):
+        raise AssertionError("The AppKit drag receipt did not match the selected native window")
+    assert_receiver_drag_receipt(
+        drag_receipt, previous_event_count=drag_event_count_before, target=gesture_target,
+        start=drag_start, waypoints=drag_waypoints, end=drag_end, window_number=drag_window_number)
+    drag_target = assert_computer_use_frame(
+        fixture_executable, app, suffix, dragged, drag_image, fixture_pid=fixture_pid)
+    if dragged["screenshot_id"] == gesture_capture["screenshot_id"] \
+            or not drag_target["clicked"] or not drag_target["text_visible"] or not drag_target["enter_visible"]:
+        raise AssertionError("The drag did not return a new frame with the prior target state intact")
+
+    held_click_point = target_point(0.53, 0.52)
+    held_click_event_count_before = len(drag_receipt["receiver_mouse_gesture_events"])
+    held_click_pointer_before = cursor_sample(mcp)
+    held_clicked, held_click_image, error = computer_use_request(
+        mcp, bundle_id, "click", screenshot_id=dragged["screenshot_id"],
+        x=held_click_point["x"], y=held_click_point["y"], hold_ms=gesture_hold_ms,
+        background=True, full_resolution=True)
+    held_click_pointer_after = cursor_sample(mcp)
+    if error is not None:
+        raise AssertionError(f"AX-opaque held click failed: {error.get('code')}: {error.get('message')}")
+    assert_background_operation_invariants(
+        mcp, held_clicked, original_bundle=original_bundle, original_name=original_name,
+        fixture_bundle=bundle_id, cursor_before=held_click_pointer_before,
+        cursor_after=held_click_pointer_after, label="AX-opaque held click")
+    pointer_observations.append(cursor_motion_report(held_click_pointer_before, held_click_pointer_after))
+    if held_clicked.get("event_posted") is not True or held_clicked.get("delivered") != "unknown" \
+            or held_clicked.get("verified") is not False:
+        raise AssertionError("The held click did not preserve unverified event-post evidence")
+    remember_gesture_frame(held_clicked, dragged["screenshot_id"], "Held click")
+    held_click_receipt = wait_fixture_receipt(
+        receipt_path, mouse_down=drag_receipt["mouse_down_count"] + 1,
+        mouse_up=drag_receipt["mouse_up_count"] + 1,
+        clicks=drag_receipt["click_count"] + 1,
+        scroll_count=accepted_scroll_count, text=drag_receipt["text"], enters=drag_receipt["enter_count"],
+        focused=True,
+        additional_counts={"mouse_hold_duration_count": len(drag_receipt["mouse_hold_durations_seconds"]) + 1,
+                           "receiver_mouse_gesture_event_count": held_click_event_count_before + 2},
+        mcp=mcp, bundle_id=bundle_id, expected_pid=fixture_pid)
+    expected_click_ground_truth = fixture_input_ground_truth(drag_receipt)
+    for key in ("mouse_down_count", "mouse_up_count", "click_count"):
+        expected_click_ground_truth[key] += 1
+    if fixture_input_ground_truth(held_click_receipt) != expected_click_ground_truth \
+            or held_click_receipt.get("mouse_button_is_down") is not False \
+            or held_click_receipt.get("receiver_held_key_codes") != []:
+        raise AssertionError("The held click changed unrelated receiver state or left an input held")
+    held_click_events = held_click_receipt["receiver_mouse_gesture_events"][held_click_event_count_before:]
+    held_click_local = target_point_to_window_local(held_click_point, drag_target, held_click_receipt)
+    if any(not isinstance(event, dict) for event in held_click_events) \
+            or [event.get("type") for event in held_click_events] != ["leftMouseDown", "leftMouseUp"]:
+        raise AssertionError("The held click did not produce exactly one AppKit down/up pair")
+    for event in held_click_events:
+        assert_receiver_point(event, held_click_local, window_number=held_clicked["window_id"], label="held click")
+    assert_recent_hold_duration(
+        held_click_receipt, "mouse_hold_durations_seconds", len(drag_receipt["mouse_hold_durations_seconds"]),
+        label="mouse", minimum_seconds=gesture_hold_ms / 1000 * 0.75,
+        maximum_seconds=gesture_hold_ms / 1000 * 3)
+    held_click_target = assert_computer_use_frame(
+        fixture_executable, app, suffix, held_clicked, held_click_image, fixture_pid=fixture_pid)
+    if held_clicked["screenshot_id"] == dragged["screenshot_id"] \
+            or not held_click_target["clicked"] or not held_click_target["text_visible"] \
+            or not held_click_target["enter_visible"]:
+        raise AssertionError("The held click did not return a new frame with the final target state")
+
+    held_key_pointer_before = cursor_sample(mcp)
+    held_key, held_key_image, error = computer_use_request(
+        mcp, bundle_id, "key", screenshot_id=held_clicked["screenshot_id"], key="space",
+        hold_ms=gesture_hold_ms, background=True, full_resolution=True)
+    held_key_pointer_after = cursor_sample(mcp)
+    if error is not None:
+        raise AssertionError(f"AX-opaque held ordinary key failed: {error.get('code')}: {error.get('message')}")
+    assert_background_operation_invariants(
+        mcp, held_key, original_bundle=original_bundle, original_name=original_name,
+        fixture_bundle=bundle_id, cursor_before=held_key_pointer_before,
+        cursor_after=held_key_pointer_after, label="AX-opaque held ordinary key")
+    pointer_observations.append(cursor_motion_report(held_key_pointer_before, held_key_pointer_after))
+    if held_key.get("event_posted") is not True or held_key.get("delivered") != "unknown" \
+            or held_key.get("verified") is not False:
+        raise AssertionError("The held ordinary key did not preserve unverified event-post evidence")
+    remember_gesture_frame(held_key, held_clicked["screenshot_id"], "Held ordinary key")
+    held_key_text = held_click_receipt["text"] + " "
+    held_key_receipt = wait_fixture_receipt(
+        receipt_path, mouse_down=held_click_receipt["mouse_down_count"],
+        mouse_up=held_click_receipt["mouse_up_count"], clicks=held_click_receipt["click_count"],
+        scroll_count=accepted_scroll_count, text=held_key_text, enters=held_click_receipt["enter_count"],
+        focused=True,
+        additional_counts={"receiver_key_down_count": held_click_receipt["receiver_key_down_count"] + 1,
+                           "receiver_key_up_count": held_click_receipt["receiver_key_up_count"] + 1,
+                           "text_input_event_count": held_click_receipt["text_input_event_count"] + 1,
+                           "receiver_key_hold_duration_count": len(held_click_receipt["receiver_key_hold_durations"]) + 1},
+        mcp=mcp, bundle_id=bundle_id, expected_pid=fixture_pid)
+    expected_key_ground_truth = fixture_input_ground_truth(held_click_receipt)
+    expected_key_ground_truth["receiver_key_down_count"] += 1
+    expected_key_ground_truth["text_input_event_count"] += 1
+    expected_key_ground_truth["text"] = held_key_text
+    if fixture_input_ground_truth(held_key_receipt) != expected_key_ground_truth \
+            or held_key_receipt.get("mouse_button_is_down") is not False \
+            or held_key_receipt.get("receiver_held_key_codes") != []:
+        raise AssertionError("The held ordinary key changed unrelated receiver state or remained held")
+    assert_recent_hold_duration(
+        held_key_receipt, "receiver_key_hold_durations", len(held_click_receipt["receiver_key_hold_durations"]),
+        label="ordinary key", key_code=49, minimum_seconds=gesture_hold_ms / 1000 * 0.75,
+        maximum_seconds=gesture_hold_ms / 1000 * 3)
+    held_key_target = assert_computer_use_frame(
+        fixture_executable, app, suffix, held_key, held_key_image, fixture_pid=fixture_pid)
+    if held_key["screenshot_id"] == held_clicked["screenshot_id"] \
+            or not held_key_target["clicked"] or not held_key_target["text_visible"] \
+            or not held_key_target["enter_visible"] or held_key_receipt["text"] != held_key_text:
+        raise AssertionError("The held ordinary key did not return a fresh frame with the exact final receipt state")
+    assert_front_unchanged(mcp, original_bundle, original_name, bundle_id)
+    progress("background single/double click plus screenshot-anchored gestures reached the AppKit responder with exact receipts")
 
     ax_calls = [name for name in mcp.tool_calls[calls_before:] if name in forbidden]
     if ax_calls:
         raise AssertionError(f"AX-opaque visual workflow called prohibited AX/window tools: {ax_calls!r}")
     pointer_report = ", ".join(pointer_observations)
-    progress(f"PASS: AX-opaque pixel screenshot, click, Unicode, and Enter each produced a new verified frame and one AppKit receipt; target AX/window tool calls: 0; cursor samples: {pointer_report}")
+    progress(f"PASS: AX-opaque click, Unicode, Enter, three-waypoint drag, held click, and held space key each produced fresh frames and exact AppKit receipts; target AX/window tool calls: 0; cursor samples: {pointer_report}")
 
 
 def fixture_processes_on_timeout(mcp, bundle_id, expected_pid):
@@ -1223,12 +1501,18 @@ def fixture_processes_on_timeout(mcp, bundle_id, expected_pid):
 def wait_fixture_receipt(path, *, mouse_down, mouse_up, clicks, scroll_count=0, text, enters, focused=None,
                          native_toggle_action_count=None, native_toggle_action_state=None,
                          native_toggle_action_window_is_key=None, native_toggle_action_app_is_active=None,
-                         mcp=None, bundle_id=None, expected_pid=None, timeout=8, settle=0.25):
+                         additional_counts=None, mcp=None, bundle_id=None, expected_pid=None,
+                         timeout=8, settle=0.25):
     expected_counts = {"mouse_down_count": mouse_down, "mouse_up_count": mouse_up,
                        "click_count": clicks, "scroll_wheel_count": scroll_count,
                        "enter_count": enters}
     if native_toggle_action_count is not None:
         expected_counts["native_toggle_action_count"] = native_toggle_action_count
+    if additional_counts is not None:
+        if not isinstance(additional_counts, dict) or any(
+                not isinstance(key, str) or type(value) is not int for key, value in additional_counts.items()):
+            raise AssertionError("Additional fixture receipt counts must be named integer values")
+        expected_counts.update(additional_counts)
     deadline = time.monotonic() + timeout
     matched_at = None
     latest = None
@@ -1450,7 +1734,9 @@ def run_focus_visual_contract():
     required_receipt_fields = {
         "first_responder_is_target", "window_is_key", "mouse_down_count", "mouse_up_count",
         "click_count", "mouse_down_modifier_masks", "mouse_up_modifier_masks",
-        "receiver_key_down_count", "text_input_event_count", "text",
+        "receiver_mouse_gesture_events", "mouse_hold_durations_seconds",
+        "receiver_key_down_count", "receiver_key_up_count", "receiver_key_hold_durations",
+        "text_input_event_count", "text",
         "initial_responder_set_request_succeeded",
     }
     if not required_receipt_fields.issubset(set(report.get("receipt_ground_truth_fields", []))):
@@ -1619,9 +1905,23 @@ def run_focus_visual_contract():
         'type_receipt.get("receiver_key_down_count") != 1',
         'type_receipt.get("text_input_event_count") != 1',
         'type_receipt.get("text") != unicode_text',
+        '"drag", screenshot_id=gesture_capture["screenshot_id"]',
+        'path=drag_path',
+        '"click", screenshot_id=dragged["screenshot_id"]',
+        'hold_ms=gesture_hold_ms',
+        '"key", screenshot_id=held_clicked["screenshot_id"]',
+        'assert_receiver_drag_receipt(',
+        'held_key_text = held_click_receipt["text"] + " "',
+        '"receiver_key_down_count": held_click_receipt["receiver_key_down_count"] + 1',
+        '"receiver_key_up_count": held_click_receipt["receiver_key_up_count"] + 1',
+        '"text_input_event_count": held_click_receipt["text_input_event_count"] + 1',
+        '"receiver_key_hold_duration_count"',
+        'key_code=49',
     )
     if any(assertion not in acceptance_source for assertion in required_input_assertions):
-        raise AssertionError("The opt-in input acceptance lost a screenshot readiness, token, or receiver assertion")
+        raise AssertionError("The opt-in input acceptance lost a screenshot readiness, token, gesture, or receiver assertion")
+    if "observed_keyboard_events" in acceptance_source:
+        raise AssertionError("The held-key acceptance must use unbounded receiver counts, not the capped keyboard event log")
     waiter = next((node for node in tree.body
                    if isinstance(node, ast.FunctionDef) and node.name == "wait_focus_visual_receipt"), None)
     waiter_source = ast.get_source_segment(source, waiter) if waiter is not None else ""
