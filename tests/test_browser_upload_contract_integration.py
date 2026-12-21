@@ -8,6 +8,7 @@ No browser, GUI, native chooser, screenshot geometry, or provider is used.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import http.client
 import json
@@ -26,6 +27,13 @@ from clients.maccontrol_browser_workflow import (  # noqa: E402
     BrowserWorkflowRunner,
     Locator,
     WorkflowStep,
+    run_browser_upload_open_panel_workflow,
+    run_browser_upload_open_panel_workflow_async,
+)
+from clients.maccontrol_native_app_workflow import (  # noqa: E402
+    ACTION_TOOL as NATIVE_ACTION_TOOL,
+    DIALOG_INSPECT_TOOL,
+    UI_TREE_TOOL,
 )
 from synthetic_upload_receiver import SyntheticUploadReceiver  # noqa: E402
 
@@ -38,6 +46,9 @@ _MULTIPART_BOUNDARY = "browser-upload-contract-boundary"
 _SYNTHETIC_FILENAME = "synthetic-fixture.bin"
 _SYNTHETIC_PATH = "/private/tmp/browser-upload-fixture.bin"
 _SYNTHETIC_PAYLOAD = b"synthetic-browser-upload-contract-payload"
+_NATIVE_APP = "Synthetic Upload App"
+_OWNER_WINDOW_REF = "owner01.1"
+_PANEL_CONFIRM_LABEL = "Open"
 
 
 def _multipart_body() -> bytes:
@@ -68,6 +79,19 @@ class SyntheticBrowserMCP:
         self.submit_without_selection = False
         self.lose_submit_response = False
         self.last_receiver_summary: dict[str, Any] | None = None
+        self.selection_after_panel_confirmation: tuple[bool, ...] | None = None
+        self._selection_snapshot_index = 0
+
+    def native_panel_confirmed(self) -> None:
+        self._selection_snapshot_index = 0
+
+    def _file_selected_for_snapshot(self) -> bool:
+        states = self.selection_after_panel_confirmation
+        if states:
+            state = states[min(self._selection_snapshot_index, len(states) - 1)]
+            self._selection_snapshot_index += 1
+            self.file_selected = state
+        return self.file_selected
 
     def __call__(
         self,
@@ -87,6 +111,7 @@ class SyntheticBrowserMCP:
     def _snapshot(self, arguments: Mapping[str, Any]) -> Mapping[str, Any]:
         if arguments.get("browser") != _BROWSER or arguments.get("tab_id") != _TAB_ID:
             raise AssertionError("snapshot target changed")
+        file_selected = self._file_selected_for_snapshot()
         file_ref = self._new_ref()
         submit_ref = self._new_ref()
         self._current_refs = {file_ref: "file", submit_ref: "submit"}
@@ -109,7 +134,7 @@ class SyntheticBrowserMCP:
                         "tag": "input",
                         "type": "file",
                         "disabled": False,
-                        "file_selected": self.file_selected,
+                        "file_selected": file_selected,
                         "ref": file_ref,
                     },
                     {
@@ -221,6 +246,146 @@ class SyntheticBrowserMCP:
         value = f"mc-{self._next_ref:032x}"
         self._next_ref += 1
         return value
+
+
+class SyntheticNativePanelMCP:
+    """Bounded native-panel response fixture that publishes selection on confirm."""
+
+    def __init__(
+        self,
+        browser_mcp: SyntheticBrowserMCP,
+        *,
+        selected_basename: str = _SYNTHETIC_FILENAME,
+        confirm_label: str = _PANEL_CONFIRM_LABEL,
+    ) -> None:
+        self.browser_mcp = browser_mcp
+        self.selected_basename = selected_basename
+        self.confirm_label = confirm_label
+        self.panel_open = True
+        self.calls: list[tuple[str, dict[str, Any], float]] = []
+
+    def __call__(
+        self,
+        name: str,
+        arguments: Mapping[str, Any],
+        *,
+        timeout: float,
+    ) -> Mapping[str, Any]:
+        copied = dict(arguments)
+        self.calls.append((name, copied, timeout))
+        if name == DIALOG_INSPECT_TOOL:
+            return self._dialog_inspect()
+        if name == UI_TREE_TOOL:
+            return self._ui_tree()
+        if name == NATIVE_ACTION_TOOL:
+            if copied.get("app") != _NATIVE_APP or copied.get("action") != "press":
+                raise AssertionError("unexpected native-panel action")
+            if not self.panel_open:
+                raise AssertionError("native panel was confirmed more than once")
+            self.panel_open = False
+            self.browser_mcp.native_panel_confirmed()
+            return self._reply({"delivered": True})
+        raise AssertionError("unexpected native-panel MCP tool")
+
+    def _dialog_inspect(self) -> Mapping[str, Any]:
+        open_now = self.panel_open
+        data = {
+            "status": "found" if open_now else "none",
+            "surface_kind": "sheet" if open_now else "none",
+            "panel_kind": "open_panel" if open_now else "none",
+            "owner_match": True if open_now else False,
+            "selected_filenames_status": "found" if open_now else "not_requested",
+            "selected_filenames": [self.selected_basename] if open_now else [],
+            "save_target_filename_status": "not_applicable" if open_now else "not_requested",
+            "save_target_filename": None,
+        }
+        return self._reply(data)
+
+    def _ui_tree(self) -> Mapping[str, Any]:
+        return self._reply({
+                "app": _NATIVE_APP,
+                "bundle_id": "org.example.synthetic-upload",
+                "snapshot": "owner01",
+                "root": _OWNER_WINDOW_REF,
+                "tree": {
+                    "role": "AXWindow",
+                    "ref": _OWNER_WINDOW_REF,
+                    "children": [{
+                        "role": "AXSheet",
+                        "ref": "owner01.2",
+                        "actions": ["cancel"],
+                        "children": [{
+                            "role": "AXButton",
+                            "title": self.confirm_label,
+                            "description": "",
+                            "actions": ["press"],
+                            "ref": "owner01.3",
+                        }],
+                    }],
+                },
+                "complete": True,
+                "truncated": False,
+                "stopped_by": None,
+                "elements_read": 3,
+                "unanswered": 0,
+            })
+
+    @staticmethod
+    def _reply(data: Mapping[str, Any]) -> Mapping[str, Any]:
+        return {
+            "isError": False,
+            "structuredContent": data,
+            "content": [{"type": "text", "text": json.dumps(data, separators=(",", ":"))}],
+        }
+
+
+class SyntheticUploadCompositionTransport:
+    """One transport object routes panel and browser tools in one synthetic session."""
+
+    def __init__(self, browser_mcp: SyntheticBrowserMCP, *, selected_basename: str = _SYNTHETIC_FILENAME) -> None:
+        self.browser_mcp = browser_mcp
+        self.native_panel = SyntheticNativePanelMCP(
+            browser_mcp,
+            selected_basename=selected_basename,
+        )
+        self.calls: list[tuple[str, dict[str, Any], float]] = []
+
+    def __call__(
+        self,
+        name: str,
+        arguments: Mapping[str, Any],
+        *,
+        timeout: float,
+    ) -> Mapping[str, Any]:
+        copied = dict(arguments)
+        self.calls.append((name, copied, timeout))
+        if name in {DIALOG_INSPECT_TOOL, UI_TREE_TOOL, NATIVE_ACTION_TOOL}:
+            return self.native_panel(name, copied, timeout=timeout)
+        return self.browser_mcp(name, copied, timeout=timeout)
+
+
+class SyntheticAsyncUploadCompositionTransport(SyntheticUploadCompositionTransport):
+    async def __call__(
+        self,
+        name: str,
+        arguments: Mapping[str, Any],
+        *,
+        timeout: float,
+    ) -> Mapping[str, Any]:
+        return super().__call__(name, arguments, timeout=timeout)
+
+
+class SyntheticReceiverReceiptObserver:
+    def __init__(self, *, result: Any = True, error: Exception | None = None) -> None:
+        self.result = result
+        self.error = error
+        self.calls = 0
+
+    def __call__(self) -> Any:
+        self.calls += 1
+        if self.error is not None:
+            raise self.error
+        return self.result
 
 
 def _runner(browser_mcp: SyntheticBrowserMCP) -> BrowserWorkflowRunner:
@@ -352,6 +517,238 @@ class BrowserUploadContractIntegrationTests(unittest.TestCase):
             }, sort_keys=True)
             for secret in (_SYNTHETIC_FILENAME, _SYNTHETIC_PATH, _SYNTHETIC_PAYLOAD.decode("ascii")):
                 self.assertNotIn(secret, serialized)
+
+    def _run_composed(
+        self,
+        transport: Any,
+        receiver_observer: Any,
+        *,
+        cancelled: Any = None,
+    ):
+        return run_browser_upload_open_panel_workflow(
+            transport,
+            browser=_BROWSER,
+            tab_id=_TAB_ID,
+            file_input_locator=Locator("file", _FILE_LABEL),
+            submit_locator=Locator("button", _SUBMIT_LABEL),
+            app=_NATIVE_APP,
+            owner_window_ref=_OWNER_WINDOW_REF,
+            expected_basename=_SYNTHETIC_FILENAME,
+            confirm_button_label=_PANEL_CONFIRM_LABEL,
+            receiver_observer=receiver_observer,
+            selection_timeout_ms=1,
+            submit_timeout_ms=1_000,
+            request_timeout_seconds=1.0,
+            cancelled=cancelled,
+        )
+
+    def test_composed_open_panel_receipt_and_single_submit_reach_local_receiver(self) -> None:
+        with SyntheticUploadReceiver() as receiver:
+            browser_mcp = SyntheticBrowserMCP(receiver)
+            browser_mcp.selection_after_panel_confirmation = (True, True)
+            transport = SyntheticUploadCompositionTransport(browser_mcp)
+            receipt = SyntheticReceiverReceiptObserver(result=True)
+
+            result = self._run_composed(transport, receipt).as_dict()
+
+            self.assertEqual(result, {
+                "panel_status": "verified",
+                "selection_status": "verified",
+                "submit_status": "dispatched",
+                "receiver_status": "verified",
+            })
+            self.assertEqual(receipt.calls, 1)
+            self.assertEqual(browser_mcp.submit_action_calls, 1)
+            self.assertEqual(browser_mcp.multipart_request_attempts, 1)
+            self.assertIs(receiver.result["accepted"], True)
+            self.assertEqual(receiver.result["count"], 1)
+            self.assertEqual(receiver.result["byte_count"], len(_SYNTHETIC_PAYLOAD))
+            self.assertEqual(browser_mcp.last_receiver_summary["sha256"],
+                             hashlib.sha256(_SYNTHETIC_PAYLOAD).hexdigest())
+            self.assertEqual(sum(name == NATIVE_ACTION_TOOL for name, _, _ in transport.calls), 1)
+            self.assertEqual(sum(name == "mac_browser_snapshot" for name, _, _ in transport.calls), 2)
+            self.assertEqual(sum(name == "mac_browser_action" for name, _, _ in transport.calls), 1)
+
+            serialized = json.dumps({
+                "result": result,
+                "browser_calls": [(name, args) for name, args, _ in browser_mcp.calls],
+                "composed_calls": [(name, args) for name, args, _ in transport.calls],
+                "receiver_summary": browser_mcp.last_receiver_summary,
+            }, sort_keys=True)
+            for secret in (_SYNTHETIC_FILENAME, _SYNTHETIC_PATH, _SYNTHETIC_PAYLOAD.decode("ascii")):
+                self.assertNotIn(secret, serialized)
+
+    def test_composed_cancellation_and_panel_mismatch_do_not_reach_receiver(self) -> None:
+        with SyntheticUploadReceiver() as receiver:
+            browser_mcp = SyntheticBrowserMCP(receiver)
+            browser_mcp.selection_after_panel_confirmation = (True, True)
+            transport = SyntheticUploadCompositionTransport(browser_mcp)
+            receipt = SyntheticReceiverReceiptObserver(result=True)
+
+            cancelled = self._run_composed(transport, receipt, cancelled=lambda: True).as_dict()
+
+            self.assertEqual(cancelled["panel_status"], "cancelled")
+            self.assertEqual(cancelled["selection_status"], "not_checked")
+            self.assertEqual(cancelled["submit_status"], "not_attempted")
+            self.assertEqual(cancelled["receiver_status"], "not_observed")
+            self.assertEqual(transport.calls, [])
+            self.assertEqual(receipt.calls, 0)
+            self.assertEqual(browser_mcp.multipart_request_attempts, 0)
+
+            mismatch_transport = SyntheticUploadCompositionTransport(
+                browser_mcp,
+                selected_basename="other-synthetic-file.bin",
+            )
+            mismatch = self._run_composed(mismatch_transport, receipt).as_dict()
+
+            self.assertEqual(mismatch["panel_status"], "needs_review")
+            self.assertEqual(mismatch["selection_status"], "not_checked")
+            self.assertEqual(mismatch["submit_status"], "not_attempted")
+            self.assertEqual(mismatch["receiver_status"], "not_observed")
+            self.assertEqual(browser_mcp.submit_action_calls, 0)
+            self.assertEqual(browser_mcp.multipart_request_attempts, 0)
+            self.assertEqual(receipt.calls, 0)
+            self.assertEqual(receiver.result["count"], 0)
+            self.assertEqual(sum(name == "mac_browser_snapshot" for name, _, _ in mismatch_transport.calls), 0)
+
+    def test_composed_false_selection_and_fresh_submit_gate_block_receiver(self) -> None:
+        with SyntheticUploadReceiver() as receiver:
+            for selection_states, expected_snapshots in (((False,), 1), ((True, False), 2)):
+                browser_mcp = SyntheticBrowserMCP(receiver)
+                browser_mcp.selection_after_panel_confirmation = selection_states
+                transport = SyntheticUploadCompositionTransport(browser_mcp)
+                receipt = SyntheticReceiverReceiptObserver(result=True)
+
+                result = self._run_composed(transport, receipt).as_dict()
+
+                self.assertEqual(result["panel_status"], "verified")
+                self.assertIn(result["selection_status"], {"not_confirmed", "verified"})
+                self.assertEqual(result["submit_status"], "not_dispatched")
+                self.assertEqual(result["receiver_status"], "not_observed")
+                self.assertEqual(receipt.calls, 0)
+                self.assertEqual(browser_mcp.submit_action_calls, 0)
+                self.assertEqual(browser_mcp.multipart_request_attempts, 0)
+                self.assertEqual(sum(name == "mac_browser_snapshot" for name, _, _ in transport.calls),
+                                 expected_snapshots)
+                self.assertEqual(receiver.result["count"], 0)
+
+    def test_composed_response_loss_preserves_unknown_and_checks_receipt_once(self) -> None:
+        with SyntheticUploadReceiver() as receiver:
+            browser_mcp = SyntheticBrowserMCP(receiver)
+            browser_mcp.selection_after_panel_confirmation = (True, True)
+            browser_mcp.lose_submit_response = True
+            transport = SyntheticUploadCompositionTransport(browser_mcp)
+            receipt = SyntheticReceiverReceiptObserver(result=True)
+
+            result = self._run_composed(transport, receipt).as_dict()
+
+            self.assertEqual(result["submit_status"], "outcome_unknown")
+            self.assertEqual(result["receiver_status"], "verified")
+            self.assertEqual(result["panel_status"], "verified")
+            self.assertEqual(result["selection_status"], "verified")
+            self.assertEqual(receipt.calls, 1)
+            self.assertEqual(browser_mcp.submit_action_calls, 1)
+            self.assertEqual(browser_mcp.multipart_request_attempts, 1)
+            self.assertEqual(receiver.result["count"], 1)
+            self.assertEqual(sum(name == "mac_browser_action" for name, _, _ in transport.calls), 1)
+
+    def test_composed_receipt_observer_exception_is_private_and_strict(self) -> None:
+        private_detail = "RECEIVER_CALLBACK_PRIVATE_DETAIL_SENTINEL"
+        with SyntheticUploadReceiver() as receiver:
+            browser_mcp = SyntheticBrowserMCP(receiver)
+            browser_mcp.selection_after_panel_confirmation = (True, True)
+            transport = SyntheticUploadCompositionTransport(browser_mcp)
+            receipt = SyntheticReceiverReceiptObserver(error=RuntimeError(private_detail))
+
+            result = self._run_composed(transport, receipt).as_dict()
+
+            self.assertEqual(result["submit_status"], "dispatched")
+            self.assertEqual(result["receiver_status"], "unknown")
+            self.assertEqual(receipt.calls, 1)
+            serialized = json.dumps(result, sort_keys=True)
+            self.assertNotIn(private_detail, serialized)
+            self.assertNotIn(_SYNTHETIC_FILENAME, serialized)
+            self.assertNotIn(_SYNTHETIC_PATH, serialized)
+            self.assertNotIn(_SYNTHETIC_PAYLOAD.decode("ascii"), serialized)
+            self.assertEqual(receiver.result["count"], 1)
+
+    def test_composed_async_workflow_has_sync_status_parity(self) -> None:
+        with SyntheticUploadReceiver() as receiver:
+            browser_mcp = SyntheticBrowserMCP(receiver)
+            browser_mcp.selection_after_panel_confirmation = (True, True)
+            transport = SyntheticAsyncUploadCompositionTransport(browser_mcp)
+            receipt_calls = [0]
+
+            async def receiver_observer() -> bool:
+                receipt_calls[0] += 1
+                return True
+
+            result = asyncio.run(run_browser_upload_open_panel_workflow_async(
+                transport,
+                browser=_BROWSER,
+                tab_id=_TAB_ID,
+                file_input_locator=Locator("file", _FILE_LABEL),
+                submit_locator=Locator("button", _SUBMIT_LABEL),
+                app=_NATIVE_APP,
+                owner_window_ref=_OWNER_WINDOW_REF,
+                expected_basename=_SYNTHETIC_FILENAME,
+                confirm_button_label=_PANEL_CONFIRM_LABEL,
+                receiver_observer=receiver_observer,
+                selection_timeout_ms=1,
+                submit_timeout_ms=1_000,
+                request_timeout_seconds=1.0,
+            )).as_dict()
+
+            self.assertEqual(result, {
+                "panel_status": "verified",
+                "selection_status": "verified",
+                "submit_status": "dispatched",
+                "receiver_status": "verified",
+            })
+            self.assertEqual(receipt_calls[0], 1)
+            self.assertEqual(browser_mcp.submit_action_calls, 1)
+            self.assertEqual(browser_mcp.multipart_request_attempts, 1)
+            self.assertEqual(receiver.result["count"], 1)
+
+    def test_composed_async_unknown_submit_checks_false_receipt_once(self) -> None:
+        with SyntheticUploadReceiver() as receiver:
+            browser_mcp = SyntheticBrowserMCP(receiver)
+            browser_mcp.selection_after_panel_confirmation = (True, True)
+            browser_mcp.lose_submit_response = True
+            transport = SyntheticAsyncUploadCompositionTransport(browser_mcp)
+            receipt_calls = [0]
+
+            async def receiver_observer() -> bool:
+                receipt_calls[0] += 1
+                return False
+
+            result = asyncio.run(run_browser_upload_open_panel_workflow_async(
+                transport,
+                browser=_BROWSER,
+                tab_id=_TAB_ID,
+                file_input_locator=Locator("file", _FILE_LABEL),
+                submit_locator=Locator("button", _SUBMIT_LABEL),
+                app=_NATIVE_APP,
+                owner_window_ref=_OWNER_WINDOW_REF,
+                expected_basename=_SYNTHETIC_FILENAME,
+                confirm_button_label=_PANEL_CONFIRM_LABEL,
+                receiver_observer=receiver_observer,
+                selection_timeout_ms=1,
+                submit_timeout_ms=1_000,
+                request_timeout_seconds=1.0,
+            )).as_dict()
+
+            self.assertEqual(result, {
+                "panel_status": "verified",
+                "selection_status": "verified",
+                "submit_status": "outcome_unknown",
+                "receiver_status": "not_confirmed",
+            })
+            self.assertEqual(receipt_calls[0], 1)
+            self.assertEqual(browser_mcp.submit_action_calls, 1)
+            self.assertEqual(browser_mcp.multipart_request_attempts, 1)
+            self.assertEqual(receiver.result["count"], 1)
+            self.assertEqual(sum(name == "mac_browser_action" for name, _, _ in transport.calls), 1)
 
 
 if __name__ == "__main__":

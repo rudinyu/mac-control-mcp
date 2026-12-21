@@ -8,7 +8,9 @@ browser connection, credential, or persistent workflow state.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
+import math
 import re
 import time
 import unicodedata
@@ -21,6 +23,11 @@ from clients.maccontrol_operation_timeline import (
     MAX_DURATION_MS,
     OperationTimeline,
     transport_failure_kind,
+)
+from clients.maccontrol_native_app_workflow import (
+    NativeOpenPanelReceiverReceiptResult,
+    run_native_open_panel_receiver_receipt_workflow,
+    run_native_open_panel_receiver_receipt_workflow_async,
 )
 from clients.maccontrol_browser_snapshot_diff import diff_browser_snapshots
 
@@ -2626,3 +2633,370 @@ def _visible_content_blocks(content: Any) -> tuple[list[VisibleContentBlock], in
             raise VisibleContentReadError("content_schema_error")
         blocks.append(VisibleContentBlock(type=block_type, text=text))
     return blocks, page_chars
+
+
+@dataclass(frozen=True)
+class BrowserUploadOpenPanelWorkflowResult:
+    """Fixed, privacy-safe statuses for native chooser upload handoff."""
+
+    panel_status: str
+    selection_status: str
+    submit_status: str
+    receiver_status: str
+
+    def as_dict(self) -> dict[str, str]:
+        return {
+            "panel_status": self.panel_status,
+            "selection_status": self.selection_status,
+            "submit_status": self.submit_status,
+            "receiver_status": self.receiver_status,
+        }
+
+
+def _browser_upload_workflows(
+    transport: Any,
+    *,
+    browser: Any,
+    tab_id: Any,
+    file_input_locator: Any,
+    submit_locator: Any,
+    selection_timeout_ms: Any,
+    submit_timeout_ms: Any,
+    cancelled: Any,
+) -> tuple[BrowserWorkflowRunner, str, str]:
+    if not callable(transport):
+        raise WorkflowDefinitionError("transport must be a callable for one initialized MCP session")
+    runner = BrowserWorkflowRunner(transport)
+    names = _register_browser_upload_workflows(
+        runner,
+        browser=browser,
+        tab_id=tab_id,
+        file_input_locator=file_input_locator,
+        submit_locator=submit_locator,
+        selection_timeout_ms=selection_timeout_ms,
+        submit_timeout_ms=submit_timeout_ms,
+        cancelled=cancelled,
+    )
+    return runner, names[0], names[1]
+
+
+def _register_browser_upload_workflows(
+    runner: Any,
+    *,
+    browser: Any,
+    tab_id: Any,
+    file_input_locator: Any,
+    submit_locator: Any,
+    selection_timeout_ms: Any,
+    submit_timeout_ms: Any,
+    cancelled: Any,
+) -> tuple[str, str]:
+    if cancelled is not None and not callable(cancelled):
+        raise WorkflowDefinitionError("cancelled must be a callable when provided")
+    if (type(selection_timeout_ms) is not int or
+            not 1 <= selection_timeout_ms <= _MAX_STEP_TIMEOUT_MS):
+        raise WorkflowDefinitionError(
+            f"selection_timeout_ms must be between 1 and {_MAX_STEP_TIMEOUT_MS}",
+        )
+    if type(submit_timeout_ms) is not int or not 1 <= submit_timeout_ms <= _MAX_STEP_TIMEOUT_MS:
+        raise WorkflowDefinitionError(
+            f"submit_timeout_ms must be between 1 and {_MAX_STEP_TIMEOUT_MS}",
+        )
+    if (not isinstance(file_input_locator, Locator) or type(file_input_locator.role) is not str or
+            file_input_locator.role != "file" or type(file_input_locator.label) is not str or
+            not file_input_locator.label or len(file_input_locator.label) > 512):
+        raise WorkflowDefinitionError("file_input_locator must name one exact file input")
+    if (not isinstance(submit_locator, Locator) or type(submit_locator.role) is not str or
+            submit_locator.role != "button" or type(submit_locator.label) is not str or
+            not submit_locator.label or len(submit_locator.label) > 512):
+        raise WorkflowDefinitionError("submit_locator must name one exact button")
+    for value in (file_input_locator.label, submit_locator.label):
+        try:
+            value.encode("utf-8", errors="strict")
+        except UnicodeEncodeError:
+            raise WorkflowDefinitionError("locator labels must be valid Unicode") from None
+
+    selection_workflow_name = "browser_upload_selection_receipt"
+    submit_workflow_name = "browser_upload_single_submit"
+    runner.register(BrowserWorkflow(
+        selection_workflow_name,
+        browser,
+        tab_id,
+        (WorkflowStep.wait_for_file_selected(
+            "file_selected",
+            file_input_locator,
+            timeout_ms=selection_timeout_ms,
+        ),),
+    ))
+    runner.register(BrowserWorkflow(
+        submit_workflow_name,
+        browser,
+        tab_id,
+        (WorkflowStep.act(
+            "submit",
+            role=submit_locator.role,
+            label=submit_locator.label,
+            action="click",
+            timeout_ms=submit_timeout_ms,
+            require_file_selected=file_input_locator,
+        ),),
+    ))
+    return selection_workflow_name, submit_workflow_name
+
+
+def _browser_upload_request_timeout(value: Any) -> float:
+    if type(value) not in {int, float}:
+        raise WorkflowDefinitionError("request_timeout_seconds must be a bounded number")
+    try:
+        timeout = float(value)
+    except (OverflowError, ValueError):
+        raise WorkflowDefinitionError("request_timeout_seconds is outside the supported bound") from None
+    if not math.isfinite(timeout) or not 0.1 <= timeout <= 10.0:
+        raise WorkflowDefinitionError("request_timeout_seconds is outside the supported bound")
+    return timeout
+
+
+def _browser_upload_native_panel_status(result: NativeOpenPanelReceiverReceiptResult) -> str:
+    allowed = {"verified", "cancelled", "needs_review", "visual_handoff", "outcome_unknown"}
+    status = result.panel_status
+    return status if type(status) is str and status in allowed else "outcome_unknown"
+
+
+def _browser_upload_selection_status(
+    panel_result: NativeOpenPanelReceiverReceiptResult,
+    *,
+    observer_called: bool,
+) -> str:
+    if panel_result.panel_confirmed is not True or not observer_called:
+        return "not_checked"
+    if panel_result.receiver_verified is True:
+        return "verified"
+    if panel_result.receiver_verified is False:
+        return "not_confirmed"
+    return "unknown"
+
+
+def _browser_upload_submit_status(result: WorkflowResult) -> str:
+    if len(result.steps) != 1:
+        return "outcome_unknown"
+    state = result.steps[0].state
+    if state == "dispatched_unverified":
+        return "dispatched"
+    if state == "outcome_unknown":
+        return "outcome_unknown"
+    return "not_dispatched"
+
+
+def _call_browser_upload_receiver_observer(observer: Callable[[], Any]) -> str:
+    try:
+        receipt = observer()
+    except (Exception, asyncio.CancelledError):
+        return "unknown"
+    if type(receipt) is bool:
+        return "verified" if receipt else "not_confirmed"
+    if inspect.iscoroutine(receipt):
+        receipt.close()
+    return "unknown"
+
+
+async def _call_browser_upload_receiver_observer_async(
+    observer: Callable[[], Any],
+) -> str:
+    try:
+        receipt = observer()
+        if inspect.isawaitable(receipt):
+            observer_task = asyncio.ensure_future(receipt)
+            while True:
+                try:
+                    receipt = await asyncio.shield(observer_task)
+                    break
+                except asyncio.CancelledError:
+                    if not observer_task.done():
+                        continue
+                    try:
+                        receipt = observer_task.result()
+                    except (Exception, asyncio.CancelledError):
+                        return "unknown"
+                    break
+    except (Exception, asyncio.CancelledError):
+        return "unknown"
+    if type(receipt) is bool:
+        return "verified" if receipt else "not_confirmed"
+    return "unknown"
+
+
+def run_browser_upload_open_panel_workflow(
+    transport: ToolsCallTransport,
+    *,
+    browser: str,
+    tab_id: int,
+    file_input_locator: Locator,
+    submit_locator: Locator,
+    app: str,
+    owner_window_ref: str,
+    expected_basename: str,
+    confirm_button_label: str,
+    receiver_observer: Callable[[], bool],
+    selection_timeout_ms: int = 5_000,
+    submit_timeout_ms: int = 5_000,
+    request_timeout_seconds: float = 10.0,
+    cancelled: Callable[[], bool] | None = None,
+) -> BrowserUploadOpenPanelWorkflowResult:
+    """Confirm one caller-prepared Open panel, gate one upload, and check receipt.
+
+    The caller opens the native chooser and selects the intended file through its
+    separate visual workflow. This helper never opens the chooser, lists files,
+    reads paths, selects a file, or uses GUI input. It confirms the existing
+    owner-bound Open panel once, then checks one exact file-input locator through
+    a complete, nontruncated same-tab browser snapshot. Only that receipt enables
+    one submit action, which takes another fresh snapshot and rechecks the file
+    selection gate immediately before dispatch.
+
+    The required receiver observer is a caller-owned, read-only, finite check.
+    It runs once only after a dispatched or outcome-unknown submit. Its exact
+    boolean result is mapped to a fixed status; the caller must bound the check.
+    """
+
+    timeout = _browser_upload_request_timeout(request_timeout_seconds)
+    if not callable(receiver_observer):
+        raise WorkflowDefinitionError("receiver_observer must be a callable read-only receipt check")
+    runner, selection_name, submit_name = _browser_upload_workflows(
+        transport,
+        browser=browser,
+        tab_id=tab_id,
+        file_input_locator=file_input_locator,
+        submit_locator=submit_locator,
+        selection_timeout_ms=selection_timeout_ms,
+        submit_timeout_ms=submit_timeout_ms,
+        cancelled=cancelled,
+    )
+    selection_calls = 0
+
+    def file_selection_observer() -> bool:
+        nonlocal selection_calls
+        selection_calls += 1
+        selection = runner.run(selection_name, timeout_ms=selection_timeout_ms, cancelled=cancelled)
+        return (
+            selection.state == "completed"
+            and len(selection.steps) == 1
+            and selection.steps[0].step_id == "file_selected"
+            and selection.steps[0].state == "observed"
+            and selection.steps[0].observed is True
+        )
+
+    panel_result = run_native_open_panel_receiver_receipt_workflow(
+        transport,
+        app=app,
+        owner_window_ref=owner_window_ref,
+        expected_panel_kind="open_panel",
+        expected_basename=expected_basename,
+        confirm_button_label=confirm_button_label,
+        receiver_observer=file_selection_observer,
+        request_timeout_seconds=timeout,
+        cancelled=cancelled,
+    )
+    panel_status = _browser_upload_native_panel_status(panel_result)
+    selection_status = _browser_upload_selection_status(
+        panel_result,
+        observer_called=selection_calls == 1,
+    )
+    submit_status = "not_attempted"
+    receiver_status = "not_observed"
+    if panel_result.panel_confirmed is True and panel_result.receiver_verified is True:
+        submit_result = runner.run(submit_name, timeout_ms=submit_timeout_ms, cancelled=cancelled)
+        submit_status = _browser_upload_submit_status(submit_result)
+        if submit_status in {"dispatched", "outcome_unknown"}:
+            receiver_status = _call_browser_upload_receiver_observer(receiver_observer)
+    elif panel_result.panel_confirmed is True:
+        submit_status = "not_dispatched"
+    return BrowserUploadOpenPanelWorkflowResult(
+        panel_status=panel_status,
+        selection_status=selection_status,
+        submit_status=submit_status,
+        receiver_status=receiver_status,
+    )
+
+
+async def run_browser_upload_open_panel_workflow_async(
+    transport: AsyncToolsCallTransport,
+    *,
+    browser: str,
+    tab_id: int,
+    file_input_locator: Locator,
+    submit_locator: Locator,
+    app: str,
+    owner_window_ref: str,
+    expected_basename: str,
+    confirm_button_label: str,
+    receiver_observer: Callable[[], bool | Awaitable[bool]],
+    selection_timeout_ms: int = 5_000,
+    submit_timeout_ms: int = 5_000,
+    request_timeout_seconds: float = 10.0,
+    cancelled: Callable[[], bool] | None = None,
+) -> BrowserUploadOpenPanelWorkflowResult:
+    """Async counterpart to :func:`run_browser_upload_open_panel_workflow`.
+
+    The browser and panel calls share the same caller-owned initialized MCP
+    transport. The receipt observer is read-only and caller-bounded; when it
+    returns an awaitable, the helper awaits that one observation to completion.
+    """
+
+    timeout = _browser_upload_request_timeout(request_timeout_seconds)
+    if not callable(receiver_observer):
+        raise WorkflowDefinitionError("receiver_observer must be a callable read-only receipt check")
+    runner = AsyncBrowserWorkflowRunner(transport)
+    selection_name, submit_name = _register_browser_upload_workflows(
+        runner,
+        browser=browser,
+        tab_id=tab_id,
+        file_input_locator=file_input_locator,
+        submit_locator=submit_locator,
+        selection_timeout_ms=selection_timeout_ms,
+        submit_timeout_ms=submit_timeout_ms,
+        cancelled=cancelled,
+    )
+    selection_calls = 0
+
+    async def file_selection_observer() -> bool:
+        nonlocal selection_calls
+        selection_calls += 1
+        selection = await runner.run(selection_name, timeout_ms=selection_timeout_ms, cancelled=cancelled)
+        return (
+            selection.state == "completed"
+            and len(selection.steps) == 1
+            and selection.steps[0].step_id == "file_selected"
+            and selection.steps[0].state == "observed"
+            and selection.steps[0].observed is True
+        )
+
+    panel_result = await run_native_open_panel_receiver_receipt_workflow_async(
+        transport,
+        app=app,
+        owner_window_ref=owner_window_ref,
+        expected_panel_kind="open_panel",
+        expected_basename=expected_basename,
+        confirm_button_label=confirm_button_label,
+        receiver_observer=file_selection_observer,
+        request_timeout_seconds=timeout,
+        cancelled=cancelled,
+    )
+    panel_status = _browser_upload_native_panel_status(panel_result)
+    selection_status = _browser_upload_selection_status(
+        panel_result,
+        observer_called=selection_calls == 1,
+    )
+    submit_status = "not_attempted"
+    receiver_status = "not_observed"
+    if panel_result.panel_confirmed is True and panel_result.receiver_verified is True:
+        submit_result = await runner.run(submit_name, timeout_ms=submit_timeout_ms, cancelled=cancelled)
+        submit_status = _browser_upload_submit_status(submit_result)
+        if submit_status in {"dispatched", "outcome_unknown"}:
+            receiver_status = await _call_browser_upload_receiver_observer_async(receiver_observer)
+    elif panel_result.panel_confirmed is True:
+        submit_status = "not_dispatched"
+    return BrowserUploadOpenPanelWorkflowResult(
+        panel_status=panel_status,
+        selection_status=selection_status,
+        submit_status=submit_status,
+        receiver_status=receiver_status,
+    )
