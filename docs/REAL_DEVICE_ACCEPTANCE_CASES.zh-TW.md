@@ -50,6 +50,8 @@
 
   **追加唯讀探測（2026-12-17）：**以完整視窗搜尋找到同一個標籤與空值，但 `mac_find.complete=false`、`stopped_by=read_error`，因此沒有寫入。隨後 `mac_screenshot(background:true)` 因 ScreenCaptureKit 視窗 owner／完整 frame 無法與 AX 視窗相符而回 `ACTION_UNSUPPORTED`；沒有影像、滑鼠或鍵盤操作。LINE／macOS 版本、欄位唯一性及游標穩定性仍未驗證。
 
+  **2026-12-22 即時 UI 重查：**桌面解鎖、Screen Curtain 為 off，LINE 在前景。依記錄中的精確 `搜尋聊天和訊息`／`AXTextField` 查找沒有命中；只讀列出 `AXTextField` 則有兩個未標記欄位，無法安全分辨搜尋框與其他輸入欄。`mac_find.app_version` 未提供，精確標籤等待 5 秒與 10 秒都逾時。僅檢視遮蔽其他區域的全解析度截圖，露出的 LINE 視窗只顯示 LINE 標誌，沒有可見搜尋欄。沒有點擊、輸入、按鍵或送出；此輪不是 AX 或視覺輸入通過，搜尋欄／視覺 fallback 仍未驗收。
+
 ### CHAT-WECHAT-01：WeChat `Search` 搜尋欄背景 AX 驗收
 
 - **狀態：READY；本次結果：AX 子測試 PASS／整體驗收 INCOMPLETE（2026-12-17；直接 MacControl 工具探測，未執行列出的 harness）。**
@@ -66,6 +68,8 @@
   **追加搜尋欄測試（2026-12-17）：**在 Finder 前景時，完整 AX 搜尋確認唯一 `Search` `AXTextArea` 原本為空。背景 `set_value` 寫入短合成標記後回報 `verified=true`，獨立讀回吻合。清理前的前景檢查曾觀察到 ReGlyph，故當下停止；後續桌面回到 Finder 後，再次完整讀回確認唯一搜尋欄仍恰好是本次標記，才以背景 AX 清空。工具回報 `verified=true` 且前景未變，新的獨立讀回確認空值。沒有按 Enter／Return、點擊、操作聊天輸入框或傳送訊息。此輪沒有取得 App／macOS 版本，也沒有明確閒置確認；整段前景曾變化且游標位置在不同狀態讀取間改變，故只算 AX 搜尋欄子測試通過，整案仍不完整。
 
   本次另外直接呼叫 WeChat 的 `mac_screenshot(background:true)`，同樣因 ScreenCaptureKit 視窗 owner／完整 frame 與 AX 視窗不相符而回 `ACTION_UNSUPPORTED`。LINE 與 WeChat 都沒有可供判讀的背景影像；因此沒有進行視覺滑鼠或鍵盤操作，也沒有使用沒有畫面依據的座標。
+
+  **2026-12-22 即時 UI 重查：**對精確 bundle ID `com.tencent.xinWeChat` 的唯讀查找找到唯一、目前為空的 `Search` `AXTextArea`；回覆未提供 `mac_find.app_version`，因此依 4.2.1 版本閘門沒有派送 `set_value`。視窗清單有兩個視窗，選定唯一標記為 main 的視窗後，遮蔽截圖回 `ACTION_UNSUPPORTED`：SkyLight 只回 184×212 像素，未能證明預期 1760×1280 的完整視窗，沒有可用影像。沒有滑鼠、鍵盤、輸入或 Enter；此輪只驗證欄位可讀取，完整配方與視覺輸入仍未驗收。
 
 ### CHAT-VIS-01：WeChat 畫面 OCR 診斷，只觀察不輸入
 
