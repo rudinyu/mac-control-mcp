@@ -40,6 +40,13 @@ DIALOG_CONFIRM_VISUAL_GUIDANCE = (
     "If the panel or confirm button is not unambiguous, stop without input. Any visual action needs "
     "separate caller authorization and that fresh screenshot_id."
 )
+DIALOG_SAVE_BASENAME_VISUAL_GUIDANCE = (
+    "Capture a fresh mac_computer_use screenshot of the same app with background:true and inspect it. "
+    "The caller must visually verify the exact owner-bound Save panel and filename field before input; if either is "
+    "not unambiguous, stop without input. Use a fresh screenshot_id for each separately authorized "
+    "visual action, perform one action at a time, and inspect a fresh screenshot after every action. "
+    "Never press Save."
+)
 
 _MAX_QUERY_UTF16_UNITS = 200
 _MAX_LOCATOR_CHARS = 200
@@ -80,6 +87,10 @@ class NativeOpenPanelConfirmWorkflowInputError(ValueError):
 
 class NativeOpenPanelReceiverReceiptWorkflowInputError(ValueError):
     """An invalid Open-panel receiver receipt request with fixed safe messages."""
+
+
+class NativeSavePanelBasenameWorkflowInputError(ValueError):
+    """An invalid Save-panel basename request with fixed safe messages."""
 
 
 @dataclass(frozen=True)
@@ -175,6 +186,30 @@ class NativeOpenPanelReceiverReceiptResult:
             "panel_confirmed": self.panel_confirmed,
             "receiver_verified": self.receiver_verified,
             "action_attempted": self.action_attempted,
+        }
+        if self.fallback is not None:
+            result["fallback"] = self.fallback
+            result["fallback_guidance"] = self.fallback_guidance
+        return result
+
+
+@dataclass(frozen=True)
+class NativeSavePanelBasenameResult:
+    """Privacy-preserving summary of one owner-bound Save-panel field update."""
+
+    status: str
+    action_attempted: bool = False
+    observed: bool | None = None
+    verified: bool = False
+    fallback: str | None = None
+    fallback_guidance: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "status": self.status,
+            "action_attempted": self.action_attempted,
+            "observed": self.observed,
+            "verified": self.verified,
         }
         if self.fallback is not None:
             result["fallback"] = self.fallback
@@ -279,12 +314,57 @@ class _OpenPanelConfirmRequest:
 
 
 @dataclass(frozen=True)
+class _SavePanelBasenameRequest:
+    app: str
+    owner_window_ref: str
+    expected_filename_field_label: str
+    expected_basename: str
+    request_timeout_seconds: float
+    cancelled: Callable[[], bool] | None
+
+    @property
+    def expected_panel_kind(self) -> str:
+        return "save_panel"
+
+    @property
+    def inspect_arguments(self) -> dict[str, Any]:
+        return {
+            "app": self.app,
+            "owner_window_ref": self.owner_window_ref,
+            "include_filenames": False,
+        }
+
+    @property
+    def tree_arguments(self) -> dict[str, Any]:
+        return {"app": self.app, "root": self.owner_window_ref}
+
+
+@dataclass(frozen=True)
 class _OpenPanelConfirmTreeObservation:
     app: str
     bundle_id: str
     snapshot: str
     sheet_ref: str
     button_ref: str
+    tree: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class _SavePanelBasenameTreeObservation:
+    app: str
+    bundle_id: str
+    snapshot: str
+    sheet_ref: str
+    field_ref: str
+    value_matches: bool
+    tree: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class _OwnerRootedTreeObservation:
+    app: str
+    bundle_id: str
+    snapshot: str
     tree: Mapping[str, Any]
 
 
@@ -1137,7 +1217,65 @@ def _open_panel_confirm_request(
     )
 
 
-def _dialog_cancelled(request: _DialogCancelRequest | _OpenPanelConfirmRequest) -> bool:
+def _save_panel_basename_request(
+    transport: Any,
+    *,
+    app: Any,
+    owner_window_ref: Any,
+    expected_filename_field_label: Any,
+    expected_basename: Any,
+    request_timeout_seconds: Any,
+    cancelled: Any,
+) -> _SavePanelBasenameRequest:
+    try:
+        base = _dialog_cancel_request(
+            transport,
+            app=app,
+            owner_window_ref=owner_window_ref,
+            expected_panel_kind="save_panel",
+            request_timeout_seconds=request_timeout_seconds,
+            cancelled=cancelled,
+        )
+    except NativeDialogCancelWorkflowInputError as error:
+        raise NativeSavePanelBasenameWorkflowInputError(str(error)) from None
+    if (type(expected_filename_field_label) is not str or not expected_filename_field_label or
+            expected_filename_field_label != expected_filename_field_label.strip() or
+            "\x00" in expected_filename_field_label or
+            len(expected_filename_field_label) > _MAX_CONFIRM_LABEL_CHARS or
+            any(ord(character) < 0x20 or 0x7F <= ord(character) <= 0x9F
+                for character in expected_filename_field_label)):
+        raise NativeSavePanelBasenameWorkflowInputError(
+            "expected filename field label must be bounded exact text",
+        )
+    if (type(expected_basename) is not str or not expected_basename or
+            expected_basename != expected_basename.strip() or expected_basename in {".", ".."} or
+            len(expected_basename) > _MAX_PANEL_BASENAME_CHARS or
+            "/" in expected_basename or "\\" in expected_basename or "\x00" in expected_basename or
+            any(ord(character) < 0x20 or 0x7F <= ord(character) <= 0x9F
+                for character in expected_basename)):
+        raise NativeSavePanelBasenameWorkflowInputError(
+            "expected_basename must be one exact basename without a path separator",
+        )
+    try:
+        if (len(expected_filename_field_label.encode("utf-8", errors="strict")) >
+                _MAX_CONFIRM_LABEL_CHARS * 4 or
+                len(expected_basename.encode("utf-8", errors="strict")) > _MAX_PANEL_BASENAME_CHARS):
+            raise NativeSavePanelBasenameWorkflowInputError("text inputs exceed the supported bound")
+    except UnicodeEncodeError:
+        raise NativeSavePanelBasenameWorkflowInputError("text inputs must be valid Unicode") from None
+    return _SavePanelBasenameRequest(
+        app=base.app,
+        owner_window_ref=base.owner_window_ref,
+        expected_filename_field_label=expected_filename_field_label,
+        expected_basename=expected_basename,
+        request_timeout_seconds=base.request_timeout_seconds,
+        cancelled=base.cancelled,
+    )
+
+
+def _dialog_cancelled(
+    request: _DialogCancelRequest | _OpenPanelConfirmRequest | _SavePanelBasenameRequest,
+) -> bool:
     if request.cancelled is None:
         return False
     try:
@@ -1148,7 +1286,7 @@ def _dialog_cancelled(request: _DialogCancelRequest | _OpenPanelConfirmRequest) 
 
 def _dialog_inspect_call(
     transport: ToolsCallTransport,
-    request: _DialogCancelRequest | _OpenPanelConfirmRequest,
+    request: _DialogCancelRequest | _OpenPanelConfirmRequest | _SavePanelBasenameRequest,
     *,
     readback: bool = False,
 ) -> _Reply:
@@ -1166,7 +1304,7 @@ def _dialog_inspect_call(
 
 async def _dialog_inspect_call_async(
     transport: AsyncToolsCallTransport,
-    request: _DialogCancelRequest | _OpenPanelConfirmRequest,
+    request: _DialogCancelRequest | _OpenPanelConfirmRequest | _SavePanelBasenameRequest,
     *,
     readback: bool = False,
 ) -> _Reply:
@@ -1185,7 +1323,8 @@ async def _dialog_inspect_call_async(
 
 
 def _ui_tree_call(
-    transport: ToolsCallTransport, request: _DialogCancelRequest | _OpenPanelConfirmRequest,
+    transport: ToolsCallTransport,
+    request: _DialogCancelRequest | _OpenPanelConfirmRequest | _SavePanelBasenameRequest,
 ) -> _Reply:
     try:
         return _reply(transport(UI_TREE_TOOL, request.tree_arguments, timeout=request.request_timeout_seconds))
@@ -1196,7 +1335,8 @@ def _ui_tree_call(
 
 
 async def _ui_tree_call_async(
-    transport: AsyncToolsCallTransport, request: _DialogCancelRequest | _OpenPanelConfirmRequest,
+    transport: AsyncToolsCallTransport,
+    request: _DialogCancelRequest | _OpenPanelConfirmRequest | _SavePanelBasenameRequest,
 ) -> _Reply:
     try:
         return _reply(await transport(UI_TREE_TOOL, request.tree_arguments, timeout=request.request_timeout_seconds))
@@ -1208,7 +1348,9 @@ async def _ui_tree_call_async(
         return _Reply(invalid=True)
 
 
-def _dialog_summary_kind(reply: _Reply, request: _DialogCancelRequest) -> str:
+def _dialog_summary_kind(
+    reply: _Reply, request: _DialogCancelRequest | _OpenPanelConfirmRequest | _SavePanelBasenameRequest,
+) -> str:
     if reply.data is None:
         return "incomplete"
     data = reply.data
@@ -1354,6 +1496,51 @@ def _tree_subtree_complete(value: Mapping[str, Any]) -> bool:
     return all(_tree_subtree_complete(child) for child in children)
 
 
+def _owner_rooted_tree_observation(
+    reply: _Reply,
+    *,
+    app: str,
+    owner_window_ref: str,
+    require_owner_ref: bool = False,
+) -> tuple[str, _OwnerRootedTreeObservation | None]:
+    if reply.data is None:
+        return "incomplete", None
+    data = reply.data
+    required = {"app", "bundle_id", "snapshot", "tree", "root", "complete", "truncated",
+                "stopped_by", "elements_read", "unanswered"}
+    if set(data) - _TREE_RESPONSE_FIELDS or not required.issubset(data):
+        return "incomplete", None
+    snapshot = data.get("snapshot")
+    if (type(data.get("app")) is not str or data["app"] != app or
+            type(data.get("bundle_id")) is not str or not data["bundle_id"] or
+            type(snapshot) is not str or _SNAPSHOT_PATTERN.fullmatch(snapshot) is None or
+            snapshot != owner_window_ref.split(".", 1)[0] or data.get("root") != owner_window_ref):
+        return "target_mismatch", None
+    elements_read = data.get("elements_read")
+    if (type(data.get("complete")) is not bool or data["complete"] is not True or
+            type(data.get("truncated")) is not bool or data["truncated"] is not False or
+            data.get("stopped_by") is not None or type(elements_read) is not int or elements_read < 1 or
+            type(data.get("unanswered")) is not int or data["unanswered"] != 0):
+        return "incomplete", None
+    if ("message" in data and type(data["message"]) is not str) or (
+            "visual_recovery" in data and (
+                type(data["visual_recovery"]) is not list or
+                any(type(step) is not str for step in data["visual_recovery"]))):
+        return "incomplete", None
+    if any(field in data for field in ("children_offset", "next_offset")):
+        return "incomplete", None
+    tree = data.get("tree")
+    root_ref = tree.get("ref") if isinstance(tree, Mapping) else None
+    if (not _valid_tree_element(tree, snapshot) or tree.get("role") != "AXWindow" or
+            (root_ref is not None and root_ref != owner_window_ref) or
+            (require_owner_ref and root_ref != owner_window_ref) or
+            type(tree.get("children")) is not list or tree.get("more_children", 0) != 0):
+        return "incomplete", None
+    return "ready", _OwnerRootedTreeObservation(
+        app=data["app"], bundle_id=data["bundle_id"], snapshot=snapshot, tree=tree,
+    )
+
+
 def _exact_label_buttons(value: Mapping[str, Any], label: str) -> list[Mapping[str, Any]]:
     matches: list[Mapping[str, Any]] = []
     if value.get("role") == "AXButton" and (
@@ -1367,40 +1554,13 @@ def _exact_label_buttons(value: Mapping[str, Any], label: str) -> list[Mapping[s
 def _open_panel_confirm_tree_observation(
     reply: _Reply, request: _OpenPanelConfirmRequest,
 ) -> tuple[str, _OpenPanelConfirmTreeObservation | None]:
-    if reply.data is None:
-        return "incomplete", None
-    data = reply.data
-    required = {"app", "bundle_id", "snapshot", "tree", "root", "complete", "truncated",
-                "stopped_by", "elements_read", "unanswered"}
-    if set(data) - _TREE_RESPONSE_FIELDS or not required.issubset(data):
-        return "incomplete", None
-    if type(data.get("app")) is not str or data["app"] != request.app:
-        return "target_mismatch", None
-    snapshot = data.get("snapshot")
-    if (type(data.get("bundle_id")) is not str or not data["bundle_id"] or
-            type(snapshot) is not str or _SNAPSHOT_PATTERN.fullmatch(snapshot) is None or
-            snapshot != request.owner_window_ref.split(".", 1)[0] or
-            data.get("root") != request.owner_window_ref):
-        return "target_mismatch", None
-    elements_read = data.get("elements_read")
-    if (type(data.get("complete")) is not bool or data["complete"] is not True or
-            type(data.get("truncated")) is not bool or data["truncated"] is not False or
-            data.get("stopped_by") is not None or type(elements_read) is not int or elements_read < 1 or
-            type(data.get("unanswered")) is not int or data["unanswered"] != 0):
-        return "incomplete", None
-    if "message" in data and type(data["message"]) is not str:
-        return "incomplete", None
-    if "visual_recovery" in data and (
-            type(data["visual_recovery"]) is not list or
-            any(type(step) is not str for step in data["visual_recovery"])):
-        return "incomplete", None
-    if any(field in data for field in ("children_offset", "next_offset")):
-        return "incomplete", None
-    tree = data.get("tree")
-    if (not _valid_tree_element(tree, snapshot) or tree.get("role") != "AXWindow" or
-            ("ref" in tree and tree["ref"] != request.owner_window_ref) or
-            type(tree.get("children")) is not list or tree.get("more_children", 0) != 0):
-        return "incomplete", None
+    kind, owner_tree = _owner_rooted_tree_observation(
+        reply, app=request.app, owner_window_ref=request.owner_window_ref,
+    )
+    if kind != "ready" or owner_tree is None:
+        return kind, None
+    snapshot = owner_tree.snapshot
+    tree = owner_tree.tree
     sheets = [child for child in tree["children"] if child.get("role") == "AXSheet"]
     if len(sheets) != 1:
         return "unsupported", None
@@ -1423,7 +1583,7 @@ def _open_panel_confirm_tree_observation(
     if "press" not in actions:
         return "unsupported", None
     return "ready", _OpenPanelConfirmTreeObservation(
-        app=data["app"], bundle_id=data["bundle_id"], snapshot=snapshot,
+        app=owner_tree.app, bundle_id=owner_tree.bundle_id, snapshot=snapshot,
         sheet_ref=sheet_ref, button_ref=button_ref, tree=tree,
     )
 
@@ -1441,41 +1601,140 @@ def _same_open_panel_confirm_tree(
     )
 
 
+def _exact_label_text_fields(value: Mapping[str, Any], label: str) -> list[Mapping[str, Any]]:
+    matches: list[Mapping[str, Any]] = []
+    if value.get("role") == "AXTextField" and (
+            value.get("title") == label or value.get("description") == label):
+        matches.append(value)
+    for child in value.get("children", []):
+        matches.extend(_exact_label_text_fields(child, label))
+    return matches
+
+
+def _tree_refs_are_unique(value: Mapping[str, Any]) -> bool:
+    refs: set[str] = set()
+
+    def collect(element: Mapping[str, Any]) -> bool:
+        ref = element.get("ref")
+        if ref is not None:
+            if ref in refs:
+                return False
+            refs.add(ref)
+        return all(collect(child) for child in element.get("children", []))
+
+    return collect(value)
+
+
+def _save_panel_basename_tree_observation(
+    reply: _Reply, request: _SavePanelBasenameRequest,
+) -> tuple[str, _SavePanelBasenameTreeObservation | None]:
+    kind, owner_tree = _owner_rooted_tree_observation(
+        reply, app=request.app, owner_window_ref=request.owner_window_ref, require_owner_ref=True,
+    )
+    if kind != "ready" or owner_tree is None:
+        return kind, None
+    tree = owner_tree.tree
+    if not _tree_subtree_complete(tree) or not _tree_refs_are_unique(tree):
+        return "incomplete", None
+    sheets = [child for child in tree["children"] if child.get("role") == "AXSheet"]
+    if len(sheets) != 1:
+        return "unsupported", None
+    sheet = sheets[0]
+    sheet_ref = sheet.get("ref")
+    if (type(sheet_ref) is not str or _REF_PATTERN.fullmatch(sheet_ref) is None or
+            not sheet_ref.startswith(owner_tree.snapshot + ".") or sheet_ref == request.owner_window_ref or
+            not _tree_subtree_complete(sheet)):
+        return "incomplete", None
+    fields = _exact_label_text_fields(sheet, request.expected_filename_field_label)
+    if len(fields) != 1:
+        return ("missing_field" if not fields else "ambiguous_field"), None
+    field = fields[0]
+    field_ref = field.get("ref")
+    actions = field.get("actions")
+    if (type(field_ref) is not str or _REF_PATTERN.fullmatch(field_ref) is None or
+            not field_ref.startswith(owner_tree.snapshot + ".") or
+            field_ref in {request.owner_window_ref, sheet_ref} or
+            type(actions) is not list or type(field.get("value")) is not str):
+        return "incomplete", None
+    if "set_value" not in actions:
+        return "unsupported_action", None
+    return "ready", _SavePanelBasenameTreeObservation(
+        app=owner_tree.app, bundle_id=owner_tree.bundle_id, snapshot=owner_tree.snapshot,
+        sheet_ref=sheet_ref, field_ref=field_ref,
+        value_matches=field["value"] == request.expected_basename, tree=tree,
+    )
+
+
+def _same_save_panel_basename_tree(
+    first: _SavePanelBasenameTreeObservation, second: _SavePanelBasenameTreeObservation,
+) -> bool:
+    return (
+        first.app == second.app
+        and first.bundle_id == second.bundle_id
+        and first.snapshot == second.snapshot
+        and first.sheet_ref == second.sheet_ref
+        and first.field_ref == second.field_ref
+        and first.tree == second.tree
+    )
+
+
+def _same_save_panel_tree_except_field_value(
+    before: _SavePanelBasenameTreeObservation,
+    after: _SavePanelBasenameTreeObservation,
+) -> bool:
+    before_matches = 0
+    after_matches = 0
+
+    def same_tree(left: Any, right: Any) -> bool:
+        nonlocal before_matches, after_matches
+        if isinstance(left, Mapping) and isinstance(right, Mapping):
+            if set(left) != set(right):
+                return False
+            target = left.get("ref") == before.field_ref
+            if target:
+                before_matches += 1
+            if right.get("ref") == after.field_ref:
+                after_matches += 1
+            return all(
+                (key == "value" and target) or same_tree(left[key], right[key])
+                for key in left
+            )
+        if type(left) is list and type(right) is list:
+            return len(left) == len(right) and all(same_tree(a, b) for a, b in zip(left, right))
+        return left == right
+
+    return (
+        before.app == after.app
+        and before.bundle_id == after.bundle_id
+        and before.snapshot == after.snapshot
+        and before.sheet_ref == after.sheet_ref
+        and before.field_ref == after.field_ref
+        and same_tree(before.tree, after.tree)
+        and before_matches == 1
+        and after_matches == 1
+    )
+
+
+def _save_panel_basename_visual_handoff(
+    *, action_attempted: bool = False, observed: bool | None = False,
+) -> NativeSavePanelBasenameResult:
+    return NativeSavePanelBasenameResult(
+        status="visual_handoff",
+        action_attempted=action_attempted,
+        observed=observed,
+        fallback=VISUAL_FALLBACK,
+        fallback_guidance=DIALOG_SAVE_BASENAME_VISUAL_GUIDANCE,
+    )
+
+
 def _dialog_sheet_ref(reply: _Reply, request: _DialogCancelRequest) -> tuple[str, str | None]:
-    if reply.data is None:
-        return "incomplete", None
-    data = reply.data
-    required = {"app", "bundle_id", "snapshot", "tree", "root", "complete", "truncated",
-                "stopped_by", "elements_read", "unanswered"}
-    if set(data) - _TREE_RESPONSE_FIELDS or not required.issubset(data):
-        return "incomplete", None
-    if type(data.get("app")) is not str or data["app"] != request.app:
-        return "target_mismatch", None
-    snapshot = data.get("snapshot")
-    if (type(data.get("bundle_id")) is not str or not data["bundle_id"] or
-            type(snapshot) is not str or _SNAPSHOT_PATTERN.fullmatch(snapshot) is None or
-            snapshot != request.owner_window_ref.split(".", 1)[0] or
-            data.get("root") != request.owner_window_ref):
-        return "target_mismatch", None
-    elements_read = data.get("elements_read")
-    if (type(data.get("complete")) is not bool or data["complete"] is not True or
-            type(data.get("truncated")) is not bool or data["truncated"] is not False or
-            data.get("stopped_by") is not None or type(elements_read) is not int or elements_read < 1 or
-            type(data.get("unanswered")) is not int or data["unanswered"] != 0):
-        return "incomplete", None
-    if "message" in data and type(data["message"]) is not str:
-        return "incomplete", None
-    if "visual_recovery" in data and (
-            type(data["visual_recovery"]) is not list or
-            any(type(step) is not str for step in data["visual_recovery"])):
-        return "incomplete", None
-    if any(field in data for field in ("children_offset", "next_offset")):
-        return "incomplete", None
-    tree = data.get("tree")
-    if (not _valid_tree_element(tree, snapshot) or tree.get("role") != "AXWindow" or
-            ("ref" in tree and tree["ref"] != request.owner_window_ref) or
-            type(tree.get("children")) is not list or tree.get("more_children", 0) != 0):
-        return "incomplete", None
+    kind, owner_tree = _owner_rooted_tree_observation(
+        reply, app=request.app, owner_window_ref=request.owner_window_ref,
+    )
+    if kind != "ready" or owner_tree is None:
+        return kind, None
+    snapshot = owner_tree.snapshot
+    tree = owner_tree.tree
     sheets = [child for child in tree["children"] if child.get("role") == "AXSheet"]
     if len(sheets) != 1:
         return "unsupported", None
@@ -1597,6 +1856,104 @@ async def _press_action_call_async(
         raise
     except Exception:
         return False
+
+
+def _save_panel_action_reply(raw: Any) -> _Reply:
+    reply = _reply(raw)
+    if reply.error_code != "ACTION_UNSUPPORTED":
+        return reply
+    return _Reply(
+        error_code=reply.error_code,
+        delivered=reply.delivered,
+        structural_unsupported=_exact_unsupported_action_error(raw, "set_value"),
+        invalid=reply.invalid,
+    )
+
+
+def _save_panel_basename_action_call(
+    transport: ToolsCallTransport, request: _SavePanelBasenameRequest, ref: str,
+) -> _Reply:
+    arguments = {
+        "app": request.app,
+        "ref": ref,
+        "action": "set_value",
+        "value": request.expected_basename,
+        "background": True,
+    }
+    try:
+        raw = transport(ACTION_TOOL, arguments, timeout=request.request_timeout_seconds)
+        return _save_panel_action_reply(raw)
+    except TimeoutError:
+        return _Reply(error_code="OUTCOME_UNKNOWN", delivered="unknown")
+    except Exception:
+        return _Reply(error_code="OUTCOME_UNKNOWN", delivered="unknown")
+
+
+async def _save_panel_basename_action_call_async(
+    transport: AsyncToolsCallTransport, request: _SavePanelBasenameRequest, ref: str,
+) -> _Reply:
+    arguments = {
+        "app": request.app,
+        "ref": ref,
+        "action": "set_value",
+        "value": request.expected_basename,
+        "background": True,
+    }
+    try:
+        raw = await transport(ACTION_TOOL, arguments, timeout=request.request_timeout_seconds)
+        return _save_panel_action_reply(raw)
+    except asyncio.CancelledError:
+        raise
+    except TimeoutError:
+        return _Reply(error_code="OUTCOME_UNKNOWN", delivered="unknown")
+    except Exception:
+        return _Reply(error_code="OUTCOME_UNKNOWN", delivered="unknown")
+
+
+async def _observe_save_panel_after_action_async(
+    transport: AsyncToolsCallTransport, request: _SavePanelBasenameRequest,
+) -> tuple[_Reply, bool]:
+    task = asyncio.create_task(_ui_tree_call_async(transport, request))
+    try:
+        return await asyncio.shield(task), False
+    except asyncio.CancelledError:
+        try:
+            return await task, True
+        except BaseException:
+            return _Reply(invalid=True), True
+
+
+def _after_save_panel_basename_action(
+    reply: _Reply,
+    request: _SavePanelBasenameRequest,
+    baseline: _SavePanelBasenameTreeObservation,
+    action_reply: _Reply,
+    *,
+    was_cancelled: bool,
+) -> NativeSavePanelBasenameResult:
+    kind, observed = _save_panel_basename_tree_observation(reply, request)
+    if kind != "ready" or observed is None:
+        return NativeSavePanelBasenameResult(
+            status="cancelled" if was_cancelled else "outcome_unknown",
+            action_attempted=True,
+        )
+    if was_cancelled:
+        return NativeSavePanelBasenameResult(
+            status="cancelled", action_attempted=True, observed=True,
+        )
+    if action_reply.structural_unsupported:
+        if _same_save_panel_basename_tree(baseline, observed):
+            return _save_panel_basename_visual_handoff(action_attempted=True, observed=True)
+        return NativeSavePanelBasenameResult(status="outcome_unknown", action_attempted=True)
+    if not _same_save_panel_tree_except_field_value(baseline, observed):
+        return NativeSavePanelBasenameResult(status="outcome_unknown", action_attempted=True)
+    if observed.value_matches:
+        return NativeSavePanelBasenameResult(
+            status="verified", action_attempted=True, observed=True, verified=True,
+        )
+    return NativeSavePanelBasenameResult(
+        status="outcome_unknown", action_attempted=True, observed=True,
+    )
 
 
 async def _observe_dialog_after_action_async(
@@ -2251,16 +2608,180 @@ async def run_native_open_panel_receiver_receipt_workflow_async(
     )
 
 
+def run_native_save_panel_basename_workflow(
+    transport: ToolsCallTransport,
+    *,
+    app: str,
+    owner_window_ref: str,
+    expected_filename_field_label: str,
+    expected_basename: str,
+    request_timeout_seconds: float = 10.0,
+    cancelled: Callable[[], bool] | None = None,
+) -> NativeSavePanelBasenameResult:
+    """Set one exact filename field in an owner-bound Save panel and verify its value.
+
+    The helper uses only the caller's existing MCP transport and complete owner-rooted
+    AX tree evidence. It never chooses a folder, creates a file, or presses Save.
+    """
+
+    request = _save_panel_basename_request(
+        transport,
+        app=app,
+        owner_window_ref=owner_window_ref,
+        expected_filename_field_label=expected_filename_field_label,
+        expected_basename=expected_basename,
+        request_timeout_seconds=request_timeout_seconds,
+        cancelled=cancelled,
+    )
+    if _dialog_cancelled(request):
+        return NativeSavePanelBasenameResult(status="cancelled")
+    inspected = _dialog_inspect_call(transport, request)
+    if _dialog_cancelled(request):
+        return NativeSavePanelBasenameResult(status="cancelled")
+    inspected_kind = _dialog_summary_kind(inspected, request)
+    if inspected_kind == "incomplete":
+        return _save_panel_basename_visual_handoff()
+    if inspected_kind != "matching":
+        return NativeSavePanelBasenameResult(status="needs_review")
+
+    first_kind, first_tree = _save_panel_basename_tree_observation(_ui_tree_call(transport, request), request)
+    if _dialog_cancelled(request):
+        return NativeSavePanelBasenameResult(status="cancelled")
+    if first_kind == "target_mismatch":
+        return NativeSavePanelBasenameResult(status="needs_review")
+    if first_kind != "ready" or first_tree is None:
+        return _save_panel_basename_visual_handoff()
+
+    rechecked = _dialog_inspect_call(transport, request)
+    if _dialog_cancelled(request):
+        return NativeSavePanelBasenameResult(status="cancelled")
+    rechecked_kind = _dialog_summary_kind(rechecked, request)
+    if rechecked_kind == "incomplete":
+        return _save_panel_basename_visual_handoff()
+    if rechecked_kind != "matching":
+        return NativeSavePanelBasenameResult(status="needs_review")
+    second_kind, second_tree = _save_panel_basename_tree_observation(_ui_tree_call(transport, request), request)
+    if _dialog_cancelled(request):
+        return NativeSavePanelBasenameResult(status="cancelled")
+    if second_kind == "target_mismatch":
+        return NativeSavePanelBasenameResult(status="needs_review")
+    if second_kind != "ready" or second_tree is None:
+        return _save_panel_basename_visual_handoff()
+    if not _same_save_panel_basename_tree(first_tree, second_tree):
+        return _save_panel_basename_visual_handoff()
+    if _dialog_cancelled(request):
+        return NativeSavePanelBasenameResult(status="cancelled")
+
+    action_reply = _save_panel_basename_action_call(transport, request, second_tree.field_ref)
+    readback = _ui_tree_call(transport, request)
+    return _after_save_panel_basename_action(
+        readback, request, second_tree, action_reply,
+        was_cancelled=_dialog_cancelled(request),
+    )
+
+
+async def run_native_save_panel_basename_workflow_async(
+    transport: AsyncToolsCallTransport,
+    *,
+    app: str,
+    owner_window_ref: str,
+    expected_filename_field_label: str,
+    expected_basename: str,
+    request_timeout_seconds: float = 10.0,
+    cancelled: Callable[[], bool] | None = None,
+) -> NativeSavePanelBasenameResult:
+    """Async counterpart using the caller's existing async MCP transport."""
+
+    request = _save_panel_basename_request(
+        transport,
+        app=app,
+        owner_window_ref=owner_window_ref,
+        expected_filename_field_label=expected_filename_field_label,
+        expected_basename=expected_basename,
+        request_timeout_seconds=request_timeout_seconds,
+        cancelled=cancelled,
+    )
+    if _dialog_cancelled(request) or _async_task_cancellation_pending():
+        return NativeSavePanelBasenameResult(status="cancelled")
+    try:
+        inspected = await _dialog_inspect_call_async(transport, request)
+    except asyncio.CancelledError:
+        return NativeSavePanelBasenameResult(status="cancelled")
+    if _dialog_cancelled(request):
+        return NativeSavePanelBasenameResult(status="cancelled")
+    inspected_kind = _dialog_summary_kind(inspected, request)
+    if inspected_kind == "incomplete":
+        return _save_panel_basename_visual_handoff()
+    if inspected_kind != "matching":
+        return NativeSavePanelBasenameResult(status="needs_review")
+
+    try:
+        first_reply = await _ui_tree_call_async(transport, request)
+    except asyncio.CancelledError:
+        return NativeSavePanelBasenameResult(status="cancelled")
+    if _dialog_cancelled(request):
+        return NativeSavePanelBasenameResult(status="cancelled")
+    first_kind, first_tree = _save_panel_basename_tree_observation(first_reply, request)
+    if first_kind == "target_mismatch":
+        return NativeSavePanelBasenameResult(status="needs_review")
+    if first_kind != "ready" or first_tree is None:
+        return _save_panel_basename_visual_handoff()
+
+    try:
+        rechecked = await _dialog_inspect_call_async(transport, request)
+    except asyncio.CancelledError:
+        return NativeSavePanelBasenameResult(status="cancelled")
+    if _dialog_cancelled(request):
+        return NativeSavePanelBasenameResult(status="cancelled")
+    rechecked_kind = _dialog_summary_kind(rechecked, request)
+    if rechecked_kind == "incomplete":
+        return _save_panel_basename_visual_handoff()
+    if rechecked_kind != "matching":
+        return NativeSavePanelBasenameResult(status="needs_review")
+    try:
+        second_reply = await _ui_tree_call_async(transport, request)
+    except asyncio.CancelledError:
+        return NativeSavePanelBasenameResult(status="cancelled")
+    if _dialog_cancelled(request):
+        return NativeSavePanelBasenameResult(status="cancelled")
+    second_kind, second_tree = _save_panel_basename_tree_observation(second_reply, request)
+    if second_kind == "target_mismatch":
+        return NativeSavePanelBasenameResult(status="needs_review")
+    if second_kind != "ready" or second_tree is None:
+        return _save_panel_basename_visual_handoff()
+    if not _same_save_panel_basename_tree(first_tree, second_tree):
+        return _save_panel_basename_visual_handoff()
+    if _dialog_cancelled(request):
+        return NativeSavePanelBasenameResult(status="cancelled")
+
+    try:
+        action_reply = await _save_panel_basename_action_call_async(
+            transport, request, second_tree.field_ref,
+        )
+        action_cancelled = False
+    except asyncio.CancelledError:
+        action_reply = _Reply(error_code="OUTCOME_UNKNOWN", delivered="unknown")
+        action_cancelled = True
+    readback, readback_cancelled = await _observe_save_panel_after_action_async(transport, request)
+    return _after_save_panel_basename_action(
+        readback, request, second_tree, action_reply,
+        was_cancelled=(action_cancelled or readback_cancelled or _dialog_cancelled(request)),
+    )
+
+
 __all__ = [
-    "ACTION_TOOL", "DIALOG_CANCEL_VISUAL_GUIDANCE", "DIALOG_CONFIRM_VISUAL_GUIDANCE", "DIALOG_INSPECT_TOOL",
+    "ACTION_TOOL", "DIALOG_CANCEL_VISUAL_GUIDANCE", "DIALOG_CONFIRM_VISUAL_GUIDANCE",
+    "DIALOG_SAVE_BASENAME_VISUAL_GUIDANCE", "DIALOG_INSPECT_TOOL",
     "FIND_TOOL", "UI_TREE_TOOL", "VISUAL_FALLBACK", "VISUAL_FALLBACK_GUIDANCE", "WAIT_TOOL",
     "AsyncToolsCallTransport",
     "NativeDialogCancelResult", "NativeDialogCancelWorkflowInputError", "NativeSearchFieldResult",
     "NativeOpenPanelConfirmResult", "NativeOpenPanelConfirmWorkflowInputError",
     "NativeOpenPanelReceiverReceiptResult", "NativeOpenPanelReceiverReceiptWorkflowInputError",
+    "NativeSavePanelBasenameResult", "NativeSavePanelBasenameWorkflowInputError",
     "NativeSearchWorkflowInputError",
     "ToolsCallTransport", "run_native_dialog_cancel_workflow", "run_native_dialog_cancel_workflow_async",
     "run_native_open_panel_confirm_workflow", "run_native_open_panel_confirm_workflow_async",
     "run_native_open_panel_receiver_receipt_workflow", "run_native_open_panel_receiver_receipt_workflow_async",
+    "run_native_save_panel_basename_workflow", "run_native_save_panel_basename_workflow_async",
     "run_native_search_field_workflow", "run_native_search_field_workflow_async",
 ]
