@@ -154,7 +154,106 @@ struct ClipboardFileTransferTests {
         precondition(ClipboardRestorePolicy.newerClipboardChangeObserved(temporaryChangeCount: 7, currentChangeCount: 8),
                      "a changed count is evidence that clipboard contents must not be overwritten")
 
+        if ProcessInfo.processInfo.environment["MACCONTROL_RUN_PRIVATE_PASTEBOARD_RECEIVER_TESTS"] == "1" {
+            try testNamedPasteboardReceiverAndRestore(png: png, pngData: pngData,
+                                                      rtf: rtf, rtfData: rtfData)
+            try testNamedPasteboardPreservesNewerUpdate(png: png, pngData: pngData)
+        } else {
+            print("Private named-pasteboard receiver integration skipped; NSPasteboard.general is never accessed by this test.")
+        }
+
         print("Clipboard file transfer tests passed")
+    }
+
+    private static func testNamedPasteboardReceiverAndRestore(png: ClipboardFilePayload,
+                                                              pngData: Data,
+                                                              rtf: ClipboardFilePayload,
+                                                              rtfData: Data) throws {
+        let pasteboard = uniqueNamedPasteboard()
+        defer {
+            pasteboard.clearContents()
+            pasteboard.releaseGlobally()
+        }
+
+        let original = NSPasteboardItem()
+        precondition(original.setString("synthetic-original-clipboard", forType: .string))
+        precondition(pasteboard.writeObjects([original]))
+
+        for (payload, type, expectedData) in [
+            (png, NSPasteboard.PasteboardType.png, pngData),
+            (rtf, NSPasteboard.PasteboardType("public.rtf"), rtfData),
+        ] {
+            let originalSnapshot = try ClipboardSnapshot.capture(from: pasteboard)
+            let payloadItem = try payload.makePasteboardItem()
+            pasteboard.clearContents()
+            precondition(pasteboard.writeObjects([payloadItem]))
+            let stagedChangeCount = pasteboard.changeCount
+
+            // This is the synthetic receiver: it reads the item from an isolated named board,
+            // not NSPasteboard.general and not an application UI.
+            guard let items = pasteboard.pasteboardItems, items.count == 1,
+                  items[0].types.contains(type),
+                  items[0].data(forType: type) == expectedData,
+                  items[0].data(forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType")) != nil,
+                  items[0].data(forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")) != nil,
+                  pasteboard.changeCount == stagedChangeCount else {
+                throw NSError(domain: "ClipboardFileTransferTests", code: 1,
+                              userInfo: [NSLocalizedDescriptionKey: "The synthetic receiver did not read the exact staged payload and privacy markers."])
+            }
+
+            precondition(ClipboardRestorePolicy.shouldRestore(
+                temporaryChangeCount: stagedChangeCount,
+                currentChangeCount: pasteboard.changeCount))
+            precondition(originalSnapshot.restore(to: pasteboard))
+            precondition(pasteboard.string(forType: .string) == "synthetic-original-clipboard",
+                         "the original synthetic pasteboard contents must be restored after receiver readback")
+        }
+    }
+
+    private static func testNamedPasteboardPreservesNewerUpdate(png: ClipboardFilePayload,
+                                                                pngData: Data) throws {
+        let pasteboard = uniqueNamedPasteboard()
+        defer {
+            pasteboard.clearContents()
+            pasteboard.releaseGlobally()
+        }
+
+        let original = NSPasteboardItem()
+        precondition(original.setString("synthetic-original-clipboard", forType: .string))
+        precondition(pasteboard.writeObjects([original]))
+        let originalSnapshot = try ClipboardSnapshot.capture(from: pasteboard)
+
+        pasteboard.clearContents()
+        let payloadItem = try png.makePasteboardItem()
+        precondition(pasteboard.writeObjects([payloadItem]))
+        let stagedChangeCount = pasteboard.changeCount
+        guard let stagedItems = pasteboard.pasteboardItems, stagedItems.count == 1,
+              stagedItems[0].data(forType: .png) == pngData,
+              pasteboard.changeCount == stagedChangeCount else {
+            throw NSError(domain: "ClipboardFileTransferTests", code: 3,
+                          userInfo: [NSLocalizedDescriptionKey: "The synthetic receiver did not read the staged PNG before the newer-update check."])
+        }
+
+        let newerUpdate = NSPasteboardItem()
+        precondition(newerUpdate.setString("synthetic-newer-clipboard-update", forType: .string))
+        pasteboard.clearContents()
+        precondition(pasteboard.writeObjects([newerUpdate]))
+        guard !ClipboardRestorePolicy.shouldRestore(
+            temporaryChangeCount: stagedChangeCount,
+            currentChangeCount: pasteboard.changeCount),
+              pasteboard.string(forType: .string) == "synthetic-newer-clipboard-update",
+              originalSnapshot.changeCount != pasteboard.changeCount else {
+            throw NSError(domain: "ClipboardFileTransferTests", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "The synthetic receiver update was not recognized as newer clipboard state."])
+        }
+        // Deliberately do not restore the snapshot: production must leave a newer update untouched.
+    }
+
+    private static func uniqueNamedPasteboard() -> NSPasteboard {
+        let name = NSPasteboard.Name("com.rudinyu.mac-control-mcp.clipboard-tests.\(UUID().uuidString)")
+        let pasteboard = NSPasteboard(name: name)
+        pasteboard.clearContents()
+        return pasteboard
     }
 
     private static func rejected(_ expected: ClipboardFileTransferError,

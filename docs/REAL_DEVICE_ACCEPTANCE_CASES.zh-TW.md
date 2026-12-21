@@ -527,7 +527,7 @@
 
 ### CLIP-01：合成 PNG／RTF 貼上與接收端驗證
 
-- **狀態：READY FOR OPT-IN（paste API 與 synthetic payload tests 存在；runner-only launch fallback 有合約測試，live receiver acceptance 尚未執行）；本次結果：NOT RUN。**
+- **狀態：READY FOR OPT-IN（named-pasteboard synthetic receiver contract PASS；實際 GUI receiver acceptance 尚未執行）；本次 GUI 結果：NOT RUN。**`tests/ClipboardFileTransferTests.swift` 的 named-pasteboard integration 預設跳過；在具備 AppKit pasteboard service 的 host-permitted local process 中，以 `MACCONTROL_RUN_PRIVATE_PASTEBOARD_RECEIVER_TESTS=1` 執行，驗證 PNG／RTF bytes、privacy markers、原 synthetic item 還原與更新保護。此測試不碰 `NSPasteboard.general`、不開 GUI、不送 Cmd-V，也不代表實際 receiver pixel/style handling。
 - **環境與前置條件：**合成 AppKit receiver 可正常啟動；唯一合成 PNG／RTF 位於本次 `.build` 暫存目錄；接收欄位已確認焦點且不是密碼欄位；操作者準備了可安全還原的測試剪貼簿。
 - **操作步驟：**用最新 screenshot token 對 fixture 貼一次 PNG，再貼一次有固定 bold marker 的 RTF；receiver 檢查解碼 pixel hash 和 attributed text style。另在測試中途由另一個受控 fixture 改變剪貼簿，檢查不覆蓋較新資料。
 - **通過／失敗判準：**receiver 收到正確 image/style；結果不回傳 payload/path；clipboard 只在 changeCount 未變時還原；焦點改變、拒絕讀取或格式超限時送出次數為零。
