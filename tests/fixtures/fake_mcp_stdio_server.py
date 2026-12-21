@@ -40,9 +40,43 @@ def _synthetic_jpeg() -> str:
     return base64.b64encode(b"\xff\xd8" + frame + b"\xff\xd9").decode("ascii")
 
 
+def _computer_adapter_expected_calls(scenario: str) -> list[dict[str, Any]]:
+    target = {
+        "app": "SyntheticApp",
+        "background": True,
+        "full_resolution": False,
+        "window_id": 45,
+    }
+    if scenario == "click_sequence":
+        return [
+            {**target, "action": "screenshot"},
+            {**target, "pid": 123, "action": "click", "screenshot_id": "synthetic-screen-1", "x": 5, "y": 7},
+            {**target, "pid": 123, "action": "click", "screenshot_id": "synthetic-screen-2", "x": 8, "y": 9},
+        ]
+    if scenario == "anthropic_gesture":
+        return [
+            {**target, "action": "screenshot"},
+            {**target, "pid": 123, "action": "move", "screenshot_id": "synthetic-screen-1", "x": 10, "y": 12},
+            {
+                **target,
+                "pid": 123,
+                "action": "drag",
+                "screenshot_id": "synthetic-screen-2",
+                "x": 10,
+                "y": 12,
+                "to_x": 40,
+                "to_y": 42,
+                "path": [{"x": 20, "y": 22}, {"x": 30, "y": 32}],
+            },
+            {**target, "pid": 123, "action": "click", "screenshot_id": "synthetic-screen-3", "x": 40, "y": 42},
+        ]
+    return []
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", default="normal")
+    parser.add_argument("--scenario", default="")
     parser.add_argument("--marker")
     args = parser.parse_args()
 
@@ -64,7 +98,7 @@ def main() -> int:
             os._exit(5)
         method = request.get("method")
         if method == "initialize":
-            if args.mode == "computer_use_e2e":
+            if args.mode in {"computer_use_e2e", "computer_adapter_e2e"}:
                 _record(args.marker, "initialize")
             if args.mode == "early_init_exit":
                 _record(args.marker, "early_init_exit")
@@ -82,7 +116,7 @@ def main() -> int:
             _send(response)
         elif method == "notifications/initialized":
             initialized = True
-            if args.mode == "computer_use_e2e":
+            if args.mode in {"computer_use_e2e", "computer_adapter_e2e"}:
                 _record(args.marker, "notifications/initialized")
         elif method == "notifications/cancelled":
             _record(args.marker, "cancelled")
@@ -212,7 +246,10 @@ def main() -> int:
             _send(_response(request.get("id"), result, mode=args.mode))
         elif method == "tools/call":
             call_count += 1
-            _record(args.marker, "tools/call" if args.mode == "computer_use_e2e" else "call")
+            _record(
+                args.marker,
+                "tools/call" if args.mode in {"computer_use_e2e", "computer_adapter_e2e"} else "call",
+            )
             if args.mode == "early_call_exit":
                 os._exit(8)
             if args.mode == "computer_use_e2e":
@@ -279,6 +316,48 @@ def main() -> int:
                                 "data": _synthetic_jpeg(),
                             }],
                         }
+                _send(_response(request.get("id"), result, mode=args.mode))
+                continue
+            if args.mode == "computer_adapter_e2e":
+                params = request.get("params", {})
+                call_arguments = params.get("arguments") if isinstance(params, dict) else None
+                expected_calls = _computer_adapter_expected_calls(args.scenario)
+                expected = expected_calls[call_count - 1] if 0 < call_count <= len(expected_calls) else {}
+                request_is_valid = initialized is True and params.get("name") == "mac_computer_use" \
+                    and call_arguments == expected
+                if not request_is_valid:
+                    result = {"isError": True, "content": []}
+                else:
+                    action = call_arguments["action"]
+                    result = {
+                        "isError": False,
+                        "structuredContent": {
+                            "action": action,
+                            "app": "SyntheticApp",
+                            "bundle_id": "test.synthetic.app",
+                            "pid": 123,
+                            "window_id": 45,
+                            "background": True,
+                            "mode": "background_window",
+                            "full_resolution": False,
+                            "coordinate_space": "image_pixels_top_left",
+                            "width": 64,
+                            "height": 48,
+                            "image_width": 64,
+                            "image_height": 48,
+                            "screenshot_id": f"synthetic-screen-{call_count}",
+                            "keyboard_ready": action == "click",
+                            "event_posted": action != "screenshot",
+                            "delivered": "unknown" if action != "screenshot" else False,
+                            "verified": False,
+                            "foreground_changed": False,
+                        },
+                        "content": [{
+                            "type": "image",
+                            "mimeType": "image/jpeg",
+                            "data": _synthetic_jpeg(),
+                        }],
+                    }
                 _send(_response(request.get("id"), result, mode=args.mode))
                 continue
             if args.mode in {"timeout", "async_cancel"}:
