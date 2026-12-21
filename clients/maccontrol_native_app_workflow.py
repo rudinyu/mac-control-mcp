@@ -1,4 +1,4 @@
-"""Bounded, caller-owned AX workflow for one native search field.
+"""Bounded, caller-owned workflows for native AX controls and panels.
 
 The caller injects a tools/call transport bound to an already initialized MCP
 session. This module never creates a session, launches an app, or performs
@@ -21,11 +21,18 @@ from clients.maccontrol_computer import AsyncToolsCallTransport, ToolsCallTransp
 FIND_TOOL = "mac_find"
 ACTION_TOOL = "mac_ax_action"
 WAIT_TOOL = "mac_wait"
+DIALOG_INSPECT_TOOL = "mac_dialog_inspect"
+UI_TREE_TOOL = "mac_ui_tree"
 VISUAL_FALLBACK = "computer_use_visual"
 VISUAL_FALLBACK_GUIDANCE = (
     "Take a fresh mac_computer_use screenshot of the same app with background:true and inspect it. "
     "If the search field is not unambiguously visible, stop without input. Any visual action needs "
     "separate caller authorization and a fresh screenshot_id."
+)
+DIALOG_CANCEL_VISUAL_GUIDANCE = (
+    "Capture a fresh mac_computer_use screenshot of the same app with background:true and inspect it. "
+    "If the panel or its cancel control is not unambiguous, stop without input. Any visual action needs "
+    "separate caller authorization and that fresh screenshot_id."
 )
 
 _MAX_QUERY_UTF16_UNITS = 200
@@ -55,6 +62,10 @@ class NativeSearchWorkflowInputError(ValueError):
     """An invalid request; messages never contain caller-supplied text."""
 
 
+class NativeDialogCancelWorkflowInputError(ValueError):
+    """An invalid dialog-cancel request; messages never contain caller-supplied text."""
+
+
 @dataclass(frozen=True)
 class NativeSearchFieldResult:
     """Privacy-preserving summary of one bounded native AX field workflow."""
@@ -72,6 +83,30 @@ class NativeSearchFieldResult:
             "status": self.status,
             "action_attempted": self.action_attempted,
             "wait_completed": self.wait_completed,
+            "observed": self.observed,
+            "verified": self.verified,
+        }
+        if self.fallback is not None:
+            result["fallback"] = self.fallback
+            result["fallback_guidance"] = self.fallback_guidance
+        return result
+
+
+@dataclass(frozen=True)
+class NativeDialogCancelResult:
+    """Privacy-preserving summary of one native Open/Save panel cancel attempt."""
+
+    status: str
+    action_attempted: bool = False
+    observed: bool | None = None
+    verified: bool = False
+    fallback: str | None = None
+    fallback_guidance: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "status": self.status,
+            "action_attempted": self.action_attempted,
             "observed": self.observed,
             "verified": self.verified,
         }
@@ -112,6 +147,34 @@ class _Request:
             "state": "present",
             "timeout_seconds": self.wait_timeout_seconds,
         }
+
+
+@dataclass(frozen=True)
+class _DialogCancelRequest:
+    app: str
+    owner_window_ref: str
+    expected_panel_kind: str
+    request_timeout_seconds: float
+    cancelled: Callable[[], bool] | None
+
+    @property
+    def inspect_arguments(self) -> dict[str, Any]:
+        return {
+            "app": self.app,
+            "owner_window_ref": self.owner_window_ref,
+            "include_filenames": False,
+        }
+
+    @property
+    def tree_arguments(self) -> dict[str, Any]:
+        return {"app": self.app, "root": self.owner_window_ref}
+
+
+@dataclass(frozen=True)
+class _DialogSheetObservation:
+    snapshot: str
+    sheet_ref: str
+    tree: Mapping[str, Any]
 
 
 @dataclass(frozen=True)
@@ -835,8 +898,520 @@ async def run_native_search_field_workflow_async(
     return after_readback
 
 
+_DIALOG_INSPECT_FIELDS = frozenset({
+    "status", "surface_kind", "panel_kind", "owner_match", "selected_filenames_status",
+    "selected_filenames", "save_target_filename_status", "save_target_filename", "fallback", "guidance",
+})
+_DIALOG_INSPECT_REQUIRED_FIELDS = frozenset({
+    "status", "surface_kind", "panel_kind", "owner_match", "selected_filenames_status",
+    "selected_filenames", "save_target_filename_status", "save_target_filename",
+})
+_TREE_RESPONSE_FIELDS = frozenset({
+    "app", "bundle_id", "snapshot", "tree", "focused", "root", "children_offset", "next_offset",
+    "complete", "truncated", "stopped_by", "elements_read", "unanswered", "visual_recovery", "message",
+})
+
+
+def _dialog_cancel_request(
+    transport: Any,
+    *,
+    app: Any,
+    owner_window_ref: Any,
+    expected_panel_kind: Any,
+    request_timeout_seconds: Any,
+    cancelled: Any,
+) -> _DialogCancelRequest:
+    if not callable(transport):
+        raise NativeDialogCancelWorkflowInputError("transport must be a callable for an existing MCP session")
+    if (type(app) is not str or not app or app != app.strip() or "\x00" in app or
+            len(app) > _MAX_LOCATOR_CHARS):
+        raise NativeDialogCancelWorkflowInputError("app must be non-empty exact text within the bounded length")
+    try:
+        if len(app.encode("utf-8", errors="strict")) > _MAX_LOCATOR_CHARS * 4:
+            raise NativeDialogCancelWorkflowInputError("app exceeds the bounded text length")
+    except UnicodeEncodeError:
+        raise NativeDialogCancelWorkflowInputError("app must be valid Unicode text") from None
+    if (type(owner_window_ref) is not str or _REF_PATTERN.fullmatch(owner_window_ref) is None):
+        raise NativeDialogCancelWorkflowInputError("owner_window_ref must be a current AXWindow ref")
+    if type(expected_panel_kind) is not str or expected_panel_kind not in ("open_panel", "save_panel"):
+        raise NativeDialogCancelWorkflowInputError("expected_panel_kind must be open_panel or save_panel")
+    if (isinstance(request_timeout_seconds, bool) or
+            not isinstance(request_timeout_seconds, (int, float))):
+        raise NativeDialogCancelWorkflowInputError("request_timeout_seconds must be a bounded number of seconds")
+    try:
+        timeout = float(request_timeout_seconds)
+    except (OverflowError, ValueError):
+        raise NativeDialogCancelWorkflowInputError("request_timeout_seconds is outside the supported bound") from None
+    if not math.isfinite(timeout) or timeout < 0.1 or timeout > _MAX_CALL_TIMEOUT_SECONDS:
+        raise NativeDialogCancelWorkflowInputError("request_timeout_seconds is outside the supported bound")
+    if cancelled is not None and not callable(cancelled):
+        raise NativeDialogCancelWorkflowInputError("cancelled must be a callable when provided")
+    return _DialogCancelRequest(
+        app=app,
+        owner_window_ref=owner_window_ref,
+        expected_panel_kind=expected_panel_kind,
+        request_timeout_seconds=timeout,
+        cancelled=cancelled,
+    )
+
+
+def _dialog_cancelled(request: _DialogCancelRequest) -> bool:
+    if request.cancelled is None:
+        return False
+    try:
+        return bool(request.cancelled())
+    except BaseException:
+        return True
+
+
+def _dialog_inspect_call(transport: ToolsCallTransport, request: _DialogCancelRequest) -> _Reply:
+    try:
+        return _reply(transport(
+            DIALOG_INSPECT_TOOL, request.inspect_arguments, timeout=request.request_timeout_seconds,
+        ))
+    except TimeoutError:
+        return _Reply(error_code="TIMEOUT", delivered=False)
+    except Exception:
+        return _Reply(invalid=True)
+
+
+async def _dialog_inspect_call_async(
+    transport: AsyncToolsCallTransport, request: _DialogCancelRequest,
+) -> _Reply:
+    try:
+        return _reply(await transport(
+            DIALOG_INSPECT_TOOL, request.inspect_arguments, timeout=request.request_timeout_seconds,
+        ))
+    except asyncio.CancelledError:
+        raise
+    except TimeoutError:
+        return _Reply(error_code="TIMEOUT", delivered=False)
+    except Exception:
+        return _Reply(invalid=True)
+
+
+def _ui_tree_call(transport: ToolsCallTransport, request: _DialogCancelRequest) -> _Reply:
+    try:
+        return _reply(transport(UI_TREE_TOOL, request.tree_arguments, timeout=request.request_timeout_seconds))
+    except TimeoutError:
+        return _Reply(error_code="TIMEOUT", delivered=False)
+    except Exception:
+        return _Reply(invalid=True)
+
+
+async def _ui_tree_call_async(
+    transport: AsyncToolsCallTransport, request: _DialogCancelRequest,
+) -> _Reply:
+    try:
+        return _reply(await transport(UI_TREE_TOOL, request.tree_arguments, timeout=request.request_timeout_seconds))
+    except asyncio.CancelledError:
+        raise
+    except TimeoutError:
+        return _Reply(error_code="TIMEOUT", delivered=False)
+    except Exception:
+        return _Reply(invalid=True)
+
+
+def _dialog_summary_kind(reply: _Reply, request: _DialogCancelRequest) -> str:
+    if reply.data is None:
+        return "incomplete"
+    data = reply.data
+    if (set(data) - _DIALOG_INSPECT_FIELDS or
+            not _DIALOG_INSPECT_REQUIRED_FIELDS.issubset(data)):
+        return "incomplete"
+    if (type(data.get("status")) is not str or data["status"] not in {"found", "none", "unknown", "unavailable"} or
+            type(data.get("surface_kind")) is not str or data["surface_kind"] not in {"sheet", "dialog", "none", "unknown"} or
+            type(data.get("panel_kind")) is not str or data["panel_kind"] not in {"open_panel", "save_panel", "generic", "none", "unknown"} or
+            not (type(data.get("owner_match")) is bool or data.get("owner_match") is None) or
+            data.get("selected_filenames_status") != "not_requested" or
+            type(data.get("selected_filenames")) is not list or data["selected_filenames"] != [] or
+            data.get("save_target_filename_status") != "not_requested" or
+            data.get("save_target_filename") is not None):
+        return "incomplete"
+    has_fallback = "fallback" in data
+    has_guidance = "guidance" in data
+    if has_fallback != has_guidance:
+        return "incomplete"
+    if has_fallback and (
+            data.get("fallback") != VISUAL_FALLBACK or type(data.get("guidance")) is not str or
+            not data["guidance"] or len(data["guidance"]) > 4096):
+        return "incomplete"
+    if (data["status"] == "none" and data["surface_kind"] == "none" and
+            data["panel_kind"] == "none" and data["owner_match"] is False):
+        return "closed"
+    if data["owner_match"] is False:
+        return "mismatch"
+    if (data["status"] in {"unknown", "unavailable"} or data["surface_kind"] == "unknown" or
+            data["panel_kind"] == "unknown" or data["owner_match"] is None):
+        return "incomplete"
+    if data["status"] == "found" and data["panel_kind"] != request.expected_panel_kind:
+        return "mismatch"
+    if data["status"] == "found" and data["panel_kind"] == request.expected_panel_kind:
+        if data["surface_kind"] == "sheet" and data["owner_match"] is True:
+            return "matching"
+        return "incomplete"
+    return "mismatch"
+
+
+def _dialog_visual_handoff(*, action_attempted: bool = False) -> NativeDialogCancelResult:
+    return NativeDialogCancelResult(
+        status="visual_handoff",
+        action_attempted=action_attempted,
+        observed=False,
+        fallback=VISUAL_FALLBACK,
+        fallback_guidance=DIALOG_CANCEL_VISUAL_GUIDANCE,
+    )
+
+
+def _valid_tree_element(value: Any, snapshot: str) -> bool:
+    if not isinstance(value, Mapping) or set(value) - _ELEMENT_FIELDS:
+        return False
+    if type(value.get("role")) is not str or not value["role"]:
+        return False
+    for field in ("title", "description", "value"):
+        if field in value and type(value[field]) is not str:
+            return False
+    if "ref" in value and (
+            type(value["ref"]) is not str or _REF_PATTERN.fullmatch(value["ref"]) is None or
+            not value["ref"].startswith(snapshot + ".")):
+        return False
+    if "actions" in value:
+        actions = value["actions"]
+        if (type(actions) is not list or any(type(action) is not str or not action for action in actions) or
+                len(set(actions)) != len(actions)):
+            return False
+    if "unanswered" in value and (type(value["unanswered"]) is not bool or value["unanswered"]):
+        return False
+    if "more_children" in value and (type(value["more_children"]) is not int or value["more_children"] < 0):
+        return False
+    if "children" in value:
+        if type(value["children"]) is not list or any(not _valid_tree_element(child, snapshot) for child in value["children"]):
+            return False
+    return True
+
+
+def _dialog_sheet_ref(reply: _Reply, request: _DialogCancelRequest) -> tuple[str, str | None]:
+    if reply.data is None:
+        return "incomplete", None
+    data = reply.data
+    required = {"app", "bundle_id", "snapshot", "tree", "root", "complete", "truncated",
+                "stopped_by", "elements_read", "unanswered"}
+    if set(data) - _TREE_RESPONSE_FIELDS or not required.issubset(data):
+        return "incomplete", None
+    if type(data.get("app")) is not str or data["app"] != request.app:
+        return "target_mismatch", None
+    snapshot = data.get("snapshot")
+    if (type(data.get("bundle_id")) is not str or not data["bundle_id"] or
+            type(snapshot) is not str or _SNAPSHOT_PATTERN.fullmatch(snapshot) is None or
+            snapshot != request.owner_window_ref.split(".", 1)[0] or
+            data.get("root") != request.owner_window_ref):
+        return "target_mismatch", None
+    elements_read = data.get("elements_read")
+    if (type(data.get("complete")) is not bool or data["complete"] is not True or
+            type(data.get("truncated")) is not bool or data["truncated"] is not False or
+            data.get("stopped_by") is not None or type(elements_read) is not int or elements_read < 1 or
+            type(data.get("unanswered")) is not int or data["unanswered"] != 0):
+        return "incomplete", None
+    if "message" in data and type(data["message"]) is not str:
+        return "incomplete", None
+    if "visual_recovery" in data and (
+            type(data["visual_recovery"]) is not list or
+            any(type(step) is not str for step in data["visual_recovery"])):
+        return "incomplete", None
+    if any(field in data for field in ("children_offset", "next_offset")):
+        return "incomplete", None
+    tree = data.get("tree")
+    if (not _valid_tree_element(tree, snapshot) or tree.get("role") != "AXWindow" or
+            ("ref" in tree and tree["ref"] != request.owner_window_ref) or
+            type(tree.get("children")) is not list or tree.get("more_children", 0) != 0):
+        return "incomplete", None
+    sheets = [child for child in tree["children"] if child.get("role") == "AXSheet"]
+    if len(sheets) != 1:
+        return "unsupported", None
+    sheet = sheets[0]
+    sheet_ref = sheet.get("ref")
+    if (type(sheet_ref) is not str or _REF_PATTERN.fullmatch(sheet_ref) is None or
+            not sheet_ref.startswith(snapshot + ".") or sheet_ref == request.owner_window_ref or
+            type(sheet.get("actions")) is not list):
+        return "incomplete", None
+    if "cancel" not in sheet["actions"]:
+        return "unsupported", None
+    return "ready", sheet_ref
+
+
+def _dialog_sheet_observation(
+    reply: _Reply, request: _DialogCancelRequest,
+) -> tuple[str, _DialogSheetObservation | None]:
+    kind, sheet_ref = _dialog_sheet_ref(reply, request)
+    if kind != "ready" or sheet_ref is None or reply.data is None:
+        return kind, None
+    return "ready", _DialogSheetObservation(
+        snapshot=reply.data["snapshot"], sheet_ref=sheet_ref, tree=reply.data["tree"],
+    )
+
+
+def _same_dialog_sheet_observation(
+    first: _DialogSheetObservation, second: _DialogSheetObservation,
+) -> bool:
+    return (
+        first.snapshot == second.snapshot
+        and first.sheet_ref == second.sheet_ref
+        and first.tree == second.tree
+    )
+
+
+def _cancel_action_call(transport: ToolsCallTransport, request: _DialogCancelRequest, ref: str) -> bool:
+    arguments = {"app": request.app, "ref": ref, "action": "cancel"}
+    try:
+        raw = transport(ACTION_TOOL, arguments, timeout=request.request_timeout_seconds)
+        return _exact_cancel_unsupported_error(raw)
+    except TimeoutError:
+        return False
+    except Exception:
+        return False
+
+
+async def _cancel_action_call_async(
+    transport: AsyncToolsCallTransport, request: _DialogCancelRequest, ref: str,
+) -> bool:
+    arguments = {"app": request.app, "ref": ref, "action": "cancel"}
+    try:
+        raw = await transport(ACTION_TOOL, arguments, timeout=request.request_timeout_seconds)
+        return _exact_cancel_unsupported_error(raw)
+    except asyncio.CancelledError:
+        raise
+    except TimeoutError:
+        return False
+    except Exception:
+        return False
+
+
+def _exact_cancel_unsupported_error(raw: Any) -> bool:
+    if not isinstance(raw, Mapping):
+        return False
+    response: Mapping[str, Any] = raw
+    if "result" in response:
+        nested = response.get("result")
+        if not isinstance(nested, Mapping):
+            return False
+        response = nested
+    if response.get("isError") is not True:
+        return False
+    parsed = _error_details(response)
+    if parsed is None or parsed[0] != "ACTION_UNSUPPORTED" or parsed[1] is not False:
+        return False
+    content = response.get("content")
+    if not isinstance(content, list) or len(content) != 1 or not isinstance(content[0], Mapping):
+        return False
+    encoded = content[0].get("text")
+    if content[0].get("type") != "text" or type(encoded) is not str or len(encoded) > 16_384:
+        return False
+    try:
+        root = json.loads(encoded, object_pairs_hook=_strict_object, parse_constant=_reject_json_constant)
+    except (ValueError, TypeError, RecursionError):
+        return False
+    if not isinstance(root, Mapping) or not isinstance(root.get("error"), Mapping):
+        return False
+    error = root["error"]
+    message = error.get("message")
+    return (
+        error.get("retry") == "fix" and type(message) is str and
+        "does not offer cancel now" in message.lower() and "no action was sent" in message.lower()
+    )
+
+
+async def _observe_dialog_after_action_async(
+    transport: AsyncToolsCallTransport, request: _DialogCancelRequest,
+) -> tuple[_Reply, bool]:
+    task = asyncio.create_task(_dialog_inspect_call_async(transport, request))
+    try:
+        return await asyncio.shield(task), False
+    except asyncio.CancelledError:
+        try:
+            return await task, True
+        except BaseException:
+            return _Reply(invalid=True), True
+
+
+def _after_dialog_cancel(
+    reply: _Reply,
+    request: _DialogCancelRequest,
+    *,
+    exact_unsupported: bool,
+    was_cancelled: bool,
+) -> NativeDialogCancelResult:
+    kind = _dialog_summary_kind(reply, request)
+    if kind == "closed":
+        return NativeDialogCancelResult(status="verified", action_attempted=True, observed=True, verified=True)
+    if was_cancelled:
+        return NativeDialogCancelResult(
+            status="cancelled", action_attempted=True, observed=False if kind == "matching" else None,
+        )
+    if exact_unsupported and kind == "matching":
+        return _dialog_visual_handoff(action_attempted=True)
+    return NativeDialogCancelResult(
+        status="outcome_unknown", action_attempted=True, observed=False if kind == "matching" else None,
+    )
+
+
+def run_native_dialog_cancel_workflow(
+    transport: ToolsCallTransport,
+    *,
+    app: str,
+    owner_window_ref: str,
+    expected_panel_kind: str,
+    request_timeout_seconds: float = 10.0,
+    cancelled: Callable[[], bool] | None = None,
+) -> NativeDialogCancelResult:
+    """Cancel one owner-bound native Open/Save sheet once and verify it by readback.
+
+    This helper never reads filenames or sends visual input. The app and owner ref
+    must come from the caller's existing session and a current AXWindow observation.
+    """
+
+    request = _dialog_cancel_request(
+        transport, app=app, owner_window_ref=owner_window_ref,
+        expected_panel_kind=expected_panel_kind,
+        request_timeout_seconds=request_timeout_seconds, cancelled=cancelled,
+    )
+    if _dialog_cancelled(request):
+        return NativeDialogCancelResult(status="cancelled")
+    inspected = _dialog_inspect_call(transport, request)
+    if _dialog_cancelled(request):
+        return NativeDialogCancelResult(status="cancelled")
+    summary_kind = _dialog_summary_kind(inspected, request)
+    if summary_kind == "incomplete":
+        return _dialog_visual_handoff()
+    if summary_kind != "matching":
+        return NativeDialogCancelResult(status="needs_review")
+
+    tree_kind, first_tree = _dialog_sheet_observation(_ui_tree_call(transport, request), request)
+    if _dialog_cancelled(request):
+        return NativeDialogCancelResult(status="cancelled")
+    if tree_kind == "target_mismatch":
+        return NativeDialogCancelResult(status="needs_review")
+    if tree_kind != "ready" or first_tree is None:
+        return _dialog_visual_handoff()
+    if _dialog_cancelled(request):
+        return NativeDialogCancelResult(status="cancelled")
+
+    rechecked = _dialog_inspect_call(transport, request)
+    if _dialog_cancelled(request):
+        return NativeDialogCancelResult(status="cancelled")
+    rechecked_kind = _dialog_summary_kind(rechecked, request)
+    if rechecked_kind == "incomplete":
+        return _dialog_visual_handoff()
+    if rechecked_kind != "matching":
+        return NativeDialogCancelResult(status="needs_review")
+    rechecked_tree_kind, second_tree = _dialog_sheet_observation(_ui_tree_call(transport, request), request)
+    if _dialog_cancelled(request):
+        return NativeDialogCancelResult(status="cancelled")
+    if rechecked_tree_kind == "target_mismatch":
+        return NativeDialogCancelResult(status="needs_review")
+    if rechecked_tree_kind != "ready" or second_tree is None:
+        return _dialog_visual_handoff()
+    if not _same_dialog_sheet_observation(first_tree, second_tree):
+        return NativeDialogCancelResult(status="needs_review")
+    if _dialog_cancelled(request):
+        return NativeDialogCancelResult(status="cancelled")
+
+    exact_unsupported = _cancel_action_call(transport, request, first_tree.sheet_ref)
+    return _after_dialog_cancel(
+        _dialog_inspect_call(transport, request), request,
+        exact_unsupported=exact_unsupported,
+        was_cancelled=_dialog_cancelled(request),
+    )
+
+
+async def run_native_dialog_cancel_workflow_async(
+    transport: AsyncToolsCallTransport,
+    *,
+    app: str,
+    owner_window_ref: str,
+    expected_panel_kind: str,
+    request_timeout_seconds: float = 10.0,
+    cancelled: Callable[[], bool] | None = None,
+) -> NativeDialogCancelResult:
+    """Async counterpart using the caller's existing async MCP transport."""
+
+    request = _dialog_cancel_request(
+        transport, app=app, owner_window_ref=owner_window_ref,
+        expected_panel_kind=expected_panel_kind,
+        request_timeout_seconds=request_timeout_seconds, cancelled=cancelled,
+    )
+    if _dialog_cancelled(request):
+        return NativeDialogCancelResult(status="cancelled")
+    try:
+        inspected = await _dialog_inspect_call_async(transport, request)
+    except asyncio.CancelledError:
+        return NativeDialogCancelResult(status="cancelled")
+    if _dialog_cancelled(request):
+        return NativeDialogCancelResult(status="cancelled")
+    summary_kind = _dialog_summary_kind(inspected, request)
+    if summary_kind == "incomplete":
+        return _dialog_visual_handoff()
+    if summary_kind != "matching":
+        return NativeDialogCancelResult(status="needs_review")
+    try:
+        tree_reply = await _ui_tree_call_async(transport, request)
+    except asyncio.CancelledError:
+        return NativeDialogCancelResult(status="cancelled")
+    if _dialog_cancelled(request):
+        return NativeDialogCancelResult(status="cancelled")
+    tree_kind, first_tree = _dialog_sheet_observation(tree_reply, request)
+    if tree_kind == "target_mismatch":
+        return NativeDialogCancelResult(status="needs_review")
+    if tree_kind != "ready" or first_tree is None:
+        return _dialog_visual_handoff()
+    if _dialog_cancelled(request):
+        return NativeDialogCancelResult(status="cancelled")
+
+    try:
+        rechecked = await _dialog_inspect_call_async(transport, request)
+    except asyncio.CancelledError:
+        return NativeDialogCancelResult(status="cancelled")
+    if _dialog_cancelled(request):
+        return NativeDialogCancelResult(status="cancelled")
+    rechecked_kind = _dialog_summary_kind(rechecked, request)
+    if rechecked_kind == "incomplete":
+        return _dialog_visual_handoff()
+    if rechecked_kind != "matching":
+        return NativeDialogCancelResult(status="needs_review")
+    try:
+        rechecked_tree_reply = await _ui_tree_call_async(transport, request)
+    except asyncio.CancelledError:
+        return NativeDialogCancelResult(status="cancelled")
+    if _dialog_cancelled(request):
+        return NativeDialogCancelResult(status="cancelled")
+    rechecked_tree_kind, second_tree = _dialog_sheet_observation(rechecked_tree_reply, request)
+    if rechecked_tree_kind == "target_mismatch":
+        return NativeDialogCancelResult(status="needs_review")
+    if rechecked_tree_kind != "ready" or second_tree is None:
+        return _dialog_visual_handoff()
+    if not _same_dialog_sheet_observation(first_tree, second_tree):
+        return NativeDialogCancelResult(status="needs_review")
+    if _dialog_cancelled(request):
+        return NativeDialogCancelResult(status="cancelled")
+
+    try:
+        exact_unsupported = await _cancel_action_call_async(transport, request, first_tree.sheet_ref)
+        action_cancelled = False
+    except asyncio.CancelledError:
+        exact_unsupported = False
+        action_cancelled = True
+    readback, readback_cancelled = await _observe_dialog_after_action_async(transport, request)
+    return _after_dialog_cancel(
+        readback, request,
+        exact_unsupported=exact_unsupported,
+        was_cancelled=action_cancelled or readback_cancelled or _dialog_cancelled(request),
+    )
+
+
 __all__ = [
-    "ACTION_TOOL", "FIND_TOOL", "WAIT_TOOL", "VISUAL_FALLBACK", "VISUAL_FALLBACK_GUIDANCE",
-    "AsyncToolsCallTransport", "NativeSearchFieldResult", "NativeSearchWorkflowInputError",
-    "ToolsCallTransport", "run_native_search_field_workflow", "run_native_search_field_workflow_async",
+    "ACTION_TOOL", "DIALOG_CANCEL_VISUAL_GUIDANCE", "DIALOG_INSPECT_TOOL", "FIND_TOOL", "UI_TREE_TOOL",
+    "VISUAL_FALLBACK", "VISUAL_FALLBACK_GUIDANCE", "WAIT_TOOL", "AsyncToolsCallTransport",
+    "NativeDialogCancelResult", "NativeDialogCancelWorkflowInputError", "NativeSearchFieldResult",
+    "NativeSearchWorkflowInputError", "ToolsCallTransport", "run_native_dialog_cancel_workflow",
+    "run_native_dialog_cancel_workflow_async", "run_native_search_field_workflow",
+    "run_native_search_field_workflow_async",
 ]
