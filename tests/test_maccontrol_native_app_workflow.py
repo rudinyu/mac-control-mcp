@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from clients.maccontrol_native_app_workflow import (
     ACTION_TOOL,
     DIALOG_CANCEL_VISUAL_GUIDANCE,
+    DIALOG_CONFIRM_VISUAL_GUIDANCE,
     DIALOG_INSPECT_TOOL,
     FIND_TOOL,
     UI_TREE_TOOL,
@@ -22,9 +23,12 @@ from clients.maccontrol_native_app_workflow import (
     VISUAL_FALLBACK_GUIDANCE,
     WAIT_TOOL,
     NativeDialogCancelWorkflowInputError,
+    NativeOpenPanelConfirmWorkflowInputError,
     NativeSearchWorkflowInputError,
     run_native_dialog_cancel_workflow,
     run_native_dialog_cancel_workflow_async,
+    run_native_open_panel_confirm_workflow,
+    run_native_open_panel_confirm_workflow_async,
     run_native_search_field_workflow,
     run_native_search_field_workflow_async,
 )
@@ -37,6 +41,9 @@ READBACK = "SYNTHETIC_READBACK_SENTINEL"
 ROLE = "AXTextField"
 OWNER_REF = "owner01.1"
 SHEET_REF = "owner01.2"
+CONFIRM_BUTTON_REF = "owner01.3"
+EXPECTED_BASENAME = "SYNTHETIC_EXPECTED_BASENAME.txt"
+CONFIRM_BUTTON_LABEL = "Open"
 _MISSING = object()
 
 
@@ -153,6 +160,7 @@ def dialog_reply(
 def tree_reply(
     *,
     app: str = APP,
+    bundle_id: str = "org.example.synthetic",
     root: str = OWNER_REF,
     snapshot: str = "owner01",
     complete: bool = True,
@@ -172,7 +180,7 @@ def tree_reply(
         root_element["ref"] = owner_ref
     return success_reply({
         "app": app,
-        "bundle_id": "org.example.synthetic",
+        "bundle_id": bundle_id,
         "snapshot": snapshot,
         "root": root,
         "tree": root_element,
@@ -182,6 +190,75 @@ def tree_reply(
         "elements_read": 2,
         "unanswered": unanswered,
     })
+
+
+def open_panel_selection_reply(
+    *,
+    filename: str = EXPECTED_BASENAME,
+    filenames: list[str] | None = None,
+    selected_status: str = "found",
+    status: str = "found",
+    surface_kind: str = "sheet",
+    panel_kind: str = "open_panel",
+    owner_match: bool | None = True,
+) -> dict[str, Any]:
+    return success_reply({
+        "status": status,
+        "surface_kind": surface_kind,
+        "panel_kind": panel_kind,
+        "owner_match": owner_match,
+        "selected_filenames_status": selected_status,
+        "selected_filenames": list(filenames if filenames is not None else [filename]),
+        "save_target_filename_status": "not_applicable",
+        "save_target_filename": None,
+    })
+
+
+def open_confirm_tree_reply(
+    *,
+    app: str = APP,
+    bundle_id: str = "org.example.synthetic",
+    root: str = OWNER_REF,
+    snapshot: str = "owner01",
+    complete: bool = True,
+    truncated: bool = False,
+    stopped_by: str | None = None,
+    unanswered: int = 0,
+    sheet_ref: str | None = SHEET_REF,
+    button_ref: str | None = CONFIRM_BUTTON_REF,
+    button_title: str = CONFIRM_BUTTON_LABEL,
+    button_description: str = "",
+    button_actions: list[str] | None = None,
+    extra_buttons: list[Mapping[str, Any]] | None = None,
+    sheet_more_children: int | None = None,
+) -> dict[str, Any]:
+    button: dict[str, Any] = {
+        "role": "AXButton",
+        "title": button_title,
+        "description": button_description,
+        "actions": list(button_actions if button_actions is not None else ["press"]),
+    }
+    if button_ref is not None:
+        button["ref"] = button_ref
+    sheet: dict[str, Any] = {
+        "role": "AXSheet",
+        "ref": sheet_ref,
+        "actions": ["cancel"],
+        "children": [button, *(extra_buttons or [])],
+    }
+    if sheet_more_children is not None:
+        sheet["more_children"] = sheet_more_children
+    return tree_reply(
+        app=app,
+        bundle_id=bundle_id,
+        root=root,
+        snapshot=snapshot,
+        complete=complete,
+        truncated=truncated,
+        stopped_by=stopped_by,
+        unanswered=unanswered,
+        sheets=[sheet],
+    )
 
 
 def run_cancel(transport: Any, **overrides: Any):
@@ -204,6 +281,32 @@ async def run_cancel_async(transport: Any, **overrides: Any):
     }
     arguments.update(overrides)
     return await run_native_dialog_cancel_workflow_async(transport, **arguments)
+
+
+def run_confirm(transport: Any, **overrides: Any):
+    arguments = {
+        "app": APP,
+        "owner_window_ref": OWNER_REF,
+        "expected_panel_kind": "open_panel",
+        "expected_basename": EXPECTED_BASENAME,
+        "confirm_button_label": CONFIRM_BUTTON_LABEL,
+        "request_timeout_seconds": 3.0,
+    }
+    arguments.update(overrides)
+    return run_native_open_panel_confirm_workflow(transport, **arguments)
+
+
+async def run_confirm_async(transport: Any, **overrides: Any):
+    arguments = {
+        "app": APP,
+        "owner_window_ref": OWNER_REF,
+        "expected_panel_kind": "open_panel",
+        "expected_basename": EXPECTED_BASENAME,
+        "confirm_button_label": CONFIRM_BUTTON_LABEL,
+        "request_timeout_seconds": 3.0,
+    }
+    arguments.update(overrides)
+    return await run_native_open_panel_confirm_workflow_async(transport, **arguments)
 
 
 class FakeTransport:
@@ -1023,6 +1126,301 @@ class AsyncNativeDialogCancelWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status, "cancelled")
         self.assertEqual([call[0] for call in transport.calls], [DIALOG_INSPECT_TOOL])
         self.assertEqual(sum(call[0] == ACTION_TOOL for call in transport.calls), 0)
+
+
+class NativeOpenPanelConfirmWorkflowTests(unittest.TestCase):
+    def test_sync_success_checks_selection_and_tree_twice_then_presses_once(self) -> None:
+        transport = FakeTransport([
+            open_panel_selection_reply(),
+            open_confirm_tree_reply(extra_buttons=[{
+                "role": "AXButton", "title": "Cancel", "ref": "owner01.4", "actions": ["press"],
+            }]),
+            open_panel_selection_reply(),
+            open_confirm_tree_reply(extra_buttons=[{
+                "role": "AXButton", "title": "Cancel", "ref": "owner01.4", "actions": ["press"],
+            }]),
+            success_reply({"delivered": True, "verified": True}),
+            dialog_reply(status="none", surface_kind="none", panel_kind="none", owner_match=False),
+        ])
+
+        result = run_confirm(transport)
+
+        self.assertEqual(result.status, "verified")
+        self.assertTrue(result.action_attempted)
+        self.assertTrue(result.panel_closed)
+        self.assertTrue(result.verified)
+        self.assertEqual([call[0] for call in transport.calls], [
+            DIALOG_INSPECT_TOOL, UI_TREE_TOOL, DIALOG_INSPECT_TOOL, UI_TREE_TOOL,
+            ACTION_TOOL, DIALOG_INSPECT_TOOL,
+        ])
+        self.assertEqual(transport.calls[0][1], {
+            "app": APP, "owner_window_ref": OWNER_REF, "include_filenames": True,
+        })
+        self.assertEqual(transport.calls[1][1], {"app": APP, "root": OWNER_REF})
+        self.assertEqual(transport.calls[2][1], transport.calls[0][1])
+        self.assertEqual(transport.calls[3][1], transport.calls[1][1])
+        self.assertEqual(transport.calls[4][1], {
+            "app": APP, "ref": CONFIRM_BUTTON_REF, "action": "press",
+        })
+        self.assertEqual(transport.calls[5][1], {
+            "app": APP, "owner_window_ref": OWNER_REF, "include_filenames": False,
+        })
+        self.assertTrue(all(call[2] == 3.0 for call in transport.calls))
+        self.assertEqual(transport.responses, [])
+        rendered = json.dumps(result.as_dict())
+        self.assertNotIn(EXPECTED_BASENAME, rendered)
+        self.assertNotIn("opened", result.as_dict())
+        self.assertNotIn("received", rendered)
+        self.assertNotIn(EXPECTED_BASENAME, json.dumps([call[1] for call in transport.calls]))
+
+    def test_sync_accepts_backslash_in_exact_posix_basename(self) -> None:
+        basename = "SYNTHETIC\\NAME.txt"
+        transport = FakeTransport([
+            open_panel_selection_reply(filename=basename), open_confirm_tree_reply(),
+            open_panel_selection_reply(filename=basename), open_confirm_tree_reply(),
+            success_reply({"delivered": True, "verified": True}),
+            dialog_reply(status="none", surface_kind="none", panel_kind="none", owner_match=False),
+        ])
+
+        result = run_confirm(transport, expected_basename=basename)
+
+        self.assertEqual(result.status, "verified")
+        self.assertTrue(result.panel_closed)
+        self.assertEqual(transport.calls[0][1]["include_filenames"], True)
+        self.assertEqual(transport.calls[2][1]["include_filenames"], True)
+        action_calls = [call for call in transport.calls if call[0] == ACTION_TOOL]
+        self.assertEqual(len(action_calls), 1)
+        self.assertEqual(action_calls[0][1], {
+            "app": APP, "ref": CONFIRM_BUTTON_REF, "action": "press",
+        })
+        self.assertNotIn(basename, json.dumps(result.as_dict()))
+
+    def test_selection_mismatch_and_unknown_evidence_stop_before_tree_or_press(self) -> None:
+        cases = [
+            ("wrong basename", open_panel_selection_reply(filename="OTHER_SYNTHETIC.txt"), "needs_review"),
+            ("multiple selected", open_panel_selection_reply(filenames=[EXPECTED_BASENAME, "OTHER.txt"]), "needs_review"),
+            ("no selected basename", open_panel_selection_reply(filenames=[], selected_status="none"), "needs_review"),
+            ("wrong panel", open_panel_selection_reply(panel_kind="save_panel"), "needs_review"),
+            ("owner mismatch", open_panel_selection_reply(owner_match=False), "needs_review"),
+            ("filename unavailable", open_panel_selection_reply(filenames=[], selected_status="unavailable"), "visual_handoff"),
+            ("unknown dialog", open_panel_selection_reply(status="unknown", surface_kind="unknown", panel_kind="unknown", owner_match=None), "visual_handoff"),
+        ]
+        for name, response, expected_status in cases:
+            with self.subTest(name=name):
+                transport = FakeTransport([response])
+                result = run_confirm(transport)
+                self.assertEqual(result.status, expected_status)
+                self.assertEqual([call[0] for call in transport.calls], [DIALOG_INSPECT_TOOL])
+                self.assertEqual(sum(call[0] == ACTION_TOOL for call in transport.calls), 0)
+
+    def test_incomplete_or_ambiguous_button_tree_hands_off_without_press(self) -> None:
+        cases = [
+            ("missing direct sheet", tree_reply(sheets=[])),
+            ("ambiguous direct sheets", tree_reply(sheets=[
+                {"role": "AXSheet", "ref": SHEET_REF, "actions": ["cancel"], "children": []},
+                {"role": "AXSheet", "ref": "owner01.5", "actions": ["cancel"], "children": []},
+            ])),
+            ("incomplete tree", open_confirm_tree_reply(complete=False)),
+            ("truncated tree", open_confirm_tree_reply(truncated=True, stopped_by="element_limit")),
+            ("incomplete sheet subtree", open_confirm_tree_reply(sheet_more_children=1)),
+            ("missing exact button", open_confirm_tree_reply(button_title="Continue")),
+            ("ambiguous exact buttons", open_confirm_tree_reply(extra_buttons=[{
+                "role": "AXButton", "description": CONFIRM_BUTTON_LABEL,
+                "ref": "owner01.4", "actions": ["press"],
+            }])),
+            ("missing press", open_confirm_tree_reply(button_actions=["cancel"])),
+            ("missing button ref", open_confirm_tree_reply(button_ref=None)),
+        ]
+        for name, tree in cases:
+            with self.subTest(name=name):
+                transport = FakeTransport([open_panel_selection_reply(), tree])
+                result = run_confirm(transport)
+                self.assertEqual(result.status, "visual_handoff")
+                self.assertEqual(result.fallback, VISUAL_FALLBACK)
+                self.assertEqual(result.fallback_guidance, DIALOG_CONFIRM_VISUAL_GUIDANCE)
+                self.assertEqual([call[0] for call in transport.calls], [DIALOG_INSPECT_TOOL, UI_TREE_TOOL])
+                self.assertEqual(sum(call[0] == ACTION_TOOL for call in transport.calls), 0)
+
+    def test_stability_recheck_stops_on_selection_or_tree_drift(self) -> None:
+        cases = [
+            (
+                "panel kind drift",
+                [open_panel_selection_reply(), open_confirm_tree_reply(),
+                 open_panel_selection_reply(panel_kind="save_panel")],
+                [DIALOG_INSPECT_TOOL, UI_TREE_TOOL, DIALOG_INSPECT_TOOL],
+            ),
+            (
+                "basename drift",
+                [open_panel_selection_reply(), open_confirm_tree_reply(),
+                 open_panel_selection_reply(filename="OTHER_SYNTHETIC.txt")],
+                [DIALOG_INSPECT_TOOL, UI_TREE_TOOL, DIALOG_INSPECT_TOOL],
+            ),
+            (
+                "button ref replacement",
+                [open_panel_selection_reply(), open_confirm_tree_reply(), open_panel_selection_reply(),
+                 open_confirm_tree_reply(button_ref="owner01.4")],
+                [DIALOG_INSPECT_TOOL, UI_TREE_TOOL, DIALOG_INSPECT_TOOL, UI_TREE_TOOL],
+            ),
+            (
+                "same ref but changed tree",
+                [open_panel_selection_reply(), open_confirm_tree_reply(), open_panel_selection_reply(),
+                 open_confirm_tree_reply(button_description="changed synthetic description")],
+                [DIALOG_INSPECT_TOOL, UI_TREE_TOOL, DIALOG_INSPECT_TOOL, UI_TREE_TOOL],
+            ),
+        ]
+        for name, responses, expected_order in cases:
+            with self.subTest(name=name):
+                transport = FakeTransport(responses)
+                result = run_confirm(transport)
+                self.assertEqual(result.status, "needs_review")
+                self.assertEqual([call[0] for call in transport.calls], expected_order)
+                self.assertEqual(sum(call[0] == ACTION_TOOL for call in transport.calls), 0)
+
+    def test_unknown_and_malformed_press_reply_get_one_panel_only_readback(self) -> None:
+        for action_reply in (
+            tool_error("OUTCOME_UNKNOWN", delivered="unknown"),
+            success_reply({"delivered": True}),
+        ):
+            with self.subTest(action_reply=action_reply):
+                transport = FakeTransport([
+                    open_panel_selection_reply(), open_confirm_tree_reply(),
+                    open_panel_selection_reply(), open_confirm_tree_reply(),
+                    action_reply, dialog_reply(),
+                ])
+                result = run_confirm(transport)
+                self.assertEqual(result.status, "outcome_unknown")
+                self.assertFalse(result.panel_closed)
+                self.assertFalse(result.verified)
+                self.assertEqual([call[0] for call in transport.calls], [
+                    DIALOG_INSPECT_TOOL, UI_TREE_TOOL, DIALOG_INSPECT_TOOL, UI_TREE_TOOL,
+                    ACTION_TOOL, DIALOG_INSPECT_TOOL,
+                ])
+                self.assertEqual(transport.calls[-1][1]["include_filenames"], False)
+                self.assertEqual(sum(call[0] == ACTION_TOOL for call in transport.calls), 1)
+
+    def test_exact_unsupported_false_delivery_returns_fixed_handoff_after_readback(self) -> None:
+        transport = FakeTransport([
+            open_panel_selection_reply(), open_confirm_tree_reply(),
+            open_panel_selection_reply(), open_confirm_tree_reply(),
+            tool_error(
+                "ACTION_UNSUPPORTED", delivered=False,
+                message="The element does not offer press now; no action was sent.",
+            ),
+            dialog_reply(),
+        ])
+
+        result = run_confirm(transport)
+
+        self.assertEqual(result.status, "visual_handoff")
+        self.assertTrue(result.action_attempted)
+        self.assertFalse(result.panel_closed)
+        self.assertEqual(result.fallback_guidance, DIALOG_CONFIRM_VISUAL_GUIDANCE)
+        self.assertEqual(sum(call[0] == ACTION_TOOL for call in transport.calls), 1)
+        self.assertEqual([call[0] for call in transport.calls][-1], DIALOG_INSPECT_TOOL)
+
+    def test_invalid_inputs_and_pre_call_cancel_make_no_transport_calls(self) -> None:
+        transport = FakeTransport([])
+        for basename in ("", ".", "..", "folder/file.txt", "/tmp/file.txt", "C:/folder/file.txt", " name.txt"):
+            with self.subTest(basename=basename):
+                with self.assertRaises(NativeOpenPanelConfirmWorkflowInputError):
+                    run_confirm(transport, expected_basename=basename)
+        with self.assertRaises(NativeOpenPanelConfirmWorkflowInputError):
+            run_confirm(transport, expected_panel_kind="save_panel")
+        with self.assertRaises(NativeOpenPanelConfirmWorkflowInputError):
+            run_confirm(transport, confirm_button_label="")
+        with self.assertRaises(NativeOpenPanelConfirmWorkflowInputError):
+            run_confirm(transport, request_timeout_seconds=float("inf"))
+        result = run_confirm(transport, cancelled=lambda: True)
+        self.assertEqual(result.status, "cancelled")
+        self.assertEqual(transport.calls, [])
+
+
+class AsyncNativeOpenPanelConfirmWorkflowTests(unittest.IsolatedAsyncioTestCase):
+    async def test_async_success_uses_same_exact_stability_gate_and_closure_readback(self) -> None:
+        transport = FakeAsyncTransport([
+            open_panel_selection_reply(), open_confirm_tree_reply(),
+            open_panel_selection_reply(), open_confirm_tree_reply(),
+            success_reply({"delivered": True, "verified": True}),
+            dialog_reply(status="none", surface_kind="none", panel_kind="none", owner_match=False),
+        ])
+
+        result = await run_confirm_async(transport)
+
+        self.assertEqual(result.status, "verified")
+        self.assertTrue(result.panel_closed)
+        self.assertEqual([call[0] for call in transport.calls], [
+            DIALOG_INSPECT_TOOL, UI_TREE_TOOL, DIALOG_INSPECT_TOOL, UI_TREE_TOOL,
+            ACTION_TOOL, DIALOG_INSPECT_TOOL,
+        ])
+        self.assertEqual(transport.calls[4][1], {
+            "app": APP, "ref": CONFIRM_BUTTON_REF, "action": "press",
+        })
+        self.assertEqual(transport.calls[-1][1]["include_filenames"], False)
+
+    async def test_async_preflight_drift_and_unknown_press_never_repeat(self) -> None:
+        drift = FakeAsyncTransport([
+            open_panel_selection_reply(), open_confirm_tree_reply(),
+            open_panel_selection_reply(), open_confirm_tree_reply(button_ref="owner01.4"),
+        ])
+        drift_result = await run_confirm_async(drift)
+        self.assertEqual(drift_result.status, "needs_review")
+        self.assertEqual(sum(call[0] == ACTION_TOOL for call in drift.calls), 0)
+
+        for label, selection in (
+            ("panel kind drift", open_panel_selection_reply(panel_kind="save_panel")),
+            ("owner mismatch", open_panel_selection_reply(owner_match=False)),
+        ):
+            with self.subTest(label=label):
+                mismatched_selection = FakeAsyncTransport([
+                    open_panel_selection_reply(), open_confirm_tree_reply(), selection,
+                ])
+                mismatch_result = await run_confirm_async(mismatched_selection)
+                self.assertEqual(mismatch_result.status, "needs_review")
+                self.assertEqual(sum(call[0] == ACTION_TOOL for call in mismatched_selection.calls), 0)
+
+        app_drift = FakeAsyncTransport([
+            open_panel_selection_reply(), open_confirm_tree_reply(),
+            open_panel_selection_reply(), open_confirm_tree_reply(bundle_id="org.example.other"),
+        ])
+        app_drift_result = await run_confirm_async(app_drift)
+        self.assertEqual(app_drift_result.status, "needs_review")
+        self.assertEqual(sum(call[0] == ACTION_TOOL for call in app_drift.calls), 0)
+
+        unknown = FakeAsyncTransport([
+            open_panel_selection_reply(), open_confirm_tree_reply(),
+            open_panel_selection_reply(), open_confirm_tree_reply(),
+            tool_error("OUTCOME_UNKNOWN", delivered="unknown"), dialog_reply(),
+        ])
+        unknown_result = await run_confirm_async(unknown)
+        self.assertEqual(unknown_result.status, "outcome_unknown")
+        self.assertEqual(sum(call[0] == ACTION_TOOL for call in unknown.calls), 1)
+        self.assertEqual([call[0] for call in unknown.calls][-1], DIALOG_INSPECT_TOOL)
+
+    async def test_async_pre_call_cancel_stops_before_any_tools(self) -> None:
+        transport = FakeAsyncTransport([])
+        result = await run_confirm_async(transport, cancelled=lambda: True)
+        self.assertEqual(result.status, "cancelled")
+        self.assertEqual(transport.calls, [])
+
+    async def test_external_async_cancel_during_press_gets_one_readback_without_resending(self) -> None:
+        transport = CancelableActionTransport([
+            open_panel_selection_reply(), open_confirm_tree_reply(),
+            open_panel_selection_reply(), open_confirm_tree_reply(),
+            dialog_reply(status="none", surface_kind="none", panel_kind="none", owner_match=False),
+        ])
+        task = asyncio.create_task(run_confirm_async(transport))
+        await asyncio.wait_for(transport.action_started.wait(), timeout=1.0)
+        task.cancel()
+
+        result = await task
+
+        self.assertEqual(result.status, "verified")
+        self.assertTrue(result.panel_closed)
+        self.assertEqual([call[0] for call in transport.calls], [
+            DIALOG_INSPECT_TOOL, UI_TREE_TOOL, DIALOG_INSPECT_TOOL, UI_TREE_TOOL,
+            ACTION_TOOL, DIALOG_INSPECT_TOOL,
+        ])
+        self.assertEqual(sum(call[0] == ACTION_TOOL for call in transport.calls), 1)
 
 
 if __name__ == "__main__":

@@ -34,6 +34,11 @@ DIALOG_CANCEL_VISUAL_GUIDANCE = (
     "If the panel or its cancel control is not unambiguous, stop without input. Any visual action needs "
     "separate caller authorization and that fresh screenshot_id."
 )
+DIALOG_CONFIRM_VISUAL_GUIDANCE = (
+    "Capture a fresh mac_computer_use screenshot of the same app with background:true and inspect it. "
+    "If the panel or confirm button is not unambiguous, stop without input. Any visual action needs "
+    "separate caller authorization and that fresh screenshot_id."
+)
 
 _MAX_QUERY_UTF16_UNITS = 200
 _MAX_LOCATOR_CHARS = 200
@@ -42,6 +47,8 @@ _MAX_CALL_TIMEOUT_SECONDS = 60.0
 _MAX_WAIT_TIMEOUT_SECONDS = 30.0
 _MIN_WAIT_TIMEOUT_SECONDS = 0.5
 _MAX_RESULT_CONTENT_BYTES = 1_048_576
+_MAX_PANEL_BASENAME_CHARS = 255
+_MAX_CONFIRM_LABEL_CHARS = 200
 _REF_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}\.[1-9][0-9]{0,8}$", re.ASCII)
 _SNAPSHOT_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$", re.ASCII)
 _ELEMENT_FIELDS = frozenset({
@@ -64,6 +71,10 @@ class NativeSearchWorkflowInputError(ValueError):
 
 class NativeDialogCancelWorkflowInputError(ValueError):
     """An invalid dialog-cancel request; messages never contain caller-supplied text."""
+
+
+class NativeOpenPanelConfirmWorkflowInputError(ValueError):
+    """An invalid Open-panel confirmation request without caller-provided text in the message."""
 
 
 @dataclass(frozen=True)
@@ -108,6 +119,30 @@ class NativeDialogCancelResult:
             "status": self.status,
             "action_attempted": self.action_attempted,
             "observed": self.observed,
+            "verified": self.verified,
+        }
+        if self.fallback is not None:
+            result["fallback"] = self.fallback
+            result["fallback_guidance"] = self.fallback_guidance
+        return result
+
+
+@dataclass(frozen=True)
+class NativeOpenPanelConfirmResult:
+    """Privacy-preserving result that reports only whether the panel closed."""
+
+    status: str
+    action_attempted: bool = False
+    panel_closed: bool | None = None
+    verified: bool = False
+    fallback: str | None = None
+    fallback_guidance: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "status": self.status,
+            "action_attempted": self.action_attempted,
+            "panel_closed": self.panel_closed,
             "verified": self.verified,
         }
         if self.fallback is not None:
@@ -166,6 +201,10 @@ class _DialogCancelRequest:
         }
 
     @property
+    def readback_arguments(self) -> dict[str, Any]:
+        return self.inspect_arguments
+
+    @property
     def tree_arguments(self) -> dict[str, Any]:
         return {"app": self.app, "root": self.owner_window_ref}
 
@@ -174,6 +213,47 @@ class _DialogCancelRequest:
 class _DialogSheetObservation:
     snapshot: str
     sheet_ref: str
+    tree: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class _OpenPanelConfirmRequest:
+    app: str
+    owner_window_ref: str
+    expected_panel_kind: str
+    expected_basename: str
+    confirm_button_label: str
+    request_timeout_seconds: float
+    cancelled: Callable[[], bool] | None
+
+    @property
+    def inspect_arguments(self) -> dict[str, Any]:
+        return {
+            "app": self.app,
+            "owner_window_ref": self.owner_window_ref,
+            "include_filenames": True,
+        }
+
+    @property
+    def readback_arguments(self) -> dict[str, Any]:
+        return {
+            "app": self.app,
+            "owner_window_ref": self.owner_window_ref,
+            "include_filenames": False,
+        }
+
+    @property
+    def tree_arguments(self) -> dict[str, Any]:
+        return {"app": self.app, "root": self.owner_window_ref}
+
+
+@dataclass(frozen=True)
+class _OpenPanelConfirmTreeObservation:
+    app: str
+    bundle_id: str
+    snapshot: str
+    sheet_ref: str
+    button_ref: str
     tree: Mapping[str, Any]
 
 
@@ -955,7 +1035,78 @@ def _dialog_cancel_request(
     )
 
 
-def _dialog_cancelled(request: _DialogCancelRequest) -> bool:
+def _open_panel_confirm_request(
+    transport: Any,
+    *,
+    app: Any,
+    owner_window_ref: Any,
+    expected_panel_kind: Any,
+    expected_basename: Any,
+    confirm_button_label: Any,
+    request_timeout_seconds: Any,
+    cancelled: Any,
+) -> _OpenPanelConfirmRequest:
+    if not callable(transport):
+        raise NativeOpenPanelConfirmWorkflowInputError(
+            "transport must be a callable for an existing MCP session",
+        )
+    if (type(app) is not str or not app or app != app.strip() or "\x00" in app or
+            len(app) > _MAX_LOCATOR_CHARS):
+        raise NativeOpenPanelConfirmWorkflowInputError("app must be non-empty exact text within the bounded length")
+    if (type(owner_window_ref) is not str or _REF_PATTERN.fullmatch(owner_window_ref) is None):
+        raise NativeOpenPanelConfirmWorkflowInputError("owner_window_ref must be a current AXWindow ref")
+    if type(expected_panel_kind) is not str or expected_panel_kind != "open_panel":
+        raise NativeOpenPanelConfirmWorkflowInputError("expected_panel_kind must be exactly open_panel")
+    if (type(expected_basename) is not str or not expected_basename or
+            expected_basename != expected_basename.strip() or expected_basename in {".", ".."} or
+            len(expected_basename) > _MAX_PANEL_BASENAME_CHARS or
+            "/" in expected_basename or "\x00" in expected_basename or
+            any(ord(character) < 0x20 or 0x7F <= ord(character) <= 0x9F for character in expected_basename)):
+        raise NativeOpenPanelConfirmWorkflowInputError(
+            "expected_basename must be one exact basename without a POSIX path separator",
+        )
+    if (type(confirm_button_label) is not str or not confirm_button_label or
+            confirm_button_label != confirm_button_label.strip() or "\x00" in confirm_button_label or
+            len(confirm_button_label) > _MAX_CONFIRM_LABEL_CHARS or
+            any(ord(character) < 0x20 or 0x7F <= ord(character) <= 0x9F for character in confirm_button_label)):
+        raise NativeOpenPanelConfirmWorkflowInputError(
+            "confirm_button_label must be bounded exact localized button text",
+        )
+    try:
+        app.encode("utf-8", errors="strict")
+        expected_basename.encode("utf-8", errors="strict")
+        confirm_button_label.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        raise NativeOpenPanelConfirmWorkflowInputError("text inputs must be valid Unicode") from None
+    if (isinstance(request_timeout_seconds, bool) or
+            not isinstance(request_timeout_seconds, (int, float))):
+        raise NativeOpenPanelConfirmWorkflowInputError(
+            "request_timeout_seconds must be a bounded number of seconds",
+        )
+    try:
+        timeout = float(request_timeout_seconds)
+    except (OverflowError, ValueError):
+        raise NativeOpenPanelConfirmWorkflowInputError(
+            "request_timeout_seconds is outside the supported bound",
+        ) from None
+    if not math.isfinite(timeout) or timeout < 0.1 or timeout > _MAX_CALL_TIMEOUT_SECONDS:
+        raise NativeOpenPanelConfirmWorkflowInputError(
+            "request_timeout_seconds is outside the supported bound",
+        )
+    if cancelled is not None and not callable(cancelled):
+        raise NativeOpenPanelConfirmWorkflowInputError("cancelled must be a callable when provided")
+    return _OpenPanelConfirmRequest(
+        app=app,
+        owner_window_ref=owner_window_ref,
+        expected_panel_kind=expected_panel_kind,
+        expected_basename=expected_basename,
+        confirm_button_label=confirm_button_label,
+        request_timeout_seconds=timeout,
+        cancelled=cancelled,
+    )
+
+
+def _dialog_cancelled(request: _DialogCancelRequest | _OpenPanelConfirmRequest) -> bool:
     if request.cancelled is None:
         return False
     try:
@@ -964,10 +1115,17 @@ def _dialog_cancelled(request: _DialogCancelRequest) -> bool:
         return True
 
 
-def _dialog_inspect_call(transport: ToolsCallTransport, request: _DialogCancelRequest) -> _Reply:
+def _dialog_inspect_call(
+    transport: ToolsCallTransport,
+    request: _DialogCancelRequest | _OpenPanelConfirmRequest,
+    *,
+    readback: bool = False,
+) -> _Reply:
     try:
         return _reply(transport(
-            DIALOG_INSPECT_TOOL, request.inspect_arguments, timeout=request.request_timeout_seconds,
+            DIALOG_INSPECT_TOOL,
+            request.readback_arguments if readback else request.inspect_arguments,
+            timeout=request.request_timeout_seconds,
         ))
     except TimeoutError:
         return _Reply(error_code="TIMEOUT", delivered=False)
@@ -976,11 +1134,16 @@ def _dialog_inspect_call(transport: ToolsCallTransport, request: _DialogCancelRe
 
 
 async def _dialog_inspect_call_async(
-    transport: AsyncToolsCallTransport, request: _DialogCancelRequest,
+    transport: AsyncToolsCallTransport,
+    request: _DialogCancelRequest | _OpenPanelConfirmRequest,
+    *,
+    readback: bool = False,
 ) -> _Reply:
     try:
         return _reply(await transport(
-            DIALOG_INSPECT_TOOL, request.inspect_arguments, timeout=request.request_timeout_seconds,
+            DIALOG_INSPECT_TOOL,
+            request.readback_arguments if readback else request.inspect_arguments,
+            timeout=request.request_timeout_seconds,
         ))
     except asyncio.CancelledError:
         raise
@@ -990,7 +1153,9 @@ async def _dialog_inspect_call_async(
         return _Reply(invalid=True)
 
 
-def _ui_tree_call(transport: ToolsCallTransport, request: _DialogCancelRequest) -> _Reply:
+def _ui_tree_call(
+    transport: ToolsCallTransport, request: _DialogCancelRequest | _OpenPanelConfirmRequest,
+) -> _Reply:
     try:
         return _reply(transport(UI_TREE_TOOL, request.tree_arguments, timeout=request.request_timeout_seconds))
     except TimeoutError:
@@ -1000,7 +1165,7 @@ def _ui_tree_call(transport: ToolsCallTransport, request: _DialogCancelRequest) 
 
 
 async def _ui_tree_call_async(
-    transport: AsyncToolsCallTransport, request: _DialogCancelRequest,
+    transport: AsyncToolsCallTransport, request: _DialogCancelRequest | _OpenPanelConfirmRequest,
 ) -> _Reply:
     try:
         return _reply(await transport(UI_TREE_TOOL, request.tree_arguments, timeout=request.request_timeout_seconds))
@@ -1053,6 +1218,55 @@ def _dialog_summary_kind(reply: _Reply, request: _DialogCancelRequest) -> str:
     return "mismatch"
 
 
+def _open_panel_selection_kind(reply: _Reply, request: _OpenPanelConfirmRequest) -> str:
+    if reply.data is None:
+        return "incomplete"
+    data = reply.data
+    if (set(data) - _DIALOG_INSPECT_FIELDS or
+            not _DIALOG_INSPECT_REQUIRED_FIELDS.issubset(data)):
+        return "incomplete"
+    if (type(data.get("status")) is not str or data["status"] not in {"found", "none", "unknown", "unavailable"} or
+            type(data.get("surface_kind")) is not str or data["surface_kind"] not in {"sheet", "dialog", "none", "unknown"} or
+            type(data.get("panel_kind")) is not str or data["panel_kind"] not in {"open_panel", "save_panel", "generic", "none", "unknown"} or
+            not (type(data.get("owner_match")) is bool or data.get("owner_match") is None) or
+            type(data.get("selected_filenames_status")) is not str or
+            data["selected_filenames_status"] not in {
+                "not_requested", "found", "none", "unknown", "unavailable", "not_applicable",
+            } or
+            data.get("save_target_filename_status") != "not_applicable" or
+            data.get("save_target_filename") is not None):
+        return "incomplete"
+    has_fallback = "fallback" in data
+    has_guidance = "guidance" in data
+    if has_fallback != has_guidance:
+        return "incomplete"
+    if has_fallback and (
+            data.get("fallback") != VISUAL_FALLBACK or type(data.get("guidance")) is not str or
+            not data["guidance"] or len(data["guidance"]) > 4096):
+        return "incomplete"
+    if data["owner_match"] is False:
+        return "mismatch"
+    if (data["status"] in {"unknown", "unavailable"} or data["surface_kind"] == "unknown" or
+            data["panel_kind"] == "unknown" or data["owner_match"] is None):
+        return "incomplete"
+    if data["status"] != "found" or data["panel_kind"] != "open_panel":
+        return "mismatch"
+    if data["surface_kind"] != "sheet":
+        return "incomplete"
+    filename_status = data["selected_filenames_status"]
+    filenames = data["selected_filenames"]
+    if filename_status in {"unknown", "unavailable"}:
+        return "incomplete"
+    if filename_status != "found" or type(filenames) is not list:
+        return "mismatch"
+    if any(type(name) is not str or len(name) > _MAX_PANEL_BASENAME_CHARS or
+           "/" in name for name in filenames):
+        return "incomplete"
+    if len(filenames) != 1 or filenames[0] != request.expected_basename:
+        return "mismatch"
+    return "matching"
+
+
 def _dialog_visual_handoff(*, action_attempted: bool = False) -> NativeDialogCancelResult:
     return NativeDialogCancelResult(
         status="visual_handoff",
@@ -1060,6 +1274,18 @@ def _dialog_visual_handoff(*, action_attempted: bool = False) -> NativeDialogCan
         observed=False,
         fallback=VISUAL_FALLBACK,
         fallback_guidance=DIALOG_CANCEL_VISUAL_GUIDANCE,
+    )
+
+
+def _open_panel_confirm_visual_handoff(
+    *, action_attempted: bool = False,
+) -> NativeOpenPanelConfirmResult:
+    return NativeOpenPanelConfirmResult(
+        status="visual_handoff",
+        action_attempted=action_attempted,
+        panel_closed=False,
+        fallback=VISUAL_FALLBACK,
+        fallback_guidance=DIALOG_CONFIRM_VISUAL_GUIDANCE,
     )
 
 
@@ -1088,6 +1314,100 @@ def _valid_tree_element(value: Any, snapshot: str) -> bool:
         if type(value["children"]) is not list or any(not _valid_tree_element(child, snapshot) for child in value["children"]):
             return False
     return True
+
+
+def _tree_subtree_complete(value: Mapping[str, Any]) -> bool:
+    if value.get("more_children", 0) > 0:
+        return False
+    children = value.get("children", [])
+    return all(_tree_subtree_complete(child) for child in children)
+
+
+def _exact_label_buttons(value: Mapping[str, Any], label: str) -> list[Mapping[str, Any]]:
+    matches: list[Mapping[str, Any]] = []
+    if value.get("role") == "AXButton" and (
+            value.get("title") == label or value.get("description") == label):
+        matches.append(value)
+    for child in value.get("children", []):
+        matches.extend(_exact_label_buttons(child, label))
+    return matches
+
+
+def _open_panel_confirm_tree_observation(
+    reply: _Reply, request: _OpenPanelConfirmRequest,
+) -> tuple[str, _OpenPanelConfirmTreeObservation | None]:
+    if reply.data is None:
+        return "incomplete", None
+    data = reply.data
+    required = {"app", "bundle_id", "snapshot", "tree", "root", "complete", "truncated",
+                "stopped_by", "elements_read", "unanswered"}
+    if set(data) - _TREE_RESPONSE_FIELDS or not required.issubset(data):
+        return "incomplete", None
+    if type(data.get("app")) is not str or data["app"] != request.app:
+        return "target_mismatch", None
+    snapshot = data.get("snapshot")
+    if (type(data.get("bundle_id")) is not str or not data["bundle_id"] or
+            type(snapshot) is not str or _SNAPSHOT_PATTERN.fullmatch(snapshot) is None or
+            snapshot != request.owner_window_ref.split(".", 1)[0] or
+            data.get("root") != request.owner_window_ref):
+        return "target_mismatch", None
+    elements_read = data.get("elements_read")
+    if (type(data.get("complete")) is not bool or data["complete"] is not True or
+            type(data.get("truncated")) is not bool or data["truncated"] is not False or
+            data.get("stopped_by") is not None or type(elements_read) is not int or elements_read < 1 or
+            type(data.get("unanswered")) is not int or data["unanswered"] != 0):
+        return "incomplete", None
+    if "message" in data and type(data["message"]) is not str:
+        return "incomplete", None
+    if "visual_recovery" in data and (
+            type(data["visual_recovery"]) is not list or
+            any(type(step) is not str for step in data["visual_recovery"])):
+        return "incomplete", None
+    if any(field in data for field in ("children_offset", "next_offset")):
+        return "incomplete", None
+    tree = data.get("tree")
+    if (not _valid_tree_element(tree, snapshot) or tree.get("role") != "AXWindow" or
+            ("ref" in tree and tree["ref"] != request.owner_window_ref) or
+            type(tree.get("children")) is not list or tree.get("more_children", 0) != 0):
+        return "incomplete", None
+    sheets = [child for child in tree["children"] if child.get("role") == "AXSheet"]
+    if len(sheets) != 1:
+        return "unsupported", None
+    sheet = sheets[0]
+    sheet_ref = sheet.get("ref")
+    if (type(sheet_ref) is not str or _REF_PATTERN.fullmatch(sheet_ref) is None or
+            not sheet_ref.startswith(snapshot + ".") or sheet_ref == request.owner_window_ref or
+            not _tree_subtree_complete(sheet)):
+        return "incomplete", None
+    buttons = _exact_label_buttons(sheet, request.confirm_button_label)
+    if len(buttons) != 1:
+        return "unsupported", None
+    button = buttons[0]
+    button_ref = button.get("ref")
+    actions = button.get("actions")
+    if (type(button_ref) is not str or _REF_PATTERN.fullmatch(button_ref) is None or
+            not button_ref.startswith(snapshot + ".") or
+            button_ref in {request.owner_window_ref, sheet_ref} or type(actions) is not list):
+        return "incomplete", None
+    if "press" not in actions:
+        return "unsupported", None
+    return "ready", _OpenPanelConfirmTreeObservation(
+        app=data["app"], bundle_id=data["bundle_id"], snapshot=snapshot,
+        sheet_ref=sheet_ref, button_ref=button_ref, tree=tree,
+    )
+
+
+def _same_open_panel_confirm_tree(
+    first: _OpenPanelConfirmTreeObservation, second: _OpenPanelConfirmTreeObservation,
+) -> bool:
+    return (
+        first.app == second.app
+        and first.bundle_id == second.bundle_id
+        and first.snapshot == second.snapshot
+        and first.sheet_ref == second.sheet_ref
+        and first.button_ref == second.button_ref
+        and first.tree == second.tree
+    )
 
 
 def _dialog_sheet_ref(reply: _Reply, request: _DialogCancelRequest) -> tuple[str, str | None]:
@@ -1186,7 +1506,7 @@ async def _cancel_action_call_async(
         return False
 
 
-def _exact_cancel_unsupported_error(raw: Any) -> bool:
+def _exact_unsupported_action_error(raw: Any, action: str) -> bool:
     if not isinstance(raw, Mapping):
         return False
     response: Mapping[str, Any] = raw
@@ -1216,14 +1536,45 @@ def _exact_cancel_unsupported_error(raw: Any) -> bool:
     message = error.get("message")
     return (
         error.get("retry") == "fix" and type(message) is str and
-        "does not offer cancel now" in message.lower() and "no action was sent" in message.lower()
+        f"does not offer {action} now" in message.lower() and "no action was sent" in message.lower()
     )
 
 
+def _exact_cancel_unsupported_error(raw: Any) -> bool:
+    return _exact_unsupported_action_error(raw, "cancel")
+
+
+def _press_action_call(
+    transport: ToolsCallTransport, request: _OpenPanelConfirmRequest, ref: str,
+) -> bool:
+    arguments = {"app": request.app, "ref": ref, "action": "press"}
+    try:
+        raw = transport(ACTION_TOOL, arguments, timeout=request.request_timeout_seconds)
+        return _exact_unsupported_action_error(raw, "press")
+    except Exception:
+        return False
+
+
+async def _press_action_call_async(
+    transport: AsyncToolsCallTransport, request: _OpenPanelConfirmRequest, ref: str,
+) -> bool:
+    arguments = {"app": request.app, "ref": ref, "action": "press"}
+    try:
+        raw = await transport(ACTION_TOOL, arguments, timeout=request.request_timeout_seconds)
+        return _exact_unsupported_action_error(raw, "press")
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        return False
+
+
 async def _observe_dialog_after_action_async(
-    transport: AsyncToolsCallTransport, request: _DialogCancelRequest,
+    transport: AsyncToolsCallTransport,
+    request: _DialogCancelRequest | _OpenPanelConfirmRequest,
+    *,
+    readback: bool = False,
 ) -> tuple[_Reply, bool]:
-    task = asyncio.create_task(_dialog_inspect_call_async(transport, request))
+    task = asyncio.create_task(_dialog_inspect_call_async(transport, request, readback=readback))
     try:
         return await asyncio.shield(task), False
     except asyncio.CancelledError:
@@ -1251,6 +1602,30 @@ def _after_dialog_cancel(
         return _dialog_visual_handoff(action_attempted=True)
     return NativeDialogCancelResult(
         status="outcome_unknown", action_attempted=True, observed=False if kind == "matching" else None,
+    )
+
+
+def _after_open_panel_confirm(
+    reply: _Reply,
+    request: _OpenPanelConfirmRequest,
+    *,
+    exact_unsupported: bool,
+    was_cancelled: bool,
+) -> NativeOpenPanelConfirmResult:
+    kind = _dialog_summary_kind(reply, request)
+    if kind == "closed":
+        return NativeOpenPanelConfirmResult(
+            status="verified", action_attempted=True, panel_closed=True, verified=True,
+        )
+    if was_cancelled:
+        return NativeOpenPanelConfirmResult(
+            status="cancelled", action_attempted=True, panel_closed=False if kind == "matching" else None,
+        )
+    if exact_unsupported and kind == "matching":
+        return _open_panel_confirm_visual_handoff(action_attempted=True)
+    return NativeOpenPanelConfirmResult(
+        status="outcome_unknown", action_attempted=True,
+        panel_closed=False if kind == "matching" else None,
     )
 
 
@@ -1407,11 +1782,187 @@ async def run_native_dialog_cancel_workflow_async(
     )
 
 
+def run_native_open_panel_confirm_workflow(
+    transport: ToolsCallTransport,
+    *,
+    app: str,
+    owner_window_ref: str,
+    expected_panel_kind: str,
+    expected_basename: str,
+    confirm_button_label: str,
+    request_timeout_seconds: float = 10.0,
+    cancelled: Callable[[], bool] | None = None,
+) -> NativeOpenPanelConfirmResult:
+    """Press one exact Open-panel confirmation button and verify only panel closure.
+
+    The expected basename and localized button label are caller-provided. The helper
+    reads the basename for exact comparison but never returns or logs filenames/paths.
+    It never selects rows and uses only the existing caller-owned MCP transport.
+    """
+
+    request = _open_panel_confirm_request(
+        transport,
+        app=app,
+        owner_window_ref=owner_window_ref,
+        expected_panel_kind=expected_panel_kind,
+        expected_basename=expected_basename,
+        confirm_button_label=confirm_button_label,
+        request_timeout_seconds=request_timeout_seconds,
+        cancelled=cancelled,
+    )
+    if _dialog_cancelled(request):
+        return NativeOpenPanelConfirmResult(status="cancelled")
+    inspected = _dialog_inspect_call(transport, request)
+    if _dialog_cancelled(request):
+        return NativeOpenPanelConfirmResult(status="cancelled")
+    selection_kind = _open_panel_selection_kind(inspected, request)
+    if selection_kind == "incomplete":
+        return _open_panel_confirm_visual_handoff()
+    if selection_kind != "matching":
+        return NativeOpenPanelConfirmResult(status="needs_review")
+
+    tree_kind, first_tree = _open_panel_confirm_tree_observation(_ui_tree_call(transport, request), request)
+    if _dialog_cancelled(request):
+        return NativeOpenPanelConfirmResult(status="cancelled")
+    if tree_kind == "target_mismatch":
+        return NativeOpenPanelConfirmResult(status="needs_review")
+    if tree_kind != "ready" or first_tree is None:
+        return _open_panel_confirm_visual_handoff()
+    if _dialog_cancelled(request):
+        return NativeOpenPanelConfirmResult(status="cancelled")
+
+    rechecked = _dialog_inspect_call(transport, request)
+    if _dialog_cancelled(request):
+        return NativeOpenPanelConfirmResult(status="cancelled")
+    rechecked_kind = _open_panel_selection_kind(rechecked, request)
+    if rechecked_kind == "incomplete":
+        return _open_panel_confirm_visual_handoff()
+    if rechecked_kind != "matching":
+        return NativeOpenPanelConfirmResult(status="needs_review")
+    rechecked_tree_kind, second_tree = _open_panel_confirm_tree_observation(
+        _ui_tree_call(transport, request), request,
+    )
+    if _dialog_cancelled(request):
+        return NativeOpenPanelConfirmResult(status="cancelled")
+    if rechecked_tree_kind == "target_mismatch":
+        return NativeOpenPanelConfirmResult(status="needs_review")
+    if rechecked_tree_kind != "ready" or second_tree is None:
+        return _open_panel_confirm_visual_handoff()
+    if not _same_open_panel_confirm_tree(first_tree, second_tree):
+        return NativeOpenPanelConfirmResult(status="needs_review")
+    if _dialog_cancelled(request):
+        return NativeOpenPanelConfirmResult(status="cancelled")
+
+    exact_unsupported = _press_action_call(transport, request, first_tree.button_ref)
+    readback = _dialog_inspect_call(transport, request, readback=True)
+    return _after_open_panel_confirm(
+        readback,
+        request,
+        exact_unsupported=exact_unsupported,
+        was_cancelled=_dialog_cancelled(request),
+    )
+
+
+async def run_native_open_panel_confirm_workflow_async(
+    transport: AsyncToolsCallTransport,
+    *,
+    app: str,
+    owner_window_ref: str,
+    expected_panel_kind: str,
+    expected_basename: str,
+    confirm_button_label: str,
+    request_timeout_seconds: float = 10.0,
+    cancelled: Callable[[], bool] | None = None,
+) -> NativeOpenPanelConfirmResult:
+    """Async counterpart using the caller's existing async MCP transport."""
+
+    request = _open_panel_confirm_request(
+        transport,
+        app=app,
+        owner_window_ref=owner_window_ref,
+        expected_panel_kind=expected_panel_kind,
+        expected_basename=expected_basename,
+        confirm_button_label=confirm_button_label,
+        request_timeout_seconds=request_timeout_seconds,
+        cancelled=cancelled,
+    )
+    if _dialog_cancelled(request):
+        return NativeOpenPanelConfirmResult(status="cancelled")
+    try:
+        inspected = await _dialog_inspect_call_async(transport, request)
+    except asyncio.CancelledError:
+        return NativeOpenPanelConfirmResult(status="cancelled")
+    if _dialog_cancelled(request):
+        return NativeOpenPanelConfirmResult(status="cancelled")
+    selection_kind = _open_panel_selection_kind(inspected, request)
+    if selection_kind == "incomplete":
+        return _open_panel_confirm_visual_handoff()
+    if selection_kind != "matching":
+        return NativeOpenPanelConfirmResult(status="needs_review")
+    try:
+        tree_reply = await _ui_tree_call_async(transport, request)
+    except asyncio.CancelledError:
+        return NativeOpenPanelConfirmResult(status="cancelled")
+    if _dialog_cancelled(request):
+        return NativeOpenPanelConfirmResult(status="cancelled")
+    tree_kind, first_tree = _open_panel_confirm_tree_observation(tree_reply, request)
+    if tree_kind == "target_mismatch":
+        return NativeOpenPanelConfirmResult(status="needs_review")
+    if tree_kind != "ready" or first_tree is None:
+        return _open_panel_confirm_visual_handoff()
+    if _dialog_cancelled(request):
+        return NativeOpenPanelConfirmResult(status="cancelled")
+    try:
+        rechecked = await _dialog_inspect_call_async(transport, request)
+    except asyncio.CancelledError:
+        return NativeOpenPanelConfirmResult(status="cancelled")
+    if _dialog_cancelled(request):
+        return NativeOpenPanelConfirmResult(status="cancelled")
+    rechecked_kind = _open_panel_selection_kind(rechecked, request)
+    if rechecked_kind == "incomplete":
+        return _open_panel_confirm_visual_handoff()
+    if rechecked_kind != "matching":
+        return NativeOpenPanelConfirmResult(status="needs_review")
+    try:
+        rechecked_tree_reply = await _ui_tree_call_async(transport, request)
+    except asyncio.CancelledError:
+        return NativeOpenPanelConfirmResult(status="cancelled")
+    if _dialog_cancelled(request):
+        return NativeOpenPanelConfirmResult(status="cancelled")
+    rechecked_tree_kind, second_tree = _open_panel_confirm_tree_observation(rechecked_tree_reply, request)
+    if rechecked_tree_kind == "target_mismatch":
+        return NativeOpenPanelConfirmResult(status="needs_review")
+    if rechecked_tree_kind != "ready" or second_tree is None:
+        return _open_panel_confirm_visual_handoff()
+    if not _same_open_panel_confirm_tree(first_tree, second_tree):
+        return NativeOpenPanelConfirmResult(status="needs_review")
+    if _dialog_cancelled(request):
+        return NativeOpenPanelConfirmResult(status="cancelled")
+
+    try:
+        exact_unsupported = await _press_action_call_async(transport, request, first_tree.button_ref)
+        action_cancelled = False
+    except asyncio.CancelledError:
+        exact_unsupported = False
+        action_cancelled = True
+    readback, readback_cancelled = await _observe_dialog_after_action_async(
+        transport, request, readback=True,
+    )
+    return _after_open_panel_confirm(
+        readback,
+        request,
+        exact_unsupported=exact_unsupported,
+        was_cancelled=action_cancelled or readback_cancelled or _dialog_cancelled(request),
+    )
+
+
 __all__ = [
-    "ACTION_TOOL", "DIALOG_CANCEL_VISUAL_GUIDANCE", "DIALOG_INSPECT_TOOL", "FIND_TOOL", "UI_TREE_TOOL",
-    "VISUAL_FALLBACK", "VISUAL_FALLBACK_GUIDANCE", "WAIT_TOOL", "AsyncToolsCallTransport",
+    "ACTION_TOOL", "DIALOG_CANCEL_VISUAL_GUIDANCE", "DIALOG_CONFIRM_VISUAL_GUIDANCE", "DIALOG_INSPECT_TOOL",
+    "FIND_TOOL", "UI_TREE_TOOL", "VISUAL_FALLBACK", "VISUAL_FALLBACK_GUIDANCE", "WAIT_TOOL",
+    "AsyncToolsCallTransport",
     "NativeDialogCancelResult", "NativeDialogCancelWorkflowInputError", "NativeSearchFieldResult",
-    "NativeSearchWorkflowInputError", "ToolsCallTransport", "run_native_dialog_cancel_workflow",
-    "run_native_dialog_cancel_workflow_async", "run_native_search_field_workflow",
-    "run_native_search_field_workflow_async",
+    "NativeOpenPanelConfirmResult", "NativeOpenPanelConfirmWorkflowInputError", "NativeSearchWorkflowInputError",
+    "ToolsCallTransport", "run_native_dialog_cancel_workflow", "run_native_dialog_cancel_workflow_async",
+    "run_native_open_panel_confirm_workflow", "run_native_open_panel_confirm_workflow_async",
+    "run_native_search_field_workflow", "run_native_search_field_workflow_async",
 ]
