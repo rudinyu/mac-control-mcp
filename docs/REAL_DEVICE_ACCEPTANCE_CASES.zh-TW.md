@@ -165,6 +165,7 @@
 - **停止／安全條件：**若子 server 的 `mac_status` 顯示鎖定、無 display 或 curtain fault，立即 skip；不可用 host UI 的狀態替子 server 代填，也不切 Space／改系統設定。
 - **證據欄位：**OS/server/fixture 版本、遮蔽情境 enum、capture size bucket、標記 readback 布林值、前景／pointer／Space changed、keep-alive release／cleanup 狀態。
 - **本次 fixture 嘗試（2026-12-18）：**使用由目前 repo source 在唯一 `/private/tmp` 快照建置的 MCP server opt-in 執行。`mac_status` 後的 `mac_list_apps` 回報 `SETUP_PROBLEM`：「The visible operation prompt could not be shown, so the operation was not performed.」因此未取得前景 App identity，沒有啟動 Chrome、遮蔽視窗、擷取 Chrome 畫面或送出輸入。舊 runner 收尾時 `/bin/ps` 被 sandbox 拒絕，留下的 run directory 經檢查為空、`profile` 不存在；僅移除該空目錄，唯一 helper build 也已清除。修正後將這個精確 prelaunch prompt error 分類為 `SKIP`，並只在 profile 從未建立時略過程序掃描、刪除空 run directory；profile 已建立時仍使用原 PID／profile 驗證。新增的離線 contract tests 通過。修正後未重跑 GUI：當時最新 `mac_status` 顯示前景為 `reglyph`、bundle ID 不可用且游標位置與先前不同，無法證明桌面仍閒置及身份穩定。沒有變更 TCC／系統設定；WIN-01 live capture remains NOT RUN，prompt availability 與 sandbox process-enumeration 是 known issue。
+- **2026-12-21 fresh-build fixture 重試：**使用隔離 snapshot 中由完整本機 CI 新建的 MCP server，執行 `MACCONTROL_RUN_CHROMIUM_OCCLUSION_GUI=1` runner。11 項 contract tests 通過；live case 的 `mac_list_apps` preflight 回報 operation prompt 無法顯示，依安全規則在 Chrome 啟動前 SKIP，未建立 Chrome profile、localhost page 或 cover helper，沒有遮蔽／截圖／輸入。測後獨立 `mac_status` 仍回報 LINE 前景、游標 `(960, 482)`、桌面未鎖且 Curtain 關閉，與測前相同。此為 fresh-build runner 的 operation-prompt availability blocker，不代表遮蔽 capture 成功；WIN-01 live acceptance 維持 **NOT RUN**。
 
 ### HANDOFF-01：使用者接手、交還、停止佇列與本機 HID 自動暫停
 
