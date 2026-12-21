@@ -29,6 +29,7 @@ from clients.maccontrol_native_app_workflow import (
     NativeOpenPanelConfirmWorkflowInputError,
     NativeOpenPanelReceiverReceiptWorkflowInputError,
     NativeSavePanelBasenameWorkflowInputError,
+    NativeSavePanelCallerOwnedWorkflowInputError,
     NativeSavePanelConfirmWorkflowInputError,
     NativeSavePanelReceiverReceiptWorkflowInputError,
     NativeSearchWorkflowInputError,
@@ -40,6 +41,8 @@ from clients.maccontrol_native_app_workflow import (
     run_native_open_panel_receiver_receipt_workflow_async,
     run_native_save_panel_basename_workflow,
     run_native_save_panel_basename_workflow_async,
+    run_native_save_panel_caller_owned_workflow,
+    run_native_save_panel_caller_owned_workflow_async,
     run_native_save_panel_confirm_workflow,
     run_native_save_panel_confirm_workflow_async,
     run_native_save_panel_receiver_receipt_workflow,
@@ -497,6 +500,38 @@ async def run_save_with_receiver_async(transport: Any, observer: Any, **override
     )
 
 
+def run_save_caller_owned(transport: Any, observer: Any, **overrides: Any):
+    arguments = {
+        "confirm_save": True,
+        "app": APP,
+        "owner_window_ref": OWNER_REF,
+        "expected_filename_field_label": SAVE_FILENAME_FIELD_LABEL,
+        "expected_basename": EXPECTED_BASENAME,
+        "save_button_label": SAVE_CONFIRM_BUTTON_LABEL,
+        "request_timeout_seconds": 3.0,
+    }
+    arguments.update(overrides)
+    return run_native_save_panel_caller_owned_workflow(
+        transport, receiver_observer=observer, **arguments,
+    )
+
+
+async def run_save_caller_owned_async(transport: Any, observer: Any, **overrides: Any):
+    arguments = {
+        "confirm_save": True,
+        "app": APP,
+        "owner_window_ref": OWNER_REF,
+        "expected_filename_field_label": SAVE_FILENAME_FIELD_LABEL,
+        "expected_basename": EXPECTED_BASENAME,
+        "save_button_label": SAVE_CONFIRM_BUTTON_LABEL,
+        "request_timeout_seconds": 3.0,
+    }
+    arguments.update(overrides)
+    return await run_native_save_panel_caller_owned_workflow_async(
+        transport, receiver_observer=observer, **arguments,
+    )
+
+
 def run_confirm_with_receiver(transport: Any, observer: Any, **overrides: Any):
     arguments = {
         "app": APP,
@@ -541,6 +576,15 @@ def confirmed_save_panel_responses() -> list[dict[str, Any]]:
         dialog_reply(panel_kind="save_panel"), save_confirm_tree_reply(),
         dialog_reply(panel_kind="save_panel"), save_confirm_tree_reply(),
         action_reply(), dialog_reply(status="none", surface_kind="none", panel_kind="none", owner_match=False),
+    ]
+
+
+def confirmed_save_caller_owned_responses() -> list[dict[str, Any]]:
+    return [
+        dialog_reply(panel_kind="save_panel"), save_panel_tree_reply(value="old.txt"),
+        dialog_reply(panel_kind="save_panel"), save_panel_tree_reply(value="old.txt"),
+        action_reply(), save_panel_tree_reply(value=EXPECTED_BASENAME),
+        *confirmed_save_panel_responses(),
     ]
 
 
@@ -2868,6 +2912,310 @@ class AsyncNativeSavePanelReceiverReceiptWorkflowTests(unittest.IsolatedAsyncioT
         self.assertTrue(result.panel_confirmed)
         self.assertIs(result.receiver_verified, False)
         self.assertEqual(calls[0], 1)
+
+
+class NativeSavePanelCallerOwnedWorkflowTests(unittest.TestCase):
+    def test_sync_composes_verified_basename_confirm_and_private_receipt(self) -> None:
+        receiver_state = {
+            "receipt_present": True,
+            "payload": "SYNTHETIC_CALLER_OWNED_RECEIPT_PAYLOAD_SENTINEL",
+            "path": "/SYNTHETIC_CALLER_OWNED_RECEIPT_PATH_SENTINEL/item.txt",
+        }
+        observer = SyntheticReceiverStateObserver(receiver_state)
+        transport = FakeTransport(confirmed_save_caller_owned_responses())
+
+        result = run_save_caller_owned(transport, observer)
+
+        self.assertEqual(result.status, "receiver_verified")
+        self.assertEqual(result.basename_status, "verified")
+        self.assertEqual(result.panel_status, "verified")
+        self.assertTrue(result.basename_set_value_attempted)
+        self.assertTrue(result.save_press_attempted)
+        self.assertEqual(result.save_confirm_press_count, 1)
+        self.assertTrue(result.panel_confirmed)
+        self.assertIs(result.receiver_verified, True)
+        self.assertEqual(observer.calls, 1)
+        actions = [call[1]["action"] for call in transport.calls if call[0] == ACTION_TOOL]
+        self.assertEqual(actions, ["set_value", "press"])
+
+        rendered = json.dumps(result.as_dict()) + repr(result)
+        for private in (
+            EXPECTED_BASENAME, SAVE_FILENAME_FIELD_LABEL, SAVE_CONFIRM_BUTTON_LABEL,
+            OWNER_REF, SHEET_REF, SAVE_FILENAME_FIELD_REF, SAVE_CONFIRM_BUTTON_REF,
+            receiver_state["payload"], receiver_state["path"],
+        ):
+            self.assertNotIn(private, rendered)
+        self.assertNotIn("file_created", rendered)
+
+    def test_sync_basename_failure_never_confirms_or_observes(self) -> None:
+        cases = (
+            (
+                "set_value failed with unknown outcome",
+                [dialog_reply(panel_kind="save_panel"), save_panel_tree_reply(value="old.txt"),
+                 dialog_reply(panel_kind="save_panel"), save_panel_tree_reply(value="old.txt"),
+                 tool_error("OUTCOME_UNKNOWN", delivered="unknown"),
+                 save_panel_tree_reply(value="old.txt")],
+                "outcome_unknown", True, None,
+            ),
+            (
+                "set_value requires visual handoff",
+                [dialog_reply(panel_kind="save_panel"), save_panel_tree_reply(value="old.txt"),
+                 dialog_reply(panel_kind="save_panel"), save_panel_tree_reply(value="old.txt"),
+                 tool_error(
+                     "ACTION_UNSUPPORTED", delivered=False,
+                     message="The element does not offer set_value now; no action was sent.",
+                 ), save_panel_tree_reply(value="old.txt")],
+                "visual_handoff", True, DIALOG_SAVE_BASENAME_VISUAL_GUIDANCE,
+            ),
+            (
+                "pre-action evidence handoff",
+                [dialog_reply(panel_kind="save_panel"), save_panel_tree_reply(complete=False)],
+                "visual_handoff", False, DIALOG_SAVE_BASENAME_VISUAL_GUIDANCE,
+            ),
+        )
+        for label, responses, expected_status, set_value_attempted, guidance in cases:
+            with self.subTest(label=label):
+                observer_calls = [0]
+
+                def observer() -> bool:
+                    observer_calls[0] += 1
+                    return True
+
+                transport = FakeTransport(responses)
+                result = run_save_caller_owned(transport, observer)
+                self.assertEqual(result.status, expected_status)
+                self.assertEqual(result.basename_status, expected_status)
+                self.assertEqual(result.basename_set_value_attempted, set_value_attempted)
+                self.assertFalse(result.save_press_attempted)
+                self.assertEqual(result.save_confirm_press_count, 0)
+                self.assertFalse(result.panel_confirmed)
+                self.assertIsNone(result.receiver_verified)
+                self.assertEqual(result.fallback_guidance, guidance)
+                self.assertEqual(observer_calls[0], 0)
+                self.assertEqual(
+                    sum(call[0] == ACTION_TOOL and call[1]["action"] == "press"
+                        for call in transport.calls),
+                    0,
+                )
+
+    def test_sync_cancellation_before_or_after_basename_prevents_save_confirm(self) -> None:
+        observer_calls = [0]
+
+        def observer() -> bool:
+            observer_calls[0] += 1
+            return True
+
+        untouched = FakeTransport([])
+        before = run_save_caller_owned(untouched, observer, cancelled=lambda: True)
+        self.assertEqual(before.status, "cancelled")
+        self.assertFalse(before.basename_set_value_attempted)
+        self.assertEqual(before.save_confirm_press_count, 0)
+        self.assertEqual(untouched.calls, [])
+
+        transport = FakeTransport(confirmed_save_caller_owned_responses())
+        completion_checks = [0]
+
+        def cancel_after_basename() -> bool:
+            if len(transport.calls) >= 6:
+                completion_checks[0] += 1
+                return completion_checks[0] >= 2
+            return False
+
+        after = run_save_caller_owned(transport, observer, cancelled=cancel_after_basename)
+        self.assertEqual(after.status, "cancelled")
+        self.assertEqual(after.basename_status, "verified")
+        self.assertEqual(after.panel_status, "cancelled")
+        self.assertTrue(after.basename_set_value_attempted)
+        self.assertFalse(after.save_press_attempted)
+        self.assertEqual(after.save_confirm_press_count, 0)
+        self.assertEqual(observer_calls[0], 0)
+        self.assertEqual(sum(call[0] == ACTION_TOOL for call in transport.calls), 1)
+
+    def test_sync_requires_exact_save_authorization_and_validates_all_before_transport(self) -> None:
+        for authorization in (False, 1, None, "true"):
+            with self.subTest(authorization=authorization):
+                transport = FakeTransport([])
+                with self.assertRaises(NativeSavePanelCallerOwnedWorkflowInputError):
+                    run_save_caller_owned(transport, lambda: True, confirm_save=authorization)
+                self.assertEqual(transport.calls, [])
+
+        invalid_requests = (
+            {"receiver_observer": None},
+            {"save_button_label": ""},
+            {"expected_basename": "folder/item.txt"},
+            {"request_timeout_seconds": float("inf")},
+        )
+        for overrides in invalid_requests:
+            with self.subTest(overrides=overrides):
+                transport = FakeTransport([])
+                observer = overrides.pop("receiver_observer", lambda: True)
+                with self.assertRaises(NativeSavePanelCallerOwnedWorkflowInputError):
+                    run_save_caller_owned(transport, observer, **overrides)
+                self.assertEqual(transport.calls, [])
+
+    def test_sync_observer_malformed_result_and_exception_are_private_unknown(self) -> None:
+        for value in (1, "yes", {"path": "/SYNTHETIC_RAW_RECEIPT_SENTINEL"}):
+            observer_calls = [0]
+
+            def observer(value: Any = value) -> Any:
+                observer_calls[0] += 1
+                return value
+
+            result = run_save_caller_owned(FakeTransport(confirmed_save_caller_owned_responses()), observer)
+            self.assertEqual(result.status, "outcome_unknown")
+            self.assertTrue(result.panel_confirmed)
+            self.assertTrue(result.save_press_attempted)
+            self.assertEqual(result.save_confirm_press_count, 1)
+            self.assertIsNone(result.receiver_verified)
+            self.assertEqual(observer_calls[0], 1)
+            self.assertNotIn("SYNTHETIC_RAW_RECEIPT_SENTINEL", json.dumps(result.as_dict()))
+
+        private_error = "SYNTHETIC_CALLER_OWNED_OBSERVER_ERROR_SENTINEL"
+
+        def raises() -> bool:
+            raise RuntimeError(private_error)
+
+        result = run_save_caller_owned(FakeTransport(confirmed_save_caller_owned_responses()), raises)
+        self.assertEqual(result.status, "outcome_unknown")
+        self.assertNotIn(private_error, json.dumps(result.as_dict()) + repr(result))
+
+
+class AsyncNativeSavePanelCallerOwnedWorkflowTests(unittest.IsolatedAsyncioTestCase):
+    async def test_async_composes_verified_basename_confirm_and_private_receipt(self) -> None:
+        state = {
+            "payload": "SYNTHETIC_ASYNC_CALLER_OWNED_PAYLOAD_SENTINEL",
+            "path": "/SYNTHETIC_ASYNC_CALLER_OWNED_PATH_SENTINEL/item.txt",
+        }
+        observer_calls = [0]
+
+        async def observer() -> bool:
+            observer_calls[0] += 1
+            return bool(state["payload"] and state["path"])
+
+        transport = FakeAsyncTransport(confirmed_save_caller_owned_responses())
+        result = await run_save_caller_owned_async(transport, observer)
+
+        self.assertEqual(result.status, "receiver_verified")
+        self.assertTrue(result.basename_set_value_attempted)
+        self.assertTrue(result.save_press_attempted)
+        self.assertEqual(result.save_confirm_press_count, 1)
+        self.assertTrue(result.panel_confirmed)
+        self.assertIs(result.receiver_verified, True)
+        self.assertEqual(observer_calls[0], 1)
+        self.assertEqual(
+            [call[1]["action"] for call in transport.calls if call[0] == ACTION_TOOL],
+            ["set_value", "press"],
+        )
+        rendered = json.dumps(result.as_dict()) + repr(result)
+        for private in (
+            EXPECTED_BASENAME, SAVE_FILENAME_FIELD_LABEL, SAVE_CONFIRM_BUTTON_LABEL,
+            OWNER_REF, SHEET_REF, SAVE_FILENAME_FIELD_REF, SAVE_CONFIRM_BUTTON_REF,
+            state["payload"], state["path"],
+        ):
+            self.assertNotIn(private, rendered)
+
+    async def test_async_failure_and_strict_authorization_never_confirm(self) -> None:
+        for authorization in (False, 1, None, "true"):
+            with self.subTest(authorization=authorization):
+                transport = FakeAsyncTransport([])
+                with self.assertRaises(NativeSavePanelCallerOwnedWorkflowInputError):
+                    await run_save_caller_owned_async(transport, lambda: True, confirm_save=authorization)
+                self.assertEqual(transport.calls, [])
+
+        observer_calls = [0]
+
+        async def observer() -> bool:
+            observer_calls[0] += 1
+            return True
+
+        transport = FakeAsyncTransport([
+            dialog_reply(panel_kind="save_panel"), save_panel_tree_reply(value="old.txt"),
+            dialog_reply(panel_kind="save_panel"), save_panel_tree_reply(value="old.txt"),
+            tool_error("OUTCOME_UNKNOWN", delivered="unknown"),
+            save_panel_tree_reply(value="old.txt"),
+        ])
+        result = await run_save_caller_owned_async(transport, observer)
+        self.assertEqual(result.status, "outcome_unknown")
+        self.assertTrue(result.basename_set_value_attempted)
+        self.assertFalse(result.save_press_attempted)
+        self.assertEqual(result.save_confirm_press_count, 0)
+        self.assertEqual(observer_calls[0], 0)
+        self.assertFalse(any(
+            call[0] == ACTION_TOOL and call[1]["action"] == "press"
+            for call in transport.calls
+        ))
+
+        handoff_transport = FakeAsyncTransport([
+            dialog_reply(panel_kind="save_panel"), save_panel_tree_reply(complete=False),
+        ])
+        handoff = await run_save_caller_owned_async(handoff_transport, observer)
+        self.assertEqual(handoff.status, "visual_handoff")
+        self.assertFalse(handoff.basename_set_value_attempted)
+        self.assertFalse(handoff.save_press_attempted)
+        self.assertEqual(handoff.save_confirm_press_count, 0)
+        self.assertEqual(handoff.fallback, VISUAL_FALLBACK)
+        self.assertEqual(handoff.fallback_guidance, DIALOG_SAVE_BASENAME_VISUAL_GUIDANCE)
+        self.assertEqual(observer_calls[0], 0)
+
+    async def test_async_cancellation_during_basename_and_save_press_fails_closed(self) -> None:
+        observer_calls = [0]
+
+        async def observer() -> bool:
+            observer_calls[0] += 1
+            return True
+
+        basename_transport = CancelableActionTransport([
+            dialog_reply(panel_kind="save_panel"), save_panel_tree_reply(value="old.txt"),
+            dialog_reply(panel_kind="save_panel"), save_panel_tree_reply(value="old.txt"),
+            save_panel_tree_reply(value=EXPECTED_BASENAME),
+        ])
+        task = asyncio.create_task(run_save_caller_owned_async(basename_transport, observer))
+        await asyncio.wait_for(basename_transport.action_started.wait(), timeout=1.0)
+        task.cancel()
+        basename_cancelled = await task
+        self.assertEqual(basename_cancelled.status, "cancelled")
+        self.assertTrue(basename_cancelled.basename_set_value_attempted)
+        self.assertFalse(basename_cancelled.save_press_attempted)
+        self.assertEqual(basename_cancelled.save_confirm_press_count, 0)
+        self.assertEqual(observer_calls[0], 0)
+
+        class CancelableSecondActionTransport(FakeAsyncTransport):
+            def __init__(self, responses: list[Any]):
+                super().__init__(responses)
+                self.save_press_started = asyncio.Event()
+                self.action_count = 0
+
+            async def __call__(self, name: str, arguments: Mapping[str, Any], *, timeout: float) -> Mapping[str, Any]:
+                self.calls.append((name, dict(arguments), timeout))
+                if name == ACTION_TOOL:
+                    self.action_count += 1
+                    if self.action_count == 2:
+                        self.save_press_started.set()
+                        await asyncio.Future()
+                if not self.responses:
+                    raise AssertionError("unexpected additional tools/call")
+                response = self.responses.pop(0)
+                if isinstance(response, BaseException):
+                    raise response
+                if not isinstance(response, Mapping):
+                    raise AssertionError("fake response must be a mapping")
+                return response
+
+        confirm_transport = CancelableSecondActionTransport([
+            *confirmed_save_caller_owned_responses()[:10],
+            dialog_reply(panel_kind="save_panel"),
+        ])
+        task = asyncio.create_task(run_save_caller_owned_async(confirm_transport, observer))
+        await asyncio.wait_for(confirm_transport.save_press_started.wait(), timeout=1.0)
+        task.cancel()
+        confirm_cancelled = await task
+        self.assertEqual(confirm_cancelled.status, "cancelled")
+        self.assertTrue(confirm_cancelled.basename_set_value_attempted)
+        self.assertTrue(confirm_cancelled.save_press_attempted)
+        self.assertEqual(confirm_cancelled.save_confirm_press_count, 1)
+        self.assertFalse(confirm_cancelled.panel_confirmed)
+        self.assertIsNone(confirm_cancelled.receiver_verified)
+        self.assertEqual(observer_calls[0], 0)
 
 
 if __name__ == "__main__":
