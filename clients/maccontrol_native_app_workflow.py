@@ -108,6 +108,10 @@ class NativeSavePanelReceiverReceiptWorkflowInputError(ValueError):
     """An invalid Save-panel receiver receipt request with fixed safe messages."""
 
 
+class NativeSavePanelCallerOwnedWorkflowInputError(ValueError):
+    """An invalid caller-owned Save workflow request with fixed safe messages."""
+
+
 @dataclass(frozen=True)
 class NativeSearchFieldResult:
     """Privacy-preserving summary of one bounded native AX field workflow."""
@@ -275,6 +279,43 @@ class NativeSavePanelReceiverReceiptResult:
             "panel_confirmed": self.panel_confirmed,
             "receiver_verified": self.receiver_verified,
             "action_attempted": self.action_attempted,
+        }
+        if self.fallback is not None:
+            result["fallback"] = self.fallback
+            result["fallback_guidance"] = self.fallback_guidance
+        return result
+
+
+@dataclass(frozen=True)
+class NativeSavePanelCallerOwnedWorkflowResult:
+    """Privacy-bounded summary of a caller-owned Save workflow.
+
+    The result separates filename-field ``set_value`` from the later Save press.
+    It reports receiver receipt only when a caller-owned observer returns an
+    exact bool after verified Save-panel closure. It never claims file creation.
+    """
+
+    status: str
+    basename_status: str
+    panel_status: str
+    basename_set_value_attempted: bool = False
+    save_press_attempted: bool = False
+    save_confirm_press_count: int = 0
+    panel_confirmed: bool = False
+    receiver_verified: bool | None = None
+    fallback: str | None = None
+    fallback_guidance: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "status": self.status,
+            "basename_status": self.basename_status,
+            "panel_status": self.panel_status,
+            "basename_set_value_attempted": self.basename_set_value_attempted,
+            "save_press_attempted": self.save_press_attempted,
+            "save_confirm_press_count": self.save_confirm_press_count,
+            "panel_confirmed": self.panel_confirmed,
+            "receiver_verified": self.receiver_verified,
         }
         if self.fallback is not None:
             result["fallback"] = self.fallback
@@ -3455,6 +3496,255 @@ async def run_native_save_panel_confirm_workflow_async(
     )
 
 
+_SAVE_PANEL_CALLER_OWNED_STATUSES = frozenset({
+    "cancelled", "needs_review", "outcome_unknown", "receiver_not_confirmed",
+    "receiver_verified", "verified", "visual_handoff",
+})
+_SAVE_PANEL_CALLER_OWNED_PANEL_STATUSES = frozenset({
+    "cancelled", "needs_review", "not_started", "outcome_unknown", "verified",
+    "visual_handoff",
+})
+
+
+def _save_panel_caller_owned_request(
+    transport: Any,
+    *,
+    confirm_save: Any,
+    app: Any,
+    owner_window_ref: Any,
+    expected_filename_field_label: Any,
+    expected_basename: Any,
+    save_button_label: Any,
+    request_timeout_seconds: Any,
+    cancelled: Any,
+    receiver_observer: Any,
+) -> _SavePanelConfirmRequest:
+    if confirm_save is not True:
+        raise NativeSavePanelCallerOwnedWorkflowInputError(
+            "confirm_save must be exactly True",
+        )
+    try:
+        return _save_panel_receiver_receipt_request(
+            transport,
+            confirm_save=confirm_save,
+            app=app,
+            owner_window_ref=owner_window_ref,
+            expected_filename_field_label=expected_filename_field_label,
+            expected_basename=expected_basename,
+            save_button_label=save_button_label,
+            request_timeout_seconds=request_timeout_seconds,
+            cancelled=cancelled,
+            receiver_observer=receiver_observer,
+        )
+    except NativeSavePanelReceiverReceiptWorkflowInputError:
+        raise NativeSavePanelCallerOwnedWorkflowInputError(
+            "invalid caller-owned Save workflow request",
+        ) from None
+
+
+def _safe_save_panel_caller_owned_status(value: Any, *, fallback: str) -> str:
+    if type(value) is str and value in _SAVE_PANEL_CALLER_OWNED_STATUSES:
+        return value
+    return fallback
+
+
+def _save_panel_caller_owned_result_without_receipt(
+    basename_result: NativeSavePanelBasenameResult,
+    *,
+    cancelled_before_confirmation: bool = False,
+) -> NativeSavePanelCallerOwnedWorkflowResult:
+    basename_status = _safe_save_panel_caller_owned_status(
+        basename_result.status, fallback="outcome_unknown",
+    )
+    if basename_status == "verified" and basename_result.verified is not True:
+        basename_status = "outcome_unknown"
+    status = "cancelled" if cancelled_before_confirmation else basename_status
+    if cancelled_before_confirmation:
+        panel_status = "cancelled"
+    elif status in _SAVE_PANEL_CALLER_OWNED_PANEL_STATUSES:
+        panel_status = status
+    else:
+        panel_status = "outcome_unknown"
+
+    fallback: str | None = None
+    fallback_guidance: str | None = None
+    if (not cancelled_before_confirmation and
+            basename_result.fallback == VISUAL_FALLBACK and
+            basename_result.fallback_guidance == DIALOG_SAVE_BASENAME_VISUAL_GUIDANCE):
+        fallback = VISUAL_FALLBACK
+        fallback_guidance = DIALOG_SAVE_BASENAME_VISUAL_GUIDANCE
+
+    return NativeSavePanelCallerOwnedWorkflowResult(
+        status=status,
+        basename_status=basename_status,
+        panel_status=panel_status,
+        basename_set_value_attempted=basename_result.action_attempted is True,
+        fallback=fallback,
+        fallback_guidance=fallback_guidance,
+    )
+
+
+def _save_panel_caller_owned_result_from_receipt(
+    basename_result: NativeSavePanelBasenameResult,
+    receipt_result: NativeSavePanelReceiverReceiptResult,
+) -> NativeSavePanelCallerOwnedWorkflowResult:
+    status = _safe_save_panel_caller_owned_status(
+        receipt_result.status, fallback="outcome_unknown",
+    )
+    panel_status = (
+        receipt_result.panel_status
+        if type(receipt_result.panel_status) is str and
+        receipt_result.panel_status in _SAVE_PANEL_CALLER_OWNED_PANEL_STATUSES
+        else "outcome_unknown"
+    )
+    receiver_verified = receipt_result.receiver_verified
+    if type(receiver_verified) is not bool:
+        receiver_verified = None
+
+    fallback: str | None = None
+    fallback_guidance: str | None = None
+    if (receipt_result.fallback == VISUAL_FALLBACK and
+            receipt_result.fallback_guidance == DIALOG_SAVE_CONFIRM_VISUAL_GUIDANCE):
+        fallback = VISUAL_FALLBACK
+        fallback_guidance = DIALOG_SAVE_CONFIRM_VISUAL_GUIDANCE
+
+    save_press_attempted = receipt_result.action_attempted is True
+    return NativeSavePanelCallerOwnedWorkflowResult(
+        status=status,
+        basename_status="verified",
+        panel_status=panel_status,
+        basename_set_value_attempted=basename_result.action_attempted is True,
+        save_press_attempted=save_press_attempted,
+        save_confirm_press_count=1 if save_press_attempted else 0,
+        panel_confirmed=receipt_result.panel_confirmed is True,
+        receiver_verified=receiver_verified,
+        fallback=fallback,
+        fallback_guidance=fallback_guidance,
+    )
+
+
+def run_native_save_panel_caller_owned_workflow(
+    transport: ToolsCallTransport,
+    *,
+    confirm_save: bool,
+    app: str,
+    owner_window_ref: str,
+    expected_filename_field_label: str,
+    expected_basename: str,
+    save_button_label: str,
+    receiver_observer: Callable[[], bool],
+    request_timeout_seconds: float = 10.0,
+    cancelled: Callable[[], bool] | None = None,
+) -> NativeSavePanelCallerOwnedWorkflowResult:
+    """Set a basename, confirm Save, then check caller-owned receipt state.
+
+    All inputs are validated before the first transport call. Save confirmation
+    runs only when basename setting has both ``status == "verified"`` and
+    ``verified is True``. The observer is read-only and runs only once after
+    owner-bound Save-panel closure; this workflow never claims file creation.
+    """
+
+    request = _save_panel_caller_owned_request(
+        transport,
+        confirm_save=confirm_save,
+        app=app,
+        owner_window_ref=owner_window_ref,
+        expected_filename_field_label=expected_filename_field_label,
+        expected_basename=expected_basename,
+        save_button_label=save_button_label,
+        request_timeout_seconds=request_timeout_seconds,
+        cancelled=cancelled,
+        receiver_observer=receiver_observer,
+    )
+    basename_result = run_native_save_panel_basename_workflow(
+        transport,
+        app=app,
+        owner_window_ref=owner_window_ref,
+        expected_filename_field_label=expected_filename_field_label,
+        expected_basename=expected_basename,
+        request_timeout_seconds=request_timeout_seconds,
+        cancelled=cancelled,
+    )
+    if not (basename_result.status == "verified" and basename_result.verified is True):
+        return _save_panel_caller_owned_result_without_receipt(basename_result)
+    if _dialog_cancelled(request):
+        return _save_panel_caller_owned_result_without_receipt(
+            basename_result, cancelled_before_confirmation=True,
+        )
+
+    receipt_result = run_native_save_panel_receiver_receipt_workflow(
+        transport,
+        confirm_save=confirm_save,
+        app=app,
+        owner_window_ref=owner_window_ref,
+        expected_filename_field_label=expected_filename_field_label,
+        expected_basename=expected_basename,
+        save_button_label=save_button_label,
+        receiver_observer=receiver_observer,
+        request_timeout_seconds=request_timeout_seconds,
+        cancelled=cancelled,
+    )
+    return _save_panel_caller_owned_result_from_receipt(basename_result, receipt_result)
+
+
+async def run_native_save_panel_caller_owned_workflow_async(
+    transport: AsyncToolsCallTransport,
+    *,
+    confirm_save: bool,
+    app: str,
+    owner_window_ref: str,
+    expected_filename_field_label: str,
+    expected_basename: str,
+    save_button_label: str,
+    receiver_observer: Callable[[], bool | Awaitable[bool]],
+    request_timeout_seconds: float = 10.0,
+    cancelled: Callable[[], bool] | None = None,
+) -> NativeSavePanelCallerOwnedWorkflowResult:
+    """Async counterpart of the caller-owned, fail-closed Save workflow."""
+
+    request = _save_panel_caller_owned_request(
+        transport,
+        confirm_save=confirm_save,
+        app=app,
+        owner_window_ref=owner_window_ref,
+        expected_filename_field_label=expected_filename_field_label,
+        expected_basename=expected_basename,
+        save_button_label=save_button_label,
+        request_timeout_seconds=request_timeout_seconds,
+        cancelled=cancelled,
+        receiver_observer=receiver_observer,
+    )
+    basename_result = await run_native_save_panel_basename_workflow_async(
+        transport,
+        app=app,
+        owner_window_ref=owner_window_ref,
+        expected_filename_field_label=expected_filename_field_label,
+        expected_basename=expected_basename,
+        request_timeout_seconds=request_timeout_seconds,
+        cancelled=cancelled,
+    )
+    if not (basename_result.status == "verified" and basename_result.verified is True):
+        return _save_panel_caller_owned_result_without_receipt(basename_result)
+    if _dialog_cancelled(request) or _async_task_cancellation_pending():
+        return _save_panel_caller_owned_result_without_receipt(
+            basename_result, cancelled_before_confirmation=True,
+        )
+
+    receipt_result = await run_native_save_panel_receiver_receipt_workflow_async(
+        transport,
+        confirm_save=confirm_save,
+        app=app,
+        owner_window_ref=owner_window_ref,
+        expected_filename_field_label=expected_filename_field_label,
+        expected_basename=expected_basename,
+        save_button_label=save_button_label,
+        receiver_observer=receiver_observer,
+        request_timeout_seconds=request_timeout_seconds,
+        cancelled=cancelled,
+    )
+    return _save_panel_caller_owned_result_from_receipt(basename_result, receipt_result)
+
+
 __all__ = [
     "ACTION_TOOL", "DIALOG_CANCEL_VISUAL_GUIDANCE", "DIALOG_CONFIRM_VISUAL_GUIDANCE",
     "DIALOG_SAVE_BASENAME_VISUAL_GUIDANCE", "DIALOG_SAVE_CONFIRM_VISUAL_GUIDANCE", "DIALOG_INSPECT_TOOL",
@@ -3465,12 +3755,14 @@ __all__ = [
     "NativeOpenPanelReceiverReceiptResult", "NativeOpenPanelReceiverReceiptWorkflowInputError",
     "NativeSavePanelBasenameResult", "NativeSavePanelBasenameWorkflowInputError",
     "NativeSavePanelConfirmResult", "NativeSavePanelConfirmWorkflowInputError",
+    "NativeSavePanelCallerOwnedWorkflowInputError", "NativeSavePanelCallerOwnedWorkflowResult",
     "NativeSavePanelReceiverReceiptResult", "NativeSavePanelReceiverReceiptWorkflowInputError",
     "NativeSearchWorkflowInputError",
     "ToolsCallTransport", "run_native_dialog_cancel_workflow", "run_native_dialog_cancel_workflow_async",
     "run_native_open_panel_confirm_workflow", "run_native_open_panel_confirm_workflow_async",
     "run_native_open_panel_receiver_receipt_workflow", "run_native_open_panel_receiver_receipt_workflow_async",
     "run_native_save_panel_basename_workflow", "run_native_save_panel_basename_workflow_async",
+    "run_native_save_panel_caller_owned_workflow", "run_native_save_panel_caller_owned_workflow_async",
     "run_native_save_panel_confirm_workflow", "run_native_save_panel_confirm_workflow_async",
     "run_native_save_panel_receiver_receipt_workflow", "run_native_save_panel_receiver_receipt_workflow_async",
     "run_native_search_field_workflow", "run_native_search_field_workflow_async",
