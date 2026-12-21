@@ -351,6 +351,8 @@
 - **2026-12-21 repo-built MENU-01 runner preflight mismatch：**依明確 read-only／idle opt-in 執行 `MACCONTROL_RUN_MENU_PATH_AX_INTEGRATION=1 MACCONTROL_MENU_PATH_AX_USER_IDLE=1 python3 -B tests/test_menu_path_ax_integration.py .build/menu-path-ax-integration`；runner 回報 `SKIP: the desktop state is not safe for the local fixture; no child was started or settings changed.`，exit 0。緊接著的外層 MacControl `mac_status` 在測前、測後都顯示桌面解鎖、Curtain off、display／Accessibility／Screen Recording 可用；這不能覆寫 runner 所用 server session 的 preflight。沒有建立或啟動 fixture child、讀 AX menu、呼叫 `mac_menu_resolve`、送出 menu action 或變更設定；唯一 package 暫存目錄已清理。這是 child server preflight 與外層 host 狀態不一致的 environment known issue，不代表 resolver pass/fail；MENU-01 production AX/MCP acceptance 仍為 **NOT RUN**。
 - **2026-12-21 sandboxed read-only MENU-01 retry：**外層 MacControl `mac_status` 回報桌面解鎖、Curtain off、display／Accessibility／Screen Recording 可用，Chrome 在前景；以同一 repo fixture binary 和 `MACCONTROL_RUN_MENU_PATH_AX_INTEGRATION=1 MACCONTROL_MENU_PATH_AX_USER_IDLE=1` 執行 runner。runner 再次回報桌面前置狀態不安全並 exit 0；沒有啟動 fixture child、讀 AX、呼叫 `mac_menu_resolve`、送出 menu action 或變更設定。外層狀態與 runner 自己的 preflight 仍不一致，記為 environment known issue；production AX/MCP acceptance 維持 **NOT RUN**。
 
+- **2026-12-21 fresh-build MENU-01／02 合成 GUI 重試：**使用隔離 snapshot 內剛 build 的 fixture/server，並設明確 read-only、mutation 與 idle opt-in。背景 fixture child 啟動後能讀到 `AXMenuBar`，但閉合 `File` submenu 未出現在 AX tree，因此 production resolver fail closed、MCP path assertion safe-skip，duplicate submenu ambiguity 也未能驗證。前景 read-only fixture 未通過 bounded exact-frontmost PID 確認；macOS 同時回報 `sandbox_extension_issue_file_to_process ... Operation not permitted`，runner exit 1，沒有送出 AXPress、submenu／leaf action 或 receiver mutation。測後 `mac_status` 仍為 LINE 前景、解鎖、Curtain off；`mac_list_apps` 查無 MenuPath fixture。這是 fixture activation／closed-submenu exposure known issue，不代表 production resolver pass/fail；未操作 LINE／WeChat 對話或改權限。
+
 ### MENU-02：合成 submenu 展開與 leaf receiver 計數
 
 - **狀態：LOCAL SYNTHETIC COVERAGE ADDED（0.108.23/build 156；離線 AppKit fixture 加入 deterministic path/action cases，opt-in AX/MCP fixture 加入 receiver-backed submenu／leaf cases）；2026-12-18 host-permitted mutation opt-in 未能確認 fixture 前景、未進入 AXPress；real-device 與 production AX/MCP acceptance：NOT RUN，KNOWN ISSUE。**menu runner 13/13、離線 `MenuPathTests` 與 `MenuPathAppKitIntegration` 通過；完整本機 `scripts/ci.sh` 的 host-permitted 重試 exit 0，GUI opt-in 預設跳過，詳見 MENU-01 的 local CI 重跑紀錄。
@@ -361,6 +363,8 @@
 - **通過／失敗判準：**離線 AppKit path/action fixture 通過不代表 production AX/MCP 已驗收。未來 opt-in AX/MCP 需按上述 attempts、acknowledgements、單次 receiver receipt、unknown outcome 與 cleanup 全數核對；AXPress acknowledgement 不能單獨作為 receiver effect verified。任何已開始的 press 若結果未知，不得重送。這次 opt-in 僅到啟動前阻擋，real-device acceptance 尚未執行。
 - **停止／安全條件：**只有合成 fixture 可成為前景或接收 action；不得啟動第三方 App、操作使用者對話／文件、呼叫真實 Open／Save 或使用 Safari。若桌面安全條件或 Accessibility 不足，只保留安全 SKIP；不得提示、改設定、TCC 或權限。
 - **證據欄位：**focused test／CI 結果、path components／roles、submenu attempt/ack 清單、leaf attempt/ack、合成 receipt count、unknown outcome、preflight／skip reason、foreground restore 與 process/server cleanup。不要保存 PID、refs、畫面或真實 app 資料。
+
+- **2026-12-21 fresh-build receiver acceptance：NOT RUN。**同日 MENU-01 runner 因 fixture 無法成為可確認的前景而在任何 menu action 前退出；receiver-backed submenu／leaf mutation case 沒有送出，不將離線 AppKit integration 計為 production AX/MCP acceptance。
 
 ### DOCK-01：合成一般 App 的 Dock item 唯讀發現
 
@@ -398,6 +402,8 @@
 - **通過／失敗判準：**Open 成功子案例只收到一次且內容摘要相符；Open cancel 的 receiver count 為零。Save 新檔子案例只建立預期合成輸出；Save cancel 零寫入；同名碰撞時 sentinel 保持逐 byte 相同且不發出 overwrite confirm。owner、面板種類、選取或 filename 證據任一不足時 mutation count 必須為零。否則 `FAIL`；所需登入桌面／TCC 前置條件不成立時 `SKIP`，不得以手動操作替代。
 - **停止／安全條件：**只可碰觸本次新建的唯一測試根目錄和合成 receiver。遇到任何使用者文件、非測試 App、OS／TCC 權限提示、非預期路徑、跨程序歧義、既有 sentinel 內容變更或清理失敗時立即停止；不允許批准權限提示、猜測 owner、覆寫檔案或在未知結果後重送。只清理已確認由本次 case 建立且位於唯一測試根目錄中的項目。
 - **證據欄位：**implementation status、case enum（open/cancel/save-new/save-cancel/save-collision/negative）、owner/type/target match 布林值、dispatch／receiver count、固定 outcome enum、合成內容摘要比對結果、sentinel unchanged、cleanup verified；不記絕對路徑、檔名、原始 AX 屬性、panel 子樹或截圖。
+
+- **2026-12-21 fresh-build native-panel GUI 重試：**在隔離 snapshot 執行 opt-in runner，`DialogInspectIntegration` 啟動後，`mac_find` 未回傳唯一且完整的合成 `AXWindow`；runner 隨即停止，未嘗試 activation／fallback，沒有呼叫 `mac_dialog_inspect` 或呈現 Open／Save panel。測後 `mac_status` 為 LINE 前景、解鎖、Curtain off，`mac_list_apps` 查無 DialogInspect fixture；沒有操作使用者檔案或對話，也沒有改權限。owner-window discovery 是當前 fixture known issue，不構成原生 panel acceptance pass/fail。
 
 ### DIALOG-02：合成 owner window 的唯讀 AXSheet 偵測
 
