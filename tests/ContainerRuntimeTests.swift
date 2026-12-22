@@ -107,6 +107,16 @@ private enum ContainerRuntimeTests {
         let leftovers = ContainerOwner.leftovers(names, me: me, startOf: { starts[$0] })
         check("leftovers are mine, a reused process ID's, and an ended server's",
               leftovers == ["mac-exec-o500.1000-a", "mac-exec-o700.2999-c", "mac-exec-o800.1-d"], "\(leftovers)")
+        check("docker: names are read from its list",
+              docker.containerNames(inList: "mac-exec-o1.1-a\nmac-exec-o2.2-b\n") == ["mac-exec-o1.1-a", "mac-exec-o2.2-b"])
+        let list = #"""
+        [{"id":"buildkit","configuration":{"id":"buildkit","labels":{"com.apple.container.plugin":"builder"}},"status":{"state":"running"}},
+         {"id":"mac-exec-o1.1-a","configuration":{"id":"mac-exec-o1.1-a","labels":{"mac-exec":"1"}},"status":{"state":"stopped"}},
+         {"id":"mac-exec-o1.1-b","configuration":{"id":"mac-exec-o1.1-b","labels":{}},"status":{"state":"running"}}]
+        """#
+        check("apple: only containers with the sandbox label are listed", apple.containerNames(inList: list) == ["mac-exec-o1.1-a"])
+        check("apple: an empty list has no names", apple.containerNames(inList: "[]") == [])
+        check("apple: a list that cannot be read is not an empty one", apple.containerNames(inList: String(list.prefix(60))) == nil)
         check("the current process has a start time", ContainerOwner.processStart(getpid()) != nil)
 
         if failures > 0 {

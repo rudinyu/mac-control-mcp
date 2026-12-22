@@ -2,7 +2,7 @@
 
 首要目標：使用者繼續使用自己的 Mac 時，代理仍能看清另一個 App 的視窗、操作指定欄位，並讀回結果。
 
-**狀態基準：原始碼 0.128.19（build 251），2026-12-22。**第 1～19 項多數已有程式與本機合成測試；主要缺口是實機驗收。本文件只記目標、目前狀態、阻礙和下一步；逐次紀錄在[開發紀錄](COMPUTER_USE_FEATURE_HISTORY.zh-TW.md)，實機步驟與結果在[驗收案例](REAL_DEVICE_ACCEPTANCE_CASES.zh-TW.md)。新的逐次紀錄請加到開發紀錄，不要加回這裡。
+**狀態基準：原始碼 0.128.20（build 252），2026-12-22。**第 1～19 項多數已有程式與本機合成測試；主要缺口是實機驗收。本文件只記目標、目前狀態、阻礙和下一步；逐次紀錄在[開發紀錄](COMPUTER_USE_FEATURE_HISTORY.zh-TW.md)，實機步驟與結果在[驗收案例](REAL_DEVICE_ACCEPTANCE_CASES.zh-TW.md)。新的逐次紀錄請加到開發紀錄，不要加回這裡。
 
 ## 從哪裡開始
 
@@ -18,7 +18,7 @@
 
 | 項目 | 目前狀態 | 阻礙或缺口 | 下一步 |
 | --- | --- | --- | --- |
-| MENU-01 完整選單路徑 | 解析與結果對應的合成測試完成 | 背景 fixture 的閉合 submenu 不在 AX tree（`noMatch`）；原因未確認 | 沙盒外重跑唯讀案例，再判斷是 fixture 還是 resolver |
+| MENU-01 完整選單路徑 | 解析與結果對應的合成測試完成 | 背景 fixture 的閉合 submenu 不在 AX tree（`noMatch`）；MacControl.app 自己的閉合選單以另一個 AX 工具可讀出項目，較可能是 fixture 的問題，未定論 | 沙盒外重跑唯讀案例，再判斷是 fixture 還是 resolver |
 | MENU-02 展開 submenu 與執行 leaf | 離線 AppKit 測試完成 | fixture 無法成為前景，尚未送出 AXPress | 沙盒外以 mutation opt-in 重跑 |
 | OBS-01 影像／AX 配對競態 | 離線合約完成 | 先前在沙盒內執行而停止 | 沙盒外重跑 |
 | OBS-02 結果未知後只觀察 | runner 合約完成 | 同上 | 沙盒外重跑 |
@@ -34,10 +34,10 @@
 | PROMPT-01 選單列操作指示 | 浮層已移除；0.128.18 補上短操作的顯示時間，本機 CI 通過 | 選單列畫面未驗收 | 依驗收案例確認 |
 | AUTH-01 逐 App 授權 | `mac_window` 授權與鎖內撤權測試完成 | 跨工具組合與實機未測 | 跑雙 fixture 案例 |
 | INPUT-BG-01 合成背景輸入 | 主要路徑於 2026-12-22 重驗 | stale AXWindow ref fallback 未確認 | 重跑 checkbox 案例 |
-| CHAT-LINE-01 LINE 搜尋欄 | 短標記寫入、讀回、清空成功 | 搜尋欄無法唯一辨識，取不到 App 版本 | 找出唯一條件，或記為受限 |
+| CHAT-LINE-01 LINE 搜尋欄 | 短標記寫入、讀回、清空成功 | 搜尋欄無法唯一辨識；版本已可讀到，但安裝版是 26.7.0，配方只接受 26.6.0，因此一定停止 | 找出唯一條件，或記為受限 |
 | CHAT-WECHAT-01 WeChat 搜尋欄 | AX 寫入、讀回、清空成功 | 完整 harness 未跑 | 依案例執行 |
 | CHAT-VIS-01／02 聊天 App 畫面 | 失敗時會停止，不猜測 | 背景截圖回 `ACTION_UNSUPPORTED`；沒有焦點證據 | 重測擷取，或記為受限 |
-| 第 15 項 LINE／WeChat 搜尋配方 | 合成測試完成 | 配方只接受已記錄的 App 版本 | 隨 CHAT-LINE-01／WECHAT-01 驗收 |
+| 第 15 項 LINE／WeChat 搜尋配方 | 合成測試完成 | 配方只接受已記錄的 App 版本；LINE 26.7.0 需重新觀察後更新，WeChat 4.2.1 相符 | 隨 CHAT-LINE-01／WECHAT-01 驗收 |
 | DIALOG-01 開啟／儲存面板 | 分類、選取、確認、接收端組合的合成測試完成 | 真實面板未驗收 | 用合成檔案跑 GUI 案例 |
 | DIALOG-02／03 AXSheet／AXDialog | 分類器完成 | 真實 AppKit 視窗未驗收 | 隨 DIALOG-01 執行 |
 | BROWSER-01～03 網站、導覽、下載 | fake API 合約完成 | Chrome／Firefox 端到端未跑 | 用隔離 profile 和本機網站執行 |
@@ -52,6 +52,22 @@
 | AX-TEXT-01 文字選取 | UTF-16 合約完成 | 接收端讀回未跑 | 沙盒外執行 |
 | ADAPTER-01 OpenAI／Claude 對應 | 接到 production MCP 的合成測試完成 | GUI 接收端先前在沙盒內停止 | 沙盒外重跑 |
 | ADAPTER-02 官方 SDK | 本機 14/14 通過（2026-12-18） | 未連真實 provider | 後續版本；需使用者提供帳號 |
+
+### 內文列出但尚未實作
+
+2026-12-22 以原始碼搜尋核對。以下能力寫在各項說明或驗收條件裡，但沒有對應的程式，先前也沒有列在上表。
+
+| 項目 | 缺少的能力 | 說明 |
+| --- | --- | --- |
+| 第 5 項 使用者優先的背景操作 | 使用者操作無關 App 時，代理繼續在背景工作 | **與首要目標衝突。**目前任何鍵鼠活動或前景 App 改變都會暫停所有代理，且須重啟客戶端、手動交還才能繼續；應先決定要改成只在碰到目標 App 時讓出 |
+| 第 5 項 | 可自訂的全域停止快捷鍵 | 目前只有簾幕與截圖快捷鍵；停止要從選單列操作 |
+| 第 5 項 | 前景操作完成後返回原 App 的選項 | 沒有對應參數 |
+| 第 3 項 遮蔽視窗 | 回報視窗所屬的 Space | 沒有對應欄位 |
+| 第 7 項 多工作階段 | 選用的目標視窗提示 | 只有選單列橘點，不顯示操作者與位置 |
+| 第 8 項 截圖選點 | 圖示等非文字候選區域 | 候選只來自 OCR 文字 |
+| 第 10 項 能力診斷 | 逐 App 驗證紀錄與匯出報告 | `app_verifications` 固定回報未知 |
+| 第 13 項 網頁正文 | 選用的獨立 Chromium 設定檔 | 只有 WIN-01 測試使用 |
+| 第 15 項 多步流程 | 獨立 CLI | `clients/` 只有函式庫，沒有命令列入口 |
 
 ## 交付順序
 
@@ -187,7 +203,7 @@
 
 **驗收**分別使用缺少螢幕錄製權限、擴充功能未連線、執行中 Helper 與安裝版本不同，以及指定視窗僅有縮圖的配置。報告應能區分四種原因，唯讀檢查不會跳出權限提示。匯出檔只使用預定欄位，測試用的帳號名稱、聊天標頭、完整路徑和截圖都不會寫入。
 
-目前 MCP 診斷回報執行中伺服器版本、TCC preflight、擷取元件載入狀態，以及虛擬顯示器 runtime class presence 和只讀 method signature compatibility aggregate。所需 class 缺少時 signature 狀態為 `not_checked`；class 全部存在時，比對既有 guarded selectors 的方法數量、return encoding 與 argument encodings，輸出只會是 `all_match` 或 `mismatch`。診斷不呼叫 selector，也不建立 private instance。即使 `all_match`，它仍只證明 runtime metadata 與 casts 相符，不證明 create/move/restore 成功；`implementation_status` 保持 `path_present_unverified`，實際 create/move/restore 仍為 `not_tested`。本機合成 fixture 測試的是注入的 metadata，沒有探測真實 runtime。為避免讀取 Helper 的 App Data 觸發權限提示，安裝版 Helper 版本也保留未知。Chrome／Firefox 另提供主 bridge owner 程序的記憶體 peer 登記快照；已登記不代表仍在線，沒有登記也不代表瀏覽器無法連線。次要代理程序、鎖忙碌與設定失敗都維持未知；Safari 因輪詢狀態沒有安全的非阻塞快照，也維持未知。診斷不測試實際擷取、不主動連線瀏覽器擴充功能，也沒有客戶端核准或逐 App 驗證的持久紀錄，尚未完成本項完整驗收。
+目前 MCP 診斷回報執行中伺服器版本、TCC preflight、擷取元件載入狀態，以及虛擬顯示器 runtime class presence 和只讀 method signature compatibility aggregate。所需 class 缺少時 signature 狀態為 `not_checked`；class 全部存在時，比對既有 guarded selectors 的方法數量、return encoding 與 argument encodings，輸出只會是 `all_match` 或 `mismatch`。診斷不呼叫 selector，也不建立 private instance。即使 `all_match`，它仍只證明 runtime metadata 與 casts 相符，不證明 create/move/restore 成功；`implementation_status` 保持 `path_present_unverified`，實際 create/move/restore 仍為 `not_tested`。本機合成 fixture 測試的是注入的 metadata，沒有探測真實 runtime。安裝版 Helper 版本只在回應程序本身就是該 Helper 時回報，其他情況保留未知。Chrome／Firefox 另提供主 bridge owner 程序的記憶體 peer 登記快照；已登記不代表仍在線，沒有登記也不代表瀏覽器無法連線。次要代理程序、鎖忙碌與設定失敗都維持未知；Safari 因輪詢狀態沒有安全的非阻塞快照，也維持未知。診斷不測試實際擷取、不主動連線瀏覽器擴充功能，也沒有客戶端核准或逐 App 驗證的持久紀錄，尚未完成本項完整驗收。
 
 ### 11．在原生 App 依文字選取範圍或放置游標
 

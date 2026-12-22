@@ -88,12 +88,28 @@ struct ContainerRuntime {
 
     func killArguments(_ name: String) -> [String] { ["kill", name] }
 
-    // Lists the names of every sandbox container, running or not. Apple's container has no label filter
-    // with a plain name output, so leftovers are only found with Docker.
-    func listArguments() -> [String]? {
+    // Lists the sandbox containers, running or not. Apple's container has no label filter, so it lists every
+    // container with its labels and containerNames picks out the sandbox's own.
+    func listArguments() -> [String] {
         switch kind {
         case .docker: return ["ps", "--all", "--filter", "label=mac-exec=1", "--format", "{{.Names}}"]
-        case .apple: return nil
+        case .apple: return ["list", "--all", "--format", "json"]
+        }
+    }
+
+    // The sandbox container names in the output of listArguments, or nil when it cannot be read.
+    func containerNames(inList output: String) -> [String]? {
+        switch kind {
+        case .docker:
+            return output.split(whereSeparator: \.isNewline).map(String.init)
+        case .apple:
+            guard let listed = try? JSONSerialization.jsonObject(with: Data(output.utf8)) as? [[String: Any]] else { return nil }
+            return listed.compactMap { container in
+                guard let configuration = container["configuration"] as? [String: Any],
+                      let labels = configuration["labels"] as? [String: Any],
+                      labels["mac-exec"] as? String == "1" else { return nil }
+                return configuration["id"] as? String
+            }
         }
     }
 
