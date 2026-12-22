@@ -420,5 +420,11 @@
   "Allow this agent to use “%@” (%@) with MacControl?": "要允許這個代理透過 MacControl 使用「%1$@」（%2$@）嗎？",
   "Allow this agent to use the whole screen with MacControl?": "要允許這個代理透過 MacControl 使用整個螢幕嗎？",
   "Offer “Always Allow”": "提供「永遠允許」選項",
-  "When this is off, every permission ends with the agent’s connection. Turning it off removes the apps you always allowed.": "關閉時，所有許可都在代理的連線結束時失效。關閉這個選項會移除你永遠允許的 App。"
+  "When this is off, every permission ends with the agent’s connection. Turning it off removes the apps you always allowed.": "關閉時，所有許可都在代理的連線結束時失效。關閉這個選項會移除你永遠允許的 App。",
+  "Return control to MacControl?": "要把控制權交還 MacControl 嗎？",
+  "Every connected agent will be able to use the apps you allowed on this Mac again. Do this only if nobody is using the Mac.": "所有已連線的代理都能再次使用你在這台 Mac 上允許的 App。請只在沒有人使用這台 Mac 時交還。",
+  "Stay Paused": "維持暫停",
+  "Return Control": "交還控制權",
+  "Let me return control from a conversation": "讓我在對話裡交還控制權",
+  "An agent can then ask you, in its conversation, to end a pause. Control returns only if you choose it there, and never while someone uses this Mac or the Screen Curtain is on. Anyone who can use that conversation can choose it.": "代理可以在對話裡問你是否結束暫停。只有你在對話裡選擇交還才會生效；有人正在使用這台 Mac 或螢幕簾幕開啟時不會交還。能使用那個對話的人都能選擇交還。"
 }

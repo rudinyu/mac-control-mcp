@@ -18,7 +18,7 @@ enum AppApprovalRoute: Equatable {
         let namesApp = arguments["app"] != nil
         let namesTarget = namesApp || arguments["screenshot_id"] != nil || referenceKeys.contains { arguments[$0] != nil }
         switch tool {
-        case "mac_status", "mac_diagnostics", "mac_list_apps", "mac_curtain_status", "mac_curtain_enable",
+        case "mac_status", "mac_diagnostics", "mac_list_apps", "mac_curtain_status", "mac_curtain_enable", "mac_request_control_return",
              "mac_request_screen_recording", "mac_record_status", "mac_record_stop":
             return .none
         case "mac_launch_app":

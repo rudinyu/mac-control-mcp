@@ -46,9 +46,14 @@ struct AppApprovals: Codable, Equatable {
     private(set) var sessions: [Session] = []
     /// Missing in files written before the option existed.
     private var offersAlways: Bool?
+    private var offersControlReturn: Bool?
 
     /// Whether the person turned on answers that outlast an agent connection. Without it no such answer counts.
     var allowsAlways: Bool { offersAlways ?? false }
+
+    /// Whether the person may end a pause from their agent's conversation.
+    var allowsControlReturn: Bool { offersControlReturn ?? false }
+    mutating func setAllowsControlReturn(_ value: Bool) { offersControlReturn = value }
 
     /// Old lasting answers do not come back when the option is turned on again.
     mutating func setAllowsAlways(_ value: Bool) {
@@ -119,7 +124,6 @@ struct AppApprovalRequest: Codable, Equatable {
     }
 }
 
-/// The question as the agent's own client shows it, through MCP elicitation.
 /// The app that shows a question from `process`. No agent may use it until the person has answered.
 struct AppApprovalHost: Codable, Equatable {
     let process: ActivityProcess
@@ -134,9 +138,10 @@ struct AppApprovalHost: Codable, Equatable {
     }
 }
 
-struct AppApprovalForm {
+/// A question as the agent's own client shows it, through MCP elicitation.
+struct ClientForm<Answer: Equatable> {
     enum Outcome: Equatable {
-        case answered(AppApprovals.Answer)
+        case answered(Answer)
         /// Closed without a choice.
         case dismissed
         case unusable
@@ -144,7 +149,9 @@ struct AppApprovalForm {
 
     let message: String
     /// The choices in the person's language, in the order shown. The client sends the chosen text back.
-    let choices: [(label: String, answer: AppApprovals.Answer)]
+    let choices: [(label: String, answer: Answer)]
+    /// What turning the question down means.
+    let refusal: Answer
 
     /// Whether the client said that it can show a form. An empty declaration means forms, as in the first version.
     static func isSupported(initializeParams: [String: Any]) -> Bool {
@@ -153,6 +160,29 @@ struct AppApprovalForm {
         return elicitation.isEmpty || elicitation["form"] != nil
     }
 
+    var parameters: [String: Any] {
+        ["message": message,
+         "requestedSchema": ["type": "object", "required": ["decision"],
+                             "properties": ["decision": ["type": "string", "title": String(localized: "Your answer"), "enum": choices.map(\.label)] as [String: Any]]] as [String: Any]]
+    }
+
+    /// Only an exact choice allows anything.
+    func outcome(_ result: [String: Any]) -> Outcome {
+        switch result["action"] as? String {
+        case "accept":
+            guard let content = result["content"] as? [String: Any], let label = content["decision"] as? String,
+                  let choice = choices.first(where: { $0.label == label }) else { return .unusable }
+            return .answered(choice.answer)
+        case "decline": return .answered(refusal)
+        case "cancel": return .dismissed
+        default: return .unusable
+        }
+    }
+}
+
+typealias AppApprovalForm = ClientForm<AppApprovals.Answer>
+
+extension ClientForm where Answer == AppApprovals.Answer {
     init(target: AppApprovalTarget, appName: String?, offersAlways: Bool) {
         var lines: [String]
         if let bundleID = target.bundleID {
@@ -169,25 +199,20 @@ struct AppApprovalForm {
         choices = [(String(localized: "Allow for This Session"), .session)]
             + (offersAlways ? [(String(localized: "Always Allow"), .always)] : [])
             + [(String(localized: "Don’t Allow"), .deny)]
+        refusal = .deny
     }
+}
 
-    var parameters: [String: Any] {
-        ["message": message,
-         "requestedSchema": ["type": "object", "required": ["decision"],
-                             "properties": ["decision": ["type": "string", "title": String(localized: "Your answer"), "enum": choices.map(\.label)] as [String: Any]]] as [String: Any]]
-    }
+enum ControlReturnAnswer { case returnControl, stayPaused }
 
-    /// Only an exact choice allows anything.
-    func outcome(_ result: [String: Any]) -> Outcome {
-        switch result["action"] as? String {
-        case "accept":
-            guard let content = result["content"] as? [String: Any], let label = content["decision"] as? String,
-                  let choice = choices.first(where: { $0.label == label }) else { return .unusable }
-            return .answered(choice.answer)
-        case "decline": return .answered(.deny)
-        case "cancel": return .dismissed
-        default: return .unusable
-        }
+extension ClientForm where Answer == ControlReturnAnswer {
+    /// Fixed text: nothing from the agent appears in it.
+    static var controlReturn: Self {
+        Self(message: [String(localized: "Return control to MacControl?"),
+                       String(localized: "Every connected agent will be able to use the apps you allowed on this Mac again. Do this only if nobody is using the Mac.")]
+                .joined(separator: "\n\n"),
+             choices: [(String(localized: "Stay Paused"), .stayPaused), (String(localized: "Return Control"), .returnControl)],
+             refusal: .stayPaused)
     }
 }
 
@@ -249,15 +274,11 @@ enum AppApprovalStore {
     // MARK: - Questions
 
     static func ask(_ request: AppApprovalRequest, at baseDirectory: URL? = nil) throws {
-        guard let directory = try directory(requestDirectoryName, baseDirectory, create: true) else {
-            throw CurtainPrivateFile.error(ENOENT, path: requestDirectoryName)
-        }
-        try CurtainPrivateFile.writeAtomically(try JSONEncoder().encode(request), to: file(request.process, in: directory))
+        try write(request, for: request.process, in: requestDirectoryName, at: baseDirectory)
     }
 
     static func withdraw(for process: ActivityProcess, at baseDirectory: URL? = nil) {
-        guard let directory = try? directory(requestDirectoryName, baseDirectory, create: false) else { return }
-        try? FileManager.default.removeItem(at: file(process, in: directory))
+        remove(requestDirectoryName, for: process, at: baseDirectory)
     }
 
     /// Open questions of running Helpers, oldest first.
@@ -269,15 +290,11 @@ enum AppApprovalStore {
 
     /// Announces that an app shows this Helper's question. Has to succeed before the question is sent.
     static func protect(_ host: AppApprovalHost, at baseDirectory: URL? = nil) throws {
-        guard let directory = try directory(hostDirectoryName, baseDirectory, create: true) else {
-            throw CurtainPrivateFile.error(ENOENT, path: hostDirectoryName)
-        }
-        try CurtainPrivateFile.writeAtomically(try JSONEncoder().encode(host), to: file(host.process, in: directory))
+        try write(host, for: host.process, in: hostDirectoryName, at: baseDirectory)
     }
 
     static func unprotect(for process: ActivityProcess, at baseDirectory: URL? = nil) {
-        guard let directory = try? directory(hostDirectoryName, baseDirectory, create: false) else { return }
-        try? FileManager.default.removeItem(at: file(process, in: directory))
+        remove(hostDirectoryName, for: process, at: baseDirectory)
     }
 
     /// Whether an app shows a question of any running Helper.
@@ -287,8 +304,20 @@ enum AppApprovalStore {
         }.isEmpty == false
     }
 
+    // MARK: - One private file per Helper
+
+    static func write<Entry: Encodable>(_ entry: Entry, for process: ActivityProcess, in name: String, at baseDirectory: URL?) throws {
+        guard let directory = try directory(name, baseDirectory, create: true) else { throw CurtainPrivateFile.error(ENOENT, path: name) }
+        try CurtainPrivateFile.writeAtomically(try JSONEncoder().encode(entry), to: file(process, in: directory))
+    }
+
+    static func remove(_ name: String, for process: ActivityProcess, at baseDirectory: URL?) {
+        guard let directory = try? directory(name, baseDirectory, create: false) else { return }
+        try? FileManager.default.removeItem(at: file(process, in: directory))
+    }
+
     /// The entries in a directory that belong to a running Helper. The closure returns nil for an entry to leave out.
-    private static func entries<Entry: Decodable>(_ name: String, _ baseDirectory: URL?, owner: (Entry) -> ActivityProcess?) -> [Entry] {
+    static func entries<Entry: Decodable>(_ name: String, _ baseDirectory: URL?, owner: (Entry) -> ActivityProcess?) -> [Entry] {
         guard let directory = try? directory(name, baseDirectory, create: false),
               let files = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else { return [] }
         return files.compactMap { url in

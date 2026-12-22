@@ -47,6 +47,8 @@ final class AppApprovalCoordinator: ObservableObject {
 
     func setAllowsAlways(_ value: Bool) { _ = change { $0.setAllowsAlways(value) } }
 
+    func setAllowsControlReturn(_ value: Bool) { _ = change { $0.setAllowsControlReturn(value) } }
+
     func reset() {
         do {
             try AppApprovalStore.save(AppApprovals())
@@ -213,6 +215,10 @@ struct AppApprovalList: View {
             Toggle("Offer “Always Allow”", isOn: Binding(get: { coordinator.approvals.allowsAlways }, set: { coordinator.setAllowsAlways($0) }))
                 .disabled(coordinator.problem != nil)
             Text("When this is off, every permission ends with the agent’s connection. Turning it off removes the apps you always allowed.")
+                .font(.caption).foregroundStyle(.secondary)
+            Toggle("Let me return control from a conversation", isOn: Binding(get: { coordinator.approvals.allowsControlReturn }, set: { coordinator.setAllowsControlReturn($0) }))
+                .disabled(coordinator.problem != nil)
+            Text("An agent can then ask you, in its conversation, to end a pause. Control returns only if you choose it there, and never while someone uses this Mac or the Screen Curtain is on. Anyone who can use that conversation can choose it.")
                 .font(.caption).foregroundStyle(.secondary)
             if rows.isEmpty {
                 Text("No agent has asked for an app yet.").font(.callout).foregroundStyle(.secondary)

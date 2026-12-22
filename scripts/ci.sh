@@ -87,7 +87,8 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/Shared/Cancellation.swift" "$project_dir/Sources/Shared/JSON.swift" \
   "$project_dir/Sources/MacControl/Failure.swift" "$project_dir/Sources/MacControl/SharedLock.swift" \
   "$project_dir/Sources/Shared/UserActivity.swift" "$project_dir/Sources/Shared/AppAccessPolicy.swift" \
-  "$project_dir/Sources/Shared/AppApproval.swift" "$project_dir/Sources/MacControl/AppApprovalRouting.swift" \
+  "$project_dir/Sources/Shared/AppApproval.swift" "$project_dir/Sources/Shared/ControlReturn.swift" \
+  "$project_dir/Sources/MacControl/AppApprovalRouting.swift" \
   "$project_dir/tests/AppApprovalTests.swift" \
   -o "$project_dir/.build/app-approval-tests"
 swiftc -module-cache-path "$cache" -parse-as-library \
