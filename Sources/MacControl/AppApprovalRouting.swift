@@ -37,7 +37,10 @@ enum AppApprovalRoute: Equatable {
             return namesApp && arguments["background"] as? Bool == true ? .named : .screen
         case "mac_window" where arguments["action"] as? String == "list":
             return namesApp ? .named : .screen
-        case "mac_mouse", "mac_scroll":
+        case "mac_mouse":
+            // Foreground coordinates come from a display image, which needs the screen even with an app.
+            return namesApp && arguments["background"] as? Bool == true ? .named : .screen
+        case "mac_scroll":
             return namesApp ? .named : .screen
         default:
             return namesTarget ? .named : .frontmostApp

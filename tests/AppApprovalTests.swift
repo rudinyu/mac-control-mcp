@@ -76,7 +76,8 @@ struct AppApprovalTests {
         check("recording needs the screen", route("mac_record_start") == .screen)
         check("listing every window needs the screen", route("mac_window", ["action": "list"]) == .screen
                 && route("mac_window", ["action": "list", "app": "Notes"]) == .named && route("mac_window", ["action": "move", "window": "a.1"]) == .named)
-        check("a pointer without an app needs the screen", route("mac_mouse") == .screen && route("mac_scroll") == .screen && route("mac_mouse", ["app": "Notes"]) == .named)
+        check("a pointer without an app needs the screen", route("mac_mouse") == .screen && route("mac_scroll") == .screen && route("mac_scroll", ["app": "Notes"]) == .named)
+        check("foreground coordinates need the screen", route("mac_mouse", ["app": "Notes"]) == .screen && route("mac_mouse", ["app": "Notes", "background": true]) == .named)
         check("typing without an app needs the front app", route("mac_type_text") == .frontmostApp && route("mac_key") == .frontmostApp)
         check("reading without an app needs the front app", route("mac_ui_tree") == .frontmostApp && route("mac_find", ["root": "a.1"]) == .named)
         check("launching needs the launched app", route("mac_launch_app", ["bundle_id": " com.apple.Notes "]) == .bundle("com.apple.Notes"))

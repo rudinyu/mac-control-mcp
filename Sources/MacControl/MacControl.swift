@@ -8998,7 +8998,10 @@ private final class MacControlServer: MCPServer {
     private func refuseProtectedReceiver(_ event: CGEvent) throws {
         let pid: pid_t?
         switch event.type {
-        case .keyDown, .flagsChanged: pid = focusedApp()?.processIdentifier
+        case .keyDown, .flagsChanged:
+            // An open menu takes the keys, whichever app is in front.
+            if let menu = AppApprovalTarget(bundleID: curtainAppBundleID), macControlMenuIsOpen() { throw approvalDenied(menu) }
+            pid = focusedApp()?.processIdentifier
         case .mouseMoved, .keyUp: return
         default: pid = appAt(event.location) ?? windowOwner(at: event.location)
         }
@@ -9006,6 +9009,16 @@ private final class MacControlServer: MCPServer {
         if target.isMacControl { throw approvalDenied(target) }
         guard case .legacy = AppAccessPolicyStore.load(), let process = ActivityProcess.current else { return }
         if try approvalDecision(target, for: process) == .denied { throw approvalDenied(target) }
+    }
+
+    private func macControlMenuIsOpen() -> Bool {
+        let owners = Set(runningCurtainApps().map(\.processIdentifier))
+        let level = Int(CGWindowLevelForKey(.popUpMenuWindow))
+        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+        return windows.contains { window in
+            (window[kCGWindowLayer as String] as? NSNumber)?.intValue == level
+                && (window[kCGWindowOwnerPID as String] as? NSNumber).map { owners.contains($0.int32Value) } == true
+        }
     }
 
     private func windowOwner(at point: CGPoint) -> pid_t? {
