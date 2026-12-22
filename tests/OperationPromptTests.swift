@@ -1,3 +1,4 @@
+import CoreGraphics
 import Darwin
 import Foundation
 
@@ -18,6 +19,7 @@ private struct OperationPromptTests {
         }
         testClientNameSanitizationAndFallback()
         testPresentationContextAndCapturePolicy()
+        testCompactLayoutAndStacking()
         try testDiagnosticsPromptRequiresExactOptIn()
         try testOverviewAggregatesHelpersFromNeutralRuntime()
         try testOverviewBoundsEntriesAndLeavesExpiredRecordsUntouched()
@@ -138,6 +140,35 @@ private struct OperationPromptTests {
                 bundleIdentifier: OperationPromptWindowPolicy.helperBundleIdentifier)
               && !OperationPromptWindowPolicy.excludesCaptureWindow(bundleIdentifier: "com.apple.Safari"),
               "display-capture policy filters only Helper windows")
+    }
+
+    private static func testCompactLayoutAndStacking() {
+        let visible = CGRect(x: 100, y: 200, width: 1440, height: 900)
+        let first = OperationPromptLayoutPolicy.frame(in: visible, stackIndex: 0)
+        let second = OperationPromptLayoutPolicy.frame(in: visible, stackIndex: 1)
+        check(first.size == CGSize(width: 352, height: 48),
+              "operation prompts use a compact 352 by 48 point panel")
+        check(first.maxX == visible.maxX - OperationPromptLayoutPolicy.edgeInset
+              && first.maxY == visible.maxY - OperationPromptLayoutPolicy.edgeInset,
+              "the first prompt sits just inside the visible screen's top-right edge")
+        check(second.minX == first.minX
+              && second.maxY == first.minY - OperationPromptLayoutPolicy.stackSpacing,
+              "concurrent prompts stack downward without overlapping")
+
+        let rowsPerColumn = OperationPromptLayoutPolicy.rowsPerColumn(in: visible)
+        let nextColumn = OperationPromptLayoutPolicy.frame(in: visible, stackIndex: rowsPerColumn)
+        check(nextColumn.minX == first.minX - first.width - OperationPromptLayoutPolicy.stackSpacing
+              && nextColumn.maxY == first.maxY,
+              "prompt stacks continue in a new column to the left")
+        check(OperationPromptLayoutPolicy.frame(in: visible, stackIndex: -1) == first,
+              "negative registry slots safely use the first stack position")
+
+        let narrowVisible = CGRect(x: 0, y: 0, width: 300, height: 200)
+        let narrowFrame = OperationPromptLayoutPolicy.frame(in: narrowVisible, stackIndex: 0)
+        check(narrowFrame.maxX == narrowVisible.maxX - OperationPromptLayoutPolicy.edgeInset
+              && narrowFrame.width < OperationPromptLayoutPolicy.panelSize.width
+              && narrowFrame.minX >= narrowVisible.minX,
+              "a narrow screen keeps the panel within its visible horizontal bounds")
     }
 
     private static func testDiagnosticsPromptRequiresExactOptIn() throws {

@@ -900,6 +900,8 @@ private let axMessagingTimeout: Float = 2
 private final class MacControlServer: MCPServer {
     private static let dialogInspectFilenameOptInError =
         "include_filenames must be an exact boolean; pass true only to inspect selected AX filenames."
+    private static let userHandoffPausedMessage =
+        "MacControl input is paused because the user has taken control. Return control from the MacControl menu bar before sending input; capture a fresh screenshot or Accessibility observation afterward."
 
     let name = "mac-control"
     private var operationPromptClientName = OperationPromptPresenter.localizedUnknownClientName
@@ -2180,6 +2182,22 @@ private final class MacControlServer: MCPServer {
         refs.invalidateAllForUserHandoff()
     }
 
+    private func lockTimeoutFailure(busyMessage: String) -> ToolFailure {
+        let handoffState: UserHandoffState? = try? UserHandoffStateStore.read()
+        let disposition = UserHandoffLockTimeoutPolicy.disposition(
+            handoffStateIsPaused: handoffState?.isPaused)
+        switch disposition {
+        case .pausedUserControlSetup:
+            if let handoffState {
+                _ = userHandoffObservationHistory.synchronize(to: handoffState.epoch)
+            }
+            invalidateUserHandoffObservations()
+            return ToolFailure(Self.userHandoffPausedMessage, .setup)
+        case .genericBusy:
+            return ToolFailure(busyMessage, .busy)
+        }
+    }
+
     private func isUserHandoffMutation(_ name: String, args: [String: Any],
                                        mutatingMenuOperation: Bool) -> Bool {
         if mutatingMenuOperation { return true }
@@ -2327,7 +2345,8 @@ private final class MacControlServer: MCPServer {
             if let targetRoute, let targetIdentity {
                 guard let lease = try targetProcessScheduler.acquire(
                     targetIdentity, timeout: inputLockSeconds, cancellation: cancellation) else {
-                    throw ToolFailure("Another mac-control server is using this app or the shared input channel. Try again.", .busy)
+                    throw lockTimeoutFailure(
+                        busyMessage: "Another mac-control server is using this app or the shared input channel. Try again.")
                 }
                 targetLease = lease
                 guard scheduledTargetStillMatches(targetRoute, identity: targetIdentity) else {
@@ -2349,7 +2368,8 @@ private final class MacControlServer: MCPServer {
                 }
             } else {
                 guard try inputLock.lock(timeout: inputLockSeconds, cancellation: cancellation) else {
-                    throw ToolFailure("Another mac-control server, started by another client, has been sending input for \(Int(inputLockSeconds)) seconds; nothing was sent. Try again.", .busy)
+                    throw lockTimeoutFailure(
+                        busyMessage: "The shared input lock remained held by another mac-control server after this call waited \(Int(inputLockSeconds)) seconds; no input was sent. Try again.")
                 }
                 globalLockHeld = true
             }
@@ -2375,7 +2395,7 @@ private final class MacControlServer: MCPServer {
             if isUserHandoffMutation(name, args: args, mutatingMenuOperation: mutatingMenuOperation) {
                 if UserHandoffInputGate.blocksMutation(state: handoff) {
                     invalidateUserHandoffObservations()
-                    throw ToolFailure("MacControl input is paused because the user has taken control. Return control from the MacControl menu bar before sending input; capture a fresh screenshot or Accessibility observation afterward.", .setup)
+                    throw ToolFailure(Self.userHandoffPausedMessage, .setup)
                 }
                 let requiredScopes = userHandoffRequiredObservationScopes(
                     name, args: args, mutatingMenuOperation: mutatingMenuOperation)

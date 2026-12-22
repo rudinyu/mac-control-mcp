@@ -67,6 +67,8 @@ private enum TargetProcessSchedulerTests {
         }
 
         testIdentityAndRoutePolicy()
+        testUserHandoffLockTimeoutClassification()
+        testUserHandoffLockTimeoutWiring()
         testMenuBarExtraTargetScheduling()
         testDockApplicationItemTargetScheduling()
         testMenuBarExtraAccessoryIdentityRevalidationWiring()
@@ -234,6 +236,45 @@ private enum TargetProcessSchedulerTests {
         check("agent display movement stays global", route("mac_agent_display", ["action": "move"]) == nil)
         check("curtain operations stay global", route("mac_curtain_enable", [:]) == nil)
         check("unknown operations stay global", route("mac_future_action", ["app": "org.example.reader"]) == nil)
+    }
+
+    private static func testUserHandoffLockTimeoutClassification() {
+        check("readable paused handoff state timeout becomes setup disposition",
+              UserHandoffLockTimeoutPolicy.disposition(
+                handoffStateIsPaused: true) == .pausedUserControlSetup)
+        check("readable resumed handoff state timeout stays generic busy",
+              UserHandoffLockTimeoutPolicy.disposition(
+                handoffStateIsPaused: false) == .genericBusy)
+        check("missing handoff state timeout stays generic busy",
+              UserHandoffLockTimeoutPolicy.disposition(
+                handoffStateIsPaused: nil) == .genericBusy)
+        check("unreadable handoff state timeout stays generic busy",
+              UserHandoffLockTimeoutPolicy.disposition(
+                handoffStateIsPaused: nil) == .genericBusy)
+    }
+
+    private static func testUserHandoffLockTimeoutWiring() {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/MacControl/MacControl.swift")
+        guard let source = try? String(contentsOf: sourceURL, encoding: .utf8) else {
+            check("load handoff timeout wiring source", false)
+            return
+        }
+        let timeoutPolicyCallCount = source.components(separatedBy: "throw lockTimeoutFailure(").count - 1
+        check("both required lock timeout paths use the handoff-aware failure helper",
+              timeoutPolicyCallCount == 2)
+        check("target process timeout uses the handoff-aware failure policy",
+              source.contains("targetProcessScheduler.acquire(")
+                && source.contains("busyMessage: \"Another mac-control server is using this app or the shared input channel. Try again.\")"))
+        check("global input timeout uses the handoff-aware failure policy",
+              source.contains("inputLock.lock(timeout: inputLockSeconds, cancellation: cancellation) else {")
+                && source.contains("busyMessage: \"The shared input lock remained held by another mac-control server after this call waited"))
+        check("timeout policy re-reads handoff state for every locked operation",
+              source.contains("let handoffState: UserHandoffState? = try? UserHandoffStateStore.read()")
+                && !source.contains("let handoffState: UserHandoffState? = isHandoffMutation"))
+        check("paused timeout shares the normal user-control setup message",
+              source.contains("ToolFailure(Self.userHandoffPausedMessage, .setup)"))
     }
 
     private static func testScreenshotMarkupLockPlanWiring() {
