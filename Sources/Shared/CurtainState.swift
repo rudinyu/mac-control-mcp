@@ -378,6 +378,19 @@ enum CurtainPrivateFile {
 struct UserHandoffState: Equatable {
     let isPaused: Bool
     let epoch: UUID
+    /// When a return from a conversation ends. A state read after that time is paused, so input also stops when
+    /// MacControl.app is not running to save the new pause.
+    var returnedUntil: Date?
+
+    /// How long control stays returned from a conversation.
+    static let returnLimit: TimeInterval = 30 * 60
+
+    /// Whether the time is up. A time further away than the limit counts too: the clock was set back.
+    /// Smaller changes are caught by MacControl.app's own clock while it runs.
+    static func hasEnded(_ returnedUntil: Date, now: Date) -> Bool {
+        let left = returnedUntil.timeIntervalSince(now)
+        return !(left > 0 && left <= returnLimit + 5)
+    }
 
     static let initial = UserHandoffState(
         isPaused: false,
@@ -490,7 +503,7 @@ enum UserHandoffStateStore {
     private static let fileName = "user-handoff-state"
     private static let maximumFileBytes = 256
 
-    static func read(at baseDirectory: URL? = nil) throws -> UserHandoffState {
+    static func read(at baseDirectory: URL? = nil, now: Date = Date()) throws -> UserHandoffState {
         guard let directory = try CurtainIPCStore.directoryURL(baseDirectory: baseDirectory, create: false) else {
             return .initial
         }
@@ -500,7 +513,7 @@ enum UserHandoffStateStore {
             throw CurtainPrivateFile.error(EINVAL, path: file.path)
         }
         let lines = text.split(whereSeparator: \.isNewline)
-        guard lines.count == 3, lines[0] == "1",
+        guard lines.count == 3 || lines.count == 4, lines[0] == "1",
               let epoch = UUID(uuidString: String(lines[2])) else {
             throw CurtainPrivateFile.error(EINVAL, path: file.path)
         }
@@ -510,7 +523,12 @@ enum UserHandoffStateStore {
         case "resumed": isPaused = false
         default: throw CurtainPrivateFile.error(EINVAL, path: file.path)
         }
-        return UserHandoffState(isPaused: isPaused, epoch: epoch)
+        guard lines.count == 4 else { return UserHandoffState(isPaused: isPaused, epoch: epoch) }
+        guard !isPaused, lines[3].hasPrefix("until "), let seconds = Int64(lines[3].dropFirst(6)) else {
+            throw CurtainPrivateFile.error(EINVAL, path: file.path)
+        }
+        let until = Date(timeIntervalSince1970: TimeInterval(seconds))
+        return UserHandoffState(isPaused: UserHandoffState.hasEnded(until, now: now), epoch: epoch, returnedUntil: until)
     }
 
     static func write(_ state: UserHandoffState, at baseDirectory: URL? = nil) throws {
@@ -519,7 +537,9 @@ enum UserHandoffStateStore {
         }
         let file = directory.appendingPathComponent(fileName, isDirectory: false)
         let phase = state.isPaused ? "paused" : "resumed"
-        let text = "1\n\(phase)\n\(state.epoch.uuidString.lowercased())\n"
+        // A Helper from before this line existed cannot read the file, and refuses input until it is updated.
+        let limit = state.isPaused ? "" : state.returnedUntil.map { "until \(Int64($0.timeIntervalSince1970))\n" } ?? ""
+        let text = "1\n\(phase)\n\(state.epoch.uuidString.lowercased())\n\(limit)"
         try CurtainPrivateFile.writeAtomically(Data(text.utf8), to: file)
     }
 }

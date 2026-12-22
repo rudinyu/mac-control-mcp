@@ -17,6 +17,10 @@ final class UserHandoffCoordinator: ObservableObject {
     @Published private(set) var isReturningControl = false
     @Published private(set) var isAcknowledged = false
     @Published private(set) var problem: String?
+    /// When agents pause again by themselves, after control was returned from a conversation.
+    @Published private(set) var returnedUntil: Date?
+    /// The same time on a clock that nobody can set back.
+    private var returnEnds: ContinuousClock.Instant?
 
     private var hasStarted = false
     private var acknowledgedPauseLock: SharedLock?
@@ -76,6 +80,7 @@ final class UserHandoffCoordinator: ObservableObject {
         do {
             let state = try UserHandoffStateStore.read()
             isPaused = state.isPaused
+            if !state.isPaused { noteLimit(state.returnedUntil) }
             if !hidBaselineAvailable {
                 change(to: true, issueAfterSuccess: localHIDMonitoringUnavailableMessage)
             } else if !frontmostApplicationBaselineAvailable {
@@ -106,7 +111,8 @@ final class UserHandoffCoordinator: ObservableObject {
         change(to: true)
     }
 
-    func returnControl() {
+    /// `limited` ends the return after a while, for an answer given away from the Mac.
+    func returnControl(limited: Bool = false) {
         guard isPaused, !isChanging else { return }
         guard establishLocalHIDActivityBaseline() else {
             problem = localHIDMonitoringUnavailableMessage
@@ -122,7 +128,19 @@ final class UserHandoffCoordinator: ObservableObject {
             return
         }
         startLocalHIDActivityTimer()
-        change(to: false)
+        change(to: false, limited: limited)
+    }
+
+    /// Pauses again once the time allowed from a conversation is over. Called regularly.
+    func pauseWhenLimitEnds() {
+        guard !isPaused, !isChanging, let returnedUntil, let returnEnds,
+              UserHandoffState.hasEnded(returnedUntil, now: Date()) || ContinuousClock.now >= returnEnds else { return }
+        change(to: true, issueAfterSuccess: String(localized: "MacControl paused again because control returned from a conversation lasts 30 minutes."))
+    }
+
+    private func noteLimit(_ until: Date?) {
+        returnedUntil = until
+        returnEnds = until.map { ContinuousClock.now + .seconds(min(max($0.timeIntervalSinceNow, 0), UserHandoffState.returnLimit)) }
     }
 
     /// Whether a running Helper cannot check for itself which app the person is using, so its client must restart
@@ -133,7 +151,7 @@ final class UserHandoffCoordinator: ObservableObject {
         return found
     }
 
-    private func change(to requestedPause: Bool, issueAfterSuccess: String? = nil) {
+    private func change(to requestedPause: Bool, limited: Bool = false, issueAfterSuccess: String? = nil) {
         guard !isChanging else { return }
         isChanging = true
         isReturningControl = !requestedPause
@@ -156,10 +174,10 @@ final class UserHandoffCoordinator: ObservableObject {
                     let lock = existingPauseLock ?? SharedLock("input")
                     let wasHeld = lock.isHeld
                     let current = try UserHandoffStateStore.read()
-                    let paused = current.isPaused
-                        ? current
-                        : UserHandoffState(isPaused: true, epoch: UUID())
-                    if !current.isPaused { try UserHandoffStateStore.write(paused) }
+                    // A return whose time is up reads as paused, but that pause is not saved yet.
+                    let isSaved = current.isPaused && current.returnedUntil == nil
+                    let paused = isSaved ? current : UserHandoffState(isPaused: true, epoch: UUID())
+                    if !isSaved { try UserHandoffStateStore.write(paused) }
                     guard try lock.lock(timeout: 15, cancellation: cancellation) else {
                         throw UserHandoffCoordinatorError.inputDidNotDrain
                     }
@@ -179,7 +197,9 @@ final class UserHandoffCoordinator: ObservableObject {
                         throw UserHandoffCoordinatorError.inputDidNotDrain
                     }
                     do {
-                        let resumed = UserHandoffState(isPaused: false, epoch: UUID())
+                        let resumed = UserHandoffState(
+                            isPaused: false, epoch: UUID(),
+                            returnedUntil: limited ? Date().addingTimeInterval(UserHandoffState.returnLimit) : nil)
                         try UserHandoffStateStore.write(resumed)
                         completedState = resumed
                         lock.unlock()
@@ -208,6 +228,7 @@ final class UserHandoffCoordinator: ObservableObject {
                 self.problem = issue ?? issueAfterSuccess
                 if let completedState {
                     self.isPaused = completedState.isPaused
+                    self.noteLimit(completedState.returnedUntil)
                     self.acknowledgedPauseLock = completedState.isPaused ? completedPauseLock : nil
                 } else if let recoveredState {
                     self.isPaused = recoveredState.isPaused

@@ -21,6 +21,7 @@ final class ControlReturnCoordinator {
 
     private func check() {
         let handoff = UserHandoffCoordinator.shared
+        handoff.pauseWhenLimitEnds()
         if let request = pending {
             guard !handoff.isChanging else { return }
             pending = nil
@@ -32,7 +33,7 @@ final class ControlReturnCoordinator {
                 reply(to: request, problem)
             } else {
                 pending = request
-                handoff.returnControl()
+                handoff.returnControl(limited: true)
             }
         }
     }
