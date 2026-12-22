@@ -373,11 +373,11 @@ PNG 限制為 16 MiB、解碼後最多 16,777,216 像素；RTF 限制為 4 MiB�
 
 詢問開著時，任何代理都不能使用顯示詢問的那個 App，所以其他代理無法替你回答。下列情況會改由 MacControl.app 開啟自己的視窗：
 
-- 客戶端不支援詢問。Claude 桌面版的一般聊天，要 Anthropic 為你的帳號開啟這項功能後才支援；
+- 客戶端不支援詢問。Claude 桌面版（包括 Code 分頁）要等 Anthropic 開啟這項功能後才會顯示。2026-12-22 實測時 Code 分頁沒有顯示；桌面版設定裡有沒有 `mac-control` 都一樣，所以不需要移除它；
 - 客戶端在 0.7 秒內自行拒絕了詢問；
 - MacControl 無法得知客戶端在哪個 App 裡執行，例如在 tmux 底下。
 
-你自己開發的程式也可以顯示詢問，請參考 `clients/maccontrol_ask_cli.py`。詢問要顯示在程式自己的視窗，或它所在的終端機裡，因為詢問開著時 MacControl 保護的就是那個 App。如果會顯示在其他地方，例如網頁，請不要宣告支援 elicitation。程式必須讓人來回答；MacControl 無法分辨是誰回答的。
+你自己開發的程式也可以顯示詢問，請參考 `clients/maccontrol_ask_cli.py`。詢問要顯示在程式自己的視窗，或它所在的終端機裡，因為詢問開著時 MacControl 保護的就是那個 App。如果會顯示在其他地方，例如網頁，請不要宣告支援 elicitation。程式必須讓人來回答；MacControl 無法分辨是誰回答的。MacControl 自己的視窗也一樣：代理不能透過 MacControl 回答，但其他能點按你螢幕的程式可以。
 
 使用 MacControl 視窗時，呼叫最多等 8 秒。沒有回答時會傳回 `PERMISSION_DENIED`，不送出任何操作；詢問會保留 30 分鐘，你回答後代理可以再試。要離開電腦時，請先允許需要的 App。
 
@@ -534,7 +534,7 @@ fixture binary 和同目錄的 `mac-control-mcp` server 是兩個獨立程序，
 | `state` | `present` 或 `absent` | 等到符合的元素出現（預設），或等到全部消失 |
 | `timeout_seconds` | 數字，0.5 到 30 | 最多等多久；預設 10 |
 
-大約每秒檢查四次，每次都重新查詢 App 的視窗，所以在新視窗開啟的對話框也找得到。`present` 會在元素一出現時就回傳結果和 ref。`absent` 要等到完整搜尋都找不到才回傳。時間到了就以 `TIMEOUT` 失敗；如果最後一次檢查時 App 沒有回應，就以 `APP_UNRESPONSIVE` 失敗，因為這時無法得知元素的狀態。動作之後用它來等，例如等表單出現或進度指示消失，不必一直重讀 `mac_ui_tree`。
+大約每秒檢查四次，每次都重新查詢 App 的視窗，所以在新視窗開啟的對話框也找得到。`present` 會在元素一出現時就回傳結果和 ref。`absent` 要等到完整搜尋都找不到才回傳。時間到了就以 `TIMEOUT` 失敗；如果最後一次檢查時 App 沒有回應，就以 `APP_UNRESPONSIVE` 失敗，因為這時無法得知元素的狀態。如果 App 一直被其他代理佔用，一次都沒檢查到，就以 `BUSY` 失敗。你接手控制期間會立刻以 `SETUP_PROBLEM` 失敗。動作之後用它來等，例如等表單出現或進度指示消失，不必一直重讀 `mac_ui_tree`。
 
 ```json
 {"app": "TextEdit", "role": "sheet", "timeout_seconds": 5}

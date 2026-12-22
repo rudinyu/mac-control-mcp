@@ -2351,8 +2351,8 @@ private final class MacControlServer: MCPServer {
             hasObservationScope: handoffObservationScope != nil,
             mutatingMenuOperation: mutatingMenuOperation)
         let requiresMutationLock = lockPlan.requiresLock
-        // A pause refuses the call anyway, so the person is not asked first.
-        if requiresMutationLock, userHandoffIsPaused(),
+        // A pause refuses the call anyway, so the person is not asked first. A wait takes its lock for each check.
+        if requiresMutationLock || name == "mac_wait", userHandoffIsPaused(),
            try isUserHandoffMutation(name, args: args, mutatingMenuOperation: mutatingMenuOperation)
             || userActivityScope(UserActivityRoute.resolve(tool: name, arguments: args, mutatingMenuOperation: mutatingMenuOperation)) != .none
             || inputLockIsTaken(),
@@ -15773,14 +15773,22 @@ private final class MacControlServer: MCPServer {
         var sawIncomplete = false
         var unanswered = false
         var sawReadError = false
+        var checked = false
+        let busyMessage = "Another mac-control server kept using this app or the shared input channel, so it was never checked. Try again."
         repeat {
             try cancellation.check()
             guard let observation = try waitPollObservation(scope: scope, query: query,
                                                             policyTarget: policyTarget,
                                                             deadline: deadline) else {
+                // Control may be taken during the wait, and nothing can be read until it is returned.
+                if userHandoffIsPaused(), try inputLockIsTaken() { throw lockTimeoutFailure(busyMessage: busyMessage) }
+                if NSRunningApplication(processIdentifier: scope.pid) == nil {
+                    throw ToolFailure("The app quit while waiting.", .staleRef)
+                }
                 RunLoop.current.run(until: min(deadline, Date().addingTimeInterval(0.05)))
                 continue
             }
+            checked = true
             let result = observation.result
             if state == "present", !result.found.isEmpty {
                 return ["app": scope.app?.localizedName ?? "Unknown", "state": state,
@@ -15800,6 +15808,8 @@ private final class MacControlServer: MCPServer {
             }
             RunLoop.current.run(until: min(deadline, Date().addingTimeInterval(0.25)))
         } while Date() < deadline
+        // An app that was never read says nothing about whether the element is there.
+        guard checked else { throw lockTimeoutFailure(busyMessage: busyMessage) }
         if unanswered {
             throw visualKeyboardFailure("\(scope.app?.localizedName ?? "The app") did not answer Accessibility requests during the last check, so after \(seconds) seconds it is not known whether \(state == "present" ? "a matching element appeared" : "the matching elements went away"). It may be busy; inspect a fresh background screenshot before any further input.", .appUnresponsive, appName: scope.app?.localizedName ?? "Unknown")
         }

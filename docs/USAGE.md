@@ -360,11 +360,11 @@ In the conversation, the call waits up to 5 minutes. If you close the question, 
 
 While the question is open, no agent can use the app that shows it, so another agent cannot answer for you. MacControl.app opens its own window instead when:
 
-- the client does not support questions. The ordinary chat in Claude Desktop supports them only when Anthropic has turned that feature on for your account;
+- the client does not support questions. Claude Desktop, including its Code tab, shows them only when Anthropic has turned that feature on. On 2026-12-22 the Code tab did not show them, whether or not `mac-control` was also in the desktop configuration, so removing that entry does not help;
 - the client turns the question down by itself, within 0.7 seconds;
 - MacControl cannot tell which app the client runs in, for example under tmux.
 
-A program of your own can show the questions too: see `clients/maccontrol_ask_cli.py`. Show the question in a window of the program itself, or in the terminal it runs in: that is the app MacControl protects while the question is open. If it would appear anywhere else, such as in a web page, do not declare elicitation. The program must leave the answer to a person. MacControl cannot tell who answered.
+A program of your own can show the questions too: see `clients/maccontrol_ask_cli.py`. Show the question in a window of the program itself, or in the terminal it runs in: that is the app MacControl protects while the question is open. If it would appear anywhere else, such as in a web page, do not declare elicitation. The program must leave the answer to a person. MacControl cannot tell who answered. The same holds for its own window: agents cannot answer it through MacControl, but another program that can click your screen can.
 
 With the MacControl window, the call waits up to 8 seconds. Without an answer it returns `PERMISSION_DENIED` and sends nothing; the question stays open for 30 minutes, so the agent can try again after you answer. If you will be away, approve the apps first.
 
@@ -511,7 +511,7 @@ Give `role`, `text`, or both. Searches every window of the app, the focused one 
 | `state` | `present` or `absent` | Wait for a match to appear (default) or for none to be left |
 | `timeout_seconds` | number, 0.5 to 30 | How long to wait; default 10 |
 
-Checks about four times a second, looking up the app's windows each time, so a dialog that opens in a new window is found. With `present`, returns the matches with refs as soon as one appears. With `absent`, it returns only once a full search finds nothing. If time runs out, it fails with `TIMEOUT`, or with `APP_UNRESPONSIVE` when the app did not answer during the last check, since then nothing is known about the element. Use it after an action, for example to wait for a sheet to open or for a progress indicator to go away, instead of reading `mac_ui_tree` repeatedly.
+Checks about four times a second, looking up the app's windows each time, so a dialog that opens in a new window is found. With `present`, returns the matches with refs as soon as one appears. With `absent`, it returns only once a full search finds nothing. If time runs out, it fails with `TIMEOUT`, or with `APP_UNRESPONSIVE` when the app did not answer during the last check, since then nothing is known about the element. If other agents kept the app busy the whole time, so that it was never checked, it fails with `BUSY`. While you have control it fails at once with `SETUP_PROBLEM`. Use it after an action, for example to wait for a sheet to open or for a progress indicator to go away, instead of reading `mac_ui_tree` repeatedly.
 
 ```json
 {"app": "TextEdit", "role": "sheet", "timeout_seconds": 5}

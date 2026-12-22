@@ -13,6 +13,8 @@ import unittest
 SERVER = sys.argv.pop(1) if len(sys.argv) > 1 else ".build/mac-control-mcp"
 
 
+# Every answer here refuses the call, so nothing about this browser is read and it need not be running.
+STATUS = {"browser": "chrome", "tab_id": 1, "download_ref": "synthetic"}
 WAIT = {"app": "com.apple.finder", "text": "synthetic text that is not there", "timeout_seconds": 0.5}
 
 
@@ -68,8 +70,8 @@ class Client:
                 return message
 
     def read(self, answer=None):
-        # Waiting for text is a read that a pause does not refuse, so these tests also run during one.
-        reply = self.call("tools/call", {"name": "mac_wait", "arguments": WAIT}, answer)
+        # A pause does not refuse this read, so these tests also run during one.
+        reply = self.call("tools/call", {"name": "mac_browser_download_status", "arguments": STATUS}, answer)
         return reply if answer is None else json.loads(reply["result"]["content"][0]["text"]).get("error")
 
     def close(self):
@@ -131,6 +133,10 @@ class ApprovalElicitationTests(unittest.TestCase):
                 reply = other.call("tools/call", {"name": "mac_wait", "arguments": {**WAIT, "app": app}}, {})
                 seen.append(json.loads(reply["result"]["content"][0]["text"]).get("error") or {"message": "it was read"})
 
+        attack()
+        if any("input is paused" in error["message"] for error in seen):
+            self.skipTest("agent input is paused, which refuses the other agent first")
+        seen.clear()
         self.client.while_open = attack
         self.refuse({"action": "cancel"})
         blocked = [error for error in seen if "showing the user a question" in error["message"]]
@@ -142,11 +148,19 @@ class ApprovalElicitationTests(unittest.TestCase):
 
     def test_a_paused_read_does_not_ask(self):
         self.client.delay = 0
-        reply = self.client.call("tools/call", {"name": "mac_find", "arguments": {"app": "com.apple.finder", "role": "AXButton"}},
-                                 {"action": "cancel"})
-        error = json.loads(reply["result"]["content"][0]["text"]).get("error") or {}
-        if "input is paused" not in error.get("message", ""):
+
+        def read(name, arguments):
+            reply = self.client.call("tools/call", {"name": name, "arguments": arguments}, {"action": "cancel"})
+            return json.loads(reply["result"]["content"][0]["text"]).get("error") or {}
+
+        if "input is paused" not in read("mac_find", {"app": "com.apple.finder", "role": "AXButton"}).get("message", ""):
             self.skipTest("agent input is not paused")
+        # A wait says so at once too, instead of reporting after its whole time that nothing matched.
+        started = time.monotonic()
+        error = read("mac_wait", {**WAIT, "timeout_seconds": 10})
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual((error["code"], error["delivered"]), ("SETUP_PROBLEM", False))
+        self.assertIn("input is paused", error["message"])
         self.assertEqual(self.client.questions, [])
 
     def test_cancelling_the_call_withdraws_the_question(self):

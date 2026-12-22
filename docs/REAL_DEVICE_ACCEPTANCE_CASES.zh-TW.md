@@ -213,6 +213,13 @@
   7. 在 MacControl 視窗按「下次再問」：下一次呼叫重新詢問；等待鎖的呼叫也應被拒絕。
   8. 結束 MacControl.app 後，未允許的 App 立即拒絕，不等待。
 
+  **0.128.23／build 255 實機紀錄（2026-12-22，macOS 27.3，計算機；結果：PARTIAL）：**
+  - Claude 桌面版的 Code 分頁：`mac-control` 在桌面版設定裡時，工具走桌面版管理的連線（`local-agent-mode-mac-control`），該連線沒有宣告支援詢問，直接開啟 MacControl 視窗。移除該設定並重開後改走 Claude Code 自己的連線，詢問有送出，但桌面版無法顯示而自動取消。兩種情況都沒有讀取，也沒有記成使用者拒絕；第二種情況接著改用 MacControl 視窗。設定已加回。**在對話裡顯示詢問：FAIL（客戶端尚不支援）；退回 MacControl 視窗：PASS。**
+  - 使用者不在電腦前，請 ChatGPT 的 Computer Use 按「不允許」，MacControl 記錄到的卻是這次連線允許。原因未確認，沒有看到點按過程。**「不允許」：未完成。**
+  - 「這次連線允許」之後，同一連線的呼叫不再詢問、也沒有被許可擋下。輸入仍在暫停，沒有讀到內容。**允許後讀取：NOT RUN。**
+  - 發現 `mac_wait` 在暫停時會先詢問，再於逾時後誤報沒有符合的元素；0.128.24 已修正，安裝版未驗收。
+  - Codex 與終端機版 Claude Code 的對話詢問、整個螢幕的詢問、「提供『永遠允許』選項」開關、真人點按：**NOT RUN。**
+
 - **本機 managed `mac_window` action-grant 切片（0.128.0/build 232；PR #311 已合併）：**在 AX window read 前驗證目標 PID、process-start 與 bundle ID；`focus` 要求 `foregroundInput`，`move`／`resize`／`minimize`／`restore` 依操作開始時目標是否為前景程序選擇 foreground／background grant，並在每次 AX mutation／activation 前重讀 grant 與身分。Synthetic route、zero-dispatch 與鎖內撤權測試及完整本機 CI 已通過；本機 CI 預設略過 GUI。此切片的 GUI／實機 acceptance：**NOT RUN**。
 - **待做 `mac_window` grant matrix 驗收（僅合成 fixture）：**用兩個不同 bundle ID 的暫存 AppKit fixtures，A 保持前景、B 保持背景；兩者皆允許 observation，先核對 scoped `mac_window action=list` 不需要 input grant。A 只有 `foregroundInput` 時，對 A 做一次小幅且可復原的 move、resize，核對座標／尺寸；B 只有 `backgroundInput` 時，對 B 依序做 move、resize、minimize、restore，核對每次結果及整段 `foreground_changed=false`。每次非-list `mac_window` 呼叫後（包含零派送拒絕）都重新取得 window ref，禁止沿用舊 ref。保持 B 只有 `backgroundInput` 時，`focus` 必須在零動作下拒絕；改授予 B `foregroundInput` 後再以新 ref 做一次 focus，確認 B 成為前景。最後以同 bundle、不同 process-start 重啟 B，舊 ref 必須零 mutation 拒絕，新 ref 才可用。測後每一步都重新確認 exact fixture identity 並取新 ref，再還原 A／B 幾何與 minimized state；若操作者接手、前景或身份出乎預期、讀回不明、或 fixture 清理不能確認，立刻停止且不得重試。不得操作真實 App、聊天、檔案或對話。GUI／實機 acceptance：**NOT RUN**。
 
