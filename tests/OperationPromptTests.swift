@@ -1,4 +1,3 @@
-import CoreGraphics
 import Darwin
 import Foundation
 
@@ -19,10 +18,9 @@ private struct OperationPromptTests {
         }
         testClientNameSanitizationAndFallback()
         testPresentationContextAndCapturePolicy()
-        testCompactLayoutAndStacking()
-        testTransientVisibilityPolicy()
         try testDiagnosticsPromptRequiresExactOptIn()
         try testOverviewAggregatesHelpersFromNeutralRuntime()
+        try testNoWindowRegistrationDrivesMenuBarIndicatorUntilRetired()
         try testOverviewBoundsEntriesAndLeavesExpiredRecordsUntouched()
         try testOverviewUsesUnavailableForMissingOrCorruptRegistry()
         try testOverviewBusyRegistryLockIsUnavailable()
@@ -84,7 +82,7 @@ private struct OperationPromptTests {
             arguments: ["app": "Fixture App", "owner_window_ref": "k3f9q2.1"],
             clientName: "Codex", targetApp: "Fixture App")
         check(dialogInspect == OperationPromptContext(clientName: "Codex", targetApp: "Fixture App", location: .desktop),
-              "a valid owner-bound dialog inspection still receives its existing visible operation prompt")
+              "a valid owner-bound dialog inspection still receives its operation registration")
         for action in ["focus", "raise"] {
             let deliberateAXAction = OperationPromptPresentationPolicy.context(
                 toolName: "mac_ax_action", arguments: ["app": "Fixture App", "action": action],
@@ -127,11 +125,6 @@ private struct OperationPromptTests {
                                                     "window_title": "Private title"],
                 clientName: "Codex", targetApp: unresolvedTarget)?.targetApp == "Desktop",
               "unresolved refs, tokens, titles, text, and file paths fall back to Desktop")
-        check(OperationPromptWindowPolicy.ignoresMouseEvents
-              && !OperationPromptWindowPolicy.canBecomeKey
-              && !OperationPromptWindowPolicy.canBecomeMain
-              && OperationPromptWindowPolicy.usesNonactivatingPanelStyle,
-              "prompt windows pass clicks through and cannot take keyboard focus")
         let windows = [SyntheticWindow(id: 1, bundleIdentifier: OperationPromptWindowPolicy.helperBundleIdentifier),
                        SyntheticWindow(id: 2, bundleIdentifier: "com.apple.Safari"),
                        SyntheticWindow(id: 3, bundleIdentifier: OperationPromptWindowPolicy.helperBundleIdentifier)]
@@ -141,48 +134,6 @@ private struct OperationPromptTests {
                 bundleIdentifier: OperationPromptWindowPolicy.helperBundleIdentifier)
               && !OperationPromptWindowPolicy.excludesCaptureWindow(bundleIdentifier: "com.apple.Safari"),
               "display-capture policy filters only Helper windows")
-    }
-
-    private static func testCompactLayoutAndStacking() {
-        let visible = CGRect(x: 100, y: 200, width: 1440, height: 900)
-        let first = OperationPromptLayoutPolicy.frame(in: visible, stackIndex: 0)
-        let second = OperationPromptLayoutPolicy.frame(in: visible, stackIndex: 1)
-        check(first.size == CGSize(width: 280, height: 40),
-              "operation prompts use a compact 280 by 40 point panel")
-        check(first.maxX == visible.maxX - OperationPromptLayoutPolicy.edgeInset
-              && first.maxY == visible.maxY - OperationPromptLayoutPolicy.edgeInset,
-              "the first prompt sits just inside the visible screen's top-right edge")
-        check(second.minX == first.minX
-              && second.maxY == first.minY - OperationPromptLayoutPolicy.stackSpacing,
-              "concurrent prompts stack downward without overlapping")
-
-        let rowsPerColumn = OperationPromptLayoutPolicy.rowsPerColumn(in: visible)
-        let nextColumn = OperationPromptLayoutPolicy.frame(in: visible, stackIndex: rowsPerColumn)
-        check(nextColumn.minX == first.minX - first.width - OperationPromptLayoutPolicy.stackSpacing
-              && nextColumn.maxY == first.maxY,
-              "prompt stacks continue in a new column to the left")
-        check(OperationPromptLayoutPolicy.frame(in: visible, stackIndex: -1) == first,
-              "negative registry slots safely use the first stack position")
-
-        let narrowVisible = CGRect(x: 0, y: 0, width: 300, height: 200)
-        let narrowFrame = OperationPromptLayoutPolicy.frame(in: narrowVisible, stackIndex: 0)
-        check(narrowFrame.maxX == narrowVisible.maxX - OperationPromptLayoutPolicy.edgeInset
-              && narrowFrame.width < OperationPromptLayoutPolicy.panelSize.width
-              && narrowFrame.minX >= narrowVisible.minX,
-              "a narrow screen keeps the panel within its visible horizontal bounds")
-    }
-
-    private static func testTransientVisibilityPolicy() {
-        let duration = OperationPromptTransientVisibilityPolicy.duration
-        check(duration >= 1.5 && duration <= 2,
-              "the operation prompt visibility window is brief")
-        check(OperationPromptTransientVisibilityPolicy.isVisible(elapsed: duration - 0.01)
-              && !OperationPromptTransientVisibilityPolicy.isVisible(elapsed: duration)
-              && OperationPromptTransientVisibilityPolicy.remainingDuration(elapsed: 0.5) == duration - 0.5,
-              "the operation prompt becomes hidden at its visibility deadline")
-        check(!OperationPromptTransientVisibilityPolicy.isVisible(elapsed: -0.01)
-              && !OperationPromptTransientVisibilityPolicy.isVisible(elapsed: .nan),
-              "invalid timestamps do not keep an operation prompt visible")
     }
 
     private static func testDiagnosticsPromptRequiresExactOptIn() throws {
@@ -202,7 +153,7 @@ private struct OperationPromptTests {
                 toolName: "mac_diagnostics", arguments: arguments,
                 clientName: "Codex", desktopName: "Desktop")
                 == OperationPromptContext(clientName: "Codex", targetApp: "Desktop", location: .desktop),
-                  "diagnostics value \(value) keeps its visible prompt unless it is the exact JSON false boolean")
+                  "diagnostics value \(value) keeps its active registration unless it is the exact JSON false boolean")
         }
     }
 
@@ -264,6 +215,31 @@ private struct OperationPromptTests {
         check(FileManager.default.fileExists(atPath: decoyURL.path)
               && !String(describing: presentation).contains("Other app support decoy"),
               "the overview ignores and leaves another app's synthetic Application Support data untouched")
+    }
+
+    private static func testNoWindowRegistrationDrivesMenuBarIndicatorUntilRetired() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let instanceID = UUID()
+        let context = OperationPromptContext(clientName: "Fixture client", targetApp: "Fixture app",
+                                             location: .background)
+        let reservation = try OperationPromptIPCStore.reserve(instanceID: instanceID, processID: getpid(),
+                                                              context: context, at: root, now: 100)
+        check(reservation.windowID == nil,
+              "an active Helper registration does not require a window ID")
+
+        let activePresentation = OperationPromptOverviewPolicy.read(at: root, now: 100)
+        let expectedEntry = OperationPromptOverviewEntry(clientName: "Fixture client", targetApp: "Fixture app",
+                                                         location: .background)
+        check(activePresentation == .available(activeCount: 1, entries: [expectedEntry], omittedCount: 0)
+              && OperationPromptOverviewPolicy.activeOperationCount(in: activePresentation) == 1,
+              "the menu-bar indicator counts a live no-window registration")
+
+        try OperationPromptIPCStore.retire(instanceID, at: root)
+        let retiredPresentation = OperationPromptOverviewPolicy.read(at: root, now: 100)
+        check(retiredPresentation == .available(activeCount: 0, entries: [], omittedCount: 0)
+              && OperationPromptOverviewPolicy.activeOperationCount(in: retiredPresentation) == 0,
+              "retiring a no-window registration clears the menu-bar indicator")
     }
 
     private static func testOverviewBoundsEntriesAndLeavesExpiredRecordsUntouched() throws {
@@ -460,11 +436,11 @@ private struct OperationPromptTests {
             return
         }
         let slots = try slotFiles.map { try Int(String(contentsOf: $0, encoding: .utf8)) }
-        check(Set(slots) == Set(0..<count), "atomic IPC reservation assigns distinct visible prompt slots")
+        check(Set(slots) == Set(0..<count), "atomic IPC reservation assigns distinct registration slots")
         let active = try OperationPromptIPCStore.activeRecords(at: root)
         check(active.count == count && Set(active.map(\.slot)) == Set(0..<count)
               && active.allSatisfy { $0.windowID != nil },
-              "each process owns a distinct registered prompt window")
+              "each process owns a distinct registration with its optional window ID")
 
         try Data().write(to: release)
         for child in children { child.waitUntilExit() }

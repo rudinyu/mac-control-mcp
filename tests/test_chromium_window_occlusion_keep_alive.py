@@ -47,7 +47,7 @@ CHROME_BUNDLE_ID = "com.google.Chrome"
 CHROME_EXECUTABLE = CHROME_APP / "Contents" / "MacOS" / "Google Chrome"
 GUI_ENV = "MACCONTROL_RUN_CHROMIUM_OCCLUSION_GUI"
 OPERATION_PROMPT_UNAVAILABLE = (
-    "The visible operation prompt could not be shown, so the operation was not performed."
+    "The active operation status could not be registered, so the operation was not performed."
 )
 PROFILE_ROOT_PREFIX = "maccontrol-chrome-occlusion-"
 WINDOW_WIDTH = 220.0

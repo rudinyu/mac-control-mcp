@@ -15,7 +15,7 @@ import uuid
 
 
 MAX_FRAME_BYTES = 1_000_000
-OPERATION_PROMPT_UNAVAILABLE = "The visible operation prompt could not be shown, so the operation was not performed."
+OPERATION_PROMPT_UNAVAILABLE = "The active operation status could not be registered, so the operation was not performed."
 
 
 class OperationPromptUnavailable(Exception):

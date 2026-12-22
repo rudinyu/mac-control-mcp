@@ -2040,7 +2040,7 @@ private final class MacControlServer: MCPServer {
                 do {
                     try OperationPromptPresenter.shared.present(context)
                 } catch {
-                    throw ToolFailure("The visible operation prompt could not be shown, so the operation was not performed.", .setup)
+                    throw ToolFailure("The active operation status could not be registered, so the operation was not performed.", .setup)
                 }
                 defer { OperationPromptPresenter.shared.clear() }
                 return try callTool(name, arguments)
@@ -2052,7 +2052,7 @@ private final class MacControlServer: MCPServer {
     }
 
     private func validateToolArgumentNames(_ name: String, _ args: [String: Any]) throws {
-        // Reject unknown keys before answer() can present a visible operation prompt. callTool() repeats
+        // Reject unknown keys before answer() can register an active operation status. callTool() repeats
         // this check for its direct callers, keeping dispatch validation in force as well.
         if let schema = tools.first(where: { $0["name"] as? String == name })?["inputSchema"] as? [String: Any],
            let properties = schema["properties"] as? [String: Any] {
