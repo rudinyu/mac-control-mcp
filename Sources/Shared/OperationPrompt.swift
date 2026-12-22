@@ -1,4 +1,5 @@
 import CoreFoundation
+import CoreGraphics
 import Darwin
 import Foundation
 
@@ -122,6 +123,47 @@ enum OperationPromptPresentationPolicy {
         guard let value else { return nil }
         let name = sanitizedName(value, fallback: "")
         return name.isEmpty ? nil : name
+    }
+}
+
+/// Keeps per-helper operation disclosures compact and grouped against the visible screen's top-right edge.
+/// Stack slots continue downward first, then move into columns to the left as before.
+enum OperationPromptLayoutPolicy {
+    static let panelSize = CGSize(width: 280, height: 40)
+    static let edgeInset: CGFloat = 12
+    static let stackSpacing: CGFloat = 6
+
+    static func rowsPerColumn(in visibleFrame: CGRect) -> Int {
+        let height = min(panelSize.height, max(1, visibleFrame.size.height - 2 * edgeInset))
+        let availableHeight = max(0, visibleFrame.size.height - 2 * edgeInset)
+        return max(1, Int((availableHeight + stackSpacing) / (height + stackSpacing)))
+    }
+
+    static func frame(in visibleFrame: CGRect, stackIndex: Int) -> CGRect {
+        let width = min(panelSize.width, max(1, visibleFrame.size.width - 2 * edgeInset))
+        let height = min(panelSize.height, max(1, visibleFrame.size.height - 2 * edgeInset))
+        let slot = max(0, stackIndex)
+        let rows = rowsPerColumn(in: visibleFrame)
+        let row = slot % rows
+        let column = slot / rows
+        let horizontalOffset = CGFloat(column) * (width + stackSpacing)
+        let verticalOffset = CGFloat(row) * (height + stackSpacing)
+        let x = visibleFrame.maxX - width - edgeInset - horizontalOffset
+        let y = visibleFrame.maxY - height - edgeInset - verticalOffset
+        return CGRect(x: x, y: y, width: width, height: height)
+    }
+}
+
+enum OperationPromptTransientVisibilityPolicy {
+    static let duration: TimeInterval = 1.8
+
+    static func isVisible(elapsed: TimeInterval) -> Bool {
+        elapsed.isFinite && elapsed >= 0 && elapsed < duration
+    }
+
+    static func remainingDuration(elapsed: TimeInterval) -> TimeInterval {
+        guard elapsed.isFinite, elapsed >= 0 else { return duration }
+        return max(0, duration - elapsed)
     }
 }
 
@@ -482,6 +524,11 @@ enum OperationPromptOverviewPolicy {
         let visibleEntries = Array(entries.prefix(maximumVisibleEntries))
         return .available(activeCount: entries.count, entries: visibleEntries,
                           omittedCount: entries.count - visibleEntries.count)
+    }
+
+    static func activeOperationCount(in presentation: OperationPromptOverviewPresentation) -> Int {
+        guard case let .available(activeCount, _, _) = presentation else { return 0 }
+        return max(0, activeCount)
     }
 }
 

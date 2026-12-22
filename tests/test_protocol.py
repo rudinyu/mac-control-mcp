@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+import uuid
 
 from tool_descriptions import check_output_schemas, check_structured_result, check_tool_descriptions
 from protocol_environment import is_locked_desktop_unavailable
@@ -21,6 +22,8 @@ with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "App", 
 MENU_APP_BUNDLE_ID = "tw.com.eaman.MacControl"
 LEGACY_BUILD_CUTOFF = 41
 LEGACY_OWNER_MISMATCH = "does not match the running MacControl.app"
+USER_HANDOFF_STATE_DIRECTORY = "tw.com.eaman.MacControl.curtain"
+USER_HANDOFF_STATE_FILE = "user-handoff-state"
 
 
 def running_menu_app_build():
@@ -49,6 +52,33 @@ def is_verified_legacy_mixture(build, status, curtain):
     )
 
 
+def is_user_handoff_paused():
+    try:
+        runtime_directory = subprocess.run(
+            ["/usr/bin/getconf", "DARWIN_USER_DIR"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=5,
+        ).stdout.strip()
+        if not runtime_directory or not os.path.isabs(runtime_directory):
+            return False
+        state_path = os.path.join(
+            runtime_directory, USER_HANDOFF_STATE_DIRECTORY, USER_HANDOFF_STATE_FILE
+        )
+        with open(state_path, "rb") as state_file:
+            data = state_file.read(257)
+        if len(data) > 256:
+            return False
+        lines = data.decode("utf-8").splitlines()
+        if len(lines) != 3 or lines[0] != "1" or lines[1] != "paused":
+            return False
+        uuid.UUID(lines[2])
+        return True
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+
+
 class MCPProtocolTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -70,6 +100,11 @@ class MCPProtocolTests(unittest.TestCase):
         )
         cls.addClassCleanup(cls._close_process)
         cls.next_id = 0
+        if is_user_handoff_paused():
+            cls._close_process()
+            raise unittest.SkipTest(
+                "live MCP protocol tests skipped: user handoff is paused in this macOS user session"
+            )
         cls.initialize_response = cls.request("initialize", {"protocolVersion": "2025-11-25"})
         if "result" not in cls.initialize_response:
             raise AssertionError("MCP initialization failed before protocol tests began")

@@ -97,12 +97,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @MainActor func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if shouldTerminateAsDuplicate { return .terminateNow }
-        switch AppTerminationPolicy.decision(
-            agentDisplayBlocks: AgentDisplayCoordinator.shared.shouldPreventTermination(),
-            userHandoffBlocks: UserHandoffCoordinator.shared.shouldPreventTermination) {
+        switch terminationDecision() {
         case .allow: return .terminateNow
+        case .confirmPausedHandoff:
+            guard confirmQuitWhileHandoffIsPaused() else { return .terminateCancel }
+            return terminationDecision() == .cancel ? .terminateCancel : .terminateNow
         case .cancel: return .terminateCancel
         }
+    }
+
+    @MainActor private func terminationDecision() -> AppTerminationDecision {
+        AppTerminationPolicy.decision(
+            curtainBlocks: CurtainCoordinator.shared.phase.blocksDesktopInput,
+            agentDisplayBlocks: AgentDisplayCoordinator.shared.shouldPreventTermination(),
+            userHandoffBlocks: UserHandoffCoordinator.shared.shouldPreventTermination,
+            userHandoffRequiresConfirmation: UserHandoffCoordinator.shared.requiresQuitConfirmation)
+    }
+
+    @MainActor private func confirmQuitWhileHandoffIsPaused() -> Bool {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = String(localized: "Quit MacControl while input is paused?")
+        alert.informativeText = String(localized: "MacControl will quit and leave agent input paused. To return control, reopen MacControl, restart all connected agents and MCP clients, then select Return Control from the menu.")
+        alert.addButton(withTitle: String(localized: "Keep MacControl Running"))
+        alert.addButton(withTitle: String(localized: "Quit MacControl"))
+        return alert.runModal() == .alertSecondButtonReturn
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -239,7 +258,12 @@ private struct MenuContent: View {
         Divider()
         Button("Quit MacControl") { NSApp.terminate(nil) }
             .keyboardShortcut("q")
-            .disabled(curtain.isActive || handoff.isPaused || handoff.isChanging || agentDisplay.hasPendingRestore)
+            .disabled(AppTerminationPolicy.decision(
+                curtainBlocks: curtain.phase.blocksDesktopInput,
+                agentDisplayBlocks: agentDisplay.hasPendingRestore,
+                userHandoffBlocks: handoff.shouldPreventTermination,
+                userHandoffRequiresConfirmation: handoff.requiresQuitConfirmation
+            ) == .cancel)
 
     }
 
@@ -273,6 +297,7 @@ struct MacControlApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @ObservedObject private var model = SetupModel.shared
     @ObservedObject private var curtain = CurtainCoordinator.shared
+    @ObservedObject private var operationOverview = OperationPromptOverviewModel.shared
 
     var body: some Scene {
         Window("MacControl", id: "setup") {
@@ -289,12 +314,26 @@ struct MacControlApp: App {
             MenuContent(model: model, delegate: delegate)
         } label: {
             WindowOpenerCapture(delegate: delegate) {
-                Image(systemName: curtain.isActive ? "rectangle.slash" :
-                      (model.summary.level == .ready || model.summary.level == .working
-                       ? "cursorarrow.rays" : "exclamationmark.triangle"))
-                    .accessibilityLabel(curtain.isActive
-                                        ? Text(verbatim: "MacControl: Screen Curtain active")
-                                        : Text("MacControl: \(model.summary.text)"))
+                let systemImage = curtain.isActive ? "rectangle.slash" :
+                    (model.summary.level == .ready || model.summary.level == .working
+                     ? "cursorarrow.rays" : "exclamationmark.triangle")
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: systemImage)
+                    if !curtain.isActive && operationOverview.hasActiveOperations {
+                        Circle()
+                            .fill(Color.orange)
+                            .frame(width: 7, height: 7)
+                            .overlay(Circle().stroke(Color.black.opacity(0.35), lineWidth: 0.75))
+                            .offset(x: 2, y: -2)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(curtain.isActive
+                                    ? Text(verbatim: "MacControl: Screen Curtain active")
+                                    : (operationOverview.hasActiveOperations
+                                       ? Text("Active operations: \(operationOverview.activeOperationCount)")
+                                       : Text("MacControl: \(model.summary.text)")))
             }
         }
     }

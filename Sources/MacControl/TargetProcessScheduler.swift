@@ -294,6 +294,18 @@ enum TargetProcessGenerationMutationScope: Equatable {
     case global
 }
 
+enum UserHandoffLockTimeoutDisposition: Equatable {
+    case genericBusy
+    case pausedUserControlSetup
+}
+
+enum UserHandoffLockTimeoutPolicy {
+    static func disposition(handoffStateIsPaused: Bool?)
+        -> UserHandoffLockTimeoutDisposition {
+        handoffStateIsPaused == true ? .pausedUserControlSetup : .genericBusy
+    }
+}
+
 /// Only routes with an explicit process-bound background path are eligible for target locks.
 /// `nil` means callers must keep their legacy global exclusive lock.
 enum TargetProcessRoutePolicy {

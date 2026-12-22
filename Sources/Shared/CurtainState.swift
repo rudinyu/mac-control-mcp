@@ -388,8 +388,12 @@ struct UserHandoffState: Equatable {
 enum UserHandoffInputGate {
     static func blocksMutation(state: UserHandoffState) -> Bool { state.isPaused }
 
-    static func blocksTermination(isPaused: Bool, isChanging: Bool) -> Bool {
-        isPaused || isChanging
+    static func blocksTermination(isPaused: Bool, isChanging: Bool, isAcknowledged: Bool) -> Bool {
+        isChanging || (isPaused && !isAcknowledged)
+    }
+
+    static func requiresQuitConfirmation(isPaused: Bool, isChanging: Bool, isAcknowledged: Bool) -> Bool {
+        isPaused && isAcknowledged && !isChanging
     }
 
     static func observationsMustBeInvalidated(previousEpoch: UUID?, currentEpoch: UUID) -> Bool {
@@ -399,12 +403,17 @@ enum UserHandoffInputGate {
 
 enum AppTerminationDecision: Equatable {
     case allow
+    case confirmPausedHandoff
     case cancel
 }
 
 enum AppTerminationPolicy {
-    static func decision(agentDisplayBlocks: Bool, userHandoffBlocks: Bool) -> AppTerminationDecision {
-        agentDisplayBlocks || userHandoffBlocks ? .cancel : .allow
+    static func decision(curtainBlocks: Bool,
+                         agentDisplayBlocks: Bool,
+                         userHandoffBlocks: Bool,
+                         userHandoffRequiresConfirmation: Bool) -> AppTerminationDecision {
+        guard !curtainBlocks, !agentDisplayBlocks, !userHandoffBlocks else { return .cancel }
+        return userHandoffRequiresConfirmation ? .confirmPausedHandoff : .allow
     }
 }
 

@@ -1,3 +1,4 @@
+import CoreGraphics
 import Darwin
 import Foundation
 
@@ -18,6 +19,8 @@ private struct OperationPromptTests {
         }
         testClientNameSanitizationAndFallback()
         testPresentationContextAndCapturePolicy()
+        testCompactLayoutAndStacking()
+        testTransientVisibilityPolicy()
         try testDiagnosticsPromptRequiresExactOptIn()
         try testOverviewAggregatesHelpersFromNeutralRuntime()
         try testOverviewBoundsEntriesAndLeavesExpiredRecordsUntouched()
@@ -138,6 +141,48 @@ private struct OperationPromptTests {
                 bundleIdentifier: OperationPromptWindowPolicy.helperBundleIdentifier)
               && !OperationPromptWindowPolicy.excludesCaptureWindow(bundleIdentifier: "com.apple.Safari"),
               "display-capture policy filters only Helper windows")
+    }
+
+    private static func testCompactLayoutAndStacking() {
+        let visible = CGRect(x: 100, y: 200, width: 1440, height: 900)
+        let first = OperationPromptLayoutPolicy.frame(in: visible, stackIndex: 0)
+        let second = OperationPromptLayoutPolicy.frame(in: visible, stackIndex: 1)
+        check(first.size == CGSize(width: 280, height: 40),
+              "operation prompts use a compact 280 by 40 point panel")
+        check(first.maxX == visible.maxX - OperationPromptLayoutPolicy.edgeInset
+              && first.maxY == visible.maxY - OperationPromptLayoutPolicy.edgeInset,
+              "the first prompt sits just inside the visible screen's top-right edge")
+        check(second.minX == first.minX
+              && second.maxY == first.minY - OperationPromptLayoutPolicy.stackSpacing,
+              "concurrent prompts stack downward without overlapping")
+
+        let rowsPerColumn = OperationPromptLayoutPolicy.rowsPerColumn(in: visible)
+        let nextColumn = OperationPromptLayoutPolicy.frame(in: visible, stackIndex: rowsPerColumn)
+        check(nextColumn.minX == first.minX - first.width - OperationPromptLayoutPolicy.stackSpacing
+              && nextColumn.maxY == first.maxY,
+              "prompt stacks continue in a new column to the left")
+        check(OperationPromptLayoutPolicy.frame(in: visible, stackIndex: -1) == first,
+              "negative registry slots safely use the first stack position")
+
+        let narrowVisible = CGRect(x: 0, y: 0, width: 300, height: 200)
+        let narrowFrame = OperationPromptLayoutPolicy.frame(in: narrowVisible, stackIndex: 0)
+        check(narrowFrame.maxX == narrowVisible.maxX - OperationPromptLayoutPolicy.edgeInset
+              && narrowFrame.width < OperationPromptLayoutPolicy.panelSize.width
+              && narrowFrame.minX >= narrowVisible.minX,
+              "a narrow screen keeps the panel within its visible horizontal bounds")
+    }
+
+    private static func testTransientVisibilityPolicy() {
+        let duration = OperationPromptTransientVisibilityPolicy.duration
+        check(duration >= 1.5 && duration <= 2,
+              "the operation prompt visibility window is brief")
+        check(OperationPromptTransientVisibilityPolicy.isVisible(elapsed: duration - 0.01)
+              && !OperationPromptTransientVisibilityPolicy.isVisible(elapsed: duration)
+              && OperationPromptTransientVisibilityPolicy.remainingDuration(elapsed: 0.5) == duration - 0.5,
+              "the operation prompt becomes hidden at its visibility deadline")
+        check(!OperationPromptTransientVisibilityPolicy.isVisible(elapsed: -0.01)
+              && !OperationPromptTransientVisibilityPolicy.isVisible(elapsed: .nan),
+              "invalid timestamps do not keep an operation prompt visible")
     }
 
     private static func testDiagnosticsPromptRequiresExactOptIn() throws {
@@ -364,6 +409,9 @@ private struct OperationPromptTests {
               && !String(describing: presentation).contains("987654321")
               && !String(describing: presentation).contains("765432109"),
               "the presentation model contains only client, target app, location, and aggregate counts")
+        check(OperationPromptOverviewPolicy.activeOperationCount(in: presentation) == 1
+              && OperationPromptOverviewPolicy.activeOperationCount(in: .unavailable) == 0,
+              "the menu-bar activity indicator follows only available active-operation counts")
     }
 
     private static func overviewPromptDirectory(at root: URL) throws -> URL {

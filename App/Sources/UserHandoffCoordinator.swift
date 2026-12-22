@@ -32,7 +32,15 @@ final class UserHandoffCoordinator: ObservableObject {
     private var localHIDActivityTimer: Timer?
 
     var shouldPreventTermination: Bool {
-        UserHandoffInputGate.blocksTermination(isPaused: isPaused, isChanging: isChanging)
+        UserHandoffInputGate.blocksTermination(isPaused: isPaused,
+                                               isChanging: isChanging,
+                                               isAcknowledged: isAcknowledged)
+    }
+
+    var requiresQuitConfirmation: Bool {
+        UserHandoffInputGate.requiresQuitConfirmation(isPaused: isPaused,
+                                                      isChanging: isChanging,
+                                                      isAcknowledged: isAcknowledged)
     }
 
     private init() {}

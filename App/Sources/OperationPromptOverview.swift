@@ -1,16 +1,35 @@
 import SwiftUI
 
 @MainActor
-private final class OperationPromptOverviewModel: ObservableObject {
+final class OperationPromptOverviewModel: ObservableObject {
+    static let shared = OperationPromptOverviewModel()
+    private static let refreshInterval: TimeInterval = 0.75
+
     @Published private(set) var presentation = OperationPromptOverviewPresentation.unavailable
+    private var refreshTimer: Timer?
+
+    var activeOperationCount: Int {
+        OperationPromptOverviewPolicy.activeOperationCount(in: presentation)
+    }
+
+    var hasActiveOperations: Bool { activeOperationCount > 0 }
+
+    private init() {
+        refresh()
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: Self.refreshInterval, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.refresh() }
+        }
+    }
 
     func refresh() {
-        presentation = OperationPromptOverviewPolicy.read()
+        let updated = OperationPromptOverviewPolicy.read()
+        guard updated != presentation else { return }
+        presentation = updated
     }
 }
 
 struct OperationPromptOverviewMenuSection: View {
-    @StateObject private var model = OperationPromptOverviewModel()
+    @ObservedObject private var model = OperationPromptOverviewModel.shared
 
     var body: some View {
         Section {

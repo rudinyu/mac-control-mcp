@@ -13,7 +13,7 @@ struct UserHandoffStateTests {
         defer { try? FileManager.default.removeItem(at: root) }
 
         missingStateStartsResumed(at: root)
-        terminationIsBlockedWhilePausedOrChanging()
+        terminationPolicyAllowsOnlySafeQuitPaths()
         atomicTransitionsChangeTheObservationEpoch(at: root)
         observationsStayScopedAfterHandoff()
         acknowledgedPauseRetainsTheSharedInputLock(at: root)
@@ -38,22 +38,70 @@ struct UserHandoffStateTests {
         }
     }
 
-    private static func terminationIsBlockedWhilePausedOrChanging() {
-        check("orderly termination is allowed when handoff is resumed and idle",
-              !UserHandoffInputGate.blocksTermination(isPaused: false, isChanging: false))
-        check("orderly termination is blocked while user owns control",
-              UserHandoffInputGate.blocksTermination(isPaused: true, isChanging: false))
-        check("orderly termination is blocked during a handoff transition",
-              UserHandoffInputGate.blocksTermination(isPaused: false, isChanging: true))
-        check("termination policy returns allow when no coordinator blocks",
-              AppTerminationPolicy.decision(agentDisplayBlocks: false,
-                                            userHandoffBlocks: false) == .allow)
-        check("termination policy cancels for handoff-owned control",
-              AppTerminationPolicy.decision(agentDisplayBlocks: false,
-                                            userHandoffBlocks: true) == .cancel)
+    private static func terminationPolicyAllowsOnlySafeQuitPaths() {
+        check("idle resumed handoff permits ordinary termination",
+              !UserHandoffInputGate.blocksTermination(isPaused: false,
+                                                      isChanging: false,
+                                                      isAcknowledged: false))
+        check("stable acknowledged pause permits a quit request",
+              !UserHandoffInputGate.blocksTermination(isPaused: true,
+                                                      isChanging: false,
+                                                      isAcknowledged: true))
+        check("stable acknowledged pause requires explicit quit confirmation",
+              UserHandoffInputGate.requiresQuitConfirmation(isPaused: true,
+                                                            isChanging: false,
+                                                            isAcknowledged: true))
+        check("unacknowledged pause remains fail-closed for termination",
+              UserHandoffInputGate.blocksTermination(isPaused: true,
+                                                     isChanging: false,
+                                                     isAcknowledged: false))
+        check("unacknowledged pause does not offer a quit confirmation path",
+              !UserHandoffInputGate.requiresQuitConfirmation(isPaused: true,
+                                                             isChanging: false,
+                                                             isAcknowledged: false))
+        check("handoff transition blocks termination",
+              UserHandoffInputGate.blocksTermination(isPaused: true,
+                                                     isChanging: true,
+                                                     isAcknowledged: true))
+        check("handoff transition does not offer a quit confirmation path",
+              !UserHandoffInputGate.requiresQuitConfirmation(isPaused: true,
+                                                             isChanging: true,
+                                                             isAcknowledged: true))
+        check("stable paused handoff still blocks helper mutations",
+              UserHandoffInputGate.blocksMutation(state: UserHandoffState(isPaused: true, epoch: UUID())))
+
+        check("termination policy allows ordinary idle quit",
+              AppTerminationPolicy.decision(curtainBlocks: false,
+                                            agentDisplayBlocks: false,
+                                            userHandoffBlocks: false,
+                                            userHandoffRequiresConfirmation: false) == .allow)
+        check("stable paused quit requires explicit confirmation",
+              AppTerminationPolicy.decision(curtainBlocks: false,
+                                            agentDisplayBlocks: false,
+                                            userHandoffBlocks: false,
+                                            userHandoffRequiresConfirmation: true) == .confirmPausedHandoff)
+        check("termination policy cancels an in-progress handoff",
+              AppTerminationPolicy.decision(curtainBlocks: false,
+                                            agentDisplayBlocks: false,
+                                            userHandoffBlocks: true,
+                                            userHandoffRequiresConfirmation: true) == .cancel)
         check("termination policy cancels for pending Agent Display restore",
-              AppTerminationPolicy.decision(agentDisplayBlocks: true,
-                                            userHandoffBlocks: false) == .cancel)
+              AppTerminationPolicy.decision(curtainBlocks: false,
+                                            agentDisplayBlocks: true,
+                                            userHandoffBlocks: false,
+                                            userHandoffRequiresConfirmation: true) == .cancel)
+        for phase in [CurtainPhase.preparing, .active, .releasing, .fault] {
+            check("termination policy cancels while Screen Curtain is \(phase.rawValue)",
+                  AppTerminationPolicy.decision(curtainBlocks: phase.blocksDesktopInput,
+                                                agentDisplayBlocks: false,
+                                                userHandoffBlocks: false,
+                                                userHandoffRequiresConfirmation: true) == .cancel)
+        }
+        check("termination policy allows quit with Screen Curtain off",
+              AppTerminationPolicy.decision(curtainBlocks: CurtainPhase.off.blocksDesktopInput,
+                                            agentDisplayBlocks: false,
+                                            userHandoffBlocks: false,
+                                            userHandoffRequiresConfirmation: false) == .allow)
     }
 
     private static func atomicTransitionsChangeTheObservationEpoch(at root: URL) {

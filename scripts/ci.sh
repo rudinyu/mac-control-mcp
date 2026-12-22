@@ -151,6 +151,7 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   swiftc -module-cache-path "$cache" -parse-as-library $(project_files "$menu_path_appkit_integration_sources") \
     -o "$project_dir/.build/menu-path-appkit-integration"
 )
+"$project_dir/.build/menu-path-appkit-integration"
 (
   set -f; IFS=$line_break
   swiftc -module-cache-path "$cache" -parse-as-library $(project_files "$menu_path_ax_integration_sources") \
@@ -322,7 +323,6 @@ swiftc -module-cache-path "$installer_helper_build_dir/module-cache" -parse-as-l
 "$project_dir/.build/runtime-app-version-tests"
 "$project_dir/.build/dock-application-item-discovery-tests"
 "$project_dir/.build/menu-path-tests"
-"$project_dir/.build/menu-path-appkit-integration"
 "$project_dir/.build/window-discovery-tests"
 "$project_dir/.build/skylight-window-capture-tests"
 "$project_dir/.build/screenshot-window-identity-tests"
