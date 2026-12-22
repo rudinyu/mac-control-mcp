@@ -2184,6 +2184,12 @@ private final class MacControlServer: MCPServer {
         refs.invalidateAllForUserHandoff()
     }
 
+    /// MacControl.app records the pause before it takes the input lock and keeps the lock until control returns,
+    /// so a call that finds the lock held during a pause is refused now instead of after the full wait.
+    private func userHandoffIsPaused() -> Bool {
+        (try? UserHandoffStateStore.read())?.isPaused == true
+    }
+
     private func lockTimeoutFailure(busyMessage: String) -> ToolFailure {
         let handoffState: UserHandoffState? = try? UserHandoffStateStore.read()
         let disposition = UserHandoffLockTimeoutPolicy.disposition(
@@ -2346,7 +2352,8 @@ private final class MacControlServer: MCPServer {
         if requiresMutationLock {
             if let targetRoute, let targetIdentity {
                 guard let lease = try targetProcessScheduler.acquire(
-                    targetIdentity, timeout: inputLockSeconds, cancellation: cancellation) else {
+                    targetIdentity, timeout: inputLockSeconds, cancellation: cancellation,
+                    stopWaiting: userHandoffIsPaused) else {
                     throw lockTimeoutFailure(
                         busyMessage: "Another mac-control server is using this app or the shared input channel. Try again.")
                 }
@@ -2369,7 +2376,8 @@ private final class MacControlServer: MCPServer {
                     throw failure
                 }
             } else {
-                guard try inputLock.lock(timeout: inputLockSeconds, cancellation: cancellation) else {
+                guard try inputLock.lock(timeout: inputLockSeconds, cancellation: cancellation,
+                                         stopWaiting: userHandoffIsPaused) else {
                     throw lockTimeoutFailure(
                         busyMessage: "The shared input lock remained held by another mac-control server after this call waited \(Int(inputLockSeconds)) seconds; no input was sent. Try again.")
                 }
@@ -3095,7 +3103,8 @@ private final class MacControlServer: MCPServer {
     /// Drains input in progress and invalidates earlier observations, then releases the lock: MacControl.app
     /// takes the same lock to cover the displays.
     private func advanceEpochForCurtainEnable() throws {
-        guard try inputLock.lock(timeout: inputLockSeconds, cancellation: cancellation) else {
+        guard try inputLock.lock(timeout: inputLockSeconds, cancellation: cancellation,
+                                 stopWaiting: userHandoffIsPaused) else {
             throw lockTimeoutFailure(
                 busyMessage: "Another mac-control server is still using the shared input channel; the Screen Curtain was not requested. Try again.")
         }
@@ -4867,7 +4876,14 @@ private final class MacControlServer: MCPServer {
         try ComputerUseWaitDeadlineLock.acquire(
             deadline: deadline, cancellation: cancellation,
             now: { DispatchTime.now().uptimeNanoseconds },
-            tryLock: { try inputLock.tryLock() },
+            tryLock: {
+                if try inputLock.tryLock() { return true }
+                guard !userHandoffIsPaused() else {
+                    throw lockTimeoutFailure(
+                        busyMessage: "The user's control handoff changed while this region wait was queued. Try again.")
+                }
+                return false
+            },
             unlock: { inputLock.unlock() },
             pause: { nanoseconds in
                 usleep(useconds_t(max(1, nanoseconds / 1_000)))

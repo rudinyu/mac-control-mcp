@@ -512,17 +512,20 @@ final class TargetProcessScheduler {
 
     func acquire(_ identity: TargetProcessIdentity,
                  timeout: TimeInterval,
-                 cancellation: Cancellation) throws -> TargetProcessLockLease? {
+                 cancellation: Cancellation,
+                 stopWaiting: () -> Bool = { false }) throws -> TargetProcessLockLease? {
         let deadline = ProcessInfo.processInfo.systemUptime + max(0, timeout)
         func remaining() -> TimeInterval { max(0, deadline - ProcessInfo.processInfo.systemUptime) }
         let globalSharedLock = SharedLock(globalLockName)
         guard try globalSharedLock.lockShared(timeout: remaining(),
-                                              cancellation: cancellation) else { return nil }
+                                              cancellation: cancellation,
+                                              stopWaiting: stopWaiting) else { return nil }
 
         let targetExclusiveLock = SharedLock(identity.lockName)
         do {
             guard try targetExclusiveLock.lock(timeout: remaining(),
-                                               cancellation: cancellation) else {
+                                               cancellation: cancellation,
+                                               stopWaiting: stopWaiting) else {
                 globalSharedLock.unlock()
                 return nil
             }

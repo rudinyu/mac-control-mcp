@@ -644,7 +644,7 @@ It has no `structuredContent`, since clients check that against the tool's `outp
 
 ## Cancelling a call
 
-Calls run one at a time, in the order they arrive, so two input actions never interleave. Each client starts its own server, so when several clients, such as Claude Code and Codex, are connected at once, their servers also take turns: an input call waits up to 10 seconds while another server sends input, then fails with `BUSY` without sending anything. Reading tools do not wait. When the client cancels a call, for example because you stopped the agent, the server stops it and sends no result:
+Calls run one at a time, in the order they arrive, so two input actions never interleave. Each client starts its own server, so when several clients, such as Claude Code and Codex, are connected at once, their servers also take turns: an input call waits up to 10 seconds while another server sends input, then fails with `BUSY` without sending anything. While you have control, it does not wait: it fails with `SETUP_PROBLEM` right away. Reading tools do not wait. When the client cancels a call, for example because you stopped the agent, the server stops it and sends no result:
 
 - A call that has not started yet never runs.
 - `mac_wait`, `mac_find`, and waiting for an app to come to the front stop within a fraction of a second.

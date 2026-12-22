@@ -97,24 +97,27 @@ final class SharedLock: @unchecked Sendable {
         return opened
     }
 
-    // Waits up to timeout for the exclusive lock, checking for cancellation.
-    func lock(timeout: TimeInterval, cancellation: Cancellation) throws -> Bool {
-        try lock(timeout: timeout, cancellation: cancellation, access: .exclusive)
+    // Waits up to timeout for the exclusive lock, checking for cancellation. stopWaiting is asked only while
+    // another holder has the lock, and ends the wait early when it returns true.
+    func lock(timeout: TimeInterval, cancellation: Cancellation,
+              stopWaiting: () -> Bool = { false }) throws -> Bool {
+        try lock(timeout: timeout, cancellation: cancellation, access: .exclusive, stopWaiting: stopWaiting)
     }
 
     // Waits up to timeout for shared access, checking for cancellation.
-    func lockShared(timeout: TimeInterval, cancellation: Cancellation) throws -> Bool {
-        try lock(timeout: timeout, cancellation: cancellation, access: .shared)
+    func lockShared(timeout: TimeInterval, cancellation: Cancellation,
+                    stopWaiting: () -> Bool = { false }) throws -> Bool {
+        try lock(timeout: timeout, cancellation: cancellation, access: .shared, stopWaiting: stopWaiting)
     }
 
     private func lock(timeout: TimeInterval, cancellation: Cancellation,
-                      access requestedAccess: SharedLockAccess) throws -> Bool {
+                      access requestedAccess: SharedLockAccess, stopWaiting: () -> Bool) throws -> Bool {
         // Uptime, so a clock change can neither extend nor cut short the wait.
         let deadline = ProcessInfo.processInfo.systemUptime + timeout
         while true {
             if try tryLock(access: requestedAccess) { return true }
             try cancellation.check()
-            if ProcessInfo.processInfo.systemUptime >= deadline { return false }
+            if stopWaiting() || ProcessInfo.processInfo.systemUptime >= deadline { return false }
             usleep(50_000)
         }
     }
