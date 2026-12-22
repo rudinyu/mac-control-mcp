@@ -906,6 +906,8 @@ private final class MacControlServer: MCPServer {
         "MacControl input is paused because the user has taken control. Return control from the MacControl menu bar before sending input; capture a fresh screenshot or Accessibility observation afterward."
 
     let name = "mac-control"
+    private var mcpClient: MCPClient?
+    private var clientShowsForms = false
     private var operationPromptClientName = OperationPromptPresenter.localizedUnknownClientName
     private let occlusionKeepAliveOwnerID = UUID()
     private var occlusionKeepAliveWasUsed = false
@@ -2108,7 +2110,10 @@ private final class MacControlServer: MCPServer {
         }
     }
 
+    func connected(to client: MCPClient) { mcpClient = client }
+
     func initialized(_ params: [String: Any]) {
+        clientShowsForms = AppApprovalForm.isSupported(initializeParams: params)
         operationPromptClientName = OperationPromptPresentationPolicy.clientName(
             initializeParams: params,
             fallback: OperationPromptPresenter.localizedUnknownClientName)
@@ -2195,6 +2200,14 @@ private final class MacControlServer: MCPServer {
     /// so a call that finds the lock held during a pause is refused now instead of after the full wait.
     private func userHandoffIsPaused() -> Bool {
         (try? UserHandoffStateStore.read())?.isPaused == true
+    }
+
+    /// MacControl.app holds the lock during a pause, which refuses reads as well. Other Helpers only share it to read.
+    private func inputLockIsTaken() throws -> Bool {
+        guard !inputLock.isHeld else { return false }
+        guard try inputLock.trySharedLock() else { return true }
+        inputLock.unlock()
+        return false
     }
 
     private func lockTimeoutFailure(busyMessage: String) -> ToolFailure {
@@ -2338,6 +2351,14 @@ private final class MacControlServer: MCPServer {
             hasObservationScope: handoffObservationScope != nil,
             mutatingMenuOperation: mutatingMenuOperation)
         let requiresMutationLock = lockPlan.requiresLock
+        // A pause refuses the call anyway, so the person is not asked first.
+        if requiresMutationLock, userHandoffIsPaused(),
+           try isUserHandoffMutation(name, args: args, mutatingMenuOperation: mutatingMenuOperation)
+            || userActivityScope(UserActivityRoute.resolve(tool: name, arguments: args, mutatingMenuOperation: mutatingMenuOperation)) != .none
+            || inputLockIsTaken(),
+           !approvalTargets(name, args: args).contains(where: { $0.isMacControl }) {
+            throw ToolFailure(Self.userHandoffPausedMessage, .setup)
+        }
         // Asked before any lock is taken, so a question that waits for the person holds up no other agent.
         try requireApproval(name, args: args, asking: true)
         let targetRoute = lockPlan.targetRoute
@@ -2551,10 +2572,13 @@ private final class MacControlServer: MCPServer {
 
     // MARK: - Asking before an app is used
 
-    /// Shorter than the time after which clients give up on a call.
+    /// Nobody reads and turns down a question sooner.
+    private static let fastestPersonSeconds: TimeInterval = 0.7
+    /// For MacControl.app's own window: shorter than the time after which clients give up on a call.
     private static let approvalWaitSeconds: TimeInterval = 8
     /// Automated tests turn questions off, which refuses every app that was not approved before.
-    private static let mayAskForApproval = ProcessInfo.processInfo.environment["MACCONTROL_APPROVAL_PROMPTS"] != "off"
+    /// "off" never asks, and "client" asks only in the client. Neither allows anything.
+    private static let approvalPrompts = ProcessInfo.processInfo.environment["MACCONTROL_APPROVAL_PROMPTS"]
 
     /// Refuses a call on an app, or on the whole screen, that the person has not approved, after asking them once.
     private func requireApproval(_ name: String, args: [String: Any], asking: Bool) throws {
@@ -2577,6 +2601,10 @@ private final class MacControlServer: MCPServer {
     }
 
     private func approvalDecision(_ target: AppApprovalTarget, for process: ActivityProcess) throws -> AppApprovals.Decision {
+        // Otherwise one agent could answer another agent's question in the client that shows it.
+        if AppApprovalStore.isShowingQuestion(target) {
+            throw ToolFailure("\(approvalName(target).replacingOccurrences(of: "use of ", with: "")) is showing the user a question from MacControl, so no agent can use it until they answer. Nothing more was sent.", .permissionDenied)
+        }
         do {
             return try AppApprovalStore.read().decision(target, for: process)
         } catch {
@@ -2585,7 +2613,9 @@ private final class MacControlServer: MCPServer {
     }
 
     private func askForApproval(_ target: AppApprovalTarget, process: ActivityProcess) throws {
-        guard Self.mayAskForApproval, guiApps().contains(where: { $0.bundleIdentifier == curtainAppBundleID }) else {
+        // In the conversation where the agent works, when its client can show the question there.
+        if Self.approvalPrompts != "off", clientShowsForms, let mcpClient, try askInClient(mcpClient, target, process: process) { return }
+        guard Self.approvalPrompts != "off", Self.approvalPrompts != "client", guiApps().contains(where: { $0.bundleIdentifier == curtainAppBundleID }) else {
             throw ToolFailure("The user has not approved \(approvalName(target)), and MacControl.app is not available to ask. Nothing was read or sent. Ask the user to open MacControl.app, then try again.", .permissionDenied)
         }
         do {
@@ -2609,6 +2639,58 @@ private final class MacControlServer: MCPServer {
         }
         // The question stays open, so the person can still answer before the agent tries again.
         throw approvalPending(target)
+    }
+
+    /// Returns false when MacControl.app has to ask instead: the client did not show the question to a person, or the
+    /// app that would show it is unknown, as under tmux, and so cannot be kept from other agents.
+    private func askInClient(_ client: MCPClient, _ target: AppApprovalTarget, process: ActivityProcess) throws -> Bool {
+        guard let host = AppApprovalTarget(bundleID: hostApp?.bundleIdentifier) else { return false }
+        do {
+            try AppApprovalStore.protect(AppApprovalHost(process: process, app: host, askedAt: Date()))
+        } catch {
+            return false
+        }
+        defer { AppApprovalStore.unprotect(for: process) }
+        let form = approvalForm(target)
+        let askedAt = ProcessInfo.processInfo.systemUptime
+        let reply = try client.request("elicitation/create", form.parameters,
+                                       timeout: AppApprovalHost.waitSeconds, cancellation: cancellation)
+        guard case .result(let result) = reply else {
+            if case .timedOut = reply { throw approvalUnanswered(target) }
+            clientShowsForms = false
+            return false
+        }
+        let outcome = form.outcome(result)
+        // Some clients are set to turn down every question by themselves. That is not the person's answer.
+        if outcome == .answered(.deny) || outcome == .dismissed,
+           ProcessInfo.processInfo.systemUptime - askedAt < Self.fastestPersonSeconds {
+            clientShowsForms = false
+            return false
+        }
+        switch outcome {
+        case .answered(let answer):
+            do {
+                try AppApprovalStore.update { $0.record(answer, target: target, process: process) }
+            } catch {
+                throw ToolFailure("The user's answer about \(approvalName(target)) could not be saved, so nothing was read or sent: \(error.localizedDescription)", .setup)
+            }
+            if answer == .deny { throw approvalDenied(target) }
+            return true
+        case .dismissed: throw approvalUnanswered(target)
+        case .unusable: throw ToolFailure("The client returned no valid answer about \(approvalName(target)). Nothing was read or sent.", .permissionDenied)
+        }
+    }
+
+    private func approvalForm(_ target: AppApprovalTarget) -> AppApprovalForm {
+        // The name comes from the installed app, not from the agent.
+        let url = target.bundleID.flatMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }
+        var name = url.map { FileManager.default.displayName(atPath: $0.path) }
+        if name?.hasSuffix(".app") == true { name?.removeLast(4) }
+        return AppApprovalForm(target: target, appName: name, offersAlways: (try? AppApprovalStore.read())?.allowsAlways ?? false)
+    }
+
+    private func approvalUnanswered(_ target: AppApprovalTarget) -> ToolFailure {
+        ToolFailure("The user closed or did not answer the question about \(approvalName(target)). Nothing was read or sent. Do not try again unless the user asks.", .permissionDenied)
     }
 
     private func approvalDenied(_ target: AppApprovalTarget) -> ToolFailure {
@@ -5982,7 +6064,8 @@ private final class MacControlServer: MCPServer {
                                                 requiredPolicyOperations: requiredPolicyOperations)
                     }
                     holdRecentlyValidated = false
-                    if !surface.background { for event in group.events { try refuseProtectedReceiver(event) } }
+                    if surface.background { try refuseAppShowingQuestion(target) }
+                    else { for event in group.events { try refuseProtectedReceiver(event) } }
                     if posted == 0 { computerUseInvalidateSessionsForInput(surface: surface) }
                     if group.beginsHeldInput { heldInputIsActive = true }
                     for event in group.events {
@@ -6351,9 +6434,18 @@ private final class MacControlServer: MCPServer {
                 state: state, route: route, target: .identified(target.identity),
                 refOwner: target.refOwnerIdentity) else { throw deny() }
             return target
+        } catch let failure as ToolFailure where [.appNotFound, .appAmbiguous].contains(failure.kind) && Self.asksForApproval {
+            // The person has already approved every app the name could mean, so the real reason reveals nothing.
+            throw failure
         } catch {
             throw deny()
         }
+    }
+
+    /// Whether apps are approved by asking, instead of by a managed list.
+    private static var asksForApproval: Bool {
+        if case .legacy = AppAccessPolicyStore.load() { return true }
+        return false
     }
 
     /// Revalidates the authorized process immediately before an AX read. When a route creates a
@@ -9012,13 +9104,21 @@ private final class MacControlServer: MCPServer {
     }
 
     private func macControlMenuIsOpen() -> Bool {
-        let owners = Set(runningCurtainApps().map(\.processIdentifier))
         let level = Int(CGWindowLevelForKey(.popUpMenuWindow))
         let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
         return windows.contains { window in
             (window[kCGWindowLayer as String] as? NSNumber)?.intValue == level
-                && (window[kCGWindowOwnerPID as String] as? NSNumber).map { owners.contains($0.int32Value) } == true
+                && (window[kCGWindowOwnerPID as String] as? NSNumber).map {
+                    NSRunningApplication(processIdentifier: $0.int32Value)?.bundleIdentifier == curtainAppBundleID
+                } == true
         }
+    }
+
+    /// For background input that takes a while: a question may have opened in the app since the call began.
+    private func refuseAppShowingQuestion(_ app: NSRunningApplication) throws {
+        guard let target = AppApprovalTarget(bundleID: app.bundleIdentifier), let process = ActivityProcess.current,
+              AppApprovalStore.isShowingQuestion(target) else { return }
+        _ = try approvalDecision(target, for: process)
     }
 
     private func windowOwner(at point: CGPoint) -> pid_t? {
@@ -10147,6 +10247,7 @@ private final class MacControlServer: MCPServer {
                         args, target: target, entryState: entryPolicyState,
                         expectedIdentity: expectedTargetIdentity,
                         expectedOperations: requiredPolicyOperations)
+                    try refuseAppShowingQuestion(target)
                 } catch {
                     throw partialBackgroundFailure(error, eventsPosted: posted)
                 }
@@ -11511,6 +11612,7 @@ private final class MacControlServer: MCPServer {
                     currentForeground: route.foregroundApp,
                     expectedRouteWindow: routeWindow, currentRouteWindow: route.window,
                     expectedResponder: responder, currentResponder: route.focusedElement)
+                try refuseAppShowingQuestion(target)
                 pair.down.postToPid(target.processIdentifier)
                 posted += 1
                 usleep(backgroundKeyMicroseconds)
@@ -11752,6 +11854,7 @@ private final class MacControlServer: MCPServer {
                         screenshotConsumedBeforeFirstDown = true
                     }
                 }
+                try refuseAppShowingQuestion(target)
             } catch {
                 throw partialBackgroundFailure(error, eventsPosted: posted)
             }

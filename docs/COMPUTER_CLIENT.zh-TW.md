@@ -97,6 +97,21 @@ with MacControlMCPSession(["/absolute/path/to/local-mcp-server", "--stdio"]) as 
 
 Async 版本以 `async with AsyncMacControlMCPSession(argv) as transport` 管理生命週期，並傳給 `AsyncOpenAIComputerAdapter` 或 `AsyncAnthropicComputerAdapter`。兩種 session 都只允許單一 in-flight request，檢查 JSON-RPC response ID、UTF-8、JSON object/result 與 newline frame；預設 frame 上限 32 MiB（最大可設 64 MiB），足以承載 adapter 目前最多 20 MiB 圖片的 base64 回應。Startup 與每次操作都有期限；timeout、取消、子程序提前退出或協定錯誤都不重試，會盡力送出取消通知並 poison session，後續呼叫 fail closed。錯誤訊息不包含 argv、stderr、stdout、prompt 或 tool arguments；stderr 直接導向 `/dev/null`。結束 context 時先關閉 stdin 傳送 EOF，再於有限時間內 terminate／kill 由該 session 建立的程序。
 
+兩種 session 都可用 `on_question` 在自己的介面顯示 MacControl 的授權詢問。有提供時才會向 server 宣告支援；沒有提供時，行為與先前相同，由 MacControl.app 開啟視窗。
+
+```python
+from clients.maccontrol_mcp_session import MacControlMCPSession, MCPQuestion
+
+def ask(question: MCPQuestion) -> str | None:
+    # 原樣顯示 question.message 與 question.choices，回傳使用者選的文字；關閉時回傳 None。
+    return my_dialog(question.message, question.choices)
+
+with MacControlMCPSession([helper_path], on_question=ask) as session:
+    session("mac_find", {"app": "Calculator", "role": "AXButton"})
+```
+
+選項文字會隨系統語言改變，不可寫死。等待回答的時間不計入操作逾時。Async 版本的 `on_question` 是 coroutine function；server 收回詢問時會取消它，介面應隨之關閉。同步版本在使用者回答前無法得知詢問已收回。必須由人回答，不可交給模型或自動允許。`clients/maccontrol_ask_cli.py` 是可直接執行的終端機範例，從 `/dev/tty` 讀取回答，因此透過標準輸入送文字的代理無法代答。`tests/test_maccontrol_client_questions.py` 以合成 server 與實際 Helper 驗證；真人在終端機回答與「允許」後的實際操作仍為 **NOT RUN**。
+
 離線 `tests/test_maccontrol_mcp_session.py` 只啟動 repository 內的合成 stdio 子程序，測試 sync／async handshake、連續呼叫、結果與錯誤映射、correlation、frame 上限、timeout／取消、提前退出及 cleanup。這只驗證本機 session manager contract；實際 MacControl server 子程序、GUI 與 provider SDK/API 相容性仍為 **NOT RUN／KNOWN ISSUE**，不可視為第 19 項完整驗收。
 
 如果其他程式碼透過同一 MCP session 呼叫 `mac_computer_use`，先呼叫 `adapter.invalidate()`。若 MCP transport timeout、回應無法驗證或 session 狀態不明，adapter 會丟棄本機 token；先取得新截圖、檢查畫面，再交下一個視覺輸入。它不會自動重試。`invalidate()` 只作廢截圖 token，不會解除已固定的 PID／window ID／bundle ID；要換 App 或視窗，請建立新的 adapter instance。

@@ -413,5 +413,10 @@
   "Ask Again": "下次再問",
   "It will be able to read this app’s windows, click and type in it, and paste your clipboard or files into it.": "允許後，它可以讀取這個 App 的視窗，在裡面點按和輸入，並貼上你的剪貼簿內容或檔案。",
   "This app can run commands, so allowing it gives access to everything you can access on this Mac.": "這個 App 可以執行指令，允許它等於讓代理使用你在這台 Mac 上能使用的一切。",
-  "It will be able to see everything on every display, even apps you did not allow. It will be able to click and type in every app except those.": "允許後，它可以看到所有螢幕上的內容，包括你拒絕過的 App；除了那些 App，它可以在任何 App 裡點按和輸入。"
+  "It will be able to see everything on every display, even apps you did not allow. It will be able to click and type in every app except those.": "允許後，它可以看到所有螢幕上的內容，包括你拒絕過的 App；除了那些 App，它可以在任何 App 裡點按和輸入。",
+  "Your answer": "你的選擇",
+  "Allow this agent to use “%@” (%@) with MacControl?": "要允許這個代理透過 MacControl 使用「%1$@」（%2$@）嗎？",
+  "Allow this agent to use the whole screen with MacControl?": "要允許這個代理透過 MacControl 使用整個螢幕嗎？",
+  "Offer “Always Allow”": "提供「永遠允許」選項",
+  "When this is off, every permission ends with the agent’s connection. Turning it off removes the apps you always allowed.": "關閉時，所有許可都在代理的連線結束時失效。關閉這個選項會移除你永遠允許的 App。"
 }

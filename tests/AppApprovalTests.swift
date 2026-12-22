@@ -18,6 +18,8 @@ struct AppApprovalTests {
         policies()
         routes()
         try storage()
+        form()
+        lasting()
         print(failures == 0 ? "OK" : "FAILED \(failures)")
         exit(failures == 0 ? 0 : 1)
     }
@@ -28,6 +30,7 @@ struct AppApprovalTests {
         answers.record(.session, target: notes, process: me)
         check("a session answer is for that agent only", answers.decision(notes, for: me) == .allowed && answers.decision(notes, for: other) == .undecided)
         check("one app says nothing of another", answers.decision(mail, for: me) == .undecided && answers.decision(.screen, for: me) == .undecided)
+        answers.setAllowsAlways(true)
         answers.record(.always, target: mail, process: me)
         check("always is for every agent", answers.decision(mail, for: other) == .allowed)
         answers.record(.deny, target: mail, process: me)
@@ -44,6 +47,7 @@ struct AppApprovalTests {
         for id in ["tw.com.eaman.MacControl", "tw.com.eaman.MacControl.control"] {
             let own = AppApprovalTarget(bundleID: id)!
             var answers = AppApprovals()
+            answers.setAllowsAlways(true)
             answers.record(.always, target: own, process: me)
             answers.record(.always, target: .screen, process: me)
             check("agents never use \(id)", answers.decision(own, for: me) == .denied && answers.isValid)
@@ -60,6 +64,7 @@ struct AppApprovalTests {
         answers.record(.session, target: notes, process: me)
         check("an approved app allows every operation", allows("com.apple.Notes") && allows("com.apple.Notes", .observation) && allows("com.apple.Notes", .backgroundInput))
         check("and nothing else", !allows("com.apple.mail", .observation) && !allows(nil, .observation))
+        answers.setAllowsAlways(true)
         answers.record(.always, target: notes, process: me)
         answers.record(.deny, target: notes, process: me)
         check("a refusal is enforced by every tool", !allows("com.apple.Notes", .observation))
@@ -86,6 +91,37 @@ struct AppApprovalTests {
         check("an unknown tool needs approval too", route("mac_future_tool") == .frontmostApp)
     }
 
+    static func lasting() {
+        var answers = AppApprovals()
+        answers.record(.always, target: notes, process: me)
+        check("without the option an answer is for the session", answers.always.isEmpty && answers.decision(notes, for: me) == .allowed && answers.decision(notes, for: other) == .undecided)
+        check("and only the session is offered", AppApprovalForm(target: notes, appName: nil, offersAlways: false).choices.map(\.answer) == [.session, .deny])
+        let old = try? JSONDecoder().decode(AppApprovals.self, from: Data(#"{"version":1,"sessions":[],"always":[{"bundleID":"com.apple.notes"}]}"#.utf8))
+        check("a lasting answer from an older version no longer counts", old != nil && old?.decision(notes, for: me) == .undecided && old?.allowsAlways == false)
+        answers.setAllowsAlways(true)
+        answers.record(.always, target: mail, process: me)
+        check("with the option it lasts", answers.decision(mail, for: other) == .allowed)
+        answers.setAllowsAlways(false)
+        answers.setAllowsAlways(true)
+        check("turning the option off removes lasting answers", answers.decision(mail, for: other) == .undecided)
+    }
+
+    static func form() {
+        func supports(_ capabilities: [String: Any]) -> Bool { AppApprovalForm.isSupported(initializeParams: ["capabilities": capabilities]) }
+        check("a client that declares forms is asked", supports(["elicitation": ["form": [:] as [String: Any], "url": [:] as [String: Any]]]) && supports(["elicitation": [:] as [String: Any]]))
+        check("others are not", !supports([:]) && !supports(["elicitation": ["url": [:] as [String: Any]]]) && !AppApprovalForm.isSupported(initializeParams: [:]))
+        let form = AppApprovalForm(target: notes, appName: "Notes", offersAlways: true)
+        check("the question is valid JSON", JSONSerialization.isValidJSONObject(form.parameters))
+        check("it names the app and its bundle ID", form.message.contains("Notes") && form.message.contains("com.apple.notes"))
+        check("it warns about apps that run commands", AppApprovalForm(target: AppApprovalTarget(bundleID: "com.apple.Terminal")!, appName: nil, offersAlways: false).message.contains("run commands") && !form.message.contains("run commands"))
+        check("a choice is taken", form.outcome(["action": "accept", "content": ["decision": "Always Allow"]]) == .answered(.always))
+        check("declining refuses", form.outcome(["action": "decline"]) == .answered(.deny))
+        check("closing answers nothing", form.outcome(["action": "cancel"]) == .dismissed)
+        for result in [[:], ["action": "accept"], ["action": "accept", "content": ["decision": "always allow"]], ["action": "accept", "content": ["decision": true]]] as [[String: Any]] {
+            check("an unclear answer allows nothing", form.outcome(result) == .unusable)
+        }
+    }
+
     static func storage() throws {
         let base = FileManager.default.temporaryDirectory.appendingPathComponent("app-approval-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -94,6 +130,7 @@ struct AppApprovalTests {
         func isUnavailable(_ state: AppAccessPolicyStoreState) -> Bool { if case .unavailable = state { return true }; return false }
         check("a new Mac allows nothing", isManaged(AppApprovalStore.policy(at: base)) && !AppApprovalStore.policy(at: base).allows(bundleIdentifier: "com.apple.Notes", operation: .observation))
         var answers = AppApprovals()
+        answers.setAllowsAlways(true)
         answers.record(.always, target: notes, process: me)
         answers.record(.deny, target: mail, process: me)
         try AppApprovalStore.save(answers, at: base)
@@ -103,6 +140,10 @@ struct AppApprovalTests {
         check("a Helper follows them", AppApprovalStore.policy(at: base).allows(bundleIdentifier: "com.apple.notes", operation: .backgroundInput))
         check("without a process identity nothing is allowed", isUnavailable(AppApprovalStore.policy(at: base, process: nil)))
 
+        try AppApprovalStore.update(at: base) { $0.record(.session, target: mail, process: me) }
+        check("an update keeps the other answers", try AppApprovalStore.read(at: base).decision(mail, for: me) == .allowed
+              && AppApprovalStore.read(at: base).decision(notes, for: other) == .allowed)
+
         let request = AppApprovalRequest(process: me, target: mail, client: "Test", askedAt: Date())
         try AppApprovalStore.ask(request, at: base)
         check("a question reaches the app", AppApprovalStore.requests(at: base).map(\.target) == [mail])
@@ -111,6 +152,18 @@ struct AppApprovalTests {
         check("a question can be withdrawn", AppApprovalStore.requests(at: base).isEmpty)
         try AppApprovalStore.ask(AppApprovalRequest(process: other, target: mail, client: "Test", askedAt: Date()), at: base)
         check("a question from an ended agent is ignored", AppApprovalStore.requests(at: base).isEmpty)
+
+        func shows(_ target: AppApprovalTarget, after seconds: TimeInterval = 0) -> Bool {
+            AppApprovalStore.isShowingQuestion(target, at: base, now: Date().addingTimeInterval(seconds))
+        }
+        check("no app shows a question", !shows(notes))
+        try AppApprovalStore.protect(AppApprovalHost(process: me, app: notes, askedAt: Date()), at: base)
+        check("the client that shows a question is known", shows(notes) && !shows(mail))
+        check("it is protected for as long as it may take", shows(notes, after: AppApprovalHost.waitSeconds) && !shows(notes, after: AppApprovalHost.waitSeconds + 31))
+        AppApprovalStore.unprotect(for: me, at: base)
+        check("it is free again afterwards", !shows(notes))
+        try AppApprovalStore.protect(AppApprovalHost(process: other, app: notes, askedAt: Date()), at: base)
+        check("an ended agent blocks no app", !shows(notes))
 
         let file = try CurtainIPCStore.directoryURL(baseDirectory: base, create: true)!.appendingPathComponent("app-approvals.json")
         try CurtainPrivateFile.writeAtomically(Data("{\"version\":1}".utf8), to: file)

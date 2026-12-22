@@ -9,6 +9,8 @@ protocol MCPServer: AnyObject {
     var tools: [[String: Any]] { get }
     // Called with the params of initialize, such as to note the client's name.
     func initialized(_ params: [String: Any])
+    // Called once before anything else, with the way to ask the client something during a tool call.
+    func connected(to client: MCPClient)
     // The result of tools/call: its content, and isError when the call failed. Runs on the main thread, one call
     // at a time; cancellation is set when the client cancels the call.
     func answer(tool name: String, arguments: [String: Any], cancellation: Cancellation) -> [String: Any]
@@ -19,12 +21,32 @@ protocol MCPServer: AnyObject {
     func restore(_ updateState: [String: Any])
 }
 
+// Requests from the server to its client, such as a question for the person using it.
+final class MCPClient {
+    enum Reply {
+        case result([String: Any])
+        // The client answered with an error, such as for a method it does not know.
+        case refused
+        case timedOut
+    }
+
+    private let send: (String, [String: Any], TimeInterval, Cancellation) throws -> Reply
+
+    init(send: @escaping (String, [String: Any], TimeInterval, Cancellation) throws -> Reply) { self.send = send }
+
+    // Waits for the answer on the calling thread. Throws CancelledError when the tool call is cancelled.
+    func request(_ method: String, _ params: [String: Any], timeout: TimeInterval, cancellation: Cancellation) throws -> Reply {
+        try send(method, params, timeout, cancellation)
+    }
+}
+
 let supportedProtocolVersions: Set<String> = [
     "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"
 ]
 
 extension MCPServer {
     func initialized(_ params: [String: Any]) {}
+    func connected(to client: MCPClient) {}
     var canUpdate: Bool { true }
     var updateState: [String: Any] { [:] }
     func restore(_ updateState: [String: Any]) {}
@@ -56,6 +78,9 @@ private final class MCPConnection {
     // The cancellation of each request that is queued or running, by request ID.
     private var active: [String: Cancellation] = [:]
     private var ended = false
+    // The server's own requests that wait for an answer, by ID, and the answers that arrived. Guarded by pending.
+    private var asked: Set<String> = []
+    private var replies: [String: MCPClient.Reply] = [:]
     private let output = NSLock()
     // Held while input is taken and queued, so a new version never starts with part of a message already read.
     private let input = NSLock()
@@ -72,6 +97,7 @@ private final class MCPConnection {
 
     func run(stoppingOnSignals: Bool) {
         if stoppingOnSignals { stopOnSignals() }
+        server.connected(to: MCPClient { [unowned self] in try ask($0, $1, timeout: $2, cancellation: $3) })
         if let handoff = ProgramUpdate.takeHandoff() { resume(handoff) }
         Thread { [self] in read() }.start()
         while let request = next() {
@@ -103,11 +129,42 @@ private final class MCPConnection {
             unfinishedLine = Data()
             pending.lock()
             ended = true
-            pending.signal()
+            pending.broadcast()
             pending.unlock()
             input.unlock()
             return
         }
+    }
+
+    private func ask(_ method: String, _ params: [String: Any], timeout: TimeInterval, cancellation: Cancellation) throws -> MCPClient.Reply {
+        let id = "server-" + UUID().uuidString
+        pending.lock()
+        asked.insert(id)
+        pending.unlock()
+        write(["jsonrpc": "2.0", "id": id, "method": method, "params": params])
+        let deadline = Date().addingTimeInterval(timeout)
+        pending.lock()
+        while replies[id] == nil, !ended, !cancellation.isCancelled, Date() < deadline {
+            // Wakes regularly, because a cancelled call does not signal.
+            pending.wait(until: min(deadline, Date().addingTimeInterval(0.25)))
+        }
+        asked.remove(id)
+        let reply = replies.removeValue(forKey: id)
+        pending.unlock()
+        if let reply { return reply }
+        // The client can then close its question.
+        write(["jsonrpc": "2.0", "method": "notifications/cancelled", "params": ["requestId": id]])
+        try cancellation.check()
+        return .timedOut
+    }
+
+    // An answer to one of the server's own requests. Any other is ignored.
+    private func take(reply message: [String: Any]) {
+        guard let id = message["id"] as? String else { return }
+        pending.lock(); defer { pending.unlock() }
+        guard asked.contains(id) else { return }
+        replies[id] = (message["result"] as? [String: Any]).map { .result($0) } ?? .refused
+        pending.broadcast()
     }
 
     private func take(_ bytes: ArraySlice<UInt8>) {
@@ -184,6 +241,10 @@ private final class MCPConnection {
     }
 
     private func receive(_ message: [String: Any]) {
+        if message["method"] == nil, message["id"] != nil, message["result"] != nil || message["error"] != nil {
+            take(reply: message)
+            return
+        }
         guard let method = message["method"] as? String else {
             send(error: -32600, message: "Missing method", id: message["id"] ?? NSNull())
             return

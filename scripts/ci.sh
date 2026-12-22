@@ -396,6 +396,7 @@ MACCONTROL_RUN_DOCK_APP_ITEM_ACCEPTANCE= MACCONTROL_DOCK_APP_ITEM_USER_IDLE= \
   python3 -B "$project_dir/tests/test_dock_app_item_acceptance.py" --self-test
 MACCONTROL_RUN_DOCK_APP_ITEM_ACCEPTANCE= MACCONTROL_DOCK_APP_ITEM_USER_IDLE= \
   python3 -B "$project_dir/tests/test_dock_app_item_acceptance.py"
+python3 -B "$project_dir/tests/test_app_approval_elicitation.py" "$project_dir/.build/mac-control-mcp"
 python3 "$project_dir/tests/test_protocol.py" "$project_dir/.build/mac-control-mcp"
 python3 -B "$project_dir/tests/test_browser_diagnostics_bridge_integration.py" \
   "$project_dir/.build/mac-control-mcp"
@@ -434,6 +435,7 @@ python3 -B "$project_dir/tests/test_maccontrol_openai_loop.py"
 python3 -B "$project_dir/tests/test_maccontrol_anthropic_loop.py"
 python3 -B "$project_dir/tests/test_maccontrol_provider_sdk.py"
 python3 -B "$project_dir/tests/test_maccontrol_mcp_session.py"
+python3 -B "$project_dir/tests/test_maccontrol_client_questions.py" "$project_dir/.build/mac-control-mcp"
 # Two production MacControlMCPSession clients exercise only the local synthetic Swift fixture and production coordination stores.
 python3 -B "$project_dir/tests/test_session01_mcp_clients.py" \
   "$project_dir/.build/session01-synthetic-mcp-server"
