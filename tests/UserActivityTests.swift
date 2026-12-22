@@ -82,17 +82,31 @@ struct UserActivityTests {
         check("an unidentified app makes every app count", used(LocalInputTimes(keyboard: 50), keys: [editor, nil]).unknownUntil == 50)
         check("no owner under a click makes every app count", used(LocalInputTimes(click: 50)).unknownUntil == 50)
 
-        let real = AgentInputPeriod(start: 10, end: 12, process: nil, usesRealInput: true)
-        let background = AgentInputPeriod(start: 10, end: 12, process: mail, usesRealInput: false)
-        let input = LocalInputTimes(keyboard: 11, click: 13, pointer: 13)
-        check("an agent's own key press is not the person's", input.byPerson([real]) == LocalInputTimes(click: 13, pointer: 13))
-        check("background work never hides the person's input", input.byPerson([background]) == input)
-        let running = AgentInputPeriod(start: 10, end: nil, process: nil, usesRealInput: true)
-        check("a running foreground action explains its input", LocalInputTimes(keyboard: 99).byPerson([running]).isEmpty)
-        check("input before the action is the person's", !LocalInputTimes(keyboard: 9).byPerson([running]).isEmpty)
-        check("an app its own agent action brought forward is not the person's switch",
-              background.explainsActivation(of: mail, at: 12.3) && !background.explainsActivation(of: editor, at: 12.3)
-                && !background.explainsActivation(of: mail, at: 13) && real.explainsActivation(of: editor, at: 11))
+        func period(_ input: AgentInputPeriod.Input?, end: TimeInterval? = 12, app: ActivityProcess? = mail, any: Bool = false) -> AgentInputPeriod {
+            AgentInputPeriod(start: 10, end: end, process: app, input: input, canActivateAnyApp: any)
+        }
+        func during(_ input: LocalInputTimes, _ period: AgentInputPeriod, keys: [ActivityProcess?] = [mail, mail],
+                    click: [ActivityProcess?] = [mail]) -> UserActivityRecord {
+            var record = UserActivityRecord(writer: app, startedAt: 0, frontmost: mail)
+            record.noteInput(input, agentPeriods: [period], keyboardApps: keys, clickApps: click)
+            return record
+        }
+        check("an agent's own key press is not the person's", during(LocalInputTimes(keyboard: 11), period(.keyboard)).lastActivity == 0)
+        check("typing in another app during it is the person's",
+              during(LocalInputTimes(keyboard: 11), period(.keyboard), keys: [mail, editor]).lastUse(of: editor) == 11)
+        check("a click during an agent's typing is the person's", during(LocalInputTimes(click: 11, pointer: 11), period(.keyboard)).lastUse(of: mail) == 11)
+        check("typing during an agent's click is the person's", during(LocalInputTimes(keyboard: 11), period(.pointer)).lastUse(of: mail) == 11)
+        check("a click elsewhere during an agent's click is the person's",
+              during(LocalInputTimes(click: 11), period(.pointer), click: [notes]).lastUse(of: notes) == 11)
+        check("work without real input never hides the person's", during(LocalInputTimes(keyboard: 11), period(nil)).lastUse(of: mail) == 11)
+        check("input around the action is the person's", during(LocalInputTimes(keyboard: 9), period(.keyboard)).lastUse(of: mail) == 9
+                && during(LocalInputTimes(keyboard: 13), period(.keyboard)).lastUse(of: mail) == 13)
+        check("a running action explains its input", during(LocalInputTimes(keyboard: 50), period(.keyboard, end: nil)).lastActivity == 0)
+        check("an action that hangs stops hiding input", during(LocalInputTimes(keyboard: 80), period(.keyboard, end: nil)).lastUse(of: mail) == 80)
+        check("an agent action explains only its own app coming forward",
+              period(nil).explainsActivation(of: mail, at: 12.3) && !period(nil).explainsActivation(of: editor, at: 12.3)
+                && !period(nil).explainsActivation(of: mail, at: 13) && period(nil, any: true).explainsActivation(of: editor, at: 11)
+                && !period(nil, app: nil).explainsActivation(of: nil, at: 11))
     }
 
     static func routes() {
@@ -126,53 +140,60 @@ struct UserActivityTests {
         let paste = UserActivityRoute.resolve(tool: "mac_paste_file", arguments: ["app": "Mail", "background": true], mutatingMenuOperation: false)
         check("pasting uses the app and the clipboard", paste.target == named && paste.usesClipboard)
         let launch = UserActivityRoute.resolve(tool: "mac_launch_app", arguments: ["bundle_id": "a.b"], mutatingMenuOperation: false)
+        check("covering the displays waits for the person", target("mac_curtain_enable", [:]) == .desktop)
+        check("a system prompt waits for the person", target("mac_request_screen_recording", [:]) == .desktop)
+        check("preparing web accessibility uses its app", target("mac_prepare_web_accessibility", ["app": "Mail"]) == named)
         check("a background launch needs no look", launch.target == .app("a.b", pid: nil) && !launch.requiresObservation)
     }
 
     static func observations() {
-        var record = UserActivityRecord(writer: app, startedAt: 100, frontmost: editor)
+        func shown(_ tool: String, _ arguments: [String: Any] = [:], menu: Bool = false) -> AgentLook {
+            AgentLook.shown(tool: tool, arguments: arguments, mutatingMenuOperation: menu)
+        }
+        check("lists show no app", shown("mac_window", ["action": "list"]) == .none && shown("mac_agent_display", ["action": "list"]) == .none
+                && shown("mac_browser_tabs", ["browser": "chrome"]) == .none && shown("mac_dock_app_item", ["app": "Mail"]) == .none)
+        check("a zoom is no new look", shown("mac_computer_use", ["action": "zoom", "app": "Mail"]) == .none)
+        check("a screenshot after an action is", shown("mac_computer_use", ["action": "click", "app": "Mail"]) == .targetApp)
+        check("a tree without an app shows the one in front", shown("mac_ui_tree") == .frontmostApp && shown("mac_ui_tree", ["app": "Mail"]) == .targetApp)
+        check("a display screenshot identifies no app", shown("mac_screenshot") == .desktop)
+        check("a menu press is no look", shown("mac_menu_resolve", ["app": "Mail"], menu: true) == .none)
+
         var times = AgentObservationTimes()
-        _ = times.outdated(by: record)
-        times.noteLook(at: mail, time: 200); times.noteLook(at: editor, time: 201)
-        record.noteUse(of: [editor], at: 210)
-        check("only what was seen of the used app goes", times.outdated(by: record) == .processes([editor]))
-        times.noteLook(at: editor, time: 220)
-        check("a new look keeps its results", times.outdated(by: record) == .processes([]))
-        times.noteLookAtEveryApp(time: 230)
-        check("a look at every app covers each one", times.observedAt(.app(notes)) == 230)
-        record.noteUse(of: nil, at: 240)
-        check("use of an unknown app drops everything", times.outdated(by: record) == .everything)
-        times.noteUnidentifiedLook(time: 250)
-        check("a look at an unknown app does not cover others",
-              times.observedAt(.app(mail)) == 230 && times.observedAt(.desktop) == 250)
-        check("everything is dropped once", times.outdated(by: record) != .everything)
+        times.noteLook(at: notes, time: 45)
+        check("a look at one app says nothing of another", times.observedAt(.app(mail), namedApp: nil) == nil)
+        check("nor of the desktop", times.observedAt(.desktop, namedApp: nil) == nil)
+        check("a foreground action can rely on a look at its app", times.observedAt(.desktop, namedApp: notes) == 45)
+        times.noteLookAtDesktop(time: 50)
+        check("a look at the desktop identifies no app", times.observedAt(.app(mail), namedApp: nil) == nil && times.observedAt(.desktop, namedApp: nil) == 50)
+        check("a look just after use may show the app before it", UserActivityGate.isOutdated(seenAt: 10.4, lastUse: 10)
+                && !UserActivityGate.isOutdated(seenAt: 10.6, lastUse: 10))
+        let record = UserActivityRecord(writer: app, startedAt: 100, frontmost: nil)
+        check("a record nobody refreshes expires", !record.isStale(at: 114) && record.isStale(at: 116) && record.isStale(at: 10))
     }
 
     /// Steps through a session the way MacControl.app and two Helpers share it.
     static func scenarios() {
         var record = UserActivityRecord(writer: app, startedAt: 0, frontmost: editor)
         var first = AgentObservationTimes(), second = AgentObservationTimes()
-        _ = first.outdated(by: record); _ = second.outdated(by: record)
         var worked = 0
         // The person types in the editor for a minute; an agent works in Mail the whole time.
         for second in stride(from: 10.0, through: 70, by: 1) {
             record.noteInput(LocalInputTimes(keyboard: second), keyboardApps: [editor, editor], clickApps: [])
             first.noteLook(at: mail, time: second + 0.1)
-            if decide(record, .app(mail), seen: first.observedAt(.app(mail)), now: second + 0.2) == .allow { worked += 1 }
+            if decide(record, .app(mail), seen: first.observedAt(.app(mail), namedApp: nil), now: second + 0.2) == .allow { worked += 1 }
         }
         check("an agent works through a minute of typing elsewhere", worked == 61)
         // The person moves to Mail. The first agent gives way; the second goes on in Notes.
         second.noteLook(at: notes, time: 70)
         record.noteUse(of: [mail], at: 80); record.frontmost = mail
-        check("the agent gives way in the app the person moved to", decide(record, .app(mail), seen: first.observedAt(.app(mail)), now: 80.3) == .wait(seconds: 30))
-        check("the other agent is not stopped", decide(record, .app(notes), seen: second.observedAt(.app(notes)), now: 80.3) == .allow)
-        check("the first agent's view of Mail is dropped", first.outdated(by: record) == .processes([mail]))
+        check("the agent gives way in the app the person moved to", decide(record, .app(mail), seen: first.observedAt(.app(mail), namedApp: nil), now: 80.3) == .wait(seconds: 30))
+        check("the other agent is not stopped", decide(record, .app(notes), seen: second.observedAt(.app(notes), namedApp: nil), now: 80.3) == .allow)
         // The person returns to the editor and keeps typing there.
         record.noteUse(of: [mail, editor], at: 100); record.frontmost = editor
         record.noteInput(LocalInputTimes(keyboard: 106), keyboardApps: [editor, editor], clickApps: [])
-        check("the old view is still refused", decide(record, .app(mail), seen: first.observedAt(.app(mail)), now: 106) == .observeAgain)
+        check("the old view is still refused", decide(record, .app(mail), seen: first.observedAt(.app(mail), namedApp: nil), now: 106) == .observeAgain)
         first.noteLook(at: mail, time: 106.5)
-        check("the agent goes on by itself after a new look", decide(record, .app(mail), seen: first.observedAt(.app(mail)), now: 107) == .allow)
+        check("the agent goes on by itself after a new look", decide(record, .app(mail), seen: first.observedAt(.app(mail), namedApp: nil), now: 107) == .allow)
         check("foreground work still waits", decide(record, .desktop, seen: 106.5, now: 107) == .wait(seconds: 29))
     }
 
@@ -192,11 +213,12 @@ struct UserActivityTests {
         try CurtainPrivateFile.writeAtomically(Data("{".utf8), to: directory.appendingPathComponent("user-activity"))
         check("a corrupt record is an error", (try? UserActivityStore.read(at: base)) == nil && { do { _ = try UserActivityStore.read(at: base); return false } catch { return true } }())
 
-        let period = AgentInputPeriod(start: 123_456_789.123456, end: 123_456_789.123456, process: me, usesRealInput: true)
+        let period = AgentInputPeriod(start: 123_456_789.123456, end: 123_456_789.123456, process: me, input: .keyboard, canActivateAnyApp: true)
         let presence = HelperActivityPresence(version: 1, process: me, periods: Array(repeating: period, count: HelperActivityPresence.maximumPeriods))
         check("a Helper without presence is not seen as current", UserActivityStore.presence(of: me, at: base) == nil)
         try UserActivityStore.writePresence(presence, at: base)
         check("the largest presence is read back", UserActivityStore.presence(of: me, at: base) == presence)
+        check("running presences are found", UserActivityStore.runningPresences(at: base) == [presence])
         check("presence of an earlier process with the PID does not count",
               UserActivityStore.presence(of: ActivityProcess(pid: me.pid, startSeconds: 1, startMicroseconds: 0), at: base) == nil)
         UserActivityStore.removeAbandonedPresence(at: base)

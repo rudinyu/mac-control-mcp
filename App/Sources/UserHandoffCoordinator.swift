@@ -26,6 +26,11 @@ final class UserHandoffCoordinator: ObservableObject {
     /// Set by the Screen Curtain. Until then the displays count as covered, where any local use pauses every agent.
     var curtainMayCoverDisplays: () -> Bool = { true }
     private var activityRecord: UserActivityRecord?
+    private var clickMonitor: Any?
+    /// Apps the person clicked in since the last check, and the newest click the monitor saw, an agent's included.
+    private var pendingClicks: [(apps: [ActivityProcess?], at: TimeInterval)] = []
+    private var lastSeenClick: TimeInterval = 0
+    private var lastClickLookup: TimeInterval = 0
     private var olderHelperCheck: (at: TimeInterval, found: Bool)?
     private var frontmostApplicationChangeDetector = FrontmostApplicationChangeDetector()
     private lazy var frontmostApplicationActivationMonitor = FrontmostApplicationActivationMonitor(
@@ -120,7 +125,7 @@ final class UserHandoffCoordinator: ObservableObject {
     /// Whether a running Helper cannot check for itself which app the person is using, so its client must restart
     /// before control returns. Reads the process list, so call it for a decision, not while drawing.
     func hasOlderHelper() -> Bool {
-        let found = RunningHelpers.current().hasOlderHelper
+        let found = RunningHelpers.includeOlderOne()
         olderHelperCheck = (ProcessInfo.processInfo.systemUptime, found)
         return found
     }
@@ -278,9 +283,29 @@ final class UserHandoffCoordinator: ObservableObject {
 
     private func startLocalHIDActivityTimer() {
         guard localHIDActivityTimer == nil else { return }
-        localHIDActivityTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.watchForLocalInputAndFrontmostApplication() }
+        let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.watchForLocalInputAndFrontmostApplication() }
         }
+        // Common modes keep it running while a menu is open or an alert waits.
+        RunLoop.main.add(timer, forMode: .common)
+        localHIDActivityTimer = timer
+        clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: Self.clickMask) { [weak self] event in
+            MainActor.assumeIsolated { self?.noteClick(event) }
+        }
+    }
+
+    /// Finds the app under a click when it happens; by the next check the pointer may be over another app. Reads the
+    /// event's time, place, and sender only. Clicks need no permission to watch, unlike keys.
+    private func noteClick(_ event: NSEvent) {
+        lastSeenClick = max(lastSeenClick, event.timestamp)
+        guard !isPaused, !isChanging, activityRecord != nil, let source = event.cgEvent else { return }
+        let sender = Int32(truncatingIfNeeded: source.getIntegerValueField(.eventSourceUnixProcessID))
+        guard sender <= 0 || !RunningHelpers.isHelper(sender) else { return }
+        // Scrolling and dragging send many events; a button press always counts.
+        let isPress = [.leftMouseDown, .rightMouseDown, .otherMouseDown].contains(event.type)
+        guard isPress || event.timestamp - lastClickLookup > 0.1 else { return }
+        lastClickLookup = event.timestamp
+        pendingClicks.append((Self.processes(at: source.location), event.timestamp))
     }
 
     private func watchForLocalInputAndFrontmostApplication() {
@@ -311,6 +336,11 @@ final class UserHandoffCoordinator: ObservableObject {
 
         let change = frontmostApplicationChangeDetector.observe(identity: currentFrontmostApplicationIdentity())
         if change != .unchanged { handleFrontmostApplicationActivation(change) }
+        guard !isPaused, !isChanging else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let record = activityRecord, !pendingClicks.isEmpty || now - record.checkedAt >= UserActivityRecord.heartbeatSeconds {
+            _ = self.record { _ in }
+        }
     }
 
     /// Someone used the keyboard or mouse. Returns false when that paused every agent.
@@ -320,21 +350,25 @@ final class UserHandoffCoordinator: ObservableObject {
             return false
         }
         let clickAge = Self.minimumHIDEventAge(for: Self.mouseUseEventTypes)
-        let periods = RunningHelpers.current().presences.flatMap(\.periods)
         func eventTime(_ age: TimeInterval) -> TimeInterval? {
             guard localHIDActivityDetector.isNewerThanBaseline(age: age, at: uptime) else { return nil }
             return age.isFinite ? uptime - age : uptime
         }
-        let input = LocalInputTimes(keyboard: eventTime(sample.keyboardAge), click: eventTime(clickAge),
-                                    pointer: eventTime(sample.mouseAge)).byPerson(periods)
-        guard restartLocalHIDActivityBaseline() else {
+        var input = LocalInputTimes(keyboard: eventTime(sample.keyboardAge), click: eventTime(clickAge),
+                                    pointer: eventTime(sample.mouseAge))
+        // The monitor already placed this click where it happened.
+        if let click = input.click, click <= lastSeenClick + Self.clickMatchSeconds { input.click = nil }
+        // Continues from the sample just read, so input during this check is seen by the next one.
+        guard localHIDActivityDetector.start(sample: sample, at: uptime) else {
             change(to: true, issueAfterSuccess: localHIDMonitoringUnavailableMessage)
             return false
         }
         guard !input.isEmpty else { return true }
+        let periods = UserActivityStore.runningPresences().flatMap(\.periods)
         return record { [previous = activityRecord?.frontmost] in
             // Keys such as Command-Tab can move to another app before this check, so both apps count.
-            $0.noteInput(input, keyboardApps: [previous, Self.frontmostProcess()], clickApps: Self.processesUnderPointer())
+            $0.noteInput(input, agentPeriods: periods, keyboardApps: [previous, Self.frontmostProcess()],
+                         clickApps: CGEvent(source: nil).map { Self.processes(at: $0.location) } ?? [nil])
         }
     }
 
@@ -345,17 +379,18 @@ final class UserHandoffCoordinator: ObservableObject {
         return hasOlderHelper()
     }
 
-    /// The apps whose windows are under the pointer, down to the first ordinary window, so a see-through panel in
+    /// The apps whose windows are at a point, down to the first ordinary window, so a see-through panel in
     /// front does not hide the app that took the click. Reads only owners, layers, and frames.
-    private static func processesUnderPointer() -> [ActivityProcess?] {
-        guard let point = CGEvent(source: nil)?.location,
-              let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+    private static func processes(at point: CGPoint) -> [ActivityProcess?] {
+        guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                        kCGNullWindowID) as? [[String: Any]] else { return [nil] }
         var owners: [ActivityProcess?] = []
         for window in windows {
             guard let bounds = window[kCGWindowBounds as String] as? NSDictionary,
                   let frame = CGRect(dictionaryRepresentation: bounds), frame.contains(point),
-                  let pid = window[kCGWindowOwnerPID as String] as? NSNumber else { continue }
+                  let pid = window[kCGWindowOwnerPID as String] as? NSNumber,
+                  // macOS draws the menu bar itself; a click there goes to the app in front.
+                  window[kCGWindowOwnerName as String] as? String != "Window Server" else { continue }
             owners.append(ActivityProcess(pid: pid.int32Value))
             if (window[kCGWindowLayer as String] as? NSNumber)?.intValue == 0 { return owners }
         }
@@ -373,6 +408,7 @@ final class UserHandoffCoordinator: ObservableObject {
         let record = UserActivityRecord(writer: writer, startedAt: ProcessInfo.processInfo.systemUptime, frontmost: front)
         guard (try? UserActivityStore.write(record)) != nil else { return false }
         activityRecord = record
+        pendingClicks.removeAll()
         return true
     }
 
@@ -382,12 +418,17 @@ final class UserHandoffCoordinator: ObservableObject {
             change(to: true, issueAfterSuccess: localHIDMonitoringUnavailableMessage)
             return false
         }
+        for click in pendingClicks { record.noteInput(LocalInputTimes(click: click.at), keyboardApps: [], clickApps: click.apps) }
+        pendingClicks.removeAll()
         update(&record)
+        record.checkedAt = ProcessInfo.processInfo.systemUptime
         do {
             try UserActivityStore.write(record)
             activityRecord = record
             return true
         } catch {
+            // Without further checks the saved record expires, so agents stop even if the pause cannot be saved either.
+            activityRecord = nil
             change(to: true, issueAfterSuccess: localHIDMonitoringUnavailableMessage)
             return false
         }
@@ -405,7 +446,7 @@ final class UserHandoffCoordinator: ObservableObject {
         _ = establishFrontmostApplicationBaseline()
         let front = Self.frontmostProcess()
         guard front != activityRecord?.frontmost || front == nil else { return }
-        let periods = RunningHelpers.current().presences.flatMap(\.periods)
+        let periods = UserActivityStore.runningPresences().flatMap(\.periods)
         let agentDidIt = periods.contains { $0.explainsActivation(of: front, at: uptime) }
         _ = record {
             $0.frontmost = front
@@ -455,7 +496,12 @@ final class UserHandoffCoordinator: ObservableObject {
         return ages.min() ?? .nan
     }
 
-    private static let olderHelperCheckSeconds: TimeInterval = 5
+    private static let olderHelperCheckSeconds: TimeInterval = 2
+    private static let clickMatchSeconds: TimeInterval = 0.05
+    private static let clickMask: NSEvent.EventTypeMask = [
+        .leftMouseDown, .rightMouseDown, .otherMouseDown,
+        .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .scrollWheel,
+    ]
 
     /// Mouse events that use an app, unlike moving the pointer over it.
     private static let mouseUseEventTypes: [CGEventType] = [

@@ -360,7 +360,7 @@ MacControl.app must be running for this. Agents give way only in the app you use
 
 A refused call returns `BUSY` with the seconds to wait, and sends nothing. Afterwards the agent must observe the app again: older screenshots and refs of that app stop working, and the first action returns `STALE_SCREENSHOT` until then. You do not return control or restart anything. An agent that has already stopped its loop has to be asked to continue.
 
-In a browser the whole app counts, so agents also wait when you use another tab. An action that is already running finishes first.
+In a browser the whole app counts, so agents also wait when you use another tab. An action that is already running finishes first, and an action sent within about a quarter of a second of your input can still reach the app. `mac_curtain_enable` and `mac_request_screen_recording` also wait for 30 seconds without local input. If MacControl.app stops responding, agents are refused after 15 seconds; if it is not running, nothing tracks your use and agents do not give way.
 
 Every agent still pauses, until you return control from the menu, when you choose **Stop Queued MacControl Input**, when someone uses the Mac while the Screen Curtain is on, when MacControl cannot monitor local input, or when you use the Mac while a Helper from before 0.128.21 is running. Only that last case needs the client restarted.
 

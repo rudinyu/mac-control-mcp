@@ -46,11 +46,19 @@ struct UserActivityRecord: Codable, Equatable {
     private(set) var lastActivity: TimeInterval
     private(set) var apps: [AppUse] = []
     var frontmost: ActivityProcess?
+    /// When MacControl.app last confirmed that it was watching. An old time means it hangs, so nothing here is certain.
+    var checkedAt: TimeInterval
+
+    static let heartbeatSeconds: TimeInterval = 5
+    static let staleAfterSeconds: TimeInterval = 15
+
+    func isStale(at now: TimeInterval) -> Bool { abs(now - checkedAt) > Self.staleAfterSeconds }
 
     init(writer: ActivityProcess, startedAt: TimeInterval, frontmost: ActivityProcess?) {
         self.writer = writer
         unknownUntil = startedAt
         lastActivity = startedAt
+        checkedAt = startedAt
         self.frontmost = frontmost
     }
 
@@ -74,17 +82,29 @@ struct UserActivityRecord: Codable, Equatable {
     }
 
     /// Records the person's latest keyboard, click, and pointer events. Keys go to the app in front and a click to the
-    /// app under the pointer; moving the pointer uses no app. An app that is nil could not be identified.
-    mutating func noteInput(_ input: LocalInputTimes, keyboardApps: @autoclosure () -> [ActivityProcess?],
+    /// app under the pointer; moving the pointer uses no app. An app that is nil could not be identified. Input that a
+    /// running foreground action can explain is the agent's own only in the app that action works on.
+    mutating func noteInput(_ input: LocalInputTimes, agentPeriods: [AgentInputPeriod] = [],
+                            keyboardApps: @autoclosure () -> [ActivityProcess?],
                             clickApps: @autoclosure () -> [ActivityProcess?]) {
-        if let pointer = input.pointer { noteUse(of: [], at: pointer) }
-        if let keyboard = input.keyboard { noteUse(ofAny: keyboardApps(), at: keyboard) }
-        if let click = input.click { noteUse(ofAny: clickApps(), at: click) }
+        func explaining(_ kind: AgentInputPeriod.Input, _ time: TimeInterval) -> [AgentInputPeriod] {
+            agentPeriods.filter { $0.explainsInput(kind, at: time) }
+        }
+        if let pointer = input.pointer, explaining(.pointer, pointer).isEmpty { noteUse(of: [], at: pointer) }
+        if let keyboard = input.keyboard {
+            noteUse(ofAny: keyboardApps(), at: keyboard, explainedBy: explaining(.keyboard, keyboard))
+        }
+        if let click = input.click {
+            noteUse(ofAny: clickApps(), at: click, explainedBy: explaining(.pointer, click))
+        }
     }
 
-    private mutating func noteUse(ofAny apps: [ActivityProcess?], at time: TimeInterval) {
-        noteUse(of: Set(apps.compactMap { $0 }), at: time)
-        if apps.isEmpty || apps.contains(where: { $0 == nil }) { noteUse(of: nil, at: time) }
+    private mutating func noteUse(ofAny apps: [ActivityProcess?], at time: TimeInterval, explainedBy periods: [AgentInputPeriod]) {
+        let agentApps = Set(periods.compactMap(\.process))
+        let used = apps.filter { app in app.map { !agentApps.contains($0) } ?? true }
+        guard periods.isEmpty || !used.isEmpty else { return }
+        noteUse(of: Set(used.compactMap { $0 }), at: time)
+        if apps.isEmpty || used.contains(where: { $0 == nil }) { noteUse(of: nil, at: time) }
     }
 
     func lastUse(of process: ActivityProcess) -> TimeInterval? {
@@ -92,7 +112,7 @@ struct UserActivityRecord: Codable, Equatable {
     }
 
     var isValid: Bool {
-        unknownUntil.isFinite && lastActivity.isFinite && apps.count <= Self.maximumApps && apps.allSatisfy { $0.at.isFinite }
+        unknownUntil.isFinite && lastActivity.isFinite && apps.count <= Self.maximumApps && checkedAt.isFinite && apps.allSatisfy { $0.at.isFinite }
     }
 }
 
@@ -103,14 +123,6 @@ struct LocalInputTimes: Equatable {
     var click: TimeInterval?
     /// Any mouse event, including a pointer that only moved.
     var pointer: TimeInterval?
-
-    /// Leaves out events that an agent's own foreground action explains.
-    func byPerson(_ agentPeriods: [AgentInputPeriod]) -> LocalInputTimes {
-        func person(_ time: TimeInterval?) -> TimeInterval? {
-            time.flatMap { time in agentPeriods.contains { $0.explainsInput(at: time) } ? nil : time }
-        }
-        return LocalInputTimes(keyboard: person(keyboard), click: person(click), pointer: person(pointer))
-    }
 
     var isEmpty: Bool { keyboard == nil && click == nil && pointer == nil }
 }
@@ -154,11 +166,18 @@ enum UserActivityGate {
         return elapsed < backgroundQuietSeconds ? max(1, Int((backgroundQuietSeconds - elapsed).rounded(.up))) : nil
     }
 
-    /// Whether the agent's last look, if any, is older than the person's last use.
+    /// Local use reaches the record at the next check, so a look this soon after it may show the app before the use.
+    static let reportingDelaySeconds: TimeInterval = 0.5
+
+    static func isOutdated(seenAt: TimeInterval, lastUse: TimeInterval) -> Bool {
+        seenAt - reportingDelaySeconds <= lastUse
+    }
+
+    /// Whether what the agent saw, if anything, may be from before the person's last use.
     static func observationIsStale(_ record: UserActivityRecord, scope: UserActivityScope,
                                    observedAt: TimeInterval?) -> Bool {
         guard let used = lastUse(record, scope: scope) else { return false }
-        if let observedAt { return observedAt <= used }
+        if let observedAt { return isOutdated(seenAt: observedAt, lastUse: used) }
         // Nothing was observed, so nothing is out of date unless the person is known to have used the app.
         if case .app(let process) = scope { return record.lastUse(of: process) != nil }
         return record.lastActivity > record.unknownUntil
@@ -185,23 +204,33 @@ enum UserActivityGate {
 
 /// A Helper's own actions, so MacControl.app does not mistake them for the person at the Mac.
 struct AgentInputPeriod: Codable, Equatable {
+    enum Input: String, Codable { case keyboard, pointer }
+
     let start: TimeInterval
     /// nil while the action is still running.
     var end: TimeInterval?
-    /// The one app the action was sent to, or nil when it can bring any app to the front.
+    /// The app the action works on, or nil when it is not known.
     let process: ActivityProcess?
-    /// The action uses the real pointer or keyboard, which macOS may count as local input.
-    let usesRealInput: Bool
+    /// The real device the action uses, which macOS may count as local input.
+    let input: Input?
+    /// The action can bring apps other than its own to the front.
+    let canActivateAnyApp: Bool
 
     static let inputMargin: TimeInterval = 0.05
     static let activationMargin: TimeInterval = 0.5
+    /// A Helper that hangs in an action must not hide the person's input for good.
+    static let maximumSeconds: TimeInterval = 60
 
-    func explainsInput(at time: TimeInterval) -> Bool {
-        usesRealInput && time >= start - Self.inputMargin && time <= (end ?? .infinity) + Self.inputMargin
+    private func contains(_ time: TimeInterval, before: TimeInterval, after: TimeInterval) -> Bool {
+        time >= start - before && time <= min(end ?? .infinity, start + Self.maximumSeconds) + after
+    }
+
+    func explainsInput(_ kind: Input, at time: TimeInterval) -> Bool {
+        input == kind && contains(time, before: Self.inputMargin, after: Self.inputMargin)
     }
 
     func explainsActivation(of activated: ActivityProcess?, at time: TimeInterval) -> Bool {
-        (process == nil || process == activated) && time >= start && time <= (end ?? .infinity) + Self.activationMargin
+        (canActivateAnyApp || (process != nil && process == activated)) && contains(time, before: 0, after: Self.activationMargin)
     }
 }
 
@@ -262,6 +291,16 @@ enum UserActivityStore {
         return presence
     }
 
+    /// Every Helper with a presence that still runs. Cheaper than looking through all processes.
+    static func runningPresences(at baseDirectory: URL? = nil) -> [HelperActivityPresence] {
+        guard let directory = try? presenceDirectory(baseDirectory, create: false),
+              let files = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else { return [] }
+        return files.compactMap { file in
+            Int32(file.deletingPathExtension().lastPathComponent).flatMap(ActivityProcess.init(pid:))
+                .flatMap { presence(of: $0, at: baseDirectory) }
+        }
+    }
+
     static func removePresence(of process: ActivityProcess, at baseDirectory: URL? = nil) {
         guard presence(of: process, at: baseDirectory) != nil,
               let directory = try? presenceDirectory(baseDirectory, create: false) else { return }
@@ -296,34 +335,30 @@ enum UserActivityStore {
     }
 }
 
-/// The Helper processes this user is running now.
-struct RunningHelpers {
+/// Finds the Helper processes this user is running now.
+enum RunningHelpers {
     static let programName = "mac-control-mcp"
     /// A Helper needs a moment after it starts to write its presence.
     static let startupSeconds: TimeInterval = 2
 
-    let presences: [HelperActivityPresence]
-    /// A Helper from before MacControl 0.128.21, which only stops for a pause of every agent.
-    let hasOlderHelper: Bool
-
-    static func current(at baseDirectory: URL? = nil, now: Date = Date()) -> RunningHelpers {
+    /// Whether a Helper from before MacControl 0.128.21 runs, which only stops for a pause of every agent.
+    static func includeOlderOne(at baseDirectory: URL? = nil, now: Date = Date()) -> Bool {
         let count = proc_listallpids(nil, 0)
         var pids = [pid_t](repeating: 0, count: Int(max(count, 0)) + 64)
         let filled = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size))
         // Without a process list an older Helper could go unseen, so assume there is one.
-        guard count > 0, filled > 0 else { return RunningHelpers(presences: [], hasOlderHelper: true) }
-        var presences: [HelperActivityPresence] = []
-        var older = false
-        for pid in pids.prefix(Int(filled)) where pid > 0 {
-            guard let info = ActivityProcess.info(pid), info.pbi_uid == geteuid(), info.pbi_status != UInt32(SZOMB),
-                  name(info) == programName, let process = ActivityProcess(pid: pid) else { continue }
-            if let presence = UserActivityStore.presence(of: process, at: baseDirectory) {
-                presences.append(presence)
-            } else if now.timeIntervalSince1970 - TimeInterval(info.pbi_start_tvsec) > startupSeconds {
-                older = true
-            }
+        guard count > 0, filled > 0 else { return true }
+        return pids.prefix(Int(filled)).contains { pid in
+            guard pid > 0, let info = ActivityProcess.info(pid), info.pbi_uid == geteuid(), info.pbi_status != UInt32(SZOMB),
+                  name(info) == programName, let process = ActivityProcess(pid: pid) else { return false }
+            return UserActivityStore.presence(of: process, at: baseDirectory) == nil
+                && now.timeIntervalSince1970 - TimeInterval(info.pbi_start_tvsec) > startupSeconds
         }
-        return RunningHelpers(presences: presences, hasOlderHelper: older)
+    }
+
+    /// Whether this process is a Helper, whose input events are an agent's and not the person's.
+    static func isHelper(_ pid: Int32) -> Bool {
+        ActivityProcess.info(pid).map { name($0) == programName } ?? false
     }
 
     private static func name(_ info: proc_bsdinfo) -> String {

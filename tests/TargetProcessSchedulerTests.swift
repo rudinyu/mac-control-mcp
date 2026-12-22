@@ -455,7 +455,7 @@ private enum TargetProcessSchedulerTests {
             && validator.contains("TargetProcessObservationPolicy.accepts")
             && validator.contains(".staleRef")
         let handlerDispatchFollowsValidation = callTool.range(
-            of: "let result = try { () throws -> [String: Any] in") != nil
+            of: "result = try { () throws -> [String: Any] in") != nil
         check("stale window and field refs are generation-checked before handler dispatch",
               validatesWindowAndFieldInputs && handlerDispatchFollowsValidation)
     }

@@ -22,13 +22,16 @@ struct UserActivityRoute: Equatable {
     var desktopReason: String?
     /// The action can bring an app to the front.
     var canActivateApps = false
+    /// The real device a foreground action uses.
+    var realInput: AgentInputPeriod.Input?
 
     static let none = UserActivityRoute(target: .none)
 
     static func resolve(tool: String, arguments: [String: Any], mutatingMenuOperation: Bool) -> UserActivityRoute {
-        func desktop(_ reason: String, requiresObservation: Bool = true) -> UserActivityRoute {
+        func desktop(_ reason: String, requiresObservation: Bool = true,
+                     input: AgentInputPeriod.Input? = nil) -> UserActivityRoute {
             UserActivityRoute(target: .desktop, requiresObservation: requiresObservation,
-                              desktopReason: reason, canActivateApps: true)
+                              desktopReason: reason, canActivateApps: true, realInput: input)
         }
         func app(_ pid: Int32? = nil) -> UserActivityRoute {
             guard let name = text(arguments["app"]) else { return desktop("no_app_named") }
@@ -42,7 +45,8 @@ struct UserActivityRoute: Equatable {
         let action = arguments["action"] as? String ?? ""
         switch tool {
         case "mac_mouse", "mac_scroll", "mac_type_text", "mac_key":
-            return background == true ? app() : desktop("background_not_requested")
+            return background == true ? app() : desktop("background_not_requested",
+                                                        input: ["mac_type_text", "mac_key"].contains(tool) ? .keyboard : .pointer)
         case "mac_paste_file", "mac_paste_clipboard":
             guard background == true else { return desktop("background_not_requested") }
             var route = app()
@@ -55,7 +59,9 @@ struct UserActivityRoute: Equatable {
             }
             guard ["click", "double_click", "triple_click", "right_click", "middle_click",
                    "move", "drag", "scroll", "type", "key"].contains(action) else { return .none }
-            guard runsInBackground else { return desktop("background_not_requested") }
+            guard runsInBackground else {
+                return desktop("background_not_requested", input: ["type", "key"].contains(action) ? .keyboard : .pointer)
+            }
             return app((arguments["pid"] as? NSNumber).flatMap { Int32(exactly: $0) })
         case "mac_ax_action":
             // An Accessibility action never activates its app, except for these two.
@@ -91,6 +97,14 @@ struct UserActivityRoute: Equatable {
             return text(arguments["bundle_id"]).map {
                 UserActivityRoute(target: .app($0, pid: nil), requiresObservation: false, canActivateApps: true)
             } ?? .none
+        case "mac_curtain_enable":
+            return desktop("covers_displays", requiresObservation: false)
+        case "mac_request_screen_recording":
+            return desktop("shows_system_prompt", requiresObservation: false)
+        case "mac_prepare_web_accessibility":
+            var route = app()
+            route.requiresObservation = false
+            return route
         default:
             return .none
         }
@@ -107,47 +121,45 @@ struct UserActivityRoute: Equatable {
     }
 }
 
-/// When this Helper last looked at each app, compared with when the person last used it.
-struct AgentObservationTimes {
-    private var apps: [ActivityProcess: TimeInterval] = [:]
-    private var everyApp: TimeInterval?
-    private var latest: TimeInterval?
-    private var unknownUntil: TimeInterval?
+/// What a finished call showed the agent. Only pixels, an element tree, or page contents count as looking at an app;
+/// lists of windows, menus, or records do not, and neither does a zoom into an earlier image.
+enum AgentLook: Equatable {
+    case none
+    /// The app the call names or its reference belongs to.
+    case targetApp
+    case frontmostApp
+    case browser
+    /// Whatever the displays showed, which identifies no single app.
+    case desktop
 
-    mutating func noteLook(at process: ActivityProcess, time: TimeInterval) {
-        apps[process] = max(time, apps[process] ?? time)
-        latest = max(time, latest ?? time)
-    }
-
-    mutating func noteLookAtEveryApp(time: TimeInterval) {
-        everyApp = max(time, everyApp ?? time)
-        latest = max(time, latest ?? time)
-    }
-
-    /// A look whose app is not known proves only that the agent has seen the desktop.
-    mutating func noteUnidentifiedLook(time: TimeInterval) { latest = max(time, latest ?? time) }
-
-    func observedAt(_ scope: UserActivityScope) -> TimeInterval? {
-        switch scope {
-        case .none: nil
-        case .desktop: latest
-        case .app(let process): [apps[process], everyApp].compactMap { $0 }.max()
+    static func shown(tool: String, arguments: [String: Any], mutatingMenuOperation: Bool) -> AgentLook {
+        let namesTarget = arguments["app"] != nil || arguments["root"] != nil || arguments["owner_window_ref"] != nil
+        switch tool {
+        case "mac_ui_tree", "mac_find": return namesTarget ? .targetApp : .frontmostApp
+        case "mac_dialog_inspect": return .targetApp
+        case "mac_screenshot", "mac_screenshot_markup": return namesTarget ? .targetApp : .desktop
+        case "mac_menu_resolve": return mutatingMenuOperation ? .none : .targetApp
+        case "mac_computer_use": return arguments["action"] as? String == "zoom" ? .none : .targetApp
+        case "mac_browser_snapshot": return .browser
+        default: return .none
         }
     }
+}
 
-    enum Outdated: Equatable {
-        case processes([ActivityProcess])
-        case everything
-    }
+/// When this Helper last looked at each app, for actions that carry no screenshot or reference of their own.
+struct AgentObservationTimes {
+    private var apps: [ActivityProcess: TimeInterval] = [:]
+    private var desktop: TimeInterval?
 
-    /// What this Helper saw before the person's last use, whose screenshots and references must go.
-    mutating func outdated(by record: UserActivityRecord) -> Outdated {
-        defer { unknownUntil = record.unknownUntil }
-        if unknownUntil != record.unknownUntil, let latest, latest <= record.unknownUntil { return .everything }
-        return .processes(record.apps.map(\.process).filter { process in
-            let scope = UserActivityScope.app(process)
-            return observedAt(scope) != nil
-                && UserActivityGate.observationIsStale(record, scope: scope, observedAt: observedAt(scope))
-        })
+    mutating func noteLook(at process: ActivityProcess, time: TimeInterval) { apps[process] = max(time, apps[process] ?? time) }
+    mutating func noteLookAtDesktop(time: TimeInterval) { desktop = max(time, desktop ?? time) }
+
+    /// For the desktop, a look at the app the action names counts too.
+    func observedAt(_ scope: UserActivityScope, namedApp: ActivityProcess?) -> TimeInterval? {
+        switch scope {
+        case .none: nil
+        case .app(let process): apps[process]
+        case .desktop: [desktop, namedApp.flatMap { apps[$0] }].compactMap { $0 }.max()
+        }
     }
 }
