@@ -2585,6 +2585,8 @@ private final class MacControlServer: MCPServer {
         let observedAt = observationTime(args, scope: scope)
         dropOutdatedObservations(record)
         guard scope == .none || !record.isStale(at: now) else {
+            // MacControl.app keeps no record during a pause, which is then the reason to give.
+            if userHandoffIsPaused() { throw ToolFailure(Self.userHandoffPausedMessage, .setup) }
             throw ToolFailure("MacControl.app has stopped reporting which app the user is using, so nothing was sent. Reopen MacControl.app if this continues.", .setup)
         }
         let decision = UserActivityGate.decide(record, scope: scope, observedAt: observedAt,
@@ -2617,7 +2619,10 @@ private final class MacControlServer: MCPServer {
         if let oldest = referenceTimes.min() { return oldest }
         var named: ActivityProcess?
         if scope == .desktop, let app = activityApp(args, scope: scope) { named = ActivityProcess(pid: app.processIdentifier) }
-        return agentObservationTimes.observedAt(scope, namedApp: named)
+        let look = agentObservationTimes.observedAt(scope, namedApp: named)
+        // Display coordinates without an ID refer to the latest display capture, which any use of an app discards.
+        guard scope == .desktop, args["app"] == nil, let capture = lastCapture, case .display = capture.coordinates else { return look }
+        return max(look ?? capture.lookedAt, capture.lookedAt)
     }
 
     /// Screenshots and references from before the person used their app must not steer a later action.
@@ -2652,7 +2657,14 @@ private final class MacControlServer: MCPServer {
             guard let pid = frontmostBefore, focusedApp()?.processIdentifier == pid, let process = ActivityProcess(pid: pid) else { return }
             agentObservationTimes.noteLook(at: process, time: lookStartedAt)
         case .targetApp, .browser:
-            guard let app = activityApp(args, scope: scope), let process = ActivityProcess(pid: app.processIdentifier) else { return }
+            // An app read on its own is what a later foreground action without a named app relies on, so it counts for
+            // the desktop too when it is in front. A browser that runs twice can only be acted on as the desktop.
+            let app = activityApp(args, scope: scope)
+            if scope == .desktop || (look == .browser && app == nil)
+                || (app != nil && app?.processIdentifier == focusedApp()?.processIdentifier) {
+                agentObservationTimes.noteLookAtDesktop(time: lookStartedAt)
+            }
+            guard let app, let process = ActivityProcess(pid: app.processIdentifier) else { return }
             agentObservationTimes.noteLook(at: process, time: lookStartedAt)
         }
     }
@@ -2697,13 +2709,16 @@ private final class MacControlServer: MCPServer {
     private func activityApp(_ args: [String: Any], scope: UserActivityScope) -> NSRunningApplication? {
         func running(_ pid: pid_t?) -> NSRunningApplication? { pid.flatMap { NSRunningApplication(processIdentifier: $0) } }
         if case .app(let process) = scope { return running(process.pid) }
-        for key in ["ref", "window", "root", "owner_window_ref"] {
+        for key in ["ref", "window", "root", "owner_window_ref"] where args["browser"] == nil {
             guard let name = args[key] as? String else { continue }
             guard case .found(let ref) = refs.lookup(name) else { return nil }
             return running(ref.pid)
         }
         if let query = args["app"] as? String {
-            return running(resolveScheduledTargetIdentity(.appQuery(query, pid: nil))?.pid)
+            let pid = (args["pid"] as? NSNumber).flatMap { Int32(exactly: $0) }
+            // Menu bar tools also reach apps without a Dock icon.
+            return running((resolveScheduledTargetIdentity(.appQuery(query, pid: pid))
+                ?? resolveScheduledTargetIdentity(.menuBarExtraAppQuery(query, pid: pid)))?.pid)
         }
         if let kind = args["browser"] as? String {
             guard case .app(let process) = userActivityScope(UserActivityRoute(target: .browser(kind))) else { return nil }
@@ -3298,6 +3313,9 @@ private final class MacControlServer: MCPServer {
 
         // A cancelled call must not leave a request that covers the displays afterwards.
         try cancellation.check()
+        // The person may have come back while this call waited for the input lock.
+        let route = UserActivityRoute.resolve(tool: "mac_curtain_enable", arguments: [:], mutatingMenuOperation: false)
+        try giveWayToUser(args: [:], route: route, scope: .desktop, activity: nil)
         let requestDeadline: Date
         do {
             requestDeadline = try CurtainIPCStore.writeEnableRequest(coordinatorID: publication.coordinatorID)

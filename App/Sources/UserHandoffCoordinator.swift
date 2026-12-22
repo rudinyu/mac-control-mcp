@@ -27,6 +27,8 @@ final class UserHandoffCoordinator: ObservableObject {
     var curtainMayCoverDisplays: () -> Bool = { true }
     private var activityRecord: UserActivityRecord?
     private var clickMonitor: Any?
+    /// Keeps macOS from slowing the checks of a menu bar app, which would make agents wait for a record that expired.
+    private var monitoringActivity: NSObjectProtocol?
     /// Apps the person clicked in since the last check, and the newest click the monitor saw, an agent's included.
     private var pendingClicks: [(apps: [ActivityProcess?], at: TimeInterval)] = []
     private var lastSeenClick: TimeInterval = 0
@@ -289,6 +291,8 @@ final class UserHandoffCoordinator: ObservableObject {
         // Common modes keep it running while a menu is open or an alert waits.
         RunLoop.main.add(timer, forMode: .common)
         localHIDActivityTimer = timer
+        monitoringActivity = ProcessInfo.processInfo.beginActivity(
+            options: .userInitiatedAllowingIdleSystemSleep, reason: "Watching which app the user is using")
         clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: Self.clickMask) { [weak self] event in
             MainActor.assumeIsolated { self?.noteClick(event) }
         }
