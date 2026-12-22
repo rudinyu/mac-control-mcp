@@ -44,12 +44,35 @@ def alive(pid, wait=3):
         time.sleep(0.1)
 
 
-def docker_ready():
-    docker = shutil.which("docker") or "/usr/local/bin/docker"
-    try:
-        return subprocess.run([docker, "image", "inspect", IMAGE], capture_output=True, timeout=30).returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
-        return False
+def find_runtime():
+    """The runtime the sandbox tests use, as (MAC_EXEC_RUNTIME value, program), or None when neither has the image."""
+    requested = os.environ.get("MAC_EXEC_RUNTIME")
+    for kind, name in (("docker", "docker"), ("apple", "container")):
+        if requested not in (None, kind):
+            continue
+        program = shutil.which(name) or f"/usr/local/bin/{name}"
+        try:
+            if subprocess.run([program, "image", "inspect", IMAGE], capture_output=True, timeout=30).returncode == 0:
+                return kind, program
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return None
+
+
+RUNTIME = find_runtime()
+
+
+def sandbox_containers():
+    """The names of every sandbox container, running or not."""
+    kind, program = RUNTIME
+    if kind == "docker":
+        listed = subprocess.run([program, "ps", "-a", "--filter", "label=mac-exec=1", "--format", "{{.Names}}"],
+                                capture_output=True, text=True, check=True, timeout=30).stdout
+        return listed.split()
+    listed = subprocess.run([program, "list", "--all", "--format", "json"],
+                            capture_output=True, text=True, check=True, timeout=30).stdout
+    configurations = [container["configuration"] for container in json.loads(listed)]
+    return [c["id"] for c in configurations if (c.get("labels") or {}).get("mac-exec") == "1"]
 
 
 class Server:
@@ -529,10 +552,14 @@ class HostExecTests(unittest.TestCase):
             shutil.rmtree(folder)
 
 
-@unittest.skipUnless(docker_ready(), "Docker or the mac-exec-sandbox image is not available")
+def SandboxServer(**env):
+    return Server(MAC_EXEC_RUNTIME=RUNTIME[0], **env)
+
+
+@unittest.skipUnless(RUNTIME, "no container runtime has the mac-exec-sandbox image")
 class SandboxTests(unittest.TestCase):
     def setUp(self):
-        self.server = Server()
+        self.server = SandboxServer()
 
     def tearDown(self):
         self.server.close()
@@ -559,33 +586,59 @@ class SandboxTests(unittest.TestCase):
         self.assertTrue(result["stdout"].strip().endswith("done"))
 
     def test_timeout_stops_the_container(self):
+        before = set(sandbox_containers())
         result = self.server.ok("sandbox_exec", command="sleep 60", timeout_seconds=2)
         self.assertTrue(result["timed_out"])
-        docker = shutil.which("docker") or "/usr/local/bin/docker"
-        running = subprocess.run([docker, "ps", "-q", "--filter", "label=mac-exec=1"], capture_output=True, text=True).stdout
-        self.assertEqual(running.strip(), "")
+        self.assertEqual(set(sandbox_containers()) - before, set())
+
+    def start_container(self, name, *labels):
+        subprocess.run([RUNTIME[1], "run", "-d", "--rm", "--name", name, *labels, IMAGE, "sleep", "300"],
+                       capture_output=True, check=True, timeout=60)
+        self.addCleanup(subprocess.run, [RUNTIME[1], "rm", "-f", name], capture_output=True)
 
     def test_containers_left_by_an_ended_server_are_removed(self):
-        docker = shutil.which("docker") or "/usr/local/bin/docker"
         # Named as if started by a server with process ID 1 at time 1; launchd started at another time.
         name = "mac-exec-o1.1-leftover-test"
-        subprocess.run([docker, "run", "-d", "--rm", "--name", name, "--label", "mac-exec=1", IMAGE, "sleep", "300"],
-                       capture_output=True, check=True, timeout=60)
-        try:
-            self.server.ok("sandbox_exec", command="true")
-            listed = subprocess.run([docker, "ps", "-a", "-q", "--filter", f"name=^{name}$"], capture_output=True, text=True).stdout
-            self.assertEqual(listed.strip(), "")
-            removed = [entry["containers"] for entry in self.server.audit_entries() if entry.get("event") == "remove_leftovers"]
-            self.assertIn(name, sum(removed, []))
-        finally:
-            subprocess.run([docker, "rm", "-f", name], capture_output=True)
+        self.start_container(name, "--label", "mac-exec=1")
+        self.server.ok("sandbox_exec", command="true")
+        self.assertNotIn(name, sandbox_containers())
+        removed = [entry["containers"] for entry in self.server.audit_entries() if entry.get("event") == "remove_leftovers"]
+        self.assertIn(name, sum(removed, []))
+
+    def test_other_containers_are_left_alone(self):
+        # One belongs to a server that is still running, this test process; the other is not a sandbox container.
+        started = subprocess.run(["ps", "-o", "lstart=", "-p", str(os.getpid())], capture_output=True, text=True,
+                                 check=True, env={**os.environ, "LC_ALL": "C"}).stdout.strip()
+        start = int(time.mktime(time.strptime(started, "%a %b %d %H:%M:%S %Y")))
+        live, unlabeled = f"mac-exec-o{os.getpid()}.{start}-live-test", "mac-exec-o1.1-unlabeled-test"
+        self.start_container(live, "--label", "mac-exec=1")
+        self.start_container(unlabeled)
+        self.server.ok("sandbox_exec", command="true")
+        for name in (live, unlabeled):
+            inspected = subprocess.run([RUNTIME[1], "inspect", name], capture_output=True, text=True)
+            self.assertIn(name, inspected.stdout, "the cleanup removed a container it does not own")
+
+    def test_container_of_a_killed_server_is_removed_by_the_next_one(self):
+        killed = SandboxServer()
+        killed.process.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": {
+            "name": "sandbox_exec", "arguments": {"command": "sleep 300"}}}) + "\n")
+        killed.process.stdin.flush()
+        prefix = f"mac-exec-o{killed.process.pid}."
+        deadline = time.monotonic() + 30
+        while not any(name.startswith(prefix) for name in sandbox_containers()):
+            self.assertLess(time.monotonic(), deadline, "the container did not start")
+            time.sleep(0.2)
+        killed.process.kill()
+        killed.close()
+        self.server.ok("sandbox_exec", command="true")
+        self.assertEqual([name for name in sandbox_containers() if name.startswith(prefix)], [])
 
     def test_read_only_folders_are_mounted_read_only(self):
         shared = make_temp("mac-exec-ro-")
         try:
             with open(os.path.join(shared, "data.txt"), "w", encoding="utf-8") as f:
                 f.write("shared")
-            server = Server(MAC_EXEC_READONLY_DIRS=shared)
+            server = SandboxServer(MAC_EXEC_READONLY_DIRS=shared)
             try:
                 name = os.path.basename(shared)
                 result = server.ok("sandbox_exec", command=(
@@ -604,7 +657,7 @@ class SandboxTests(unittest.TestCase):
             os.mkdir(os.path.join(folder, "real"))
             link = os.path.join(folder, "shared")
             os.symlink(os.path.join(folder, "real"), link)
-            server = Server(MAC_EXEC_READONLY_DIRS=link)
+            server = SandboxServer(MAC_EXEC_READONLY_DIRS=link)
             try:
                 self.assertEqual(server.ok("sandbox_exec", command="echo first")["exit_code"], 0)
                 inside = os.path.join(server.workspace, "inside")

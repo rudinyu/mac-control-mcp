@@ -491,12 +491,12 @@ private final class MacExecServer: MCPServer {
     // Removes sandbox containers that are no longer wanted. Best effort: a failure here must not stop the command,
     // but returns false so the next command tries again. Only cancellation is thrown.
     private func removeLeftoverContainers(_ runtime: ContainerRuntime) throws -> Bool {
-        guard let list = runtime.listArguments() else { return true }
-        let listed = try? runProcess(runtime.program, list, environment: runtime.environment, timeout: 15,
-                                     outputLimit: 100_000, cancellation: cancellation)
+        // Apple's list describes every container in full, so it needs more room than a list of names.
+        let listed = try? runProcess(runtime.program, runtime.listArguments(), environment: runtime.environment,
+                                     timeout: 15, outputLimit: 2_000_000, cancellation: cancellation)
         try cancellation.check()
-        guard let listed, listed.exitCode == 0 else { return false }
-        let names = listed.stdout.split(whereSeparator: \.isNewline).map(String.init)
+        guard let listed, listed.exitCode == 0,
+              let names = runtime.containerNames(inList: listed.stdout) else { return false }
         let leftovers = ContainerOwner.leftovers(names, me: .current, startOf: ContainerOwner.processStart)
         guard !leftovers.isEmpty else { return true }
         try? audit(["tool": "sandbox_exec", "event": "remove_leftovers", "containers": leftovers])
