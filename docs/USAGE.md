@@ -348,6 +348,22 @@ For an editor that requires an active window, request `method: "sky_click"` at t
 
 For background Accessibility actions, pass `app`, `ref` and `background: true`. The tool checks that the ref belongs to the app and that another known app has the foreground. The `foreground_app_before`, `foreground_app_after` and `foreground_changed` fields describe the observations around the action. `null` means the relevant observation was unavailable. If the target took focus, inspect it before continuing. In this mode `focus` and `raise` are refused.
 
+### Asking before an app is used
+
+The first time an agent reads or operates an app, MacControl.app asks you at the Mac:
+
+- **Don't Allow**: this agent connection cannot use the app. A new connection asks again, unless the whole screen is always allowed.
+- **Allow for This Session**: this agent connection can use it until it ends.
+- **Always Allow**: every agent can use it from now on.
+
+The call waits up to 8 seconds. Without an answer it returns `PERMISSION_DENIED` and sends nothing; the question stays open for 30 minutes, so the agent can try again after you answer. If you will be away, approve the apps first.
+
+Some calls need the whole screen, which includes every app: display screenshots, recordings, listing the windows of all apps, and pointer input without `app`. Name the app and use `background: true` to be asked for that app only. A foreground `mac_screenshot` captures a display, so it needs the whole screen even with `app`.
+
+The whole screen shows even apps you did not allow, but clicks and typing do not reach those apps. Allowing a terminal, a script editor, or another app that runs commands gives access to everything you can access.
+
+Agents cannot operate MacControl itself: calls that name it are refused, and so are real clicks and keys that would reach its windows. MacControl.app must be running to ask. Under **App access** in the MacControl window you can answer an open question with the keyboard, see your answers, and choose **Ask Again** to take one back. A managed list there replaces the questions. Your answers are kept in a file that other programs running as you could change.
+
 ### Working while you use the Mac
 
 MacControl.app must be running for this. Agents give way only in the app you use:

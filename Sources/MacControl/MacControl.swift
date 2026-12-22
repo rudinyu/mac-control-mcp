@@ -1561,6 +1561,7 @@ private final class MacControlServer: MCPServer {
                     "snapshot": snapshot, "matches": elements,
                     "complete": ["type": "boolean", "description": "false when the search was cut short, so a missing match is not certain."],
                     "stopped_by": ["type": ["string", "null"], "description": "element_limit, time_limit, match_limit, app_not_answering, or read_error when the search stopped early. null with complete false means it went no deeper than 40 levels."],
+                    "only_unreadable_elements": ["type": "boolean", "description": "true when complete is false only because single elements could not be read; every window and everything readable was searched."],
                     "visual_recovery": ["type": "array", "items": string, "description": "Fresh background screenshot, inspect, optional visual mouse click, recapture and inspect, then visual keyboard with the new screenshot_id; present for an empty result or when AX search failed or the app did not answer."]
                 ], required: ["app", "snapshot", "matches", "complete", "stopped_by"]),
                 "annotations": readsOnly
@@ -2337,6 +2338,8 @@ private final class MacControlServer: MCPServer {
             hasObservationScope: handoffObservationScope != nil,
             mutatingMenuOperation: mutatingMenuOperation)
         let requiresMutationLock = lockPlan.requiresLock
+        // Asked before any lock is taken, so a question that waits for the person holds up no other agent.
+        try requireApproval(name, args: args, asking: true)
         let targetRoute = lockPlan.targetRoute
         let targetIdentity = targetRoute.flatMap(resolveScheduledTargetIdentity)
         let plannedMutationScope = TargetProcessRoutePolicy.mutationScope(
@@ -2423,6 +2426,8 @@ private final class MacControlServer: MCPServer {
                 }
             }
         }
+        // The person can take an approval back while this call waits for its lock.
+        try requireApproval(name, args: args, asking: false)
         // Before the generation advances, so a refused call leaves every other agent's observations valid.
         let activityRoute = UserActivityRoute.resolve(tool: name, arguments: args,
                                                       mutatingMenuOperation: mutatingMenuOperation)
@@ -2542,6 +2547,132 @@ private final class MacControlServer: MCPServer {
             }
         }
         return result
+    }
+
+    // MARK: - Asking before an app is used
+
+    /// Shorter than the time after which clients give up on a call.
+    private static let approvalWaitSeconds: TimeInterval = 8
+    /// Automated tests turn questions off, which refuses every app that was not approved before.
+    private static let mayAskForApproval = ProcessInfo.processInfo.environment["MACCONTROL_APPROVAL_PROMPTS"] != "off"
+
+    /// Refuses a call on an app, or on the whole screen, that the person has not approved, after asking them once.
+    private func requireApproval(_ name: String, args: [String: Any], asking: Bool) throws {
+        // A managed list, or one that cannot be read, is enforced by each tool without asking.
+        guard case .legacy = AppAccessPolicyStore.load() else { return }
+        guard let process = ActivityProcess.current else {
+            throw ToolFailure("MacControl could not identify its own process, so no app can be approved. Nothing was read or sent.", .setup)
+        }
+        for target in approvalTargets(name, args: args) {
+            switch try approvalDecision(target, for: process) {
+            case .allowed: continue
+            case .denied: throw approvalDenied(target)
+            case .undecided:
+                guard asking else {
+                    throw ToolFailure("The app this call would use changed while it waited, and the user has not approved \(approvalName(target)). Nothing was read or sent. Try again.", .permissionDenied)
+                }
+                try askForApproval(target, process: process)
+            }
+        }
+    }
+
+    private func approvalDecision(_ target: AppApprovalTarget, for process: ActivityProcess) throws -> AppApprovals.Decision {
+        do {
+            return try AppApprovalStore.read().decision(target, for: process)
+        } catch {
+            throw ToolFailure("MacControl could not read which apps the user approved, so nothing was read or sent. Open MacControl.app to repair this.", .setup)
+        }
+    }
+
+    private func askForApproval(_ target: AppApprovalTarget, process: ActivityProcess) throws {
+        guard Self.mayAskForApproval, guiApps().contains(where: { $0.bundleIdentifier == curtainAppBundleID }) else {
+            throw ToolFailure("The user has not approved \(approvalName(target)), and MacControl.app is not available to ask. Nothing was read or sent. Ask the user to open MacControl.app, then try again.", .permissionDenied)
+        }
+        do {
+            try AppApprovalStore.ask(AppApprovalRequest(process: process, target: target, client: operationPromptClientName, askedAt: Date()))
+        } catch {
+            throw ToolFailure("MacControl could not ask the user about \(approvalName(target)), so nothing was read or sent: \(error.localizedDescription)", .setup)
+        }
+        let deadline = ProcessInfo.processInfo.systemUptime + Self.approvalWaitSeconds
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            do {
+                try cancellation.check()
+            } catch {
+                AppApprovalStore.withdraw(for: process)
+                throw error
+            }
+            switch try approvalDecision(target, for: process) {
+            case .allowed: return
+            case .denied: throw approvalDenied(target)
+            case .undecided: Thread.sleep(forTimeInterval: 0.25)
+            }
+        }
+        // The question stays open, so the person can still answer before the agent tries again.
+        throw approvalPending(target)
+    }
+
+    private func approvalDenied(_ target: AppApprovalTarget) -> ToolFailure {
+        target.isMacControl
+            ? ToolFailure("Agents cannot read or operate MacControl itself. Nothing was read or sent.", .permissionDenied)
+            : ToolFailure("The user did not allow \(approvalName(target)). Nothing was read or sent. Do not try again unless the user asks; they can change this in MacControl > App Access.", .permissionDenied)
+    }
+
+    private func approvalPending(_ target: AppApprovalTarget) -> ToolFailure {
+        ToolFailure("The user has not approved \(approvalName(target)) yet. Nothing was read or sent. Ask them to answer the question in the MacControl window at the Mac, then try again.\(target == .screen ? " To need only one app, name it with app and use background:true." : "")", .permissionDenied)
+    }
+
+    private func approvalName(_ target: AppApprovalTarget) -> String {
+        guard let bundleID = target.bundleID else { return "use of the whole screen" }
+        let running = guiApps().first { $0.bundleIdentifier?.lowercased() == bundleID }
+        return "use of \(running?.localizedName ?? bundleID)"
+    }
+
+    /// Every running app the name could mean, because the tool itself chooses among them later.
+    private func namedApps(_ name: String, args: [String: Any]) -> [NSRunningApplication] {
+        let query = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pid = (args["pid"] as? NSNumber).flatMap { Int32(exactly: $0) }
+        return guiApps().filter { app in
+            (pid == nil || app.processIdentifier == pid)
+                && [app.bundleIdentifier, app.localizedName].contains { $0?.caseInsensitiveCompare(query) == .orderedSame }
+        }
+    }
+
+    private func approvalTargets(_ name: String, args: [String: Any]) -> [AppApprovalTarget] {
+        // An app without a bundle identifier cannot be approved on its own.
+        func target(_ app: NSRunningApplication) -> AppApprovalTarget { AppApprovalTarget(bundleID: app.bundleIdentifier) ?? .screen }
+        func target(_ pid: pid_t) -> AppApprovalTarget { NSRunningApplication(processIdentifier: pid).map(target) ?? .screen }
+        switch AppApprovalRoute.resolve(tool: name, arguments: args) {
+        case .none:
+            return []
+        case .screen:
+            // A refusal of the named app counts as well.
+            return [.screen] + ((args["app"] as? String).map { namedApps($0, args: args).map(target) } ?? [])
+        case .bundle(let bundleID):
+            // Anything else is not a bundle ID, and the tool says so.
+            return AppApprovalTarget(bundleID: bundleID).map { [$0] } ?? []
+        case .browser(let kind):
+            return AppApprovalTarget(bundleID: AppAccessPolicyEnforcement.browserBundleIdentifier(for: kind)).map { [$0] } ?? []
+        case .frontmostApp:
+            return focusedApp().map { [target($0)] } ?? [.screen]
+        case .named:
+            var targets: [AppApprovalTarget] = []
+            for key in AppApprovalRoute.referenceKeys {
+                if let reference = args[key] as? String, case .found(let ref) = refs.lookup(reference) { targets.append(target(ref.pid)) }
+            }
+            if let query = args["app"] as? String {
+                targets += namedApps(query, args: args).map(target)
+            }
+            if let id = args["screenshot_id"] as? String {
+                if let session = computerUseSessions.lookup(id, now: ProcessInfo.processInfo.systemUptime) {
+                    targets.append(target(session.frame.surface.pid))
+                } else if let capture = lastCapture, capture.screenshotID == id {
+                    if case .window(let window, _) = capture.coordinates { targets.append(target(window.pid)) } else { targets.append(.screen) }
+                }
+            }
+            // Nothing found means the tool reports the unknown app or outdated reference itself.
+            var seen = Set<AppApprovalTarget>()
+            return targets.filter { seen.insert($0).inserted }
+        }
     }
 
     // MARK: - Sharing the Mac with the person using it
@@ -3407,7 +3538,7 @@ private final class MacControlServer: MCPServer {
         if requiredPolicyOperations.contains(.backgroundInput)
             || requiredPolicyOperations.contains(.foregroundInput) {
             // Capture input policy before resolving the screenshot session or target process.
-            requestEntryPolicyState = AppAccessPolicyStore.load()
+            requestEntryPolicyState = AppApprovalStore.policy()
         } else {
             requestEntryPolicyState = nil
         }
@@ -3537,7 +3668,7 @@ private final class MacControlServer: MCPServer {
                 requiredPolicyOperations: requiredPolicyOperations, target: target, session: session,
                 screenTargetValidated: true)
         } else {
-            try requireAppAccessPolicy(AppAccessPolicyStore.load(), bundleIdentifier: target.bundleIdentifier,
+            try requireAppAccessPolicy(AppApprovalStore.policy(), bundleIdentifier: target.bundleIdentifier,
                                        operations: requiredPolicyOperations)
         }
 
@@ -3881,7 +4012,7 @@ private final class MacControlServer: MCPServer {
         if !background { computerUseSessions.removeAll() }
         try requireUnlocked()
         try requireCurtainOff("mac_computer_use screenshots")
-        let appAccessPolicy = AppAccessPolicyStore.load()
+        let appAccessPolicy = AppApprovalStore.policy()
         if case .unavailable = appAccessPolicy {
             throw ToolFailure("The local app access policy could not be validated; no screenshot was captured.", .permissionDenied)
         }
@@ -4941,7 +5072,7 @@ private final class MacControlServer: MCPServer {
         let currentTargetIdentity = appAccessPolicyIdentity(target)?.identity
         guard AppAccessPolicyEnforcement.allowsComputerUseInputAfterEntry(
             entryState: entryPolicyState,
-            currentState: AppAccessPolicyStore.load(),
+            currentState: AppApprovalStore.policy(),
             action: action,
             background: background,
             requiredOperations: requiredPolicyOperations,
@@ -5851,6 +5982,7 @@ private final class MacControlServer: MCPServer {
                                                 requiredPolicyOperations: requiredPolicyOperations)
                     }
                     holdRecentlyValidated = false
+                    if !surface.background { for event in group.events { try refuseProtectedReceiver(event) } }
                     if posted == 0 { computerUseInvalidateSessionsForInput(surface: surface) }
                     if group.beginsHeldInput { heldInputIsActive = true }
                     for event in group.events {
@@ -6313,7 +6445,7 @@ private final class MacControlServer: MCPServer {
                                                   action: String,
                                                   background: Bool,
                                                   mutationAlreadyDispatched: Bool = false) throws {
-        let currentState = AppAccessPolicyStore.load()
+        let currentState = AppApprovalStore.policy()
         let hasRef = args["window"] != nil
 
         func deny() -> ToolFailure {
@@ -6383,7 +6515,7 @@ private final class MacControlServer: MCPServer {
     private func requireCurrentAXActionPolicy(_ args: [String: Any], ref: AXRef,
                                               entryState: AppAccessPolicyStoreState,
                                               background: Bool, action: String) throws {
-        let state = AppAccessPolicyStore.load()
+        let state = AppApprovalStore.policy()
 
         func deny() -> ToolFailure {
             ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
@@ -6419,7 +6551,7 @@ private final class MacControlServer: MCPServer {
     /// foreground app chooses the route; the ref must still identify the exact granted process.
     private func requireCurrentAXTextSelectionPolicy(_ args: [String: Any], ref: AXRef,
                                                      entryState: AppAccessPolicyStoreState) throws {
-        let state = AppAccessPolicyStore.load()
+        let state = AppApprovalStore.policy()
 
         func deny() -> ToolFailure {
             ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
@@ -6464,7 +6596,7 @@ private final class MacControlServer: MCPServer {
                                   capturedWindow: ScreenshotWindowTarget? = nil,
                                   capturedCapture: CaptureSize? = nil,
                                   fallbackTarget: NSRunningApplication? = nil) throws -> NSRunningApplication? {
-        let state = policyState ?? AppAccessPolicyStore.load()
+        let state = policyState ?? AppApprovalStore.policy()
         if case .legacy = state {
             return try targetApp(args) ?? fallbackTarget
         }
@@ -6672,7 +6804,7 @@ private final class MacControlServer: MCPServer {
         } else {
             windowRef = nil
         }
-        let appAccessPolicy = AppAccessPolicyStore.load()
+        let appAccessPolicy = AppApprovalStore.policy()
         if case .unavailable = appAccessPolicy {
             throw ToolFailure("The local app access policy could not be validated; no screenshot was captured.", .permissionDenied)
         }
@@ -7621,7 +7753,7 @@ private final class MacControlServer: MCPServer {
                 throw ToolFailure("SkyLight background input requires the exact latest window screenshot; no input was sent.", .staleScreenshot)
             }
         }
-        let policyState = AppAccessPolicyStore.load()
+        let policyState = AppApprovalStore.policy()
         let target: NSRunningApplication
         if case .legacy = policyState {
             do {
@@ -8861,6 +8993,48 @@ private final class MacControlServer: MCPServer {
         throw ToolFailure("\(what) would go to \(name), the app running this agent; no input was sent. Pass app with the app you mean to use, or app \"\(name)\" to send it there on purpose.")
     }
 
+    /// Real pointer and keyboard input never reaches MacControl, where an agent could answer for the person, nor an
+    /// app that the person refused this agent, even with the whole screen approved.
+    private func refuseProtectedReceiver(_ event: CGEvent) throws {
+        let pid: pid_t?
+        switch event.type {
+        case .keyDown, .flagsChanged:
+            // An open menu takes the keys, whichever app is in front.
+            if let menu = AppApprovalTarget(bundleID: curtainAppBundleID), macControlMenuIsOpen() { throw approvalDenied(menu) }
+            pid = focusedApp()?.processIdentifier
+        case .mouseMoved, .keyUp: return
+        default: pid = appAt(event.location) ?? windowOwner(at: event.location)
+        }
+        guard let pid, let target = AppApprovalTarget(bundleID: NSRunningApplication(processIdentifier: pid)?.bundleIdentifier) else { return }
+        if target.isMacControl { throw approvalDenied(target) }
+        guard case .legacy = AppAccessPolicyStore.load(), let process = ActivityProcess.current else { return }
+        if try approvalDecision(target, for: process) == .denied { throw approvalDenied(target) }
+    }
+
+    private func macControlMenuIsOpen() -> Bool {
+        let owners = Set(runningCurtainApps().map(\.processIdentifier))
+        let level = Int(CGWindowLevelForKey(.popUpMenuWindow))
+        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+        return windows.contains { window in
+            (window[kCGWindowLayer as String] as? NSNumber)?.intValue == level
+                && (window[kCGWindowOwnerPID as String] as? NSNumber).map { owners.contains($0.int32Value) } == true
+        }
+    }
+
+    private func windowOwner(at point: CGPoint) -> pid_t? {
+        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+        return windows?.first { window in
+            (window[kCGWindowBounds as String] as? NSDictionary).flatMap { CGRect(dictionaryRepresentation: $0) }?.contains(point) == true
+        }.flatMap { ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value }
+    }
+
+    /// Without app, keyboard input goes to the app in front, which then has to be approved like a named one.
+    private func approvedFrontApp() throws -> NSRunningApplication? {
+        guard case .legacy = AppAccessPolicyStore.load(), case .managed = AppApprovalStore.policy(), let front = focusedApp() else { return nil }
+        try refuseHost(front.processIdentifier, "The input")
+        return front
+    }
+
     // A click without app must still land on the screen the agent saw: the app that was in front for the last
     // screenshot is still in front, and its window has not moved or resized.
     private func requireSameFrontSinceScreenshot() throws {
@@ -9454,7 +9628,7 @@ private final class MacControlServer: MCPServer {
         expectedTargetIdentity: AppAccessPolicyAXProcessIdentity?,
         expectedForegroundIdentity: AppAccessPolicyAXProcessIdentity?
     ) throws -> Bool {
-        let policyState = AppAccessPolicyStore.load()
+        let policyState = AppApprovalStore.policy()
         if case .legacy = policyState { return false }
 
         func deny() -> ToolFailure {
@@ -9525,7 +9699,7 @@ private final class MacControlServer: MCPServer {
             throw staleScreenshot()
         }
 
-        let latestPolicy = AppAccessPolicyStore.load()
+        let latestPolicy = AppApprovalStore.policy()
         if case .legacy = latestPolicy { return false }
         guard AppAccessPolicyEnforcement.allows(
             latestPolicy, bundleIdentifier: expectedTargetIdentity.bundleIdentifier,
@@ -9695,7 +9869,7 @@ private final class MacControlServer: MCPServer {
         let target = try nativeInputTarget(args, tool: "mac_mouse", background: false,
                                            consumesScreenshotBaseline: true, capturedCapture: capture)
         let expectedTargetIdentity: AppAccessPolicyAXProcessIdentity?
-        if case .legacy = AppAccessPolicyStore.load() {
+        if case .legacy = AppApprovalStore.policy() {
             expectedTargetIdentity = nil
         } else {
             expectedTargetIdentity = target.flatMap { appAccessPolicyIdentity($0)?.identity }
@@ -9712,7 +9886,7 @@ private final class MacControlServer: MCPServer {
         try requireUnlocked()
         let foregroundBefore = focusedApp()
         if let target {
-            switch AppAccessPolicyStore.load() {
+            switch AppApprovalStore.policy() {
             case .legacy:
                 break
             case .managed, .unavailable:
@@ -9760,6 +9934,8 @@ private final class MacControlServer: MCPServer {
         }
         try recheckForegroundMousePolicy(args, action: action, target: target,
                                          capture: capture, expectedIdentity: expectedTargetIdentity)
+        // Where the action starts and, for a drag, where it drops.
+        for event in [events.first, events.last].compactMap({ $0 }) { try refuseProtectedReceiver(event) }
         for (index, event) in events.enumerated() {
             event.post(tap: .cghidEventTap)
             // Spaces the drag steps out so apps see movement rather than a jump.
@@ -9781,7 +9957,7 @@ private final class MacControlServer: MCPServer {
                                              target: NSRunningApplication?,
                                              capture: CaptureSize,
                                              expectedIdentity: AppAccessPolicyAXProcessIdentity?) throws {
-        let policyState = AppAccessPolicyStore.load()
+        let policyState = AppApprovalStore.policy()
         if case .legacy = policyState { return }
 
         func deny() -> ToolFailure {
@@ -9807,7 +9983,7 @@ private final class MacControlServer: MCPServer {
             throw deny()
         }
 
-        let latestPolicy = AppAccessPolicyStore.load()
+        let latestPolicy = AppApprovalStore.policy()
         if case .legacy = latestPolicy { return }
         guard AppAccessPolicyEnforcement.allows(
             latestPolicy, bundleIdentifier: expectedIdentity.bundleIdentifier,
@@ -9828,7 +10004,7 @@ private final class MacControlServer: MCPServer {
         }
         let target = try nativeInputTarget(args, tool: "mac_scroll", background: false,
                                            consumesScreenshotBaseline: false)
-        let entryPolicy = AppAccessPolicyStore.load()
+        let entryPolicy = AppApprovalStore.policy()
         let expectedTargetIdentity: AppAccessPolicyAXProcessIdentity?
         if case .legacy = entryPolicy {
             expectedTargetIdentity = nil
@@ -9852,6 +10028,8 @@ private final class MacControlServer: MCPServer {
             throw ToolFailure("Could not create a scroll event.", .internalError)
         }
         try recheckForegroundScrollPolicy(args, target: target, expectedIdentity: expectedTargetIdentity)
+        event.location = pointer
+        try refuseProtectedReceiver(event)
         event.post(tap: .cghidEventTap)
         return ["vertical": Int(vertical), "horizontal": Int(horizontal), "app": receiver,
                 "message": target == nil ? "Scrolled." : "Scrolled in \(receiver)."]
@@ -9862,7 +10040,7 @@ private final class MacControlServer: MCPServer {
     private func recheckForegroundScrollPolicy(_ args: [String: Any],
                                                target: NSRunningApplication?,
                                                expectedIdentity: AppAccessPolicyAXProcessIdentity?) throws {
-        let policyState = AppAccessPolicyStore.load()
+        let policyState = AppApprovalStore.policy()
         if case .legacy = policyState { return }
 
         func deny() -> ToolFailure {
@@ -9888,7 +10066,7 @@ private final class MacControlServer: MCPServer {
             throw deny()
         }
 
-        let latestPolicy = AppAccessPolicyStore.load()
+        let latestPolicy = AppApprovalStore.policy()
         if case .legacy = latestPolicy { return }
         guard AppAccessPolicyEnforcement.allows(
             latestPolicy, bundleIdentifier: expectedIdentity.bundleIdentifier,
@@ -9918,7 +10096,7 @@ private final class MacControlServer: MCPServer {
         let visual = try visualInputRequested(args)
         if visual { return try visualTypeText(value, args: args, allowStaleAXWindowRef: true) }
         if background {
-            let entryPolicyState = AppAccessPolicyStore.load()
+            let entryPolicyState = AppApprovalStore.policy()
             let entryTarget = try nativeInputTarget(
                 args, tool: "mac_type_text", background: true,
                 consumesScreenshotBaseline: false, policyState: entryPolicyState)
@@ -10013,9 +10191,9 @@ private final class MacControlServer: MCPServer {
         }
         let window = try inputWindow(args)
         let target = try nativeInputTarget(args, tool: "mac_type_text", background: false,
-                                           consumesScreenshotBaseline: false, fallbackTarget: window?.app)
+                                           consumesScreenshotBaseline: false, fallbackTarget: window?.app ?? approvedFrontApp())
         let expectedTargetIdentity: AppAccessPolicyAXProcessIdentity?
-        if case .legacy = AppAccessPolicyStore.load() {
+        if case .legacy = AppApprovalStore.policy() {
             expectedTargetIdentity = nil
         } else {
             expectedTargetIdentity = target.flatMap { appAccessPolicyIdentity($0)?.identity }
@@ -10072,6 +10250,7 @@ private final class MacControlServer: MCPServer {
         up.flags = .maskCommand
         let foregroundBefore = try recheckForegroundTypeTextPolicy(
             args, target: target, expectedIdentity: expectedTargetIdentity) ?? focusedApp()
+        try refuseProtectedReceiver(down)
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
         usleep(pasteSettleMicroseconds)
@@ -10088,7 +10267,7 @@ private final class MacControlServer: MCPServer {
                                                  target: NSRunningApplication?,
                                                  expectedIdentity: AppAccessPolicyAXProcessIdentity?) throws
         -> NSRunningApplication? {
-        let policyState = AppAccessPolicyStore.load()
+        let policyState = AppApprovalStore.policy()
         if case .legacy = policyState { return nil }
 
         func deny() -> ToolFailure {
@@ -10114,7 +10293,7 @@ private final class MacControlServer: MCPServer {
             throw deny()
         }
 
-        let latestPolicy = AppAccessPolicyStore.load()
+        let latestPolicy = AppApprovalStore.policy()
         if case .legacy = latestPolicy { return foreground }
         guard AppAccessPolicyEnforcement.allows(
             latestPolicy, bundleIdentifier: expectedIdentity.bundleIdentifier,
@@ -10192,7 +10371,7 @@ private final class MacControlServer: MCPServer {
             throw ToolFailure("The foreground app changed since the screenshot; no clipboard or input was changed.", .staleScreenshot)
         }
 
-        let entryPolicy = AppAccessPolicyStore.load()
+        let entryPolicy = AppApprovalStore.policy()
         let expectedTargetIdentity: AppAccessPolicyAXProcessIdentity?
         let expectedForegroundIdentity: AppAccessPolicyAXProcessIdentity?
         switch entryPolicy {
@@ -10456,7 +10635,7 @@ private final class MacControlServer: MCPServer {
         checkpoint: PastePayloadPolicyCheckpoint
     ) throws {
         try cancellation.check()
-        let policyState = AppAccessPolicyStore.load()
+        let policyState = AppApprovalStore.policy()
         if case .legacy = policyState {
             guard case .legacy = entryPolicy else {
                 throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
@@ -10553,7 +10732,7 @@ private final class MacControlServer: MCPServer {
             throw ToolFailure(message, .focusLost)
         }
 
-        let latestPolicy = AppAccessPolicyStore.load()
+        let latestPolicy = AppApprovalStore.policy()
         if case .legacy = latestPolicy {
             guard case .legacy = entryPolicy else { throw deny() }
             try cancellation.check()
@@ -10616,7 +10795,7 @@ private final class MacControlServer: MCPServer {
                 return try visualKey(keyName, code: code, modifiers: names, flags: flags,
                                      args: args, allowStaleAXWindowRef: true)
             }
-            let entryPolicyState = AppAccessPolicyStore.load()
+            let entryPolicyState = AppApprovalStore.policy()
             if names.contains(where: { ["cmd", "ctrl"].contains($0) }) {
                 guard args["field"] == nil else {
                     throw ToolFailure("field cannot be combined with a background cmd/ctrl shortcut, which does not target a text field; no key was sent.")
@@ -10703,7 +10882,7 @@ private final class MacControlServer: MCPServer {
         try requireCurtainOff("keyboard input")
         let window = try inputWindow(args)
         let target = try nativeInputTarget(args, tool: "mac_key", background: false,
-                                           consumesScreenshotBaseline: false, fallbackTarget: window?.app)
+                                           consumesScreenshotBaseline: false, fallbackTarget: window?.app ?? approvedFrontApp())
         let targetIdentity = target.flatMap { appAccessPolicyIdentity($0)?.identity }
         try requireAccessibility()
         try requireUnlocked()
@@ -10717,6 +10896,7 @@ private final class MacControlServer: MCPServer {
         down.flags = flags
         up.flags = flags
         try recheckForegroundKeyPolicy(args, target: target, expectedIdentity: targetIdentity)
+        try refuseProtectedReceiver(down)
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
         let foreground = ForegroundObservation(before: foregroundBefore, after: focusedApp())
@@ -11046,7 +11226,7 @@ private final class MacControlServer: MCPServer {
     }
 
     private func skyLightTypeText(_ value: String, args: [String: Any]) throws -> [String: Any] {
-        let entryPolicyState = AppAccessPolicyStore.load()
+        let entryPolicyState = AppApprovalStore.policy()
         let (target, window, capture, foreground, focusedWindow, responder, keyWindowConfirmed) =
             try skyLightInputTarget(args, requireKeyboardRoute: true, policyTool: "mac_type_text")
         _ = try requireSkyLightEditingResponder(responder, routeWindow: focusedWindow,
@@ -11093,7 +11273,7 @@ private final class MacControlServer: MCPServer {
 
     private func skyLightKey(_ keyName: String, code: CGKeyCode, modifiers: [String], flags: CGEventFlags,
                              args: [String: Any]) throws -> [String: Any] {
-        let entryPolicyState = AppAccessPolicyStore.load()
+        let entryPolicyState = AppApprovalStore.policy()
         let (target, window, capture, foreground, focusedWindow, responder, keyWindowConfirmed) =
             try skyLightInputTarget(args, requireKeyboardRoute: true, policyTool: "mac_key")
         _ = try requireSkyLightEditingResponder(responder, routeWindow: focusedWindow,
@@ -11399,7 +11579,7 @@ private final class MacControlServer: MCPServer {
         expectedRouteWindow: AXUIElement?, currentRouteWindow: AXUIElement?,
         expectedResponder: AXUIElement?, currentResponder: AXUIElement?
     ) throws {
-        let policyState = AppAccessPolicyStore.load()
+        let policyState = AppApprovalStore.policy()
 
         func deny() -> ToolFailure {
             ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
@@ -11451,7 +11631,7 @@ private final class MacControlServer: MCPServer {
             throw deny()
         }
 
-        let latestPolicy = AppAccessPolicyStore.load()
+        let latestPolicy = AppApprovalStore.policy()
         guard AppAccessPolicyEnforcement.allowsNativeInputAfterEntry(
             entryState: entryPolicyState, currentState: latestPolicy,
             tool: tool, background: true,
@@ -11470,7 +11650,7 @@ private final class MacControlServer: MCPServer {
                                 entryPolicyState: AppAccessPolicyStoreState? = nil,
                                 allowStaleAXWindowRef: Bool = false) throws -> [String: Any] {
         let requestEntryPolicyState = entryPolicyState ??
-            (expectedRoute == nil ? AppAccessPolicyStore.load() : nil)
+            (expectedRoute == nil ? AppApprovalStore.policy() : nil)
         var chunks: [String] = []
         var chunk = ""
         for character in value {
@@ -11598,7 +11778,7 @@ private final class MacControlServer: MCPServer {
                            entryPolicyState: AppAccessPolicyStoreState? = nil,
                            allowStaleAXWindowRef: Bool = false) throws -> [String: Any] {
         let requestEntryPolicyState = entryPolicyState ??
-            (expectedRoute == nil ? AppAccessPolicyStore.load() : nil)
+            (expectedRoute == nil ? AppApprovalStore.policy() : nil)
         let expectedScreenshotID = args["screenshot_id"] as? String
         let (target, window, foregroundBefore, initialResponder, staleAXWindowRef) = try visualBackgroundTarget(
             args, policyTool: "mac_key", expectedRoute: expectedRoute,
@@ -11729,7 +11909,7 @@ private final class MacControlServer: MCPServer {
             throw deny()
         }
 
-        let currentState = AppAccessPolicyStore.load()
+        let currentState = AppApprovalStore.policy()
         if case .managed = currentState {
             guard let expectedIdentity,
                   let currentTarget = try? nativeInputTarget(
@@ -11743,7 +11923,7 @@ private final class MacControlServer: MCPServer {
                 throw deny()
             }
 
-            let latestState = AppAccessPolicyStore.load()
+            let latestState = AppApprovalStore.policy()
             guard AppAccessPolicyEnforcement.allowsNativeInputAfterEntry(
                 entryState: entryState, currentState: latestState,
                 tool: "mac_key", background: true,
@@ -11781,7 +11961,7 @@ private final class MacControlServer: MCPServer {
             throw deny()
         }
 
-        let currentState = AppAccessPolicyStore.load()
+        let currentState = AppApprovalStore.policy()
         if case .managed = currentState {
             guard let expectedIdentity,
                   let currentTarget = try? nativeInputTarget(
@@ -11795,7 +11975,7 @@ private final class MacControlServer: MCPServer {
                 throw deny()
             }
 
-            let latestState = AppAccessPolicyStore.load()
+            let latestState = AppApprovalStore.policy()
             guard AppAccessPolicyEnforcement.allowsNativeInputAfterEntry(
                 entryState: entryState, currentState: latestState,
                 tool: "mac_type_text", background: true,
@@ -11818,7 +11998,7 @@ private final class MacControlServer: MCPServer {
     private func recheckForegroundKeyPolicy(_ args: [String: Any],
                                             target: NSRunningApplication?,
                                             expectedIdentity: AppAccessPolicyAXProcessIdentity?) throws {
-        let policyState = AppAccessPolicyStore.load()
+        let policyState = AppApprovalStore.policy()
         if case .legacy = policyState { return }
 
         func deny() -> ToolFailure {
@@ -11844,7 +12024,7 @@ private final class MacControlServer: MCPServer {
             throw deny()
         }
 
-        let latestPolicy = AppAccessPolicyStore.load()
+        let latestPolicy = AppApprovalStore.policy()
         if case .legacy = latestPolicy { return }
         guard AppAccessPolicyEnforcement.allows(
             latestPolicy, bundleIdentifier: expectedIdentity.bundleIdentifier,
@@ -11865,7 +12045,7 @@ private final class MacControlServer: MCPServer {
                                           actionDescription: String,
                                           requireKnownBackgroundForeground: Bool,
                                           allowStaleAXWindowRef: Bool = false) throws -> Bool {
-        let policyState = AppAccessPolicyStore.load()
+        let policyState = AppApprovalStore.policy()
         if case .legacy = policyState { return false }
 
         func deny() -> ToolFailure {
@@ -11913,7 +12093,7 @@ private final class MacControlServer: MCPServer {
         try validateBackgroundMouseWindow(window, topology: topology,
                                           allowStaleAXWindowRef: allowStaleAXWindowRef)
 
-        let latestPolicy = AppAccessPolicyStore.load()
+        let latestPolicy = AppApprovalStore.policy()
         if case .legacy = latestPolicy { return false }
         guard AppAccessPolicyEnforcement.allows(
             latestPolicy, bundleIdentifier: expectedIdentity.bundleIdentifier,
@@ -11953,7 +12133,7 @@ private final class MacControlServer: MCPServer {
                                   .staleScreenshot, appName: target.localizedName ?? window.appName)
         }
 
-        var policyState = AppAccessPolicyStore.load()
+        var policyState = AppApprovalStore.policy()
         if let entryPolicyState {
             if case .unavailable = entryPolicyState { throw deny() }
             switch policyState {
@@ -11961,7 +12141,7 @@ private final class MacControlServer: MCPServer {
                 throw deny()
             case .legacy:
                 guard case .legacy = entryPolicyState else { throw deny() }
-                let latestState = AppAccessPolicyStore.load()
+                let latestState = AppApprovalStore.policy()
                 switch latestState {
                 case .legacy:
                     return false
@@ -12027,7 +12207,7 @@ private final class MacControlServer: MCPServer {
             }
         }
 
-        let latestPolicy = AppAccessPolicyStore.load()
+        let latestPolicy = AppApprovalStore.policy()
         switch latestPolicy {
         case .legacy:
             if let entryPolicyState {
@@ -12274,7 +12454,7 @@ private final class MacControlServer: MCPServer {
               route.requiredOperations == expectedOperations else {
             throw deny()
         }
-        let policyBeforeIdentityCheck = AppAccessPolicyStore.load()
+        let policyBeforeIdentityCheck = AppApprovalStore.policy()
         let entryTarget: AppAccessPolicyAXTargetResolution = target.map {
             .identified($0.identity)
         } ?? .unavailable
@@ -12303,7 +12483,7 @@ private final class MacControlServer: MCPServer {
 
         // Identity resolution can take time. Reload once more after it so a grant revoked during
         // that check is visible at the setter/tree boundary.
-        let latestPolicy = AppAccessPolicyStore.load()
+        let latestPolicy = AppApprovalStore.policy()
         guard let latestRoute = AppAccessPolicyEnforcement.axObservationRoute(tool: tool),
               latestRoute.requiredOperations == expectedOperations,
               AppAccessPolicyEnforcement.allowsAXObservationRequestAfterEntry(
@@ -12629,7 +12809,7 @@ private final class MacControlServer: MCPServer {
             throw ToolFailure("max_depth must be 0 to \(treeDepthLimit).")
         }
 
-        let appAccessPolicy = AppAccessPolicyStore.load()
+        let appAccessPolicy = AppApprovalStore.policy()
         guard let policyRoute = AppAccessPolicyEnforcement.axObservationRoute(
             tool: "mac_prepare_web_accessibility") else {
             throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
@@ -12702,7 +12882,7 @@ private final class MacControlServer: MCPServer {
             throw ToolFailure("path must contain 1 to 16 non-empty exact menu labels, each at most 200 characters.")
         }
 
-        let appAccessPolicy = AppAccessPolicyStore.load()
+        let appAccessPolicy = AppApprovalStore.policy()
         guard let policyRoute = AppAccessPolicyEnforcement.axObservationRoute(
             tool: "mac_menu_resolve", openSubmenus: openSubmenus,
             pressTarget: pressTarget) else {
@@ -12775,7 +12955,7 @@ private final class MacControlServer: MCPServer {
         }
 
         func recheckCurrentMenuMutationPolicy() throws {
-            let currentPolicy = AppAccessPolicyStore.load()
+            let currentPolicy = AppApprovalStore.policy()
             func deny() -> ToolFailure {
                 ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
             }
@@ -12826,7 +13006,7 @@ private final class MacControlServer: MCPServer {
                 throw ToolFailure("The bounded menu operation expired before AXPress; no additional AXPress was sent.",
                                   .timeout, delivered: false)
             }
-            let latestPolicy = AppAccessPolicyStore.load()
+            let latestPolicy = AppApprovalStore.policy()
             guard AppAccessPolicyEnforcement.allowsAXObservationRequestAfterEntry(
                 entryState: appAccessPolicy, currentState: latestPolicy,
                 route: currentRoute, target: .identified(currentTarget.identity)) else {
@@ -13722,7 +13902,7 @@ private final class MacControlServer: MCPServer {
                 bundleIdentifier: target.bundleIdentifier, pid: Int32(target.processIdentifier))
         }
 
-        let policyState = AppAccessPolicyStore.load()
+        let policyState = AppApprovalStore.policy()
         guard let policyRoute = AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_menu_bar_extras") else {
             throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
         }
@@ -13808,7 +13988,7 @@ private final class MacControlServer: MCPServer {
 
         let app = resolvedTarget.application
         let target = resolvedTarget.target
-        let policyState = AppAccessPolicyStore.load()
+        let policyState = AppApprovalStore.policy()
         guard let policyRoute = AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_dock_app_item") else {
             throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
         }
@@ -14006,7 +14186,7 @@ private final class MacControlServer: MCPServer {
               !appName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw ToolFailure("app is required and must identify the running app that owns owner_window_ref.")
         }
-        let appAccessPolicy = AppAccessPolicyStore.load()
+        let appAccessPolicy = AppApprovalStore.policy()
         guard let policyRoute = AppAccessPolicyEnforcement.axObservationRoute(tool: "mac_dialog_inspect") else {
             throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
         }
@@ -14418,7 +14598,7 @@ private final class MacControlServer: MCPServer {
         } else {
             childrenOffset = nil
         }
-        let appAccessPolicy = AppAccessPolicyStore.load()
+        let appAccessPolicy = AppApprovalStore.policy()
         guard let policyRoute = AppAccessPolicyEnforcement.axObservationRoute(
             tool: "mac_ui_tree", hasRef: args["root"] != nil) else {
             throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
@@ -14842,6 +15022,8 @@ private final class MacControlServer: MCPServer {
         var found: [AXUIElement] = []
         var complete = true
         // "element_limit", "time_limit", "match_limit", "read_error", or "app_not_answering" when search stopped early.
+        /// Something other than a single unreadable element was left out.
+        var cutShort = false
         var stoppedBy: String?
     }
 
@@ -14851,13 +15033,14 @@ private final class MacControlServer: MCPServer {
     private func search(_ scope: SearchScope, _ query: SearchQuery, limit: Int, deadline: Date) -> SearchResult {
         var result = SearchResult()
         func stop(_ reason: String) -> SearchResult {
+            result.cutShort = true
             result.complete = false
             result.stoppedBy = reason
             return result
         }
         let rootRead = searchRoots(scope.pid, root: scope.root, menuBar: scope.menuBar)
         if rootRead.stoppedBy == "app_not_answering" { return stop("app_not_answering") }
-        if let issue = rootRead.stoppedBy { result.complete = false; result.stoppedBy = issue }
+        if let issue = rootRead.stoppedBy { result.cutShort = true; result.complete = false; result.stoppedBy = issue }
         var stack = rootRead.elements.reversed().map { ($0, 0) }
         var visited = 0
         // Some apps list an element among its own descendants, such as Calculator giving its application element
@@ -14899,6 +15082,7 @@ private final class MacControlServer: MCPServer {
                         let currentHasChildren = children.map { !$0.isEmpty } ?? (childList.value == nil && childList.readable ? false : true)
                         if AXWindowDiscovery.searchLimitHasUnvisitedElements(hasQueuedElements: !stack.isEmpty,
                                                                              currentHasChildren: currentHasChildren) {
+                            result.cutShort = true
                             result.complete = false
                             result.stoppedBy = result.stoppedBy ?? "match_limit"
                         }
@@ -14908,6 +15092,7 @@ private final class MacControlServer: MCPServer {
             }
             guard let children, !children.isEmpty else { continue }
             if depth >= searchDepthLimit {
+                result.cutShort = true
                 result.complete = false
                 continue
             }
@@ -14974,7 +15159,7 @@ private final class MacControlServer: MCPServer {
         let query = try searchQuery(args)
         let limit = try args["limit"].map { _ in try number(args, "limit") } ?? Double(findDefaultLimit)
         guard limit.rounded() == limit, limit >= 1, limit <= Double(findMatchLimit) else { throw ToolFailure("limit must be 1 to \(findMatchLimit).") }
-        let appAccessPolicy = AppAccessPolicyStore.load()
+        let appAccessPolicy = AppApprovalStore.policy()
         guard let policyRoute = AppAccessPolicyEnforcement.axObservationRoute(
             tool: "mac_find", hasRef: args["root"] != nil) else {
             throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
@@ -14992,6 +15177,7 @@ private final class MacControlServer: MCPServer {
                                      "app_version": runtimeAppVersion(scope.app).map { $0 as Any } ?? NSNull(),
                                      "snapshot": refs.snapshot(of: scope.pid) ?? NSNull(),
                                      "matches": matches, "complete": result.complete, "stopped_by": result.stoppedBy ?? NSNull()]
+        if !result.complete, !result.cutShort { output["only_unreadable_elements"] = true }
         if result.stoppedBy == "app_not_answering" {
             output["message"] = "\(scope.app?.localizedName ?? "The app") stopped answering Accessibility requests, so the search ended early. It may be busy; do not treat a missing match as absent."
             output["visual_recovery"] = visualRecoverySteps(scope.app?.localizedName ?? "Unknown")
@@ -15139,7 +15325,7 @@ private final class MacControlServer: MCPServer {
         }
         if action == "list" {
             guard args["window"] == nil else { throw ToolFailure("window is not used with list.") }
-            let appAccessPolicy = AppAccessPolicyStore.load()
+            let appAccessPolicy = AppApprovalStore.policy()
             guard let policyRoute = AppAccessPolicyEnforcement.axObservationRoute(
                 tool: "mac_window", action: "list", appScoped: args["app"] != nil) else {
                 throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
@@ -15152,7 +15338,7 @@ private final class MacControlServer: MCPServer {
             } else if args["app"] != nil {
                 apps = [try targetApp(args)!]
             } else {
-                apps = regularApps()
+                apps = regularApps().filter { AppApprovalTarget(bundleID: $0.bundleIdentifier)?.isMacControl != true }
             }
             try requireAccessibility()
             var windows: [[String: Any]] = []
@@ -15207,7 +15393,7 @@ private final class MacControlServer: MCPServer {
         guard args["window"] != nil || args["app"] != nil else {
             throw ToolFailure("Give window, a ref from mac_window list, or app to use its focused window.")
         }
-        let appAccessPolicyEntryState = AppAccessPolicyStore.load()
+        let appAccessPolicyEntryState = AppApprovalStore.policy()
         let policyContext = try requireWindowActionPolicyTarget(
             args, action: action, state: appAccessPolicyEntryState)
         let policyTarget = policyContext.target
@@ -15457,7 +15643,7 @@ private final class MacControlServer: MCPServer {
         }
         let seconds = try args["timeout_seconds"].map { _ in try number(args, "timeout_seconds") } ?? waitDefaultSeconds
         guard seconds >= waitMinSeconds, seconds <= waitMaxSeconds else { throw ToolFailure("timeout_seconds must be \(waitMinSeconds) to \(Int(waitMaxSeconds)).") }
-        let appAccessPolicy = AppAccessPolicyStore.load()
+        let appAccessPolicy = AppApprovalStore.policy()
         guard let policyRoute = AppAccessPolicyEnforcement.axObservationRoute(
             tool: "mac_wait", hasRef: args["root"] != nil) else {
             throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
@@ -15819,7 +16005,7 @@ private final class MacControlServer: MCPServer {
               !appName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw ToolFailure("app must be a non-empty app name or bundle ID.")
         }
-        let appAccessPolicy = AppAccessPolicyStore.load()
+        let appAccessPolicy = AppApprovalStore.policy()
         let policyTarget = try managedAXPolicyTarget(args, state: appAccessPolicy)
         let target: NSRunningApplication
         let ref: AXRef
@@ -16023,7 +16209,7 @@ private final class MacControlServer: MCPServer {
         } else if args["value"] != nil {
             throw ToolFailure("value is only used with set_value.")
         }
-        let appAccessPolicy = AppAccessPolicyStore.load()
+        let appAccessPolicy = AppApprovalStore.policy()
         let policyTarget = try managedAXPolicyTarget(args, state: appAccessPolicy)
         try requireManagedAXPolicy(appAccessPolicy, target: policyTarget,
                                    tool: "mac_ax_action", background: background, action: action)

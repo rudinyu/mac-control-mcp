@@ -79,6 +79,18 @@ def is_user_handoff_paused():
         return False
 
 
+def is_whole_screen_approved():
+    """These tests use many apps, so they need the approval that the person gives in MacControl.app."""
+    try:
+        runtime_directory = subprocess.run(
+            ["/usr/bin/getconf", "DARWIN_USER_DIR"], capture_output=True, text=True, check=True, timeout=5,
+        ).stdout.strip()
+        with open(os.path.join(runtime_directory, USER_HANDOFF_STATE_DIRECTORY, "app-approvals.json"), "rb") as answers:
+            return {} in json.loads(answers.read(262_145))["always"]
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return False
+
+
 class MCPProtocolTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -104,6 +116,11 @@ class MCPProtocolTests(unittest.TestCase):
             cls._close_process()
             raise unittest.SkipTest(
                 "live MCP protocol tests skipped: user handoff is paused in this macOS user session"
+            )
+        if not is_whole_screen_approved():
+            cls._close_process()
+            raise unittest.SkipTest(
+                "live MCP protocol tests skipped: the whole screen is not always allowed in MacControl.app"
             )
         cls.initialize_response = cls.request("initialize", {"protocolVersion": "2025-11-25"})
         if "result" not in cls.initialize_response:

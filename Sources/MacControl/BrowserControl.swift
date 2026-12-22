@@ -1052,7 +1052,7 @@ final class BrowserControl {
             return invalid(browser: browser, message: "Unknown browser tool.")
         }
 
-        let policyState = AppAccessPolicyStore.load()
+        let policyState = AppApprovalStore.policy()
         let processIdentity: BrowserProcessIdentityResolution?
         if case .managed = policyState {
             let needsProcessStartIdentity = (name == "mac_browser_tabs" || name == "mac_browser_snapshot" ||
@@ -1098,7 +1098,7 @@ final class BrowserControl {
                         currentBrowserProcessIdentity(browserKind: browser,
                                                       includeProcessStartIdentity: true)
                     },
-                    loadCurrentPolicy: { AppAccessPolicyStore.load() },
+                    loadCurrentPolicy: { AppApprovalStore.policy() },
                     dispatch: {
                         try cancellation.check()
                         return try bridge.request(browser: browser, payload: payload,
@@ -1120,7 +1120,7 @@ final class BrowserControl {
                         currentBrowserProcessIdentity(browserKind: browser,
                                                       includeProcessStartIdentity: true)
                     },
-                    loadCurrentPolicy: { AppAccessPolicyStore.load() },
+                    loadCurrentPolicy: { AppApprovalStore.policy() },
                     dispatch: {
                         try cancellation.check()
                         return try bridge.request(browser: browser, payload: payload,
@@ -1142,7 +1142,7 @@ final class BrowserControl {
                         currentBrowserProcessIdentity(browserKind: browser,
                                                       includeProcessStartIdentity: true)
                     },
-                    loadCurrentPolicy: { AppAccessPolicyStore.load() },
+                    loadCurrentPolicy: { AppApprovalStore.policy() },
                     dispatch: {
                         try cancellation.check()
                         return try bridge.request(browser: browser, payload: payload,
@@ -1164,7 +1164,7 @@ final class BrowserControl {
                         currentBrowserProcessIdentity(browserKind: browser,
                                                       includeProcessStartIdentity: true)
                     },
-                    loadCurrentPolicy: { AppAccessPolicyStore.load() },
+                    loadCurrentPolicy: { AppApprovalStore.policy() },
                     dispatch: {
                         try cancellation.check()
                         return try bridge.request(browser: browser, payload: payload,
@@ -1182,7 +1182,7 @@ final class BrowserControl {
                     currentBrowserProcessIdentity(browserKind: browser,
                                                   includeProcessStartIdentity: true)
                 },
-                loadCurrentPolicy: { AppAccessPolicyStore.load() },
+                loadCurrentPolicy: { AppApprovalStore.policy() },
                 dispatch: {
                     try cancellation.check()
                     return try bridge.request(browser: browser, payload: payload,

@@ -11,6 +11,7 @@ Sources/Shared/OperationPrompt.swift
 Sources/Shared/LocalHIDActivityDetector.swift
 Sources/Shared/FrontmostApplicationChangeDetector.swift
 Sources/Shared/AppAccessPolicy.swift
+Sources/Shared/AppApproval.swift
 Sources/Shared/AgentDisplayPlacement.swift
 Sources/Shared/Cancellation.swift
 Sources/Shared/JSON.swift

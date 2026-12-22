@@ -172,6 +172,15 @@ def _screenshot_reply(app: str) -> dict[str, Any]:
     }
 
 
+def _skip_unreadable(reply: dict[str, Any], *, only: bool = True) -> dict[str, Any]:
+    reply["structuredContent"]["complete"] = False
+    reply["structuredContent"]["stopped_by"] = "read_error"
+    if only:
+        reply["structuredContent"]["only_unreadable_elements"] = True
+    reply["content"][0]["text"] = json.dumps(reply["structuredContent"], separators=(",", ":"))
+    return reply
+
+
 def _non_handoff_cases(app: str, role: str, label: str) -> list[tuple[str, list[Any]]]:
     unique = _find(app, role, label, "before001", "previous value")
     ambiguous = _find(app, role, label, "before001", "previous value")
@@ -253,19 +262,19 @@ class FakeAsyncTransport:
 
 
 class NativeSearchRecipeTests(unittest.TestCase):
-    def test_registry_records_exact_observed_locators_and_versions(self) -> None:
+    def test_registry_records_exact_locators_and_required_versions(self) -> None:
         self.assertEqual(
             {
                 name: (
                     recipe.observed_app_display_name,
-                    recipe.observed_app_version,
+                    recipe.required_app_version,
                     recipe.role,
                     recipe.label,
                 )
                 for name, recipe in NATIVE_SEARCH_RECIPE_REGISTRY.items()
             },
             {
-                "line": ("LINE", "26.6.0", "AXTextField", "搜尋聊天和訊息"),
+                "line": ("LINE", None, "AXTextField", "搜尋聊天和訊息"),
                 "wechat": ("WeChat", "4.2.1", "AXTextArea", "Search"),
             },
         )
@@ -406,26 +415,63 @@ class NativeSearchRecipeTests(unittest.TestCase):
         self.assertEqual(result.status, READY_FOR_REVIEW)
         self.assertFalse(result.action_attempted)
 
-    def test_sync_version_mismatch_or_unknown_hands_off_once_without_mutation(self) -> None:
+    def test_line_works_with_any_version_and_unreadable_elements(self) -> None:
         recipe = NATIVE_SEARCH_RECIPE_REGISTRY["line"]
+        versions = ({"app_version": "26.7.0"}, {"app_version": "99.0"}, {"app_version": None}, {"include_app_version": False})
+        for version in versions:
+            for skipped in (False, True):
+                with self.subTest(version=version, skipped=skipped):
+                    responses = _responses(LINE_APP, recipe.role, recipe.label, QUERY)
+                    responses[0] = _find(LINE_APP, recipe.role, recipe.label, "before001", "previous value", **version)
+                    if skipped:
+                        for reply in (responses[0], responses[3]):
+                            _skip_unreadable(reply)
+                    transport = FakeTransport(responses)
+                    result = run_native_search_recipe(transport, "line", app=LINE_APP, value=QUERY)
+                    self.assertEqual(result.status, "verified")
+                    self.assertTrue(result.verified)
+
+    def test_a_partial_line_search_acts_only_on_one_exact_field(self) -> None:
+        recipe = NATIVE_SEARCH_RECIPE_REGISTRY["line"]
+        none = _skip_unreadable(_empty_find(LINE_APP))
+        two = _find(LINE_APP, recipe.role, recipe.label, "before001", "old")
+        two["structuredContent"]["matches"].append({**two["structuredContent"]["matches"][0], "ref": "before001.2"})
+        _skip_unreadable(two)
+        # A window or a deeper level that was left out could hold another such field.
+        cut = _skip_unreadable(_find(LINE_APP, recipe.role, recipe.label, "before001", "old"), only=False)
+        for reply in (none, two, cut):
+            transport = FakeTransport([reply])
+            result = run_native_search_recipe(transport, "line", app=LINE_APP, value=QUERY)
+            self.assertEqual([name for name, _, _ in transport.calls], [FIND_TOOL])
+            self.assertFalse(result.action_attempted)
+
+    def test_wechat_still_needs_a_complete_search(self) -> None:
+        recipe = NATIVE_SEARCH_RECIPE_REGISTRY["wechat"]
+        transport = FakeTransport([_skip_unreadable(_find(WECHAT_APP, recipe.role, recipe.label, "before001", "old"))])
+        result = run_native_search_recipe(transport, "wechat", app=WECHAT_APP, value=QUERY)
+        self.assertEqual([name for name, _, _ in transport.calls], [FIND_TOOL])
+        self.assertFalse(result.action_attempted)
+
+    def test_sync_version_mismatch_or_unknown_hands_off_once_without_mutation(self) -> None:
+        recipe = NATIVE_SEARCH_RECIPE_REGISTRY["wechat"]
         cases = (
-            ("mismatch", _find(LINE_APP, recipe.role, recipe.label, "before001", "old", app_version="99.0")),
-            ("unknown", _find(LINE_APP, recipe.role, recipe.label, "before001", "old", app_version=None)),
+            ("mismatch", _find(WECHAT_APP, recipe.role, recipe.label, "before001", "old", app_version="99.0")),
+            ("unknown", _find(WECHAT_APP, recipe.role, recipe.label, "before001", "old", app_version=None)),
             ("missing", _find(
-                LINE_APP, recipe.role, recipe.label, "before001", "old", include_app_version=False,
+                WECHAT_APP, recipe.role, recipe.label, "before001", "old", include_app_version=False,
             )),
         )
         for name, locate in cases:
             with self.subTest(case=name):
-                transport = FakeTransport([locate, _screenshot_reply(LINE_APP)])
+                transport = FakeTransport([locate, _screenshot_reply(WECHAT_APP)])
 
                 result = run_native_search_recipe_with_visual_handoff(
-                    transport, "line", app=LINE_APP, value=QUERY,
+                    transport, "wechat", app=WECHAT_APP, value=QUERY,
                 )
 
                 self.assertEqual([call[0] for call in transport.calls], [FIND_TOOL, COMPUTER_USE_TOOL])
                 self.assertEqual(transport.calls[1][1], {
-                    "app": LINE_APP, "action": "screenshot", "background": True,
+                    "app": WECHAT_APP, "action": "screenshot", "background": True,
                 })
                 self.assertEqual(result.status, READY_FOR_REVIEW)
                 self.assertEqual(result.workflow_status, "visual_handoff")
