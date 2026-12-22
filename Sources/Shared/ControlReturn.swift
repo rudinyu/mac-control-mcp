@@ -28,12 +28,6 @@ struct ControlReturnRequest: Codable, Equatable {
     }
 }
 
-/// Numbers to choose from. Which one is right stays in MacControl.app.
-struct ControlReturnChallenge: Codable, Equatable {
-    let round: Int
-    let options: [String]
-}
-
 struct ControlReturnReply: Codable, Equatable {
     enum Result: Codable, Equatable {
         case returned
