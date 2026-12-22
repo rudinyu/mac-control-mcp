@@ -91,12 +91,14 @@ struct AppApprovalTests {
         func supports(_ capabilities: [String: Any]) -> Bool { AppApprovalForm.isSupported(initializeParams: ["capabilities": capabilities]) }
         check("a client that declares forms is asked", supports(["elicitation": ["form": [:] as [String: Any], "url": [:] as [String: Any]]]) && supports(["elicitation": [:] as [String: Any]]))
         check("others are not", !supports([:]) && !supports(["elicitation": ["url": [:] as [String: Any]]]) && !AppApprovalForm.isSupported(initializeParams: [:]))
-        let form = AppApprovalForm(message: "Q", choices: [("Session", .session), ("Always", .always), ("No", .deny)])
-        check("the question is valid JSON", JSONSerialization.isValidJSONObject(form.parameters(title: "Answer")))
-        check("a choice is taken", form.outcome(["action": "accept", "content": ["decision": "Always"]]) == .answered(.always))
+        let form = AppApprovalForm(target: notes, appName: "Notes")
+        check("the question is valid JSON", JSONSerialization.isValidJSONObject(form.parameters))
+        check("it names the app and its bundle ID", form.message.contains("Notes") && form.message.contains("com.apple.notes"))
+        check("it warns about apps that run commands", AppApprovalForm(target: AppApprovalTarget(bundleID: "com.apple.Terminal")!, appName: nil).message.contains("run commands") && !form.message.contains("run commands"))
+        check("a choice is taken", form.outcome(["action": "accept", "content": ["decision": "Always Allow"]]) == .answered(.always))
         check("declining refuses", form.outcome(["action": "decline"]) == .answered(.deny))
         check("closing answers nothing", form.outcome(["action": "cancel"]) == .dismissed)
-        for result in [[:], ["action": "accept"], ["action": "accept", "content": ["decision": "always"]], ["action": "accept", "content": ["decision": true]]] as [[String: Any]] {
+        for result in [[:], ["action": "accept"], ["action": "accept", "content": ["decision": "always allow"]], ["action": "accept", "content": ["decision": true]]] as [[String: Any]] {
             check("an unclear answer allows nothing", form.outcome(result) == .unusable)
         }
     }

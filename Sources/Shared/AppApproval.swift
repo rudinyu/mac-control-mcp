@@ -128,10 +128,27 @@ struct AppApprovalForm {
         return elicitation.isEmpty || elicitation["form"] != nil
     }
 
-    func parameters(title: String) -> [String: Any] {
+    init(target: AppApprovalTarget, appName: String?) {
+        var lines: [String]
+        if let bundleID = target.bundleID {
+            lines = [String(localized: "Allow this agent to use “\(appName ?? bundleID)” (\(bundleID)) with MacControl?"),
+                     String(localized: "It will be able to read this app’s windows, click and type in it, and paste your clipboard or files into it.")]
+            if target.runsCommands {
+                lines.append(String(localized: "This app can run commands, so allowing it gives access to everything you can access on this Mac."))
+            }
+        } else {
+            lines = [String(localized: "Allow this agent to use the whole screen with MacControl?"),
+                     String(localized: "It will be able to see everything on every display, even apps you did not allow. It will be able to click and type in every app except those.")]
+        }
+        message = lines.joined(separator: "\n\n")
+        choices = [(String(localized: "Allow for This Session"), .session), (String(localized: "Always Allow"), .always),
+                   (String(localized: "Don’t Allow"), .deny)]
+    }
+
+    var parameters: [String: Any] {
         ["message": message,
          "requestedSchema": ["type": "object", "required": ["decision"],
-                             "properties": ["decision": ["type": "string", "title": title, "enum": choices.map(\.label)] as [String: Any]]] as [String: Any]]
+                             "properties": ["decision": ["type": "string", "title": String(localized: "Your answer"), "enum": choices.map(\.label)] as [String: Any]]] as [String: Any]]
     }
 
     /// Only an exact choice allows anything.

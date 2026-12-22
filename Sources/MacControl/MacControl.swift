@@ -2630,7 +2630,7 @@ private final class MacControlServer: MCPServer {
     /// Returns false when the client could not show the question after all.
     private func askInClient(_ client: MCPClient, _ target: AppApprovalTarget, process: ActivityProcess) throws -> Bool {
         let form = approvalForm(target)
-        let reply = try client.request("elicitation/create", form.parameters(title: String(localized: "Your answer")),
+        let reply = try client.request("elicitation/create", form.parameters,
                                        timeout: Self.clientApprovalWaitSeconds, cancellation: cancellation)
         guard case .result(let result) = reply else {
             if case .timedOut = reply { throw approvalUnanswered(target) }
@@ -2652,23 +2652,11 @@ private final class MacControlServer: MCPServer {
     }
 
     private func approvalForm(_ target: AppApprovalTarget) -> AppApprovalForm {
-        var lines: [String]
-        if let bundleID = target.bundleID {
-            let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
-            var name = url.map { FileManager.default.displayName(atPath: $0.path) } ?? bundleID
-            if name.hasSuffix(".app") { name.removeLast(4) }
-            lines = [String(localized: "Allow this agent to use “\(name)” (\(bundleID)) with MacControl?"),
-                     String(localized: "It will be able to read this app’s windows, click and type in it, and paste your clipboard or files into it.")]
-            if target.runsCommands {
-                lines.append(String(localized: "This app can run commands, so allowing it gives access to everything you can access on this Mac."))
-            }
-        } else {
-            lines = [String(localized: "Allow this agent to use the whole screen with MacControl?"),
-                     String(localized: "It will be able to see everything on every display, even apps you did not allow. It will be able to click and type in every app except those.")]
-        }
-        return AppApprovalForm(message: lines.joined(separator: "\n\n"), choices: [
-            (String(localized: "Allow for This Session"), .session), (String(localized: "Always Allow"), .always), (String(localized: "Don’t Allow"), .deny)
-        ])
+        // The name comes from the installed app, not from the agent.
+        let url = target.bundleID.flatMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }
+        var name = url.map { FileManager.default.displayName(atPath: $0.path) }
+        if name?.hasSuffix(".app") == true { name?.removeLast(4) }
+        return AppApprovalForm(target: target, appName: name)
     }
 
     private func approvalUnanswered(_ target: AppApprovalTarget) -> ToolFailure {
