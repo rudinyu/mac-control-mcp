@@ -10,6 +10,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from clients.maccontrol_mcp_session import AsyncMacControlMCPSession, MacControlMCPSession
 from clients.maccontrol_native_app_workflow import (
+    run_native_open_panel_receiver_receipt_workflow,
+    run_native_open_panel_receiver_receipt_workflow_async,
     run_native_search_field_workflow,
     run_native_search_field_workflow_async,
 )
@@ -20,6 +22,9 @@ APP = "Synthetic Editor"
 LABEL = "Search"
 QUERY = "fixture query"
 ROLE = "AXTextField"
+PANEL_OWNER_REF = "owner001.1"
+PANEL_BASENAME = "fixture-picked-file.txt"
+PANEL_CONFIRM_BUTTON_LABEL = "Open"
 
 
 def _argv(scenario: str) -> list[str]:
@@ -110,6 +115,82 @@ class AsyncNativeAXWorkflowStdioIntegrationTests(unittest.IsolatedAsyncioTestCas
 
     async def test_async_unknown_action_observes_once_without_retry(self) -> None:
         await self._run("unknown")
+
+
+class NativeOpenPanelReceiverStdioIntegrationTests(unittest.TestCase):
+    def test_sync_open_panel_receiver_receipt_uses_stdio_and_exact_call_order(self) -> None:
+        observer_calls = 0
+
+        def receiver_observer() -> bool:
+            nonlocal observer_calls
+            observer_calls += 1
+            return True
+
+        session = MacControlMCPSession(
+            _argv("open_receiver_success"), startup_timeout=2.0, operation_timeout=3.0, close_timeout=2.0,
+        )
+        with session as transport:
+            child = session._process
+            self.assertIsNotNone(child)
+            result = run_native_open_panel_receiver_receipt_workflow(
+                transport,
+                app=APP,
+                owner_window_ref=PANEL_OWNER_REF,
+                expected_panel_kind="open_panel",
+                expected_basename=PANEL_BASENAME,
+                confirm_button_label=PANEL_CONFIRM_BUTTON_LABEL,
+                receiver_observer=receiver_observer,
+                request_timeout_seconds=3.0,
+            )
+            self.assertEqual(result.as_dict(), {
+                "status": "receiver_verified",
+                "panel_status": "verified",
+                "panel_confirmed": True,
+                "receiver_verified": True,
+                "action_attempted": True,
+            })
+            self.assertEqual(observer_calls, 1)
+            self.assertNotIn(PANEL_BASENAME, str(result.as_dict()))
+        self.assertIsNotNone(child)
+        self.assertEqual(child.returncode, 0)
+
+
+class AsyncNativeOpenPanelReceiverStdioIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_async_open_panel_receiver_receipt_uses_stdio_and_exact_call_order(self) -> None:
+        observer_calls = 0
+
+        async def receiver_observer() -> bool:
+            nonlocal observer_calls
+            observer_calls += 1
+            return True
+
+        session = AsyncMacControlMCPSession(
+            _argv("open_receiver_success"), startup_timeout=2.0, operation_timeout=3.0, close_timeout=2.0,
+        )
+        async with session as transport:
+            child = session._process
+            self.assertIsNotNone(child)
+            result = await run_native_open_panel_receiver_receipt_workflow_async(
+                transport,
+                app=APP,
+                owner_window_ref=PANEL_OWNER_REF,
+                expected_panel_kind="open_panel",
+                expected_basename=PANEL_BASENAME,
+                confirm_button_label=PANEL_CONFIRM_BUTTON_LABEL,
+                receiver_observer=receiver_observer,
+                request_timeout_seconds=3.0,
+            )
+            self.assertEqual(result.as_dict(), {
+                "status": "receiver_verified",
+                "panel_status": "verified",
+                "panel_confirmed": True,
+                "receiver_verified": True,
+                "action_attempted": True,
+            })
+            self.assertEqual(observer_calls, 1)
+            self.assertNotIn(PANEL_BASENAME, str(result.as_dict()))
+        self.assertIsNotNone(child)
+        self.assertEqual(child.returncode, 0)
 
 
 if __name__ == "__main__":

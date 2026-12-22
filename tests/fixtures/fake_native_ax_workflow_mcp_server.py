@@ -18,6 +18,10 @@ LABEL = "Search"
 QUERY = "fixture query"
 ROLE = "AXTextField"
 PROTOCOL_VERSION = "2025-11-25"
+PANEL_OWNER_REF = "owner001.1"
+PANEL_SHEET_REF = "owner001.2"
+PANEL_BUTTON_REF = "owner001.3"
+PANEL_BASENAME = "fixture-picked-file.txt"
 
 
 class FixtureContractError(Exception):
@@ -87,7 +91,91 @@ def _action_unknown() -> dict[str, Any]:
     }
 
 
+def _dialog_inspect_result(*, include_filenames: bool) -> dict[str, Any]:
+    if include_filenames:
+        return {
+            "status": "found",
+            "surface_kind": "sheet",
+            "panel_kind": "open_panel",
+            "owner_match": True,
+            "selected_filenames_status": "found",
+            "selected_filenames": [PANEL_BASENAME],
+            "save_target_filename_status": "not_applicable",
+            "save_target_filename": None,
+        }
+    return {
+        "status": "none",
+        "surface_kind": "none",
+        "panel_kind": "none",
+        "owner_match": False,
+        "selected_filenames_status": "not_requested",
+        "selected_filenames": [],
+        "save_target_filename_status": "not_requested",
+        "save_target_filename": None,
+    }
+
+
+def _dialog_tree_result() -> dict[str, Any]:
+    return {
+        "app": APP,
+        "bundle_id": "org.example.synthetic",
+        "snapshot": "owner001",
+        "root": PANEL_OWNER_REF,
+        "tree": {
+            "role": "AXWindow",
+            "ref": PANEL_OWNER_REF,
+            "children": [{
+                "role": "AXSheet",
+                "ref": PANEL_SHEET_REF,
+                "actions": ["cancel"],
+                "children": [{
+                    "role": "AXButton",
+                    "title": "Open",
+                    "description": "",
+                    "ref": PANEL_BUTTON_REF,
+                    "actions": ["press"],
+                }],
+            }],
+        },
+        "complete": True,
+        "truncated": False,
+        "stopped_by": None,
+        "elements_read": 3,
+        "unanswered": 0,
+    }
+
+
 def _expected_calls(scenario: str) -> list[tuple[str, dict[str, Any], dict[str, Any]]]:
+    if scenario == "open_receiver_success":
+        def inspect(include_filenames: bool) -> tuple[str, dict[str, Any], dict[str, Any]]:
+            return (
+                "mac_dialog_inspect",
+                {"app": APP, "owner_window_ref": PANEL_OWNER_REF, "include_filenames": include_filenames},
+                _success(_dialog_inspect_result(include_filenames=include_filenames)),
+            )
+
+        tree = (
+            "mac_ui_tree",
+            {"app": APP, "root": PANEL_OWNER_REF},
+            _success(_dialog_tree_result()),
+        )
+        press = (
+            "mac_ax_action",
+            {"app": APP, "ref": PANEL_BUTTON_REF, "action": "press"},
+            _success({
+                "delivered": True,
+                "verified": True,
+                "checked": "AXValue",
+                "opened": [],
+                "closed": [],
+                "foreground_app_before": "Synthetic Other App",
+                "foreground_app_after": "Synthetic Other App",
+                "foreground_changed": False,
+                "message": "Synthetic panel action acknowledged.",
+            }),
+        )
+        return [inspect(True), tree, inspect(True), tree, press, inspect(False)]
+
     find_arguments = {
         "app": APP,
         "role": ROLE,
@@ -196,7 +284,7 @@ def serve(scenario: str) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--scenario", choices=("success", "unknown"), required=True)
+    parser.add_argument("--scenario", choices=("success", "unknown", "open_receiver_success"), required=True)
     args = parser.parse_args()
     try:
         serve(args.scenario)
