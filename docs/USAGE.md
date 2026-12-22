@@ -354,7 +354,7 @@ The first time an agent reads or operates an app, MacControl asks you. If the ag
 
 - **Don't Allow**: this agent connection cannot use the app. A new connection asks again, unless the whole screen is always allowed.
 - **Allow for This Session**: this agent connection can use it until it ends.
-- **Always Allow**: every agent can use it from now on.
+- **Always Allow**: every agent can use it from now on. This choice appears only after you turn on **Offer “Always Allow”** under **App access** in the MacControl window. It is off by default, so every permission ends with the agent's connection. Turning it off removes the apps you always allowed.
 
 In the conversation, the call waits up to 5 minutes. If you close the question, or do not answer it, the call is refused and nothing is sent. **Decline** counts as Don't Allow.
 
@@ -364,7 +364,7 @@ While the question is open, no agent can use the app that shows it, so another a
 - the client turns the question down by itself, within 0.7 seconds;
 - MacControl cannot tell which app the client runs in, for example under tmux.
 
-A program of your own can show the questions too: see `clients/maccontrol_ask_cli.py`. It must leave the answer to a person. MacControl cannot tell who answered.
+A program of your own can show the questions too: see `clients/maccontrol_ask_cli.py`. Show the question in a window of the program itself, or in the terminal it runs in: that is the app MacControl protects while the question is open. If it would appear anywhere else, such as in a web page, do not declare elicitation. The program must leave the answer to a person. MacControl cannot tell who answered.
 
 With the MacControl window, the call waits up to 8 seconds. Without an answer it returns `PERMISSION_DENIED` and sends nothing; the question stays open for 30 minutes, so the agent can try again after you answer. If you will be away, approve the apps first.
 

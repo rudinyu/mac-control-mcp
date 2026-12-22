@@ -44,6 +44,17 @@ struct AppApprovals: Codable, Equatable {
     private(set) var version = AppApprovals.currentVersion
     private(set) var always: [AppApprovalTarget] = []
     private(set) var sessions: [Session] = []
+    /// Missing in files written before the option existed.
+    private var offersAlways: Bool?
+
+    /// Whether the person turned on answers that outlast an agent connection. Without it no such answer counts.
+    var allowsAlways: Bool { offersAlways ?? false }
+
+    /// Old lasting answers do not come back when the option is turned on again.
+    mutating func setAllowsAlways(_ value: Bool) {
+        if value != allowsAlways { always = [] }
+        offersAlways = value
+    }
 
     var isValid: Bool {
         version == Self.currentVersion && Set(always).count == always.count
@@ -56,7 +67,7 @@ struct AppApprovals: Codable, Equatable {
         if let answer = sessions.last(where: { $0.process == process && $0.target == target }) {
             return answer.allowed ? .allowed : .denied
         }
-        if always.contains(target) { return .allowed }
+        if allowsAlways, always.contains(target) { return .allowed }
         if target != .screen, decision(.screen, for: process) == .allowed { return .allowed }
         return .undecided
     }
@@ -65,8 +76,8 @@ struct AppApprovals: Codable, Equatable {
         guard target.isValid, !target.isMacControl else { return }
         sessions.removeAll { $0.process == process && $0.target == target }
         switch answer {
-        case .always: if !always.contains(target) { always.append(target) }
-        case .session: sessions.append(Session(process: process, target: target, allowed: true))
+        case .always where allowsAlways: if !always.contains(target) { always.append(target) }
+        case .always, .session: sessions.append(Session(process: process, target: target, allowed: true))
         case .deny: sessions.append(Session(process: process, target: target, allowed: false))
         }
     }
@@ -142,7 +153,7 @@ struct AppApprovalForm {
         return elicitation.isEmpty || elicitation["form"] != nil
     }
 
-    init(target: AppApprovalTarget, appName: String?) {
+    init(target: AppApprovalTarget, appName: String?, offersAlways: Bool) {
         var lines: [String]
         if let bundleID = target.bundleID {
             lines = [String(localized: "Allow this agent to use “\(appName ?? bundleID)” (\(bundleID)) with MacControl?"),
@@ -155,8 +166,9 @@ struct AppApprovalForm {
                      String(localized: "It will be able to see everything on every display, even apps you did not allow. It will be able to click and type in every app except those.")]
         }
         message = lines.joined(separator: "\n\n")
-        choices = [(String(localized: "Allow for This Session"), .session), (String(localized: "Always Allow"), .always),
-                   (String(localized: "Don’t Allow"), .deny)]
+        choices = [(String(localized: "Allow for This Session"), .session)]
+            + (offersAlways ? [(String(localized: "Always Allow"), .always)] : [])
+            + [(String(localized: "Don’t Allow"), .deny)]
     }
 
     var parameters: [String: Any] {

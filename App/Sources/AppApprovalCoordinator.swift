@@ -45,6 +45,8 @@ final class AppApprovalCoordinator: ObservableObject {
 
     func forget(_ target: AppApprovalTarget) { _ = change { $0.forget(target) } }
 
+    func setAllowsAlways(_ value: Bool) { _ = change { $0.setAllowsAlways(value) } }
+
     func reset() {
         do {
             try AppApprovalStore.save(AppApprovals())
@@ -149,7 +151,9 @@ private struct AppApprovalView: View {
                     Button("Don’t Allow") { coordinator.answer(.deny) }
                     Spacer()
                     Button("Allow for This Session") { coordinator.answer(.session) }
-                    Button("Always Allow") { coordinator.answer(.always) }
+                    if coordinator.approvals.allowsAlways {
+                        Button("Always Allow") { coordinator.answer(.always) }
+                    }
                 }
                 .disabled(!coordinator.acceptsAnswer)
             }
@@ -184,11 +188,12 @@ struct AppApprovalList: View {
 
     private var rows: [Row] {
         let sessions = coordinator.approvals.sessions.filter { $0.process.isRunning }
-        let targets = Set(coordinator.approvals.always + sessions.map(\.target))
+        let always = coordinator.approvals.allowsAlways ? coordinator.approvals.always : []
+        let targets = Set(always + sessions.map(\.target))
         return targets.sorted { ($0.bundleID ?? "") < ($1.bundleID ?? "") }.map { target in
             let answers = sessions.filter { $0.target == target }
             var parts: [String] = []
-            if coordinator.approvals.always.contains(target) { parts.append(String(localized: "Always allowed")) }
+            if always.contains(target) { parts.append(String(localized: "Always allowed")) }
             if answers.contains(where: \.allowed) { parts.append(String(localized: "Allowed for a session")) }
             if answers.contains(where: { !$0.allowed }) { parts.append(String(localized: "Not allowed for a session")) }
             return Row(target: target, status: parts.joined(separator: " · "))
@@ -205,6 +210,10 @@ struct AppApprovalList: View {
                 AppApprovalView(coordinator: coordinator)
                 Divider()
             }
+            Toggle("Offer “Always Allow”", isOn: Binding(get: { coordinator.approvals.allowsAlways }, set: { coordinator.setAllowsAlways($0) }))
+                .disabled(coordinator.problem != nil)
+            Text("When this is off, every permission ends with the agent’s connection. Turning it off removes the apps you always allowed.")
+                .font(.caption).foregroundStyle(.secondary)
             if rows.isEmpty {
                 Text("No agent has asked for an app yet.").font(.callout).foregroundStyle(.secondary)
             }

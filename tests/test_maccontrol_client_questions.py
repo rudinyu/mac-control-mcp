@@ -174,7 +174,7 @@ class HelperTests(unittest.TestCase):
             result = session("mac_screenshot", {})
         if not questions:
             self.skipTest("no app shows this test, or this Mac already has an answer")
-        self.assertEqual(len(questions[0].choices), 3)
+        self.assertIn(len(questions[0].choices), (2, 3))
         self.assertEqual(json.loads(result["content"][0]["text"])["error"]["code"], "PERMISSION_DENIED")
 
 

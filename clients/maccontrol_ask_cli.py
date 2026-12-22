@@ -5,6 +5,8 @@
 Calls one tool and prints its text. When MacControl asks whether the agent may use
 an app, the question appears in this terminal. A desktop program does the same with
 its own dialog: pass ``on_question`` to the session and return the chosen text.
+Show it in a window of that program, not in a web page or another app: MacControl
+keeps other agents only out of the app that started it.
 
 The answer is read from the terminal, never from standard input, so an agent that
 pipes text into this program cannot answer for the person.

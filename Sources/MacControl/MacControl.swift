@@ -2677,7 +2677,7 @@ private final class MacControlServer: MCPServer {
         let url = target.bundleID.flatMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }
         var name = url.map { FileManager.default.displayName(atPath: $0.path) }
         if name?.hasSuffix(".app") == true { name?.removeLast(4) }
-        return AppApprovalForm(target: target, appName: name)
+        return AppApprovalForm(target: target, appName: name, offersAlways: (try? AppApprovalStore.read())?.allowsAlways ?? false)
     }
 
     private func approvalUnanswered(_ target: AppApprovalTarget) -> ToolFailure {

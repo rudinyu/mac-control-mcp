@@ -90,7 +90,7 @@ class ApprovalElicitationTests(unittest.TestCase):
         self.refuse({"action": "cancel"})
         question = self.client.questions[0]
         decision = question["requestedSchema"]["properties"]["decision"]
-        self.assertEqual(len(decision["enum"]), 3)
+        self.assertIn(len(decision["enum"]), (2, 3))
         self.assertNotIn("default", decision)
         self.assertEqual(question["requestedSchema"]["required"], ["decision"])
 
