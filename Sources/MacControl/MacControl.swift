@@ -2419,6 +2419,17 @@ private final class MacControlServer: MCPServer {
                 }
             }
         }
+        // Before the generation advances, so a refused call leaves every other agent's observations valid.
+        let activityRoute = UserActivityRoute.resolve(tool: name, arguments: args,
+                                                      mutatingMenuOperation: mutatingMenuOperation)
+        let activityScope = userActivityScope(activityRoute)
+        var activity = activityEntry(name, args: args, route: activityRoute, scope: activityScope,
+                                     operates: isUserHandoffMutation(name, args: args, mutatingMenuOperation: mutatingMenuOperation)
+                                        || ["mac_curtain_enable", "mac_prepare_web_accessibility"].contains(name))
+        if requiresMutationLock {
+            try giveWayToUser(route: activityRoute, scope: activityScope, activity: activity)
+        }
+        if activity != nil { try recordActivity(activity, .started) }
         if requiresMutationLock {
             switch mutationScope {
             case .none:
@@ -2439,16 +2450,6 @@ private final class MacControlServer: MCPServer {
                                             bundleIdentifier: bundleID)
             }
         }
-        let activityRoute = UserActivityRoute.resolve(tool: name, arguments: args,
-                                                      mutatingMenuOperation: mutatingMenuOperation)
-        let activityScope = userActivityScope(activityRoute)
-        var activity = activityEntry(name, args: args, route: activityRoute, scope: activityScope,
-                                     operates: isUserHandoffMutation(name, args: args, mutatingMenuOperation: mutatingMenuOperation)
-                                        || ["mac_curtain_enable", "mac_prepare_web_accessibility"].contains(name))
-        if requiresMutationLock {
-            try giveWayToUser(route: activityRoute, scope: activityScope, activity: activity)
-        }
-        if activity != nil { try recordActivity(activity, .started) }
         // Use during the call is newer than what the call saw, so its look counts from here.
         let lookStartedAt = ProcessInfo.processInfo.systemUptime
         beginAgentInput(activityRoute, scope: activityScope, at: lookStartedAt)

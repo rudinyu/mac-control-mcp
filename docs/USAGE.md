@@ -348,6 +348,28 @@ For an editor that requires an active window, request `method: "sky_click"` at t
 
 For background Accessibility actions, pass `app`, `ref` and `background: true`. The tool checks that the ref belongs to the app and that another known app has the foreground. The `foreground_app_before`, `foreground_app_after` and `foreground_changed` fields describe the observations around the action. `null` means the relevant observation was unavailable. If the target took focus, inspect it before continuing. In this mode `focus` and `raise` are refused.
 
+### Working while you use the Mac
+
+MacControl.app must be running for this. Agents give way only in the app you use:
+
+| What you do | What agents do |
+| --- | --- |
+| Type, click, drag, or scroll in an app, or switch to it | Leave that app alone until you have not used it for 5 seconds, or 30 seconds while it stays in front. Other apps are not affected |
+| Only move the pointer | Background work continues. Actions that need the real pointer, keyboard, or front app wait |
+| Anything on the Mac | Foreground actions wait for 30 seconds without local input; background pastes wait 5 seconds, because they borrow the clipboard |
+
+A refused call returns `BUSY` with the seconds to wait, and sends nothing. Afterwards the agent must observe the app again: older screenshots and refs of that app stop working, and the first action returns `STALE_SCREENSHOT` until then. You do not return control or restart anything. An agent that has already stopped its loop has to be asked to continue.
+
+In a browser the whole app counts, so agents also wait when you use another tab. An action that is already running finishes first.
+
+Every agent still pauses, until you return control from the menu, when you choose **Stop Queued MacControl Input**, when someone uses the Mac while the Screen Curtain is on, when MacControl cannot monitor local input, or when you use the Mac while a Helper from before 0.128.21 is running. Only that last case needs the client restarted.
+
+#### Which apps agents used
+
+Before a tool reads or operates an app, the Helper adds a line to `~/Library/Logs/MacControl/agent-activity.log`. If it cannot, the call is refused. Each line has the time, agent, tool, action name, app name, bundle ID and process ID, whether it was a read or an operation, whether it ran in the background or in front, and the result, including when the agent gave way to you. It holds no text, window titles, coordinates, or anything you did yourself. Tools that only report MacControl's own state or list running apps are not logged.
+
+Choose **Apps Used by Agents…** in the MacControl menu for a list by app. The log keeps five files of up to 5 MB. A Helper built from source writes `agent-activity-development.log` instead, which the window does not show. The log is not protected from other programs that run as you.
+
 ### App compatibility
 
 Background capture depends on what WindowServer retains for the selected window. On a 2× display, SkyLight returned a complete 2582 × 1280 image of a 1291 × 640-point WeChat window while another app was in front. In another Stage Manager layout the same window yielded only 268 × 212 pixels. LINE yielded 214 × 222 pixels for a 1065 × 766-point window. MacControl refused both thumbnails as click targets. Background AX search remained available in both apps.
