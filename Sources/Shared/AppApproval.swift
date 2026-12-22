@@ -205,6 +205,12 @@ extension ClientForm where Answer == AppApprovals.Answer {
 
 enum ControlReturnAnswer: Equatable { case number(String), noneMatch, stayPaused }
 
+/// Numbers to choose from. Which one is right stays in MacControl.app.
+struct ControlReturnChallenge: Codable, Equatable {
+    let round: Int
+    let options: [String]
+}
+
 extension ClientForm where Answer == ControlReturnAnswer {
     /// Fixed text: nothing from the agent appears in it.
     static func controlReturn(_ challenge: ControlReturnChallenge) -> Self {

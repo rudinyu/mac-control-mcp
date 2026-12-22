@@ -53,6 +53,7 @@ final class ControlReturnCoordinator: ObservableObject {
     func turnOff(wrongNumber: Bool = false) {
         secret = nil
         isSetUp = false
+        matching = ControlReturnMatching(now: Date())
         ControlReturnSecret.delete()
         _ = AppApprovalCoordinator.shared.setAllowsControlReturn(false)
         setEndedByWrongNumber(wrongNumber)
