@@ -364,6 +364,8 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/tests/OperationTimelineViewerModelTests.swift" \
   -o "$project_dir/.build/operation-timeline-viewer-model-tests"
 "$project_dir/.build/operation-timeline-viewer-model-tests"
+python3 -B "$project_dir/tests/test_operation_timeline_viewer_integration.py" \
+  "$project_dir/.build/operation-timeline-viewer-model-tests"
 python3 "$project_dir/tests/test_mcp_server.py" "$project_dir/.build/fake-mcp-server"
 python3 -B "$project_dir/tests/test_protocol_environment.py"
 python3 -B "$project_dir/tests/test_dialog_inspect_stdio_smoke.py" "$project_dir/.build/mac-control-mcp"

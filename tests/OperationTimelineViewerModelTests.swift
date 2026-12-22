@@ -8,6 +8,11 @@ private struct OperationTimelineViewerModelTests {
 
     @MainActor
     static func main() throws {
+        if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--import-export" {
+            try testPythonExportFile(URL(fileURLWithPath: CommandLine.arguments[2]))
+            return
+        }
+
         if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--read-boundary" {
             do {
                 _ = try OperationTimelineViewerFileReader.readBoundedFile(
@@ -25,6 +30,40 @@ private struct OperationTimelineViewerModelTests {
         do { try testStrictEnvelopeAndEventShapes() } catch { throw TestFailure("Shape checks failed: \(error)") }
         do { try testBoundsAndFrameValidation() } catch { throw TestFailure("Bounds/frame checks failed: \(error)") }
         print("OperationTimelineViewerModelTests passed: v1-v4 import compatibility, bounded regular-file reads, symlink/directory/FIFO/oversize rejection, clear, exact shapes, duplicate keys, size/event/frame limits, and masked PNG validation.")
+    }
+
+    @MainActor
+    private static func testPythonExportFile(_ url: URL) throws {
+        let model = OperationTimelineViewerModel()
+        let data: Data
+        do {
+            data = try OperationTimelineViewerFileReader.readBoundedFile(url)
+        } catch {
+            throw TestFailure("The bounded reader rejected the Python export fixture: \(error)")
+        }
+        guard model.load(data), !model.hasImportError,
+              let document = model.document,
+              document.events.count == 2,
+              document.frames.count == 1 else {
+            throw TestFailure("The viewer model did not load the Python export and redacted frame.")
+        }
+
+        let first = document.events[0]
+        let second = document.events[1]
+        let frame = document.frames[0]
+        guard first.sequence == 1, first.operationPath == "browser_dom",
+              first.callKind == "snapshot", first.stepKind == "locate",
+              second.sequence == 2, second.operationPath == "computer_use_visual",
+              second.callKind == "action", second.stepKind == "action",
+              second.durationMilliseconds == 17, second.action == "click",
+              second.resultClassification == "no_delivery_evidence",
+              frame.eventSequence == 2, frame.width == 2, frame.height == 2,
+              frame.maskRectangles.count == 1,
+              frame.maskRectangles[0].x == 1, frame.maskRectangles[0].y == 0,
+              frame.maskRectangles[0].width == 1, frame.maskRectangles[0].height == 2 else {
+            throw TestFailure("The Swift importer changed or mis-associated Python export metadata.")
+        }
+        print("OperationTimelineViewer Python export import passed: events=2 frames=1 masked_pixels=2.")
     }
 
     private static func testVersionsOneThroughFour() throws {
