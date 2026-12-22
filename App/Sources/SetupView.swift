@@ -85,6 +85,7 @@ struct SetupView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
+            UserHandoffBanner()
             if !model.staleClients.isEmpty { applyBanner }
             Divider()
             ScrollView {

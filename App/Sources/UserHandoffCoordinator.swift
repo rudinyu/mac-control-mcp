@@ -2,6 +2,7 @@ import Combine
 import AppKit
 import Foundation
 import ApplicationServices
+import SwiftUI
 
 /// Owns the menu-bar handoff, and records which app the person at the Mac is using so that each Helper can leave
 /// that app alone while other agents keep working. Only the person, a curtain that is not off, an older Helper, or
@@ -534,4 +535,58 @@ final class UserHandoffCoordinator: ObservableObject {
 private enum UserHandoffCoordinatorError: Error {
     case inputDidNotDrain
     case stateChanged
+}
+
+extension View {
+    /// Asks before control returns while a client still runs a Helper that cannot tell which app the person is using.
+    func returnControlConfirmation(isPresented: Binding<Bool>) -> some View {
+        alert("Restart All Agent and MCP Clients Before Returning Control?", isPresented: isPresented) {
+            Button("Cancel", role: .cancel) {}
+            Button("I Restarted All Agent and MCP Clients; Return Control") { UserHandoffCoordinator.shared.returnControl() }
+        } message: {
+            Text("Stop and restart every agent and MCP client connected to MacControl before returning control. At least one of them still runs a Helper from before MacControl 0.128.21, which can use an old screenshot or Accessibility reference and cannot tell which app you are using.")
+        }
+    }
+}
+
+/// Returns control from the setup window, for when the menu bar icon is hidden or out of reach.
+struct UserHandoffBanner: View {
+    @ObservedObject private var handoff = UserHandoffCoordinator.shared
+    @State private var showingConfirmation = false
+
+    var body: some View {
+        // A confirmation left open must not come back with the next pause. The stack is there without a banner too.
+        VStack(spacing: 0) { banner }
+            .onChange(of: handoff.isPaused) { _, _ in showingConfirmation = false }
+    }
+
+    @ViewBuilder private var banner: some View {
+        if handoff.isPaused {
+            HStack(spacing: 10) {
+                Image(systemName: "hand.raised.fill").foregroundStyle(.orange).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(handoff.isAcknowledged ? "Control handed to you" : "Waiting for MacControl Input…").font(.headline)
+                    // Until the pause is confirmed this app does not hold the lock, so an agent may still act or read.
+                    Text(handoff.isAcknowledged
+                         ? "Agents cannot see or operate your apps until you return control."
+                         : "The pause is not confirmed yet. An agent may still finish an action or read an app.")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    if let problem = handoff.problem {
+                        Text(verbatim: problem).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Spacer()
+                if !handoff.isAcknowledged, !handoff.isChanging {
+                    Button("Confirm Pause") { handoff.retryPauseConfirmation() }
+                }
+                Button(handoff.isReturningControl ? "Waiting to Return Control…" : "Return Control to MacControl") {
+                    if handoff.hasOlderHelper() { showingConfirmation = true } else { handoff.returnControl() }
+                }
+                .disabled(handoff.isChanging)
+            }
+            .padding(.horizontal, 16).padding(.vertical, 10)
+            .background(Color.orange.opacity(0.12))
+            .returnControlConfirmation(isPresented: $showingConfirmation)
+        }
+    }
 }

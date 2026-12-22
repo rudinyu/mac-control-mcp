@@ -49,7 +49,7 @@ A successful call returns one JSON object, as the result's `structuredContent` a
 
 ### `mac_status`
 
-Reports Accessibility and Screen Recording permission, whether the screen is locked (`screen_locked` and `screen_locked_reason`), whether this server process can reach the desktop session at all (`desktop_session_available`), the Screen Curtain's state (`curtain_state`), the frontmost app, the main display's size, every display in use (`displays`), the cursor position, and the size of the last screenshot. It takes no parameters and changes nothing. Call it first in every session.
+Reports Accessibility and Screen Recording permission, whether the screen is locked (`screen_locked` and `screen_locked_reason`), whether this server process can reach the desktop session at all (`desktop_session_available`), the Screen Curtain's state (`curtain_state`), whether agent input is paused because you have taken control (`input_paused`), the frontmost app, the main display's size, every display in use (`displays`), the cursor position, and the size of the last screenshot. It takes no parameters and changes nothing. Call it first in every session.
 
 When `desktop_session_available` is `false`, the server was started somewhere that cannot reach the desktop, such as a command sandbox or an SSH login. `screen_locked` is then `true` only so that input is refused; it does not mean the Mac is locked. Start the server in the logged-in desktop session, outside the sandbox.
 
@@ -388,7 +388,7 @@ A refused call returns `BUSY` with the seconds to wait, and sends nothing. After
 
 In a browser the whole app counts, so agents also wait when you use another tab. An action that is already running finishes first, and an action sent within about a quarter of a second of your input can still reach the app. `mac_curtain_enable` and `mac_request_screen_recording` also wait for 30 seconds without local input. If MacControl.app stops responding, agents are refused after 15 seconds; if it is not running, nothing tracks your use and agents do not give way.
 
-Every agent still pauses, until you return control from the menu, when you choose **Stop Queued MacControl Input**, when someone uses the Mac while the Screen Curtain is on, when MacControl cannot monitor local input, or when you use the Mac while a Helper from before 0.128.21 is running. Only that last case needs the client restarted.
+Every agent still pauses, until you return control from the menu or at the top of the MacControl window, when you choose **Stop Queued MacControl Input**, when someone uses the Mac while the Screen Curtain is on, when MacControl cannot monitor local input, or when you use the Mac while a Helper from before 0.128.21 is running. Only that last case needs the client restarted.
 
 #### Which apps agents used
 
@@ -652,7 +652,7 @@ The Screen Curtain is a black cover that MacControl.app puts over every display,
 | `preparing`, `releasing` | Nothing but `mac_status` and `mac_curtain_status`, while the curtain is being put up or taken down. Other tools fail with `SETUP_PROBLEM` |
 | `fault` | The same, until the person at the Mac presses the shortcut again. This also covers a curtain the server cannot confirm: MacControl.app has stopped updating it, its panels do not cover every display, or panels still show while the curtain is recorded as off |
 
-Covering the displays with the shortcut does not pause agents. Any other key, the mouse, or using the shortcut to restore the displays hands control to you, and agents stay paused until you return control from the MacControl menu. Press the keys within about a second; a slower press pauses agents too.
+Covering the displays with the shortcut does not pause agents. Any other key, the mouse, or using the shortcut to restore the displays hands control to you, and agents stay paused until you return control from the MacControl menu or at the top of its window. Press the keys within about a second; a slower press pauses agents too.
 
 With **Lock the Mac When Someone Uses It** on in the MacControl menu, any keyboard or mouse input at the Mac while the curtain is active, other than its shortcut and the modifier keys, locks the Mac within about half a second, as Control-Command-Q does. That first key or click still reaches the app behind the curtain. Unlocking it then restores the displays, since the person who unlocked it is you. Input from another program that posts keyboard or mouse events also counts, while agents' background input does not. If the Mac does not lock within 3 seconds, the curtain stays and agents pause. The setting is off by default.
 

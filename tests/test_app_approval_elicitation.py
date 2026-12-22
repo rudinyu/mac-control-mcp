@@ -155,6 +155,8 @@ class ApprovalElicitationTests(unittest.TestCase):
 
         if "input is paused" not in read("mac_find", {"app": "com.apple.finder", "role": "AXButton"}).get("message", ""):
             self.skipTest("agent input is not paused")
+        status = self.client.call("tools/call", {"name": "mac_status", "arguments": {}})["result"]
+        self.assertIs(json.loads(status["content"][0]["text"])["input_paused"], True)
         # A wait says so at once too, instead of reporting after its whole time that nothing matched.
         started = time.monotonic()
         error = read("mac_wait", {**WAIT, "timeout_seconds": 10})

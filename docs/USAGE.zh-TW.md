@@ -49,7 +49,7 @@ Chrome、Firefox 和 Safari 的網頁操作方式，請參閱[瀏覽器 DOM 控�
 
 ### `mac_status`
 
-回報輔助使用和螢幕錄製權限、螢幕是否鎖定（`screen_locked` 和 `screen_locked_reason`）、這個伺服器程序能否連到桌面工作階段（`desktop_session_available`）、螢幕簾幕狀態（`curtain_state`）、前景 App、主螢幕尺寸、使用中的所有顯示器（`displays`）、游標位置，以及上一張截圖的尺寸。沒有參數，也不會改變任何東西。每個工作階段都先呼叫它。
+回報輔助使用和螢幕錄製權限、螢幕是否鎖定（`screen_locked` 和 `screen_locked_reason`）、這個伺服器程序能否連到桌面工作階段（`desktop_session_available`）、螢幕簾幕狀態（`curtain_state`）、是否因你接手控制而暫停（`input_paused`）、前景 App、主螢幕尺寸、使用中的所有顯示器（`displays`）、游標位置，以及上一張截圖的尺寸。沒有參數，也不會改變任何東西。每個工作階段都先呼叫它。
 
 `desktop_session_available` 為 `false` 時，代表伺服器是從連不到桌面的地方啟動，例如命令沙盒或 SSH 登入。此時 `screen_locked` 為 `true` 只是為了拒絕輸入，不代表 Mac 已鎖定。請在已登入的桌面工作階段、沙盒之外啟動伺服器。
 
@@ -401,7 +401,7 @@ PNG 限制為 16 MiB、解碼後最多 16,777,216 像素；RTF 限制為 4 MiB�
 
 瀏覽器以整個 App 計算，所以你使用其他分頁時代理也會等待。已經在執行的操作會先做完；在你輸入後約 0.25 秒內送出的操作，仍可能送到該 App。`mac_curtain_enable` 和 `mac_request_screen_recording` 也要等 30 秒沒有本機輸入。MacControl.app 停止回應時，代理會在 15 秒後被拒絕；MacControl.app 沒有執行時，不會追蹤你的使用狀況，代理也不會讓出。
 
-下列情況仍會暫停所有代理，直到你從選單交還控制權：你選擇「停止已排入佇列的 MacControl 輸入」、簾幕開啟時有人使用 Mac、MacControl 無法監看本機輸入，或你使用 Mac 時仍有 0.128.21 以前的 Helper 在執行。只有最後一種需要重啟客戶端。
+下列情況仍會暫停所有代理，直到你從選單或 MacControl 視窗上方交還控制權：你選擇「停止已排入佇列的 MacControl 輸入」、簾幕開啟時有人使用 Mac、MacControl 無法監看本機輸入，或你使用 Mac 時仍有 0.128.21 以前的 Helper 在執行。只有最後一種需要重啟客戶端。
 
 #### 代理用過哪些 App
 
@@ -675,7 +675,7 @@ Accessibility 沒有能同時比對 `AXValue` 並設定 `AXSelectedTextRange` �
 | `preparing`、`releasing` | 簾幕正在蓋上或移除，只能用 `mac_status` 和 `mac_curtain_status`，其他工具以 `SETUP_PROBLEM` 失敗 |
 | `fault` | 同上，直到在 Mac 前的人再按一次快捷鍵。伺服器無法確認簾幕時也是這個狀態：MacControl.app 停止更新狀態、遮罩沒有蓋住每部顯示器，或記錄為關閉時仍有遮罩 |
 
-用快捷鍵開啟簾幕不會暫停代理。按其他鍵、使用滑鼠，或用快捷鍵恢復畫面，都會把控制權交給你；代理會維持暫停，直到你從 MacControl 選單交還控制。快捷鍵要在約一秒內按完，按得太慢也會暫停代理。
+用快捷鍵開啟簾幕不會暫停代理。按其他鍵、使用滑鼠，或用快捷鍵恢復畫面，都會把控制權交給你；代理會維持暫停，直到你從 MacControl 選單或視窗上方交還控制。快捷鍵要在約一秒內按完，按得太慢也會暫停代理。
 
 在 MacControl 選單開啟「**有人使用這台 Mac 時鎖定**」後，簾幕開著時只要在 Mac 上有任何鍵盤或滑鼠輸入（快捷鍵本身和修飾鍵除外），就會在約半秒內像按 Control-Command-Q 一樣鎖定 Mac。這第一個按鍵或點擊仍會送到簾幕後面的 App。之後用密碼解鎖會恢復畫面，因為能解鎖的就是你本人。其他程式送出的鍵盤或滑鼠事件也算在內，但代理的背景輸入不算。若 3 秒內沒有鎖定成功，簾幕保留，代理暫停。此設定預設關閉。
 

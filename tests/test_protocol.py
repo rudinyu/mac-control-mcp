@@ -415,6 +415,7 @@ class MCPProtocolTests(unittest.TestCase):
         if not info["desktop_session_available"]:
             self.assertTrue(info["screen_locked"])
         self.assertIn(info["curtain_state"], {"off", "preparing", "active", "releasing", "fault"})
+        self.assertIsInstance(info["input_paused"], bool)
         observations = info["computer_use_observations"]
         self.assertEqual(observations["scope"], "responding_helper")
         self.assertEqual(observations["retained_observations"], 0)
