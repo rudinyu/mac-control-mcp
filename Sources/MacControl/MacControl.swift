@@ -2198,16 +2198,16 @@ private final class MacControlServer: MCPServer {
 
     /// MacControl.app records the pause before it takes the input lock and keeps the lock until control returns,
     /// so a call that finds the lock held during a pause is refused now instead of after the full wait.
-    /// MacControl.app holds the lock during a pause, which refuses reads as well.
-    private func inputLockIsTaken() throws -> Bool {
-        guard !inputLock.isHeld else { return false }
-        guard try inputLock.tryLock() else { return true }
-        inputLock.unlock()
-        return false
-    }
-
     private func userHandoffIsPaused() -> Bool {
         (try? UserHandoffStateStore.read())?.isPaused == true
+    }
+
+    /// MacControl.app holds the lock during a pause, which refuses reads as well. Other Helpers only share it to read.
+    private func inputLockIsTaken() throws -> Bool {
+        guard !inputLock.isHeld else { return false }
+        guard try inputLock.trySharedLock() else { return true }
+        inputLock.unlock()
+        return false
     }
 
     private func lockTimeoutFailure(busyMessage: String) -> ToolFailure {
