@@ -49,7 +49,9 @@ Chrome、Firefox 和 Safari 的網頁操作方式，請參閱[瀏覽器 DOM 控�
 
 ### `mac_status`
 
-回報輔助使用和螢幕錄製權限、螢幕是否鎖定（`screen_locked` 和 `screen_locked_reason`）、螢幕簾幕狀態（`curtain_state`）、前景 App、主螢幕尺寸、使用中的所有顯示器（`displays`）、游標位置，以及上一張截圖的尺寸。沒有參數，也不會改變任何東西。每個工作階段都先呼叫它。
+回報輔助使用和螢幕錄製權限、螢幕是否鎖定（`screen_locked` 和 `screen_locked_reason`）、這個伺服器程序能否連到桌面工作階段（`desktop_session_available`）、螢幕簾幕狀態（`curtain_state`）、前景 App、主螢幕尺寸、使用中的所有顯示器（`displays`）、游標位置，以及上一張截圖的尺寸。沒有參數，也不會改變任何東西。每個工作階段都先呼叫它。
+
+`desktop_session_available` 為 `false` 時，代表伺服器是從連不到桌面的地方啟動，例如命令沙盒或 SSH 登入。此時 `screen_locked` 為 `true` 只是為了拒絕輸入，不代表 Mac 已鎖定。請在已登入的桌面工作階段、沙盒之外啟動伺服器。
 
 ### `mac_diagnostics`
 

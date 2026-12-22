@@ -38,6 +38,8 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 from unittest.mock import patch
 
+from protocol_environment import NO_DESKTOP_SESSION, desktop_session_missing
+
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD_ROOT = ROOT / ".build"
@@ -166,6 +168,8 @@ def active_app_identity(apps: list[dict[str, Any]]) -> tuple[int, str]:
 
 
 def capture_user_identity(status: dict[str, Any], apps: list[dict[str, Any]]) -> dict[str, Any]:
+    if desktop_session_missing(status):
+        raise UnsafeDesktop(NO_DESKTOP_SESSION)
     if status.get("screen_locked") is not False:
         raise UnsafeDesktop("The session is locked or its lock state is unknown")
     if status.get("curtain_state") != "off":

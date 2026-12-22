@@ -1,6 +1,6 @@
 import unittest
 
-from protocol_environment import is_locked_desktop_unavailable
+from protocol_environment import desktop_session_missing, is_locked_desktop_unavailable
 
 
 class ProtocolEnvironmentTests(unittest.TestCase):
@@ -25,6 +25,14 @@ class ProtocolEnvironmentTests(unittest.TestCase):
         for near_miss in cases:
             with self.subTest(status=near_miss[0], curtain=near_miss[1]):
                 self.assertFalse(is_locked_desktop_unavailable(*near_miss))
+
+    def test_missing_session_requires_the_explicit_false_flag(self):
+        self.assertTrue(desktop_session_missing({"desktop_session_available": False, "screen_locked": True}))
+        # Servers older than 0.128.17 omit the field; their status must keep its previous meaning.
+        for status in ({}, {"screen_locked": True}, {"desktop_session_available": True},
+                       {"desktop_session_available": None}, {"desktop_session_available": 0}):
+            with self.subTest(status=status):
+                self.assertFalse(desktop_session_missing(status))
 
 
 if __name__ == "__main__":

@@ -26,6 +26,8 @@ from select import select
 from uuid import uuid4
 from unittest import mock
 
+from protocol_environment import NO_DESKTOP_SESSION, desktop_session_missing
+
 
 RUN_ENV = "MACCONTROL_RUN_DOCK_APP_ITEM_ACCEPTANCE"
 IDLE_ENV = "MACCONTROL_DOCK_APP_ITEM_USER_IDLE"
@@ -142,6 +144,9 @@ def _stop_owned_process(process: subprocess.Popen[str], description: str) -> Non
 
 
 def _validate_preflight(status: dict) -> tuple[str, str, float, float]:
+    # First, because a server without a desktop session usually also reports no Accessibility permission.
+    if desktop_session_missing(status):
+        raise SafeSkip(NO_DESKTOP_SESSION, reason_code="PREFLIGHT-NO-SESSION")
     if status.get("accessibility") is not True:
         raise SafeSkip("server Accessibility permission is unavailable", reason_code="PREFLIGHT-01")
     if status.get("screen_locked") is not False:
@@ -835,6 +840,12 @@ class RunnerContractTests(unittest.TestCase):
                 status = dict(safe)
                 status["cursor_display"] = cursor
                 _validate_preflight(status)
+
+    def test_missing_desktop_session_is_reported_before_other_reasons(self) -> None:
+        with self.assertRaises(SafeSkip) as raised:
+            _validate_preflight({"desktop_session_available": False, "accessibility": False,
+                                 "screen_locked": True, "display_available": False, "curtain_state": "fault"})
+        self.assertEqual(raised.exception.reason_code, "PREFLIGHT-NO-SESSION")
 
     def test_preflight_requires_two_identical_same_session_samples(self) -> None:
         safe = {

@@ -24,6 +24,8 @@ import unicodedata
 from pathlib import Path
 from typing import Any
 
+from protocol_environment import desktop_session_missing
+
 
 APPS = {
     "line": {"name": "LINE", "bundle_id": "jp.naver.line.mac", "role": "AXTextField",
@@ -2442,6 +2444,8 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         apps, app_error, _ = mcp.call("mac_list_apps", {})
         if app_error or not apps or not any(item.get("bundle_id") == bundle_id for item in apps.get("apps", [])):
             raise RuntimeError("target_app_not_running_no_launch_attempted")
+        if desktop_session_missing(baseline_status):
+            raise RuntimeError("no_desktop_session_run_outside_sandbox")
         if baseline_status.get("screen_locked") is not False or baseline_status.get("curtain_state") != "off":
             raise RuntimeError("desktop_locked_or_curtain_active")
         if (not getattr(args, "diagnose_wechat_ocr", False)

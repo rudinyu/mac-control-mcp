@@ -38,6 +38,8 @@ import time
 import uuid
 from pathlib import Path
 
+from protocol_environment import NO_DESKTOP_SESSION, desktop_session_missing
+
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD_ROOT = ROOT / ".build"
@@ -2163,6 +2165,8 @@ def main():
 
             # Record a known front app before registering or launching the isolated fixture.
             baseline = require_success(mcp, "mac_status", {})
+            if desktop_session_missing(baseline):
+                raise AssertionError(NO_DESKTOP_SESSION)
             if baseline.get("screen_locked") or baseline.get("curtain_state") != "off":
                 raise AssertionError("Unlock the Mac and turn off Screen Curtain before this GUI regression")
             if not baseline.get("screen_recording") or not baseline.get("accessibility"):

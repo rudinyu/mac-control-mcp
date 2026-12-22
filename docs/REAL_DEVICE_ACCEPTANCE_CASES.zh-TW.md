@@ -28,7 +28,8 @@
 
 - **狀態：READY；最近結果：SKIP（2026-12-20；`screen_locked`）。**
 - **環境與前置條件：**登入中的一般使用者桌面；使用者明確確認桌面暫時閒置；有該專案最新本機 build 的 server。
-- **操作步驟：**先呼叫 `mac_status`；檢查解鎖、Screen Curtain、display、Accessibility、Screen Recording、前景 App 與游標位置；等待短間隔後再讀一次狀態，確認前景及游標穩定。只讀取 `mac_diagnostics`，不呼叫會要求權限的工具。
+- **執行位置：**GUI runner 與它啟動的 server 必須在命令沙盒外（host-permitted）執行。`mac_status` 的 `desktop_session_available=false` 代表該程序連不到桌面，記 `SKIP: no_desktop_session`；不代表 Mac 已鎖定，在同一沙盒內重試不會改變結果。
+- **操作步驟：**先呼叫 `mac_status`；檢查 `desktop_session_available`、解鎖、Screen Curtain、display、Accessibility、Screen Recording、前景 App 與游標位置；等待短間隔後再讀一次狀態，確認前景及游標穩定。只讀取 `mac_diagnostics`，不呼叫會要求權限的工具。
 - **通過／失敗判準：**所有必要狀態都有明確安全值且兩次前景／游標一致才可繼續；沒有產生輸入事件。狀態缺值、登入 session 不可見或任何授權缺失記 `SKIP`。
 - **停止／安全條件：**不點系統設定、不觸發 TCC prompt。若狀態回報鎖定、簾幕非 off、前景為認證 App／System Settings 或桌面有人操作，立即停止。
 - **證據欄位：**共用欄位中的 OS/server 版本、解鎖／curtain／display／TCC 布林值、前景與游標穩定布林值、reason code。

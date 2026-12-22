@@ -18,6 +18,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from protocol_environment import NO_DESKTOP_SESSION, desktop_session_missing
 import test_background_input_fixture as background
 
 
@@ -207,6 +208,8 @@ class NumberedOCRCandidateContractTests(unittest.TestCase):
 
 def _validate_preflight(mcp: background.MCPStdio) -> tuple[str, str, int, tuple[float, float]]:
     first = background.require_success(mcp, "mac_status", {})
+    if desktop_session_missing(first):
+        raise unittest.SkipTest(NO_DESKTOP_SESSION)
     if first.get("screen_locked") is not False or first.get("curtain_state") != "off":
         raise unittest.SkipTest("The session is locked or Screen Curtain is not off")
     if first.get("accessibility") is not True or first.get("screen_recording") is not True:

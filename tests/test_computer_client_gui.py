@@ -27,6 +27,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
 from clients.maccontrol_computer import AnthropicComputerAdapter, OpenAIComputerAdapter  # noqa: E402
+from protocol_environment import NO_DESKTOP_SESSION, desktop_session_missing  # noqa: E402
 from test_background_input_fixture import (  # noqa: E402
     BUILD_ROOT,
     LSREGISTER,
@@ -92,6 +93,8 @@ def _cursor_and_foreground(mcp: MCPStdio) -> tuple[tuple[float, float], tuple[st
 def _assert_safe_status(mcp: MCPStdio, bundle_id: str) -> None:
     status = require_success(mcp, "mac_status", {})
     curtain = require_success(mcp, "mac_curtain_status", {})
+    if desktop_session_missing(status):
+        raise SafeSkip(NO_DESKTOP_SESSION)
     if status.get("screen_locked") is not False:
         raise SafeSkip("MCP did not confirm an unlocked desktop")
     if status.get("display_available") is not True:

@@ -10,7 +10,7 @@ import unittest
 import uuid
 
 from tool_descriptions import check_output_schemas, check_structured_result, check_tool_descriptions
-from protocol_environment import is_locked_desktop_unavailable
+from protocol_environment import NO_DESKTOP_SESSION, desktop_session_missing, is_locked_desktop_unavailable
 
 SERVER = os.environ.get(
     "MAC_CONTROL_SERVER",
@@ -116,6 +116,8 @@ class MCPProtocolTests(unittest.TestCase):
         curtain = json.loads(cls.initial_curtain_response["result"]["content"][0]["text"])
         if is_locked_desktop_unavailable(status, curtain):
             cls._close_process()
+            if desktop_session_missing(status):
+                raise unittest.SkipTest(f"desktop-dependent MCP protocol tests skipped: {NO_DESKTOP_SESSION}")
             raise unittest.SkipTest(
                 "desktop-dependent MCP protocol tests skipped: screen_locked=true, display_available=false, "
                 "Curtain fault, native_screen_locked=true, display_count=0"
@@ -392,6 +394,9 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertIsInstance(info["display_available"], bool)
         self.assertIsInstance(info["screen_locked"], bool)
         self.assertEqual(info["screen_locked"], info["screen_locked_reason"] is not None)
+        self.assertIsInstance(info["desktop_session_available"], bool)
+        if not info["desktop_session_available"]:
+            self.assertTrue(info["screen_locked"])
         self.assertIn(info["curtain_state"], {"off", "preparing", "active", "releasing", "fault"})
         observations = info["computer_use_observations"]
         self.assertEqual(observations["scope"], "responding_helper")
