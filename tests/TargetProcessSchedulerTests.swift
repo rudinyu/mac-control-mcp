@@ -262,8 +262,10 @@ private enum TargetProcessSchedulerTests {
             return
         }
         let timeoutPolicyCallCount = source.components(separatedBy: "throw lockTimeoutFailure(").count - 1
-        check("both required lock timeout paths use the handoff-aware failure helper",
-              timeoutPolicyCallCount == 2)
+        check("every required lock timeout path uses the handoff-aware failure helper",
+              timeoutPolicyCallCount == 3)
+        check("curtain enable timeout uses the handoff-aware failure policy",
+              source.contains("busyMessage: \"Another mac-control server is still using the shared input channel; the Screen Curtain was not requested. Try again.\")"))
         check("target process timeout uses the handoff-aware failure policy",
               source.contains("targetProcessScheduler.acquire(")
                 && source.contains("busyMessage: \"Another mac-control server is using this app or the shared input channel. Try again.\")"))
