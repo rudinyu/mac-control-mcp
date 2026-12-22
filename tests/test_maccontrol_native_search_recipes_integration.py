@@ -19,7 +19,7 @@ from clients.maccontrol_native_search_recipes import (
 
 
 FAKE_SERVER = Path(__file__).with_name("fixtures") / "fake_native_search_recipe_mcp_server.py"
-APP = "LINE"
+APP = "WeChat"
 QUERY = "synthetic recipe query"
 
 
@@ -34,7 +34,7 @@ class NativeSearchRecipeStdioIntegrationTests(unittest.TestCase):
         )
         with session as transport:
             child = session._process
-            result = run_native_search_recipe(transport, "line", app=APP, value=QUERY)
+            result = run_native_search_recipe(transport, "wechat", app=APP, value=QUERY)
             self.assertEqual(result.status, "verified")
             self.assertTrue(result.action_attempted)
             self.assertTrue(result.verified)
@@ -50,7 +50,7 @@ class NativeSearchRecipeStdioIntegrationTests(unittest.TestCase):
                 with session as transport:
                     child = session._process
                     result = run_native_search_recipe_with_visual_handoff(
-                        transport, "line", app=APP, value=QUERY,
+                        transport, "wechat", app=APP, value=QUERY,
                     )
                     self.assertEqual(result.status, READY_FOR_REVIEW)
                     self.assertEqual(result.workflow_status, "visual_handoff")
@@ -69,7 +69,7 @@ class AsyncNativeSearchRecipeStdioIntegrationTests(unittest.IsolatedAsyncioTestC
         async with session as transport:
             child = session._process
             result = await run_native_search_recipe_async(
-                transport, "line", app=APP, value=QUERY,
+                transport, "wechat", app=APP, value=QUERY,
             )
             self.assertEqual(result.status, "verified")
             self.assertTrue(result.action_attempted)
@@ -85,7 +85,7 @@ class AsyncNativeSearchRecipeStdioIntegrationTests(unittest.IsolatedAsyncioTestC
                 async with session as transport:
                     child = session._process
                     result = await run_native_search_recipe_with_visual_handoff_async(
-                        transport, "line", app=APP, value=QUERY,
+                        transport, "wechat", app=APP, value=QUERY,
                     )
                     self.assertEqual(result.status, READY_FOR_REVIEW)
                     self.assertEqual(result.workflow_status, "visual_handoff")

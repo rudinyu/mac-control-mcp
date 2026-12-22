@@ -1,4 +1,4 @@
-"""Synthetic stdio child for LINE recipe version-guard integration tests."""
+"""Synthetic stdio child for WeChat recipe version-guard integration tests."""
 
 from __future__ import annotations
 
@@ -10,9 +10,9 @@ from collections.abc import Mapping
 from typing import Any
 
 
-APP = "LINE"
-ROLE = "AXTextField"
-LABEL = "搜尋聊天和訊息"
+APP = "WeChat"
+ROLE = "AXTextArea"
+LABEL = "Search"
 QUERY = "synthetic recipe query"
 PROTOCOL_VERSION = "2025-11-25"
 JPEG = base64.b64encode(
@@ -114,7 +114,7 @@ def _expected_calls(scenario: str) -> list[tuple[str, dict[str, Any], dict[str, 
         "limit": 50,
     }
     actual_version = {
-        "match": "26.6.0",
+        "match": "4.2.1",
         "mismatch": "99.0",
         "unknown": None,
     }[scenario]

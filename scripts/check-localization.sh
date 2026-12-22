@@ -21,6 +21,7 @@ swiftc -parse-as-library -module-cache-path "$project_dir/.build/module-cache" -
   "$project_dir/Sources/Shared/LocalHIDActivityDetector.swift" \
   "$project_dir/Sources/Shared/FrontmostApplicationChangeDetector.swift" \
   "$project_dir/Sources/Shared/AppAccessPolicy.swift" \
+  "$project_dir/Sources/Shared/AppApproval.swift" \
   "$project_dir/Sources/Shared/AgentDisplayPlacement.swift" \
   "$project_dir/Sources/Shared/JSON.swift" \
   "$project_dir/Sources/MacControl/Failure.swift" \

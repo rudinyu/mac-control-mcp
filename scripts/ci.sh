@@ -4,6 +4,8 @@ set -eu
 project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cache="$project_dir/.build/module-cache"
 . "$project_dir/scripts/sources.sh"
+# A test must not put a question on the screen of the person whose Mac runs it.
+export MACCONTROL_APPROVAL_PROMPTS="${MACCONTROL_APPROVAL_PROMPTS:-off}"
 "$project_dir/scripts/build.sh"
 
 # Exercise the production virtual-display guard and create lifecycle only against synthetic runtime classes.
@@ -80,6 +82,14 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/MacControl/UserActivityRouting.swift" \
   "$project_dir/tests/UserActivityTests.swift" \
   -o "$project_dir/.build/user-activity-tests"
+swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/Sources/Shared/CurtainState.swift" "$project_dir/Sources/Shared/AgentDisplayPlacement.swift" \
+  "$project_dir/Sources/Shared/Cancellation.swift" "$project_dir/Sources/Shared/JSON.swift" \
+  "$project_dir/Sources/MacControl/Failure.swift" "$project_dir/Sources/MacControl/SharedLock.swift" \
+  "$project_dir/Sources/Shared/UserActivity.swift" "$project_dir/Sources/Shared/AppAccessPolicy.swift" \
+  "$project_dir/Sources/Shared/AppApproval.swift" "$project_dir/Sources/MacControl/AppApprovalRouting.swift" \
+  "$project_dir/tests/AppApprovalTests.swift" \
+  -o "$project_dir/.build/app-approval-tests"
 swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/Shared/LocalHIDActivityDetector.swift" \
   "$project_dir/tests/LocalHIDActivityDetectorTests.swift" \
@@ -321,6 +331,7 @@ swiftc -module-cache-path "$installer_helper_build_dir/module-cache" -parse-as-l
 "$project_dir/.build/app-access-policy-queued-revocation-tests"
 "$project_dir/.build/user-handoff-state-tests"
 "$project_dir/.build/user-activity-tests"
+"$project_dir/.build/app-approval-tests"
 "$project_dir/.build/local-hid-activity-detector-tests"
 "$project_dir/.build/frontmost-application-change-detector-tests"
 "$project_dir/.build/agent-display-placement-tests"

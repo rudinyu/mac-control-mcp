@@ -1,9 +1,11 @@
-"""Version-aware native AX search recipes for observed LINE and WeChat builds.
+"""Native AX search recipes for LINE and WeChat.
 
-The LINE locator was observed in version 26.6.0 and the WeChat locator in
-version 4.2.1. Each recipe requires an exact runtime ``mac_find`` app-version
-match before its underlying workflow can mutate the AX field. Missing or
-mismatched version metadata takes the existing visual handoff without input.
+LINE works with any version: the field is found by its exact role and label, and
+only a single match is used. LINE also has elements that cannot be read, so a
+search that skipped some of them still counts when it found that one field. The
+WeChat locator was observed in version 4.2.1 and requires that exact runtime
+``mac_find`` app version; a missing or different one takes the existing visual
+handoff without input.
 Each recipe also pins its observed display name (``LINE`` or ``WeChat``), which
 must match the exact app name returned by ``mac_find``; names are not localized
 or inferred.
@@ -36,27 +38,29 @@ from clients.maccontrol_native_app_workflow import (
 
 @dataclass(frozen=True)
 class NativeSearchRecipe:
-    """An exact AX locator and version recorded from one observed app build."""
+    """An exact AX locator, limited to one app version when ``required_app_version`` is set."""
 
     name: str
     observed_app_display_name: str
-    observed_app_version: str
+    required_app_version: str | None
     role: str
     label: str
+    allow_unreadable_elements: bool = False
 
 
 NATIVE_SEARCH_RECIPE_REGISTRY: Mapping[str, NativeSearchRecipe] = MappingProxyType({
     "line": NativeSearchRecipe(
         name="line",
         observed_app_display_name="LINE",
-        observed_app_version="26.6.0",
+        required_app_version=None,
         role="AXTextField",
         label="搜尋聊天和訊息",
+        allow_unreadable_elements=True,
     ),
     "wechat": NativeSearchRecipe(
         name="wechat",
         observed_app_display_name="WeChat",
-        observed_app_version="4.2.1",
+        required_app_version="4.2.1",
         role="AXTextArea",
         label="Search",
     ),
@@ -89,8 +93,8 @@ def run_native_search_recipe(
     """Run a fixed recipe against the caller's existing synchronous session.
 
     ``app`` must exactly match this recipe's observed display name and the
-    caller's exact ``mac_find`` app name. The workflow also requires the exact
-    recorded runtime version before issuing an AX mutation.
+    caller's exact ``mac_find`` app name. A recipe with a required version also
+    checks it before issuing an AX mutation.
     """
 
     recipe = _recipe(recipe_name, app)
@@ -100,7 +104,8 @@ def run_native_search_recipe(
         role=recipe.role,
         label=recipe.label,
         value=value,
-        expected_app_version=recipe.observed_app_version,
+        expected_app_version=recipe.required_app_version,
+        allow_unreadable_elements=recipe.allow_unreadable_elements,
         wait_timeout_seconds=wait_timeout_seconds,
         request_timeout_seconds=request_timeout_seconds,
         cancelled=cancelled,
@@ -126,7 +131,8 @@ async def run_native_search_recipe_async(
         role=recipe.role,
         label=recipe.label,
         value=value,
-        expected_app_version=recipe.observed_app_version,
+        expected_app_version=recipe.required_app_version,
+        allow_unreadable_elements=recipe.allow_unreadable_elements,
         wait_timeout_seconds=wait_timeout_seconds,
         request_timeout_seconds=request_timeout_seconds,
         cancelled=cancelled,
@@ -156,7 +162,8 @@ def run_native_search_recipe_with_visual_handoff(
         role=recipe.role,
         label=recipe.label,
         value=value,
-        expected_app_version=recipe.observed_app_version,
+        expected_app_version=recipe.required_app_version,
+        allow_unreadable_elements=recipe.allow_unreadable_elements,
         wait_timeout_seconds=wait_timeout_seconds,
         request_timeout_seconds=request_timeout_seconds,
         cancelled=cancelled,
@@ -182,7 +189,8 @@ async def run_native_search_recipe_with_visual_handoff_async(
         role=recipe.role,
         label=recipe.label,
         value=value,
-        expected_app_version=recipe.observed_app_version,
+        expected_app_version=recipe.required_app_version,
+        allow_unreadable_elements=recipe.allow_unreadable_elements,
         wait_timeout_seconds=wait_timeout_seconds,
         request_timeout_seconds=request_timeout_seconds,
         cancelled=cancelled,

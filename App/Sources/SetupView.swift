@@ -183,7 +183,7 @@ struct SetupView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Managed mode stays active after you enable it here. You can edit grants, but this window has no switch back to legacy. Unlisted apps fail closed, and all grants start denied until you select them.")
+            Text("Managed mode stays active after you enable it here. You can edit grants, but this window has no switch back to asking. Unlisted apps fail closed, and all grants start denied until you select them.")
         }
     }
 
@@ -538,11 +538,14 @@ struct SetupView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
+                if !isAskingBeforeAppUse {
                 Button("Refresh Apps") { model.refreshAppAccessPolicyApps() }
                     .help("Lists currently running regular apps. Configured bundle IDs remain listed when their app is not running.")
+                }
             }
 
-            if case .legacy = model.appAccessPolicyState {
+            if isAskingBeforeAppUse {
+                AppApprovalList()
                 Button("Enable Managed Policy…") { confirmManagedAppAccess = true }
                     .controlSize(.small)
             }
@@ -552,7 +555,9 @@ struct SetupView: View {
                     .font(.callout).foregroundStyle(.red)
             }
 
-            if !model.appAccessPolicyEntries.isEmpty {
+            if isAskingBeforeAppUse {
+                EmptyView()
+            } else if !model.appAccessPolicyEntries.isEmpty {
                 appAccessGrantHeaders
                 ForEach(model.appAccessPolicyEntries) { entry in
                     appAccessGrantRow(entry)
@@ -573,7 +578,7 @@ struct SetupView: View {
 
     private var appAccessPolicyModeTitle: String {
         switch model.appAccessPolicyState {
-        case .legacy: String(localized: "Legacy mode")
+        case .legacy: String(localized: "Ask before each app")
         case .managed: String(localized: "Managed mode")
         case .unavailable: String(localized: "Policy unavailable")
         }
@@ -582,12 +587,17 @@ struct SetupView: View {
     private var appAccessPolicyModeDetail: String {
         switch model.appAccessPolicyState {
         case .legacy:
-            String(localized: "Existing access behavior is preserved. Per-app grants are inactive until you explicitly enable managed mode.")
+            String(localized: "Agents need your permission the first time they use an app or the whole screen.")
         case .managed:
-            String(localized: "Managed mode stays active. You can edit grants here, but this window has no switch back to legacy. Apps without selected grants are denied.")
+            String(localized: "Managed mode stays active. You can edit grants here, but this window has no switch back to asking. Apps without selected grants are denied.")
         case .unavailable:
             String(localized: "The policy could not be safely loaded. Policy-controlled actions are denied.")
         }
+    }
+
+    private var isAskingBeforeAppUse: Bool {
+        if case .legacy = model.appAccessPolicyState { return true }
+        return false
     }
 
     private var isManagedAppAccessPolicy: Bool {

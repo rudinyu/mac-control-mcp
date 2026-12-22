@@ -148,7 +148,7 @@ class BrowserExtensionTests(unittest.TestCase):
         self.assertIn('AppAccessPolicyEnforcement.allowsBrowserRequest(', browser_control)
         self.assertIn('dispatchBrowserActionWithFreshPolicy(', browser_control)
         self.assertIn('resolveCurrentIdentity: {\n                        currentBrowserProcessIdentity(browserKind: browser,', browser_control)
-        self.assertIn('loadCurrentPolicy: { AppAccessPolicyStore.load() }', browser_control)
+        self.assertIn('loadCurrentPolicy: { AppApprovalStore.policy() }', browser_control)
         self.assertIn('else if name == "mac_browser_navigate", (browser == "chrome" || browser == "firefox"),', browser_control)
         self.assertIn('dispatchBrowserNavigationWithFreshPolicy(', browser_control)
         self.assertIn('let needsProcessStartIdentity = (name == "mac_browser_tabs" || name == "mac_browser_snapshot" ||\n                                             name == "mac_browser_download_status" ||', browser_control)
@@ -188,7 +188,7 @@ class BrowserExtensionTests(unittest.TestCase):
                 self.assertIn(f'"{route}"', observation_helper)
                 self.assertIn("dispatchBrowserObservationWithFreshPolicy(", browser_control)
                 self.assertIn('initiallyResolvedIdentity: processIdentity', browser_control)
-                self.assertIn('loadCurrentPolicy: { AppAccessPolicyStore.load() }', browser_control)
+                self.assertIn('loadCurrentPolicy: { AppApprovalStore.policy() }', browser_control)
                 self.assertIn("guard case .managed = currentPolicy else { return nil }", policy)
                 self.assertIn("entry observation grant accepts exact process identity", swift_tests)
                 self.assertIn("with fresh grant and identity dispatches exactly once", swift_tests)
@@ -243,7 +243,7 @@ class BrowserExtensionTests(unittest.TestCase):
     def test_legacy_chrome_firefox_entry_rechecks_current_policy_before_bridge(self):
         browser_control = (ROOT / "Sources/MacControl/BrowserControl.swift").read_text(encoding="utf-8")
         policy = (ROOT / "Sources/Shared/AppAccessPolicy.swift").read_text(encoding="utf-8")
-        entry_capture = browser_control.index("let policyState = AppAccessPolicyStore.load()")
+        entry_capture = browser_control.index("let policyState = AppApprovalStore.policy()")
         process_identity_resolution = browser_control.index("let processIdentity: BrowserProcessIdentityResolution?")
         self.assertLess(entry_capture, process_identity_resolution)
         self.assertIn(
@@ -429,6 +429,8 @@ class BrowserExtensionTests(unittest.TestCase):
             ROOT / "Sources/Shared/CurtainState.swift",
             ROOT / "Sources/Shared/AgentDisplayPlacement.swift",
             ROOT / "Sources/Shared/AppAccessPolicy.swift",
+            ROOT / "Sources/Shared/AppApproval.swift",
+            ROOT / "Sources/Shared/UserActivity.swift",
             ROOT / "Sources/Shared/JSON.swift",
             ROOT / "tests/browser_content_boolean_fixture.swift",
         ]

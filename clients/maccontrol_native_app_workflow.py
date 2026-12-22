@@ -72,6 +72,7 @@ _ELEMENT_FIELDS = frozenset({
 })
 _FIND_FIELDS = frozenset({
     "app", "app_version", "snapshot", "matches", "complete", "stopped_by", "message", "visual_recovery",
+    "only_unreadable_elements",
 })
 _REQUIRED_FIND_FIELDS = frozenset({"app", "snapshot", "matches", "complete", "stopped_by"})
 _ACTION_FIELDS = frozenset({
@@ -330,6 +331,7 @@ class _Request:
     label: str
     value: str
     expected_app_version: str | None
+    allow_unreadable_elements: bool
     wait_timeout_seconds: float
     request_timeout_seconds: float
     cancelled: Callable[[], bool] | None
@@ -571,6 +573,7 @@ def _request(
     label: Any,
     value: Any,
     expected_app_version: Any,
+    allow_unreadable_elements: Any,
     wait_timeout_seconds: Any,
     request_timeout_seconds: Any,
     cancelled: Any,
@@ -593,6 +596,8 @@ def _request(
         raise NativeSearchWorkflowInputError("role must be an exact AX role name")
     if expected_app_version is not None and not _valid_app_version(expected_app_version):
         raise NativeSearchWorkflowInputError("expected_app_version must be bounded exact version text")
+    if type(allow_unreadable_elements) is not bool:
+        raise NativeSearchWorkflowInputError("allow_unreadable_elements must be a boolean")
     for name, raw, minimum, maximum in (
         ("wait_timeout_seconds", wait_timeout_seconds, _MIN_WAIT_TIMEOUT_SECONDS, _MAX_WAIT_TIMEOUT_SECONDS),
         ("request_timeout_seconds", request_timeout_seconds, 0.1, _MAX_CALL_TIMEOUT_SECONDS),
@@ -617,6 +622,7 @@ def _request(
         label=label,
         value=value,
         expected_app_version=expected_app_version,
+        allow_unreadable_elements=allow_unreadable_elements,
         wait_timeout_seconds=wait_timeout_seconds,
         request_timeout_seconds=request_timeout_seconds,
         cancelled=cancelled,
@@ -747,6 +753,8 @@ def _find_result(reply: _Reply, request: _Request, *, readback: bool = False) ->
         return _FindResult("invalid")
     if "message" in data and type(data["message"]) is not str:
         return _FindResult("invalid")
+    if "only_unreadable_elements" in data and type(data["only_unreadable_elements"]) is not bool:
+        return _FindResult("invalid")
     if "visual_recovery" in data and (
             type(data["visual_recovery"]) is not list or
             any(type(step) is not str for step in data["visual_recovery"])):
@@ -754,7 +762,10 @@ def _find_result(reply: _Reply, request: _Request, *, readback: bool = False) ->
     stopped_by = data.get("stopped_by")
     if stopped_by is not None and type(stopped_by) is not str:
         return _FindResult("invalid")
-    if data["complete"] is not True or stopped_by is not None:
+    # A search that only skipped unreadable elements proves what it found, but not that anything is absent.
+    skipped = (request.allow_unreadable_elements and data["complete"] is False and
+               stopped_by == "read_error" and data.get("only_unreadable_elements") is True)
+    if not skipped and (data["complete"] is not True or stopped_by is not None):
         return _FindResult("incomplete")
     snapshot = data.get("snapshot")
     if snapshot is not None and (type(snapshot) is not str or _SNAPSHOT_PATTERN.fullmatch(snapshot) is None):
@@ -796,7 +807,7 @@ def _find_result(reply: _Reply, request: _Request, *, readback: bool = False) ->
     if request.expected_app_version is not None and app_version != request.expected_app_version:
         return _FindResult("version_mismatch")
     if not exact:
-        return _FindResult("zero")
+        return _FindResult("incomplete" if skipped else "zero")
     if len(exact) != 1:
         return _FindResult("ambiguous")
     element = exact[0]
@@ -949,6 +960,7 @@ def run_native_search_field_workflow(
     label: str,
     value: str,
     expected_app_version: str | None = None,
+    allow_unreadable_elements: bool = False,
     wait_timeout_seconds: float = 5.0,
     request_timeout_seconds: float = 10.0,
     cancelled: Callable[[], bool] | None = None,
@@ -963,6 +975,7 @@ def run_native_search_field_workflow(
     request = _request(
         transport, app=app, role=role, label=label, value=value,
         expected_app_version=expected_app_version,
+        allow_unreadable_elements=allow_unreadable_elements,
         wait_timeout_seconds=wait_timeout_seconds,
         request_timeout_seconds=request_timeout_seconds, cancelled=cancelled,
     )
@@ -1113,6 +1126,7 @@ async def run_native_search_field_workflow_async(
     label: str,
     value: str,
     expected_app_version: str | None = None,
+    allow_unreadable_elements: bool = False,
     wait_timeout_seconds: float = 5.0,
     request_timeout_seconds: float = 10.0,
     cancelled: Callable[[], bool] | None = None,
@@ -1122,6 +1136,7 @@ async def run_native_search_field_workflow_async(
     request = _request(
         transport, app=app, role=role, label=label, value=value,
         expected_app_version=expected_app_version,
+        allow_unreadable_elements=allow_unreadable_elements,
         wait_timeout_seconds=wait_timeout_seconds,
         request_timeout_seconds=request_timeout_seconds, cancelled=cancelled,
     )

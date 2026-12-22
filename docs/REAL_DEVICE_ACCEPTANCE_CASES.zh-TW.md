@@ -203,6 +203,16 @@
 
 ### AUTH-01：逐 App 觀察／輸入授權撤銷與本機停止
 
+- **0.128.22／build 254 改變預設行為，以下步驟先於本案例其餘步驟執行（實機：NOT RUN）：**
+  1. 沒有任何選擇時，代理讀取測試 App A：應出現詢問視窗，鍵盤焦點與前景 App 不變，視窗出現後一秒內不能按。
+  2. 選「不允許」：呼叫傳回 `PERMISSION_DENIED`，A 沒有任何變化，再次呼叫不會重問。
+  3. 另一個代理連線選「這次連線允許」：只有該連線能用 A；重新連線後要再問。
+  4. 選「永遠允許」：其他連線可直接使用 A，仍不能使用 B。
+  5. 不回答：約 8 秒後拒絕，詢問仍在；其他代理照常工作，任何代理點詢問視窗或 MacControl 視窗都應被拒絕。
+  6. 顯示器截圖與錄影應詢問整個螢幕；允許後，真實點按、拖放和按鍵仍不能送到已拒絕的 App。以名稱指定 MacControl 一律拒絕。
+  7. 在 MacControl 視窗按「下次再問」：下一次呼叫重新詢問；等待鎖的呼叫也應被拒絕。
+  8. 結束 MacControl.app 後，未允許的 App 立即拒絕，不等待。
+
 - **本機 managed `mac_window` action-grant 切片（0.128.0/build 232；PR #311 已合併）：**在 AX window read 前驗證目標 PID、process-start 與 bundle ID；`focus` 要求 `foregroundInput`，`move`／`resize`／`minimize`／`restore` 依操作開始時目標是否為前景程序選擇 foreground／background grant，並在每次 AX mutation／activation 前重讀 grant 與身分。Synthetic route、zero-dispatch 與鎖內撤權測試及完整本機 CI 已通過；本機 CI 預設略過 GUI。此切片的 GUI／實機 acceptance：**NOT RUN**。
 - **待做 `mac_window` grant matrix 驗收（僅合成 fixture）：**用兩個不同 bundle ID 的暫存 AppKit fixtures，A 保持前景、B 保持背景；兩者皆允許 observation，先核對 scoped `mac_window action=list` 不需要 input grant。A 只有 `foregroundInput` 時，對 A 做一次小幅且可復原的 move、resize，核對座標／尺寸；B 只有 `backgroundInput` 時，對 B 依序做 move、resize、minimize、restore，核對每次結果及整段 `foreground_changed=false`。每次非-list `mac_window` 呼叫後（包含零派送拒絕）都重新取得 window ref，禁止沿用舊 ref。保持 B 只有 `backgroundInput` 時，`focus` 必須在零動作下拒絕；改授予 B `foregroundInput` 後再以新 ref 做一次 focus，確認 B 成為前景。最後以同 bundle、不同 process-start 重啟 B，舊 ref 必須零 mutation 拒絕，新 ref 才可用。測後每一步都重新確認 exact fixture identity 並取新 ref，再還原 A／B 幾何與 minimized state；若操作者接手、前景或身份出乎預期、讀回不明、或 fixture 清理不能確認，立刻停止且不得重試。不得操作真實 App、聊天、檔案或對話。GUI／實機 acceptance：**NOT RUN**。
 

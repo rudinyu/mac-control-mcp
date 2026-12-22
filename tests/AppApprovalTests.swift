@@ -1,0 +1,123 @@
+import Foundation
+
+@main
+struct AppApprovalTests {
+    static var failures = 0
+    static func check(_ name: String, _ passed: Bool) {
+        print(passed ? "PASS" : "FAIL", name)
+        if !passed { failures += 1 }
+    }
+
+    static let me = ActivityProcess.current!
+    static let other = ActivityProcess(pid: 1, startSeconds: 1, startMicroseconds: 0)
+    static let notes = AppApprovalTarget(bundleID: "com.apple.Notes")!
+    static let mail = AppApprovalTarget(bundleID: "com.apple.mail")!
+
+    static func main() throws {
+        decisions()
+        policies()
+        routes()
+        try storage()
+        print(failures == 0 ? "OK" : "FAILED \(failures)")
+        exit(failures == 0 ? 0 : 1)
+    }
+
+    static func decisions() {
+        var answers = AppApprovals()
+        check("nothing is allowed at first", answers.decision(notes, for: me) == .undecided && answers.decision(.screen, for: me) == .undecided)
+        answers.record(.session, target: notes, process: me)
+        check("a session answer is for that agent only", answers.decision(notes, for: me) == .allowed && answers.decision(notes, for: other) == .undecided)
+        check("one app says nothing of another", answers.decision(mail, for: me) == .undecided && answers.decision(.screen, for: me) == .undecided)
+        answers.record(.always, target: mail, process: me)
+        check("always is for every agent", answers.decision(mail, for: other) == .allowed)
+        answers.record(.deny, target: mail, process: me)
+        check("a refusal wins for that agent", answers.decision(mail, for: me) == .denied && answers.decision(mail, for: other) == .allowed)
+        answers.record(.session, target: .screen, process: me)
+        check("the whole screen includes other apps", answers.decision(AppApprovalTarget(bundleID: "a.b")!, for: me) == .allowed)
+        check("but not a refused one", answers.decision(mail, for: me) == .denied)
+        answers.removeEndedSessions { $0 != me }
+        check("session answers end with the agent", answers.decision(notes, for: me) == .undecided && answers.decision(mail, for: me) == .allowed)
+        answers.forget(mail)
+        check("an answer can be taken back", answers.decision(mail, for: other) == .undecided)
+        check("letter case does not matter", AppApprovalTarget(bundleID: "COM.APPLE.notes") == notes)
+        check("an app without an identifier is no target", AppApprovalTarget(bundleID: nil) == nil && AppApprovalTarget(bundleID: "x") == nil)
+        for id in ["tw.com.eaman.MacControl", "tw.com.eaman.MacControl.control"] {
+            let own = AppApprovalTarget(bundleID: id)!
+            var answers = AppApprovals()
+            answers.record(.always, target: own, process: me)
+            answers.record(.always, target: .screen, process: me)
+            check("agents never use \(id)", answers.decision(own, for: me) == .denied && answers.isValid)
+        }
+    }
+
+    static func policies() {
+        var answers = AppApprovals()
+        func allows(_ id: String?, _ operation: AppAccessPolicyOperation = .foregroundInput) -> Bool {
+            answers.policy(for: me).allows(bundleIdentifier: id, operation: operation)
+        }
+        check("no answer allows nothing", !allows("com.apple.Notes") && !allows("com.apple.Notes", .observation) && !allows(nil))
+        check("nor a display capture", !AppAccessPolicyEnforcement.allowsNamedCapture(answers.policy(for: me), bundleIdentifier: nil, isDisplayWide: true))
+        answers.record(.session, target: notes, process: me)
+        check("an approved app allows every operation", allows("com.apple.Notes") && allows("com.apple.Notes", .observation) && allows("com.apple.Notes", .backgroundInput))
+        check("and nothing else", !allows("com.apple.mail", .observation) && !allows(nil, .observation))
+        answers.record(.always, target: notes, process: me)
+        answers.record(.deny, target: notes, process: me)
+        check("a refusal is enforced by every tool", !allows("com.apple.Notes", .observation))
+        answers.record(.session, target: .screen, process: me)
+        check("the whole screen allows display captures", AppAccessPolicyEnforcement.allowsNamedCapture(answers.policy(for: me), bundleIdentifier: nil, isDisplayWide: true))
+    }
+
+    static func routes() {
+        func route(_ tool: String, _ arguments: [String: Any] = [:]) -> AppApprovalRoute { .resolve(tool: tool, arguments: arguments) }
+        check("status needs no approval", route("mac_status") == .none && route("mac_curtain_enable") == .none)
+        check("a display image needs the screen", route("mac_screenshot") == .screen && route("mac_screenshot", ["app": "Notes"]) == .screen
+                && route("mac_screenshot", ["app": "Notes", "background": false]) == .screen && route("mac_screenshot_markup") == .screen)
+        check("a background window image needs its app", route("mac_screenshot", ["app": "Notes", "background": true]) == .named)
+        check("recording needs the screen", route("mac_record_start") == .screen)
+        check("listing every window needs the screen", route("mac_window", ["action": "list"]) == .screen
+                && route("mac_window", ["action": "list", "app": "Notes"]) == .named && route("mac_window", ["action": "move", "window": "a.1"]) == .named)
+        check("a pointer without an app needs the screen", route("mac_mouse") == .screen && route("mac_scroll") == .screen && route("mac_mouse", ["app": "Notes"]) == .named)
+        check("typing without an app needs the front app", route("mac_type_text") == .frontmostApp && route("mac_key") == .frontmostApp)
+        check("reading without an app needs the front app", route("mac_ui_tree") == .frontmostApp && route("mac_find", ["root": "a.1"]) == .named)
+        check("launching needs the launched app", route("mac_launch_app", ["bundle_id": " com.apple.Notes "]) == .bundle("com.apple.Notes"))
+        check("moving a window needs its app", route("mac_agent_display", ["action": "move", "bundle_id": "a.b"]) == .bundle("a.b"))
+        check("browser tools need the browser", route("mac_browser_snapshot", ["browser": "chrome"]) == .browser("chrome"))
+        check("an unknown tool needs approval too", route("mac_future_tool") == .frontmostApp)
+    }
+
+    static func storage() throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("app-approval-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: base) }
+        func isManaged(_ state: AppAccessPolicyStoreState) -> Bool { if case .managed = state { return true }; return false }
+        func isUnavailable(_ state: AppAccessPolicyStoreState) -> Bool { if case .unavailable = state { return true }; return false }
+        check("a new Mac allows nothing", isManaged(AppApprovalStore.policy(at: base)) && !AppApprovalStore.policy(at: base).allows(bundleIdentifier: "com.apple.Notes", operation: .observation))
+        var answers = AppApprovals()
+        answers.record(.always, target: notes, process: me)
+        answers.record(.deny, target: mail, process: me)
+        try AppApprovalStore.save(answers, at: base)
+        check("answers are kept", try AppApprovalStore.read(at: base) == answers)
+        check("the whole screen is stored without a bundle ID",
+              try String(decoding: JSONEncoder().encode(AppApprovalTarget.screen), as: UTF8.self) == "{}")
+        check("a Helper follows them", AppApprovalStore.policy(at: base).allows(bundleIdentifier: "com.apple.notes", operation: .backgroundInput))
+        check("without a process identity nothing is allowed", isUnavailable(AppApprovalStore.policy(at: base, process: nil)))
+
+        let request = AppApprovalRequest(process: me, target: mail, client: "Test", askedAt: Date())
+        try AppApprovalStore.ask(request, at: base)
+        check("a question reaches the app", AppApprovalStore.requests(at: base).map(\.target) == [mail])
+        check("an old question expires", AppApprovalStore.requests(at: base, now: Date().addingTimeInterval(AppApprovalRequest.expiresAfter + 1)).isEmpty)
+        AppApprovalStore.withdraw(for: me, at: base)
+        check("a question can be withdrawn", AppApprovalStore.requests(at: base).isEmpty)
+        try AppApprovalStore.ask(AppApprovalRequest(process: other, target: mail, client: "Test", askedAt: Date()), at: base)
+        check("a question from an ended agent is ignored", AppApprovalStore.requests(at: base).isEmpty)
+
+        let file = try CurtainIPCStore.directoryURL(baseDirectory: base, create: true)!.appendingPathComponent("app-approvals.json")
+        try CurtainPrivateFile.writeAtomically(Data("{\"version\":1}".utf8), to: file)
+        check("damaged answers allow nothing", isUnavailable(AppApprovalStore.policy(at: base)))
+        try CurtainPrivateFile.writeAtomically(Data(#"{"version":1,"sessions":[],"always":[{"bundleID":"tw.com.eaman.maccontrol"}]}"#.utf8), to: file)
+        check("a file that allows MacControl itself is refused", isUnavailable(AppApprovalStore.policy(at: base)))
+
+        try AppAccessPolicyStore.save(try AppAccessPolicy(grantsByBundleIdentifier: [:]), at: base)
+        check("a managed list takes over", isManaged(AppApprovalStore.policy(at: base)))
+    }
+}
