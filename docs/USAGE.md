@@ -392,9 +392,17 @@ Every agent still pauses, until you return control from the menu or at the top o
 
 #### Returning control from a conversation
 
-If you are away from the Mac, an agent can ask you in its conversation whether to end a pause, with `mac_request_control_return`. This is off by default. Turn on **Let me return control from a conversation** under **App access** in the MacControl window. No tool can turn it on.
+If you are away from the Mac, an agent can ask you in its conversation whether to end a pause, with `mac_request_control_return`. This is off by default, and no tool can turn it on. To set it up at the Mac:
 
-Tell the agent that you want to return control. Control returns only if you choose **Return Control** in the question. That ends the pause for every connected agent, for 30 minutes; it approves no app. Then every agent pauses again, and an agent can ask you again. If MacControl.app is not running at that time, input is refused all the same, but reading approved apps is not. A Helper from before 0.128.26 that has not updated itself yet refuses input during those 30 minutes. The menu shows the time. To return control without a limit, do it in the MacControl window or menu; if a limited return is still running, choose **Stop Queued MacControl Input** first. Your answer counts for the pause you were asked about and no later one. After **Stay Paused**, that agent connection cannot ask again during the same pause; without a choice it can ask up to three times.
+1. Choose **Stop Queued MacControl Input** in the MacControl menu, so that no agent can take a screenshot with MacControl. The pause does not stop other programs: also quit other agents and anything that shares or records your screen.
+2. Turn on **Let me return control from a conversation** under **App access** in the MacControl window.
+3. Choose **Show QR Code**, scan it with an authenticator app on your phone, and type the number it shows.
+
+Later, tell the agent that you want to return control. The question lists ten numbers. Choose the one your authenticator app shows; when a second question appears, choose the new one. If none matches, for example because you answered late, choose **None of These** for new numbers. A wrong number deletes the secret and turns the feature off until you set it up again, so a program that guesses succeeds once in a hundred times and gets no second try. Your phone and the Mac both need the right time. Never tell the agent the number in a message.
+
+That ends the pause for every connected agent, for 30 minutes; it approves no app. Then every agent pauses again, and an agent can ask you again. If MacControl.app is not running at that time, input is refused all the same, but reading approved apps is not. A Helper from before 0.128.26 that has not updated itself yet refuses input during those 30 minutes. The menu shows the time. To return control without a limit, do it in the MacControl window or menu; if a limited return is still running, choose **Stop Queued MacControl Input** first.
+
+Your answer counts for the pause you were asked about and no later one. After **Stay Paused**, that agent connection cannot ask again during the same pause; otherwise it can ask up to three times, and all agents together up to five times.
 
 It is refused, and everything stays paused, when:
 
@@ -405,7 +413,7 @@ It is refused, and everything stays paused, when:
 
 After your answer, MacControl.app checks the state of the Mac and the client's signatures again for itself. Each request is in the log below.
 
-Leave this off if others can use your conversations. MacControl cannot tell who chose the answer. Another program that can click your screen, or that runs as you and changes MacControl's files, is not stopped by these checks. Neither is an agent that can run commands and gets another program by the app's developer to answer. If your agent can run commands without asking you, this option is a convenience, not a barrier.
+The secret is in your login keychain, where macOS lets only MacControl.app read it without asking you; turning the option off deletes it. A program that runs as you can pass itself off as the client by writing MacControl's files, but it still has to guess. These checks do not stop a program that saw the QR code, one that runs as you and replaces MacControl's files and saved secret while the app is not running, or an agent that persuades you to choose a number for it.
 
 #### Which apps agents used
 

@@ -22,6 +22,8 @@ struct AppApprovalTests {
         lasting()
         controlReturn()
         try controlReturnFiles()
+        oneTimeCodes()
+        matching()
         print(failures == 0 ? "OK" : "FAILED \(failures)")
         exit(failures == 0 ? 0 : 1)
     }
@@ -104,11 +106,12 @@ struct AppApprovalTests {
         questions.noteDeclined()
         check("a refusal ends the questions", !questions.mayAsk(about: second))
 
-        let form = ClientForm<ControlReturnAnswer>.controlReturn
+        let form = ClientForm<ControlReturnAnswer>.controlReturn(ControlReturnChallenge(round: 1, options: ["012345", "678901"]))
         func accept(_ label: String) -> [String: Any] { ["action": "accept", "content": ["decision": label]] }
-        check("only the exact choice returns control", form.outcome(accept("Return Control")) == .answered(.returnControl)
-            && form.outcome(accept("yes")) == .unusable && form.outcome(["action": "accept"]) == .unusable)
-        check("anything else stays paused", form.outcome(accept("Stay Paused")) == .answered(.stayPaused)
+        check("a number is shown in two groups", form.choices.map(\.label).prefix(2) == ["012 345", "678 901"]
+            && form.outcome(accept("012 345")) == .answered(.number("012345")))
+        check("only an exact choice counts", form.outcome(accept("012345")) == .unusable && form.outcome(accept("yes")) == .unusable)
+        check("anything else stays paused", form.outcome(accept("Stay Paused")) == .answered(.stayPaused) && form.outcome(accept("None of These")) == .answered(.noneMatch)
             && form.outcome(["action": "decline"]) == .answered(.stayPaused) && form.outcome(["action": "cancel"]) == .dismissed)
 
         var answers = AppApprovals()
@@ -117,12 +120,91 @@ struct AppApprovalTests {
         check("turning it on approves no app", answers.allowsControlReturn && !answers.allowsAlways && answers.decision(notes, for: me) == .undecided)
     }
 
+    static func oneTimeCodes() {
+        // The published test values of RFC 6238 and RFC 4648.
+        let secret = Data("12345678901234567890".utf8)
+        let expected: [(TimeInterval, String)] = [(59, "287082"), (1_111_111_109, "081804"), (1_111_111_111, "050471"),
+                                                  (1_234_567_890, "005924"), (2_000_000_000, "279037"), (20_000_000_000, "353130")]
+        check("codes match the standard", expected.allSatisfy { OneTimeCode.code(secret: secret, step: OneTimeCode.step(at: Date(timeIntervalSince1970: $0.0))) == $0.1 })
+        check("text matches the standard", OneTimeCode.base32(Data("foobar".utf8)) == "MZXW6YTBOI" && OneTimeCode.base32(Data("foob".utf8)) == "MZXW6YQ"
+            && OneTimeCode.base32(secret) == "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")
+        let at = Date(timeIntervalSince1970: 59)
+        check("only the code of this moment counts", OneTimeCode.isCurrent("287 082", secret: secret, at: at) && !OneTimeCode.isCurrent("287082", secret: secret, at: at.addingTimeInterval(1)) && !OneTimeCode.isCurrent("", secret: secret, at: at))
+        check("the link names the account", OneTimeCode.link(secret: secret, account: "Mac & 1").hasPrefix("otpauth://totp/MacControl:Mac%20&%201?secret=GEZDGNBV"))
+    }
+
+    static func matching() {
+        let secret = Data("12345678901234567890".utf8)
+        let start = Date(timeIntervalSince1970: 2_000_000_010) // a code has just begun
+        let epoch = UUID()
+        func request(_ step: ControlReturnRequest.Step = .begin, id: UUID = UUID(), process: ActivityProcess = me, epoch asked: UUID? = nil) -> ControlReturnRequest {
+            ControlReturnRequest(id: id, turn: 1, process: process, epoch: asked ?? epoch, sentAt: start, step: step)
+        }
+        func code(_ now: Date) -> String { OneTimeCode.code(secret: secret, step: OneTimeCode.step(at: now)) }
+        func started(_ first: ControlReturnRequest) -> ControlReturnMatching {
+            var matching = ControlReturnMatching(now: start.addingTimeInterval(-60))
+            check("an attempt starts", matching.begin(first, secret: secret, now: start) == nil)
+            return matching
+        }
+        let first = request()
+        var matching = started(first)
+        guard let one = matching.due(now: start)?.challenge else { return check("numbers appear at once", false) }
+        check("ten different numbers hold the right one", Set(one.options).count == 10 && one.options.contains(code(start)) && one.options.allSatisfy { $0.count == 6 })
+        check("they are shown once", matching.due(now: start) == nil)
+        check("one match is not enough", matching.answer(first, choice: code(start), secret: secret, now: start.addingTimeInterval(5)) == .next)
+        check("the second number waits for the phone", matching.due(now: start.addingTimeInterval(29)) == nil)
+        let later = start.addingTimeInterval(30)
+        guard let two = matching.due(now: later)?.challenge else { return check("the second numbers appear", false) }
+        check("it is another number", two.round == 2 && two.options.contains(code(later)))
+        var guessed = matching, repeated = matching, late = matching
+        check("two matches are", matching.answer(first, choice: code(later), secret: secret, now: later.addingTimeInterval(5)) == .matched)
+        check("and count once", matching.answer(first, choice: code(later), secret: secret, now: later.addingTimeInterval(6)) == .expired)
+        check("a wrong number ends it", guessed.answer(first, choice: two.options.first { $0 != code(later) }, secret: secret, now: later) == .wrong
+            && guessed.answer(first, choice: code(later), secret: secret, now: later) == .expired)
+        check("the first number does not count again", repeated.answer(first, choice: code(start), secret: secret, now: later) == .wrong)
+        check("nor does a late answer", late.answer(first, choice: code(later), secret: secret, now: later.addingTimeInterval(131)) == .expired)
+
+        var other = started(first)
+        check("an answer before the numbers does not count", other.answer(first, choice: code(start), secret: secret, now: start) == .expired)
+        other = started(first)
+        _ = other.due(now: start)
+        check("nor one from another attempt", other.answer(request(), choice: code(start), secret: secret, now: start) == .expired)
+        check("nor one from another process", other.answer(request(id: first.id, process: Self.other), choice: code(start), secret: secret, now: start) == .expired)
+        other = started(first)
+        check("another agent waits", other.begin(request(process: Self.other), secret: secret, now: start) == .busy)
+        var abandoned = other
+        check("but not for one that ended", abandoned.begin(request(process: Self.other), secret: secret, now: start, isRunning: { _ in false }) == nil)
+        other.stop(first)
+        check("until the first one stops", other.begin(request(process: Self.other), secret: secret, now: start) == nil)
+        check("and gets no second set for the same code", other.due(now: start.addingTimeInterval(29)) == nil
+            && other.due(now: start.addingTimeInterval(30))?.challenge.options.contains(code(start.addingTimeInterval(30))) == true)
+
+        var ending = ControlReturnMatching(now: start.addingTimeInterval(-60))
+        _ = ending.begin(first, secret: secret, now: start.addingTimeInterval(20))
+        check("a code about to change is skipped", ending.due(now: start.addingTimeInterval(20)) == nil && ending.due(now: start.addingTimeInterval(30)) != nil)
+
+        var refreshed = started(first)
+        var now = start
+        for _ in 0..<ControlReturnMatching.maximumRefreshes {
+            _ = refreshed.due(now: now)
+            check("no match shows new numbers", refreshed.answer(first, choice: nil, secret: secret, now: now) == .next)
+            now += 30
+        }
+        _ = refreshed.due(now: now)
+        check("but not without end", refreshed.answer(first, choice: nil, secret: secret, now: now) == .expired)
+
+        var many = ControlReturnMatching(now: start.addingTimeInterval(-60))
+        for _ in 0..<ControlReturnMatching.maximumAttempts { check("an attempt is allowed", many.begin(request(), secret: secret, now: start) == nil) }
+        check("a pause allows only a few attempts", many.begin(request(), secret: secret, now: start) == .tooManyAttempts)
+        check("the next pause allows more", many.begin(request(epoch: UUID()), secret: secret, now: start) == nil)
+    }
+
     static func controlReturnFiles() throws {
         let base = FileManager.default.temporaryDirectory.appendingPathComponent("control-return-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: base) }
         func request(_ process: ActivityProcess = me, age: TimeInterval = 0) -> ControlReturnRequest {
-            ControlReturnRequest(id: UUID(), process: process, epoch: UUID(), answeredAt: Date().addingTimeInterval(-age))
+            ControlReturnRequest(id: UUID(), turn: 1, process: process, epoch: UUID(), sentAt: Date().addingTimeInterval(-age), step: .begin)
         }
         let sent = request()
         try ControlReturnStore.send(sent, at: base)
@@ -131,8 +213,8 @@ struct AppApprovalTests {
         check("an old answer is dropped", ControlReturnStore.takeRequests(at: base).isEmpty && ControlReturnStore.takeRequests(at: base, now: Date().addingTimeInterval(-20)).isEmpty)
         try ControlReturnStore.send(request(other), at: base)
         check("so is one from a Helper that ended", ControlReturnStore.takeRequests(at: base).isEmpty)
-        try ControlReturnStore.reply(ControlReturnReply(id: sent.id, process: me, problem: .macInUse), at: base)
-        check("the reply reaches its request only", ControlReturnStore.reply(to: sent, at: base)?.problem == .macInUse
+        try ControlReturnStore.reply(ControlReturnReply(id: sent.id, turn: 1, process: me, result: .problem(.macInUse)), at: base)
+        check("the reply reaches its request only", ControlReturnStore.reply(to: sent, at: base)?.result == .problem(.macInUse)
             && ControlReturnStore.reply(to: request(), at: base) == nil)
         try ControlReturnStore.send(sent, at: base)
         check("a new request clears an old reply", ControlReturnStore.reply(to: sent, at: base) == nil)

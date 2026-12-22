@@ -426,7 +426,19 @@
   "MacControl paused again because control returned from a conversation lasts 30 minutes.": "MacControl 已再次暫停，因為從對話交還的控制權只維持 30 分鐘。",
   "Returned from a conversation. Agents pause again at %@.": "已從對話交還控制權。代理會在 %@ 再次暫停。",
   "Stay Paused": "維持暫停",
-  "Return Control": "交還控制權",
   "Let me return control from a conversation": "讓我在對話裡交還控制權",
-  "An agent can then ask you, in its conversation, to end a pause. Control returns only if you choose it there, for 30 minutes, and never while someone uses this Mac or the Screen Curtain is on. Anyone who can use that conversation can choose it.": "代理可以在對話裡問你是否結束暫停。只有你在對話裡選擇交還才會生效，30 分鐘後會自動再暫停；有人正在使用這台 Mac 或螢幕簾幕開啟時不會交還。能使用那個對話的人都能選擇交還。"
+  "An agent can then ask you, in its conversation, to end a pause. You choose, twice, the number your authenticator app shows. Control returns for 30 minutes, and never while someone uses this Mac or the Screen Curtain is on.": "代理可以在對話裡問你是否結束暫停。你要選兩次驗證器 App 顯示的號碼。控制權只交還 30 分鐘；有人正在使用這台 Mac 或螢幕簾幕開啟時不會交還。",
+  "None of These": "都不是",
+  "Number shown in the app": "App 顯示的號碼",
+  "One more time: choose the new number your authenticator app shows for MacControl now.": "再選一次：請選驗證器 App 現在為 MacControl 顯示的新號碼。",
+  "QR code for your authenticator app": "驗證器 App 的 QR code",
+  "Scan this code with an authenticator app on your phone. Do not photograph it or show it to anyone: whoever has it can return control.": "請用手機的驗證器 App 掃描。不要拍照或給別人看，因為拿到它的人就能交還控制權。",
+  "Set Up Your Authenticator App": "設定驗證器 App",
+  "Turn On": "開啟",
+  "Turned off because a wrong number was chosen. If that was not you, an agent may have guessed.": "因為有人選錯號碼，已關閉。如果不是你選的，可能是代理在猜。",
+  "To set this up, first choose Stop Queued MacControl Input in the menu, so that no agent can see the code with MacControl.": "設定前，請先在選單選「停止已排入佇列的 MacControl 輸入」，讓代理無法透過 MacControl 看到 QR code。",
+  "That number did not match, or the code could not be saved. Try the number shown now, and check that your phone sets its time automatically.": "號碼不符，或無法儲存設定。請輸入 App 現在顯示的號碼再試一次，並確認手機已設為自動校時。",
+  "To return control, choose the number your authenticator app shows for MacControl now. A wrong number turns this off until you set it up again at the Mac, so choose “None of These” if it is not in the list.": "要交還控制權，請選驗證器 App 現在為 MacControl 顯示的號碼。選錯會關閉這項功能，要回到 Mac 重新設定；清單裡沒有時，請選「都不是」。",
+  "The pause stops only MacControl. Before you show the code, quit every other agent and every program that shares or records your screen.": "暫停只會停住 MacControl。顯示 QR code 前，請先結束其他代理，以及所有分享或錄製螢幕的程式。",
+  "Show QR Code": "顯示 QR code"
 }

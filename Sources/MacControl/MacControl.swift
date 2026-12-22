@@ -1332,7 +1332,7 @@ private final class MacControlServer: MCPServer {
             ],
             [
                 "name": "mac_request_control_return",
-                "description": "Ask the user, in this conversation, to end the pause that keeps every agent from using the Mac. Call it only when mac_status reports input_paused and the user said they want to return control. It returns control, for 30 minutes, only if they choose that in the question. It works only if they turned it on in MacControl > App access, in the conversation of a signed desktop app, and while nobody uses the Mac. Observe the app again afterward.",
+                "description": "Ask the user, in this conversation, to end the pause that keeps every agent from using the Mac. Call it only when mac_status reports input_paused and the user said they want to return control. It returns control, for 30 minutes, only if they twice choose the number their authenticator app shows. Never ask them for that number in a message, and never suggest which one to choose. It works only if they turned it on in MacControl > App access, in the conversation of a signed desktop app, and while nobody uses the Mac. Observe the app again afterward.",
                 "inputSchema": ["type": "object", "properties": [:], "additionalProperties": false],
                 "outputSchema": output(["input_paused": boolean, "message": message], required: ["input_paused", "message"]),
                 "annotations": sendsInput
@@ -2660,7 +2660,8 @@ private final class MacControlServer: MCPServer {
     }
 
     /// Shows a question in the client while no agent can use the app that shows it.
-    private func ask<Answer>(_ form: ClientForm<Answer>, in client: MCPClient, process: ActivityProcess) throws -> ClientReply<Answer> {
+    private func ask<Answer>(_ form: ClientForm<Answer>, in client: MCPClient, process: ActivityProcess,
+                             timeout: TimeInterval = AppApprovalHost.waitSeconds) throws -> ClientReply<Answer> {
         guard let host = AppApprovalTarget(bundleID: hostApp?.bundleIdentifier) else { return .notShown }
         do {
             try AppApprovalStore.protect(AppApprovalHost(process: process, app: host, askedAt: Date()))
@@ -2670,7 +2671,7 @@ private final class MacControlServer: MCPServer {
         defer { AppApprovalStore.unprotect(for: process) }
         let askedAt = ProcessInfo.processInfo.systemUptime
         let reply = try client.request("elicitation/create", form.parameters,
-                                       timeout: AppApprovalHost.waitSeconds, cancellation: cancellation)
+                                       timeout: timeout, cancellation: cancellation)
         guard case .result(let result) = reply else {
             if case .timedOut = reply { return .timedOut }
             clientShowsForms = false
@@ -2705,7 +2706,10 @@ private final class MacControlServer: MCPServer {
 
     // MARK: - Returning control from the conversation
 
-    private static let controlReturnReplySeconds: TimeInterval = 20
+    /// The next number can be most of a minute away.
+    private static let controlReturnReplySeconds: TimeInterval = 75
+    /// Later, MacControl.app no longer accepts a number.
+    private static let controlReturnAnswerSeconds: TimeInterval = 115
 
     /// Asks the person and passes their answer to MacControl.app, which checks everything again and returns control.
     private func requestControlReturn() throws -> [String: Any] {
@@ -2736,40 +2740,69 @@ private final class MacControlServer: MCPServer {
         guard Self.approvalPrompts != "off", clientShowsForms, let mcpClient else { throw controlReturnNotShown() }
 
         controlReturnQuestions.noteAsked()
+        let id = UUID()
+        var turn = 0
+        func send(_ step: ControlReturnRequest.Step) throws -> ControlReturnRequest {
+            turn += 1
+            let request = ControlReturnRequest(id: id, turn: turn, process: process, epoch: pause.epoch, sentAt: Date(), step: step)
+            do {
+                try ControlReturnStore.send(request)
+            } catch {
+                throw controlReturnFailure(.failed)
+            }
+            return request
+        }
+        do {
+            var request = try send(.begin)
+            while true {
+                switch try controlReturnResult(of: request) {
+                case .returned:
+                    ControlReturnStore.withdraw(for: process)
+                    return ["input_paused": false,
+                            "message": "The user returned control for \(Int(UserHandoffState.returnLimit / 60)) minutes; then every agent pauses again, and they have to return control again. Earlier screenshots and refs are no longer valid; observe an app again before using it."]
+                case .problem(let problem): throw controlReturnFailure(problem)
+                case .challenge(let challenge):
+                    request = try send(.choose(try chosenNumber(challenge, in: mcpClient, process: process)))
+                }
+            }
+        } catch {
+            // Lets another agent ask at once. MacControl.app forgets the attempt by itself if this fails.
+            ControlReturnStore.withdraw(for: process)
+            _ = try? send(.stop)
+            throw error
+        }
+    }
+
+    private func controlReturnResult(of request: ControlReturnRequest) throws -> ControlReturnReply.Result {
+        let deadline = ProcessInfo.processInfo.systemUptime + Self.controlReturnReplySeconds
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            try cancellation.check()
+            if let reply = ControlReturnStore.reply(to: request) { return reply.result }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        throw ToolFailure("MacControl.app did not confirm that control returned. Check input_paused in mac_status.", .timeout)
+    }
+
+    /// The number the person chose, or nil when none matched. Throws when they did not choose.
+    private func chosenNumber(_ challenge: ControlReturnChallenge, in client: MCPClient, process: ActivityProcess) throws -> String? {
         let askedAt = ProcessInfo.processInfo.systemUptime
-        switch try ask(.controlReturn, in: mcpClient, process: process) {
+        let reply = try ask(.controlReturn(challenge), in: client, process: process, timeout: Self.controlReturnAnswerSeconds)
+        switch reply {
         case .notShown: throw controlReturnNotShown()
         case .outcome(.answered(.stayPaused)):
             controlReturnQuestions.noteDeclined()
             throw ToolFailure("The user chose to stay paused. Do not ask again during this pause.", .permissionDenied)
         case .outcome(.dismissed), .outcome(.unusable), .timedOut:
-            throw ToolFailure("The user did not choose to return control, so MacControl input stays paused. Do not ask again unless they want to.", .permissionDenied)
-        case .outcome(.answered(.returnControl)):
+            throw ToolFailure("The user did not choose a number in time, so MacControl input stays paused. Do not ask again unless they want to.", .permissionDenied)
+        case .outcome(.answered(let answer)):
             // A client that accepts by itself is no more the person than one that refuses by itself.
             guard ProcessInfo.processInfo.systemUptime - askedAt >= Self.fastestPersonSeconds else {
                 clientShowsForms = false
                 throw controlReturnNotShown()
             }
+            if case .number(let number) = answer { return number }
+            return nil
         }
-
-        let request = ControlReturnRequest(id: UUID(), process: process, epoch: pause.epoch, answeredAt: Date())
-        do {
-            try ControlReturnStore.send(request)
-        } catch {
-            throw controlReturnFailure(.failed)
-        }
-        defer { ControlReturnStore.withdraw(for: process) }
-        let deadline = ProcessInfo.processInfo.systemUptime + Self.controlReturnReplySeconds
-        while ProcessInfo.processInfo.systemUptime < deadline {
-            try cancellation.check()
-            if let reply = ControlReturnStore.reply(to: request) {
-                if let problem = reply.problem { throw controlReturnFailure(problem) }
-                return ["input_paused": false,
-                        "message": "The user returned control for \(Int(UserHandoffState.returnLimit / 60)) minutes; then every agent pauses again, and they have to return control again. Earlier screenshots and refs are no longer valid; observe an app again before using it."]
-            }
-            Thread.sleep(forTimeInterval: 0.1)
-        }
-        throw ToolFailure("MacControl.app did not confirm that control returned. Check input_paused in mac_status.", .timeout)
     }
 
     private func controlReturnNotShown() -> ToolFailure {
@@ -2790,6 +2823,13 @@ private final class MacControlServer: MCPServer {
         case .olderHelper: return ToolFailure("A client still runs a Helper from before MacControl 0.128.21 and must restart first.\(atTheMac)", .setup)
         case .unconfirmed: return ToolFailure("MacControl has not confirmed the pause yet. Try again shortly.", .busy)
         case .pauseChanged: return ToolFailure("The pause changed while the user was asked, so their answer was not used. Check input_paused in mac_status.", .setup)
+        case .notSetUp:
+            return ToolFailure("The user has not set up an authenticator app for this in MacControl > App access.\(atTheMac)", .permissionDenied)
+        case .wrongNumber:
+            return ToolFailure("A wrong number was chosen, so returning control from a conversation is turned off until the user sets it up again in MacControl > App access.\(atTheMac)", .permissionDenied)
+        case .expired: return ToolFailure("The numbers expired before the user chose the right one. Do not ask again unless they want to.\(atTheMac)", .timeout)
+        case .tooManyAttempts: return ToolFailure("The user was asked too often about this pause.\(atTheMac)", .permissionDenied)
+        case .busy: return ToolFailure("Another agent is asking the user to return control. MacControl input stays paused.", .busy)
         case .failed: return ToolFailure("MacControl could not return control.\(atTheMac)", .setup)
         }
     }
