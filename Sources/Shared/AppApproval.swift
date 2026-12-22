@@ -209,7 +209,7 @@ extension ClientForm where Answer == ControlReturnAnswer {
     /// Fixed text: nothing from the agent appears in it.
     static var controlReturn: Self {
         Self(message: [String(localized: "Return control to MacControl?"),
-                       String(localized: "Every connected agent will be able to use the apps you allowed on this Mac again. Do this only if nobody is using the Mac.")]
+                       String(localized: "For 30 minutes, every connected agent will be able to use the apps you allowed on this Mac again. Do this only if nobody is using the Mac.")]
                 .joined(separator: "\n\n"),
              choices: [(String(localized: "Stay Paused"), .stayPaused), (String(localized: "Return Control"), .returnControl)],
              refusal: .stayPaused)

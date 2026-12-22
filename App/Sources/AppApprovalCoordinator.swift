@@ -218,7 +218,7 @@ struct AppApprovalList: View {
                 .font(.caption).foregroundStyle(.secondary)
             Toggle("Let me return control from a conversation", isOn: Binding(get: { coordinator.approvals.allowsControlReturn }, set: { coordinator.setAllowsControlReturn($0) }))
                 .disabled(coordinator.problem != nil)
-            Text("An agent can then ask you, in its conversation, to end a pause. Control returns only if you choose it there, and never while someone uses this Mac or the Screen Curtain is on. Anyone who can use that conversation can choose it.")
+            Text("An agent can then ask you, in its conversation, to end a pause. Control returns only if you choose it there, for 30 minutes, and never while someone uses this Mac or the Screen Curtain is on. Anyone who can use that conversation can choose it.")
                 .font(.caption).foregroundStyle(.secondary)
             if rows.isEmpty {
                 Text("No agent has asked for an app yet.").font(.callout).foregroundStyle(.secondary)

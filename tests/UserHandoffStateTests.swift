@@ -18,6 +18,7 @@ struct UserHandoffStateTests {
         observationsStayScopedAfterHandoff()
         acknowledgedPauseRetainsTheSharedInputLock(at: root)
         queuedHelperAcquiresAfterPauseAndRefusesDispatch(at: root)
+        limitedReturnEndsByItself(at: root)
         corruptStateFailsClosed(at: root)
 
         if failures.isEmpty {
@@ -266,6 +267,33 @@ struct UserHandoffStateTests {
         }
     }
 
+    private static func limitedReturnEndsByItself(at root: URL) {
+        do {
+            let now = Date(timeIntervalSince1970: 2_000_000_000)
+            let limit = UserHandoffState.returnLimit
+            let returned = UserHandoffState(isPaused: false, epoch: UUID(), returnedUntil: now.addingTimeInterval(limit))
+            try UserHandoffStateStore.write(returned, at: root)
+            func paused(after seconds: TimeInterval) throws -> Bool {
+                try UserHandoffStateStore.read(at: root, now: now.addingTimeInterval(seconds)).isPaused
+            }
+            try check("a limited return lets agents work", UserHandoffStateStore.read(at: root, now: now) == returned)
+            try check("until its time is up", !paused(after: limit - 1) && paused(after: limit) && paused(after: limit * 10))
+            try check("a clock that was set back ends it", paused(after: -60))
+            try check("the ended return is still recognised as one", UserHandoffStateStore.read(at: root, now: now.addingTimeInterval(limit)).returnedUntil != nil)
+            try UserHandoffStateStore.write(UserHandoffState(isPaused: false, epoch: UUID()), at: root)
+            try check("a return at the Mac has no limit", !paused(after: limit * 10))
+
+            guard let directory = try CurtainIPCStore.directoryURL(baseDirectory: root, create: false) else { return check("IPC directory exists", false) }
+            let file = directory.appendingPathComponent("user-handoff-state", isDirectory: false)
+            for (phase, line) in [("resumed", "until"), ("resumed", "until soon"), ("resumed", "2000000000"), ("paused", "until 2000000000")] {
+                try Data("1\n\(phase)\n\(UUID().uuidString)\n\(line)\n".utf8).write(to: file)
+                check("an unclear limit is rejected: \(phase) \(line)", (try? UserHandoffStateStore.read(at: root, now: now)) == nil)
+            }
+        } catch {
+            check("limited returns can be saved: \(error)", false)
+        }
+    }
+
     private static func corruptStateFailsClosed(at root: URL) {
         do {
             guard let directory = try CurtainIPCStore.directoryURL(baseDirectory: root, create: false) else {
@@ -286,7 +314,7 @@ struct UserHandoffStateTests {
         }
     }
 
-    private static func check(_ name: String, _ condition: @autoclosure () -> Bool) {
-        if !condition() { failures.append(name) }
+    private static func check(_ name: String, _ condition: @autoclosure () throws -> Bool) rethrows {
+        if try !condition() { failures.append(name) }
     }
 }

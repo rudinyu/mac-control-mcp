@@ -903,7 +903,7 @@ private final class MacControlServer: MCPServer {
     private static let dialogInspectFilenameOptInError =
         "include_filenames must be an exact boolean; pass true only to inspect selected AX filenames."
     private static let userHandoffPausedMessage =
-        "MacControl input is paused because the user has taken control. Ask them to return control in the MacControl window or its menu bar menu; capture a fresh screenshot or Accessibility observation afterward."
+        "MacControl input is paused until the user returns control. Ask them to return control in the MacControl window or its menu bar menu; capture a fresh screenshot or Accessibility observation afterward."
 
     let name = "mac-control"
     private var mcpClient: MCPClient?
@@ -1206,7 +1206,7 @@ private final class MacControlServer: MCPServer {
                     "desktop_session_available": ["type": "boolean", "description": "False when this server process cannot reach the macOS desktop session, for example inside a command sandbox or over SSH. screen_locked is then true only to refuse input, and the display and curtain values do not describe the real desktop."],
                     "screen_locked": ["type": "boolean", "description": "While true, mouse and keyboard tools refuse to send input. See screen_locked_reason; it is also true when desktop_session_available is false."],
                     "curtain_state": ["type": "string", "enum": ["off", "preparing", "active", "releasing", "fault"]],
-                    "input_paused": ["type": "boolean", "description": "While true, the user has taken control or the handoff state cannot be read. Input is refused with SETUP_PROBLEM, and so are most reads once MacControl confirms the pause. Ask the user to return control in MacControl; do not keep trying."],
+                    "input_paused": ["type": "boolean", "description": "While true, the user has control or the handoff state cannot be read. Input is refused with SETUP_PROBLEM, and so are most reads once MacControl confirms the pause. Ask the user to return control in MacControl; do not keep trying."],
                     "screen_locked_reason": optionalString, "frontmost_app": optionalString, "frontmost_bundle_id": optionalString,
                     "main_display": rectangle.merging(["description": "In screen points."]) { $1 },
                     "displays": ["type": "array", "description": "Displays in use, main display first; pass index as mac_screenshot display. Frames are in screen points.",
@@ -1332,7 +1332,7 @@ private final class MacControlServer: MCPServer {
             ],
             [
                 "name": "mac_request_control_return",
-                "description": "Ask the user, in this conversation, to end the pause that keeps every agent from using the Mac. Call it only when mac_status reports input_paused and the user said they want to return control. It returns control only if they choose that in the question. It works only if they turned it on in MacControl > App access, in the conversation of a signed desktop app, and while nobody uses the Mac. Observe the app again afterward.",
+                "description": "Ask the user, in this conversation, to end the pause that keeps every agent from using the Mac. Call it only when mac_status reports input_paused and the user said they want to return control. It returns control, for 30 minutes, only if they choose that in the question. It works only if they turned it on in MacControl > App access, in the conversation of a signed desktop app, and while nobody uses the Mac. Observe the app again afterward.",
                 "inputSchema": ["type": "object", "properties": [:], "additionalProperties": false],
                 "outputSchema": output(["input_paused": boolean, "message": message], required: ["input_paused", "message"]),
                 "annotations": sendsInput
@@ -2765,7 +2765,7 @@ private final class MacControlServer: MCPServer {
             if let reply = ControlReturnStore.reply(to: request) {
                 if let problem = reply.problem { throw controlReturnFailure(problem) }
                 return ["input_paused": false,
-                        "message": "The user returned control. Earlier screenshots and refs are no longer valid; observe an app again before using it."]
+                        "message": "The user returned control for \(Int(UserHandoffState.returnLimit / 60)) minutes; then every agent pauses again, and they have to return control again. Earlier screenshots and refs are no longer valid; observe an app again before using it."]
             }
             Thread.sleep(forTimeInterval: 0.1)
         }

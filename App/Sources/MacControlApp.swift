@@ -206,6 +206,10 @@ private struct MenuContent: View {
             } else {
                 Button("Stop Queued MacControl Input") { handoff.toggle() }
             }
+            if !handoff.isPaused, let until = handoff.returnedUntil {
+                Text("Returned from a conversation. Agents pause again at \(until.formatted(date: .omitted, time: .shortened)).")
+                    .font(.caption)
+            }
             if !handoff.isPaused {
                 Text("Agents leave the app you are using alone and keep working in other apps.")
                     .font(.caption)

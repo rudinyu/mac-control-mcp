@@ -394,7 +394,7 @@ Every agent still pauses, until you return control from the menu or at the top o
 
 If you are away from the Mac, an agent can ask you in its conversation whether to end a pause, with `mac_request_control_return`. This is off by default. Turn on **Let me return control from a conversation** under **App access** in the MacControl window. No tool can turn it on.
 
-Tell the agent that you want to return control. Control returns only if you choose **Return Control** in the question. That ends the pause for every connected agent; it approves no app. Your answer counts for the pause you were asked about and no later one. After **Stay Paused**, that agent connection cannot ask again during the same pause; without a choice it can ask up to three times.
+Tell the agent that you want to return control. Control returns only if you choose **Return Control** in the question. That ends the pause for every connected agent, for 30 minutes; it approves no app. Then every agent pauses again, and an agent can ask you again. If MacControl.app is not running at that time, input is refused all the same, but reading approved apps is not. A Helper from before 0.128.26 that has not updated itself yet refuses input during those 30 minutes. The menu shows the time. To return control without a limit, do it in the MacControl window or menu; if a limited return is still running, choose **Stop Queued MacControl Input** first. Your answer counts for the pause you were asked about and no later one. After **Stay Paused**, that agent connection cannot ask again during the same pause; without a choice it can ask up to three times.
 
 It is refused, and everything stays paused, when:
 
