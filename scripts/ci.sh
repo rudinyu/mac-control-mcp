@@ -435,6 +435,7 @@ python3 -B "$project_dir/tests/test_maccontrol_openai_loop.py"
 python3 -B "$project_dir/tests/test_maccontrol_anthropic_loop.py"
 python3 -B "$project_dir/tests/test_maccontrol_provider_sdk.py"
 python3 -B "$project_dir/tests/test_maccontrol_mcp_session.py"
+python3 -B "$project_dir/tests/test_maccontrol_client_questions.py" "$project_dir/.build/mac-control-mcp"
 # Two production MacControlMCPSession clients exercise only the local synthetic Swift fixture and production coordination stores.
 python3 -B "$project_dir/tests/test_session01_mcp_clients.py" \
   "$project_dir/.build/session01-synthetic-mcp-server"

@@ -133,6 +133,18 @@ struct AppApprovalTests {
         try AppApprovalStore.ask(AppApprovalRequest(process: other, target: mail, client: "Test", askedAt: Date()), at: base)
         check("a question from an ended agent is ignored", AppApprovalStore.requests(at: base).isEmpty)
 
+        func shows(_ target: AppApprovalTarget, after seconds: TimeInterval = 0) -> Bool {
+            AppApprovalStore.isShowingQuestion(target, at: base, now: Date().addingTimeInterval(seconds))
+        }
+        check("no app shows a question", !shows(notes))
+        try AppApprovalStore.protect(AppApprovalHost(process: me, app: notes, askedAt: Date()), at: base)
+        check("the client that shows a question is known", shows(notes) && !shows(mail))
+        check("it is protected for as long as it may take", shows(notes, after: AppApprovalHost.waitSeconds) && !shows(notes, after: AppApprovalHost.waitSeconds + 31))
+        AppApprovalStore.unprotect(for: me, at: base)
+        check("it is free again afterwards", !shows(notes))
+        try AppApprovalStore.protect(AppApprovalHost(process: other, app: notes, askedAt: Date()), at: base)
+        check("an ended agent blocks no app", !shows(notes))
+
         let file = try CurtainIPCStore.directoryURL(baseDirectory: base, create: true)!.appendingPathComponent("app-approvals.json")
         try CurtainPrivateFile.writeAtomically(Data("{\"version\":1}".utf8), to: file)
         check("damaged answers allow nothing", isUnavailable(AppApprovalStore.policy(at: base)))

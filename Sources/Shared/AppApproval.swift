@@ -109,6 +109,20 @@ struct AppApprovalRequest: Codable, Equatable {
 }
 
 /// The question as the agent's own client shows it, through MCP elicitation.
+/// The app that shows a question from `process`. No agent may use it until the person has answered.
+struct AppApprovalHost: Codable, Equatable {
+    let process: ActivityProcess
+    let app: AppApprovalTarget
+    let askedAt: Date
+
+    /// How long a client gets to answer.
+    static let waitSeconds: TimeInterval = 300
+
+    func isCurrent(at now: Date) -> Bool {
+        app.isValid && now.timeIntervalSince(askedAt) < Self.waitSeconds + 30 && askedAt.timeIntervalSince(now) < 60
+    }
+}
+
 struct AppApprovalForm {
     enum Outcome: Equatable {
         case answered(AppApprovals.Answer)
@@ -168,6 +182,7 @@ struct AppApprovalForm {
 enum AppApprovalStore {
     private static let fileName = "app-approvals.json"
     private static let requestDirectoryName = "app-approval-requests"
+    private static let hostDirectoryName = "app-approval-hosts"
     private static let maxFileBytes = 262_144
 
     static func read(at baseDirectory: URL? = nil) throws -> AppApprovals {
@@ -222,37 +237,63 @@ enum AppApprovalStore {
     // MARK: - Questions
 
     static func ask(_ request: AppApprovalRequest, at baseDirectory: URL? = nil) throws {
-        guard let directory = try requestDirectory(baseDirectory, create: true) else {
+        guard let directory = try directory(requestDirectoryName, baseDirectory, create: true) else {
             throw CurtainPrivateFile.error(ENOENT, path: requestDirectoryName)
         }
         try CurtainPrivateFile.writeAtomically(try JSONEncoder().encode(request), to: file(request.process, in: directory))
     }
 
     static func withdraw(for process: ActivityProcess, at baseDirectory: URL? = nil) {
-        guard let directory = try? requestDirectory(baseDirectory, create: false) else { return }
+        guard let directory = try? directory(requestDirectoryName, baseDirectory, create: false) else { return }
         try? FileManager.default.removeItem(at: file(process, in: directory))
     }
 
     /// Open questions of running Helpers, oldest first.
     static func requests(at baseDirectory: URL? = nil, now: Date = Date()) -> [AppApprovalRequest] {
-        guard let directory = try? requestDirectory(baseDirectory, create: false),
-              let files = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else { return [] }
-        return files.compactMap { url -> AppApprovalRequest? in
-            guard url.pathExtension == "json", let data = try? CurtainPrivateFile.read(url, maxBytes: 4096),
-                  let request = try? JSONDecoder().decode(AppApprovalRequest.self, from: data),
-                  url.lastPathComponent == "\(request.process.pid).json",
-                  request.isCurrent(at: now), request.process.isRunning else { return nil }
-            return request
+        entries(requestDirectoryName, baseDirectory) { (request: AppApprovalRequest) in
+            request.isCurrent(at: now) ? request.process : nil
         }.sorted { $0.askedAt < $1.askedAt }
+    }
+
+    /// Announces that an app shows this Helper's question. Has to succeed before the question is sent.
+    static func protect(_ host: AppApprovalHost, at baseDirectory: URL? = nil) throws {
+        guard let directory = try directory(hostDirectoryName, baseDirectory, create: true) else {
+            throw CurtainPrivateFile.error(ENOENT, path: hostDirectoryName)
+        }
+        try CurtainPrivateFile.writeAtomically(try JSONEncoder().encode(host), to: file(host.process, in: directory))
+    }
+
+    static func unprotect(for process: ActivityProcess, at baseDirectory: URL? = nil) {
+        guard let directory = try? directory(hostDirectoryName, baseDirectory, create: false) else { return }
+        try? FileManager.default.removeItem(at: file(process, in: directory))
+    }
+
+    /// Whether an app shows a question of any running Helper.
+    static func isShowingQuestion(_ app: AppApprovalTarget, at baseDirectory: URL? = nil, now: Date = Date()) -> Bool {
+        entries(hostDirectoryName, baseDirectory) { (host: AppApprovalHost) in
+            host.app == app && host.isCurrent(at: now) ? host.process : nil
+        }.isEmpty == false
+    }
+
+    /// The entries in a directory that belong to a running Helper. The closure returns nil for an entry to leave out.
+    private static func entries<Entry: Decodable>(_ name: String, _ baseDirectory: URL?, owner: (Entry) -> ActivityProcess?) -> [Entry] {
+        guard let directory = try? directory(name, baseDirectory, create: false),
+              let files = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else { return [] }
+        return files.compactMap { url in
+            guard url.pathExtension == "json", let data = try? CurtainPrivateFile.read(url, maxBytes: 4096),
+                  let entry = try? JSONDecoder().decode(Entry.self, from: data), let process = owner(entry),
+                  url.lastPathComponent == "\(process.pid).json", process.isRunning else { return nil }
+            return entry
+        }
     }
 
     private static func file(_ process: ActivityProcess, in directory: URL) -> URL {
         directory.appendingPathComponent("\(process.pid).json", isDirectory: false)
     }
 
-    private static func requestDirectory(_ baseDirectory: URL?, create: Bool) throws -> URL? {
+    private static func directory(_ name: String, _ baseDirectory: URL?, create: Bool) throws -> URL? {
         guard let parent = try CurtainIPCStore.directoryURL(baseDirectory: baseDirectory, create: create) else { return nil }
-        let directory = parent.appendingPathComponent(requestDirectoryName, isDirectory: true)
+        let directory = parent.appendingPathComponent(name, isDirectory: true)
         if create { try CurtainPrivateFile.ensurePrivateDirectory(directory) }
         guard FileManager.default.fileExists(atPath: directory.path) else { return nil }
         try CurtainPrivateFile.verifyDirectory(directory, permissions: 0o700)

@@ -18,7 +18,7 @@ import select
 import subprocess
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -100,6 +100,75 @@ class MCPToolsPage:
     next_cursor: str | None = None
 
 
+@dataclass(frozen=True)
+class MCPQuestion:
+    """A question from the server that only the person using the program may answer.
+
+    Show ``message`` and every one of ``choices`` unchanged. Their text follows the
+    language of the Mac, so compare nothing with fixed text.
+    """
+
+    message: str
+    choices: tuple[str, ...]
+
+
+# Returns the chosen text, or None when the person closed the question.
+QuestionHandler = Callable[[MCPQuestion], "str | None"]
+AsyncQuestionHandler = Callable[[MCPQuestion], Awaitable["str | None"]]
+
+
+def _client_capabilities(on_question: Any) -> dict[str, Any]:
+    return {} if on_question is None else {"elicitation": {"form": {}}}
+
+
+def _validate_question_handler(value: Any) -> Any:
+    if value is not None and not callable(value):
+        raise TypeError("on_question must be callable or None.")
+    return value
+
+
+def _question_from_params(params: Any) -> tuple[MCPQuestion, str] | None:
+    """The question and the name of its one field, or None for a form this client cannot show."""
+    if not isinstance(params, Mapping) or params.get("mode", "form") != "form":
+        return None
+    message, schema = params.get("message"), params.get("requestedSchema")
+    properties = schema.get("properties") if isinstance(schema, Mapping) else None
+    if not isinstance(message, str) or not isinstance(properties, Mapping) or len(properties) != 1:
+        return None
+    (name, field), = properties.items()
+    choices = field.get("enum") if isinstance(field, Mapping) and field.get("type") == "string" else None
+    if (not isinstance(choices, list) or not choices or
+            any(not isinstance(choice, str) or not choice for choice in choices) or
+            len(set(choices)) != len(choices)):
+        return None
+    return MCPQuestion(message, tuple(choices)), name
+
+
+def _answer_message(request_id: Any, name: str, question: MCPQuestion, answer: Any) -> dict[str, Any]:
+    if answer is not None and answer not in question.choices:
+        raise ValueError("on_question must return one of the question's choices or None.")
+    result = {"action": "cancel"} if answer is None else {"action": "accept", "content": {name: answer}}
+    return {"jsonrpc": "2.0", "id": request_id, "result": result}
+
+
+def _refusal_message(message: Mapping[str, Any]) -> dict[str, Any]:
+    known = message["method"] == "elicitation/create"
+    error = {"code": -32602, "message": "Unsupported form"} if known else {"code": -32601, "message": "Method not found"}
+    return {"jsonrpc": "2.0", "id": message["id"], "error": error}
+
+
+def _is_server_message(message: Mapping[str, Any]) -> bool:
+    """Whether this is the server's own request or notification instead of a response."""
+    return (message.get("jsonrpc") == "2.0" and isinstance(message.get("method"), str) and
+            ("id" not in message or type(message["id"]) in (str, int)))
+
+
+def _withdraws(message: Mapping[str, Any], request_id: Any) -> bool:
+    params = message.get("params")
+    return (message["method"] == "notifications/cancelled" and isinstance(params, Mapping) and
+            params.get("requestId") == request_id)
+
+
 def _validate_argv(argv: Sequence[str]) -> list[str]:
     if isinstance(argv, (str, bytes)) or not isinstance(argv, Sequence):
         raise TypeError("argv must be a non-empty sequence of strings.")
@@ -157,7 +226,7 @@ def _reject_json_constant(_value: str) -> Any:
     raise ValueError("non-finite JSON number")
 
 
-def _decode_response(frame: bytes, expected_id: int, expected_method: str) -> dict[str, Any]:
+def _decode_message(frame: bytes) -> dict[str, Any]:
     try:
         response = json.loads(
             frame.decode("utf-8", errors="strict"),
@@ -168,6 +237,10 @@ def _decode_response(frame: bytes, expected_id: int, expected_method: str) -> di
         raise MCPStdioProtocolError("The local MCP server returned invalid JSON.") from None
     if not isinstance(response, dict):
         raise MCPStdioProtocolError("The local MCP server response must be a JSON object.")
+    return response
+
+
+def _check_response(response: Mapping[str, Any], expected_id: int, expected_method: str) -> dict[str, Any]:
     if response.get("jsonrpc") != "2.0":
         raise MCPStdioProtocolError("The local MCP server returned an invalid JSON-RPC version.")
     actual_id = response.get("id")
@@ -362,7 +435,9 @@ class MacControlMCPSession:
         close_timeout: float = DEFAULT_CLOSE_TIMEOUT,
         max_frame_bytes: int = MAX_FRAME_BYTES,
         protocol_version: str = DEFAULT_PROTOCOL_VERSION,
+        on_question: QuestionHandler | None = None,
     ) -> None:
+        self._on_question = _validate_question_handler(on_question)
         command = _validate_argv(argv)
         self.startup_timeout = _validate_timeout(startup_timeout, "startup_timeout")
         self.operation_timeout = _validate_timeout(operation_timeout, "operation_timeout")
@@ -543,7 +618,7 @@ class MacControlMCPSession:
             "initialize",
             {
                 "protocolVersion": self._protocol_version,
-                "capabilities": {},
+                "capabilities": _client_capabilities(self._on_question),
                 "clientInfo": {"name": "maccontrol-python-client", "version": "1.0.0"},
             },
             self.startup_timeout,
@@ -583,12 +658,27 @@ class MacControlMCPSession:
         try:
             self._ensure_process_running()
             self._write_frame(frame, deadline)
-            response = self._read_frame(deadline)
-            return _decode_response(response, request_id, method)
+            while True:
+                response = _decode_message(self._read_frame(deadline))
+                if self._on_question is None or not _is_server_message(response):
+                    return _check_response(response, request_id, method)
+                if "id" in response:
+                    # Time the person takes to answer does not count towards the operation.
+                    asked_at = time.monotonic()
+                    reply = self._answer(response)
+                    deadline += time.monotonic() - asked_at
+                    self._write_frame(_encode_frame(reply, self.max_frame_bytes), deadline)
         except BaseException:
             self._send_cancel_best_effort(request_id)
             self._poisoned = True
             raise
+
+    def _answer(self, message: Mapping[str, Any]) -> dict[str, Any]:
+        parsed = _question_from_params(message.get("params")) if message["method"] == "elicitation/create" else None
+        if parsed is None or self._on_question is None:
+            return _refusal_message(message)
+        question, name = parsed
+        return _answer_message(message["id"], name, question, self._on_question(question))
 
     def _ensure_process_running(self) -> None:
         process = self._process
@@ -691,7 +781,9 @@ class AsyncMacControlMCPSession:
         close_timeout: float = DEFAULT_CLOSE_TIMEOUT,
         max_frame_bytes: int = MAX_FRAME_BYTES,
         protocol_version: str = DEFAULT_PROTOCOL_VERSION,
+        on_question: AsyncQuestionHandler | None = None,
     ) -> None:
+        self._on_question = _validate_question_handler(on_question)
         self._argv = _validate_argv(argv)
         self.startup_timeout = _validate_timeout(startup_timeout, "startup_timeout")
         self.operation_timeout = _validate_timeout(operation_timeout, "operation_timeout")
@@ -743,7 +835,7 @@ class AsyncMacControlMCPSession:
                 "initialize",
                 {
                     "protocolVersion": self._protocol_version,
-                    "capabilities": {},
+                    "capabilities": _client_capabilities(self._on_question),
                     "clientInfo": {"name": "maccontrol-python-client", "version": "1.0.0"},
                 },
                 self.startup_timeout,
@@ -903,8 +995,17 @@ class AsyncMacControlMCPSession:
         try:
             self._ensure_process_running()
             await self._write_frame(frame, deadline)
-            response = await self._read_frame(deadline)
-            return _decode_response(response, request_id, method)
+            while True:
+                response = _decode_message(await self._read_frame(deadline))
+                if self._on_question is None or not _is_server_message(response):
+                    return _check_response(response, request_id, method)
+                if "id" in response:
+                    # Time the person takes to answer does not count towards the operation.
+                    asked_at = asyncio.get_running_loop().time()
+                    reply = await self._answer(response)
+                    deadline += asyncio.get_running_loop().time() - asked_at
+                    if reply is not None:
+                        await self._write_frame(_encode_frame(reply, self.max_frame_bytes), deadline)
         except asyncio.CancelledError:
             await self._send_cancel_best_effort(request_id)
             self._poisoned = True
@@ -913,6 +1014,34 @@ class AsyncMacControlMCPSession:
             await self._send_cancel_best_effort(request_id)
             self._poisoned = True
             raise
+
+    async def _answer(self, message: Mapping[str, Any]) -> dict[str, Any] | None:
+        """The reply to the server's request, or None when it withdrew the question, whose handler is then cancelled."""
+        parsed = _question_from_params(message.get("params")) if message["method"] == "elicitation/create" else None
+        if parsed is None or self._on_question is None:
+            return _refusal_message(message)
+        question, name = parsed
+        answer = asyncio.ensure_future(self._on_question(question))
+        withdrawal = asyncio.ensure_future(self._wait_for_withdrawal(message["id"]))
+        try:
+            await asyncio.wait({answer, withdrawal}, return_when=asyncio.FIRST_COMPLETED)
+            if answer.done():
+                return _answer_message(message["id"], name, question, answer.result())
+            withdrawal.result()
+            return None
+        finally:
+            for task in (answer, withdrawal):
+                task.cancel()
+            await asyncio.gather(answer, withdrawal, return_exceptions=True)
+
+    async def _wait_for_withdrawal(self, request_id: Any) -> None:
+        while True:
+            # A cancelled read leaves what it received in the stream's buffer.
+            message = _decode_message(await self._read_frame(math.inf))
+            if not _is_server_message(message) or "id" in message:
+                raise MCPStdioProtocolError("The local MCP server answered while its question was open.")
+            if _withdraws(message, request_id):
+                return
 
     def _ensure_process_running(self) -> None:
         process = self._process
@@ -944,7 +1073,9 @@ class AsyncMacControlMCPSession:
         if remaining <= 0:
             raise MCPStdioTimeoutError("The local MCP operation timed out.")
         try:
-            frame = await asyncio.wait_for(process.stdout.readline(), timeout=remaining)
+            frame = await asyncio.wait_for(
+                process.stdout.readline(), timeout=None if math.isinf(remaining) else remaining
+            )
         except asyncio.TimeoutError:
             raise MCPStdioTimeoutError("The local MCP operation timed out.") from None
         except (asyncio.LimitOverrunError, ValueError):
@@ -983,6 +1114,7 @@ class AsyncMacControlMCPSession:
 
 __all__ = [
     "AsyncMacControlMCPSession",
+    "AsyncQuestionHandler",
     "DEFAULT_CLOSE_TIMEOUT",
     "DEFAULT_OPERATION_TIMEOUT",
     "DEFAULT_PROTOCOL_VERSION",
@@ -990,6 +1122,7 @@ __all__ = [
     "MAX_CONFIGURABLE_FRAME_BYTES",
     "MAX_FRAME_BYTES",
     "MCPTool",
+    "MCPQuestion",
     "MCPStdioBusyError",
     "MCPStdioClosedError",
     "MCPStdioProtocolError",
@@ -999,5 +1132,6 @@ __all__ = [
     "MCPStdioTransportError",
     "MCPToolsPage",
     "MacControlMCPSession",
+    "QuestionHandler",
     "SUPPORTED_PROTOCOL_VERSIONS",
 ]

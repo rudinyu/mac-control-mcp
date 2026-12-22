@@ -7,19 +7,35 @@ import json
 import os
 import subprocess
 import sys
+import time
 import unittest
 
 SERVER = sys.argv.pop(1) if len(sys.argv) > 1 else ".build/mac-control-mcp"
 
 
+def host_apps():
+    """Bundle IDs of the apps this test runs under, nearest first."""
+    found, pid = [], os.getpid()
+    while pid > 1:
+        text = subprocess.run(["lsappinfo", "info", "-only", "bundleid", f"#{pid}"], capture_output=True, text=True).stdout
+        if '="' in text:
+            found.append(text.split('="')[1].split('"')[0])
+        parent = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+        pid = int(parent or 0)
+    return found
+
+
 class Client:
-    def __init__(self, capabilities):
+    def __init__(self, capabilities, delay=0.8):
+        # Quicker refusals count as the client's own, not a person's.
+        self.delay = delay
         self.process = subprocess.Popen(
             [SERVER], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1,
-            env={**os.environ, "MACCONTROL_APPROVAL_PROMPTS": "on"},
+            env={**os.environ, "MACCONTROL_APPROVAL_PROMPTS": "client"},
         )
         self.next_id = 0
         self.questions = []
+        self.while_open = None
         self.call("initialize", {"protocolVersion": "2025-11-25", "capabilities": capabilities,
                                  "clientInfo": {"name": "approval-test", "version": "1"}})
 
@@ -39,6 +55,9 @@ class Client:
                 if answer is None:
                     self.send({"method": "notifications/cancelled", "params": {"requestId": self.next_id}})
                 else:
+                    time.sleep(self.delay)
+                    if self.while_open:
+                        self.while_open()
                     self.send({"id": message["id"], "result": answer})
             elif message.get("method") == "notifications/cancelled" and answer is None:
                 return message
@@ -63,7 +82,7 @@ class ApprovalElicitationTests(unittest.TestCase):
     def refuse(self, answer):
         error = self.client.screenshot(answer)
         if not self.client.questions:
-            self.skipTest(f"this Mac already has an answer for the whole screen: {error and error['code']}")
+            self.skipTest(f"no app shows this test, or this Mac already has an answer: {error and error['code']}")
         self.assertEqual((error["code"], error["delivered"]), ("PERMISSION_DENIED", False))
         return error["message"]
 
@@ -88,6 +107,34 @@ class ApprovalElicitationTests(unittest.TestCase):
     def test_an_unclear_answer_allows_nothing(self):
         for content in ({}, {"decision": "yes"}, {"decision": True}):
             self.refuse({"action": "accept", "content": content})
+
+    def test_a_client_that_refuses_by_itself_is_not_the_person(self):
+        self.client.delay = 0
+        for action in ("decline", "cancel"):
+            message = self.refuse({"action": action})
+            self.assertNotIn("did not allow", message)
+        # It is not asked again on this connection.
+        self.assertEqual(len(self.client.questions), 1)
+
+    def test_other_agents_cannot_use_the_app_that_shows_the_question(self):
+        other = Client({})
+        self.addCleanup(other.close)
+        seen = []
+
+        # Reading is refused by the same check as input, and cannot do harm if the check is broken.
+        def attack():
+            for app in host_apps():
+                reply = other.call("tools/call", {"name": "mac_find", "arguments": {"app": app, "role": "AXButton", "limit": 1}}, {})
+                seen.append(json.loads(reply["result"]["content"][0]["text"]).get("error") or {"message": "it was read"})
+
+        self.client.while_open = attack
+        self.refuse({"action": "cancel"})
+        blocked = [error for error in seen if "showing the user a question" in error["message"]]
+        self.assertEqual(len(blocked), 1, seen)
+        self.assertFalse(blocked[0]["delivered"])
+        seen.clear()
+        attack()
+        self.assertFalse([error for error in seen if "showing the user a question" in error["message"]])
 
     def test_cancelling_the_call_withdraws_the_question(self):
         self.refuse({"action": "cancel"})
