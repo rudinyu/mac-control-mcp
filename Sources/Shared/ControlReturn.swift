@@ -2,32 +2,55 @@ import AppKit
 import Foundation
 import Security
 
-/// The person ended a pause by answering a question in their agent's client. The Helper only passes the answer on:
-/// MacControl.app checks everything again and is the one that returns control.
+/// One step of ending a pause from a conversation. The Helper only passes the person's choices on: MacControl.app
+/// makes the numbers, checks everything, and is the one that returns control.
 struct ControlReturnRequest: Codable, Equatable {
+    enum Step: Codable, Equatable {
+        case begin
+        /// The number the person chose, or nil when none matched.
+        case choose(String?)
+        case stop
+    }
+
+    /// The same for every step of one attempt.
     let id: UUID
+    let turn: Int
     let process: ActivityProcess
-    /// The pause the question was about. An answer never ends a later one.
+    /// The pause the question is about. An answer never ends a later one.
     let epoch: UUID
-    let answeredAt: Date
+    let sentAt: Date
+    let step: Step
 
     static let expiresAfter: TimeInterval = 15
 
     func isCurrent(at now: Date) -> Bool {
-        now.timeIntervalSince(answeredAt) < Self.expiresAfter && answeredAt.timeIntervalSince(now) < 5
+        now.timeIntervalSince(sentAt) < Self.expiresAfter && sentAt.timeIntervalSince(now) < 5
     }
 }
 
+/// Numbers to choose from. Which one is right stays in MacControl.app.
+struct ControlReturnChallenge: Codable, Equatable {
+    let round: Int
+    let options: [String]
+}
+
 struct ControlReturnReply: Codable, Equatable {
+    enum Result: Codable, Equatable {
+        case returned
+        case challenge(ControlReturnChallenge)
+        case problem(ControlReturnProblem)
+    }
+
     let id: UUID
+    let turn: Int
     let process: ActivityProcess
-    /// nil when control was returned.
-    let problem: ControlReturnProblem?
+    let result: Result
 }
 
 /// Why control does not return from a conversation. The person can still return it at the Mac.
 enum ControlReturnProblem: String, Codable {
     case turnedOff, pauseChanged, unconfirmed, macInUse, curtain, screenLocked, untrustedClient, olderHelper, failed
+    case notSetUp, wrongNumber, expired, tooManyAttempts, busy
 }
 
 /// What both the Helper, before it asks, and MacControl.app, before it returns control, have to find.
@@ -208,7 +231,7 @@ enum ControlReturnStore {
 
     static func reply(to request: ControlReturnRequest, at baseDirectory: URL? = nil) -> ControlReturnReply? {
         AppApprovalStore.entries(replies, baseDirectory) { (reply: ControlReturnReply) in
-            reply.id == request.id && reply.process == request.process ? reply.process : nil
+            reply.id == request.id && reply.turn == request.turn && reply.process == request.process ? reply.process : nil
         }.first
     }
 }

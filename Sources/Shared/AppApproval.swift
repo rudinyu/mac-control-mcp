@@ -51,7 +51,7 @@ struct AppApprovals: Codable, Equatable {
     /// Whether the person turned on answers that outlast an agent connection. Without it no such answer counts.
     var allowsAlways: Bool { offersAlways ?? false }
 
-    /// Whether the person may end a pause from their agent's conversation.
+    /// Whether the person may end a pause from their agent's conversation. MacControl.app also needs its own secret.
     var allowsControlReturn: Bool { offersControlReturn ?? false }
     mutating func setAllowsControlReturn(_ value: Bool) { offersControlReturn = value }
 
@@ -203,16 +203,20 @@ extension ClientForm where Answer == AppApprovals.Answer {
     }
 }
 
-enum ControlReturnAnswer { case returnControl, stayPaused }
+enum ControlReturnAnswer: Equatable { case number(String), noneMatch, stayPaused }
 
 extension ClientForm where Answer == ControlReturnAnswer {
     /// Fixed text: nothing from the agent appears in it.
-    static var controlReturn: Self {
-        Self(message: [String(localized: "Return control to MacControl?"),
-                       String(localized: "For 30 minutes, every connected agent will be able to use the apps you allowed on this Mac again. Do this only if nobody is using the Mac.")]
-                .joined(separator: "\n\n"),
-             choices: [(String(localized: "Stay Paused"), .stayPaused), (String(localized: "Return Control"), .returnControl)],
-             refusal: .stayPaused)
+    static func controlReturn(_ challenge: ControlReturnChallenge) -> Self {
+        let instruction = challenge.round == 1
+            ? String(localized: "To return control, choose the number your authenticator app shows for MacControl now. A wrong number turns this off until you set it up again at the Mac, so choose “None of These” if it is not in the list.")
+            : String(localized: "One more time: choose the new number your authenticator app shows for MacControl now.")
+        return Self(message: [String(localized: "Return control to MacControl?"), instruction,
+                              String(localized: "For 30 minutes, every connected agent will be able to use the apps you allowed on this Mac again. Do this only if nobody is using the Mac.")]
+                        .joined(separator: "\n\n"),
+                    choices: challenge.options.map { ("\($0.prefix(3)) \($0.dropFirst(3))", .number($0)) }
+                        + [(String(localized: "None of These"), .noneMatch), (String(localized: "Stay Paused"), .stayPaused)],
+                    refusal: .stayPaused)
     }
 }
 
