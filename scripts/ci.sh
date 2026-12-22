@@ -73,6 +73,14 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/tests/UserHandoffStateTests.swift" \
   -o "$project_dir/.build/user-handoff-state-tests"
 swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/Sources/Shared/CurtainState.swift" "$project_dir/Sources/Shared/AgentDisplayPlacement.swift" \
+  "$project_dir/Sources/Shared/Cancellation.swift" "$project_dir/Sources/Shared/JSON.swift" \
+  "$project_dir/Sources/MacControl/Failure.swift" "$project_dir/Sources/MacControl/SharedLock.swift" \
+  "$project_dir/Sources/Shared/UserActivity.swift" "$project_dir/Sources/Shared/AgentActivityLog.swift" \
+  "$project_dir/Sources/MacControl/UserActivityRouting.swift" \
+  "$project_dir/tests/UserActivityTests.swift" \
+  -o "$project_dir/.build/user-activity-tests"
+swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/Shared/LocalHIDActivityDetector.swift" \
   "$project_dir/tests/LocalHIDActivityDetectorTests.swift" \
   -o "$project_dir/.build/local-hid-activity-detector-tests"
@@ -312,6 +320,7 @@ swiftc -module-cache-path "$installer_helper_build_dir/module-cache" -parse-as-l
 "$project_dir/.build/app-access-policy-enforcement-tests"
 "$project_dir/.build/app-access-policy-queued-revocation-tests"
 "$project_dir/.build/user-handoff-state-tests"
+"$project_dir/.build/user-activity-tests"
 "$project_dir/.build/local-hid-activity-detector-tests"
 "$project_dir/.build/frontmost-application-change-detector-tests"
 "$project_dir/.build/agent-display-placement-tests"

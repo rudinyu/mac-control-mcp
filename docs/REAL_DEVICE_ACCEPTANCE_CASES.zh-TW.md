@@ -175,6 +175,13 @@
 
 ### HANDOFF-01：使用者接手、交還、停止佇列與本機 HID 自動暫停
 
+- **0.128.21／build 253 改變行為，以下步驟取代本案例中「任何鍵鼠活動或前景改變都會暫停」的舊判準（實機：NOT RUN）：**
+  1. 重啟所有客戶端，確認選單沒有要求交還。代理在 fixture A 背景操作時，在 fixture B 打字、點按、捲動並切換視窗；A 的操作必須全部繼續。
+  2. 在 A 打字、點按，以及從 B 前方捲動 A，各做一次；A 的下一個操作必須回 `BUSY`，同時代理在 B 的操作不受影響。
+  3. 停用 A 並等過期限，不重新觀察就操作，必須回 `STALE_SCREENSHOT`；重新觀察後必須成功，中間不得需要交還或重啟。
+  4. 只移動指標：背景操作繼續，前景操作回 `BUSY`。
+  5. 從選單停止輸入：所有代理必須拒絕，直到交還；沒有舊 Helper 時不得出現重啟提示。
+  6. 開「代理使用過的 App…」，核對兩個 fixture 的次數、背景／前景與讓出紀錄；把紀錄檔設為無法寫入後，任何操作都必須拒絕。
 - **2026-12-22 部分實機結果（已安裝的 0.128.18／build 250）：**使用者接手期間，`mac_key`、`mac_type_text`、`mac_scroll`、`mac_ax_action`、`mac_ui_tree`、`mac_window`、`mac_computer_use` 對不存在的 App 名稱各呼叫一次，全部以 `SETUP_PROBLEM`、`delivered=false` 拒絕，但各等了約 10 秒。0.128.19 改為偵測到暫停就立刻拒絕。自動暫停、交還、舊截圖／ref 失效及排隊呼叫仍為 NOT RUN。
 - **狀態：IMPLEMENTED LOCALLY（0.114.0/build 200；選單列 handoff、跨程序輸入鎖 acknowledgement、epoch invalidation、HID 鍵鼠活動、前景 App 身分輪詢及 `NSWorkspace.didActivateApplicationNotification`）；合成 detector／activation observer tests：PASS；本次真實鍵鼠／GUI 結果：NOT RUN。**啟動時建立 HID 與前景 App 身分基準；HID 路徑只讀事件年齡，前景 App 啟用通知即時比對 bundle ID、PID 與可用的程序啟動時間，並保留每 0.25 秒輪詢作為備援；不讀按鍵或視窗內容。任一路徑發現新活動、前景程序改變或身分無法確認時，沿用既有 pause acknowledgement。暫停後不自動恢復；使用者明確交還控制權時建立新基準。GUI／裝置上的前景切換與鍵鼠驗收仍為 NOT RUN；切換後重觀察及依目標 App 調整仍未實作。
 - **環境與前置條件：**使用已解鎖、閒置的登入桌面；只啟動本專案的 `BackgroundInputFixture.app`、MacControl.app 與本機 Helper。所需權限必須已存在；不要求或變更 TCC。任何桌面狀態不明、fixture 不唯一或輸入鎖未確認時停止並記 `SKIP`。

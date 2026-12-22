@@ -5,6 +5,8 @@
 app_sandbox_sources="Sources/MacExec/ProcessRunner.swift
 Sources/MacControl/ScreenshotMarkup.swift
 Sources/Shared/CurtainState.swift
+Sources/Shared/UserActivity.swift
+Sources/Shared/AgentActivityLog.swift
 Sources/Shared/OperationPrompt.swift
 Sources/Shared/LocalHIDActivityDetector.swift
 Sources/Shared/FrontmostApplicationChangeDetector.swift
@@ -26,6 +28,8 @@ App/Sources/UserHandoffCoordinator.swift
 Sources/Shared/LocalHIDActivityDetector.swift
 Sources/Shared/FrontmostApplicationChangeDetector.swift
 Sources/Shared/CurtainState.swift
+Sources/Shared/UserActivity.swift
+Sources/Shared/AgentActivityLog.swift
 Sources/Shared/AgentDisplayPlacement.swift
 Sources/Shared/Cancellation.swift
 Sources/Shared/JSON.swift

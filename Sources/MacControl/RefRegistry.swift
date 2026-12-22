@@ -98,6 +98,9 @@ final class RefRegistry {
     private let appName: (pid_t) -> String?
     private let appBundleIdentifier: (pid_t) -> String?
     private let refLimit: Int
+    /// When the elements read now were looked at, and when each ref's element was last read.
+    var lookTime: TimeInterval = 0
+    private var observedAt: [String: TimeInterval] = [:]
     private var generationStampProvider: ((pid_t, timeval, String?) -> TargetProcessObservationStamp?)?
 
     // The process checks can be replaced, so tests can relaunch and quit apps, and the limit lowered.
@@ -170,6 +173,7 @@ final class RefRegistry {
         if let existing = byHash[hash]?.first(where: { name in
             name.hasPrefix(prefix) && refs[name].map { CFEqual($0.element, element) } == true
         }) {
+            observedAt[existing] = lookTime
             return existing
         }
         counts[owner.snapshot, default: 0] += 1
@@ -178,7 +182,18 @@ final class RefRegistry {
                            bundleIdentifier: owner.bundleIdentifier, role: role,
                            generationStamp: owner.generationStamp)
         byHash[hash, default: []].append(name)
+        observedAt[name] = lookTime
         return name
+    }
+
+    func lookTime(of name: String) -> TimeInterval? { refs[name] == nil ? nil : observedAt[name] }
+
+    /// Drops refs whose element was last read before the person used its app.
+    func forgetOutdated(_ isOutdated: (AXRef, TimeInterval) -> Bool) {
+        observedAt = observedAt.filter { refs[$0.key] != nil }
+        for (name, time) in observedAt {
+            if let ref = refs[name], isOutdated(ref, time) { forget(name) }
+        }
     }
 
     func lookup(_ name: String) -> RefLookup {
@@ -208,6 +223,7 @@ final class RefRegistry {
 
     // Drops one ref whose element went away; the others in its snapshot keep working.
     func forget(_ name: String) {
+        observedAt[name] = nil
         guard let ref = refs.removeValue(forKey: name) else { return }
         let hash = CFHash(ref.element)
         byHash[hash]?.removeAll { $0 == name }

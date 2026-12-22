@@ -82,6 +82,7 @@ final class CurtainCoordinator: ObservableObject {
         ownerStartedAt = NSRunningApplication(processIdentifier: getpid())?.launchDate?.timeIntervalSince1970 ?? 0
         phase = CurtainOwnerStateStore.reading().recorded
         installRecoveryHotKey()
+        UserHandoffCoordinator.shared.curtainMayCoverDisplays = { [weak self] in self?.phase != .off }
         UserHandoffCoordinator.shared.curtainIsOff = { [weak self] in
             // Without a registered shortcut, those keys are ordinary local input.
             guard let self, self.hotKey != nil else { return false }
