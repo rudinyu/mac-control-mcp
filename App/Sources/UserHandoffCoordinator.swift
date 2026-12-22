@@ -3,7 +3,9 @@ import AppKit
 import Foundation
 import ApplicationServices
 
-/// Owns the menu-bar handoff. A pause is acknowledged only after the app obtains the same
+/// Owns the menu-bar handoff, and records which app the person at the Mac is using so that each Helper can leave
+/// that app alone while other agents keep working. Only the person, a curtain that is not off, an older Helper, or
+/// monitoring that fails pauses every agent. A pause is acknowledged only after the app obtains the same
 /// cross-process input lock as every helper, proving earlier input has drained.
 @MainActor
 final class UserHandoffCoordinator: ObservableObject {
@@ -21,6 +23,10 @@ final class UserHandoffCoordinator: ObservableObject {
     private var curtainShortcutPolicy = CurtainShortcutActivityPolicy()
     /// Set by the Screen Curtain. Until then its shortcut gets no exemption from the automatic pause.
     var curtainIsOff: () -> Bool = { false }
+    /// Set by the Screen Curtain. Until then the displays count as covered, where any local use pauses every agent.
+    var curtainMayCoverDisplays: () -> Bool = { true }
+    private var activityRecord: UserActivityRecord?
+    private var olderHelperCheck: (at: TimeInterval, found: Bool)?
     private var frontmostApplicationChangeDetector = FrontmostApplicationChangeDetector()
     private lazy var frontmostApplicationActivationMonitor = FrontmostApplicationActivationMonitor(
         notificationCenter: NSWorkspace.shared.notificationCenter,
@@ -68,6 +74,8 @@ final class UserHandoffCoordinator: ObservableObject {
                 change(to: true, issueAfterSuccess: frontmostApplicationMonitoringUnavailableMessage)
             } else if state.isPaused {
                 change(to: true)
+            } else if !startActivityRecord() {
+                change(to: true, issueAfterSuccess: localHIDMonitoringUnavailableMessage)
             } else {
                 startLocalHIDActivityTimer()
             }
@@ -100,8 +108,21 @@ final class UserHandoffCoordinator: ObservableObject {
             problem = frontmostApplicationMonitoringUnavailableMessage
             return
         }
+        // Agents must look again at whatever was used during the pause.
+        guard startActivityRecord() else {
+            problem = localHIDMonitoringUnavailableMessage
+            return
+        }
         startLocalHIDActivityTimer()
         change(to: false)
+    }
+
+    /// Whether a running Helper cannot check for itself which app the person is using, so its client must restart
+    /// before control returns. Reads the process list, so call it for a decision, not while drawing.
+    func hasOlderHelper() -> Bool {
+        let found = RunningHelpers.current().hasOlderHelper
+        olderHelperCheck = (ProcessInfo.processInfo.systemUptime, found)
+        return found
     }
 
     private func change(to requestedPause: Bool, issueAfterSuccess: String? = nil) {
@@ -264,18 +285,15 @@ final class UserHandoffCoordinator: ObservableObject {
 
     private func watchForLocalInputAndFrontmostApplication() {
         guard !isPaused, !isChanging else { return }
-        let result = localHIDActivityDetector.observe(
-            sample: currentLocalHIDActivitySample(),
-            at: ProcessInfo.processInfo.systemUptime
-        )
-        switch result {
+        let sample = currentLocalHIDActivitySample()
+        let uptime = ProcessInfo.processInfo.systemUptime
+        switch localHIDActivityDetector.observe(sample: sample, at: uptime) {
         case .noActivity:
             curtainShortcutPolicy.noActivity(modifiers: Self.heldModifiers())
         case .keyboardActivity:
             switch curtainShortcutDecision() {
             case .pause:
-                change(to: true)
-                return
+                guard handleLocalInput(sample, at: uptime) else { return }
             case .wait:
                 break
             case .accept:
@@ -285,32 +303,113 @@ final class UserHandoffCoordinator: ObservableObject {
                 }
             }
         case .mouseActivity:
-            change(to: true)
-            return
+            guard handleLocalInput(sample, at: uptime) else { return }
         case .unavailable:
             change(to: true, issueAfterSuccess: localHIDMonitoringUnavailableMessage)
             return
         }
 
-        switch frontmostApplicationChangeDetector.observe(identity: currentFrontmostApplicationIdentity()) {
-        case .unchanged:
-            return
-        case .changed:
-            change(to: true, issueAfterSuccess: frontmostApplicationChangedMessage)
-        case .unavailable:
-            change(to: true, issueAfterSuccess: frontmostApplicationMonitoringUnavailableMessage)
+        let change = frontmostApplicationChangeDetector.observe(identity: currentFrontmostApplicationIdentity())
+        if change != .unchanged { handleFrontmostApplicationActivation(change) }
+    }
+
+    /// Someone used the keyboard or mouse. Returns false when that paused every agent.
+    private func handleLocalInput(_ sample: LocalHIDActivitySample, at uptime: TimeInterval) -> Bool {
+        guard !localUsePausesEveryAgent(at: uptime) else {
+            change(to: true)
+            return false
+        }
+        let clickAge = Self.minimumHIDEventAge(for: Self.mouseUseEventTypes)
+        let periods = RunningHelpers.current().presences.flatMap(\.periods)
+        func eventTime(_ age: TimeInterval) -> TimeInterval? {
+            guard localHIDActivityDetector.isNewerThanBaseline(age: age, at: uptime) else { return nil }
+            return age.isFinite ? uptime - age : uptime
+        }
+        let input = LocalInputTimes(keyboard: eventTime(sample.keyboardAge), click: eventTime(clickAge),
+                                    pointer: eventTime(sample.mouseAge)).byPerson(periods)
+        guard restartLocalHIDActivityBaseline() else {
+            change(to: true, issueAfterSuccess: localHIDMonitoringUnavailableMessage)
+            return false
+        }
+        guard !input.isEmpty else { return true }
+        return record { [previous = activityRecord?.frontmost] in
+            // Keys such as Command-Tab can move to another app before this check, so both apps count.
+            $0.noteInput(input, keyboardApps: [previous, Self.frontmostProcess()], clickApps: Self.processesUnderPointer())
+        }
+    }
+
+    /// A covered display or an older Helper leaves no way to give up only one app.
+    private func localUsePausesEveryAgent(at uptime: TimeInterval) -> Bool {
+        if curtainMayCoverDisplays() { return true }
+        if let check = olderHelperCheck, uptime >= check.at, uptime - check.at < Self.olderHelperCheckSeconds { return check.found }
+        return hasOlderHelper()
+    }
+
+    /// The apps whose windows are under the pointer, down to the first ordinary window, so a see-through panel in
+    /// front does not hide the app that took the click. Reads only owners, layers, and frames.
+    private static func processesUnderPointer() -> [ActivityProcess?] {
+        guard let point = CGEvent(source: nil)?.location,
+              let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                       kCGNullWindowID) as? [[String: Any]] else { return [nil] }
+        var owners: [ActivityProcess?] = []
+        for window in windows {
+            guard let bounds = window[kCGWindowBounds as String] as? NSDictionary,
+                  let frame = CGRect(dictionaryRepresentation: bounds), frame.contains(point),
+                  let pid = window[kCGWindowOwnerPID as String] as? NSNumber else { continue }
+            owners.append(ActivityProcess(pid: pid.int32Value))
+            if (window[kCGWindowLayer as String] as? NSNumber)?.intValue == 0 { return owners }
+        }
+        // The desktop or the menu bar: the app in front may take the click.
+        return owners + [frontmostProcess()]
+    }
+
+    private static func frontmostProcess() -> ActivityProcess? {
+        NSWorkspace.shared.frontmostApplication.flatMap { ActivityProcess(pid: $0.processIdentifier) }
+    }
+
+    private func startActivityRecord() -> Bool {
+        guard let writer = ActivityProcess.current else { return false }
+        let front = Self.frontmostProcess()
+        let record = UserActivityRecord(writer: writer, startedAt: ProcessInfo.processInfo.systemUptime, frontmost: front)
+        guard (try? UserActivityStore.write(record)) != nil else { return false }
+        activityRecord = record
+        return true
+    }
+
+    /// Changes and saves the record. Agents could act on an app in use if it is not saved, so a failure pauses them all.
+    private func record(_ update: (inout UserActivityRecord) -> Void) -> Bool {
+        guard var record = activityRecord else {
+            change(to: true, issueAfterSuccess: localHIDMonitoringUnavailableMessage)
+            return false
+        }
+        update(&record)
+        do {
+            try UserActivityStore.write(record)
+            activityRecord = record
+            return true
+        } catch {
+            change(to: true, issueAfterSuccess: localHIDMonitoringUnavailableMessage)
+            return false
         }
     }
 
     private func handleFrontmostApplicationActivation(_ activationChange: FrontmostApplicationChange) {
         guard !isPaused, !isChanging, activationChange.requiresPause else { return }
-        switch activationChange {
-        case .unchanged:
+        let uptime = ProcessInfo.processInfo.systemUptime
+        guard !localUsePausesEveryAgent(at: uptime) else {
+            change(to: true, issueAfterSuccess: activationChange == .changed
+                ? frontmostApplicationChangedMessage : frontmostApplicationMonitoringUnavailableMessage)
             return
-        case .changed:
-            self.change(to: true, issueAfterSuccess: frontmostApplicationChangedMessage)
-        case .unavailable:
-            self.change(to: true, issueAfterSuccess: frontmostApplicationMonitoringUnavailableMessage)
+        }
+        // The notification and the poll both report a change; a fresh baseline keeps it from counting twice.
+        _ = establishFrontmostApplicationBaseline()
+        let front = Self.frontmostProcess()
+        guard front != activityRecord?.frontmost || front == nil else { return }
+        let periods = RunningHelpers.current().presences.flatMap(\.periods)
+        let agentDidIt = periods.contains { $0.explainsActivation(of: front, at: uptime) }
+        _ = record {
+            $0.frontmost = front
+            if !agentDidIt { $0.noteUse(of: front.map { [$0] }, at: uptime) }
         }
     }
 
@@ -355,6 +454,14 @@ final class UserHandoffCoordinator: ObservableObject {
         else { return .nan }
         return ages.min() ?? .nan
     }
+
+    private static let olderHelperCheckSeconds: TimeInterval = 5
+
+    /// Mouse events that use an app, unlike moving the pointer over it.
+    private static let mouseUseEventTypes: [CGEventType] = [
+        .leftMouseDown, .rightMouseDown, .otherMouseDown,
+        .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .scrollWheel,
+    ]
 
     private static let mouseHIDEventTypes: [CGEventType] = [
         .leftMouseDown, .rightMouseDown, .otherMouseDown, .mouseMoved,

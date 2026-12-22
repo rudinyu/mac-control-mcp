@@ -118,7 +118,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = String(localized: "Quit MacControl while input is paused?")
-        alert.informativeText = String(localized: "MacControl will quit and leave agent input paused. To return control, reopen MacControl, restart all connected agents and MCP clients, then select Return Control from the menu.")
+        alert.informativeText = String(localized: "MacControl will quit and leave agent input paused. To return control, reopen MacControl, then select Return Control from the menu.")
         alert.addButton(withTitle: String(localized: "Keep MacControl Running"))
         alert.addButton(withTitle: String(localized: "Quit MacControl"))
         return alert.runModal() == .alertSecondButtonReturn
@@ -164,6 +164,7 @@ private struct MenuContent: View {
     var body: some View {
         Text(model.summary.text)
         Divider()
+        Button("Apps Used by Agents…") { openWindow(id: "agent-activity"); NSApp.activate(ignoringOtherApps: true) }
         Button("Open Operation Timeline…") { openWindow(id: "operation-timeline") }
         Button("Open MacControl…") { open() }
             .keyboardShortcut("o")
@@ -196,12 +197,20 @@ private struct MenuContent: View {
                 if !handoff.isAcknowledged {
                     Button("Confirm Pause") { handoff.retryPauseConfirmation() }
                 }
-                Button("Return Control to MacControl…") { showingReturnControlConfirmation = true }
+                Button("Return Control to MacControl") {
+                    // Current Helpers drop what they saw before the pause; only an older one needs a restart.
+                    if handoff.hasOlderHelper() { showingReturnControlConfirmation = true } else { handoff.returnControl() }
+                }
             } else {
                 Button("Stop Queued MacControl Input") { handoff.toggle() }
             }
+            if !handoff.isPaused {
+                Text("Agents leave the app you are using alone and keep working in other apps.")
+                    .font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             Text(handoff.isPaused
-                 ? String(localized: "Queued and future mutations remain blocked. Earlier screenshots and Accessibility references are invalid. To return control, confirm that you restarted all connected agents and MCP clients, then get a fresh screenshot or Accessibility observation for the next action. Browser actions need a fresh DOM snapshot from the same browser and tab.")
+                 ? String(localized: "Queued and future mutations remain blocked. Earlier screenshots and Accessibility references are invalid. After you return control, agents need a fresh screenshot or Accessibility observation for the next action. Browser actions need a fresh DOM snapshot from the same browser and tab.")
                  : String(localized: "Stop does not cancel an action already in progress. The pause waits for the current shared-lock owner to finish and can time out after 15 seconds; if it does, input remains blocked and the menu does not confirm the handoff. After acknowledgement, queued and future mutations are blocked, and earlier screenshots and Accessibility references are invalidated."))
                 .font(.caption)
                 .fixedSize(horizontal: false, vertical: true)
@@ -216,7 +225,7 @@ private struct MenuContent: View {
             Button("Cancel", role: .cancel) {}
             Button("I Restarted All Agent and MCP Clients; Return Control") { handoff.returnControl() }
         } message: {
-            Text("Stop and restart every agent and MCP client connected to MacControl before returning control. MacControl cannot detect older Helper processes or clear their screenshot and Accessibility references. If an older Helper remains running, it may use a stale reference after the input lock is released.")
+            Text("Stop and restart every agent and MCP client connected to MacControl before returning control. At least one of them still runs a Helper from before MacControl 0.128.21, which can use an old screenshot or Accessibility reference and cannot tell which app you are using.")
         }
         OperationPromptOverviewMenuSection()
         Section {
@@ -305,6 +314,8 @@ struct MacControlApp: App {
         }
         .windowResizability(.contentMinSize)
 
+        Window("Apps Used by Agents", id: "agent-activity") { AgentActivityView() }
+            .defaultSize(width: 820, height: 420)
         Window("Operation Timeline", id: "operation-timeline") {
             OperationTimelineViewerView()
         }

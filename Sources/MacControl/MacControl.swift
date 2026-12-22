@@ -912,6 +912,7 @@ private final class MacControlServer: MCPServer {
     private var lastCapture: CaptureSize?
     private var computerUseSessions = ComputerUseSessionRegistry<ComputerUseSession>()
     private var userHandoffObservationHistory = UserHandoffObservationHistory()
+    private var agentObservationTimes = AgentObservationTimes()
     private lazy var lastCurtainPhase = curtainCheck().phase
     private var recordings: [String: Recording] = [:]
     private var parkedAgentDisplayRecordIDs: Set<UUID> = []
@@ -2111,6 +2112,7 @@ private final class MacControlServer: MCPServer {
     func retireOperationPromptForExit() {
         OperationPromptPresenter.shared.stopRegistrationReaper()
         OperationPromptPresenter.shared.retireRegistrationForExit()
+        if let presence = HelperPresence.current { UserActivityStore.removePresence(of: presence.process) }
     }
 
     private func operationPromptTargetApp(_ arguments: [String: Any]) -> String? {
@@ -2437,7 +2439,23 @@ private final class MacControlServer: MCPServer {
                                             bundleIdentifier: bundleID)
             }
         }
-        let result = try { () throws -> [String: Any] in
+        let activityRoute = UserActivityRoute.resolve(tool: name, arguments: args,
+                                                      mutatingMenuOperation: mutatingMenuOperation)
+        let activityScope = userActivityScope(activityRoute)
+        var activity = activityEntry(name, args: args, route: activityRoute, scope: activityScope,
+                                     operates: isUserHandoffMutation(name, args: args, mutatingMenuOperation: mutatingMenuOperation)
+                                        || ["mac_curtain_enable", "mac_prepare_web_accessibility"].contains(name))
+        if requiresMutationLock {
+            try giveWayToUser(route: activityRoute, scope: activityScope, activity: activity)
+        }
+        if activity != nil { try recordActivity(activity, .started) }
+        // Use during the call is newer than what the call saw, so its look counts from here.
+        let lookStartedAt = ProcessInfo.processInfo.systemUptime
+        beginAgentInput(activityRoute, scope: activityScope, at: lookStartedAt)
+        defer { endAgentInput(activityRoute) }
+        let result: [String: Any]
+        do {
+        result = try { () throws -> [String: Any] in
         switch name {
         case "mac_list_apps": return toolResult(listApps())
         case "mac_launch_app": return toolResult(try launchApp(args))
@@ -2490,6 +2508,16 @@ private final class MacControlServer: MCPServer {
         default: throw ToolFailure("Unknown tool: \(name)")
         }
         }()
+        } catch {
+            activity?.error = ((error as? ToolFailure)?.kind ?? .internalError).rawValue
+            try? recordActivity(activity, .failed)
+            throw error
+        }
+        // The use itself is on record already, so a failure to add its result does not fail a finished action.
+        try? recordActivity(activity, .done)
+        if handoffObservationScope != nil || name == "mac_computer_use" {
+            noteAgentLook(args, targetIdentity: targetIdentity, scope: activityScope, at: lookStartedAt)
+        }
         if let handoffObservationScope {
             if handoffObservationScope == .browserSnapshot {
                 let browser = args["browser"] as? String ?? ""
@@ -2503,6 +2531,169 @@ private final class MacControlServer: MCPServer {
             }
         }
         return result
+    }
+
+    // MARK: - Sharing the Mac with the person using it
+
+    private func userActivityScope(_ route: UserActivityRoute) -> UserActivityScope {
+        func scope(_ pid: Int32?) -> UserActivityScope { pid.flatMap { ActivityProcess(pid: $0) }.map { .app($0) } ?? .desktop }
+        switch route.target {
+        case .none: return .none
+        case .desktop: return .desktop
+        case .process(let pid): return scope(pid)
+        case .ref(let name):
+            // A reference that no longer names an element is refused by the tool itself.
+            guard case .found(let ref) = refs.lookup(name), refs.confirmCurrentRun(ref) else { return .none }
+            return scope(ref.pid)
+        case .app(let query, let pid):
+            if let identity = resolveScheduledTargetIdentity(.appQuery(query, pid: pid)) { return scope(identity.pid) }
+            // Launching an app that is not running takes nothing from the person.
+            if route.canActivateApps, !guiApps().contains(where: { $0.bundleIdentifier == query }) { return .none }
+            return .desktop
+        case .browser(let kind):
+            guard let bundleID = AppAccessPolicyEnforcement.browserBundleIdentifier(for: kind) else { return .none }
+            let running = guiApps().filter { $0.bundleIdentifier == bundleID && !$0.isTerminated }
+            return running.isEmpty ? .none : scope(running.count == 1 ? running[0].processIdentifier : nil)
+        }
+    }
+
+    /// Refuses an action on the app the person is using, or on the desktop while they use the Mac. Nothing stays
+    /// paused: the same action works again once they have moved on and the agent has looked again.
+    private func giveWayToUser(route: UserActivityRoute, scope: UserActivityScope, activity: AgentActivityEntry?) throws {
+        var activity = activity
+        let record: UserActivityRecord?
+        do {
+            record = try UserActivityStore.read()
+        } catch {
+            guard scope != .none else { return }
+            throw ToolFailure("MacControl could not read which app the user is using, so nothing was sent. Reopen MacControl.app if this continues.", .setup)
+        }
+        // Without a running MacControl.app nobody records local use, as before this check existed.
+        guard let record else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let observedAt = agentObservationTimes.observedAt(scope)
+        dropOutdatedObservations(record)
+        let decision = UserActivityGate.decide(record, scope: scope, observedAt: observedAt,
+                                               requiresObservation: route.requiresObservation, now: now)
+        switch decision {
+        case .allow:
+            guard route.usesClipboard, let seconds = UserActivityGate.clipboardWait(record, now: now) else { return }
+            activity?.waitSeconds = seconds
+            try? recordActivity(activity, .gaveWay)
+            throw ToolFailure("The user is using the Mac, and this action borrows the shared clipboard. Nothing was sent. Try again in \(seconds) seconds, or set the text with mac_ax_action.", .busy)
+        case .wait(let seconds):
+            activity?.waitSeconds = seconds
+            try? recordActivity(activity, .gaveWay)
+            throw ToolFailure(scope == .desktop
+                ? "The user is using the Mac, and this action needs the real pointer, keyboard, or front app. Nothing was sent. Use background:true with a named app, or try again after \(seconds) seconds without local input."
+                : "The user is using this app, so it was left alone and nothing was sent. Work in another app, or observe this one again after \(seconds) seconds without local use.", .busy)
+        case .observeAgain:
+            try? recordActivity(activity, .mustObserveAgain)
+            throw ToolFailure("The user used \(scope == .desktop ? "the Mac" : "this app") after your last observation, so it may have changed. Nothing was sent. Take a fresh observation, then choose the action again.", .staleScreenshot)
+        }
+    }
+
+    private func dropOutdatedObservations(_ record: UserActivityRecord) {
+        switch agentObservationTimes.outdated(by: record) {
+        case .everything:
+            invalidateUserHandoffObservations()
+        case .processes(let processes):
+            for process in processes {
+                refs.invalidateProcess(process.pid, reason: .userHandoff)
+                computerUseSessions.removeAll { $0.frame.surface.pid == process.pid }
+                if let capture = lastCapture, case .window(let target, _) = capture.coordinates, target.pid == process.pid {
+                    lastCapture = nil
+                }
+            }
+        }
+    }
+
+    private func noteAgentLook(_ args: [String: Any], targetIdentity: TargetProcessIdentity?,
+                               scope: UserActivityScope, at time: TimeInterval) {
+        if let targetIdentity {
+            agentObservationTimes.noteLook(at: ActivityProcess(pid: targetIdentity.pid,
+                                                               startSeconds: targetIdentity.processStartSeconds,
+                                                               startMicroseconds: targetIdentity.processStartMicroseconds), time: time)
+        } else if case .app(let process) = scope {
+            agentObservationTimes.noteLook(at: process, time: time)
+        } else if let browser = args["browser"] as? String,
+                  case .app(let process) = userActivityScope(UserActivityRoute(target: .browser(browser))) {
+            agentObservationTimes.noteLook(at: process, time: time)
+        } else if let app = args["app"] as? String {
+            if let identity = resolveScheduledTargetIdentity(.appQuery(app, pid: nil)),
+               let process = ActivityProcess(pid: identity.pid) {
+                agentObservationTimes.noteLook(at: process, time: time)
+            } else {
+                agentObservationTimes.noteUnidentifiedLook(time: time)
+            }
+        } else if args["browser"] == nil, args["root"] == nil, args["owner_window_ref"] == nil {
+            agentObservationTimes.noteLookAtEveryApp(time: time)
+        } else {
+            agentObservationTimes.noteUnidentifiedLook(time: time)
+        }
+    }
+
+    /// Tells MacControl.app which input and app switches are the agent's own. Without it they would only count as
+    /// the person's, which makes agents wait, so a failure here is not an error.
+    private func beginAgentInput(_ route: UserActivityRoute, scope: UserActivityScope, at time: TimeInterval) {
+        guard route.target != .none, var presence = HelperPresence.current else { return }
+        let process: ActivityProcess?
+        if case .app(let target) = scope { process = target } else { process = nil }
+        presence.periods = Array((presence.periods + [AgentInputPeriod(
+            start: time, end: nil, process: route.canActivateApps ? nil : process,
+            usesRealInput: route.target == .desktop)]).suffix(HelperActivityPresence.maximumPeriods))
+        HelperPresence.publish(presence)
+    }
+
+    private func endAgentInput(_ route: UserActivityRoute) {
+        guard route.target != .none, var presence = HelperPresence.current, !presence.periods.isEmpty else { return }
+        presence.periods[presence.periods.count - 1].end = ProcessInfo.processInfo.systemUptime
+        HelperPresence.publish(presence)
+    }
+
+    /// The log entry for a call that reads or operates apps, or nil for one that only reports MacControl's own state.
+    private func activityEntry(_ name: String, args: [String: Any], route: UserActivityRoute, scope: UserActivityScope,
+                               operates: Bool) -> AgentActivityEntry? {
+        guard !["mac_status", "mac_diagnostics", "mac_curtain_status", "mac_list_apps", "mac_record_status",
+                "mac_browser_download_status"].contains(name) else { return nil }
+        var app: NSRunningApplication?
+        if case .app(let process) = scope {
+            app = NSRunningApplication(processIdentifier: process.pid)
+        } else if let reference = ["ref", "window", "root", "owner_window_ref"].lazy.compactMap({ args[$0] as? String }).first,
+                  case .found(let ref) = refs.lookup(reference) {
+            app = NSRunningApplication(processIdentifier: ref.pid)
+        } else if let query = args["app"] as? String {
+            app = resolveScheduledTargetIdentity(.appQuery(query, pid: nil)).flatMap { NSRunningApplication(processIdentifier: $0.pid) }
+        } else if let browser = args["browser"] as? String,
+                  case .app(let process) = userActivityScope(UserActivityRoute(target: .browser(browser))) {
+            app = NSRunningApplication(processIdentifier: process.pid)
+        }
+        // Only a known tool's action is written; an invalid argument could hold anything.
+        let action = (args["action"] as? String).flatMap { value in
+            value.count <= 32 && value.allSatisfy { $0.isASCII && ($0.isLetter || $0 == "_") } ? value : nil
+        }
+        let requested = (args["app"] ?? args["bundle_id"]) as? String
+        return AgentActivityEntry(
+            time: Date(), id: UUID(), event: .started, kind: operates ? .operate : .read,
+            mode: route.target == .desktop ? .desktop : .background, tool: name, action: action,
+            bundleID: app?.bundleIdentifier,
+            appName: app?.localizedName ?? requested.map { OperationPromptPresentationPolicy.sanitizedName($0, fallback: "") },
+            appPID: app?.processIdentifier, client: operationPromptClientName, helperPID: getpid(),
+            desktopReason: route.desktopReason, error: nil, waitSeconds: nil)
+    }
+
+    private func recordActivity(_ entry: AgentActivityEntry?, _ event: AgentActivityEntry.Event) throws {
+        guard let entry else { return }
+        let line = AgentActivityEntry(
+            time: Date(), id: entry.id, event: event, kind: entry.kind, mode: entry.mode, tool: entry.tool,
+            action: entry.action, bundleID: entry.bundleID, appName: entry.appName, appPID: entry.appPID,
+            client: entry.client, helperPID: entry.helperPID, desktopReason: entry.desktopReason,
+            error: entry.error, waitSeconds: entry.waitSeconds)
+        do {
+            try AgentActivityLog.append(line, to: AgentActivityLog.url(development: !Main.isMacControlHelperApp))
+        } catch {
+            throw ToolFailure("The agent activity log could not be written, so nothing was read or sent. Check that Library/Logs/MacControl in the user's home folder is writable and the disk is not full.", .setup)
+        }
     }
 
     private struct AgentDisplayAXWindow {
@@ -16086,13 +16277,29 @@ private func startScreenRecordingAccessProbe() -> Task<Bool, Never> {
     }
 }
 
+/// This Helper's presence file, which tells MacControl.app that it checks the person's activity itself.
+private enum HelperPresence {
+    private(set) static var current: HelperActivityPresence?
+
+    static func start() {
+        UserActivityStore.removeAbandonedPresence()
+        guard let process = ActivityProcess.current else { return }
+        publish(HelperActivityPresence(version: HelperActivityPresence.currentVersion, process: process, periods: []))
+    }
+
+    static func publish(_ presence: HelperActivityPresence) {
+        current = presence
+        try? UserActivityStore.writePresence(presence)
+    }
+}
+
 @main
 private enum Main {
     private static var shutdownSignalSources: [DispatchSourceSignal] = []
 
     // Only the packaged helper owns this bundle ID. Source and command-line builds must leave
     // Screen Recording attributed to the app that launched them, usually the user's terminal.
-    private static var isMacControlHelperApp: Bool {
+    static var isMacControlHelperApp: Bool {
         let bundle = Bundle.main
         return bundle.bundleURL.pathExtension == "app"
             && bundle.bundleIdentifier == "tw.com.eaman.MacControl.control"
@@ -16107,6 +16314,7 @@ private enum Main {
 
     static func main() async {
         let arguments = Array(CommandLine.arguments.dropFirst())
+        HelperPresence.start()
         switch arguments.first {
         // MacControl.app starts the helper app with these through Launch Services, so macOS treats the
         // helper as responsible for itself, as it is when a desktop client runs it.
