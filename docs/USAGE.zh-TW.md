@@ -513,6 +513,18 @@ fixture binary 和同目錄的 `mac-control-mcp` server 是兩個獨立程序，
 {"action": "resize", "app": "TextEdit", "width": 900, "height": 700}
 ```
 
+### `mac_agent_display`
+
+實驗功能，預設關閉；要先在 MacControl 選單開啟「允許將視窗移到代理顯示器」。它會把一個視窗移到虛擬顯示器，以便擷取完整畫面，之後再移回。這段期間視窗會離開你的桌面。這項功能尚未在實際桌面上驗證。
+
+| `action` | 必填 | 說明 |
+| --- | --- | --- |
+| `list` | 無 | 列出已保存的復原紀錄 |
+| `move` | `bundle_id`、`pid`、`window_id` | 三者都取自同一次新的 `mac_computer_use` 截圖。回傳 `record_id` |
+| `restore` | `record_id` | 把視窗移回原位 |
+
+每次搬移或復原都會使先前的截圖 ID 失效，之後要重新截圖。若視窗留在虛擬顯示器上，可在 MacControl 選單選擇「復原移至代理顯示器的視窗…」；此時控制權必須在 MacControl，若你已接手控制，請先交還。
+
 ### `mac_ax_action`
 
 | 參數 | 型別 | 說明 |
@@ -615,13 +627,15 @@ Accessibility 沒有能同時比對 `AXValue` 並設定 `AXSelectedTextRange` �
 | `preparing`、`releasing` | 簾幕正在蓋上或移除，只能用 `mac_status` 和 `mac_curtain_status`，其他工具以 `SETUP_PROBLEM` 失敗 |
 | `fault` | 同上，直到在 Mac 前的人再按一次快捷鍵。伺服器無法確認簾幕時也是這個狀態：MacControl.app 停止更新狀態、遮罩沒有蓋住每部顯示器，或記錄為關閉時仍有遮罩 |
 
+用快捷鍵開啟簾幕不會暫停代理。按其他鍵、使用滑鼠，或用快捷鍵恢復畫面，都會把控制權交給你；代理會維持暫停，直到你從 MacControl 選單交還控制。快捷鍵要在約一秒內按完，按得太慢也會暫停代理。
+
 在 MacControl 選單開啟「**有人使用這台 Mac 時鎖定**」後，簾幕開著時只要在 Mac 上有任何鍵盤或滑鼠輸入（快捷鍵本身和修飾鍵除外），就會在約半秒內像按 Control-Command-Q 一樣鎖定 Mac。這第一個按鍵或點擊仍會送到簾幕後面的 App。之後用密碼解鎖會恢復畫面，因為能解鎖的就是你本人。其他程式送出的鍵盤或滑鼠事件也算在內，但代理的背景輸入不算。若 3 秒內沒有鎖定成功，簾幕保留，代理暫停。此設定預設關閉。
 
 簾幕蓋上時正在進行的錄影仍可停止，但不會回傳檔案。macOS 鎖定期間，簾幕藏在鎖定畫面後，由鎖定本身的限制決定代理能做什麼。
 
 ### `mac_curtain_enable`
 
-請已在執行的 MacControl.app 開啟螢幕簾幕。沒有參數；只有在 App 確認簾幕蓋住每部顯示器後才會回報成功。若 MacControl.app 未執行、原生工作階段已鎖定，或無法確認完整覆蓋，要求會失敗。這是單向操作；只能在 Mac 前按 Control-Option-Command-F12 移除簾幕。
+請已在執行的 MacControl.app 開啟螢幕簾幕。沒有參數；只有在 App 確認簾幕蓋住每部顯示器後才會回報成功。若 MacControl.app 未執行、使用者已接手控制、原生工作階段已鎖定，或無法確認完整覆蓋，要求會失敗。這是單向操作；只能在 Mac 前按 Control-Option-Command-F12 移除簾幕。
 
 ### `mac_record_start`、`mac_record_status`、`mac_record_stop`
 

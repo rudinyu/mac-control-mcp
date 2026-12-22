@@ -196,10 +196,10 @@ private enum TargetProcessSchedulerTests {
                   TargetProcessRoutePolicy.mutationScope(tool: tool, arguments: arguments,
                                                         mutatingMenuOperation: false) == .global)
         }
-        check("curtain enable takes a global operation lease",
+        check("curtain enable holds no call-wide lease, which MacControl.app needs to cover the displays",
               TargetProcessOperationLockPlan.make(tool: "mac_curtain_enable", arguments: [:],
-                                                  isInputTool: false, hasObservationScope: false,
-                                                  mutatingMenuOperation: false) == .globalExclusive)
+                                                  isInputTool: true, hasObservationScope: false,
+                                                  mutatingMenuOperation: false) == .unlocked)
         check("mac_wait uses per-poll leases instead of a call-wide lease",
               TargetProcessOperationLockPlan.make(tool: "mac_wait", arguments: ["app": "org.example.reader"],
                                                   isInputTool: false, hasObservationScope: false,
@@ -262,8 +262,10 @@ private enum TargetProcessSchedulerTests {
             return
         }
         let timeoutPolicyCallCount = source.components(separatedBy: "throw lockTimeoutFailure(").count - 1
-        check("both required lock timeout paths use the handoff-aware failure helper",
-              timeoutPolicyCallCount == 2)
+        check("every required lock timeout path uses the handoff-aware failure helper",
+              timeoutPolicyCallCount == 3)
+        check("curtain enable timeout uses the handoff-aware failure policy",
+              source.contains("busyMessage: \"Another mac-control server is still using the shared input channel; the Screen Curtain was not requested. Try again.\")"))
         check("target process timeout uses the handoff-aware failure policy",
               source.contains("targetProcessScheduler.acquire(")
                 && source.contains("busyMessage: \"Another mac-control server is using this app or the shared input channel. Try again.\")"))

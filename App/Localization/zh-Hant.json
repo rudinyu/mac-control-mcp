@@ -348,6 +348,7 @@
   "This experimental option can temporarily move a selected window off your desktop. MacControl.app keeps a local restore record; leave it enabled only when you intend to use the agent display.": "這項實驗功能會暫時將選定視窗移出目前桌面。MacControl.app 會在本機保留復原紀錄；只有準備使用代理顯示器時才開啟。",
   "This macOS runtime does not expose the required virtual-display API. Window movement is unavailable.": "目前 macOS 執行環境未提供所需的虛擬顯示器 API，因此無法搬移視窗。",
   "MacControlHelper could not complete local recovery. Check Accessibility permission, unlock the session, and turn Screen Curtain off. The restore record was kept.": "MacControlHelper 無法完成本機復原。請確認輔助使用權限、解除鎖定，並關閉螢幕簾幕。復原紀錄已保留。",
+  "MacControl input is paused, so parked windows were not moved. Return control to MacControl, then restore them. The restore record was kept.": "MacControl 輸入已暫停，因此未移動停放的視窗。請先將控制權交還 MacControl，再復原視窗。復原紀錄已保留。",
   "App access": "App 存取權限",
   "App / bundle ID": "App／bundle ID",
   "Active Operations": "進行中的操作",

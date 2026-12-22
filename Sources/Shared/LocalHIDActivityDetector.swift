@@ -91,6 +91,12 @@ struct LocalHIDActivityDetector {
         return .noActivity
     }
 
+    /// Whether an event of this age is newer than the current baseline. Unknown ages count as activity.
+    func isNewerThanBaseline(age: TimeInterval, at uptime: TimeInterval) -> Bool {
+        guard let baseline, Self.isValidAge(age), Self.isValidUptime(uptime), uptime >= baseline.uptime else { return true }
+        return age < uptime - baseline.uptime - Self.samplingTolerance
+    }
+
     private static func compare(
         currentAge: TimeInterval,
         baselineAge: TimeInterval,
@@ -115,5 +121,74 @@ struct LocalHIDActivityDetector {
 
     private static func isValidUptime(_ uptime: TimeInterval) -> Bool {
         uptime.isFinite && uptime >= 0
+    }
+}
+
+/// The modifier keys held now, reduced to what the Screen Curtain shortcut needs.
+struct CurtainShortcutModifiers: Equatable {
+    var control = false
+    var option = false
+    var command = false
+    var shift = false
+
+    var isShortcut: Bool { control && option && command && !shift }
+    var isEmpty: Bool { !control && !option && !command && !shift }
+}
+
+/// Lets a person cover the displays with Control-Option-Command-F12 without that key press pausing the agents
+/// the curtain is meant to hide. Only that shortcut while the curtain is off is let through: the mouse, any other
+/// key, modifiers that do not become the shortcut in time, and the shortcut that uncovers the displays all pause.
+struct CurtainShortcutActivityPolicy {
+    static let formingLimit: TimeInterval = 1
+    static let releaseLimit: TimeInterval = 2
+
+    enum Decision: Equatable {
+        case pause
+        /// The shortcut may still be on its way; check again at the next poll.
+        case wait
+        /// The activity was the shortcut; continue from a fresh baseline.
+        case accept
+    }
+
+    private var formingSince: TimeInterval?
+    private var acceptedAt: TimeInterval?
+
+    /// The system reported the shortcut and it is about to turn the curtain on.
+    mutating func shortcutPressed(at uptime: TimeInterval) {
+        formingSince = nil
+        acceptedAt = uptime
+    }
+
+    mutating func reset() {
+        formingSince = nil
+        acceptedAt = nil
+    }
+
+    /// Call when a poll finds no new activity.
+    mutating func noActivity(modifiers: CurtainShortcutModifiers) {
+        formingSince = nil
+        if modifiers.isEmpty { acceptedAt = nil }
+    }
+
+    /// Call when a poll finds activity newer than the baseline.
+    mutating func decide(curtainIsOff: Bool, keyDown: Bool, mouse: Bool,
+                         modifiers: CurtainShortcutModifiers, at uptime: TimeInterval) -> Decision {
+        guard !mouse, !modifiers.shift, !keyDown || modifiers.isShortcut else { return pause() }
+        if let acceptedAt {
+            // Releasing the keys is part of the same press.
+            guard uptime >= acceptedAt, uptime - acceptedAt <= Self.releaseLimit else { return pause() }
+            if modifiers.isEmpty { self.acceptedAt = nil }
+            return .accept
+        }
+        guard curtainIsOff, !modifiers.isEmpty else { return pause() }
+        let since = formingSince ?? uptime
+        guard uptime >= since, uptime - since <= Self.formingLimit else { return pause() }
+        formingSince = since
+        return .wait
+    }
+
+    private mutating func pause() -> Decision {
+        reset()
+        return .pause
     }
 }

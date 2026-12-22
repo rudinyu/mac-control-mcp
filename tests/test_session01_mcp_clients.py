@@ -139,8 +139,6 @@ def _assert_prompt_attribution(records: list[dict[str, Any]]) -> None:
     first, second = (by_name[name] for name in sorted(expected))
     if first["processID"] == second["processID"] or first["slot"] == second["slot"]:
         raise AssertionError("Concurrent helper prompt records did not retain isolated process IDs and slots.")
-    if {first["windowID"], second["windowID"]} != {9101, 9102}:
-        raise AssertionError("Concurrent helper prompt records lost their synthetic window attribution.")
     for record in records:
         if record["context"]["targetApp"] not in {"Synthetic target A", "Synthetic target B"}:
             raise AssertionError("Prompt record did not retain its synthetic target app attribution.")

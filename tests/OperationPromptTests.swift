@@ -26,8 +26,10 @@ private struct OperationPromptTests {
         try testOverviewBusyRegistryLockIsUnavailable()
         testOverviewPresentationContainsOnlyDisplayMetadata()
         try testConcurrentProcessReservationAndRetirement()
-        try testFailedPresentationRetiresReservation()
+        testIndicatorTimingPolicy()
+        try testRepeatedReservationReusesSlotAndReadsOlderRecords()
         try testReaperSkipsBusyRegistryLock()
+        try testRegistrationGivesUpOnHeldRegistryLock()
         try testExpiredRecordsAndSymlinkRejection()
         print("OperationPromptTests: all checks passed")
     }
@@ -169,14 +171,13 @@ private struct OperationPromptTests {
         let root = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let helpers = [
-            (UUID(), "Claude Desktop", "Fixture Browser", OperationPromptLocation.desktop, Int32(241), UInt32(501)),
-            (UUID(), "Codex", "Fixture Editor", OperationPromptLocation.background, Int32(242), UInt32(502))
+            (UUID(), "Claude Desktop", "Fixture Browser", OperationPromptLocation.desktop, Int32(241)),
+            (UUID(), "Codex", "Fixture Editor", OperationPromptLocation.background, Int32(242))
         ]
-        for (id, client, app, location, pid, windowID) in helpers {
+        for (id, client, app, location, pid) in helpers {
             let context = OperationPromptContext(clientName: client, targetApp: app, location: location)
             _ = try OperationPromptIPCStore.reserve(instanceID: id, processID: pid, context: context,
                                                     at: root, now: 100)
-            try OperationPromptIPCStore.setWindowID(windowID, for: id, at: root, now: 100)
         }
 
         let otherAppSupport = root.appendingPathComponent(
@@ -185,7 +186,7 @@ private struct OperationPromptTests {
                                                 attributes: [.posixPermissions: 0o700])
         let decoyID = UUID()
         let decoy = OperationPromptRecord(
-            instanceID: decoyID, processID: 243, slot: 0, windowID: 503,
+            instanceID: decoyID, processID: 243, slot: 0,
             context: OperationPromptContextRecord(OperationPromptContext(
                 clientName: "Other app support decoy", targetApp: "Wrong App",
                 location: .background)), updatedAt: 100)
@@ -225,8 +226,8 @@ private struct OperationPromptTests {
                                              location: .background)
         let reservation = try OperationPromptIPCStore.reserve(instanceID: instanceID, processID: getpid(),
                                                               context: context, at: root, now: 100)
-        check(reservation.windowID == nil,
-              "an active Helper registration does not require a window ID")
+        check(reservation.instanceID == instanceID && reservation.slot == 0,
+              "a Helper registration needs only its own instance and a free slot")
 
         let activePresentation = OperationPromptOverviewPolicy.read(at: root, now: 100)
         let expectedEntry = OperationPromptOverviewEntry(clientName: "Fixture client", targetApp: "Fixture app",
@@ -289,7 +290,7 @@ private struct OperationPromptTests {
         for index in 1...OperationPromptIPCStore.maximumOverviewRecordFiles {
             let id = UUID()
             let record = OperationPromptRecord(
-                instanceID: id, processID: Int32(500 + index), slot: index, windowID: nil,
+                instanceID: id, processID: Int32(500 + index), slot: index,
                 context: OperationPromptContextRecord(OperationPromptContext(
                     clientName: "Client \(index)", targetApp: "Fixture App", location: .background)),
                 updatedAt: 100)
@@ -369,7 +370,7 @@ private struct OperationPromptTests {
     private static func testOverviewPresentationContainsOnlyDisplayMetadata() {
         let id = UUID(uuidString: "F0000000-0000-4000-8000-000000000001")!
         let record = OperationPromptRecord(
-            instanceID: id, processID: 987_654_321, slot: 12, windowID: 765_432_109,
+            instanceID: id, processID: 987_654_321, slot: 12,
             context: OperationPromptContextRecord(OperationPromptContext(
                 clientName: "Visible client", targetApp: "Visible app", location: .background)),
             updatedAt: 100)
@@ -382,8 +383,7 @@ private struct OperationPromptTests {
         check(activeCount == 1 && omittedCount == 0
               && fieldNames == ["clientName", "targetApp", "location"]
               && !String(describing: presentation).contains(id.uuidString)
-              && !String(describing: presentation).contains("987654321")
-              && !String(describing: presentation).contains("765432109"),
+              && !String(describing: presentation).contains("987654321"),
               "the presentation model contains only client, target app, location, and aggregate counts")
         check(OperationPromptOverviewPolicy.activeOperationCount(in: presentation) == 1
               && OperationPromptOverviewPolicy.activeOperationCount(in: .unavailable) == 0,
@@ -438,9 +438,8 @@ private struct OperationPromptTests {
         let slots = try slotFiles.map { try Int(String(contentsOf: $0, encoding: .utf8)) }
         check(Set(slots) == Set(0..<count), "atomic IPC reservation assigns distinct registration slots")
         let active = try OperationPromptIPCStore.activeRecords(at: root)
-        check(active.count == count && Set(active.map(\.slot)) == Set(0..<count)
-              && active.allSatisfy { $0.windowID != nil },
-              "each process owns a distinct registration with its optional window ID")
+        check(active.count == count && Set(active.map(\.slot)) == Set(0..<count),
+              "each process owns a distinct registration")
 
         try Data().write(to: release)
         for child in children { child.waitUntilExit() }
@@ -459,7 +458,6 @@ private struct OperationPromptTests {
                                                 context: OperationPromptContext(clientName: "Old", targetApp: "App",
                                                                                 location: .desktop),
                                                 at: root, now: 10)
-        try OperationPromptIPCStore.setWindowID(500, for: expiredID, at: root, now: 10)
         let activeID = UUID()
         _ = try OperationPromptIPCStore.reserve(instanceID: activeID, processID: getpid(),
                                                 context: OperationPromptContext(clientName: "Current", targetApp: "App",
@@ -501,23 +499,69 @@ private struct OperationPromptTests {
         }
     }
 
-    private static func testFailedPresentationRetiresReservation() throws {
+    private static func testIndicatorTimingPolicy() {
+        typealias Policy = OperationPromptIndicatorPolicy
+        check(Policy.minimumVisibleDuration > Policy.pollInterval,
+              "a registration outlives one poll of the menu-bar indicator")
+        check(Policy.remainingVisibleDuration(elapsed: 0) == Policy.minimumVisibleDuration
+              && Policy.remainingVisibleDuration(elapsed: Policy.minimumVisibleDuration) == 0
+              && Policy.remainingVisibleDuration(elapsed: 30) == 0
+              && Policy.remainingVisibleDuration(elapsed: .nan) == Policy.minimumVisibleDuration,
+              "only operations shorter than the minimum keep their registration afterwards")
+        let active = OperationPromptOverviewPresentation.available(activeCount: 1, entries: [], omittedCount: 0)
+        let idle = OperationPromptOverviewPresentation.available(activeCount: 0, entries: [], omittedCount: 0)
+        let limit = Policy.unavailablePollsBeforeReporting
+        check(Policy.presentation(current: active, polled: .unavailable,
+                                  consecutiveUnavailablePolls: limit - 1) == active
+              && Policy.presentation(current: active, polled: .unavailable,
+                                     consecutiveUnavailablePolls: limit) == .unavailable,
+              "a briefly busy registry keeps the indicator, and a persistent failure is still reported")
+        check(Policy.presentation(current: active, polled: idle, consecutiveUnavailablePolls: 0) == idle,
+              "a readable registry always replaces the previous state")
+    }
+
+    private static func testRepeatedReservationReusesSlotAndReadsOlderRecords() throws {
         let root = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let id = UUID()
-        _ = try OperationPromptIPCStore.reserve(
-            instanceID: id, processID: getpid(),
-            context: OperationPromptContext(clientName: "Synthetic client", targetApp: "Fixture App",
-                                            location: .desktop), at: root)
-        do {
-            try OperationPromptIPCStore.setWindowID(0, for: id, at: root)
-            fatalError("invalid window registration should fail presentation setup")
-        } catch {
-            try OperationPromptIPCStore.retire(id, at: root)
+        let context = OperationPromptContext(clientName: "Synthetic client", targetApp: "Fixture App",
+                                             location: .desktop)
+        let first = try OperationPromptIPCStore.reserve(instanceID: id, processID: getpid(), context: context,
+                                                        at: root, now: 100)
+        let second = try OperationPromptIPCStore.reserve(instanceID: id, processID: getpid(), context: context,
+                                                         at: root, now: 101)
+        check(first.slot == second.slot, "a Helper's next operation replaces its own lingering registration")
+        // Helpers up to 0.128.15 also wrote a windowID; the app must keep reading their records.
+        let url = try overviewPromptDirectory(at: root)
+            .appendingPathComponent("prompt-\(id.uuidString.lowercased()).json")
+        guard var older = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any] else {
+            fatalError("the synthetic registration was not a JSON object")
         }
-        let active = try OperationPromptIPCStore.activeRecords(at: root)
-        check(active.isEmpty,
-              "presentation failure cleanup retires its prior slot reservation")
+        older["windowID"] = 501
+        try CurtainPrivateFile.writeAtomically(try JSONSerialization.data(withJSONObject: older), to: url)
+        let active = try OperationPromptIPCStore.activeRecords(at: root, now: 101)
+        check(active.map(\.instanceID) == [id], "a registration from an older Helper with a window ID is still read")
+    }
+
+    private static func testRegistrationGivesUpOnHeldRegistryLock() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mac-control-prompt-held-lock-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let instanceID = UUID()
+        let context = OperationPromptContext(clientName: "Client", targetApp: "Fixture", location: .background)
+        _ = try OperationPromptIPCStore.reserve(instanceID: instanceID, processID: getpid(), context: context, at: root)
+        let lockURL = try overviewPromptDirectory(at: root).appendingPathComponent(".registry.lock")
+        let holder = open(lockURL.path, O_RDWR | O_CLOEXEC | O_NOFOLLOW)
+        check(holder >= 0 && flock(holder, LOCK_EX | LOCK_NB) == 0, "the fixture holds the registry lock")
+        defer { _ = close(holder) }
+        let started = ProcessInfo.processInfo.systemUptime
+        var refused = false
+        do { try OperationPromptIPCStore.refresh(instanceID, at: root) } catch { refused = true }
+        let waited = ProcessInfo.processInfo.systemUptime - started
+        check(refused, "a held registry lock ends in an error instead of a hang")
+        check(waited >= OperationPromptIPCStore.registryLockTimeout, "a writer waits for a briefly busy registry")
     }
 
     private static func testReaperSkipsBusyRegistryLock() throws {
@@ -591,7 +635,6 @@ private struct OperationPromptTests {
             instanceID: id, processID: getpid(),
             context: OperationPromptContext(clientName: "Synthetic client", targetApp: "Fixture App",
                                             location: .background), at: root)
-        try OperationPromptIPCStore.setWindowID(UInt32(100 + reservation.slot), for: id, at: root)
         try String(reservation.slot).write(to: result, atomically: true, encoding: .utf8)
         let deadline = Date().addingTimeInterval(30)
         while !FileManager.default.fileExists(atPath: release.path), Date() < deadline { usleep(10_000) }

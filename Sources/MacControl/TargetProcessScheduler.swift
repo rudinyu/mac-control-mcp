@@ -444,13 +444,15 @@ enum TargetProcessOperationLockPlan: Equatable {
     static func make(tool: String, arguments: [String: Any],
                      isInputTool: Bool, hasObservationScope: Bool,
                      mutatingMenuOperation: Bool) -> TargetProcessOperationLockPlan {
+        // MacControl.app needs the exclusive input lock to cover the displays, so a call-wide lease here would
+        // make every request expire. The handler takes the lock briefly to advance the epoch, then releases it.
+        if tool == "mac_curtain_enable" { return .unlocked }
         let requiresLock = isInputTool
             || hasObservationScope
             || mutatingMenuOperation
             || TargetProcessRoutePolicy.mutationScope(
                 tool: tool, arguments: arguments,
                 mutatingMenuOperation: mutatingMenuOperation) != .none
-            || tool == "mac_curtain_enable"
             || tool == "mac_screenshot_markup"
             || (tool == "mac_window" && arguments["action"] as? String != "list")
         guard requiresLock else { return .unlocked }
@@ -511,14 +513,15 @@ final class TargetProcessScheduler {
     func acquire(_ identity: TargetProcessIdentity,
                  timeout: TimeInterval,
                  cancellation: Cancellation) throws -> TargetProcessLockLease? {
-        let deadline = Date().addingTimeInterval(max(0, timeout))
+        let deadline = ProcessInfo.processInfo.systemUptime + max(0, timeout)
+        func remaining() -> TimeInterval { max(0, deadline - ProcessInfo.processInfo.systemUptime) }
         let globalSharedLock = SharedLock(globalLockName)
-        guard try globalSharedLock.lockShared(timeout: max(0, deadline.timeIntervalSinceNow),
+        guard try globalSharedLock.lockShared(timeout: remaining(),
                                               cancellation: cancellation) else { return nil }
 
         let targetExclusiveLock = SharedLock(identity.lockName)
         do {
-            guard try targetExclusiveLock.lock(timeout: max(0, deadline.timeIntervalSinceNow),
+            guard try targetExclusiveLock.lock(timeout: remaining(),
                                                cancellation: cancellation) else {
                 globalSharedLock.unlock()
                 return nil

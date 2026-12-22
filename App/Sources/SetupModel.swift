@@ -264,6 +264,12 @@ final class SetupModel: ObservableObject {
     }
 
     func restoreAgentDisplayWindows() async {
+        // While control is handed to the user this app holds the input lock, so the Helper could only time out.
+        let handoff = UserHandoffCoordinator.shared
+        guard !handoff.isPaused, !handoff.isChanging else {
+            note(String(localized: "MacControl input is paused, so parked windows were not moved. Return control to MacControl, then restore them. The restore record was kept."))
+            return
+        }
         note(String(localized: "Asking MacControlHelper to restore windows tracked by MacControl.app…"))
         let restored = await runHelper(["--restore-agent-displays"], timeout: 45)
         note(restored

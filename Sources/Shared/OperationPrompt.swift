@@ -18,7 +18,6 @@ struct OperationPromptRecord: Codable, Equatable {
     let instanceID: UUID
     let processID: Int32
     let slot: Int
-    let windowID: UInt32?
     let context: OperationPromptContextRecord
     let updatedAt: TimeInterval
 }
@@ -136,6 +135,7 @@ enum OperationPromptIPCStore {
     private static let filePrefix = "prompt-"
     private static let lockFileName = ".registry.lock"
     private static let maximumFileBytes = 4096
+    static let registryLockTimeout: TimeInterval = 2
 
     static func reserve(instanceID: UUID, processID: Int32, context: OperationPromptContext,
                         at baseDirectory: URL? = nil,
@@ -151,33 +151,14 @@ enum OperationPromptIPCStore {
             let timestamp = now ?? Date().timeIntervalSince1970
             guard timestamp.isFinite else { throw CurtainPrivateFile.error(EINVAL, path: "operation prompt timestamp") }
             let active = try readActiveRecords(in: directory, now: timestamp)
-            let occupied = Set(active.map(\.slot))
+            // A completed call may still be on display; its Helper replaces that record and may reuse its slot.
+            let occupied = Set(active.filter { $0.instanceID != instanceID }.map(\.slot))
             var slot = 0
             while occupied.contains(slot) { slot += 1 }
             let record = OperationPromptRecord(instanceID: instanceID, processID: processID, slot: slot,
-                                               windowID: nil, context: contextRecord, updatedAt: timestamp)
+                                               context: contextRecord, updatedAt: timestamp)
             try write(record, in: directory)
             return record
-        }
-    }
-
-    static func setWindowID(_ windowID: UInt32, for instanceID: UUID,
-                            at baseDirectory: URL? = nil,
-                            now: TimeInterval? = nil) throws {
-        guard windowID > 0, now?.isFinite != false,
-              let directory = try directoryURL(baseDirectory: baseDirectory, create: false) else {
-            throw CurtainPrivateFile.error(EINVAL, path: "operation prompt window registration")
-        }
-        try withRegistryLock(in: directory) {
-            let timestamp = now ?? Date().timeIntervalSince1970
-            guard timestamp.isFinite else { throw CurtainPrivateFile.error(EINVAL, path: "operation prompt timestamp") }
-            guard let current = try readRecord(instanceID, in: directory) else {
-                throw CurtainPrivateFile.error(ENOENT, path: "operation prompt reservation")
-            }
-            let updated = OperationPromptRecord(instanceID: current.instanceID, processID: current.processID,
-                                                slot: current.slot, windowID: windowID,
-                                                context: current.context, updatedAt: timestamp)
-            try write(updated, in: directory)
         }
     }
 
@@ -194,8 +175,7 @@ enum OperationPromptIPCStore {
                 throw CurtainPrivateFile.error(ENOENT, path: "operation prompt reservation")
             }
             let updated = OperationPromptRecord(instanceID: current.instanceID, processID: current.processID,
-                                                slot: current.slot, windowID: current.windowID,
-                                                context: current.context, updatedAt: timestamp)
+                                                slot: current.slot, context: current.context, updatedAt: timestamp)
             try write(updated, in: directory)
         }
     }
@@ -298,7 +278,6 @@ enum OperationPromptIPCStore {
                   let record = try? JSONDecoder().decode(OperationPromptRecord.self, from: data),
                   url.lastPathComponent == filePrefix + record.instanceID.uuidString.lowercased() + ".json",
                   record.processID > 0, record.slot >= 0,
-                  record.windowID == nil || record.windowID! > 0,
                   record.updatedAt.isFinite, valid(record.context) else {
                 throw CurtainPrivateFile.error(EINVAL, path: url.path)
             }
@@ -318,7 +297,6 @@ enum OperationPromptIPCStore {
         guard let data = try CurtainPrivateFile.read(url, maxBytes: maximumFileBytes) else { return nil }
         guard let record = try? JSONDecoder().decode(OperationPromptRecord.self, from: data),
               record.instanceID == instanceID, record.processID > 0, record.slot >= 0,
-              record.windowID == nil || record.windowID! > 0,
               record.updatedAt.isFinite, valid(record.context) else {
             throw CurtainPrivateFile.error(EINVAL, path: url.path)
         }
@@ -327,7 +305,6 @@ enum OperationPromptIPCStore {
 
     private static func write(_ record: OperationPromptRecord, in directory: URL) throws {
         guard record.processID > 0, record.slot >= 0,
-              record.windowID == nil || record.windowID! > 0,
               record.updatedAt.isFinite, valid(record.context) else {
             throw CurtainPrivateFile.error(EINVAL, path: "operation prompt record")
         }
@@ -406,11 +383,17 @@ enum OperationPromptIPCStore {
               (info.st_mode & mode_t(0o777)) == mode_t(0o600) else {
             throw CurtainPrivateFile.error(EACCES, path: url.path)
         }
-        let lockMode = nonblocking ? LOCK_EX | LOCK_NB : LOCK_EX
-        guard flock(descriptor, lockMode) == 0 else {
+        // Bounded: a suspended process holding this lock must not hang every tool call and exit.
+        let deadline = ProcessInfo.processInfo.systemUptime + registryLockTimeout
+        while flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
             let code = errno
-            if nonblocking && (code == EWOULDBLOCK || code == EAGAIN) { return nil }
-            throw CurtainPrivateFile.error(code, path: url.path)
+            if code == EINTR { continue }
+            guard code == EWOULDBLOCK else { throw CurtainPrivateFile.error(code, path: url.path) }
+            if nonblocking { return nil }
+            guard ProcessInfo.processInfo.systemUptime < deadline else {
+                throw CurtainPrivateFile.error(ETIMEDOUT, path: url.path)
+            }
+            usleep(10_000)
         }
         defer { _ = flock(descriptor, LOCK_UN) }
         return try body()
@@ -488,6 +471,29 @@ enum OperationPromptOverviewPolicy {
     static func activeOperationCount(in presentation: OperationPromptOverviewPresentation) -> Int {
         guard case let .available(activeCount, _, _) = presentation else { return 0 }
         return max(0, activeCount)
+    }
+}
+
+/// Timing shared by the Helper that publishes a registration and the app that polls for it.
+enum OperationPromptIndicatorPolicy {
+    /// How often MacControl.app reads the registry.
+    static let pollInterval: TimeInterval = 0.75
+    /// A registration stays at least this long, so an operation shorter than one poll is still seen.
+    static let minimumVisibleDuration: TimeInterval = pollInterval + 0.25
+    /// Helpers hold the registry lock briefly. The app reports the registry unavailable only after this many
+    /// consecutive failed polls, so one busy read does not switch the indicator off during an operation.
+    static let unavailablePollsBeforeReporting = 3
+
+    static func remainingVisibleDuration(elapsed: TimeInterval) -> TimeInterval {
+        guard elapsed.isFinite, elapsed >= 0 else { return minimumVisibleDuration }
+        return max(0, minimumVisibleDuration - elapsed)
+    }
+
+    static func presentation(current: OperationPromptOverviewPresentation,
+                             polled: OperationPromptOverviewPresentation,
+                             consecutiveUnavailablePolls: Int) -> OperationPromptOverviewPresentation {
+        if polled == .unavailable, consecutiveUnavailablePolls < unavailablePollsBeforeReporting { return current }
+        return polled
     }
 }
 

@@ -39,6 +39,14 @@ private enum SharedLockTests {
             second.unlock()
             check("releasing twice is harmless", try first.tryLock())
             first.unlock()
+            check("a lock file deleted while held is replaced for the next holder", try first.tryLock()
+                  && (try? FileManager.default.removeItem(atPath: path)) != nil
+                  && second.tryLock() && FileManager.default.fileExists(atPath: path))
+            first.unlock()
+            check("releasing the deleted file's lock leaves the new one held", try !first.tryLock())
+            second.unlock()
+            check("the replaced lock can be taken again", try first.tryLock())
+            first.unlock()
             let attributes = try FileManager.default.attributesOfItem(atPath: path)
             check("the lock file is private", (attributes[.posixPermissions] as? NSNumber)?.intValue == 0o600)
         } catch {

@@ -245,6 +245,8 @@
 
 ### SESSION-01：獨立工作階段、並行控制與可見提示
 
+- **支援範圍（2026-12-22）：**最低支援 Helper 為 0.108.56。更早的 Helper 操作後不會更新 generation，新 Helper 無法得知舊觀察已失效；這是支援界線，不是已修正的問題。更新 MacControl 後，先重啟所有 MCP 客戶端再驗收，並確認沒有較舊的 Helper 仍在執行。
+
 - **狀態：PARTIAL LOCALLY（0.108.57/build 190；保留每 Helper 最多 6 個 computer-use token、60 秒及 384 MiB 上限與 Helper-local `mac_status` 摘要。新 Helper 對可證明的背景 AX／唯讀觀察／指定截圖使用 input shared flock + per-process exclusive flock；不同程序可並行，同程序不同視窗序列化。Helper-local 截圖 token 與 AX refs 綁定 global epoch 和 bundle ID／PID／process-start target generation；target/global mutation 在副作用前遞增 generation，舊戳記派送前拒絕。`mac_wait` 每次 AX poll 才短暫持有 target lease，鎖外等待。舊 Helper 的 exclusive input flock 仍互通，但舊版 mutation 不會遞增 generation，完整 stale-observation 保證需所有 client Helper 升級並重啟。前景、CGEvent／實體指標、剪貼簿、browser bridge、window/display、launch、recording、curtain、menu mutation 與未知路由保持 global exclusive。Focused scheduler／session／ref tests：PASS；雙 `MacControlMCPSession` synthetic stdio fixture 與提示 policy／store tests：PASS；host-permitted 完整本機 `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer sh scripts/ci.sh`：PASS（MCP protocol 47 passed／2 environment skips）。選單列橘點的實際可見性與清除時機、真實 App／receiver／real-device acceptance：**NOT RUN**。**對應功能計畫第 7 項。
 - **環境與前置條件：**新增的本機 MCP 測試只啟動兩個 `MacControlMCPSession` 子程序與 Swift synthetic handler，使用合成值，不啟動 GUI fixture、真實 App、AX messaging 或 input。最後驗收仍需兩個隔離 MCP client、兩個獨立合成 App fixture、以及同一 App 內兩個共用鍵盤焦點的測試視窗；只用本機合成文字及 receiver 計數。
 - **操作步驟：**本次離線測試使用 synthetic processes 與 fixture metadata，包含不同 target generation 並行、同程序跨 window 同鎖、舊 Helper exclusive flock 雙向阻擋但不發布 generation、global epoch 使所有 observation 過期、跨 process stale screenshot-token／AX-stamp 拒絕、cancel／timeout／child exit 釋鎖、PID reuse／bundle mismatch、corrupt／missing／unsafe metadata fail-closed，以及 `mac_wait` lock plan 不持有 call-wide lease。另以兩個 production `MacControlMCPSession` 子程序連線本機 Swift synthetic MCP fixture，通過不同 target 重疊、同程序不同 window 序列化、global exclusive 雙向排序、跨 client screenshot token／AX ref 拒絕、generation invalidation，以及同時存在的 call-scoped operation registration attribution 和正常／錯誤清理。fixture 使用 production scheduler、generation、token/ref registry 與 prompt IPC store，但不呼叫 MacControl MCP handler、AppKit presenter、AX messaging 或 receiver。不啟動 GUI、AX fixture app、TCC、第三方 App 或真實對話。Focused fixture compile/test 與 host-permitted 完整本機 `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer sh scripts/ci.sh` 均通過（MCP protocol 47 passed／2 environment skips）；GUI／real-device acceptance：NOT RUN。可見 receiver 操作、選單列指示器實際交付與輸入序列化仍須在最後階段使用隔離合成 App fixture 驗收。
@@ -260,9 +262,25 @@
 ### PROMPT-01：操作狀態選單列指示
 
 - **狀態：0.128.16／build 248 已移除 Helper 浮層；nil-window 登記與退休合成測試、完整本機 CI：PASS。** Helper 只保留 owner-only active-operation 登記與 heartbeat。MacControl.app 既有選單列橘點讀取有效登記；仍有任一操作時維持亮起，最後一筆登記退休後熄滅。沒有 Helper-owned AppKit panel，因此此路徑不建立或遮住桌面視窗。
+- **0.128.18／build 250 調整（本機 CI 通過，實機未驗收）：**每筆登記至少保留 1 秒，讓每 0.75 秒讀取一次的選單列能看到很短的操作；下一筆操作會取代上一筆，Helper 結束時立即移除。登記檔短暫忙碌時維持原本的橘點，連續 3 次讀不到才顯示「無法讀取」。因此最後一筆操作結束後，橘點應在約 2 秒內熄滅。
 - **尚待的最後驗收：**在安全閒置、一般解鎖桌面上，用兩個隔離 synthetic MCP client／Helper 和合成 fixture app。確認第一筆長操作開始後，選單列橘點在有界時間內亮起；多筆登記並行時，只要仍有任一筆就維持亮起；正常完成、取消、錯誤回傳與 Helper 結束後，最後一筆退休時橘點熄滅。確認整段沒有浮層、前景 App／游標不變，且沒有 real app 或真實對話操作。
 - **環境限制：**MacControl.app 必須在執行中才能顯示選單列橘點；Helper 仍會登記操作，但 app 未執行時沒有視覺圖示。實機桌面驗收須在 handoff resumed 後、由使用者確認閒置時執行。2026-12-22 檢查時 `mac_window list` 因 handoff paused 被拒絕，故沒有執行即時 GUI 驗收。
-- **停止條件：**任何浮層重新出現、橘點在最後一筆登記退休後持續亮起、或前景／游標改變時停止；不操作 LINE／WeChat、真實訊息、檔案或使用者剪貼簿。
+- **停止條件：**任何浮層重新出現、最後一筆操作結束超過 2 秒後橘點仍亮著、或前景／游標改變時停止；不操作 LINE／WeChat、真實訊息、檔案或使用者剪貼簿。
+
+### CURTAIN-01：螢幕簾幕與控制交接
+
+- **狀態：0.128.18／build 250 本機 CI 通過（2026-12-22）；簾幕與交接的協調沒有自動測試，實機驗收 NOT RUN。**對應功能計畫第 5、7 項。
+- **修正的問題：**`mac_curtain_enable` 原本在整次呼叫期間持有輸入鎖，MacControl.app 因此無法取得同一個鎖來覆蓋螢幕，請求必定逾時。使用者接手控制時，App 會一直持有輸入鎖，所以簾幕也無法移除；開著「有人使用時鎖定 Mac」時，解鎖後同樣無法恢復畫面。
+- **環境與前置條件：**ACC-PRE-01 通過；App 與 Helper 皆為 0.128.18 以上，所有 MCP 客戶端已重啟；沒有錄影進行中。操作者在 Mac 前，並已準備另一台裝置可用 SSH 登入，以便畫面無法恢復時結束 MacControl.app。
+- **操作步驟：**
+  0. 控制權在代理時按 Control-Option-Command-F12 開啟簾幕，放開按鍵且不碰滑鼠，等待 5 秒。確認控制權仍在代理，且能送出一次合成 AX 操作；再按一次恢復畫面，確認此時控制權轉給使用者。交還控制權後再繼續。
+  1. 控制權在代理時呼叫一次 `mac_curtain_enable`，確認回報 `active`，再按 Control-Option-Command-F12 恢復。
+  2. 再次開啟簾幕，先移動實體滑鼠觸發自動暫停，等待 16 秒，再按快捷鍵恢復。
+  3. 控制權仍在使用者時呼叫 `mac_curtain_enable`，確認被拒絕且畫面沒有被覆蓋。
+  4. 開啟「有人使用時鎖定 Mac」並開啟簾幕，移動滑鼠使 Mac 鎖定，由使用者解鎖。
+- **通過／失敗判準：**步驟 0 開啟簾幕後沒有暫停代理，恢復時才暫停；步驟 1、2、4 的畫面都恢復且狀態為 `off`；步驟 2、4 恢復後控制權仍在使用者。任何一步進入 `fault` 或畫面保持全黑即為 `FAIL`。
+- **停止條件：**畫面未在 10 秒內恢復時不再送出任何工具呼叫，由操作者從另一台裝置結束 MacControl.app。
+- **證據欄位：**各步驟的 curtain state、是否 `fault`、恢復耗時、交接狀態、App／Helper 版本。
 
 ### VIS-01：標記截圖、人工選點與一次性 token
 
