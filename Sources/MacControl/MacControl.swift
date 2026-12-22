@@ -2198,6 +2198,14 @@ private final class MacControlServer: MCPServer {
 
     /// MacControl.app records the pause before it takes the input lock and keeps the lock until control returns,
     /// so a call that finds the lock held during a pause is refused now instead of after the full wait.
+    /// MacControl.app holds the lock during a pause, which refuses reads as well.
+    private func inputLockIsTaken() throws -> Bool {
+        guard !inputLock.isHeld else { return false }
+        guard try inputLock.tryLock() else { return true }
+        inputLock.unlock()
+        return false
+    }
+
     private func userHandoffIsPaused() -> Bool {
         (try? UserHandoffStateStore.read())?.isPaused == true
     }
@@ -2345,8 +2353,9 @@ private final class MacControlServer: MCPServer {
         let requiresMutationLock = lockPlan.requiresLock
         // A pause refuses the call anyway, so the person is not asked first.
         if requiresMutationLock, userHandoffIsPaused(),
-           isUserHandoffMutation(name, args: args, mutatingMenuOperation: mutatingMenuOperation)
-            || userActivityScope(UserActivityRoute.resolve(tool: name, arguments: args, mutatingMenuOperation: mutatingMenuOperation)) != .none,
+           try isUserHandoffMutation(name, args: args, mutatingMenuOperation: mutatingMenuOperation)
+            || userActivityScope(UserActivityRoute.resolve(tool: name, arguments: args, mutatingMenuOperation: mutatingMenuOperation)) != .none
+            || inputLockIsTaken(),
            !approvalTargets(name, args: args).contains(where: { $0.isMacControl }) {
             throw ToolFailure(Self.userHandoffPausedMessage, .setup)
         }
@@ -6425,9 +6434,18 @@ private final class MacControlServer: MCPServer {
                 state: state, route: route, target: .identified(target.identity),
                 refOwner: target.refOwnerIdentity) else { throw deny() }
             return target
+        } catch let failure as ToolFailure where [.appNotFound, .appAmbiguous].contains(failure.kind) && Self.asksForApproval {
+            // The person has already approved every app the name could mean, so the real reason reveals nothing.
+            throw failure
         } catch {
             throw deny()
         }
+    }
+
+    /// Whether apps are approved by asking, instead of by a managed list.
+    private static var asksForApproval: Bool {
+        if case .legacy = AppAccessPolicyStore.load() { return true }
+        return false
     }
 
     /// Revalidates the authorized process immediately before an AX read. When a route creates a

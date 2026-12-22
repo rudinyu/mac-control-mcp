@@ -1,4 +1,4 @@
-"""Checks that the Helper asks through its client before an agent uses the screen.
+"""Checks that the Helper asks through its client before an agent uses an app.
 
 The client here is this test, so no window opens and no app is used: every answer it gives refuses the call.
 """
@@ -11,6 +11,9 @@ import time
 import unittest
 
 SERVER = sys.argv.pop(1) if len(sys.argv) > 1 else ".build/mac-control-mcp"
+
+
+WAIT = {"app": "com.apple.finder", "text": "synthetic text that is not there", "timeout_seconds": 0.5}
 
 
 def host_apps():
@@ -64,8 +67,9 @@ class Client:
             elif message.get("id") == self.next_id:
                 return message
 
-    def screenshot(self, answer=None):
-        reply = self.call("tools/call", {"name": "mac_screenshot", "arguments": {}}, answer)
+    def read(self, answer=None):
+        # Waiting for text is a read that a pause does not refuse, so these tests also run during one.
+        reply = self.call("tools/call", {"name": "mac_wait", "arguments": WAIT}, answer)
         return reply if answer is None else json.loads(reply["result"]["content"][0]["text"]).get("error")
 
     def close(self):
@@ -80,7 +84,7 @@ class ApprovalElicitationTests(unittest.TestCase):
         self.addCleanup(self.client.close)
 
     def refuse(self, answer):
-        error = self.client.screenshot(answer)
+        error = self.client.read(answer)
         if not self.client.questions:
             self.skipTest(f"no app shows this test, or this Mac already has an answer: {error and error['code']}")
         self.assertEqual((error["code"], error["delivered"]), ("PERMISSION_DENIED", False))
@@ -124,7 +128,7 @@ class ApprovalElicitationTests(unittest.TestCase):
         # Reading is refused by the same check as input, and cannot do harm if the check is broken.
         def attack():
             for app in host_apps():
-                reply = other.call("tools/call", {"name": "mac_find", "arguments": {"app": app, "role": "AXButton", "limit": 1}}, {})
+                reply = other.call("tools/call", {"name": "mac_wait", "arguments": {**WAIT, "app": app}}, {})
                 seen.append(json.loads(reply["result"]["content"][0]["text"]).get("error") or {"message": "it was read"})
 
         self.client.while_open = attack
@@ -136,9 +140,18 @@ class ApprovalElicitationTests(unittest.TestCase):
         attack()
         self.assertFalse([error for error in seen if "showing the user a question" in error["message"]])
 
+    def test_a_paused_read_does_not_ask(self):
+        self.client.delay = 0
+        reply = self.client.call("tools/call", {"name": "mac_find", "arguments": {"app": "com.apple.finder", "role": "AXButton"}},
+                                 {"action": "cancel"})
+        error = json.loads(reply["result"]["content"][0]["text"]).get("error") or {}
+        if "input is paused" not in error.get("message", ""):
+            self.skipTest("agent input is not paused")
+        self.assertEqual(self.client.questions, [])
+
     def test_cancelling_the_call_withdraws_the_question(self):
         self.refuse({"action": "cancel"})
-        withdrawn = self.client.screenshot(None)
+        withdrawn = self.client.read(None)
         self.assertEqual(withdrawn["method"], "notifications/cancelled")
         self.assertIn("result", self.client.call("tools/call", {"name": "mac_status", "arguments": {}}))
 

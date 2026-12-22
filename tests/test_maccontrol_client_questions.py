@@ -171,7 +171,7 @@ class HelperTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"MACCONTROL_APPROVAL_PROMPTS": "client"}):
             session = MacControlMCPSession([HELPER], on_question=questions.append)
         with session:
-            result = session("mac_screenshot", {})
+            result = session("mac_wait", {"app": "com.apple.finder", "text": "synthetic text that is not there", "timeout_seconds": 0.5})
         if not questions:
             self.skipTest("no app shows this test, or this Mac already has an answer")
         self.assertIn(len(questions[0].choices), (2, 3))
