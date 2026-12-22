@@ -49,7 +49,7 @@ A successful call returns one JSON object, as the result's `structuredContent` a
 
 ### `mac_status`
 
-Reports Accessibility and Screen Recording permission, whether the screen is locked (`screen_locked` and `screen_locked_reason`), whether this server process can reach the desktop session at all (`desktop_session_available`), the Screen Curtain's state (`curtain_state`), the frontmost app, the main display's size, every display in use (`displays`), the cursor position, and the size of the last screenshot. It takes no parameters and changes nothing. Call it first in every session.
+Reports Accessibility and Screen Recording permission, whether the screen is locked (`screen_locked` and `screen_locked_reason`), whether this server process can reach the desktop session at all (`desktop_session_available`), the Screen Curtain's state (`curtain_state`), whether agent input is paused because you have taken control (`input_paused`), the frontmost app, the main display's size, every display in use (`displays`), the cursor position, and the size of the last screenshot. It takes no parameters and changes nothing. Call it first in every session.
 
 When `desktop_session_available` is `false`, the server was started somewhere that cannot reach the desktop, such as a command sandbox or an SSH login. `screen_locked` is then `true` only so that input is refused; it does not mean the Mac is locked. Start the server in the logged-in desktop session, outside the sandbox.
 
@@ -360,11 +360,11 @@ In the conversation, the call waits up to 5 minutes. If you close the question, 
 
 While the question is open, no agent can use the app that shows it, so another agent cannot answer for you. MacControl.app opens its own window instead when:
 
-- the client does not support questions. The ordinary chat in Claude Desktop supports them only when Anthropic has turned that feature on for your account;
+- the client does not support questions. Claude Desktop, including its Code tab, shows them only when Anthropic has turned that feature on. On 2026-12-22 the Code tab did not show them, whether or not `mac-control` was also in the desktop configuration, so removing that entry does not help;
 - the client turns the question down by itself, within 0.7 seconds;
 - MacControl cannot tell which app the client runs in, for example under tmux.
 
-A program of your own can show the questions too: see `clients/maccontrol_ask_cli.py`. Show the question in a window of the program itself, or in the terminal it runs in: that is the app MacControl protects while the question is open. If it would appear anywhere else, such as in a web page, do not declare elicitation. The program must leave the answer to a person. MacControl cannot tell who answered.
+A program of your own can show the questions too: see `clients/maccontrol_ask_cli.py`. Show the question in a window of the program itself, or in the terminal it runs in: that is the app MacControl protects while the question is open. If it would appear anywhere else, such as in a web page, do not declare elicitation. The program must leave the answer to a person. MacControl cannot tell who answered. The same holds for its own window: agents cannot answer it through MacControl, but another program that can click your screen can.
 
 With the MacControl window, the call waits up to 8 seconds. Without an answer it returns `PERMISSION_DENIED` and sends nothing; the question stays open for 30 minutes, so the agent can try again after you answer. If you will be away, approve the apps first.
 
@@ -388,7 +388,7 @@ A refused call returns `BUSY` with the seconds to wait, and sends nothing. After
 
 In a browser the whole app counts, so agents also wait when you use another tab. An action that is already running finishes first, and an action sent within about a quarter of a second of your input can still reach the app. `mac_curtain_enable` and `mac_request_screen_recording` also wait for 30 seconds without local input. If MacControl.app stops responding, agents are refused after 15 seconds; if it is not running, nothing tracks your use and agents do not give way.
 
-Every agent still pauses, until you return control from the menu, when you choose **Stop Queued MacControl Input**, when someone uses the Mac while the Screen Curtain is on, when MacControl cannot monitor local input, or when you use the Mac while a Helper from before 0.128.21 is running. Only that last case needs the client restarted.
+Every agent still pauses, until you return control from the menu or at the top of the MacControl window, when you choose **Stop Queued MacControl Input**, when someone uses the Mac while the Screen Curtain is on, when MacControl cannot monitor local input, or when you use the Mac while a Helper from before 0.128.21 is running. Only that last case needs the client restarted.
 
 #### Which apps agents used
 
@@ -511,7 +511,7 @@ Give `role`, `text`, or both. Searches every window of the app, the focused one 
 | `state` | `present` or `absent` | Wait for a match to appear (default) or for none to be left |
 | `timeout_seconds` | number, 0.5 to 30 | How long to wait; default 10 |
 
-Checks about four times a second, looking up the app's windows each time, so a dialog that opens in a new window is found. With `present`, returns the matches with refs as soon as one appears. With `absent`, it returns only once a full search finds nothing. If time runs out, it fails with `TIMEOUT`, or with `APP_UNRESPONSIVE` when the app did not answer during the last check, since then nothing is known about the element. Use it after an action, for example to wait for a sheet to open or for a progress indicator to go away, instead of reading `mac_ui_tree` repeatedly.
+Checks about four times a second, looking up the app's windows each time, so a dialog that opens in a new window is found. With `present`, returns the matches with refs as soon as one appears. With `absent`, it returns only once a full search finds nothing. If time runs out, it fails with `TIMEOUT`, or with `APP_UNRESPONSIVE` when the app did not answer during the last check, since then nothing is known about the element. If other agents kept the app busy the whole time, so that it was never checked, it fails with `BUSY`. While you have control it fails at once with `SETUP_PROBLEM`. Use it after an action, for example to wait for a sheet to open or for a progress indicator to go away, instead of reading `mac_ui_tree` repeatedly.
 
 ```json
 {"app": "TextEdit", "role": "sheet", "timeout_seconds": 5}
@@ -652,7 +652,7 @@ The Screen Curtain is a black cover that MacControl.app puts over every display,
 | `preparing`, `releasing` | Nothing but `mac_status` and `mac_curtain_status`, while the curtain is being put up or taken down. Other tools fail with `SETUP_PROBLEM` |
 | `fault` | The same, until the person at the Mac presses the shortcut again. This also covers a curtain the server cannot confirm: MacControl.app has stopped updating it, its panels do not cover every display, or panels still show while the curtain is recorded as off |
 
-Covering the displays with the shortcut does not pause agents. Any other key, the mouse, or using the shortcut to restore the displays hands control to you, and agents stay paused until you return control from the MacControl menu. Press the keys within about a second; a slower press pauses agents too.
+Covering the displays with the shortcut does not pause agents. Any other key, the mouse, or using the shortcut to restore the displays hands control to you, and agents stay paused until you return control from the MacControl menu or at the top of its window. Press the keys within about a second; a slower press pauses agents too.
 
 With **Lock the Mac When Someone Uses It** on in the MacControl menu, any keyboard or mouse input at the Mac while the curtain is active, other than its shortcut and the modifier keys, locks the Mac within about half a second, as Control-Command-Q does. That first key or click still reaches the app behind the curtain. Unlocking it then restores the displays, since the person who unlocked it is you. Input from another program that posts keyboard or mouse events also counts, while agents' background input does not. If the Mac does not lock within 3 seconds, the curtain stays and agents pause. The setting is off by default.
 

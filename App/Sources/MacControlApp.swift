@@ -221,13 +221,7 @@ private struct MenuContent: View {
         } header: {
             Text("Control Handoff")
         }
-        .alert("Restart All Agent and MCP Clients Before Returning Control?",
-               isPresented: $showingReturnControlConfirmation) {
-            Button("Cancel", role: .cancel) {}
-            Button("I Restarted All Agent and MCP Clients; Return Control") { handoff.returnControl() }
-        } message: {
-            Text("Stop and restart every agent and MCP client connected to MacControl before returning control. At least one of them still runs a Helper from before MacControl 0.128.21, which can use an old screenshot or Accessibility reference and cannot tell which app you are using.")
-        }
+        .returnControlConfirmation(isPresented: $showingReturnControlConfirmation)
         OperationPromptOverviewMenuSection()
         Section {
             Label {

@@ -903,7 +903,7 @@ private final class MacControlServer: MCPServer {
     private static let dialogInspectFilenameOptInError =
         "include_filenames must be an exact boolean; pass true only to inspect selected AX filenames."
     private static let userHandoffPausedMessage =
-        "MacControl input is paused because the user has taken control. Return control from the MacControl menu bar before sending input; capture a fresh screenshot or Accessibility observation afterward."
+        "MacControl input is paused because the user has taken control. Ask them to return control in the MacControl window or its menu bar menu; capture a fresh screenshot or Accessibility observation afterward."
 
     let name = "mac-control"
     private var mcpClient: MCPClient?
@@ -1198,13 +1198,14 @@ private final class MacControlServer: MCPServer {
             ],
             [
                 "name": "mac_status",
-                "description": "Report macOS Screen Recording and Accessibility permission, whether the screen is locked, the frontmost app, the displays, and this responding Helper's retained computer-use screenshot observation count and estimated image bytes. The observation counts are local to this Helper, not a cross-client total; tokens and target identities are omitted. Call this before controlling the Mac. While screen_locked is true, mouse and keyboard tools refuse to send input.",
+                "description": "Report macOS Screen Recording and Accessibility permission, whether the screen is locked, whether the user has paused agent input, the frontmost app, the displays, and this responding Helper's retained computer-use screenshot observation count and estimated image bytes. The observation counts are local to this Helper, not a cross-client total; tokens and target identities are omitted. Call this before controlling the Mac. While screen_locked is true, mouse and keyboard tools refuse to send input.",
                 "inputSchema": ["type": "object", "properties": [:], "additionalProperties": false],
                 "outputSchema": output([
                     "screen_recording": boolean, "accessibility": boolean, "display_available": boolean,
                     "desktop_session_available": ["type": "boolean", "description": "False when this server process cannot reach the macOS desktop session, for example inside a command sandbox or over SSH. screen_locked is then true only to refuse input, and the display and curtain values do not describe the real desktop."],
                     "screen_locked": ["type": "boolean", "description": "While true, mouse and keyboard tools refuse to send input. See screen_locked_reason; it is also true when desktop_session_available is false."],
                     "curtain_state": ["type": "string", "enum": ["off", "preparing", "active", "releasing", "fault"]],
+                    "input_paused": ["type": "boolean", "description": "While true, the user has taken control or the handoff state cannot be read. Input is refused with SETUP_PROBLEM, and so are most reads once MacControl confirms the pause. Ask the user to return control in MacControl; do not keep trying."],
                     "screen_locked_reason": optionalString, "frontmost_app": optionalString, "frontmost_bundle_id": optionalString,
                     "main_display": rectangle.merging(["description": "In screen points."]) { $1 },
                     "displays": ["type": "array", "description": "Displays in use, main display first; pass index as mac_screenshot display. Frames are in screen points.",
@@ -1224,7 +1225,7 @@ private final class MacControlServer: MCPServer {
                                  "maximum_observations", "maximum_estimated_image_bytes",
                                  "maximum_age_seconds"]),
                     "cursor_display": point, "cursor_screenshot": point
-                ], required: ["screen_recording", "accessibility", "display_available", "desktop_session_available", "screen_locked", "curtain_state", "main_display", "displays", "computer_use_observations"]),
+                ], required: ["screen_recording", "accessibility", "display_available", "desktop_session_available", "screen_locked", "curtain_state", "input_paused", "main_display", "displays", "computer_use_observations"]),
                 "annotations": readsOnly
             ],
             [
@@ -2351,8 +2352,8 @@ private final class MacControlServer: MCPServer {
             hasObservationScope: handoffObservationScope != nil,
             mutatingMenuOperation: mutatingMenuOperation)
         let requiresMutationLock = lockPlan.requiresLock
-        // A pause refuses the call anyway, so the person is not asked first.
-        if requiresMutationLock, userHandoffIsPaused(),
+        // A pause refuses the call anyway, so the person is not asked first. A wait takes its lock for each check.
+        if requiresMutationLock || name == "mac_wait", userHandoffIsPaused(),
            try isUserHandoffMutation(name, args: args, mutatingMenuOperation: mutatingMenuOperation)
             || userActivityScope(UserActivityRoute.resolve(tool: name, arguments: args, mutatingMenuOperation: mutatingMenuOperation)) != .none
             || inputLockIsTaken(),
@@ -3441,6 +3442,8 @@ private final class MacControlServer: MCPServer {
         info["screen_locked"] = blockReason != nil
         info["screen_locked_reason"] = blockReason ?? NSNull()
         info["curtain_state"] = curtainCheck().phase.rawValue
+        // Input is refused as well while the state cannot be read.
+        info["input_paused"] = (try? UserHandoffStateStore.read())?.isPaused ?? true
         info["displays"] = displayList().enumerated().map { index, id -> [String: Any] in
             let frame = CGDisplayBounds(id)
             return ["index": index + 1, "id": Int(id), "main": id == display, "x": frame.origin.x, "y": frame.origin.y,
@@ -15773,14 +15776,22 @@ private final class MacControlServer: MCPServer {
         var sawIncomplete = false
         var unanswered = false
         var sawReadError = false
+        var checked = false
+        let busyMessage = "Another mac-control server kept using this app or the shared input channel, so it was never checked. Try again."
         repeat {
             try cancellation.check()
             guard let observation = try waitPollObservation(scope: scope, query: query,
                                                             policyTarget: policyTarget,
                                                             deadline: deadline) else {
+                // Control may be taken during the wait, and nothing can be read until it is returned.
+                if userHandoffIsPaused(), try inputLockIsTaken() { throw lockTimeoutFailure(busyMessage: busyMessage) }
+                if NSRunningApplication(processIdentifier: scope.pid) == nil {
+                    throw ToolFailure("The app quit while waiting.", .staleRef)
+                }
                 RunLoop.current.run(until: min(deadline, Date().addingTimeInterval(0.05)))
                 continue
             }
+            checked = true
             let result = observation.result
             if state == "present", !result.found.isEmpty {
                 return ["app": scope.app?.localizedName ?? "Unknown", "state": state,
@@ -15800,6 +15811,8 @@ private final class MacControlServer: MCPServer {
             }
             RunLoop.current.run(until: min(deadline, Date().addingTimeInterval(0.25)))
         } while Date() < deadline
+        // An app that was never read says nothing about whether the element is there.
+        guard checked else { throw lockTimeoutFailure(busyMessage: busyMessage) }
         if unanswered {
             throw visualKeyboardFailure("\(scope.app?.localizedName ?? "The app") did not answer Accessibility requests during the last check, so after \(seconds) seconds it is not known whether \(state == "present" ? "a matching element appeared" : "the matching elements went away"). It may be busy; inspect a fresh background screenshot before any further input.", .appUnresponsive, appName: scope.app?.localizedName ?? "Unknown")
         }
