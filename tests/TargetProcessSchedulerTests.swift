@@ -263,14 +263,17 @@ private enum TargetProcessSchedulerTests {
         }
         let timeoutPolicyCallCount = source.components(separatedBy: "throw lockTimeoutFailure(").count - 1
         check("every required lock timeout path uses the handoff-aware failure helper",
-              timeoutPolicyCallCount == 3)
+              timeoutPolicyCallCount == 4)
+        check("every shared input wait stops as soon as the user has control",
+              source.components(separatedBy: "stopWaiting: userHandoffIsPaused").count - 1 == 3
+                && source.contains("guard !userHandoffIsPaused() else {"))
         check("curtain enable timeout uses the handoff-aware failure policy",
               source.contains("busyMessage: \"Another mac-control server is still using the shared input channel; the Screen Curtain was not requested. Try again.\")"))
         check("target process timeout uses the handoff-aware failure policy",
               source.contains("targetProcessScheduler.acquire(")
                 && source.contains("busyMessage: \"Another mac-control server is using this app or the shared input channel. Try again.\")"))
         check("global input timeout uses the handoff-aware failure policy",
-              source.contains("inputLock.lock(timeout: inputLockSeconds, cancellation: cancellation) else {")
+              source.contains("inputLock.lock(timeout: inputLockSeconds, cancellation: cancellation,")
                 && source.contains("busyMessage: \"The shared input lock remained held by another mac-control server after this call waited"))
         check("timeout policy re-reads handoff state for every locked operation",
               source.contains("let handoffState: UserHandoffState? = try? UserHandoffStateStore.read()")
@@ -581,6 +584,16 @@ private enum TargetProcessSchedulerTests {
         let legacyAfterTimeout = tryStartGlobal(scope: scope, identity: target)
         let timeoutReleased = legacyAfterTimeout?.readLine(timeout: 1) == "ACQUIRED"
         legacyAfterTimeout?.releaseAndWait()
+
+        let stopStarted = Date()
+        let stoppedEarly = (try? TargetProcessScheduler(globalLockName: scope).acquire(
+            target, timeout: 5, cancellation: Cancellation(), stopWaiting: { true })) == nil
+            && Date().timeIntervalSince(stopStarted) < 2
+        let legacyAfterStop = tryStartGlobal(scope: scope, identity: target)
+        let stopReleased = legacyAfterStop?.readLine(timeout: 1) == "ACQUIRED"
+        legacyAfterStop?.releaseAndWait()
+        check("a wait told to stop gives up early and releases the shared input lease",
+              stoppedEarly && stopReleased)
 
         guard let cancelBlocker = startChild(mode: "target-only", scope: scope,
                                              identity: cancelledTarget, windowID: 52),

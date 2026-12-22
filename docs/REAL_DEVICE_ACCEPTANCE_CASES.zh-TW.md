@@ -175,6 +175,7 @@
 
 ### HANDOFF-01：使用者接手、交還、停止佇列與本機 HID 自動暫停
 
+- **2026-12-22 部分實機結果（已安裝的 0.128.18／build 250）：**使用者接手期間，`mac_key`、`mac_type_text`、`mac_scroll`、`mac_ax_action`、`mac_ui_tree`、`mac_window`、`mac_computer_use` 對不存在的 App 名稱各呼叫一次，全部以 `SETUP_PROBLEM`、`delivered=false` 拒絕，但各等了約 10 秒。0.128.19 改為偵測到暫停就立刻拒絕。自動暫停、交還、舊截圖／ref 失效及排隊呼叫仍為 NOT RUN。
 - **狀態：IMPLEMENTED LOCALLY（0.114.0/build 200；選單列 handoff、跨程序輸入鎖 acknowledgement、epoch invalidation、HID 鍵鼠活動、前景 App 身分輪詢及 `NSWorkspace.didActivateApplicationNotification`）；合成 detector／activation observer tests：PASS；本次真實鍵鼠／GUI 結果：NOT RUN。**啟動時建立 HID 與前景 App 身分基準；HID 路徑只讀事件年齡，前景 App 啟用通知即時比對 bundle ID、PID 與可用的程序啟動時間，並保留每 0.25 秒輪詢作為備援；不讀按鍵或視窗內容。任一路徑發現新活動、前景程序改變或身分無法確認時，沿用既有 pause acknowledgement。暫停後不自動恢復；使用者明確交還控制權時建立新基準。GUI／裝置上的前景切換與鍵鼠驗收仍為 NOT RUN；切換後重觀察及依目標 App 調整仍未實作。
 - **環境與前置條件：**使用已解鎖、閒置的登入桌面；只啟動本專案的 `BackgroundInputFixture.app`、MacControl.app 與本機 Helper。所需權限必須已存在；不要求或變更 TCC。任何桌面狀態不明、fixture 不唯一或輸入鎖未確認時停止並記 `SKIP`。
 - **操作步驟：**本案例尚未執行。未來僅在使用者明確安排的本機驗收時啟動合成 `BackgroundInputFixture.app`、MacControl.app 與本機 Helper；先在 MacControl 啟動後不操作，確認啟動前的舊事件不會立即暫停，再分別對 fixture 執行一次一般鍵盤輸入、只按下／放開 Shift 等修飾鍵（不輸入文字），以及一次滑鼠操作，確認三種新活動都會透過選單顯示 paused／等待及既有 acknowledgement。再安排一次合成前景 App 身分切換，確認即使沒有新 HID event，啟用通知可在輪詢前暫停；同 bundle 新 PID／啟動時間及通知身分缺失的 fail-closed 結果由離線測試覆蓋，live case 不偽造無效系統通知。停止操作並等候多個輪詢週期，確認不會自動恢復；只有既有「Return Control to MacControl」確認流程完成後才恢復。接著在 fixture 的合成表單取得新 `mac_screenshot`／`mac_computer_use` 截圖，並取得一組 AX refs。從選單列按「暫停 MacControl 輸入」；若顯示等待，等到選單確認已交接後才碰 fixture。確認另一個 Helper 無法取得共享輸入鎖。先嘗試一次使用暫停前的 screenshot ID 執行 click，再嘗試舊 AX ref；兩次都不得到達 receiver。將焦點移至 fixture 的另一個合成欄位。按「交還控制權」，確認對話框明確要求重啟所有連線 agent/MCP clients，先按取消並確認仍暫停、共享鎖仍由 App 持有。停止並重新啟動本案例使用的所有 agent/MCP clients，再次按「交還控制權」，確認已重啟的聲明後才繼續。返回已確認狀態後，新 Helper 必須重新取得 screenshot／AX tree，才可對新指定欄位輸入一次固定合成標記。不要以舊版 Helper 測交還後的舊 ref；舊版流程無法由 App 偵測，另由離線 regression 測試驗證目前版本 Helper 的 epoch invalidation。另用兩個本機 Helper 形成已持有輸入鎖與排隊輸入的情境，再按暫停，確認排隊呼叫在鎖釋出後被拒絕且選單只在取得鎖 acknowledgement 後報告交接完成。
@@ -269,7 +270,8 @@
 
 ### CURTAIN-01：螢幕簾幕與控制交接
 
-- **狀態：0.128.18／build 250 本機 CI 通過（2026-12-22）；簾幕與交接的協調沒有自動測試，實機驗收 NOT RUN。**對應功能計畫第 5、7 項。
+- **狀態：0.128.18／build 250 本機 CI 通過（2026-12-22）；簾幕與交接的協調沒有自動測試。實機驗收 PARTIAL：步驟 3 PASS，步驟 0、1、2、4 NOT RUN。**對應功能計畫第 5、7 項。
+- **2026-12-22 步驟 3（已安裝的 0.128.18／build 250）：**控制權在使用者時呼叫一次 `mac_curtain_enable`，10.1 秒後以 `SETUP_PROBLEM`、`delivered=false` 拒絕；其間每 0.5 秒讀取的簾幕狀態共 60 次，都是 `off`。操作者不在場且沒有 SSH，經使用者同意改用計時保護（45 秒後簾幕不是 `off` 就結束 MacControl.app）；它沒有觸發，因此未驗證能否恢復黑屏。
 - **修正的問題：**`mac_curtain_enable` 原本在整次呼叫期間持有輸入鎖，MacControl.app 因此無法取得同一個鎖來覆蓋螢幕，請求必定逾時。使用者接手控制時，App 會一直持有輸入鎖，所以簾幕也無法移除；開著「有人使用時鎖定 Mac」時，解鎖後同樣無法恢復畫面。
 - **環境與前置條件：**ACC-PRE-01 通過；App 與 Helper 皆為 0.128.18 以上，所有 MCP 客戶端已重啟；沒有錄影進行中。操作者在 Mac 前，並已準備另一台裝置可用 SSH 登入，以便畫面無法恢復時結束 MacControl.app。
 - **操作步驟：**
