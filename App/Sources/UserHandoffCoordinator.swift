@@ -18,6 +18,9 @@ final class UserHandoffCoordinator: ObservableObject {
     private var hasStarted = false
     private var acknowledgedPauseLock: SharedLock?
     private var localHIDActivityDetector = LocalHIDActivityDetector()
+    private var curtainShortcutPolicy = CurtainShortcutActivityPolicy()
+    /// Set by the Screen Curtain. Until then its shortcut gets no exemption from the automatic pause.
+    var curtainIsOff: () -> Bool = { false }
     private var frontmostApplicationChangeDetector = FrontmostApplicationChangeDetector()
     private lazy var frontmostApplicationActivationMonitor = FrontmostApplicationActivationMonitor(
         notificationCenter: NSWorkspace.shared.notificationCenter,
@@ -193,7 +196,46 @@ final class UserHandoffCoordinator: ObservableObject {
         }
     }
 
+    /// The person at the Mac pressed the shortcut that covers the displays. Agents are meant to continue behind the
+    /// curtain, so this key press does not hand control over. It never ends a pause that has already started.
+    func curtainShortcutWillCoverDisplays() {
+        guard !isPaused, !isChanging else { return }
+        let uptime = ProcessInfo.processInfo.systemUptime
+        // A click or movement just before the shortcut still means someone is using the Mac.
+        guard !mouseMovedSinceBaseline(at: uptime) else { return }
+        curtainShortcutPolicy.shortcutPressed(at: uptime)
+        if !restartLocalHIDActivityBaseline() {
+            change(to: true, issueAfterSuccess: localHIDMonitoringUnavailableMessage)
+        }
+    }
+
+    private func mouseMovedSinceBaseline(at uptime: TimeInterval) -> Bool {
+        localHIDActivityDetector.isNewerThanBaseline(
+            age: Self.minimumHIDEventAge(for: Self.mouseHIDEventTypes), at: uptime)
+    }
+
+    private func curtainShortcutDecision() -> CurtainShortcutActivityPolicy.Decision {
+        let uptime = ProcessInfo.processInfo.systemUptime
+        let keyDownAge = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown)
+        return curtainShortcutPolicy.decide(
+            curtainIsOff: curtainIsOff(),
+            keyDown: localHIDActivityDetector.isNewerThanBaseline(age: keyDownAge, at: uptime),
+            mouse: mouseMovedSinceBaseline(at: uptime),
+            modifiers: Self.heldModifiers(), at: uptime)
+    }
+
+    private static func heldModifiers() -> CurtainShortcutModifiers {
+        let flags = CGEventSource.flagsState(.hidSystemState)
+        return CurtainShortcutModifiers(control: flags.contains(.maskControl), option: flags.contains(.maskAlternate),
+                                        command: flags.contains(.maskCommand), shift: flags.contains(.maskShift))
+    }
+
     private func establishLocalHIDActivityBaseline() -> Bool {
+        curtainShortcutPolicy.reset()
+        return restartLocalHIDActivityBaseline()
+    }
+
+    private func restartLocalHIDActivityBaseline() -> Bool {
         localHIDActivityDetector.start(
             sample: currentLocalHIDActivitySample(),
             at: ProcessInfo.processInfo.systemUptime
@@ -228,8 +270,21 @@ final class UserHandoffCoordinator: ObservableObject {
         )
         switch result {
         case .noActivity:
-            break
-        case .keyboardActivity, .mouseActivity:
+            curtainShortcutPolicy.noActivity(modifiers: Self.heldModifiers())
+        case .keyboardActivity:
+            switch curtainShortcutDecision() {
+            case .pause:
+                change(to: true)
+                return
+            case .wait:
+                break
+            case .accept:
+                guard restartLocalHIDActivityBaseline() else {
+                    change(to: true, issueAfterSuccess: localHIDMonitoringUnavailableMessage)
+                    return
+                }
+            }
+        case .mouseActivity:
             change(to: true)
             return
         case .unavailable:

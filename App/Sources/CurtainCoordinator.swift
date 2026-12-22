@@ -82,6 +82,11 @@ final class CurtainCoordinator: ObservableObject {
         ownerStartedAt = NSRunningApplication(processIdentifier: getpid())?.launchDate?.timeIntervalSince1970 ?? 0
         phase = CurtainOwnerStateStore.reading().recorded
         installRecoveryHotKey()
+        UserHandoffCoordinator.shared.curtainIsOff = { [weak self] in
+            // Without a registered shortcut, those keys are ordinary local input.
+            guard let self, self.hotKey != nil else { return false }
+            return self.phase == .off
+        }
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
         ) { [weak self] _ in
@@ -126,6 +131,7 @@ final class CurtainCoordinator: ObservableObject {
         lastHotKeyAt = Date()
         switch phase {
         case .off:
+            UserHandoffCoordinator.shared.curtainShortcutWillCoverDisplays()
             enable()
         case .active:
             restore()

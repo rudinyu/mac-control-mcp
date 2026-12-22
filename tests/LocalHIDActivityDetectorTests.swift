@@ -13,6 +13,9 @@ struct LocalHIDActivityDetectorTests {
         smallSamplingDriftDoesNotPause()
         firstObservedActivityAfterAnEmptyBaselineIsDetected()
         invalidSamplesFailClosedUntilReinitialized()
+        curtainShortcutContinuesAgents()
+        otherInputStillPausesAroundCurtainShortcut()
+        baselineComparisonFailsClosed()
 
         if failures.isEmpty {
             print("LocalHIDActivityDetectorTests: all checks passed")
@@ -165,6 +168,64 @@ struct LocalHIDActivityDetectorTests {
                 at: 61.2
             ) == .unavailable
         )
+    }
+
+    private static let shortcut = CurtainShortcutModifiers(control: true, option: true, command: true)
+
+    private static func curtainShortcutContinuesAgents() {
+        var policy = CurtainShortcutActivityPolicy()
+        check("a first modifier waits for the shortcut", policy.decide(
+            curtainIsOff: true, keyDown: false, mouse: false,
+            modifiers: CurtainShortcutModifiers(control: true), at: 10) == .wait)
+        check("F12 seen before the shortcut callback waits", policy.decide(
+            curtainIsOff: true, keyDown: true, mouse: false, modifiers: shortcut, at: 10.25) == .wait)
+        policy.shortcutPressed(at: 10.3)
+        check("releasing keys is accepted after the curtain is on", policy.decide(
+            curtainIsOff: false, keyDown: false, mouse: false,
+            modifiers: CurtainShortcutModifiers(command: true), at: 10.5) == .accept)
+        check("the last release ends the exemption", policy.decide(
+            curtainIsOff: false, keyDown: false, mouse: false,
+            modifiers: CurtainShortcutModifiers(), at: 10.75) == .accept)
+        check("the next modifier pauses", policy.decide(
+            curtainIsOff: false, keyDown: false, mouse: false,
+            modifiers: CurtainShortcutModifiers(control: true), at: 11) == .pause)
+    }
+
+    private static func otherInputStillPausesAroundCurtainShortcut() {
+        func decide(accepted: Bool = false, off: Bool = true, key: Bool = false, mouse: Bool = false,
+                    _ modifiers: CurtainShortcutModifiers) -> CurtainShortcutActivityPolicy.Decision {
+            var policy = CurtainShortcutActivityPolicy()
+            if accepted { policy.shortcutPressed(at: 20) }
+            return policy.decide(curtainIsOff: off, keyDown: key, mouse: mouse, modifiers: modifiers, at: 20.25)
+        }
+        check("an ordinary key pauses", decide(key: true, CurtainShortcutModifiers()) == .pause)
+        check("Command with a key pauses", decide(key: true, CurtainShortcutModifiers(command: true)) == .pause)
+        check("Shift pauses", decide(CurtainShortcutModifiers(shift: true)) == .pause)
+        check("a tapped modifier pauses", decide(CurtainShortcutModifiers()) == .pause)
+        check("the mouse pauses while modifiers are held", decide(mouse: true, shortcut) == .pause)
+        check("uncovering the displays pauses", decide(off: false, key: true, shortcut) == .pause)
+        check("typing right after the shortcut pauses", decide(accepted: true, off: false, key: true,
+                                                              CurtainShortcutModifiers()) == .pause)
+        check("the mouse right after the shortcut pauses", decide(accepted: true, off: false, mouse: true,
+                                                                 CurtainShortcutModifiers()) == .pause)
+        var slow = CurtainShortcutActivityPolicy()
+        _ = slow.decide(curtainIsOff: true, keyDown: false, mouse: false, modifiers: shortcut, at: 30)
+        check("modifiers held without F12 pause", slow.decide(
+            curtainIsOff: true, keyDown: false, mouse: false, modifiers: shortcut, at: 31.1) == .pause)
+        var held = CurtainShortcutActivityPolicy()
+        held.shortcutPressed(at: 40)
+        check("keys held long after the shortcut pause", held.decide(
+            curtainIsOff: false, keyDown: false, mouse: false, modifiers: shortcut, at: 42.1) == .pause)
+    }
+
+    private static func baselineComparisonFailsClosed() {
+        var detector = LocalHIDActivityDetector()
+        check("no baseline counts as activity", detector.isNewerThanBaseline(age: 5, at: 1))
+        check("baseline is accepted", detector.start(sample: LocalHIDActivitySample(keyboardAge: 1, mouseAge: 1), at: 50))
+        check("an older event is not activity", !detector.isNewerThanBaseline(age: 1.5, at: 50.5))
+        check("a newer event is activity", detector.isNewerThanBaseline(age: 0.1, at: 50.5))
+        check("no event ever is not activity", !detector.isNewerThanBaseline(age: .infinity, at: 50.5))
+        check("an unreadable age counts as activity", detector.isNewerThanBaseline(age: .nan, at: 50.5))
     }
 
     private static func check(_ name: String, _ condition: @autoclosure () -> Bool) {
