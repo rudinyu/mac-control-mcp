@@ -36,6 +36,8 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
+from protocol_environment import NO_DESKTOP_SESSION, desktop_session_missing
+
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD_ROOT = ROOT / ".build"
@@ -1124,6 +1126,8 @@ class AXTextSelectionLiveAcceptance(unittest.TestCase):
             mcp.notify("notifications/initialized")
 
             baseline = require_success(mcp, "mac_status", {})
+            if desktop_session_missing(baseline):
+                self.skipTest(NO_DESKTOP_SESSION)
             if baseline.get("screen_locked") is not False:
                 self.skipTest("The desktop lock state must be known and unlocked")
             if baseline.get("curtain_state") != "off":

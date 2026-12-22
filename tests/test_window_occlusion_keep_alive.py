@@ -46,6 +46,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from protocol_environment import NO_DESKTOP_SESSION, desktop_session_missing
+
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD_ROOT = ROOT / ".build"
@@ -515,6 +517,8 @@ def active_app_pid(mcp: MCPStdio, bundle_id: str) -> int:
 
 def assert_desktop_ready(test: unittest.TestCase, status: dict[str, Any],
                          original_bundle: str | None = None, original_name: str | None = None) -> None:
+    if original_bundle is None and desktop_session_missing(status):
+        test.skipTest(f"Desktop preflight refused: {NO_DESKTOP_SESSION}")
     required_false = {"screen_locked": False}
     for key, expected in required_false.items():
         if status.get(key) is not expected:

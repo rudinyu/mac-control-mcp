@@ -1194,7 +1194,8 @@ private final class MacControlServer: MCPServer {
                 "inputSchema": ["type": "object", "properties": [:], "additionalProperties": false],
                 "outputSchema": output([
                     "screen_recording": boolean, "accessibility": boolean, "display_available": boolean,
-                    "screen_locked": ["type": "boolean", "description": "While true, mouse and keyboard tools refuse to send input."],
+                    "desktop_session_available": ["type": "boolean", "description": "False when this server process cannot reach the macOS desktop session, for example inside a command sandbox or over SSH. screen_locked is then true only to refuse input, and the display and curtain values do not describe the real desktop."],
+                    "screen_locked": ["type": "boolean", "description": "While true, mouse and keyboard tools refuse to send input. See screen_locked_reason; it is also true when desktop_session_available is false."],
                     "curtain_state": ["type": "string", "enum": ["off", "preparing", "active", "releasing", "fault"]],
                     "screen_locked_reason": optionalString, "frontmost_app": optionalString, "frontmost_bundle_id": optionalString,
                     "main_display": rectangle.merging(["description": "In screen points."]) { $1 },
@@ -1215,7 +1216,7 @@ private final class MacControlServer: MCPServer {
                                  "maximum_observations", "maximum_estimated_image_bytes",
                                  "maximum_age_seconds"]),
                     "cursor_display": point, "cursor_screenshot": point
-                ], required: ["screen_recording", "accessibility", "display_available", "screen_locked", "curtain_state", "main_display", "displays", "computer_use_observations"]),
+                ], required: ["screen_recording", "accessibility", "display_available", "desktop_session_available", "screen_locked", "curtain_state", "main_display", "displays", "computer_use_observations"]),
                 "annotations": readsOnly
             ],
             [
@@ -2962,7 +2963,10 @@ private final class MacControlServer: MCPServer {
         info["computer_use_observations"] = computerUseSessions.status(
             now: ProcessInfo.processInfo.systemUptime
         ).json
-        let blockReason = inputBlockReason()
+        // One read, so the session flag and the block reason always describe the same moment.
+        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+        let blockReason = sessionInputBlockReason(session)
+        info["desktop_session_available"] = desktopSessionAvailable(session)
         info["screen_locked"] = blockReason != nil
         info["screen_locked_reason"] = blockReason ?? NSNull()
         info["curtain_state"] = curtainCheck().phase.rawValue

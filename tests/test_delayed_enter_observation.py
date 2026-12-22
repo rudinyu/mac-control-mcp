@@ -24,6 +24,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
+from protocol_environment import desktop_session_missing  # noqa: E402
 import test_background_input_fixture as fixture  # noqa: E402
 
 
@@ -37,7 +38,7 @@ def delayed_enter_preflight_skip_reason(status: object) -> str | None:
     if not isinstance(status, dict):
         raise ValueError("mac_status result must be an object")
 
-    boolean_fields = ("screen_locked", "display_available", "screen_recording", "accessibility")
+    boolean_fields = ("desktop_session_available", "screen_locked", "display_available", "screen_recording", "accessibility")
     for field in boolean_fields:
         value = status.get(field)
         if field in status and value is not None and type(value) is not bool:
@@ -55,6 +56,8 @@ def delayed_enter_preflight_skip_reason(status: object) -> str | None:
         if field in status and value is not None and not isinstance(value, str):
             raise ValueError(f"mac_status {field} must be a string or null")
 
+    if desktop_session_missing(status):
+        return "no_desktop_session_run_outside_sandbox"
     if status.get("screen_locked") is not False:
         return "screen_lock_state_unknown_or_locked"
     if status.get("display_available") is not True:
@@ -112,6 +115,9 @@ class DelayedEnterPreflightTests(unittest.TestCase):
 
     def test_unavailable_or_unsafe_desktop_prerequisites_skip(self) -> None:
         cases = [
+            ({"desktop_session_available": False, "screen_locked": True, "display_available": False,
+              "curtain_state": "fault"}, "no_desktop_session_run_outside_sandbox"),
+            ({"desktop_session_available": True, "screen_locked": True}, "screen_lock_state_unknown_or_locked"),
             ({"screen_locked": None}, "screen_lock_state_unknown_or_locked"),
             ({"screen_locked": True}, "screen_lock_state_unknown_or_locked"),
             ({"display_available": None}, "display_unavailable"),

@@ -45,6 +45,7 @@ def _fixture_safe_skip_message() -> str:
 
 
 sys.path.insert(0, str(ROOT / "tests"))
+from protocol_environment import desktop_session_missing  # noqa: E402
 import test_background_input_fixture as fixture_helpers  # noqa: E402
 
 
@@ -174,6 +175,8 @@ def _safe_preflight(client) -> tuple[bool, str, dict | None]:
         status = fixture_helpers.require_success(client, "mac_status", {}, timeout=15)
     except Exception:
         return False, "server_status_unavailable", None
+    if desktop_session_missing(status):
+        return False, "no_desktop_session_run_outside_sandbox", status
     if status.get("screen_locked") is not False:
         return False, "desktop_lock_state_unavailable", status
     if status.get("curtain_state") != "off":

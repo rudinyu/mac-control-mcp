@@ -26,6 +26,7 @@ from typing import Mapping
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from protocol_environment import NO_DESKTOP_SESSION, desktop_session_missing
 import test_background_input_fixture as background
 
 
@@ -249,6 +250,8 @@ def _stop_fixture_without_touching_clipboard(mcp, bundle_id: str, process_id: in
 
 def _assert_status_preflight(mcp) -> tuple[str, str, tuple[float, float]]:
     baseline = background.require_success(mcp, "mac_status", {})
+    if desktop_session_missing(baseline):
+        raise AssertionError(NO_DESKTOP_SESSION)
     if baseline.get("screen_locked") is not False or baseline.get("curtain_state") != "off":
         raise AssertionError("The desktop is locked or Screen Curtain is active; no fixture or paste input may start")
     if baseline.get("screen_recording") is not True or baseline.get("accessibility") is not True \

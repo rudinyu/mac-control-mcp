@@ -269,6 +269,28 @@ class MenuPathAXIntegrationRunnerTests(unittest.TestCase):
         self.assertIn("SKIP:", stdout.getvalue())
         self.assertIn("no child was started or settings changed", stdout.getvalue())
 
+    def test_missing_desktop_session_skip_says_to_leave_the_sandbox(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="menu-path-session-preflight-") as temporary:
+            binary = self.write_executable(
+                Path(temporary),
+                "missing-session-preflight",
+                "import sys\n"
+                f"print('MenuPathAXIntegration failed: {runner.DESKTOP_SESSION_PREFLIGHT_FAILURE}', file=sys.stderr)\n"
+                "raise SystemExit(1)\n",
+            )
+            stdout = io.StringIO()
+            with patch.dict(os.environ, {
+                runner.RUN_ENVIRONMENT_VARIABLE: "1",
+                runner.IDLE_ENVIRONMENT_VARIABLE: "1",
+                runner.MUTATION_RUN_ENVIRONMENT_VARIABLE: "",
+                runner.MUTATION_IDLE_ENVIRONMENT_VARIABLE: "",
+            }), contextlib.redirect_stdout(stdout):
+                result = runner.main([str(binary)])
+
+        self.assertEqual(result, 0)
+        self.assertIn("SKIP:", stdout.getvalue())
+        self.assertIn("outside the sandbox", stdout.getvalue())
+
     def test_other_fixture_failure_is_propagated(self) -> None:
         with tempfile.TemporaryDirectory(prefix="menu-path-failure-") as temporary:
             binary = self.write_executable(

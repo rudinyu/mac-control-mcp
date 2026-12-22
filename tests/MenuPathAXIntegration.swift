@@ -438,6 +438,9 @@ private final class FixtureMCPClient {
               let curtainState = status["curtain_state"] as? String else {
             throw FixtureFailure("The MacControl status did not prove Accessibility, unlock, and curtain state.")
         }
+        if status["desktop_session_available"] as? Bool == false {
+            return .desktopSessionMissing
+        }
         guard !screenLocked, curtainState == "off" else {
             return .desktopUnavailable
         }
@@ -670,6 +673,7 @@ private enum FixtureMCPPreflight {
     case ready
     case serverAccessibilityUnavailable
     case desktopUnavailable
+    case desktopSessionMissing
 }
 
 private final class FixtureLeafActionReceiver: NSObject {
@@ -820,6 +824,8 @@ private struct MenuPathAXIntegration {
                     }
                 case .serverAccessibilityUnavailable:
                     throw FixtureFailure("Accessibility permission is not available; no permission prompt or setting change was requested.")
+                case .desktopSessionMissing:
+                    throw FixtureFailure("This server process cannot reach the macOS desktop session; no fixture child or menu action was started.")
                 case .desktopUnavailable:
                     throw FixtureFailure("The local desktop is locked or the Screen Curtain is not off; no fixture child or menu action was started.")
                 }

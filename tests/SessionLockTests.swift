@@ -38,6 +38,21 @@ private enum SessionLockTests {
         lockedAndAway["CGSSessionScreenIsLocked"] = NSNumber(value: 1)
         check("locked takes precedence", lockedAndAway, blocked: "screen is locked")
 
+        let sessionCases: [(String, [String: Any]?, Bool)] = [
+            ("no session is reported as unavailable", nil, false),
+            ("unlocked session is available", unlocked, true),
+            ("a locked screen is still an available session", locked, true),
+            ("a switched-away session is still available", switchedAway, true)
+        ]
+        for (name, session, expected) in sessionCases {
+            if desktopSessionAvailable(session) == expected {
+                print("ok   \(name)")
+            } else {
+                failures += 1
+                print("FAIL \(name)")
+            }
+        }
+
         if failures > 0 {
             print("\(failures) session lock test(s) failed")
             exit(1)

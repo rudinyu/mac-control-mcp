@@ -13,6 +13,8 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
+from protocol_environment import NO_DESKTOP_SESSION
+
 
 RUN_ENVIRONMENT_VARIABLE = "MACCONTROL_RUN_MENU_PATH_AX_INTEGRATION"
 IDLE_ENVIRONMENT_VARIABLE = "MACCONTROL_MENU_PATH_AX_USER_IDLE"
@@ -20,6 +22,9 @@ MUTATION_RUN_ENVIRONMENT_VARIABLE = "MACCONTROL_RUN_MENU_PATH_AX_MUTATION_INTEGR
 MUTATION_IDLE_ENVIRONMENT_VARIABLE = "MACCONTROL_MENU_PATH_AX_MUTATION_USER_IDLE"
 PREFLIGHT_FAILURE = (
     "Accessibility permission is not available; no permission prompt or setting change was requested."
+)
+DESKTOP_SESSION_PREFLIGHT_FAILURE = (
+    "This server process cannot reach the macOS desktop session; no fixture child or menu action was started."
 )
 DESKTOP_PREFLIGHT_FAILURE = (
     "The local desktop is locked or the Screen Curtain is not off; no fixture child or menu action was started."
@@ -145,7 +150,7 @@ def _is_known_safe_preflight_skip(output: str) -> bool:
     return any(
         line.rstrip().endswith(message)
         for line in output.splitlines()
-        for message in (PREFLIGHT_FAILURE, DESKTOP_PREFLIGHT_FAILURE)
+        for message in (PREFLIGHT_FAILURE, DESKTOP_PREFLIGHT_FAILURE, DESKTOP_SESSION_PREFLIGHT_FAILURE)
     )
 
 
@@ -284,7 +289,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if _is_known_safe_preflight_skip(output):
-        if any(line.rstrip().endswith(DESKTOP_PREFLIGHT_FAILURE) for line in output.splitlines()):
+        if any(line.rstrip().endswith(DESKTOP_SESSION_PREFLIGHT_FAILURE) for line in output.splitlines()):
+            print(f"SKIP: {NO_DESKTOP_SESSION} No child was started or settings changed.")
+        elif any(line.rstrip().endswith(DESKTOP_PREFLIGHT_FAILURE) for line in output.splitlines()):
             print("SKIP: the desktop state is not safe for the local fixture; no child was started or settings changed.")
         else:
             print(

@@ -49,7 +49,9 @@ A successful call returns one JSON object, as the result's `structuredContent` a
 
 ### `mac_status`
 
-Reports Accessibility and Screen Recording permission, whether the screen is locked (`screen_locked` and `screen_locked_reason`), the Screen Curtain's state (`curtain_state`), the frontmost app, the main display's size, every display in use (`displays`), the cursor position, and the size of the last screenshot. It takes no parameters and changes nothing. Call it first in every session.
+Reports Accessibility and Screen Recording permission, whether the screen is locked (`screen_locked` and `screen_locked_reason`), whether this server process can reach the desktop session at all (`desktop_session_available`), the Screen Curtain's state (`curtain_state`), the frontmost app, the main display's size, every display in use (`displays`), the cursor position, and the size of the last screenshot. It takes no parameters and changes nothing. Call it first in every session.
+
+When `desktop_session_available` is `false`, the server was started somewhere that cannot reach the desktop, such as a command sandbox or an SSH login. `screen_locked` is then `true` only so that input is refused; it does not mean the Mac is locked. Start the server in the logged-in desktop session, outside the sandbox.
 
 ### `mac_diagnostics`
 
