@@ -350,19 +350,21 @@ For background Accessibility actions, pass `app`, `ref` and `background: true`. 
 
 ### Asking before an app is used
 
-The first time an agent reads or operates an app, MacControl.app asks you at the Mac:
+The first time an agent reads or operates an app, MacControl asks you. If the agent's client supports MCP elicitation, the question appears in the conversation where the agent works. Otherwise MacControl.app opens a window at the Mac. The choices are the same:
 
 - **Don't Allow**: this agent connection cannot use the app. A new connection asks again, unless the whole screen is always allowed.
 - **Allow for This Session**: this agent connection can use it until it ends.
 - **Always Allow**: every agent can use it from now on.
 
-The call waits up to 8 seconds. Without an answer it returns `PERMISSION_DENIED` and sends nothing; the question stays open for 30 minutes, so the agent can try again after you answer. If you will be away, approve the apps first.
+In the conversation, the call waits up to 5 minutes. If you close the question, or do not answer it, the call is refused and nothing is sent. **Decline** counts as Don't Allow.
+
+With the MacControl window, the call waits up to 8 seconds. Without an answer it returns `PERMISSION_DENIED` and sends nothing; the question stays open for 30 minutes, so the agent can try again after you answer. If you will be away, approve the apps first.
 
 Some calls need the whole screen, which includes every app: display screenshots, recordings, listing the windows of all apps, and pointer input without `app`. Name the app and use `background: true` to be asked for that app only. A foreground `mac_screenshot` captures a display, so it needs the whole screen even with `app`.
 
 The whole screen shows even apps you did not allow, but clicks and typing do not reach those apps. Allowing a terminal, a script editor, or another app that runs commands gives access to everything you can access.
 
-Agents cannot operate MacControl itself: calls that name it are refused, and so are real clicks and keys that would reach its windows. MacControl.app must be running to ask. Under **App access** in the MacControl window you can answer an open question with the keyboard, see your answers, and choose **Ask Again** to take one back. A managed list there replaces the questions. Your answers are kept in a file that other programs running as you could change.
+Agents cannot operate MacControl itself: calls that name it are refused, and so are real clicks and keys that would reach its windows. MacControl.app must be running to ask in its own window. Under **App access** in the MacControl window you can answer an open question with the keyboard, see your answers, and choose **Ask Again** to take one back. A managed list there replaces the questions. Your answers are kept in a file that other programs running as you could change, and an answer in the conversation is only as reliable as the client that shows the question. Nobody is asked while you have paused agent input.
 
 ### Working while you use the Mac
 

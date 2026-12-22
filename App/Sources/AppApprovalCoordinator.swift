@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Asks the person before an agent uses an app for the first time, and saves the answer.
+/// Asks the person before an agent uses an app for the first time when the agent's client cannot ask, and saves the answer.
 @MainActor
 final class AppApprovalCoordinator: ObservableObject {
     static let shared = AppApprovalCoordinator()
@@ -57,11 +57,7 @@ final class AppApprovalCoordinator: ObservableObject {
 
     private func change(_ update: (inout AppApprovals) -> Void) -> Bool {
         do {
-            var updated = try AppApprovalStore.read()
-            updated.removeEndedSessions()
-            update(&updated)
-            try AppApprovalStore.save(updated)
-            approvals = updated
+            approvals = try AppApprovalStore.update(update)
             problem = nil
             return true
         } catch {
@@ -71,6 +67,8 @@ final class AppApprovalCoordinator: ObservableObject {
     }
 
     private func showNextRequest() {
+        // Answers given in an agent's client arrive through the file.
+        if let saved = try? AppApprovalStore.read(), saved != approvals { approvals = saved }
         let open = AppApprovalStore.requests()
         // Another question must not replace the one the person is reading.
         if let request, open.contains(where: { $0.process == request.process && $0.target == request.target }) { return }
@@ -137,7 +135,7 @@ private struct AppApprovalView: View {
                         Text("“\(client)” wants to use “\(name)”").font(.headline)
                     }
                     Text("It will be able to read this app’s windows, click and type in it, and paste your clipboard or files into it.")
-                    if AppApprovalNames.runsCommands(bundleID) {
+                    if request.target.runsCommands {
                         Text("This app can run commands, so allowing it gives access to everything you can access on this Mac.").foregroundStyle(.orange)
                     }
                     Text(verbatim: bundleID).font(.caption).foregroundStyle(.secondary)
@@ -166,13 +164,6 @@ enum AppApprovalNames {
         guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return bundleID }
         let name = FileManager.default.displayName(atPath: url.path)
         return name.hasSuffix(".app") ? String(name.dropLast(4)) : name
-    }
-
-    /// Common apps in which typing can start anything.
-    static func runsCommands(_ bundleID: String) -> Bool {
-        ["com.apple.terminal", "com.googlecode.iterm2", "com.apple.scripteditor2", "com.apple.automator", "com.apple.shortcuts",
-         "com.apple.dt.xcode", "com.microsoft.vscode", "dev.warp.warp-stable", "com.mitchellh.ghostty", "net.kovidgoyal.kitty",
-         "org.alacritty", "com.github.wez.wezterm", "com.todesktop.230313mzl4w4u92", "dev.zed.zed"].contains(bundleID)
     }
 
     static func icon(_ bundleID: String) -> NSImage {

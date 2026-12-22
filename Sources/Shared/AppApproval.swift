@@ -15,13 +15,20 @@ struct AppApprovalTarget: Codable, Hashable {
 
     private init(validated: String?) { bundleID = validated }
 
+    /// Common apps in which typing can start anything.
+    var runsCommands: Bool {
+        bundleID.map(["com.apple.terminal", "com.googlecode.iterm2", "com.apple.scripteditor2", "com.apple.automator", "com.apple.shortcuts",
+                      "com.apple.dt.xcode", "com.microsoft.vscode", "dev.warp.warp-stable", "com.mitchellh.ghostty", "net.kovidgoyal.kitty",
+                      "org.alacritty", "com.github.wez.wezterm", "com.todesktop.230313mzl4w4u92", "dev.zed.zed"].contains) ?? false
+    }
+
     var isValid: Bool { bundleID.map { AppAccessPolicy.isValidBundleIdentifier($0) && $0 == $0.lowercased() } ?? true }
 
     /// Agents never operate MacControl itself, or they could answer for the person.
     var isMacControl: Bool { bundleID.map { $0 == "tw.com.eaman.maccontrol" || $0.hasPrefix("tw.com.eaman.maccontrol.") } ?? false }
 }
 
-/// The person's answers. Only MacControl.app writes them.
+/// The person's answers, given in their agent's client or in MacControl.app.
 struct AppApprovals: Codable, Equatable {
     enum Decision: Equatable { case allowed, denied, undecided }
     enum Answer: Equatable { case always, session, deny }
@@ -101,6 +108,46 @@ struct AppApprovalRequest: Codable, Equatable {
     }
 }
 
+/// The question as the agent's own client shows it, through MCP elicitation.
+struct AppApprovalForm {
+    enum Outcome: Equatable {
+        case answered(AppApprovals.Answer)
+        /// Closed without a choice.
+        case dismissed
+        case unusable
+    }
+
+    let message: String
+    /// The choices in the person's language, in the order shown. The client sends the chosen text back.
+    let choices: [(label: String, answer: AppApprovals.Answer)]
+
+    /// Whether the client said that it can show a form. An empty declaration means forms, as in the first version.
+    static func isSupported(initializeParams: [String: Any]) -> Bool {
+        guard let capabilities = initializeParams["capabilities"] as? [String: Any],
+              let elicitation = capabilities["elicitation"] as? [String: Any] else { return false }
+        return elicitation.isEmpty || elicitation["form"] != nil
+    }
+
+    func parameters(title: String) -> [String: Any] {
+        ["message": message,
+         "requestedSchema": ["type": "object", "required": ["decision"],
+                             "properties": ["decision": ["type": "string", "title": title, "enum": choices.map(\.label)] as [String: Any]]] as [String: Any]]
+    }
+
+    /// Only an exact choice allows anything.
+    func outcome(_ result: [String: Any]) -> Outcome {
+        switch result["action"] as? String {
+        case "accept":
+            guard let content = result["content"] as? [String: Any], let label = content["decision"] as? String,
+                  let choice = choices.first(where: { $0.label == label }) else { return .unusable }
+            return .answered(choice.answer)
+        case "decline": return .answered(.deny)
+        case "cancel": return .dismissed
+        default: return .unusable
+        }
+    }
+}
+
 enum AppApprovalStore {
     private static let fileName = "app-approvals.json"
     private static let requestDirectoryName = "app-approval-requests"
@@ -122,6 +169,28 @@ enum AppApprovalStore {
         let data = try JSONEncoder().encode(approvals)
         guard data.count <= maxFileBytes else { throw CurtainPrivateFile.error(EFBIG, path: fileName) }
         try CurtainPrivateFile.writeAtomically(data, to: directory.appendingPathComponent(fileName, isDirectory: false))
+    }
+
+    /// Reads, changes, and saves the answers while no other process does. MacControl.app and every Helper save here.
+    @discardableResult
+    static func update(at baseDirectory: URL? = nil, _ change: (inout AppApprovals) -> Void) throws -> AppApprovals {
+        guard let directory = try CurtainIPCStore.directoryURL(baseDirectory: baseDirectory, create: true) else {
+            throw CurtainPrivateFile.error(ENOENT, path: fileName)
+        }
+        let path = directory.appendingPathComponent("app-approvals.lock", isDirectory: false).path
+        let descriptor = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard descriptor >= 0 else { throw CurtainPrivateFile.error(errno, path: path) }
+        defer { close(descriptor) }
+        let deadline = Date().addingTimeInterval(2)
+        while flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
+            guard errno == EWOULDBLOCK || errno == EINTR, Date() < deadline else { throw CurtainPrivateFile.error(errno, path: path) }
+            usleep(20_000)
+        }
+        var approvals = try read(at: baseDirectory)
+        approvals.removeEndedSessions()
+        change(&approvals)
+        try save(approvals, at: baseDirectory)
+        return approvals
     }
 
     /// The rules in force for a Helper: the person's managed list if there is one, else what they approved when asked.

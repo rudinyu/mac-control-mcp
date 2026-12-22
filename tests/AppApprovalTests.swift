@@ -18,6 +18,7 @@ struct AppApprovalTests {
         policies()
         routes()
         try storage()
+        form()
         print(failures == 0 ? "OK" : "FAILED \(failures)")
         exit(failures == 0 ? 0 : 1)
     }
@@ -86,6 +87,20 @@ struct AppApprovalTests {
         check("an unknown tool needs approval too", route("mac_future_tool") == .frontmostApp)
     }
 
+    static func form() {
+        func supports(_ capabilities: [String: Any]) -> Bool { AppApprovalForm.isSupported(initializeParams: ["capabilities": capabilities]) }
+        check("a client that declares forms is asked", supports(["elicitation": ["form": [:] as [String: Any], "url": [:] as [String: Any]]]) && supports(["elicitation": [:] as [String: Any]]))
+        check("others are not", !supports([:]) && !supports(["elicitation": ["url": [:] as [String: Any]]]) && !AppApprovalForm.isSupported(initializeParams: [:]))
+        let form = AppApprovalForm(message: "Q", choices: [("Session", .session), ("Always", .always), ("No", .deny)])
+        check("the question is valid JSON", JSONSerialization.isValidJSONObject(form.parameters(title: "Answer")))
+        check("a choice is taken", form.outcome(["action": "accept", "content": ["decision": "Always"]]) == .answered(.always))
+        check("declining refuses", form.outcome(["action": "decline"]) == .answered(.deny))
+        check("closing answers nothing", form.outcome(["action": "cancel"]) == .dismissed)
+        for result in [[:], ["action": "accept"], ["action": "accept", "content": ["decision": "always"]], ["action": "accept", "content": ["decision": true]]] as [[String: Any]] {
+            check("an unclear answer allows nothing", form.outcome(result) == .unusable)
+        }
+    }
+
     static func storage() throws {
         let base = FileManager.default.temporaryDirectory.appendingPathComponent("app-approval-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -102,6 +117,10 @@ struct AppApprovalTests {
               try String(decoding: JSONEncoder().encode(AppApprovalTarget.screen), as: UTF8.self) == "{}")
         check("a Helper follows them", AppApprovalStore.policy(at: base).allows(bundleIdentifier: "com.apple.notes", operation: .backgroundInput))
         check("without a process identity nothing is allowed", isUnavailable(AppApprovalStore.policy(at: base, process: nil)))
+
+        try AppApprovalStore.update(at: base) { $0.record(.session, target: mail, process: me) }
+        check("an update keeps the other answers", try AppApprovalStore.read(at: base).decision(mail, for: me) == .allowed
+              && AppApprovalStore.read(at: base).decision(notes, for: other) == .allowed)
 
         let request = AppApprovalRequest(process: me, target: mail, client: "Test", askedAt: Date())
         try AppApprovalStore.ask(request, at: base)
