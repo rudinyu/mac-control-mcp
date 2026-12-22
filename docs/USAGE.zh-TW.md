@@ -513,6 +513,18 @@ fixture binary 和同目錄的 `mac-control-mcp` server 是兩個獨立程序，
 {"action": "resize", "app": "TextEdit", "width": 900, "height": 700}
 ```
 
+### `mac_agent_display`
+
+實驗功能，預設關閉；要先在 MacControl 選單開啟「允許將視窗移到代理顯示器」。它會把一個視窗移到虛擬顯示器，以便擷取完整畫面，之後再移回。這段期間視窗會離開你的桌面。這項功能尚未在實際桌面上驗證。
+
+| `action` | 必填 | 說明 |
+| --- | --- | --- |
+| `list` | 無 | 列出已保存的復原紀錄 |
+| `move` | `bundle_id`、`pid`、`window_id` | 三者都取自同一次新的 `mac_computer_use` 截圖。回傳 `record_id` |
+| `restore` | `record_id` | 把視窗移回原位 |
+
+每次搬移或復原都會使先前的截圖 ID 失效，之後要重新截圖。若視窗留在虛擬顯示器上，可在 MacControl 選單選擇「復原移至代理顯示器的視窗…」；此時控制權必須在 MacControl，若你已接手控制，請先交還。
+
 ### `mac_ax_action`
 
 | 參數 | 型別 | 說明 |
@@ -621,7 +633,7 @@ Accessibility 沒有能同時比對 `AXValue` 並設定 `AXSelectedTextRange` �
 
 ### `mac_curtain_enable`
 
-請已在執行的 MacControl.app 開啟螢幕簾幕。沒有參數；只有在 App 確認簾幕蓋住每部顯示器後才會回報成功。若 MacControl.app 未執行、原生工作階段已鎖定，或無法確認完整覆蓋，要求會失敗。這是單向操作；只能在 Mac 前按 Control-Option-Command-F12 移除簾幕。
+請已在執行的 MacControl.app 開啟螢幕簾幕。沒有參數；只有在 App 確認簾幕蓋住每部顯示器後才會回報成功。若 MacControl.app 未執行、使用者已接手控制、原生工作階段已鎖定，或無法確認完整覆蓋，要求會失敗。這是單向操作；只能在 Mac 前按 Control-Option-Command-F12 移除簾幕。
 
 ### `mac_record_start`、`mac_record_status`、`mac_record_stop`
 

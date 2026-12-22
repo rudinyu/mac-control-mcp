@@ -63,6 +63,16 @@ Call `mac_list_apps` with `{}` to discover running GUI apps, including those wit
 
 Call `mac_launch_app` with an installed app's `bundle_id`, for example `{"bundle_id":"com.apple.TextEdit"}`. Background launch is the default. Pass `background: false` to bring the app forward. The result identifies the running process and reports its active state. Use `mac_window list` to check whether it opened a window.
 
+### `mac_menu_bar_extras`
+
+Lists the menu bar status items that one running app exposes through Accessibility, including apps without a Dock icon. Pass `app` as an exact name or bundle ID; use the bundle ID if the name is ambiguous. It returns up to 32 items with an index and label. It does not open menus, activate the app, or take screenshots, and it does not list status items for the whole system.
+
+A `status` of `none` means the list was read completely and is empty. `unknown` and `unavailable` mean it could not be read, not that there are no items. Safari is not supported.
+
+```json
+{"app":"com.example.MenuBarUtility"}
+```
+
 ### `mac_dock_app_item`
 
 Pass one exact running regular app name or bundle ID to locate its Dock application item. The tool reads only the Dock process's direct Accessibility list and direct items; it does not inspect the target app's UI. A match requires the app's localized title to be unique among running regular apps, exactly one Dock application item with that title, and `AXIsApplicationRunning: true`. This is a unique running-title correlation, not a Dock-provided bundle identity. Missing or duplicate evidence returns `unknown` or `unavailable`; `none` is used only after a complete list contains no match.
@@ -480,6 +490,18 @@ Checks about four times a second, looking up the app's windows each time, so a d
 {"action": "resize", "app": "TextEdit", "width": 900, "height": 700}
 ```
 
+### `mac_agent_display`
+
+Experimental, and off until you turn on **Allow Moving Windows to an Agent Display** in the MacControl menu. It moves one window to a virtual display so that it can be captured in full, then puts it back. The window leaves your desktop in the meantime. This has not yet been verified on a real desktop.
+
+| `action` | Required | Notes |
+| --- | --- | --- |
+| `list` | None | Lists the saved restore records |
+| `move` | `bundle_id`, `pid`, `window_id` | Take all three from one fresh `mac_computer_use` screenshot. Returns a `record_id` |
+| `restore` | `record_id` | Returns the window to its original place |
+
+Every move or restore invalidates earlier screenshot IDs, so take a new screenshot afterwards. If a window is left behind, choose **Restore Parked Windows…** in the MacControl menu. That needs control to be with MacControl; if you have taken control, return it first.
+
 ### `mac_ax_action`
 
 | Parameter | Type | Notes |
@@ -588,7 +610,7 @@ A recording that is running when the curtain goes up can still be stopped, but i
 
 ### `mac_curtain_enable`
 
-Asks the already-running MacControl.app to activate the Screen Curtain. It takes no parameters and returns only after the app's panels are verified to cover every display. The request fails if MacControl.app is not running, the native session is locked, or full coverage cannot be confirmed. It is one-way: use Control-Option-Command-F12 at the Mac to uncover the displays.
+Asks the already-running MacControl.app to activate the Screen Curtain. It takes no parameters and returns only after the app's panels are verified to cover every display. The request fails if MacControl.app is not running, the user has taken control, the native session is locked, or full coverage cannot be confirmed. It is one-way: use Control-Option-Command-F12 at the Mac to uncover the displays.
 
 ### `mac_record_start`, `mac_record_status`, `mac_record_stop`
 

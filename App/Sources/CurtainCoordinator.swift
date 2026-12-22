@@ -34,6 +34,8 @@ final class CurtainCoordinator: ObservableObject {
     private var transitionTimer: Timer?
     private var transitionTarget: CurtainPhase?
     private var transitionDeadline: Date?
+    // Set for a cover requested by an agent, which must not complete once the user takes control.
+    private var transitionIsAgentRequest = false
     private var hotKey: EventHotKeyRef?
     private var eventHandler: EventHandlerRef?
     private let inputLock = SharedLock("input")
@@ -151,6 +153,7 @@ final class CurtainCoordinator: ObservableObject {
             try record(interim)
             phase = interim
             transitionTarget = target
+            transitionIsAgentRequest = deadline != nil
             transitionDeadline = min(Date().addingTimeInterval(10), deadline ?? .distantFuture)
             advanceTransition()
         } catch {
@@ -172,7 +175,20 @@ final class CurtainCoordinator: ObservableObject {
     private func advanceTransition() {
         guard let target = transitionTarget else { return }
         do {
-            guard try inputLock.tryLock() else {
+            if transitionIsAgentRequest,
+               UserHandoffCoordinator.shared.isPaused || UserHandoffCoordinator.shared.isChanging {
+                // The user took control while this request waited for input to drain. No panel is up yet.
+                transitionTimer?.invalidate()
+                transitionTimer = nil
+                transitionTarget = nil
+                try record(.off)
+                phase = .off
+                return
+            }
+            // A paused handoff keeps the input lock in this app, so input has already drained. Waiting for it here
+            // would leave the displays covered until control is returned from a menu bar the curtain hides.
+            let handoffHoldsInputLock = UserHandoffCoordinator.shared.holdsInputLock
+            guard try handoffHoldsInputLock || inputLock.tryLock() else {
                 if Date() >= (transitionDeadline ?? .distantPast) {
                     transitionTarget = nil
                     phase = .fault
@@ -189,7 +205,7 @@ final class CurtainCoordinator: ObservableObject {
                 }
                 return
             }
-            defer { inputLock.unlock() }
+            defer { if !handoffHoldsInputLock { inputLock.unlock() } }
             transitionTimer?.invalidate()
             transitionTimer = nil
             transitionTarget = nil
@@ -238,6 +254,8 @@ final class CurtainCoordinator: ObservableObject {
         // The MCP server checks this too. Check again here because the session may lock between its request and
         // this timer tick; consuming while locked discards the request so unlocking cannot activate it later.
         guard phase == .off, !sessionIsLocked, Date() < deadline else { return }
+        // Agents may not cover the displays of a user who has taken control.
+        guard !UserHandoffCoordinator.shared.isPaused, !UserHandoffCoordinator.shared.isChanging else { return }
         beginTransition(to: .active, until: deadline)
     }
 

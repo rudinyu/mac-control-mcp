@@ -52,6 +52,31 @@ final class SharedLock: @unchecked Sendable {
             }
             return true
         }
+        // Temporary files can be cleaned up while a server runs. A lock on a deleted file excludes nobody who opens
+        // the path afterwards, so it counts only if the path still names the locked file.
+        for _ in 0..<Self.replacedFileAttempts {
+            guard let opened = try openAndLock(requestedAccess) else { return false }
+            if Self.isCurrentFile(opened, at: path) {
+                descriptor = opened
+                access = requestedAccess
+                return true
+            }
+            close(opened)
+        }
+        return false
+    }
+
+    private static let replacedFileAttempts = 5
+
+    private static func isCurrentFile(_ descriptor: Int32, at path: String) -> Bool {
+        var locked = stat()
+        var named = stat()
+        return fstat(descriptor, &locked) == 0 && lstat(path, &named) == 0
+            && locked.st_dev == named.st_dev && locked.st_ino == named.st_ino
+    }
+
+    // Returns nil only when another holder has the lock; any other failure is an error, not a busy lock.
+    private func openAndLock(_ requestedAccess: SharedLockAccess) throws -> Int32? {
         let opened = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard opened >= 0 else {
             throw ToolFailure("Could not open \(path) to coordinate with other mac-control servers: \(String(cString: strerror(errno))).", .internalError)
@@ -62,13 +87,14 @@ final class SharedLock: @unchecked Sendable {
             close(opened)
             throw ToolFailure("\(path) belongs to another user, so mac-control cannot coordinate with your other servers. Remove it and try again.", .setup)
         }
-        guard flock(opened, requestedAccess.flockOperation | LOCK_NB) == 0 else {
+        while flock(opened, requestedAccess.flockOperation | LOCK_NB) != 0 {
+            let code = errno
+            if code == EINTR { continue }
             close(opened)
-            return false
+            if code == EWOULDBLOCK { return nil }
+            throw ToolFailure("Could not lock \(path) to coordinate with other mac-control servers: \(String(cString: strerror(code))).", .internalError)
         }
-        descriptor = opened
-        access = requestedAccess
-        return true
+        return opened
     }
 
     // Waits up to timeout for the exclusive lock, checking for cancellation.
@@ -83,11 +109,12 @@ final class SharedLock: @unchecked Sendable {
 
     private func lock(timeout: TimeInterval, cancellation: Cancellation,
                       access requestedAccess: SharedLockAccess) throws -> Bool {
-        let deadline = Date().addingTimeInterval(timeout)
+        // Uptime, so a clock change can neither extend nor cut short the wait.
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
         while true {
             if try tryLock(access: requestedAccess) { return true }
             try cancellation.check()
-            if Date() >= deadline { return false }
+            if ProcessInfo.processInfo.systemUptime >= deadline { return false }
             usleep(50_000)
         }
     }

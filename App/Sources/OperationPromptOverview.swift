@@ -3,10 +3,10 @@ import SwiftUI
 @MainActor
 final class OperationPromptOverviewModel: ObservableObject {
     static let shared = OperationPromptOverviewModel()
-    private static let refreshInterval: TimeInterval = 0.75
 
     @Published private(set) var presentation = OperationPromptOverviewPresentation.unavailable
     private var refreshTimer: Timer?
+    private var consecutiveUnavailablePolls = 0
 
     var activeOperationCount: Int {
         OperationPromptOverviewPolicy.activeOperationCount(in: presentation)
@@ -16,13 +16,28 @@ final class OperationPromptOverviewModel: ObservableObject {
 
     private init() {
         refresh()
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: Self.refreshInterval, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.refresh() }
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: OperationPromptIndicatorPolicy.pollInterval, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.poll() }
         }
     }
 
+    /// Shows the registry exactly as it reads now, for opening the menu and the refresh button.
     func refresh() {
         let updated = OperationPromptOverviewPolicy.read()
+        consecutiveUnavailablePolls = updated == .unavailable
+            ? OperationPromptIndicatorPolicy.unavailablePollsBeforeReporting : 0
+        publish(updated)
+    }
+
+    private func poll() {
+        let polled = OperationPromptOverviewPolicy.read()
+        consecutiveUnavailablePolls = polled == .unavailable
+            ? min(consecutiveUnavailablePolls + 1, OperationPromptIndicatorPolicy.unavailablePollsBeforeReporting) : 0
+        publish(OperationPromptIndicatorPolicy.presentation(
+            current: presentation, polled: polled, consecutiveUnavailablePolls: consecutiveUnavailablePolls))
+    }
+
+    private func publish(_ updated: OperationPromptOverviewPresentation) {
         guard updated != presentation else { return }
         presentation = updated
     }

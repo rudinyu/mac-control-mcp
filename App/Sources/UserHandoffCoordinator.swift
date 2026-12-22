@@ -31,6 +31,12 @@ final class UserHandoffCoordinator: ObservableObject {
     )
     private var localHIDActivityTimer: Timer?
 
+    /// This app already holds the input lock for the user, so no helper can be sending input. The Screen Curtain
+    /// relies on that lease instead of taking the lock again, which would block on this app itself.
+    var holdsInputLock: Bool {
+        !isChanging && acknowledgedPauseLock?.isHeld == true
+    }
+
     var shouldPreventTermination: Bool {
         UserHandoffInputGate.blocksTermination(isPaused: isPaused,
                                                isChanging: isChanging,
@@ -101,7 +107,8 @@ final class UserHandoffCoordinator: ObservableObject {
         isReturningControl = !requestedPause
         if requestedPause { isAcknowledged = false }
         problem = nil
-        let existingPauseLock = requestedPause ? nil : acknowledgedPauseLock
+        // Also reused to confirm a pause: a failed return keeps the lock, and a second holder would wait for it.
+        let existingPauseLock = acknowledgedPauseLock
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var completedState: UserHandoffState?
@@ -114,7 +121,8 @@ final class UserHandoffCoordinator: ObservableObject {
             do {
                 let cancellation = Cancellation()
                 if requestedPause {
-                    let lock = SharedLock("input")
+                    let lock = existingPauseLock ?? SharedLock("input")
+                    let wasHeld = lock.isHeld
                     let current = try UserHandoffStateStore.read()
                     let paused = current.isPaused
                         ? current
@@ -128,7 +136,7 @@ final class UserHandoffCoordinator: ObservableObject {
                             throw UserHandoffCoordinatorError.stateChanged
                         }
                     } catch {
-                        lock.unlock()
+                        if !wasHeld { lock.unlock() }
                         throw error
                     }
                     completedState = paused

@@ -196,10 +196,10 @@ private enum TargetProcessSchedulerTests {
                   TargetProcessRoutePolicy.mutationScope(tool: tool, arguments: arguments,
                                                         mutatingMenuOperation: false) == .global)
         }
-        check("curtain enable takes a global operation lease",
+        check("curtain enable holds no call-wide lease, which MacControl.app needs to cover the displays",
               TargetProcessOperationLockPlan.make(tool: "mac_curtain_enable", arguments: [:],
-                                                  isInputTool: false, hasObservationScope: false,
-                                                  mutatingMenuOperation: false) == .globalExclusive)
+                                                  isInputTool: true, hasObservationScope: false,
+                                                  mutatingMenuOperation: false) == .unlocked)
         check("mac_wait uses per-poll leases instead of a call-wide lease",
               TargetProcessOperationLockPlan.make(tool: "mac_wait", arguments: ["app": "org.example.reader"],
                                                   isInputTool: false, hasObservationScope: false,

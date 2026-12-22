@@ -191,8 +191,6 @@ private final class SyntheticServer {
         _ = try OperationPromptIPCStore.reserve(instanceID: instanceID, processID: getpid(),
                                                   context: context, at: promptDirectory)
         defer { try? OperationPromptIPCStore.retire(instanceID, at: promptDirectory) }
-        let windowID: UInt32 = clientID == "a" ? 9101 : 9102
-        try OperationPromptIPCStore.setWindowID(windowID, for: instanceID, at: promptDirectory)
         return try operation()
     }
 
@@ -301,7 +299,7 @@ private final class SyntheticServer {
     private func promptRecords() throws -> [String: Any] {
         let records = try OperationPromptIPCStore.activeRecords(at: promptDirectory).map { record in
             ["client_name": record.context.clientName, "process_id": record.processID,
-             "slot": record.slot, "window_id": record.windowID ?? 0] as [String: Any]
+             "slot": record.slot] as [String: Any]
         }
         return ["records": records]
     }

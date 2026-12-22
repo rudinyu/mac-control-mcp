@@ -915,6 +915,7 @@ private final class MacControlServer: MCPServer {
     private lazy var lastCurtainPhase = curtainCheck().phase
     private var recordings: [String: Recording] = [:]
     private var parkedAgentDisplayRecordIDs: Set<UUID> = []
+    private let sessionEndRestoreLock = NSLock()
     private let parkedAgentDisplayLock = NSLock()
     // A new version could not stop a recording this one started, so a running one is waited for. Ended ones are
     // handed over, so they can still be found; the newest are enough, and keep the handoff small.
@@ -2887,13 +2888,20 @@ private final class MacControlServer: MCPServer {
     }
 
     func restoreParkedAgentWindowsOnSessionEnd() {
+        // A signal can arrive while the main thread is already restoring; ending the process then would stop halfway.
+        sessionEndRestoreLock.lock()
+        defer { sessionEndRestoreLock.unlock() }
         parkedAgentDisplayLock.lock()
         let recordIDs = parkedAgentDisplayRecordIDs
         parkedAgentDisplayRecordIDs.removeAll()
         parkedAgentDisplayLock.unlock()
-        let cleanupCancellation = Cancellation()
-        guard (try? inputLock.lock(timeout: 8, cancellation: cleanupCancellation)) == true else { return }
-        defer { inputLock.unlock() }
+        // Nothing to restore: do not hold up the exit waiting for a lock, which a paused handoff keeps.
+        guard !recordIDs.isEmpty else { return }
+        // Its own holder: the signal handler runs beside a call that may hold inputLock, and taking that object
+        // again would succeed at once, moving windows during the call and releasing the lock under it.
+        let cleanupLock = SharedLock("input")
+        guard (try? cleanupLock.lock(timeout: 8, cancellation: Cancellation())) == true else { return }
+        defer { cleanupLock.unlock() }
         for recordID in recordIDs {
             do { _ = try restoreAgentDisplayRecord(recordID, localRecoveryConfirmed: false,
                                                    checkCancellation: false) }
@@ -3024,6 +3032,19 @@ private final class MacControlServer: MCPServer {
             throw ToolFailure("MacControl.app is not running, so it cannot cover the displays. Open MacControl.app at the Mac, then try again.", .setup)
         }
 
+        try advanceEpochForCurtainEnable()
+
+        // Another client's request may have covered the displays while this one waited for the lock.
+        let currentCheck = curtainCheck()
+        switch currentCheck.phase {
+        case .active:
+            return try confirmedActiveCurtainResult(currentCheck)
+        case .off:
+            break
+        case .preparing, .releasing, .fault:
+            throw ToolFailure("The local Screen Curtain is changing or cannot be confirmed. Check mac_curtain_status before trying again.", .setup)
+        }
+
         let publication: CurtainPublication
         do {
             guard let current = try CurtainIPCStore.readPublication(),
@@ -3040,6 +3061,8 @@ private final class MacControlServer: MCPServer {
             throw ToolFailure("Could not read MacControl.app's private Screen Curtain status: \(error.localizedDescription). Actions remain paused.", .setup)
         }
 
+        // A cancelled call must not leave a request that covers the displays afterwards.
+        try cancellation.check()
         let requestDeadline: Date
         do {
             requestDeadline = try CurtainIPCStore.writeEnableRequest(coordinatorID: publication.coordinatorID)
@@ -3047,7 +3070,7 @@ private final class MacControlServer: MCPServer {
             throw ToolFailure("Could not send a private Screen Curtain request to MacControl.app: \(error.localizedDescription)", .setup)
         }
 
-        // Do not take inputLock here. MacControl.app needs that lock to cover the displays safely.
+        // Do not hold inputLock here. MacControl.app needs that lock to cover the displays safely.
         let waitDeadline = requestDeadline.addingTimeInterval(1)
         while Date() < waitDeadline {
             try cancellation.check()
@@ -3067,6 +3090,28 @@ private final class MacControlServer: MCPServer {
         let finalCheck = curtainCheck()
         if finalCheck.phase == .active { return try confirmedActiveCurtainResult(finalCheck) }
         throw ToolFailure("MacControl.app did not report verified coverage of every display before the request expired. No success is claimed; check mac_curtain_status.", .timeout)
+    }
+
+    /// Drains input in progress and invalidates earlier observations, then releases the lock: MacControl.app
+    /// takes the same lock to cover the displays.
+    private func advanceEpochForCurtainEnable() throws {
+        guard try inputLock.lock(timeout: inputLockSeconds, cancellation: cancellation) else {
+            throw lockTimeoutFailure(
+                busyMessage: "Another mac-control server is still using the shared input channel; the Screen Curtain was not requested. Try again.")
+        }
+        defer { inputLock.unlock() }
+        let handoff: UserHandoffState
+        do {
+            handoff = try UserHandoffStateStore.read()
+        } catch {
+            throw ToolFailure("The local user-control handoff state could not be verified; the Screen Curtain was not requested.", .setup)
+        }
+        guard !UserHandoffInputGate.blocksMutation(state: handoff) else {
+            throw ToolFailure(Self.userHandoffPausedMessage, .setup)
+        }
+        // The first read creates the epoch if no call has needed it yet.
+        _ = try targetProcessScheduler.generations.observationStamp()
+        try targetProcessScheduler.generations.advanceGlobalEpoch()
     }
 
     private func confirmedActiveCurtainResult(_ check: CurtainCheck) throws -> [String: Any] {
