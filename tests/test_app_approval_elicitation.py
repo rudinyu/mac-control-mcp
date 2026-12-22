@@ -165,6 +165,22 @@ class ApprovalElicitationTests(unittest.TestCase):
         self.assertIn("input is paused", error["message"])
         self.assertEqual(self.client.questions, [])
 
+    def test_a_script_cannot_return_control(self):
+        def call(name):
+            reply = self.client.call("tools/call", {"name": name, "arguments": {}},
+                                     {"action": "accept", "content": {"decision": "Return Control"}})
+            return json.loads(reply["result"]["content"][0]["text"])
+
+        before = call("mac_status")["input_paused"]
+        result = call("mac_request_control_return")
+        # This test is no signed app, so its answer must not count, whatever the person turned on.
+        self.assertEqual(self.client.questions, [])
+        self.assertEqual(call("mac_status")["input_paused"], before)
+        if before:
+            self.assertEqual((result["error"]["code"], result["error"]["delivered"]), ("PERMISSION_DENIED", False))
+        else:
+            self.assertIs(result["input_paused"], False)
+
     def test_cancelling_the_call_withdraws_the_question(self):
         self.refuse({"action": "cancel"})
         withdrawn = self.client.read(None)

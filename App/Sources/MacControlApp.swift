@@ -42,6 +42,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             UserHandoffCoordinator.shared.start()
             AgentDisplayCoordinator.shared.start()
             AppApprovalCoordinator.shared.start()
+            ControlReturnCoordinator.shared.start()
         }
         Task { @MainActor in ScreenshotEditorModel.shared.installGlobalShortcut() }
         let center = NotificationCenter.default

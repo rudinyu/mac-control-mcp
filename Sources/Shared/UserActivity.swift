@@ -22,6 +22,8 @@ struct ActivityProcess: Codable, Hashable {
     static var current: ActivityProcess? { ActivityProcess(pid: getpid()) }
     var isRunning: Bool { ActivityProcess(pid: pid) == self }
 
+    static func parent(of pid: Int32) -> Int32? { info(pid).map { Int32(bitPattern: $0.pbi_ppid) } }
+
     fileprivate static func info(_ pid: Int32) -> proc_bsdinfo? {
         var info = proc_bsdinfo()
         let size = Int32(MemoryLayout<proc_bsdinfo>.size)

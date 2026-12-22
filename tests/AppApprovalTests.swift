@@ -20,6 +20,8 @@ struct AppApprovalTests {
         try storage()
         form()
         lasting()
+        controlReturn()
+        try controlReturnFiles()
         print(failures == 0 ? "OK" : "FAILED \(failures)")
         exit(failures == 0 ? 0 : 1)
     }
@@ -54,6 +56,90 @@ struct AppApprovalTests {
         }
     }
 
+    static func controlReturn() {
+        let pause = UserHandoffState(isPaused: true, epoch: UUID())
+        let ready = ControlReturnConditions(isTurnedOn: true, pause: pause, askedEpoch: pause.epoch, pauseIsConfirmed: true, idleSeconds: 60,
+                                            curtainIsOff: true, screenIsLocked: false, clientIsTrusted: true, hasOlderHelper: false)
+        func problem(_ change: (inout ControlReturnConditions) -> Void) -> ControlReturnProblem? {
+            var conditions = ready
+            change(&conditions)
+            return conditions.problem
+        }
+        check("control returns when nothing stands against it", ready.problem == nil)
+        check("not when turned off", problem { $0.isTurnedOn = false } == .turnedOff)
+        check("not for another pause", problem { $0.askedEpoch = UUID() } == .pauseChanged)
+        check("not without a pause", problem { $0.pause = UserHandoffState(isPaused: false, epoch: pause.epoch) } == .pauseChanged)
+        check("not before the pause is confirmed", problem { $0.pauseIsConfirmed = false } == .unconfirmed)
+        check("not while someone uses the Mac", problem { $0.idleSeconds = 59 } == .macInUse)
+        check("not when use is unknown", problem { $0.idleSeconds = .nan } == .macInUse)
+        check("not behind the curtain", problem { $0.curtainIsOff = false } == .curtain)
+        check("not on a locked screen", problem { $0.screenIsLocked = true } == .screenLocked)
+        check("not for an unknown client", problem { $0.clientIsTrusted = false } == .untrustedClient)
+        check("not with an older Helper", problem { $0.hasOlderHelper = true } == .olderHelper)
+
+        // Helper 9, client 8, app 7.
+        func trusted(_ parents: [Int32: Int32], _ teams: [Int32: String], programs: [Int32: String] = [:], app: Int32 = 7) -> Bool {
+            ControlReturnClient.signedChain(from: 9, parent: { parents[$0] }, signature: { pid in teams[pid].map { .init(team: $0, program: programs[pid] ?? "\(pid)") } }, isApp: { $0 == app }) != nil
+        }
+        check("an app's own client is trusted", trusted([9: 8, 8: 7, 7: 1], [8: "A", 7: "A"]))
+        check("the app itself is trusted", trusted([9: 7, 7: 1], [7: "A"]))
+        check("a script is not", !trusted([9: 8, 8: 7, 7: 1], [7: "A"]))
+        check("nor a client that a shell started", !trusted([9: 8, 8: 6, 6: 7, 7: 1], [8: "A", 7: "A"]))
+        check("nor another developer's program", !trusted([9: 8, 8: 7, 7: 1], [8: "B", 7: "A"]))
+        check("nor a client started inside another", !trusted([9: 8, 8: 6, 6: 7, 7: 1], [8: "A", 6: "A", 7: "A"], programs: [8: "client", 6: "client"]))
+        check("while different programs of one app are", trusted([9: 8, 8: 6, 6: 7, 7: 1], [8: "A", 6: "A", 7: "A"]))
+        check("nor a client without an app", !trusted([9: 8, 8: 1], [8: "A"]))
+        check("nor an endless chain", !trusted([9: 8, 8: 8], [8: "A"]))
+        check("nor this test", !ControlReturnClient.isTrusted(me) && !ControlReturnClient.isOwnHelper(me))
+
+        var questions = ControlReturnQuestions()
+        let first = UUID(), second = UUID()
+        for _ in 0..<ControlReturnQuestions.maximum {
+            check("an open question may be asked again", questions.mayAsk(about: first))
+            questions.noteAsked()
+        }
+        check("but not without end", !questions.mayAsk(about: first))
+        check("the next pause starts over", questions.mayAsk(about: second))
+        questions.noteAsked()
+        questions.noteDeclined()
+        check("a refusal ends the questions", !questions.mayAsk(about: second))
+
+        let form = ClientForm<ControlReturnAnswer>.controlReturn
+        func accept(_ label: String) -> [String: Any] { ["action": "accept", "content": ["decision": label]] }
+        check("only the exact choice returns control", form.outcome(accept("Return Control")) == .answered(.returnControl)
+            && form.outcome(accept("yes")) == .unusable && form.outcome(["action": "accept"]) == .unusable)
+        check("anything else stays paused", form.outcome(accept("Stay Paused")) == .answered(.stayPaused)
+            && form.outcome(["action": "decline"]) == .answered(.stayPaused) && form.outcome(["action": "cancel"]) == .dismissed)
+
+        var answers = AppApprovals()
+        check("it is off at first", !answers.allowsControlReturn)
+        answers.setAllowsControlReturn(true)
+        check("turning it on approves no app", answers.allowsControlReturn && !answers.allowsAlways && answers.decision(notes, for: me) == .undecided)
+    }
+
+    static func controlReturnFiles() throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("control-return-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: base) }
+        func request(_ process: ActivityProcess = me, age: TimeInterval = 0) -> ControlReturnRequest {
+            ControlReturnRequest(id: UUID(), process: process, epoch: UUID(), answeredAt: Date().addingTimeInterval(-age))
+        }
+        let sent = request()
+        try ControlReturnStore.send(sent, at: base)
+        check("a request arrives once", ControlReturnStore.takeRequests(at: base).map(\.id) == [sent.id] && ControlReturnStore.takeRequests(at: base).isEmpty)
+        try ControlReturnStore.send(request(age: 20), at: base)
+        check("an old answer is dropped", ControlReturnStore.takeRequests(at: base).isEmpty && ControlReturnStore.takeRequests(at: base, now: Date().addingTimeInterval(-20)).isEmpty)
+        try ControlReturnStore.send(request(other), at: base)
+        check("so is one from a Helper that ended", ControlReturnStore.takeRequests(at: base).isEmpty)
+        try ControlReturnStore.reply(ControlReturnReply(id: sent.id, process: me, problem: .macInUse), at: base)
+        check("the reply reaches its request only", ControlReturnStore.reply(to: sent, at: base)?.problem == .macInUse
+            && ControlReturnStore.reply(to: request(), at: base) == nil)
+        try ControlReturnStore.send(sent, at: base)
+        check("a new request clears an old reply", ControlReturnStore.reply(to: sent, at: base) == nil)
+        ControlReturnStore.withdraw(for: me, at: base)
+        check("a request can be withdrawn", ControlReturnStore.takeRequests(at: base).isEmpty)
+    }
+
     static func policies() {
         var answers = AppApprovals()
         func allows(_ id: String?, _ operation: AppAccessPolicyOperation = .foregroundInput) -> Bool {
@@ -74,7 +160,7 @@ struct AppApprovalTests {
 
     static func routes() {
         func route(_ tool: String, _ arguments: [String: Any] = [:]) -> AppApprovalRoute { .resolve(tool: tool, arguments: arguments) }
-        check("status needs no approval", route("mac_status") == .none && route("mac_curtain_enable") == .none)
+        check("status needs no approval", route("mac_status") == .none && route("mac_curtain_enable") == .none && route("mac_request_control_return") == .none)
         check("a display image needs the screen", route("mac_screenshot") == .screen && route("mac_screenshot", ["app": "Notes"]) == .screen
                 && route("mac_screenshot", ["app": "Notes", "background": false]) == .screen && route("mac_screenshot_markup") == .screen)
         check("a background window image needs its app", route("mac_screenshot", ["app": "Notes", "background": true]) == .named)

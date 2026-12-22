@@ -908,6 +908,7 @@ private final class MacControlServer: MCPServer {
     let name = "mac-control"
     private var mcpClient: MCPClient?
     private var clientShowsForms = false
+    private var controlReturnQuestions = ControlReturnQuestions()
     private var operationPromptClientName = OperationPromptPresenter.localizedUnknownClientName
     private let occlusionKeepAliveOwnerID = UUID()
     private var occlusionKeepAliveWasUsed = false
@@ -1328,6 +1329,13 @@ private final class MacControlServer: MCPServer {
                     "native_screen_locked": boolean, "display_count": integer, "message": message
                 ], required: ["state", "native_screen_locked", "display_count", "message"]),
                 "annotations": localAction
+            ],
+            [
+                "name": "mac_request_control_return",
+                "description": "Ask the user, in this conversation, to end the pause that keeps every agent from using the Mac. Call it only when mac_status reports input_paused and the user said they want to return control. It returns control only if they choose that in the question. It works only if they turned it on in MacControl > App access, in the conversation of a signed desktop app, and while nobody uses the Mac. Observe the app again afterward.",
+                "inputSchema": ["type": "object", "properties": [:], "additionalProperties": false],
+                "outputSchema": output(["input_paused": boolean, "message": message], required: ["input_paused", "message"]),
+                "annotations": sendsInput
             ],
             [
                 "name": "mac_screenshot_markup",
@@ -2460,7 +2468,7 @@ private final class MacControlServer: MCPServer {
         let usedApp = activityApp(args, scope: activityScope) ?? frontmostBefore
         var activity = activityEntry(name, args: args, route: activityRoute, app: usedApp,
                                      operates: isUserHandoffMutation(name, args: args, mutatingMenuOperation: mutatingMenuOperation)
-                                        || ["mac_curtain_enable", "mac_prepare_web_accessibility"].contains(name))
+                                        || ["mac_curtain_enable", "mac_prepare_web_accessibility", "mac_request_control_return"].contains(name))
         // Covering the displays takes no call-wide lock, but it still waits for the person.
         if requiresMutationLock || name == "mac_curtain_enable" {
             try giveWayToUser(args: args, route: activityRoute, scope: activityScope, activity: activity)
@@ -2511,6 +2519,7 @@ private final class MacControlServer: MCPServer {
                 browserLivenessEvidence: browserLivenessEvidence))
         case "mac_curtain_status": return toolResult(curtainStatus())
         case "mac_curtain_enable": return toolResult(try enableCurtain())
+        case "mac_request_control_return": return toolResult(try requestControlReturn())
         case "mac_browser_tabs", "mac_browser_snapshot", "mac_browser_action", "mac_browser_navigate", "mac_browser_download", "mac_browser_download_status":
             return try browserControl.call(name, arguments: args, cancellation: cancellation)
         case "mac_screenshot": return try screenshot(args)
@@ -2642,34 +2651,46 @@ private final class MacControlServer: MCPServer {
         throw approvalPending(target)
     }
 
-    /// Returns false when MacControl.app has to ask instead: the client did not show the question to a person, or the
-    /// app that would show it is unknown, as under tmux, and so cannot be kept from other agents.
-    private func askInClient(_ client: MCPClient, _ target: AppApprovalTarget, process: ActivityProcess) throws -> Bool {
-        guard let host = AppApprovalTarget(bundleID: hostApp?.bundleIdentifier) else { return false }
+    private enum ClientReply<Answer: Equatable> {
+        case outcome(ClientForm<Answer>.Outcome)
+        case timedOut
+        /// No person saw the question, or the app that would show it is unknown, as under tmux, and so cannot be kept
+        /// from other agents.
+        case notShown
+    }
+
+    /// Shows a question in the client while no agent can use the app that shows it.
+    private func ask<Answer>(_ form: ClientForm<Answer>, in client: MCPClient, process: ActivityProcess) throws -> ClientReply<Answer> {
+        guard let host = AppApprovalTarget(bundleID: hostApp?.bundleIdentifier) else { return .notShown }
         do {
             try AppApprovalStore.protect(AppApprovalHost(process: process, app: host, askedAt: Date()))
         } catch {
-            return false
+            return .notShown
         }
         defer { AppApprovalStore.unprotect(for: process) }
-        let form = approvalForm(target)
         let askedAt = ProcessInfo.processInfo.systemUptime
         let reply = try client.request("elicitation/create", form.parameters,
                                        timeout: AppApprovalHost.waitSeconds, cancellation: cancellation)
         guard case .result(let result) = reply else {
-            if case .timedOut = reply { throw approvalUnanswered(target) }
+            if case .timedOut = reply { return .timedOut }
             clientShowsForms = false
-            return false
+            return .notShown
         }
         let outcome = form.outcome(result)
         // Some clients are set to turn down every question by themselves. That is not the person's answer.
-        if outcome == .answered(.deny) || outcome == .dismissed,
+        if outcome == .answered(form.refusal) || outcome == .dismissed,
            ProcessInfo.processInfo.systemUptime - askedAt < Self.fastestPersonSeconds {
             clientShowsForms = false
-            return false
+            return .notShown
         }
-        switch outcome {
-        case .answered(let answer):
+        return .outcome(outcome)
+    }
+
+    /// Returns false when MacControl.app has to ask instead.
+    private func askInClient(_ client: MCPClient, _ target: AppApprovalTarget, process: ActivityProcess) throws -> Bool {
+        switch try ask(approvalForm(target), in: client, process: process) {
+        case .notShown: return false
+        case .outcome(.answered(let answer)):
             do {
                 try AppApprovalStore.update { $0.record(answer, target: target, process: process) }
             } catch {
@@ -2677,8 +2698,99 @@ private final class MacControlServer: MCPServer {
             }
             if answer == .deny { throw approvalDenied(target) }
             return true
-        case .dismissed: throw approvalUnanswered(target)
-        case .unusable: throw ToolFailure("The client returned no valid answer about \(approvalName(target)). Nothing was read or sent.", .permissionDenied)
+        case .outcome(.dismissed), .timedOut: throw approvalUnanswered(target)
+        case .outcome(.unusable): throw ToolFailure("The client returned no valid answer about \(approvalName(target)). Nothing was read or sent.", .permissionDenied)
+        }
+    }
+
+    // MARK: - Returning control from the conversation
+
+    private static let controlReturnReplySeconds: TimeInterval = 20
+
+    /// Asks the person and passes their answer to MacControl.app, which checks everything again and returns control.
+    private func requestControlReturn() throws -> [String: Any] {
+        let pause: UserHandoffState
+        do {
+            pause = try UserHandoffStateStore.read()
+        } catch {
+            throw ToolFailure("The local user-control handoff state could not be verified. MacControl input stays paused.", .setup)
+        }
+        guard pause.isPaused else {
+            return ["input_paused": false, "message": "MacControl input is not paused, so the user was not asked."]
+        }
+        guard let process = ActivityProcess.current else { throw controlReturnFailure(.failed) }
+        // Checked before the question, so the person is not asked for something that cannot happen.
+        let conditions = ControlReturnConditions(
+            isTurnedOn: (try? AppApprovalStore.read())?.allowsControlReturn ?? false,
+            pause: pause, askedEpoch: pause.epoch, pauseIsConfirmed: true,
+            idleSeconds: ControlReturnConditions.currentIdleSeconds(), curtainIsOff: curtainCheck().phase == .off,
+            screenIsLocked: ControlReturnConditions.screenIsLockedNow(), clientIsTrusted: ControlReturnClient.isTrusted(process),
+            hasOlderHelper: RunningHelpers.includeOlderOne())
+        if let problem = conditions.problem { throw controlReturnFailure(problem) }
+        guard guiApps().contains(where: { $0.bundleIdentifier == curtainAppBundleID }) else {
+            throw ToolFailure("MacControl.app is not running, so control cannot return. MacControl input stays paused. Ask the user to open MacControl.app.", .setup)
+        }
+        guard controlReturnQuestions.mayAsk(about: pause.epoch) else {
+            throw ToolFailure("The user was already asked about this pause and did not return control. It stays paused. Do not ask again; they can return control in the MacControl window at the Mac.", .permissionDenied)
+        }
+        guard Self.approvalPrompts != "off", clientShowsForms, let mcpClient else { throw controlReturnNotShown() }
+
+        controlReturnQuestions.noteAsked()
+        let askedAt = ProcessInfo.processInfo.systemUptime
+        switch try ask(.controlReturn, in: mcpClient, process: process) {
+        case .notShown: throw controlReturnNotShown()
+        case .outcome(.answered(.stayPaused)):
+            controlReturnQuestions.noteDeclined()
+            throw ToolFailure("The user chose to stay paused. Do not ask again during this pause.", .permissionDenied)
+        case .outcome(.dismissed), .outcome(.unusable), .timedOut:
+            throw ToolFailure("The user did not choose to return control, so MacControl input stays paused. Do not ask again unless they want to.", .permissionDenied)
+        case .outcome(.answered(.returnControl)):
+            // A client that accepts by itself is no more the person than one that refuses by itself.
+            guard ProcessInfo.processInfo.systemUptime - askedAt >= Self.fastestPersonSeconds else {
+                clientShowsForms = false
+                throw controlReturnNotShown()
+            }
+        }
+
+        let request = ControlReturnRequest(id: UUID(), process: process, epoch: pause.epoch, answeredAt: Date())
+        do {
+            try ControlReturnStore.send(request)
+        } catch {
+            throw controlReturnFailure(.failed)
+        }
+        defer { ControlReturnStore.withdraw(for: process) }
+        let deadline = ProcessInfo.processInfo.systemUptime + Self.controlReturnReplySeconds
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            try cancellation.check()
+            if let reply = ControlReturnStore.reply(to: request) {
+                if let problem = reply.problem { throw controlReturnFailure(problem) }
+                return ["input_paused": false,
+                        "message": "The user returned control. Earlier screenshots and refs are no longer valid; observe an app again before using it."]
+            }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        throw ToolFailure("MacControl.app did not confirm that control returned. Check input_paused in mac_status.", .timeout)
+    }
+
+    private func controlReturnNotShown() -> ToolFailure {
+        ToolFailure("This client cannot show the user a question from MacControl, so MacControl input stays paused. Ask them to return control in the MacControl window or its menu bar menu.", .unsupported)
+    }
+
+    private func controlReturnFailure(_ problem: ControlReturnProblem) -> ToolFailure {
+        let atTheMac = " MacControl input stays paused. Ask the user to return control in the MacControl window or its menu bar menu."
+        switch problem {
+        case .turnedOff:
+            return ToolFailure("Returning control from a conversation is turned off in MacControl > App access. Only the user can turn it on.\(atTheMac)", .permissionDenied)
+        case .untrustedClient:
+            return ToolFailure("MacControl could not verify that this client belongs to a signed desktop app, so a question here may not reach the user.\(atTheMac)", .permissionDenied)
+        case .macInUse:
+            return ToolFailure("Someone used this Mac's keyboard or mouse less than a minute ago.\(atTheMac)", .busy)
+        case .curtain: return ToolFailure("Control does not return from a conversation while the Screen Curtain is on.\(atTheMac)", .setup)
+        case .screenLocked: return ToolFailure("Control does not return from a conversation while the screen is locked or another user is active.\(atTheMac)", .screenLocked)
+        case .olderHelper: return ToolFailure("A client still runs a Helper from before MacControl 0.128.21 and must restart first.\(atTheMac)", .setup)
+        case .unconfirmed: return ToolFailure("MacControl has not confirmed the pause yet. Try again shortly.", .busy)
+        case .pauseChanged: return ToolFailure("The pause changed while the user was asked, so their answer was not used. Check input_paused in mac_status.", .setup)
+        case .failed: return ToolFailure("MacControl could not return control.\(atTheMac)", .setup)
         }
     }
 

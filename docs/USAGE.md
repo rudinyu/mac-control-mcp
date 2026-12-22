@@ -390,9 +390,26 @@ In a browser the whole app counts, so agents also wait when you use another tab.
 
 Every agent still pauses, until you return control from the menu or at the top of the MacControl window, when you choose **Stop Queued MacControl Input**, when someone uses the Mac while the Screen Curtain is on, when MacControl cannot monitor local input, or when you use the Mac while a Helper from before 0.128.21 is running. Only that last case needs the client restarted.
 
+#### Returning control from a conversation
+
+If you are away from the Mac, an agent can ask you in its conversation whether to end a pause, with `mac_request_control_return`. This is off by default. Turn on **Let me return control from a conversation** under **App access** in the MacControl window. No tool can turn it on.
+
+Tell the agent that you want to return control. Control returns only if you choose **Return Control** in the question. That ends the pause for every connected agent; it approves no app. Your answer counts for the pause you were asked about and no later one. After **Stay Paused**, that agent connection cannot ask again during the same pause; without a choice it can ask up to three times.
+
+It is refused, and everything stays paused, when:
+
+- someone used the keyboard or mouse in the last minute, or the Screen Curtain is on, or the screen is locked;
+- the client is not part of a signed desktop app. Every program from the app to the Helper must be signed by the same developer and appear only once, and the Helper's input and output must lead to these programs. This stops ordinary scripts and a second copy of the client that an agent starts to answer for you. It also excludes clients in a terminal and programs of your own;
+- the client cannot show questions, or answers within 0.7 seconds by itself;
+- a Helper from before 0.128.21 is running, or MacControl.app is not.
+
+After your answer, MacControl.app checks the state of the Mac and the client's signatures again for itself. Each request is in the log below.
+
+Leave this off if others can use your conversations. MacControl cannot tell who chose the answer. Another program that can click your screen, or that runs as you and changes MacControl's files, is not stopped by these checks. Neither is an agent that can run commands and gets another program by the app's developer to answer. If your agent can run commands without asking you, this option is a convenience, not a barrier.
+
 #### Which apps agents used
 
-Before a tool reads or operates an app, the Helper adds a line to `~/Library/Logs/MacControl/agent-activity.log`. If it cannot, the call is refused. Each line has the time, agent, tool, action name, app name, bundle ID and process ID, whether it was a read or an operation, whether it ran in the background or in front, and the result, including when the agent gave way to you. It holds no text, window titles, coordinates, or anything you did yourself. Tools that only report MacControl's own state or list running apps are not logged.
+Before a tool reads or operates an app, the Helper adds a line to `~/Library/Logs/MacControl/agent-activity.log`. If it cannot, the call is refused. Each line has the time, agent, tool, action name, app name, bundle ID and process ID, whether it was a read or an operation, whether it ran in the background or in front, and the result, including when the agent gave way to you. It holds no text, window titles, coordinates, or anything you did yourself. Tools that only report MacControl's own state or list running apps are not logged; `mac_request_control_return` is.
 
 Choose **Apps Used by Agents…** in the MacControl menu for a list by app. The log keeps five files of up to 5 MB. A Helper built from source writes `agent-activity-development.log` instead, which the window does not show. The log is not protected from other programs that run as you.
 
