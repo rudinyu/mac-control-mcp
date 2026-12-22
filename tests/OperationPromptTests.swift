@@ -20,6 +20,7 @@ private struct OperationPromptTests {
         testClientNameSanitizationAndFallback()
         testPresentationContextAndCapturePolicy()
         testCompactLayoutAndStacking()
+        testTransientVisibilityPolicy()
         try testDiagnosticsPromptRequiresExactOptIn()
         try testOverviewAggregatesHelpersFromNeutralRuntime()
         try testOverviewBoundsEntriesAndLeavesExpiredRecordsUntouched()
@@ -146,8 +147,8 @@ private struct OperationPromptTests {
         let visible = CGRect(x: 100, y: 200, width: 1440, height: 900)
         let first = OperationPromptLayoutPolicy.frame(in: visible, stackIndex: 0)
         let second = OperationPromptLayoutPolicy.frame(in: visible, stackIndex: 1)
-        check(first.size == CGSize(width: 352, height: 48),
-              "operation prompts use a compact 352 by 48 point panel")
+        check(first.size == CGSize(width: 280, height: 40),
+              "operation prompts use a compact 280 by 40 point panel")
         check(first.maxX == visible.maxX - OperationPromptLayoutPolicy.edgeInset
               && first.maxY == visible.maxY - OperationPromptLayoutPolicy.edgeInset,
               "the first prompt sits just inside the visible screen's top-right edge")
@@ -169,6 +170,19 @@ private struct OperationPromptTests {
               && narrowFrame.width < OperationPromptLayoutPolicy.panelSize.width
               && narrowFrame.minX >= narrowVisible.minX,
               "a narrow screen keeps the panel within its visible horizontal bounds")
+    }
+
+    private static func testTransientVisibilityPolicy() {
+        let duration = OperationPromptTransientVisibilityPolicy.duration
+        check(duration >= 1.5 && duration <= 2,
+              "the operation prompt visibility window is brief")
+        check(OperationPromptTransientVisibilityPolicy.isVisible(elapsed: duration - 0.01)
+              && !OperationPromptTransientVisibilityPolicy.isVisible(elapsed: duration)
+              && OperationPromptTransientVisibilityPolicy.remainingDuration(elapsed: 0.5) == duration - 0.5,
+              "the operation prompt becomes hidden at its visibility deadline")
+        check(!OperationPromptTransientVisibilityPolicy.isVisible(elapsed: -0.01)
+              && !OperationPromptTransientVisibilityPolicy.isVisible(elapsed: .nan),
+              "invalid timestamps do not keep an operation prompt visible")
     }
 
     private static func testDiagnosticsPromptRequiresExactOptIn() throws {
@@ -395,6 +409,9 @@ private struct OperationPromptTests {
               && !String(describing: presentation).contains("987654321")
               && !String(describing: presentation).contains("765432109"),
               "the presentation model contains only client, target app, location, and aggregate counts")
+        check(OperationPromptOverviewPolicy.activeOperationCount(in: presentation) == 1
+              && OperationPromptOverviewPolicy.activeOperationCount(in: .unavailable) == 0,
+              "the menu-bar activity indicator follows only available active-operation counts")
     }
 
     private static func overviewPromptDirectory(at root: URL) throws -> URL {

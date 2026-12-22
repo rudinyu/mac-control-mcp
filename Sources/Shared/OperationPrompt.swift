@@ -129,7 +129,7 @@ enum OperationPromptPresentationPolicy {
 /// Keeps per-helper operation disclosures compact and grouped against the visible screen's top-right edge.
 /// Stack slots continue downward first, then move into columns to the left as before.
 enum OperationPromptLayoutPolicy {
-    static let panelSize = CGSize(width: 352, height: 48)
+    static let panelSize = CGSize(width: 280, height: 40)
     static let edgeInset: CGFloat = 12
     static let stackSpacing: CGFloat = 6
 
@@ -151,6 +151,19 @@ enum OperationPromptLayoutPolicy {
         let x = visibleFrame.maxX - width - edgeInset - horizontalOffset
         let y = visibleFrame.maxY - height - edgeInset - verticalOffset
         return CGRect(x: x, y: y, width: width, height: height)
+    }
+}
+
+enum OperationPromptTransientVisibilityPolicy {
+    static let duration: TimeInterval = 1.8
+
+    static func isVisible(elapsed: TimeInterval) -> Bool {
+        elapsed.isFinite && elapsed >= 0 && elapsed < duration
+    }
+
+    static func remainingDuration(elapsed: TimeInterval) -> TimeInterval {
+        guard elapsed.isFinite, elapsed >= 0 else { return duration }
+        return max(0, duration - elapsed)
     }
 }
 
@@ -511,6 +524,11 @@ enum OperationPromptOverviewPolicy {
         let visibleEntries = Array(entries.prefix(maximumVisibleEntries))
         return .available(activeCount: entries.count, entries: visibleEntries,
                           omittedCount: entries.count - visibleEntries.count)
+    }
+
+    static func activeOperationCount(in presentation: OperationPromptOverviewPresentation) -> Int {
+        guard case let .available(activeCount, _, _) = presentation else { return 0 }
+        return max(0, activeCount)
     }
 }
 

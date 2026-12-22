@@ -19,6 +19,7 @@ final class OperationPromptPresenter {
     private var panel: OperationPromptPanel?
     private var clientLabel: NSTextField?
     private var locationLabel: NSTextField?
+    private var visibilityToken: UUID?
     private let heartbeatLock = NSLock()
     private var heartbeat: DispatchSourceTimer?
     private let registrationReaperLock = NSLock()
@@ -82,7 +83,7 @@ final class OperationPromptPresenter {
         } catch {
             stopHeartbeat()
             try? OperationPromptIPCStore.retire(instanceID)
-            onMain { self.panel?.orderOut(nil) }
+            onMain { self.hidePromptImmediately() }
             throw error
         }
     }
@@ -90,7 +91,7 @@ final class OperationPromptPresenter {
     func clear() {
         stopHeartbeat()
         try? OperationPromptIPCStore.retire(instanceID)
-        onMain { self.panel?.orderOut(nil) }
+        onMain { self.hidePromptImmediately() }
     }
 
     /// Called from the Helper's signal handler before it re-raises the signal. The process is about to exit,
@@ -120,6 +121,31 @@ final class OperationPromptPresenter {
         locationLabel?.setAccessibilityLabel(location)
         position(panel, stackIndex: stackIndex)
         panel.orderFrontRegardless()
+        let token = UUID()
+        visibilityToken = token
+        scheduleAutomaticDismissal(token: token, startedAt: DispatchTime.now().uptimeNanoseconds)
+    }
+
+    private func scheduleAutomaticDismissal(token: UUID, startedAt: UInt64) {
+        guard visibilityToken == token else { return }
+        let now = DispatchTime.now().uptimeNanoseconds
+        let elapsed = now >= startedAt ? Double(now - startedAt) / 1_000_000_000 : 0
+        let delay = OperationPromptTransientVisibilityPolicy.remainingDuration(elapsed: elapsed)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.visibilityToken == token else { return }
+            let now = DispatchTime.now().uptimeNanoseconds
+            let elapsed = now >= startedAt ? Double(now - startedAt) / 1_000_000_000 : 0
+            if OperationPromptTransientVisibilityPolicy.isVisible(elapsed: elapsed) {
+                self.scheduleAutomaticDismissal(token: token, startedAt: startedAt)
+            } else {
+                self.hidePromptImmediately()
+            }
+        }
+    }
+
+    private func hidePromptImmediately() {
+        visibilityToken = nil
+        panel?.orderOut(nil)
     }
 
     private func makePanel() -> OperationPromptPanel {
@@ -142,15 +168,15 @@ final class OperationPromptPresenter {
         let content = NSView(frame: frame)
         content.autoresizingMask = [.width, .height]
         let headline = NSTextField(labelWithString: "")
-        headline.font = .systemFont(ofSize: 12, weight: .semibold)
+        headline.font = .systemFont(ofSize: 11.5, weight: .semibold)
         headline.textColor = .labelColor
         headline.lineBreakMode = .byTruncatingTail
-        headline.frame = CGRect(x: 12, y: 25, width: frame.width - 24, height: 16)
+        headline.frame = CGRect(x: 10, y: 21, width: frame.width - 20, height: 15)
         headline.autoresizingMask = [.width]
         let location = NSTextField(labelWithString: "")
-        location.font = .systemFont(ofSize: 11)
+        location.font = .systemFont(ofSize: 10.5)
         location.textColor = .secondaryLabelColor
-        location.frame = CGRect(x: 12, y: 8, width: frame.width - 24, height: 14)
+        location.frame = CGRect(x: 10, y: 6, width: frame.width - 20, height: 13)
         location.autoresizingMask = [.width]
         content.addSubview(headline)
         content.addSubview(location)
