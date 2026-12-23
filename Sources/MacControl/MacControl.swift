@@ -1799,7 +1799,7 @@ private final class MacControlServer: MCPServer {
             ],
             [
                 "name": "mac_paste_file",
-                "description": "Paste one explicitly selected local PNG or RTF file into a focused, non-password field of the exact window in the latest background screenshot. Requires background:true and a fresh mac_screenshot or mac_screenshot_markup screenshot_id. Use field for a currently focused AX text-field ref from the same window, or omit it after visually selecting the target with the existing screenshot-guided input flow. The target is never activated. File contents, clipboard preservation, and Cmd+V are bounded; newer clipboard changes are left untouched. Posting is unverified; inspect before another effect.",
+                "description": "Paste one explicitly selected local PNG or RTF file into a focused, non-password field of the exact window in the latest background screenshot. Requires background:true and a fresh mac_screenshot or mac_screenshot_markup screenshot_id. Use field for a currently focused AX text-field ref from the same window, or omit it after visually selecting the target with the existing screenshot-guided input flow. The target is never activated. File contents, clipboard preservation, and Cmd+V are bounded; newer clipboard changes are left untouched. A native app often ignores Command-V in the background: OUTCOME_UNKNOWN if its readable field stays unchanged. Inspect before another effect.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
@@ -1829,7 +1829,7 @@ private final class MacControlServer: MCPServer {
             ],
             [
                 "name": "mac_paste_clipboard",
-                "description": "Paste the current clipboard's explicitly selected PNG or RTF format from exactly one item into the focused field of the exact window in the latest background screenshot. Reads only the selected type for the source payload, with bounded content validation and change-count checks; source contents are never returned. The existing clipboard is saved for restoration, and newer clipboard changes are preserved. Requires background:true and a fresh mac_screenshot or mac_screenshot_markup screenshot_id. The target is never activated; posting is unverified, so inspect before another effect.",
+                "description": "Paste the current clipboard's explicitly selected PNG or RTF format from exactly one item into the focused field of the exact window in the latest background screenshot. Reads only the selected type for the source payload, with bounded content validation and change-count checks; source contents are never returned. The existing clipboard is saved for restoration, and newer clipboard changes are preserved. Requires background:true and a fresh mac_screenshot or mac_screenshot_markup screenshot_id. The target is never activated. A native app often ignores Command-V in the background: OUTCOME_UNKNOWN if its readable field stays unchanged. Inspect before another effect.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
@@ -10866,10 +10866,12 @@ private final class MacControlServer: MCPServer {
         }
 
         var eventPosted = false
+        var readback = PasteReadback.unknown
         var result: [String: Any] = [:]
         var operationFailure: Error?
         do {
             try validateTarget(requireScreenshotToken: true)
+            let fieldBefore = pasteFieldState(initialResponder)
             guard pasteboard.changeCount == temporaryChangeCount,
                   pasteboard.data(forType: payload.format.pasteboardType) == payload.data,
                   pasteboard.changeCount == temporaryChangeCount else {
@@ -10892,13 +10894,19 @@ private final class MacControlServer: MCPServer {
             eventPosted = true
             usleep(pasteSettleMicroseconds)
             try validateTarget(requireScreenshotToken: false)
+            // The clipboard keeps the payload meanwhile, for an app that is slow to paste it.
+            for attempt in 0..<6 {
+                if attempt > 0 { usleep(100_000) }
+                readback = PasteReadback.compare(before: fieldBefore, after: pasteFieldState(initialResponder))
+                if readback != .unchanged { break }
+            }
             let foregroundAfter = frontmostFromWorkspace()
             result = ["format": payload.format.rawValue, "bytes": payload.byteCount,
                       "app": target.localizedName ?? window.appName,
                       "window": window.title ?? NSNull(), "background": true,
-                      "event_posted": true, "delivered": "unknown", "verified": false]
+                      "event_posted": true, "delivered": "unknown", "verified": readback == .changed]
                 .merging(ForegroundObservation(before: foregroundBefore, after: foregroundAfter).fields) { $1 }
-                .merging(["message": "Posted Command-V with the selected \(payload.format.rawValue.uppercased()) payload to the exact background window. App receipt and handling are unverified. The clipboard was restored only if its change count stayed unchanged; any newer clipboard content was left untouched. Inspect the target before retrying."]) { $1 }
+                .merging(["message": "Posted Command-V with the selected \(payload.format.rawValue.uppercased()) payload to the exact background window. \(readback == .changed ? "The focused field's text or insertion point changed; inspect it to confirm the content." : "The focused field could not be compared, so receipt is unverified. Native macOS apps usually ignore Command-V while they are in the background.") The clipboard was restored only if its change count stayed unchanged; any newer clipboard content was left untouched. Inspect the target before retrying."]) { $1 }
         } catch {
             operationFailure = error
         }
@@ -10940,9 +10948,28 @@ private final class MacControlServer: MCPServer {
             failure.details["clipboard_change_preserved"] = !mayRestoreClipboard
             throw failure
         }
+        if readback == .unchanged {
+            var failure = ToolFailure("Command-V was sent to \(target.localizedName ?? "the app") in the background, but its focused field did not change, so nothing seems to have been pasted. Native macOS apps usually act on Command-V only while they are in front, so repeating this call will not help. Without formatting, use mac_type_text or mac_ax_action set_value. Otherwise ask the user to paste it.", .outcomeUnknown)
+            failure.details["event_posted"] = true
+            failure.details["delivered"] = "unknown"
+            failure.details["verified"] = false
+            failure.details["clipboard_restored"] = clipboardRestored
+            failure.details["clipboard_change_preserved"] = !mayRestoreClipboard
+            throw failure
+        }
         result["clipboard_restored"] = clipboardRestored
         result["clipboard_change_preserved"] = !mayRestoreClipboard
         return result
+    }
+
+    /// What a paste would change, read only from a text field that is known not to hold a password.
+    private func pasteFieldState(_ element: AXUIElement?) -> PasteReadback.State? {
+        guard let element, let role = shortString(attribute(element, kAXRoleAttribute as CFString)),
+              backgroundTextRoles.contains(role), secureState(element, role: role) == false else { return nil }
+        let state = backgroundState(element)
+        return PasteReadback.State(value: state.value, selectionLocation: state.selection?.location,
+                                   selectionLength: state.selection?.length,
+                                   isPartial: (state.value?.count ?? 0) >= backgroundValueLimit)
     }
 
     /// Rechecks the screenshot-bound managed paste grant and exact identities at both clipboard

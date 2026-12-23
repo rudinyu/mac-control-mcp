@@ -147,6 +147,21 @@ struct ClipboardFileTransferTests {
         try Data(repeating: 0, count: ClipboardFilePayload.maximumRTFBytes + 1).write(to: oversizedRTFURL)
         try rejected(.tooLarge) { try ClipboardFilePayload.load(path: oversizedRTFURL.path) }
 
+        typealias Field = PasteReadback.State
+        let empty = Field(value: "", selectionLocation: 0, selectionLength: 0, isPartial: false)
+        let pasted = Field(value: "x", selectionLocation: 1, selectionLength: 0, isPartial: false)
+        let imageOnly = Field(value: "", selectionLocation: 1, selectionLength: 0, isPartial: false)
+        let noSelection = Field(value: "", selectionLocation: nil, selectionLength: nil, isPartial: false)
+        let noText = Field(value: nil, selectionLocation: 0, selectionLength: 0, isPartial: false)
+        let partial = Field(value: "", selectionLocation: 0, selectionLength: 0, isPartial: true)
+        precondition(PasteReadback.compare(before: empty, after: empty) == .unchanged)
+        precondition(PasteReadback.compare(before: empty, after: pasted) == .changed)
+        precondition(PasteReadback.compare(before: empty, after: imageOnly) == .changed,
+                     "an image may show only as a moved insertion point")
+        for unreadable in [nil, noSelection, noText, partial] {
+            precondition(PasteReadback.compare(before: unreadable, after: unreadable) == .unknown,
+                         "a field that cannot be fully compared must not count as unchanged")
+        }
         precondition(ClipboardRestorePolicy.shouldRestore(temporaryChangeCount: 7, currentChangeCount: 7))
         precondition(!ClipboardRestorePolicy.shouldRestore(temporaryChangeCount: 7, currentChangeCount: 8),
                      "a newer user clipboard change must be preserved")

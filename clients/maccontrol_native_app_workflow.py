@@ -1943,12 +1943,24 @@ def _same_open_panel_confirm_tree(
 
 
 def _exact_label_text_fields(value: Mapping[str, Any], label: str) -> list[Mapping[str, Any]]:
+    """Find the text fields that carry a label, on themselves or as the text right before them.
+
+    The macOS save panel shows "Save As:" as a separate text and leaves its filename
+    field without a label. The text counts only for the very next sibling, and only
+    when that field has no label of its own, such as the tag field's.
+    """
+
     matches: list[Mapping[str, Any]] = []
     if value.get("role") == "AXTextField" and (
             value.get("title") == label or value.get("description") == label):
         matches.append(value)
+    previous: Mapping[str, Any] | None = None
     for child in value.get("children", []):
+        if (previous is not None and previous.get("role") == "AXStaticText" and previous.get("value") == label and
+                child.get("role") == "AXTextField" and not child.get("title") and not child.get("description")):
+            matches.append(child)
         matches.extend(_exact_label_text_fields(child, label))
+        previous = child
     return matches
 
 

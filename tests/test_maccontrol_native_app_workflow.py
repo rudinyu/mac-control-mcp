@@ -1772,6 +1772,65 @@ class AsyncNativeOpenPanelConfirmWorkflowTests(unittest.IsolatedAsyncioTestCase)
         self.assertEqual(sum(call[0] == ACTION_TOOL for call in transport.calls), 1)
 
 
+def real_save_panel_tree_reply(*, value: str, before_field: list[Mapping[str, Any]] | None = None) -> dict[str, Any]:
+    """The macOS 27.3 save panel: "Save As:" is a text of its own, and the filename field has no label."""
+
+    def text(label: str) -> dict[str, Any]:
+        return {"role": "AXStaticText", "value": label}
+
+    def text_field(ref: str, content: str, **labels: str) -> dict[str, Any]:
+        return {"role": "AXTextField", "ref": ref, "value": content,
+                "actions": ["confirm", "show_menu", "set_value", "focus"], **labels}
+
+    split = {"role": "AXSplitGroup", "children": [
+        text("Where:"),
+        text(SAVE_FILENAME_FIELD_LABEL), *(before_field or []), text_field(SAVE_FILENAME_FIELD_REF, value),
+        text("Tags:"), text_field("owner01.5", "", description="tag editor"),
+        {"role": "AXButton", "ref": SAVE_CONFIRM_BUTTON_REF, "title": SAVE_CONFIRM_BUTTON_LABEL,
+         "actions": ["press", "focus"]},
+    ]}
+    return tree_reply(sheets=[{
+        "role": "AXSheet", "ref": SHEET_REF, "description": "save", "actions": ["raise"], "children": [split],
+    }], owner_ref=OWNER_REF)
+
+
+class RealSavePanelLayoutTests(unittest.TestCase):
+    def test_the_text_before_an_unlabelled_field_names_it(self) -> None:
+        name = FakeTransport([
+            dialog_reply(panel_kind="save_panel"), real_save_panel_tree_reply(value="old.txt"),
+            dialog_reply(panel_kind="save_panel"), real_save_panel_tree_reply(value="old.txt"),
+            action_reply(), real_save_panel_tree_reply(value=EXPECTED_BASENAME),
+        ])
+        self.assertEqual(run_save_panel(name).status, "verified")
+        self.assertEqual([call[1]["ref"] for call in name.calls if call[0] == ACTION_TOOL], [SAVE_FILENAME_FIELD_REF])
+
+        save = FakeTransport([
+            dialog_reply(panel_kind="save_panel"), real_save_panel_tree_reply(value=EXPECTED_BASENAME),
+            dialog_reply(panel_kind="save_panel"), real_save_panel_tree_reply(value=EXPECTED_BASENAME),
+            action_reply(), dialog_reply(status="none", surface_kind="none", panel_kind="none", owner_match=False),
+        ])
+        self.assertEqual(run_save_confirm(save).status, "verified")
+        self.assertEqual([call[1]["ref"] for call in save.calls if call[0] == ACTION_TOOL], [SAVE_CONFIRM_BUTTON_REF])
+
+    def test_a_text_names_only_the_next_field_without_its_own_label(self) -> None:
+        between = {"role": "AXButton", "ref": "owner01.6", "title": "Other", "actions": ["press"]}
+        second = {"role": "AXTextField", "ref": "owner01.7", "title": SAVE_FILENAME_FIELD_LABEL, "value": "",
+                  "actions": ["set_value"]}
+        cases = (
+            ("the tag field has its own label", {"expected_filename_field_label": "Tags:"}, None),
+            ("another element in between", {}, [between]),
+            ("two fields carry the label", {}, [second, {"role": "AXStaticText", "value": SAVE_FILENAME_FIELD_LABEL}]),
+        )
+        for label, overrides, before_field in cases:
+            with self.subTest(label):
+                transport = FakeTransport([
+                    dialog_reply(panel_kind="save_panel"),
+                    real_save_panel_tree_reply(value="old.txt", before_field=before_field),
+                ])
+                self.assertEqual(run_save_panel(transport, **overrides).status, "visual_handoff")
+                self.assertFalse(any(call[0] == ACTION_TOOL for call in transport.calls))
+
+
 class NativeSavePanelBasenameWorkflowTests(unittest.TestCase):
     def test_sync_success_requires_stable_owner_bound_panel_and_verifies_once(self) -> None:
         transport = FakeTransport([
