@@ -6523,6 +6523,17 @@ private final class MacControlServer: MCPServer {
             processStartMicroseconds: start.tv_usec, bundleIdentifier: bundleIdentifier))
     }
 
+    /// Says that a ref is outdated before the per-app rules, which can only refuse a ref that names no process.
+    /// An agent told that it lacks permission would ask the person instead of looking again. Like for unknown app
+    /// names, a managed list keeps the plain refusal, which reveals nothing.
+    private func requireCurrentRef(_ args: [String: Any], state: AppAccessPolicyStoreState,
+                                   referenceKey: String = "ref") throws {
+        guard case .managed = state, Self.asksForApproval,
+              let refName = args[referenceKey] as? String, !refName.isEmpty else { return }
+        if case .found(let ref) = refs.lookup(refName), refs.confirmCurrentRun(ref) { return }
+        throw refFailure(refName, outcome: "nothing was read or sent")
+    }
+
     /// In managed mode, the ref itself identifies the process. The supplied app label is only
     /// checked against that process; authorization always uses its stable bundle ID and ref start time.
     private func managedAXPolicyTarget(_ args: [String: Any],
@@ -6594,6 +6605,9 @@ private final class MacControlServer: MCPServer {
 
         if case .unavailable = state { throw deny() }
         guard route.requiredOperations != nil else { throw deny() }
+        if route.requiresRefOwner, let referenceKey {
+            try requireCurrentRef(args, state: state, referenceKey: referenceKey)
+        }
 
         do {
             let target: ManagedAXPolicyTarget
@@ -6678,6 +6692,7 @@ private final class MacControlServer: MCPServer {
         }
 
         guard case .managed = state else { throw deny() }
+        try requireCurrentRef(args, state: state, referenceKey: "window")
         let target: ManagedAXPolicyTarget
         do {
             if args["window"] != nil {
@@ -15178,6 +15193,23 @@ private final class MacControlServer: MCPServer {
         return result
     }
 
+    // Why a ref names no element, for the agent that used it.
+    private func refFailure(_ refName: String, outcome: String) -> ToolFailure {
+        switch refs.lookup(refName) {
+        case .found:
+            return ToolFailure("The app of ref \(refName) has quit or relaunched; \(outcome). Call mac_ui_tree again.", .staleRef)
+        case .notARef:
+            return ToolFailure("\(refName.count > 40 ? refName.prefix(40) + "…" : refName) is not a ref; \(outcome). Refs look like k3f9q2.12; use one from mac_ui_tree, mac_find, mac_wait, or mac_window list.")
+        case .retired(let snapshot, let reason):
+            return ToolFailure("Expired ref \(refName): snapshot \(snapshot) \(reason); \(outcome). Use a ref from the newest mac_ui_tree, or call it again.", .staleRef)
+        case .missing(let snapshot, let element, let existed):
+            let detail = existed ? "that element no longer exists" : "it has no element \(element)"
+            return ToolFailure("Unknown or expired ref \(refName): snapshot \(snapshot) is current, but \(detail); \(outcome). Call mac_ui_tree again.", .staleRef)
+        case .unknownSnapshot(let snapshot):
+            return ToolFailure("Unknown or expired ref \(refName): snapshot \(snapshot) is unknown to this mac-control session, as when it is from before mac-control restarted or was replaced long ago; \(outcome). Call mac_ui_tree again and use a ref from it.", .staleRef)
+        }
+    }
+
     // Looks up the ref in args[key] and checks that it still names the same kind of element in the same
     // running app. outcome says what did not happen when it does not, such as "no action was sent".
     private func resolveRef(_ args: [String: Any], key: String, outcome: String,
@@ -15186,19 +15218,7 @@ private final class MacControlServer: MCPServer {
         guard let refName = args[key] as? String, !refName.isEmpty else {
             throw ToolFailure("\(key) must be a ref from mac_ui_tree.")
         }
-        let ref: AXRef
-        switch refs.lookup(refName) {
-        case .found(let found): ref = found
-        case .notARef:
-            throw ToolFailure("\(refName.count > 40 ? refName.prefix(40) + "…" : refName) is not a ref; \(outcome). Refs look like k3f9q2.12; use one from mac_ui_tree, mac_find, mac_wait, or mac_window list.")
-        case .retired(let snapshot, let reason):
-            throw ToolFailure("Expired ref \(refName): snapshot \(snapshot) \(reason); \(outcome). Use a ref from the newest mac_ui_tree, or call it again.", .staleRef)
-        case .missing(let snapshot, let element, let existed):
-            let detail = existed ? "that element no longer exists" : "it has no element \(element)"
-            throw ToolFailure("Unknown or expired ref \(refName): snapshot \(snapshot) is current, but \(detail); \(outcome). Call mac_ui_tree again.", .staleRef)
-        case .unknownSnapshot(let snapshot):
-            throw ToolFailure("Unknown or expired ref \(refName): snapshot \(snapshot) is unknown to this mac-control session, as when it is from before mac-control restarted or was replaced long ago; \(outcome). Call mac_ui_tree again and use a ref from it.", .staleRef)
-        }
+        guard case .found(let ref) = refs.lookup(refName) else { throw refFailure(refName, outcome: outcome) }
         let target: NSRunningApplication?
         if let exactTarget {
             target = exactTarget
@@ -16330,6 +16350,7 @@ private final class MacControlServer: MCPServer {
             throw ToolFailure("app must be a non-empty app name or bundle ID.")
         }
         let appAccessPolicy = AppApprovalStore.policy()
+        try requireCurrentRef(args, state: appAccessPolicy)
         let policyTarget = try managedAXPolicyTarget(args, state: appAccessPolicy)
         let target: NSRunningApplication
         let ref: AXRef
@@ -16534,6 +16555,7 @@ private final class MacControlServer: MCPServer {
             throw ToolFailure("value is only used with set_value.")
         }
         let appAccessPolicy = AppApprovalStore.policy()
+        try requireCurrentRef(args, state: appAccessPolicy)
         let policyTarget = try managedAXPolicyTarget(args, state: appAccessPolicy)
         try requireManagedAXPolicy(appAccessPolicy, target: policyTarget,
                                    tool: "mac_ax_action", background: background, action: action)
