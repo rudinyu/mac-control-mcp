@@ -47,7 +47,7 @@
 | TL-02 時間軸檢視器 | 匯入器、檢視器及跨語言匯入測試完成 | 隔離 fixture 啟動失敗，根因未確認 | 用安裝版 App 開啟合成檔案 |
 | TIMELINE-01 畫面遮蔽 | 由呼叫端提供畫面的合約完成 | 真實截圖的座標對應未做 | 後續版本 |
 | GESTURE-01 複合手勢 | 合成 GUI 驗收 PASS | 取消當下的放開時機未測 | 補取消案例 |
-| CLIP-01／02、第 18 項 PNG／RTF 貼上 | payload 與接收端合約完成 | 背景貼上在原生文字欄（RTF）、Chrome 與 Electron（RTF、PNG）無效；Firefox 可貼上 PNG 與純文字，但 RTF 樣式遺失，且欄位須先在前景對焦；結果多半只能回報未驗證；剪貼簿沒有不可分割的比對與貼上，保留為已知限制 | 在專用測試帳戶執行 CLIP-02 runner（通過標準已修正）；補 Chrome／Electron 前景對照；查明還原後多出純文字類型的原因 |
+| CLIP-01／02、第 18 項 PNG／RTF 貼上 | payload 與接收端合約完成 | 背景貼上在原生文字欄（RTF）、Chrome 與 Electron（RTF、PNG）無效；Firefox 可貼上 PNG 與純文字，但 RTF 樣式遺失，且欄位須先在前景對焦；結果多半只能回報未驗證；剪貼簿沒有不可分割的比對與貼上，保留為已知限制 | 在專用測試帳戶執行 CLIP-02 runner（通過標準已修正）；補 Chrome／Electron 前景對照 |
 | VIS-01／02 截圖候選與 OCR 選點 | runner 合約完成 | GUI 未跑 | 沙盒外執行 |
 | AX-TEXT-01 文字選取 | UTF-16 合約完成 | 接收端讀回未跑 | 沙盒外執行 |
 | ADAPTER-01 OpenAI／Claude 對應 | 接到 production MCP 的合成測試完成 | GUI 接收端先前在沙盒內停止 | 沙盒外重跑 |

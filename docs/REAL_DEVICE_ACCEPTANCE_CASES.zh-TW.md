@@ -615,7 +615,7 @@
   - **Firefox：**欄位先在前景取得焦點，再退到背景。RTF（檔案與剪貼簿來源）只貼入純文字，粗體遺失；PNG 收到 105 bytes 的 `image/png`，圖片顯示正確。背景點擊（`mouse` 與 `sky_click`）都沒有送達網頁，因此無法只靠背景操作對焦。
   - **Chrome 與 Electron：**RTF 與 PNG 都沒有貼入，網頁沒有收到 Command-V 的 `keydown` 或 `paste` 事件；同一欄位在背景收得到一般字母鍵。欄位先在前景取得焦點後，以剪貼簿 RTF 重測，結果相同。兩者都收到 `mouse` 背景點擊；`sky_click` 後，Electron 只記錄到欄位取得焦點，沒有 `mousedown`，Chrome 沒有任何事件。
   - **回報：**12 次貼上中，11 次回傳 `verified=false`，包括 Firefox 貼上成功的 3 次；Chrome 欄位可由 AX 讀取時的 1 次回報 `OUTCOME_UNKNOWN`。沒有誤報成功。Chrome 與 Electron 也忽略 Command-V，但 0.128.31 的工具說明只提到原生 App；0.128.32 已補上。
-  - **剪貼簿：**每次都回報還原，前景未改變。原本只有 `public.rtf` 的合成項目，在 Firefox 貼上並還原後，多出 UTF-16 與 UTF-8 純文字類型；原因未查。
+  - **剪貼簿：**每次都回報還原，前景未改變。原本只有 `public.rtf` 的合成項目，在 Firefox 貼上並還原後，多出 UTF-16 與 UTF-8 純文字類型。原因已查明，不是還原錯誤：macOS 會替寫入的 RTF 自動提供純文字版本；以獨立的具名剪貼簿重現，不使用 MacControl 程式碼、單純寫入 RTF 也會出現。測試用的寫入工具寫完立即結束，所以原先只看到 RTF。擷取與寫回的內容都只有 RTF。
   - **NOT RUN：**Chrome 與 Electron 的前景 Command-V 對照（使用者回到電腦前，工具以 `BUSY` 拒絕），因此尚未證實這兩個測試頁在前景可正常貼上；`verified=true` 的成功回報也沒有出現過。
 - **狀態：READY FOR OPT-IN（named-pasteboard synthetic receiver contract PASS；實際 GUI receiver acceptance 尚未執行）；本次 GUI 結果：NOT RUN。**`tests/ClipboardFileTransferTests.swift` 的 named-pasteboard integration 預設跳過；在具備 AppKit pasteboard service 的 host-permitted local process 中，以 `MACCONTROL_RUN_PRIVATE_PASTEBOARD_RECEIVER_TESTS=1` 執行，驗證 PNG／RTF bytes、privacy markers、原 synthetic item 還原與更新保護。此測試不碰 `NSPasteboard.general`、不開 GUI、不送 Cmd-V，也不代表實際 receiver pixel/style handling。
 - **環境與前置條件：**合成 AppKit receiver 可正常啟動；唯一合成 PNG／RTF 位於本次 `.build` 暫存目錄；接收欄位已確認焦點且不是密碼欄位；操作者準備了可安全還原的測試剪貼簿。
