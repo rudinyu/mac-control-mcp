@@ -107,8 +107,8 @@ def main():
     if len(description) > 800:
         raise AssertionError("mac_dialog_inspect description exceeds the 800-character tool limit")
     for contract in ("direct axchildren", "cross-process sheets require", "axparent cfequal to the exact owner",
-                     "stable process-start identity", "exact include_filenames:true enables bounded axselectedchildren",
-                     "save target unsupported", "arbitrary text", "same-process axwindow/axdialog",
+                     "stable process-start identity", "exact include_filenames:true reads only the selected files of one stable open_panel",
+                     "save target unsupported", "no other text is read", "same-process axwindow/axdialog",
                      "exact axidentifier open-panel/save-panel values classify", "ambiguity=unknown",
                      "file operations", "accessibility required", "activation, ax action"):
         if contract not in description:

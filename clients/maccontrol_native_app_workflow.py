@@ -523,6 +523,8 @@ class _SavePanelConfirmTreeObservation:
 
 @dataclass(frozen=True)
 class _OwnerRootedTreeObservation:
+    """The whole window. Compare only its panel: macOS adds and drops elements in the window's own buttons."""
+
     app: str
     bundle_id: str
     snapshot: str
@@ -1665,9 +1667,10 @@ async def _panel_readback_async(transport: AsyncToolsCallTransport, request: _Pa
 def _ui_tree_call(
     transport: ToolsCallTransport,
     request: _DialogCancelRequest | _OpenPanelConfirmRequest | _SavePanelBasenameRequest | _SavePanelConfirmRequest,
+    **limits: int,
 ) -> _Reply:
     try:
-        return _reply(transport(UI_TREE_TOOL, request.tree_arguments, timeout=request.request_timeout_seconds))
+        return _reply(transport(UI_TREE_TOOL, {**request.tree_arguments, **limits}, timeout=request.request_timeout_seconds))
     except TimeoutError:
         return _Reply(error_code="TIMEOUT", delivered=False)
     except Exception:
@@ -1677,9 +1680,10 @@ def _ui_tree_call(
 async def _ui_tree_call_async(
     transport: AsyncToolsCallTransport,
     request: _DialogCancelRequest | _OpenPanelConfirmRequest | _SavePanelBasenameRequest | _SavePanelConfirmRequest,
+    **limits: int,
 ) -> _Reply:
     try:
-        return _reply(await transport(UI_TREE_TOOL, request.tree_arguments, timeout=request.request_timeout_seconds))
+        return _reply(await transport(UI_TREE_TOOL, {**request.tree_arguments, **limits}, timeout=request.request_timeout_seconds))
     except asyncio.CancelledError:
         raise
     except TimeoutError:
@@ -1925,8 +1929,125 @@ def _open_panel_confirm_tree_observation(
         return "unsupported", None
     return "ready", _OpenPanelConfirmTreeObservation(
         app=owner_tree.app, bundle_id=owner_tree.bundle_id, snapshot=snapshot,
-        sheet_ref=sheet_ref, button_ref=button_ref, tree=tree,
+        sheet_ref=sheet_ref, button_ref=button_ref, tree=sheet,
     )
+
+
+def _open_panel_tree_omits_elements(reply: _Reply, request: _OpenPanelConfirmRequest) -> bool:
+    """Whether the window tree is the right one but does not hold the whole panel.
+
+    A real panel's sidebar and file list alone can exceed what one tree read returns.
+    """
+
+    data = reply.data
+    if data is None or data.get("app") != request.app or data.get("root") != request.owner_window_ref:
+        return False
+    if data.get("truncated") is True:
+        return data.get("stopped_by") == "element_limit"
+    kind, owner_tree = _owner_rooted_tree_observation(
+        reply, app=request.app, owner_window_ref=request.owner_window_ref,
+    )
+    if kind != "ready" or owner_tree is None:
+        return False
+    sheets = [child for child in owner_tree.tree["children"] if child.get("role") == "AXSheet"]
+    return len(sheets) == 1 and not _tree_subtree_complete(sheets[0])
+
+
+def _open_panel_sheet_observation(
+    reply: _Reply, request: _OpenPanelConfirmRequest,
+) -> tuple[str, _OwnerRootedTreeObservation | None]:
+    """The window's only sheet, from a tree that stops at the window's direct children."""
+
+    kind, owner_tree = _owner_rooted_tree_observation(
+        reply, app=request.app, owner_window_ref=request.owner_window_ref, require_owner_ref=True,
+    )
+    if kind != "ready" or owner_tree is None:
+        return kind, None
+    sheets = [child for child in owner_tree.tree["children"] if child.get("role") == "AXSheet"]
+    if len(sheets) != 1:
+        return "unsupported", None
+    if type(sheets[0].get("ref")) is not str or sheets[0]["ref"] == request.owner_window_ref:
+        return "incomplete", None
+    return "ready", replace(owner_tree, tree=sheets[0])
+
+
+def _open_panel_button_arguments(request: _OpenPanelConfirmRequest, sheet_ref: str) -> dict[str, Any]:
+    return {
+        "app": request.app, "role": "AXButton", "text": request.confirm_button_label,
+        "exact": True, "root": sheet_ref,
+    }
+
+
+def _open_panel_button_observation(
+    reply: _Reply, request: _OpenPanelConfirmRequest, panel: _OwnerRootedTreeObservation,
+) -> tuple[str, _OpenPanelConfirmTreeObservation | None]:
+    """The panel's only button with the exact label, from a complete search below the sheet."""
+
+    data = reply.data
+    if data is None or set(data) - _FIND_FIELDS or not _REQUIRED_FIND_FIELDS.issubset(data):
+        return "incomplete", None
+    if data["app"] != request.app or data["snapshot"] != panel.snapshot:
+        return "target_mismatch", None
+    if data["complete"] is not True or data["stopped_by"] is not None or type(data["matches"]) is not list:
+        return "incomplete", None
+    if any(not _valid_tree_element(match, panel.snapshot) for match in data["matches"]):
+        return "incomplete", None
+    buttons = [match for match in data["matches"] if match["role"] == "AXButton" and (
+        match.get("title") == request.confirm_button_label or
+        match.get("description") == request.confirm_button_label)]
+    if len(buttons) != 1:
+        return "unsupported", None
+    button = buttons[0]
+    sheet_ref = panel.tree["ref"]
+    if (type(button.get("ref")) is not str or button["ref"] in {request.owner_window_ref, sheet_ref} or
+            type(button.get("actions")) is not list):
+        return "incomplete", None
+    if "press" not in button["actions"]:
+        return "unsupported", None
+    return "ready", _OpenPanelConfirmTreeObservation(
+        app=panel.app, bundle_id=panel.bundle_id, snapshot=panel.snapshot,
+        sheet_ref=sheet_ref, button_ref=button["ref"], tree={"sheet": panel.tree, "button": button},
+    )
+
+
+def _observe_open_panel(
+    transport: ToolsCallTransport, request: _OpenPanelConfirmRequest,
+) -> tuple[str, _OpenPanelConfirmTreeObservation | None]:
+    reply = _ui_tree_call(transport, request)
+    if _dialog_cancelled(request) or not _open_panel_tree_omits_elements(reply, request):
+        return _open_panel_confirm_tree_observation(reply, request)
+    kind, panel = _open_panel_sheet_observation(_ui_tree_call(transport, request, max_depth=1), request)
+    if kind != "ready" or panel is None or _dialog_cancelled(request):
+        return kind if kind != "ready" else "incomplete", None
+    try:
+        found = _reply(transport(
+            FIND_TOOL, _open_panel_button_arguments(request, panel.tree["ref"]),
+            timeout=request.request_timeout_seconds,
+        ))
+    except Exception:
+        return "incomplete", None
+    return _open_panel_button_observation(found, request, panel)
+
+
+async def _observe_open_panel_async(
+    transport: AsyncToolsCallTransport, request: _OpenPanelConfirmRequest,
+) -> tuple[str, _OpenPanelConfirmTreeObservation | None]:
+    reply = await _ui_tree_call_async(transport, request)
+    if _dialog_cancelled(request) or not _open_panel_tree_omits_elements(reply, request):
+        return _open_panel_confirm_tree_observation(reply, request)
+    kind, panel = _open_panel_sheet_observation(await _ui_tree_call_async(transport, request, max_depth=1), request)
+    if kind != "ready" or panel is None or _dialog_cancelled(request):
+        return kind if kind != "ready" else "incomplete", None
+    try:
+        found = _reply(await transport(
+            FIND_TOOL, _open_panel_button_arguments(request, panel.tree["ref"]),
+            timeout=request.request_timeout_seconds,
+        ))
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        return "incomplete", None
+    return _open_panel_button_observation(found, request, panel)
 
 
 def _same_open_panel_confirm_tree(
@@ -1987,7 +2108,7 @@ def _save_panel_basename_tree_observation(
     if kind != "ready" or owner_tree is None:
         return kind, None
     tree = owner_tree.tree
-    if not _tree_subtree_complete(tree) or not _tree_refs_are_unique(tree):
+    if not _tree_refs_are_unique(tree):
         return "incomplete", None
     sheets = [child for child in tree["children"] if child.get("role") == "AXSheet"]
     if len(sheets) != 1:
@@ -2014,7 +2135,7 @@ def _save_panel_basename_tree_observation(
     return "ready", _SavePanelBasenameTreeObservation(
         app=owner_tree.app, bundle_id=owner_tree.bundle_id, snapshot=owner_tree.snapshot,
         sheet_ref=sheet_ref, field_ref=field_ref,
-        value_matches=field["value"] == request.expected_basename, tree=tree,
+        value_matches=field["value"] == request.expected_basename, tree=sheet,
     )
 
 
@@ -2027,7 +2148,7 @@ def _save_panel_confirm_tree_observation(
     if kind != "ready" or owner_tree is None:
         return kind, None
     tree = owner_tree.tree
-    if not _tree_subtree_complete(tree) or not _tree_refs_are_unique(tree):
+    if not _tree_refs_are_unique(tree):
         return "incomplete", None
     sheets = [child for child in tree["children"] if child.get("role") == "AXSheet"]
     if len(sheets) != 1:
@@ -2056,7 +2177,7 @@ def _save_panel_confirm_tree_observation(
         return "unsupported", None
     return "ready", _SavePanelConfirmTreeObservation(
         app=owner_tree.app, bundle_id=owner_tree.bundle_id, snapshot=owner_tree.snapshot,
-        sheet_ref=sheet_ref, field_ref=field_ref, button_ref=button_ref, tree=tree,
+        sheet_ref=sheet_ref, field_ref=field_ref, button_ref=button_ref, tree=sheet,
     )
 
 
@@ -2173,7 +2294,8 @@ def _dialog_sheet_observation(
     if kind != "ready" or sheet_ref is None or reply.data is None:
         return kind, None
     return "ready", _DialogSheetObservation(
-        snapshot=reply.data["snapshot"], sheet_ref=sheet_ref, tree=reply.data["tree"],
+        snapshot=reply.data["snapshot"], sheet_ref=sheet_ref,
+        tree=next(child for child in reply.data["tree"]["children"] if child.get("ref") == sheet_ref),
     )
 
 
@@ -2678,7 +2800,7 @@ def run_native_open_panel_confirm_workflow(
     if selection_kind != "matching":
         return NativeOpenPanelConfirmResult(status="needs_review")
 
-    tree_kind, first_tree = _open_panel_confirm_tree_observation(_ui_tree_call(transport, request), request)
+    tree_kind, first_tree = _observe_open_panel(transport, request)
     if _dialog_cancelled(request):
         return NativeOpenPanelConfirmResult(status="cancelled")
     if tree_kind == "target_mismatch":
@@ -2696,9 +2818,7 @@ def run_native_open_panel_confirm_workflow(
         return _open_panel_confirm_visual_handoff()
     if rechecked_kind != "matching":
         return NativeOpenPanelConfirmResult(status="needs_review")
-    rechecked_tree_kind, second_tree = _open_panel_confirm_tree_observation(
-        _ui_tree_call(transport, request), request,
-    )
+    rechecked_tree_kind, second_tree = _observe_open_panel(transport, request)
     if _dialog_cancelled(request):
         return NativeOpenPanelConfirmResult(status="cancelled")
     if rechecked_tree_kind == "target_mismatch":
@@ -2763,12 +2883,11 @@ async def run_native_open_panel_confirm_workflow_async(
     if selection_kind != "matching":
         return NativeOpenPanelConfirmResult(status="needs_review")
     try:
-        tree_reply = await _ui_tree_call_async(transport, request)
+        tree_kind, first_tree = await _observe_open_panel_async(transport, request)
     except asyncio.CancelledError:
         return NativeOpenPanelConfirmResult(status="cancelled")
     if _dialog_cancelled(request):
         return NativeOpenPanelConfirmResult(status="cancelled")
-    tree_kind, first_tree = _open_panel_confirm_tree_observation(tree_reply, request)
     if tree_kind == "target_mismatch":
         return NativeOpenPanelConfirmResult(status="needs_review")
     if tree_kind != "ready" or first_tree is None:
@@ -2787,12 +2906,11 @@ async def run_native_open_panel_confirm_workflow_async(
     if rechecked_kind != "matching":
         return NativeOpenPanelConfirmResult(status="needs_review")
     try:
-        rechecked_tree_reply = await _ui_tree_call_async(transport, request)
+        rechecked_tree_kind, second_tree = await _observe_open_panel_async(transport, request)
     except asyncio.CancelledError:
         return NativeOpenPanelConfirmResult(status="cancelled")
     if _dialog_cancelled(request):
         return NativeOpenPanelConfirmResult(status="cancelled")
-    rechecked_tree_kind, second_tree = _open_panel_confirm_tree_observation(rechecked_tree_reply, request)
     if rechecked_tree_kind == "target_mismatch":
         return NativeOpenPanelConfirmResult(status="needs_review")
     if rechecked_tree_kind != "ready" or second_tree is None:
