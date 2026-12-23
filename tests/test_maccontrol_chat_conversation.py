@@ -1,0 +1,500 @@
+"""Offline checks for finding and opening one chat conversation; no app, window, or real chat is used.
+
+The fake server follows responses recorded from a synthetic chat app: refs expire
+after every effect, a screenshot ID works once and only while it is the latest,
+and typing is refused unless the named field is focused.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import unittest
+from pathlib import Path
+from typing import Any, Mapping
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from clients.maccontrol_chat_conversation import (  # noqa: E402
+    ChatConversationInputError,
+    open_chat_conversation,
+    open_chat_conversation_async,
+)
+
+
+APP, NAME, DRAFT = "Synthetic Chat", "測試小林", "合成草稿\n第二行"
+SEARCH = "搜尋聊天和訊息"
+ROWS = [("family", "測試家庭群"), ("lin", NAME), ("lin-work", "測試小林（公司）")]
+
+
+class FakeChat:
+    """One window with a search field, a list, a title, and a message field."""
+
+    def __init__(self, **options: Any) -> None:
+        self.options = options
+        self.now = 0.0
+        self.focused = self.opened = None
+        self.query, self.typed_at, self.composer = options.get("query", ""), None, options.get("composer", "")
+        self.snapshot, self.latest_id, self.opened_at = 1, None, 0.0
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.opened_rows: list[str] = []
+        self.drafts: list[str] = []
+        self.captures = 0
+
+    def clock(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+    async def sleep_async(self, seconds: float) -> None:
+        self.now += seconds
+
+    def __call__(self, tool: str, arguments: Mapping[str, Any], *, timeout: float) -> Mapping[str, Any]:
+        arguments = dict(arguments)
+        self.calls.append((tool, arguments))
+        self.now += 0.2
+        assert arguments["app"] == APP
+        fail = self.options.get("fail", {}).get(tool)
+        if fail is not None:
+            answer = fail(self, arguments)
+            if answer is not None:
+                return answer
+        return {"mac_find": self.find, "mac_screenshot_markup": self.capture, "mac_mouse": self.click,
+                "mac_type_text": self.type_text, "mac_ax_action": self.set_value}[tool](arguments)
+
+    async def call_async(self, tool: str, arguments: Mapping[str, Any], *, timeout: float) -> Mapping[str, Any]:
+        return self(tool, arguments, timeout=timeout)
+
+    # Responses
+
+    @staticmethod
+    def ok(data: dict[str, Any], *, image: bool = False) -> dict[str, Any]:
+        content = [{"type": "text", "text": json.dumps(data)}]
+        if image:
+            content.append({"type": "image", "data": "AAAA", "mimeType": "image/png"})
+        return {"isError": False, "structuredContent": data, "content": content}
+
+    @staticmethod
+    def error(code: str, delivered: Any = False, message: str = "refused", retry: str = "refresh") -> dict[str, Any]:
+        body = {"error": {"code": code, "delivered": delivered, "message": message, "retry": retry}}
+        return {"isError": True, "content": [{"type": "text", "text": json.dumps(body)}]}
+
+    def effect(self) -> None:
+        self.snapshot += 1
+
+    def ref(self, element: int) -> str:
+        return f"s{self.snapshot}.{element}"
+
+    def find(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        fields = [("AXTextField", SEARCH, self.query, self.ref(1)), ("AXTextArea", "Message", self.composer, self.ref(2))]
+        if arguments.get("root") != self.ref(9):
+            # Without the captured window's ref, another window of the app answers too.
+            fields.append(("AXTextArea", "Message", "", self.ref(20)))
+        if self.options.get("no_message_field"):
+            fields = [field for field in fields if field[3] != self.ref(2)]
+        if self.options.get("two_message_fields"):
+            fields.append(("AXTextArea", "Notes", "", self.ref(3)))
+        matches = [{"role": role, "description": label, "value": value, "ref": ref, "actions": ["set_value"]}
+                   for role, label, value, ref in fields
+                   if role == arguments["role"] and arguments.get("text", label) == label]
+        data = {"app": APP, "app_version": None, "snapshot": f"s{self.snapshot}", "matches": matches,
+                "complete": True, "stopped_by": None}
+        data.update(self.options.get("find", {}))
+        return self.ok(data)
+
+    def rows(self) -> list[tuple[str, str]]:
+        rows = list(ROWS) + self.options.get("extra_rows", [])
+        waited = self.now - self.typed_at if self.typed_at is not None else 0
+        if self.typed_at is None or waited < self.options.get("delay", 0):
+            return rows
+        if waited >= self.options.get("late_after", 1e9):
+            rows.append(("lin-2", NAME))
+        if self.opened and self.options.get("duplicate_after_open"):
+            rows.append(("lin-2", NAME))
+        return [row for row in rows if self.query in row[1]] if self.options.get("filters", True) else rows
+
+    def title(self) -> str:
+        if not self.opened or self.now - self.opened_at < self.options.get("title_delay", 0):
+            return ""
+        return self.options.get("title", dict(ROWS + self.options.get("extra_rows", [])).get(self.opened, NAME))
+
+    def capture(self, _arguments: dict[str, Any]) -> dict[str, Any]:
+        self.captures += 1
+        self.latest_id = f"shot-{self.captures}"
+        confidence = self.options.get("confidence", 0.3)
+        self.now += self.options.get("capture_seconds", 0)
+        items = [("Synthetic Chat", 60, 16, 300, 34), (self.query or SEARCH, 42, 114, 116 if self.query else 201, 34)]
+        if self.options.get("echo") and self.query:
+            items[1] = (self.options["echo"], *items[1][1:])
+        for index, (_, name) in enumerate(self.rows()):
+            items += [(name, 147, 226 + index * 108, 116, 34),
+                      (self.options.get("previews", {}).get(name, "synthetic contact"), 144, 275 + index * 108, 192, 31)]
+        if self.title():
+            items += [(self.title(), 602, 109, 141, 42), (self.title(), 602, 227, 108, 29)]
+        if self.options.get("never_settles") and self.query:
+            items.append((f"row {self.captures}", 147, 900, 90, 30))
+        items += self.options.get("extra_texts", [])
+        items += self.options.get("result_texts", []) if self.query else []
+        items = [item for item in items if item[2] + item[4] <= 1184]  # rows below the window are not drawn
+        candidates = [{"text": text, "bounds": {"x": x, "y": y, "width": w, "height": h}, "confidence": confidence,
+                       "source": "apple_vision", "screenshot_id": self.latest_id, "verified": False,
+                       "text_truncated": False} for text, x, y, w, h in items]
+        data = {"width": 1720, "height": 1184, "full_resolution": True, "screenshot_id": self.latest_id,
+                "coordinate_space": "window", "background": True, "window": self.ref(9), "window_id": 7, "ocr": True,
+                "window_frame": {"x": 560, "y": 228, "width": 860, "height": 592}, "changed_during_capture": False,
+                "recognized_text": [], "recognized_text_candidates": candidates, "message": "captured"}
+        change = self.options.get("capture")
+        if change:
+            change(self, data)
+        return self.ok(data, image=True)
+
+    def click(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        assert arguments["method"] == "sky_click" and arguments["background"] is True
+        if arguments["screenshot_id"] != self.latest_id:
+            return self.error("STALE_SCREENSHOT")
+        self.latest_id = None
+        x, y = arguments["x"], arguments["y"]
+        self.effect()
+        if y < 200:
+            self.focused = None if self.options.get("focus_never") else "search"
+        elif x < 530:
+            row = self.rows()[(y - 220) // 108]
+            self.opened, self.opened_at = row[0], self.now
+            self.opened_rows.append(row[0])
+        return self.ok({"action": "click", "app": APP, "method": "sky_click", "event_posted": True,
+                        "delivered": "unknown", "verified": False, "window": None, "foreground_app_before": "Other",
+                        "foreground_app_after": "Other", "foreground_changed": False, "message": "posted"})
+
+    def type_text(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        assert arguments["background"] is True and "screenshot_id" not in arguments
+        if arguments["field"] != self.ref(1):
+            return self.error("STALE_REF")
+        if self.focused != "search":
+            return self.error("NOT_FOCUSED")
+        self.query, self.typed_at = arguments["text"], self.now
+        self.effect()
+        return self.ok({"characters": len(self.query), "app": APP, "background": True, "verified": True,
+                        "event_posted": True, "foreground_changed": False, "message": "typed"})
+
+    def set_value(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        assert arguments["action"] == "set_value" and arguments["background"] is True
+        if arguments["ref"] == self.ref(20):
+            self.drafts.append("written in another window")
+        elif arguments["ref"] != self.ref(2):
+            return self.error("STALE_REF")
+        self.composer = arguments["value"]
+        self.drafts.append(self.composer)
+        self.effect()
+        return self.ok({"delivered": True, "verified": True, "foreground_changed": False, "message": "set"})
+
+
+class ChatConversationTests(unittest.TestCase):
+    def run_chat(self, chat: FakeChat, *, draft: str | None = DRAFT, conversation: str = NAME, **options: Any):
+        result = open_chat_conversation(
+            chat, app=APP, conversation=conversation, draft=draft, search_role="AXTextField", search_label=SEARCH,
+            clock=chat.clock, sleep=chat.sleep, **options)
+        self.assertFalse(result.sent)
+        serialized = json.dumps(result.as_dict(), ensure_ascii=False) + repr(result)
+        self.assertNotIn(NAME, serialized)
+        self.assertNotIn("合成草稿", serialized)
+        # Nothing the workflow can call presses a key, so it cannot send with Enter.
+        self.assertLessEqual({tool for tool, _ in chat.calls}, {
+            "mac_find", "mac_screenshot_markup", "mac_mouse", "mac_type_text", "mac_ax_action"})
+        return result
+
+    def assert_stopped(self, chat: FakeChat, reason: str, *, opened: list[str] | None = None, **options: Any):
+        result = self.run_chat(chat, **options)
+        # A click whose result was never confirmed must not look like a clean stop.
+        status = "outcome_unknown" if result.conversation_opened is None else "stopped"
+        self.assertEqual((result.status, result.reason), (status, reason))
+        self.assertEqual(chat.opened_rows, opened or [])
+        self.assertEqual(chat.drafts, [])
+        self.assertIs(result.draft_written, False)
+        return result
+
+    def test_exact_conversation_receives_one_draft_and_nothing_is_sent(self) -> None:
+        chat = FakeChat()
+        result = self.run_chat(chat)
+        self.assertEqual(result.as_dict(), {
+            "status": "draft_ready", "reason": None, "error_code": None, "match_count": 1, "search_text_left": True,
+            "conversation_opened": True, "title_verified": True, "draft_written": True, "sent": False})
+        self.assertEqual((chat.opened_rows, chat.drafts), (["lin"], [DRAFT]))
+        self.assertEqual([tool for tool, _ in chat.calls].count("mac_mouse"), 2)
+
+    def test_without_a_draft_the_message_field_is_not_touched(self) -> None:
+        chat = FakeChat(composer="someone's text")
+        result = self.run_chat(chat, draft=None)
+        self.assertEqual((result.status, result.draft_written, chat.drafts), ("opened", False, []))
+        self.assertNotIn("mac_ax_action", [tool for tool, _ in chat.calls])
+
+    def test_async_route_gives_the_same_result(self) -> None:
+        chat = FakeChat()
+        result = asyncio.run(open_chat_conversation_async(
+            chat.call_async, app=APP, conversation=NAME, draft=DRAFT, search_role="AXTextField", search_label=SEARCH,
+            clock=chat.clock, sleep=chat.sleep_async))
+        self.assertEqual((result, chat.drafts), (self.run_chat(FakeChat()), [DRAFT]))
+
+    def test_two_conversations_with_the_same_name_stop_before_opening(self) -> None:
+        result = self.assert_stopped(FakeChat(extra_rows=[("lin-2", NAME)]), "conversation_ambiguous")
+        self.assertEqual((result.match_count, result.search_text_left), (2, True))
+
+    def test_same_name_read_together_with_its_time_counts_as_a_match(self) -> None:
+        for suffix in (" 昨天", " 下午 3:20", " 12/20", " Yesterday", "昨天", "3:20", "12/20", "Yesterday"):
+            with self.subTest(suffix=suffix):
+                self.assert_stopped(FakeChat(extra_rows=[("lin-2", NAME + suffix)]), "conversation_ambiguous")
+
+    def test_a_longer_name_is_not_the_requested_one(self) -> None:
+        chat = FakeChat(extra_rows=[("alex", "Alex"), ("alex-chen", "Alex Chen")])
+        self.assertEqual(self.run_chat(chat, conversation="Alex").status, "draft_ready")
+        self.assertEqual(chat.opened_rows, ["alex"])
+
+    def test_second_match_that_arrives_while_settling_stops_before_opening(self) -> None:
+        self.assert_stopped(FakeChat(late_after=1.5), "conversation_ambiguous")
+
+    def test_second_match_seen_after_opening_stops_before_the_draft(self) -> None:
+        result = self.assert_stopped(FakeChat(duplicate_after_open=True), "conversation_ambiguous", opened=["lin"])
+        self.assertIsNone(result.conversation_opened)
+
+    def test_delayed_results_wait_for_the_new_list(self) -> None:
+        chat = FakeChat(delay=5)
+        self.assertEqual(self.run_chat(chat).status, "draft_ready")
+        self.assertGreater(chat.opened_at - chat.typed_at, 5)
+
+    def test_list_that_never_answers_is_not_clicked(self) -> None:
+        self.assert_stopped(FakeChat(delay=999), "results_not_updated")
+        self.assert_stopped(FakeChat(never_settles=True), "results_not_settled")
+
+    def test_missing_conversation_stops(self) -> None:
+        self.assertEqual(self.assert_stopped(
+            FakeChat(), "conversation_not_found", conversation="小林").match_count, 0)
+
+    def test_wrong_title_stops_before_the_draft(self) -> None:
+        result = self.assert_stopped(FakeChat(title="測試家庭群"), "title_not_confirmed", opened=["lin"])
+        self.assertIsNone(result.conversation_opened)
+        self.assertFalse(result.title_verified)
+
+    def test_a_sender_name_below_the_header_is_not_a_title(self) -> None:
+        texts = [(NAME, 602, 227, 108, 29)]
+        self.assert_stopped(FakeChat(title="測試家庭群", extra_texts=texts), "title_not_confirmed", opened=["lin"])
+
+    def test_slow_title_is_waited_for(self) -> None:
+        self.assertEqual(self.run_chat(FakeChat(title_delay=3)).status, "draft_ready")
+
+    def test_title_that_changes_after_the_draft_is_reported(self) -> None:
+        def set_then_switch(arguments: dict[str, Any]) -> dict[str, Any]:
+            answer = original(arguments)
+            chat.options["title"] = "測試家庭群"
+            return answer
+        chat = FakeChat()
+        original, chat.set_value = chat.set_value, set_then_switch
+        result = self.run_chat(chat)
+        self.assertEqual((result.status, result.reason), ("stopped", "title_not_confirmed"))
+        self.assertEqual((result.draft_written, result.title_verified), (True, False))
+
+    def test_name_that_cannot_be_read_in_the_search_field_stops(self) -> None:
+        self.assert_stopped(FakeChat(echo="測試小朋"), "search_text_not_readable")
+
+    def test_recognition_confidence(self) -> None:
+        self.assert_stopped(FakeChat(confidence=0.1), "low_confidence")
+
+    def test_existing_text_is_never_replaced(self) -> None:
+        chat = FakeChat(query="舊的搜尋")
+        self.assertFalse(self.assert_stopped(chat, "search_field_not_empty").search_text_left)
+        self.assertEqual([tool for tool, _ in chat.calls], ["mac_screenshot_markup", "mac_find"])
+        chat = FakeChat(composer="尚未完成的草稿")
+        self.assert_stopped(chat, "message_field_not_empty", opened=["lin"])
+        self.assertEqual(chat.composer, "尚未完成的草稿")
+
+    def test_message_field_must_be_unique_without_a_label(self) -> None:
+        self.assert_stopped(FakeChat(two_message_fields=True), "message_field_ambiguous", opened=["lin"])
+        self.assertEqual(self.run_chat(FakeChat(two_message_fields=True), composer_label="Message").status, "draft_ready")
+
+    def test_unfocused_search_field_is_never_typed_into(self) -> None:
+        chat = FakeChat(focus_never=True)
+        result = self.assert_stopped(chat, "search_field_not_focused")
+        self.assertEqual((chat.query, result.search_text_left, result.error_code), ("", False, "NOT_FOCUSED"))
+        self.assertEqual([tool for tool, _ in chat.calls].count("mac_type_text"), 3)
+
+    def test_thumbnail_stops_before_any_input(self) -> None:
+        message = "SkyLight returned 196 x 194 pixels, which do not prove the full AX window at display scale"
+        chat = FakeChat(fail={"mac_screenshot_markup": lambda *_: FakeChat.error(
+            "ACTION_UNSUPPORTED", message=message, retry="fix")})
+        result = self.assert_stopped(chat, "window_not_fully_visible")
+        self.assertEqual(result.error_code, "ACTION_UNSUPPORTED")
+        self.assertEqual([tool for tool, _ in chat.calls], ["mac_screenshot_markup"])
+
+    def test_not_approved_app_reports_the_code(self) -> None:
+        chat = FakeChat(fail={"mac_find": lambda *_: FakeChat.error("PERMISSION_DENIED")})
+        self.assertEqual(self.assert_stopped(chat, "search_field_unavailable").error_code, "PERMISSION_DENIED")
+
+    def test_changed_window_and_malformed_captures_stop(self) -> None:
+        def moved(fake: FakeChat, data: dict[str, Any]) -> None:
+            if fake.query:
+                data["window_id"] = 8
+        self.assert_stopped(FakeChat(capture=moved), "window_changed")
+        for change in ({"width": True}, {"background": False}, {"full_resolution": False}, {"screenshot_id": ""},
+                       {"window_frame": None}, {"window_frame": {"x": 10 ** 400, "y": 0, "width": 9, "height": 9}}, {"recognized_text_candidates": None}):
+            with self.subTest(change=change):
+                self.assert_stopped(FakeChat(capture=lambda _fake, data, change=change: data.update(change)),
+                                    "screenshot_invalid")
+        self.assert_stopped(FakeChat(capture=lambda _fake, data: data.update(changed_during_capture=True)),
+                            "window_keeps_changing")
+        self.assert_stopped(FakeChat(capture=lambda _fake, data: data.update(window=None)), "window_not_identified")
+        many = [("x", 900, 900, 5, 5)] * 100
+        self.assert_stopped(FakeChat(extra_texts=many), "too_much_text_on_screen")
+
+    def test_shortened_text_never_matches(self) -> None:
+        def shorten(fake: FakeChat, data: dict[str, Any]) -> None:
+            for item in data["recognized_text_candidates"]:
+                item["text_truncated"] = bool(fake.query) and item["bounds"]["y"] > 200
+        self.assert_stopped(FakeChat(capture=shorten), "conversation_not_found")
+
+    def test_incomplete_accessibility_search(self) -> None:
+        partial = {"complete": False, "stopped_by": "read_error", "only_unreadable_elements": True}
+        self.assert_stopped(FakeChat(find=partial), "accessibility_search_incomplete")
+        self.assertEqual(self.run_chat(FakeChat(find=partial), allow_unreadable_elements=True).status, "draft_ready")
+        self.assert_stopped(FakeChat(find={"complete": False, "stopped_by": "time_limit"}),
+                            "accessibility_search_incomplete", allow_unreadable_elements=True)
+
+    def test_unknown_result_click_is_not_repeated(self) -> None:
+        def lost(fake: FakeChat, arguments: dict[str, Any]):
+            if arguments["y"] > 200:
+                raise TimeoutError
+        chat = FakeChat(fail={"mac_mouse": lost})
+        result = self.run_chat(chat)
+        self.assertEqual((result.status, result.reason), ("outcome_unknown", "result_click_unknown"))
+        self.assertIsNone(result.conversation_opened)
+        self.assertEqual([tool for tool, _ in chat.calls].count("mac_mouse"), 2)
+        self.assertEqual(chat.drafts, [])
+
+    def test_unknown_typing_is_read_back_instead_of_repeated(self) -> None:
+        def typed_but_lost(fake: FakeChat, arguments: dict[str, Any]):
+            fake.type_text(arguments)
+            raise TimeoutError
+        chat = FakeChat(fail={"mac_type_text": typed_but_lost})
+        self.assertEqual(self.run_chat(chat).status, "draft_ready")
+        self.assertEqual([tool for tool, _ in chat.calls].count("mac_type_text"), 1)
+
+    def test_draft_outcomes(self) -> None:
+        refused = self.run_chat(FakeChat(fail={"mac_ax_action": lambda *_: FakeChat.error("ACTION_UNSUPPORTED", retry="fix")}))
+        self.assertEqual((refused.reason, refused.draft_written), ("draft_refused", False))
+
+        def partly(fake: FakeChat, _arguments: dict[str, Any]):
+            fake.composer = "合成"
+            return FakeChat.error("OUTCOME_UNKNOWN", "unknown")
+        chat = FakeChat(fail={"mac_ax_action": partly})
+        result = self.run_chat(chat)
+        self.assertEqual((result.status, result.reason, result.draft_written), ("outcome_unknown", "draft_not_confirmed", None))
+        self.assertEqual([tool for tool, _ in chat.calls].count("mac_ax_action"), 1)
+
+    def test_cancelling_before_each_call_never_reports_an_unstarted_step_as_unknown(self) -> None:
+        total = len((lambda chat: (self.run_chat(chat), chat.calls)[1])(FakeChat()))
+        for limit in range(total):
+            chat = FakeChat()
+            result = self.run_chat(chat, cancelled=lambda chat=chat, limit=limit: len(chat.calls) >= limit)
+            with self.subTest(limit=limit):
+                self.assertEqual((result.status, len(chat.calls)), ("cancelled", limit))
+                self.assertEqual(result.search_text_left, bool(chat.query))
+                self.assertEqual(result.conversation_opened is False, not chat.opened_rows)
+                self.assertEqual(result.draft_written is False, not chat.drafts)
+
+    def test_cancelled_async_task_stops_at_once(self) -> None:
+        chat = FakeChat()
+
+        async def transport(tool: str, arguments: Mapping[str, Any], *, timeout: float):
+            if tool == "mac_mouse" and arguments["y"] > 200:
+                raise asyncio.CancelledError
+            return chat(tool, arguments, timeout=timeout)
+        result = asyncio.run(open_chat_conversation_async(
+            transport, app=APP, conversation=NAME, draft=DRAFT, search_role="AXTextField", search_label=SEARCH,
+            clock=chat.clock, sleep=chat.sleep_async))
+        self.assertEqual((result.status, result.conversation_opened, chat.drafts), ("cancelled", None, []))
+
+    def test_full_and_half_width_forms_read_the_same(self) -> None:
+        chat = FakeChat(echo="測試小林(公司)")
+        self.assertEqual(self.run_chat(chat, conversation="測試小林（公司）").status, "draft_ready")
+        self.assertEqual(chat.opened_rows, ["lin-work"])
+
+    def test_invalid_arguments_call_nothing(self) -> None:
+        chat = FakeChat()
+        for options in ({"conversation": ""}, {"conversation": " x"}, {"conversation": "a\nb"}, {"draft": "a\x00b"},
+                        {"draft": ""}, {"conversation": "x" * 101}, {"settle_seconds": 0}, {"settle_seconds": True},
+                        {"results_timeout_seconds": float("nan")}, {"results_timeout_seconds": 2.0},
+                        {"composer_role": "Button"}, {"cancelled": 1}, {"allow_unreadable_elements": 1}):
+            with self.subTest(options=options), self.assertRaises(ChatConversationInputError):
+                self.run_chat(chat, **options)
+        self.assertEqual(chat.calls, [])
+
+    def test_message_field_of_another_window_is_never_used(self) -> None:
+        self.assert_stopped(FakeChat(no_message_field=True), "message_field_not_found", opened=["lin"])
+
+    def test_name_that_is_only_a_message_preview_is_not_opened(self) -> None:
+        # The matching text is the second line of a row whose own name is different.
+        for extra in ([], [("last", "其他小林丙")]):
+            chat = FakeChat(extra_rows=[("group", "小林丙的群組"), *extra], previews={"小林丙的群組": "小林丙"})
+            with self.subTest(extra=extra):
+                self.assert_stopped(chat, "result_not_a_conversation_name", conversation="小林丙")
+
+    def test_results_that_may_continue_are_not_opened(self) -> None:
+        long_list = [(f"other-{index}", f"{NAME}{index}號") for index in range(7)]
+        self.assert_stopped(FakeChat(extra_rows=long_list), "results_may_continue")
+        for text in ("顯示更多", "查看全部", "Show more", "See all results"):
+            with self.subTest(text=text):
+                self.assert_stopped(FakeChat(result_texts=[(text, 147, 700, 120, 30)]), "results_may_continue")
+        # A filter tab is not a sign of hidden results.
+        self.assertEqual(self.run_chat(FakeChat(result_texts=[("全部", 147, 176, 60, 20)])).status, "draft_ready")
+
+    def test_old_list_that_only_moved_or_grew_is_not_an_answer(self) -> None:
+        def busy(fake: FakeChat, data: dict[str, Any]) -> None:
+            if fake.query:
+                for item in data["recognized_text_candidates"]:
+                    if item["bounds"]["y"] > 200:
+                        item["bounds"]["y"] += 60
+        self.assert_stopped(FakeChat(delay=999, capture=busy), "results_not_updated")
+
+    def test_click_that_changed_the_foreground_stops(self) -> None:
+        def activated(fake: FakeChat, arguments: dict[str, Any]):
+            answer = fake.click(arguments)["structuredContent"]
+            return FakeChat.ok({**answer, "foreground_changed": True})
+        chat = FakeChat(fail={"mac_mouse": activated})
+        self.assert_stopped(chat, "search_field_click_failed")
+        self.assertEqual(chat.query, "")
+
+    def test_title_seen_only_once_is_not_enough(self) -> None:
+        def flash(fake: FakeChat, data: dict[str, Any]) -> None:
+            if fake.opened:
+                fake.options["title"] = "測試家庭群"
+        self.assert_stopped(FakeChat(capture=flash), "title_not_confirmed", opened=["lin"])
+
+    def test_slow_captures_still_need_three_equal_lists(self) -> None:
+        chat = FakeChat(capture_seconds=3)
+        self.assertEqual(self.run_chat(chat, results_timeout_seconds=60).status, "draft_ready")
+        self.assertGreaterEqual(chat.opened_at - chat.typed_at, 12)  # one read-back capture and three equal lists
+
+    def test_answers_about_another_app_or_malformed_matches_stop(self) -> None:
+        self.assert_stopped(FakeChat(find={"app": "Other"}), "app_mismatch")
+        for match in ({"title": ["x"]}, {"description": {}}, "text"):
+            with self.subTest(match=match):
+                self.assert_stopped(FakeChat(find={"matches": [match]}), "accessibility_result_invalid")
+
+    def test_search_text_that_reads_back_differently_stops(self) -> None:
+        def altered(fake: FakeChat, arguments: dict[str, Any]):
+            answer = fake.type_text(arguments)
+            fake.query = "測試小"
+            return answer
+        chat = FakeChat(fail={"mac_type_text": altered})
+        self.assertTrue(self.assert_stopped(chat, "search_text_not_confirmed").search_text_left)
+
+    def test_draft_that_cannot_be_read_back_is_unknown(self) -> None:
+        chat = FakeChat(fail={"mac_find": lambda fake, _: FakeChat.error("TIMEOUT") if fake.drafts else None})
+        result = self.run_chat(chat)
+        self.assertEqual((result.status, result.reason, result.draft_written),
+                         ("outcome_unknown", "message_field_unavailable", None))
+        self.assertEqual(chat.drafts, [DRAFT])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

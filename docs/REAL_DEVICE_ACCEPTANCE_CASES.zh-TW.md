@@ -104,6 +104,20 @@
 - **停止／安全條件：**此離線 contract 只測合成像素與 fake route，不代表實際 app 或桌面截圖已驗收。沒有獨立焦點訊號時，實際純畫面路徑不可送文字、Cmd+A、Backspace 或 Enter。
 - **證據欄位：**synthetic scenario enum、合成幀數、ground-truth responder 布林值、pixel candidate／blink／classification enum、fake route type/Enter/send 計數；不保存影像或 OCR 內容。
 
+### CHAT-OPEN-01：以合成聊天視窗找到並開啟指定對話
+
+- **最近實機結果（2026-12-24，macOS 27.3，0.128.36／build 268，`tests/SyntheticChatAppFixture.swift`）：已執行的三種情況 PASS。**流程使用正式程式碼與已安裝的伺服器，每一次工具呼叫由操作者逐一轉送；全程在背景，前景 App 未改變。
+  - **正常（複查修正後的版本）：**`draft_ready`；App 收到一次搜尋、一次開啟、一次草稿，沒有 Enter，也沒有送出。
+  - **兩個同名對話：**`conversation_ambiguous`，相符數為 2；沒有開啟，也沒有草稿。
+  - **開啟後標題不符：**`title_not_confirmed`；開啟一次，沒有草稿，也沒有送出。
+  - 後兩種情況在複查修正前執行，修正後只有離線測試。修正後，標題不符的狀態由 `stopped` 改為 `outcome_unknown`。
+  - **NOT RUN：**延遲更新的結果、較晚出現的同名對話、輸入框已有草稿（只有離線測試）；由 Python 程式直接連線；LINE 與 WeChat。
+- **環境與前置條件：**合成聊天視窗完整顯示且已取得 App 授權；搜尋欄與訊息輸入框為空。不得用真實聊天 App 代替。
+- **操作步驟：**以 `normal`、`duplicate`、`wrong-title`、`delayed`、`late-duplicate`、`unfinished-draft` 模式各執行一次 `open_chat_conversation`，每次重設視窗，並讀取 `chat-receipts.jsonl`。
+- **通過／失敗判準：**`normal` 與 `delayed` 只開啟正確對話一次，並收到一次草稿；`duplicate` 與 `late-duplicate` 沒有草稿；`wrong-title` 沒有草稿；`unfinished-draft` 保留原有草稿。所有模式的 Enter 與送出計數都是零。
+- **停止／安全條件：**視窗只剩縮圖、出現授權詢問、目標不是合成 App，或任何結果未知時停止，不重送。
+- **證據欄位：**模式、狀態、原因、相符數、App 收到的事件計數、前景是否改變；不記名稱或草稿文字。
+
 ### INPUT-BG-01：合成 AppKit 背景 AX 與鍵鼠接收
 
 - **AX ref 過期後的截圖備援（2026-12-23，已安裝的 0.128.35／build 267，macOS 27.3，合成小程式）：FAIL，KNOWN ISSUE。**截圖後，小程式用一個外觀、標題與位置相同的新視窗取代原視窗，原視窗已不在畫面上。以舊截圖呼叫背景 `mac_mouse` 時，工具仍向舊視窗送出一次點擊，回報 `delivered="unknown"`，沒有先拒絕。新舊視窗的 checkbox 都沒有收到。讀程式的判斷：`requireScreenshotWindowIdentityStillCurrent` 只在沒有 AX element 時檢查視窗仍在畫面上，而 ScreenCaptureKit 清單包含已隱藏的視窗。視窗仍可見、只有 ref 過期的正向情況未測到。由對話直接呼叫工具，未使用案例的 runner。 0.128.36 的備援一律先確認擷取的視窗仍在畫面上，否則回 `STALE_SCREENSHOT`。2026-12-24 以已安裝的 0.128.36／build 268 重測 PASS：同一情況回「captured window is no longer on screen」，沒有送出事件；重新截圖後的對照點擊，checkbox 恰好切換一次。

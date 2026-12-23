@@ -188,6 +188,11 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/tests/DialogInspectIntegration.swift" \
   -o "$project_dir/.build/dialog-inspect-integration"
 "$project_dir/.build/dialog-inspect-integration" --self-test
+# The synthetic chat app checks only its own search and receipt rules here; no window opens.
+swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/tests/SyntheticChatAppFixture.swift" \
+  -o "$project_dir/.build/synthetic-chat-app-fixture"
+"$project_dir/.build/synthetic-chat-app-fixture" --self-test
 # Exercise the file receiver contract only with a fresh private temporary fixture root; this does not open a GUI panel.
 swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/tests/DialogFileReceiverIntegration.swift" \
@@ -491,3 +496,5 @@ python3 -B "$project_dir/tests/test_maccontrol_native_app_workflow_integration.p
 python3 -B "$project_dir/tests/test_maccontrol_native_app_visual_handoff.py"
 python3 -B "$project_dir/tests/test_maccontrol_native_app_visual_handoff_integration.py"
 python3 -B "$project_dir/tests/test_maccontrol_native_app_adapter_adoption.py"
+# Finding a chat conversation is offline here: a fake chat window answers, and nothing is ever sent.
+python3 -B "$project_dir/tests/test_maccontrol_chat_conversation.py"
