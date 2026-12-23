@@ -91,6 +91,10 @@ struct WindowOcclusionKeepAliveTests {
             coveringBounds: [CGRect(x: 0, y: 0, width: 50, height: 80),
                              CGRect(x: 50, y: 0, width: 50, height: 80)]),
                 "the union of covering windows should refuse a fully occluded target")
+        require(WindowOcclusionVisibility.uncoveredAreas(
+            target: target, coveringBounds: [CGRect(x: 0, y: 0, width: 80, height: 80)])
+                == [CGRect(x: 80, y: 0, width: 20, height: 80)],
+                "the visible part should be returned for a further check")
         require(!WindowOcclusionVisibility.hasUncoveredArea(target: target, coveringBounds: [nil]),
                 "unknown covering geometry must fail closed")
         require(!WindowOcclusionVisibility.hasUncoveredArea(

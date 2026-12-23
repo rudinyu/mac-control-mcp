@@ -200,14 +200,19 @@ private enum WindowOcclusionPrivateAPIError: Error, LocalizedError {
 /// earlier window's rectangular bounds. Unknown covering geometry fails closed.
 enum WindowOcclusionVisibility {
     static func hasUncoveredArea(target: CGRect, coveringBounds: [CGRect?]) -> Bool {
-        guard isValid(target) else { return false }
+        !uncoveredAreas(target: target, coveringBounds: coveringBounds).isEmpty
+    }
+
+    /// Empty when the target is covered or any geometry is unknown.
+    static func uncoveredAreas(target: CGRect, coveringBounds: [CGRect?]) -> [CGRect] {
+        guard isValid(target) else { return [] }
         var uncovered = [target]
         for optionalCover in coveringBounds {
-            guard let cover = optionalCover, isValid(cover) else { return false }
+            guard let cover = optionalCover, isValid(cover) else { return [] }
             uncovered = uncovered.flatMap { subtract(cover, from: $0) }
-            if uncovered.isEmpty { return false }
+            if uncovered.isEmpty { return [] }
         }
-        return !uncovered.isEmpty
+        return uncovered
     }
 
     private static func subtract(_ cover: CGRect, from bounds: CGRect) -> [CGRect] {

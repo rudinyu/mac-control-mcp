@@ -84,6 +84,11 @@ enum ComputerUseScreen {
         let isOnScreen: Bool?
         let sharingState: Int?
         let title: String?
+        let isPassThroughOverlay: Bool
+
+        var cover: VisibleWindowCover.Window {
+            .init(id: id, ownerPID: pid, frame: frame, alpha: alpha, isPassThroughOverlay: isPassThroughOverlay)
+        }
 
         var isEligible: Bool {
             guard id != 0, pid > 0, layer == 0, let alpha, alpha > 0.01,
@@ -330,15 +335,22 @@ enum ComputerUseScreen {
         }
 
         let coveringBounds: [CGRect?] = windows.prefix(targetIndex).compactMap { window in
-            guard (window.alpha ?? 1) > 0.01 else { return nil }
+            guard (window.alpha ?? 1) > 0.01, !window.isPassThroughOverlay else { return nil }
             return isValid(window.frame) ? window.frame : nil
         }
         // An earlier window with unknown geometry must not be silently omitted from the proof.
         let unknownCover = windows.prefix(targetIndex).contains { window in
             (window.alpha ?? 1) > 0.01 && !isValid(window.frame)
         }
-        guard !unknownCover,
-              WindowOcclusionVisibility.hasUncoveredArea(target: target.frame, coveringBounds: coveringBounds) else {
+        // A notification drawn by the pass-through overlay can still hide the target, so one visible part
+        // must be confirmed by the window server.
+        let uncovered = WindowOcclusionVisibility.uncoveredAreas(target: target.frame, coveringBounds: coveringBounds)
+        let covers = windows.map(\.cover)
+        guard !unknownCover, uncovered.prefix(64).flatMap(VisibleWindowCover.samplePoints).contains(where: { point in
+            VisibleWindowCover.isUncovered(at: point, windows: covers,
+                                           windowID: surface.windowID, ownerPID: surface.pid,
+                                           hitTest: WindowServerHitTest.window(at:))
+        }) else {
             return .refused("The target was already occluded, or its visible area could not be proven before registration.")
         }
 
@@ -395,7 +407,13 @@ enum ComputerUseScreen {
         guard points.count <= 512 else {
             throw ToolFailure("Too many coordinate samples were supplied to prove window ownership; no input was sent.", .invalidArgs)
         }
-        let samples = try ownershipSamples(points, inside: surface.presentationFrame, windows: currentWindows)
+        var samples = try ownershipSamples(points, inside: surface.presentationFrame, windows: currentWindows)
+        if !surface.background, currentWindows.contains(where: \.isPassThroughOverlay) {
+            guard let filled = VisibleWindowCover.filledPath(samples) else {
+                throw ToolFailure("The drag path is too long to prove visible window ownership; no input was sent.", .invalidArgs)
+            }
+            samples = filled
+        }
         for point in samples {
             if surface.background {
                 guard topmostOwnedWindow(at: point, pid: surface.pid, windows: currentWindows)
@@ -783,6 +801,7 @@ enum ComputerUseScreen {
             return []
         }
         var seen = Set<CGWindowID>()
+        let displays = activeDisplayBounds()
         return rows.compactMap { row -> Window? in
             let rawFrame = row[kCGWindowBounds as String] as? [String: Any]
             let parsedFrame = rawFrame.flatMap { CGRect(dictionaryRepresentation: $0 as CFDictionary) }
@@ -798,8 +817,20 @@ enum ComputerUseScreen {
             return Window(id: rawID, pid: rawPID, frame: frame,
                           layer: layer, alpha: alpha, isOnScreen: isOnScreen,
                           sharingState: sharing,
-                          title: row[kCGWindowName as String] as? String)
+                          title: row[kCGWindowName as String] as? String,
+                          isPassThroughOverlay: VisibleWindowCover.isPassThroughOverlay(
+                            layer: layer, frame: frame, displays: displays, ownerBundlePath: {
+                                NSRunningApplication(processIdentifier: rawPID)?.bundleURL?.path
+                            }))
         }
+    }
+
+    private static func activeDisplayBounds() -> [CGRect] {
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetActiveDisplayList(count, &ids, &count) == .success else { return [] }
+        return ids.prefix(Int(count)).map { CGDisplayBounds($0) }
     }
 
     private static func displayTopology() throws -> [Display] {
@@ -877,10 +908,8 @@ enum ComputerUseScreen {
 
     private static func topmostWindow(at point: CGPoint, windows: [Window],
                                       windowID: CGWindowID, pid: pid_t) -> Bool {
-        guard let first = windows.first(where: {
-            ($0.alpha ?? 1) > 0.01 && (!isValid($0.frame) || $0.frame.contains(point))
-        }) else { return false }
-        return first.id == windowID && first.pid == pid
+        VisibleWindowCover.isUncovered(at: point, windows: windows.map(\.cover), windowID: windowID,
+                                       ownerPID: pid, hitTest: WindowServerHitTest.window(at:))
     }
 
     private static func topmostOwnedWindow(windowID: CGWindowID, pid: pid_t,

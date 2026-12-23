@@ -7542,14 +7542,14 @@ private final class MacControlServer: MCPServer {
         let frame: CGRect
     }
 
-    private func onScreenQuartzWindows() -> [OnScreenQuartzWindow] {
+    private func onScreenQuartzWindows(anyLayer: Bool = false) -> [OnScreenQuartzWindow] {
         guard let raw = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] else {
             return []
         }
         return raw.compactMap { item in
             guard let pid = (item[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
                   let number = (item[kCGWindowNumber as String] as? NSNumber),
-                  let layer = (item[kCGWindowLayer as String] as? NSNumber)?.intValue, layer == 0,
+                  let layer = (item[kCGWindowLayer as String] as? NSNumber)?.intValue, anyLayer || layer == 0,
                   let alpha = (item[kCGWindowAlpha as String] as? NSNumber)?.doubleValue, alpha > 0.01,
                   (item[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue == true,
                   let bounds = item[kCGWindowBounds as String] as? [String: Any],
@@ -8010,6 +8010,16 @@ private final class MacControlServer: MCPServer {
             throw ToolFailure("The exact screenshot window is no longer uniquely present with the same owner, title, and geometry; take another screenshot.", .staleScreenshot)
         }
 
+        // ScreenCaptureKit also lists windows an app has hidden or replaced, so its match alone does not
+        // show that the captured window still exists for the person.
+        // Panels and dialogs are captured too, so every window layer counts here.
+        let onScreen = onScreenQuartzWindows(anyLayer: true).map {
+            ScreenshotWindowIdentity.Window(windowID: $0.windowID, ownerPID: $0.pid, frame: $0.frame, title: $0.title)
+        }
+        guard ScreenshotWindowIdentity.isOnScreen(windowID: target.windowID, ownerPID: target.pid,
+                                                  onScreenWindows: onScreen) else {
+            throw ToolFailure("The captured window is no longer on screen; no input was sent. Take another screenshot.", .staleScreenshot)
+        }
         if target.element == nil {
             let visibleMatches = ScreenshotWindowIdentity.matchCounts(
                 candidates: onScreenQuartzWindows().map {
@@ -9331,6 +9341,14 @@ private final class MacControlServer: MCPServer {
     }
 
     private func windowOwner(at point: CGPoint) -> pid_t? {
+        // Notification Center's transparent window is in front of every app, so the first window at the
+        // point is not always the one that receives the click.
+        if let receiver = WindowServerHitTest.window(at: point),
+           let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]],
+           let owner = rows.first(where: { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == receiver })?[
+            kCGWindowOwnerPID as String] as? NSNumber {
+            return owner.int32Value
+        }
         let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
         return windows?.first { window in
             (window[kCGWindowBounds as String] as? NSDictionary).flatMap { CGRect(dictionaryRepresentation: $0) }?.contains(point) == true

@@ -215,6 +215,10 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/tests/ScreenshotWindowIdentityTests.swift" \
   -o "$project_dir/.build/screenshot-window-identity-tests"
 swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/Sources/MacControl/VisibleWindowCover.swift" \
+  "$project_dir/Sources/MacControl/WindowServerHitTest.swift" "$project_dir/tests/VisibleWindowCoverTests.swift" \
+  -o "$project_dir/.build/visible-window-cover-tests"
+swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/Shared/CurtainState.swift" "$project_dir/Sources/Shared/AgentDisplayPlacement.swift" \
   "$project_dir/Sources/MacControl/CapabilityDiagnostics.swift" \
   "$project_dir/tests/CapabilityDiagnosticsTests.swift" \
@@ -357,6 +361,7 @@ MACCONTROL_TEST_VISION=1 "$project_dir/.build/screenshot-markup-tests"
 "$project_dir/.build/window-discovery-tests"
 "$project_dir/.build/skylight-window-capture-tests"
 "$project_dir/.build/screenshot-window-identity-tests"
+"$project_dir/.build/visible-window-cover-tests"
 "$project_dir/.build/capability-diagnostics-tests"
 "$project_dir/.build/computer-use-sky-click-policy-tests"
 "$project_dir/.build/computer-use-mouse-modifier-tests"
