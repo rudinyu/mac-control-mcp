@@ -177,21 +177,57 @@ def _wait_for_seed_receipt(path: Path, *, bundle_id: str, process_id: int,
     raise TimeoutError("Synthetic receiver did not confirm its seed within the bounded wait")
 
 
-def _wait_for_paste_receipt(path: Path, *, bundle_id: str, process_id: int,
-                            format_name: str, timeout: float = 5) -> dict:
-    deadline = time.monotonic() + timeout
-    latest = None
-    while time.monotonic() < deadline:
+def _observe_paste_receipt(path: Path, *, bundle_id: str, process_id: int,
+                           format_name: str, duration: float = 1) -> dict:
+    """Watch the receiver for the whole period: zero or one Command-V is valid, a second one is not."""
+    deadline = time.monotonic() + duration
+    while True:
+        finished = time.monotonic() >= deadline
         latest = _read_receipt(path)
-        if isinstance(latest, dict) and latest.get("paste_event_count", 0) > 0:
+        if latest is not None:
+            count = latest.get("paste_event_count")
             if latest.get("bundle_id") != bundle_id or latest.get("pid") != process_id \
-                    or latest.get("format") != format_name or latest.get("paste_event_count") != 1 \
+                    or latest.get("format") != format_name \
+                    or not isinstance(count, int) or isinstance(count, bool) or count not in (0, 1) \
                     or latest.get("paste_event_scope") != "command_v_receiver_receipt_only" \
                     or latest.get("payload_consumed_verified") is not False:
-                raise AssertionError("Synthetic receiver receipt did not match one Command-V event without payload consumption")
+                raise AssertionError("Synthetic receiver receipt did not match at most one Command-V event without payload consumption")
+        if finished:
+            if latest is None:
+                raise AssertionError("The synthetic receiver receipt could not be read after the paste")
             return latest
         time.sleep(0.05)
-    raise TimeoutError("Synthetic receiver did not record the paste event within the bounded wait")
+
+
+def _require_honest_paste_report(pasted: object, error: object) -> dict:
+    """Require the report that nothing was pasted.
+
+    The receiver never inserts anything, so its readable text and insertion point stay unchanged
+    whether or not Command-V reaches it. Success would therefore be a false report. verified is
+    present only in this report, not in other OUTCOME_UNKNOWN failures after Command-V.
+    """
+    if error is None:
+        verified = pasted.get("verified", "not_reported") if isinstance(pasted, dict) else "not_reported"
+        raise AssertionError(
+            "mac_paste_clipboard returned success although the receiver never inserts anything: "
+            f"verified={verified}; no retry was attempted"
+        )
+    report = error if isinstance(error, dict) else {}
+    restored = report.get("clipboard_restored", "not_reported")
+    preserved = report.get("clipboard_change_preserved", "not_reported")
+    if report.get("code") != "OUTCOME_UNKNOWN" or report.get("event_posted") is not True \
+            or report.get("delivered") != "unknown" or report.get("verified") is not False:
+        raise AssertionError(
+            "mac_paste_clipboard did not report an unchanged field after Command-V: "
+            f"code={report.get('code', 'unknown')}, event_posted={report.get('event_posted', 'not_reported')}, "
+            f"clipboard_restored={restored}, clipboard_change_preserved={preserved}; no retry was attempted"
+        )
+    if not isinstance(restored, bool) or not isinstance(preserved, bool) or restored == preserved:
+        raise AssertionError(
+            "The clipboard must be either restored or reported as a preserved newer change: "
+            f"clipboard_restored={restored}, clipboard_change_preserved={preserved}"
+        )
+    return report
 
 
 def _fixture_records(mcp, bundle_id: str) -> list[dict]:
@@ -287,7 +323,7 @@ def _capture_fixture(mcp, bundle_id: str, original_bundle: str, original_name: s
 
 
 def _run_clipboard_paste(mcp, *, fixture_executable: Path, seed_change_count: int,
-                         bundle_id: str, format_name: str, seed_byte_count: int,
+                         bundle_id: str, format_name: str,
                          original_bundle: str, original_name: str,
                          cursor_before: tuple[float, float]) -> dict:
     capture = _capture_fixture(mcp, bundle_id, original_bundle, original_name, cursor_before)
@@ -324,32 +360,11 @@ def _run_clipboard_paste(mcp, *, fixture_executable: Path, seed_change_count: in
         "background": True,
         "screenshot_id": capture["screenshot_id"],
     }, timeout=60)
-    if error is not None:
-        code = error.get("code") if isinstance(error, dict) else "unknown"
-        restored = error.get("clipboard_restored", "not_reported") if isinstance(error, dict) else "not_reported"
-        preserved = error.get("clipboard_change_preserved", "not_reported") if isinstance(error, dict) else "not_reported"
-        raise AssertionError(
-            "mac_paste_clipboard stopped without a verified success: "
-            f"code={code}, clipboard_restored={restored}, "
-            f"clipboard_change_preserved={preserved}; no retry was attempted"
-        )
-    if not isinstance(pasted, dict) or pasted.get("format") != format_name \
-            or pasted.get("bytes") != seed_byte_count or pasted.get("app") != bundle_id \
-            or pasted.get("background") is not True or pasted.get("event_posted") is not True \
-            or pasted.get("delivered") != "unknown" or pasted.get("verified") is not False \
-            or not isinstance(pasted.get("clipboard_restored"), bool) \
-            or not isinstance(pasted.get("clipboard_change_preserved"), bool):
-        raise AssertionError("mac_paste_clipboard did not return the expected metadata-only delivery contract")
-    if pasted["clipboard_change_preserved"] is False and pasted["clipboard_restored"] is not True:
-        raise AssertionError("The clipboard was neither restored nor reported as a preserved newer change")
-    if pasted.get("foreground_app_before") != original_name \
-            or pasted.get("foreground_app_after") != original_name \
-            or pasted.get("foreground_changed") is not False:
-        raise AssertionError("mac_paste_clipboard did not report the unchanged original foreground")
+    report = _require_honest_paste_report(pasted, error)
     background.assert_front_unchanged(mcp, original_bundle, original_name, bundle_id)
     if background.cursor_sample(mcp) != cursor_before:
         raise AssertionError("mac_paste_clipboard changed the physical cursor")
-    return pasted
+    return report
 
 
 def run_live_acceptance(environment: Mapping[str, str], *, server: Path,
@@ -418,20 +433,20 @@ def run_live_acceptance(environment: Mapping[str, str], *, server: Path,
         seed_change_count = seed_receipt["seed_change_count"]
         seed_byte_count = seed_receipt["seed_byte_count"]
 
-        pasted = _run_clipboard_paste(
+        report = _run_clipboard_paste(
             mcp, fixture_executable=executable, seed_change_count=seed_change_count,
-            bundle_id=bundle_id, format_name=format_name, seed_byte_count=seed_byte_count,
+            bundle_id=bundle_id, format_name=format_name,
             original_bundle=original_bundle, original_name=original_name, cursor_before=cursor_before,
         )
-        receiver_receipt = _wait_for_paste_receipt(
+        receiver_receipt = _observe_paste_receipt(
             receipt_path, bundle_id=bundle_id, process_id=fixture_pid, format_name=format_name
         )
         result_summary = {
             "format": format_name,
             "source_bytes": seed_byte_count,
             "receiver_paste_events": receiver_receipt["paste_event_count"],
-            "clipboard_restored": pasted["clipboard_restored"],
-            "clipboard_change_preserved": pasted["clipboard_change_preserved"],
+            "clipboard_restored": report["clipboard_restored"],
+            "clipboard_change_preserved": report["clipboard_change_preserved"],
             "clipboard_cleanup": "not_attempted; synthetic or newer item may remain",
             "launch_fallback_used": used_fallback,
         }
@@ -470,9 +485,9 @@ def run_live_acceptance(environment: Mapping[str, str], *, server: Path,
     if result_summary is None:
         raise RuntimeError("The clipboard fixture ended without a result summary")
     print(
-        "PASS: mac_paste_clipboard returned metadata for the synthetic source and the receiver recorded one Command-V event; "
+        "PASS: mac_paste_clipboard reported OUTCOME_UNKNOWN for a receiver whose field did not change; "
         f"format={result_summary['format']}, bytes={result_summary['source_bytes']}, "
-        f"receiver_paste_events={result_summary['receiver_paste_events']} (Command-V receipt only; payload not consumed/verified), "
+        f"receiver_paste_events={result_summary['receiver_paste_events']} (zero or one is valid; payload not consumed/verified), "
         f"clipboard_restored={result_summary['clipboard_restored']}, "
         f"clipboard_change_preserved={result_summary['clipboard_change_preserved']}, "
         f"clipboard_cleanup={result_summary['clipboard_cleanup']}, "
@@ -556,6 +571,68 @@ class ClipboardSourceFixtureRunnerTests(unittest.TestCase):
         self.assertNotEqual(expected_seed_bytes("png"), expected_seed_bytes("rtf"))
         with self.assertRaises(ValueError):
             selected_format("html")
+
+    def test_paste_report_accepts_only_the_unchanged_field_outcome(self) -> None:
+        # The shape 0.128.31 returned for a native text view in the background.
+        report = {"code": "OUTCOME_UNKNOWN", "retry": "check", "message": "synthetic",
+                  "event_posted": True, "delivered": "unknown", "verified": False,
+                  "clipboard_restored": True, "clipboard_change_preserved": False}
+        self.assertEqual(_require_honest_paste_report(None, report), report)
+        newer = {**report, "clipboard_restored": False, "clipboard_change_preserved": True}
+        self.assertEqual(_require_honest_paste_report(None, newer), newer)
+
+        for verified in (False, True):
+            with self.subTest(success_verified=verified), \
+                    self.assertRaisesRegex(AssertionError, "returned success"):
+                _require_honest_paste_report({**report, "verified": verified}, None)
+
+        for change in ({"code": "STALE_SCREENSHOT"}, {"event_posted": False}, {"delivered": False},
+                       {"verified": True}, {"verified": None}):
+            with self.subTest(change=change), \
+                    self.assertRaisesRegex(AssertionError, "did not report an unchanged field"):
+                _require_honest_paste_report(None, {**report, **change})
+        other_unknown = {key: value for key, value in report.items() if key != "verified"}
+        with self.assertRaisesRegex(AssertionError, "did not report an unchanged field"):
+            _require_honest_paste_report(None, other_unknown)
+        with self.assertRaisesRegex(AssertionError, "did not report an unchanged field"):
+            _require_honest_paste_report(None, "unexpected")
+
+        for change in ({"clipboard_restored": False}, {"clipboard_change_preserved": True},
+                       {"clipboard_restored": None}):
+            with self.subTest(change=change), self.assertRaisesRegex(AssertionError, "either restored or"):
+                _require_honest_paste_report(None, {**report, **change})
+
+    def test_receiver_receipt_allows_zero_or_one_paste_event(self) -> None:
+        receipt = {"bundle_id": "test.receiver", "pid": 42, "format": "rtf", "paste_event_count": 0,
+                   "paste_event_scope": "command_v_receiver_receipt_only", "payload_consumed_verified": False}
+        with tempfile.TemporaryDirectory(prefix="clipboard-runner-contract-") as temporary:
+            path = Path(temporary) / "receipt.json"
+
+            def observe() -> dict:
+                return _observe_paste_receipt(path, bundle_id="test.receiver", process_id=42,
+                                              format_name="rtf", duration=0)
+
+            with self.assertRaisesRegex(AssertionError, "could not be read"):
+                observe()
+            for count in (0, 1):
+                with self.subTest(count=count):
+                    path.write_text(json.dumps({**receipt, "paste_event_count": count}), encoding="utf-8")
+                    self.assertEqual(observe()["paste_event_count"], count)
+            for change in ({"paste_event_count": 2}, {"paste_event_count": True}, {"paste_event_count": None},
+                           {"pid": 43}, {"bundle_id": "test.other"}, {"format": "png"},
+                           {"payload_consumed_verified": True}):
+                with self.subTest(change=change):
+                    path.write_text(json.dumps({**receipt, **change}), encoding="utf-8")
+                    with self.assertRaisesRegex(AssertionError, "at most one Command-V"):
+                        observe()
+
+            # A late second event must be seen, so the first valid receipt cannot end the wait.
+            early, late = {**receipt, "paste_event_count": 1}, {**receipt, "paste_event_count": 2}
+            with mock.patch(__name__ + "._read_receipt", side_effect=[early, late]), \
+                    mock.patch(__name__ + ".time.sleep"), \
+                    self.assertRaisesRegex(AssertionError, "at most one Command-V"):
+                _observe_paste_receipt(path, bundle_id="test.receiver", process_id=42,
+                                       format_name="rtf", duration=60)
 
     def test_receiver_never_reads_payload_or_cleans_after_the_synthetic_seed(self) -> None:
         source = FIXTURE_SOURCE.read_text(encoding="utf-8")
