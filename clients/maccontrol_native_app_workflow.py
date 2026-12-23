@@ -1936,14 +1936,15 @@ def _open_panel_confirm_tree_observation(
 def _open_panel_tree_omits_elements(reply: _Reply, request: _OpenPanelConfirmRequest) -> bool:
     """Whether the window tree is the right one but does not hold the whole panel.
 
-    A real panel's sidebar and file list alone can exceed what one tree read returns.
+    A real panel's sidebar and file list alone can exceed what one tree read returns, and its file list holds
+    elements that always fail to read. The two reads used instead must be complete.
     """
 
     data = reply.data
     if data is None or data.get("app") != request.app or data.get("root") != request.owner_window_ref:
         return False
     if data.get("truncated") is True:
-        return data.get("stopped_by") == "element_limit"
+        return data.get("stopped_by") in {"element_limit", "read_error"}
     kind, owner_tree = _owner_rooted_tree_observation(
         reply, app=request.app, owner_window_ref=request.owner_window_ref,
     )

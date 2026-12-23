@@ -1813,6 +1813,7 @@ class RealOpenPanelLayoutTests(unittest.IsolatedAsyncioTestCase):
     PARTIAL_TREES = (
         ("element limit", {"complete": False, "truncated": True, "stopped_by": "element_limit"}),
         ("depth limit", {"sheet_more_children": 1}),
+        ("unreadable file list", {"complete": False, "truncated": True, "stopped_by": "read_error"}),
     )
 
     def panel(self, partial: Mapping[str, Any], shallow: Any = None, found: Any = None) -> list[dict[str, Any]]:
@@ -1846,6 +1847,8 @@ class RealOpenPanelLayoutTests(unittest.IsolatedAsyncioTestCase):
         for name, shallow, found, status in (
             ("no sheet", shallow_open_panel_reply(sheets=[]), None, "visual_handoff"),
             ("two sheets", shallow_open_panel_reply(sheets=[sheet, {**sheet, "ref": "owner01.8"}]), None,
+             "visual_handoff"),
+            ("partial window", shallow_open_panel_reply(complete=False, truncated=True, stopped_by="read_error"), None,
              "visual_handoff"),
             ("another app's tree", shallow_open_panel_reply(app="OTHER_SYNTHETIC_APP"), None, "needs_review"),
             ("no button", None, open_button_find_reply([]), "visual_handoff"),

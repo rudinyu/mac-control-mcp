@@ -437,10 +437,15 @@
 
 ### DIALOG-01：開啟／儲存 panel 綁定與檔名驗證
 
-- **Python 流程實機結果（2026-12-23，0.128.32／build 264，macOS 27.3，合成小程式的真實系統 panel，列表檢視）：Save PARTIAL，Open FAIL（安全停止）。**Python 流程的每個工具呼叫，都由操作者以相同參數經既有的 mac-control 連線轉送，不是 Python 直接連線。
+- **修正後 Python 流程實機結果（2026-12-23，已簽署、公證並安裝的 0.128.33／build 265，macOS 27.3，合成小程式的真實系統 panel，列表檢視）：Open PASS，Save PASS。**每個工具呼叫都由操作者以相同參數經既有的 mac-control 連線轉送，不是 Python 直接連線。
+  - **Open：**第一次讀到正確檔名，但完整視窗讀取以 `read_error` 中斷（檔案列表內有元素固定讀取失敗），流程以 `visual_handoff` 停止，沒有按 Open。Python 流程改為在 `read_error` 時也使用淺層讀取與面板內按鈕搜尋（兩者仍須完整）後，結果為 `receiver_verified`：只按一次 Open，receiver 收到正確檔案且內容相符，前景未改變。
+  - **Open 的另一次嘗試：**檔案正確開啟，但小程式跳到前景，新的視窗參照隨後失效，流程回報 `outcome_unknown`，沒有重按。推測是期間有鍵鼠操作而觸發「使用者碰過的 App 參照失效」保護，未證實；閒置時重跑沒有再發生。
+  - **Save：**`receiver_verified`，只按一次 Save，寫入 14 bytes 的合成檔案，前景未改變。過程中縮放按鈕的內容確實由 23 變為 24 個元素，沒有再誤停。
+  - **NOT RUN：**Python 直接連線、圖像／直欄／圖庫檢視、展開側邊欄的 Save panel、多選。
+- **修正前 Python 流程實機結果（2026-12-23，0.128.32／build 264，macOS 27.3，合成小程式的真實系統 panel，列表檢視）：Save PARTIAL，Open FAIL（安全停止）。**Python 流程的每個工具呼叫，都由操作者以相同參數經既有的 mac-control 連線轉送，不是 Python 直接連線。
   - **Save：**一次在按 Save 前以 `visual_handoff` 停止：視窗縮放按鈕內的空白 `AXGroup` 第二次讀取才出現（23 與 24 個元素），流程比對整個視窗而誤判面板改變。先多讀一次後重跑，得到 `receiver_verified`：檔名已核對、只按一次 Save、14 bytes 的合成檔案寫入，前景未改變。
   - **Open：**`selected_filenames_status` 為 `unknown`，流程以 `visual_handoff` 停止，沒有按 Open。原因是選取標示在列上，而程式只讀 `AXSelectedChildren`；側邊欄約 160 個元素，也超過 128 個節點與 6 層的上限。另外 `mac_ui_tree` 一次最多 200 個元素，流程要求的完整視窗內容不可能取得。
-  - **修正：**0.128.33（build 265）改為讀取已選取的列、只比對面板本身，並在面板放不進一次讀取時，改用淺層視窗內容加上面板內的精確按鈕搜尋。本機測試 PASS；修正後的實機結果：NOT RUN，須先安裝 0.128.33。
+  - **修正：**0.128.33（build 265）改為讀取已選取的列、只比對面板本身，並在面板放不進一次讀取時，改用淺層視窗內容加上面板內的精確按鈕搜尋。修正後的實機結果見上一項。
   - **限制：**圖像、直欄與圖庫檢視未測量；展開側邊欄的 Save panel 仍會因內容過多而交接；隱藏副檔名時，名稱不符會停止。
 - **先前實機結果（2026-12-23，0.128.30／build 262，macOS 27.3，合成小程式的真實系統 panel）：PARTIAL。**`mac_dialog_inspect` 正確分類 Open／Save panel。以 AX 直接操作：Save panel 改檔名並按 Save、Open panel 確認預選檔案，receiver 收到的檔名都正確，前景未改變，PASS；未實際寫檔。Open panel 的選取檔名回報 `unknown`。真實 Save panel 的檔名欄位沒有標籤，名稱是前方獨立的文字；Python 流程因此找不到欄位，0.128.31 已修正。
 - **狀態：KNOWN ISSUE（完整綁定 file-dialog／receiver workflow 尚未交付；本機 receiver、cancel、Open／Save confirm、Open／Save receiver receipt composition、Save basename → confirm → receipt orchestration、Save basename set/readback synthetic contracts：PASS；fresh-build opt-in GUI runner 在 fixture 啟動前 SAFE SKIP；native panel／receiver acceptance：NOT RUN）。**`mac_dialog_inspect` 有唯讀 panel 分類及 Open selected-row basename 合成契約；Save target filename 讀取仍 unsupported。另有 sync／async caller-owned Save basename helper，僅在精確 owner-bound Save sheet、完整穩定 tree 及唯一 caller-label 相符的可寫欄位下設定並讀回 basename；它不按 Save、不建立檔案，且不證明 panel 寫檔或 receiver 效果。native panel 是否穩定暴露可供 caller-label 定位的欄位仍未驗證。AX 證據不足時交回 caller 視覺 handoff 指引；派送結果不確定時不重送。sync／async cancel helper 只接受精確 owner-bound Open／Save sheet 和唯一帶 cancel action 的 AXSheet，最多派送一次，再以新 observation 驗證關閉；不選取、開啟或儲存檔案。Open confirm helper 只 press 經雙重 AX／basename 證據核對的按鈕並觀察 panel 是否關閉，不選列、不證明檔案已開啟或 receiver 已收到；Open／Save receiver effect 與完整綁定 workflow 仍未驗收。下列原生 panel 流程仍未實作，只能記 `N/A: not_implemented`，不可把 contract harness 或驗收程序準備完成寫成原生 dialog 通過。
