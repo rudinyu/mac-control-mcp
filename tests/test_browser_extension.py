@@ -458,7 +458,7 @@ class BrowserExtensionTests(unittest.TestCase):
         self.assertIn('setStatus("disconnected", `Safari could not reach MacControl:', core)
         self.assertIn('} else if (incoming?.type === "error") {\n            setStatus("disconnected", incoming.message || "Safari could not reach MacControl.");\n            await new Promise(resolve => setTimeout(resolve, 1500));', core)
         native_handler = control[control.index("private func handleNativeMessage"):control.index("private func handleProxyRequest")]
-        self.assertLess(native_handler.index("peers.updateValue(peer, forKey: browser)"),
+        self.assertLess(native_handler.index("peers[browser] = peer"),
                         native_handler.index('BrowserNativeWire.send(["type": "ready", "browser": browser]'))
         self.assertIn("let shouldRetirePeer = peers[browser] === peer", native_handler)
         self.assertNotIn("Boolean(nativePort)", core)
@@ -520,7 +520,7 @@ class BrowserExtensionTests(unittest.TestCase):
         self.assertIn("BrowserNativeWire.bindAndListen(at: path)", setup)
         self.assertLess(safari_request.index("try cancellation?.check()"), safari_request.index("ensureSafariListener()"))
         self.assertIn("ensureSafariListener()", safari_request)
-        self.assertLess(request.index("if proxyOwnerActive"), request.index('if browser == "safari"'))
+        self.assertLess(request.index("while isProxying"), request.index('if browser == "safari"'))
         self.assertIn("private var safariPollerGraceDeadline: Date?", bridge)
         self.assertIn("if safariPollerGraceDeadline == nil", safari_request)
         self.assertIn("let pollDeadline = safariPollerGraceDeadline ?? Date()", safari_request)

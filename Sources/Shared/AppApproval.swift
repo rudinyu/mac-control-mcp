@@ -253,6 +253,22 @@ enum AppApprovalStore {
     /// Reads, changes, and saves the answers while no other process does. MacControl.app and every Helper save here.
     @discardableResult
     static func update(at baseDirectory: URL? = nil, _ change: (inout AppApprovals) -> Void) throws -> AppApprovals {
+        try whileLocked(at: baseDirectory) {
+            var approvals = try read(at: baseDirectory)
+            approvals.removeEndedSessions()
+            change(&approvals)
+            try save(approvals, at: baseDirectory)
+            return approvals
+        }
+    }
+
+    /// Forgets every answer, also when the saved ones cannot be read. It waits for a save in progress, which
+    /// would otherwise write the forgotten answers back.
+    static func reset(at baseDirectory: URL? = nil) throws {
+        try whileLocked(at: baseDirectory) { try save(AppApprovals(), at: baseDirectory) }
+    }
+
+    private static func whileLocked<Result>(at baseDirectory: URL?, _ body: () throws -> Result) throws -> Result {
         guard let directory = try CurtainIPCStore.directoryURL(baseDirectory: baseDirectory, create: true) else {
             throw CurtainPrivateFile.error(ENOENT, path: fileName)
         }
@@ -265,11 +281,7 @@ enum AppApprovalStore {
             guard errno == EWOULDBLOCK || errno == EINTR, Date() < deadline else { throw CurtainPrivateFile.error(errno, path: path) }
             usleep(20_000)
         }
-        var approvals = try read(at: baseDirectory)
-        approvals.removeEndedSessions()
-        change(&approvals)
-        try save(approvals, at: baseDirectory)
-        return approvals
+        return try body()
     }
 
     /// The rules in force for a Helper: the person's managed list if there is one, else what they approved when asked.

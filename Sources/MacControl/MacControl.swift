@@ -3650,6 +3650,13 @@ private final class MacControlServer: MCPServer {
             throw ToolFailure("MacControl.app is not running, so it cannot cover the displays. Open MacControl.app at the Mac, then try again.", .setup)
         }
 
+        // MacControl.app refuses the same thing, but only this check can say why.
+        let recordingLock = SharedLock("recording")
+        guard try recordingLock.tryLock() else {
+            throw ToolFailure("A screen recording is running, so the Screen Curtain was not requested. Wait for it to end or stop it with mac_record_stop, then try again.", .busy)
+        }
+        recordingLock.unlock()
+
         try advanceEpochForCurtainEnable()
 
         // Another client's request may have covered the displays while this one waited for the lock.
@@ -3693,11 +3700,16 @@ private final class MacControlServer: MCPServer {
 
         // Do not hold inputLock here. MacControl.app needs that lock to cover the displays safely.
         let waitDeadline = requestDeadline.addingTimeInterval(1)
+        var started = false
         while Date() < waitDeadline {
             try cancellation.check()
             if let reason = inputBlockReason() { throw ToolFailure(reason, .screenLocked) }
 
             let check = curtainCheck()
+            if check.phase == .preparing { started = true }
+            if started, check.phase == .off {
+                throw ToolFailure("MacControl.app could not cover the displays, because other input or a screen recording was still in progress or its request expired. The Screen Curtain is off; try again.", .busy)
+            }
             if check.phase == .active {
                 return try confirmedActiveCurtainResult(check)
             }
@@ -4005,6 +4017,24 @@ private final class MacControlServer: MCPServer {
                                      processStartMicroseconds: resolved.processStartMicroseconds)
     }
 
+    /// Any running app can appear in a display capture, including one started from a plain executable without a
+    /// usual bundle ID. Such an app gets an identity from its PID and start time, which notices a relaunch. It only
+    /// marks an observation: no app can be resolved or authorized with it.
+    private func processIdentityForObservation(_ application: NSRunningApplication) -> TargetProcessIdentity? {
+        if let identity = processIdentityForScheduling(application) { return identity }
+        let bundleIdentifier = application.bundleIdentifier
+        guard bundleIdentifier.map(AppAccessPolicy.isValidBundleIdentifier) != true else { return nil }
+        let pid = application.processIdentifier
+        guard !application.isTerminated, let start = processStartTime(pid),
+              let current = NSRunningApplication(processIdentifier: pid), !current.isTerminated,
+              current.bundleIdentifier == bundleIdentifier,
+              let confirmedStart = processStartTime(pid),
+              confirmedStart.tv_sec == start.tv_sec, confirmedStart.tv_usec == start.tv_usec else { return nil }
+        return TargetProcessIdentity(observedBundleIdentifier: bundleIdentifier, pid: Int32(pid),
+                                     processStartSeconds: Int64(start.tv_sec),
+                                     processStartMicroseconds: start.tv_usec)
+    }
+
     private func processIdentity(pid: pid_t, processStart: timeval,
                                   bundleIdentifier: String?) -> TargetProcessIdentity? {
         TargetProcessIdentity(bundleIdentifier: bundleIdentifier, pid: Int32(pid),
@@ -4028,7 +4058,7 @@ private final class MacControlServer: MCPServer {
         }
         if includeAllRunningApps {
             let applications = regularApps()
-            let identities = applications.compactMap(processIdentityForScheduling)
+            let identities = applications.compactMap(processIdentityForObservation)
             guard identities.count == applications.count else {
                 throw ToolFailure("A stable process identity could not be recorded for every running app; no screenshot token was issued.", .staleScreenshot)
             }
@@ -4043,7 +4073,12 @@ private final class MacControlServer: MCPServer {
 
     private func observationStampIsCurrent(_ stamp: TargetProcessObservationStamp) throws -> Bool {
         guard try targetProcessScheduler.generations.isCurrent(stamp) else { return false }
-        return stamp.targets.allSatisfy { currentScheduledApplication($0.identity) != nil }
+        return stamp.targets.allSatisfy { target in
+            guard target.identity.isObservationOnly else { return currentScheduledApplication(target.identity) != nil }
+            guard let application = NSRunningApplication(processIdentifier: pid_t(target.identity.pid)),
+                  application.activationPolicy == .regular else { return false }
+            return processIdentityForObservation(application) == target.identity
+        }
     }
 
     private func validatePriorObservations(_ arguments: [String: Any], tool: String,
@@ -10474,6 +10509,9 @@ private final class MacControlServer: MCPServer {
             }
             savedItems.append(copy)
         }
+        guard let pasteKeyCode = (layoutKeyCodes() ?? usKeyCodes)["v"] else {
+            throw ToolFailure("The current keyboard layout does not expose the Command-V key; no clipboard or input was changed.", .unsupported)
+        }
         // The nspasteboard.org markers ask clipboard history tools not to save the text, which only passes through.
         let item = NSPasteboardItem()
         guard item.setString(value, forType: .string),
@@ -10497,8 +10535,8 @@ private final class MacControlServer: MCPServer {
                 if !savedItems.isEmpty { pasteboard.writeObjects(savedItems) }
             }
         }
-        guard let down = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: true),
-              let up = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: false) else {
+        guard let down = CGEvent(keyboardEventSource: nil, virtualKey: pasteKeyCode, keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: pasteKeyCode, keyDown: false) else {
             throw ToolFailure("Could not create a paste keyboard event.", .internalError)
         }
         let receiver = try confirmFocus(target, window: window?.element, keyboard: true)
@@ -10779,8 +10817,13 @@ private final class MacControlServer: MCPServer {
             expectedTargetIdentity: expectedTargetIdentity,
             expectedForegroundIdentity: expectedForegroundIdentity,
             entryPolicy: entryPolicy, checkpoint: .beforeStaging)
-        guard pasteboard.writeObjects([pasteboardItem]) else {
-            throw ToolFailure("The selected payload could not be placed on the clipboard; no paste was attempted.", .clipboardUnsafe)
+        // Only the process that last cleared the clipboard may write to it.
+        guard ClipboardStaging.replaceContents(of: pasteboard, with: pasteboardItem) else {
+            var failure = ToolFailure("The selected payload could not be placed on the clipboard; no paste was attempted.", .clipboardUnsafe)
+            failure.details["event_posted"] = false
+            failure.details["delivered"] = false
+            failure.details["clipboard_restored"] = clipboardSnapshot.restore(to: pasteboard)
+            throw failure
         }
         let temporaryChangeCount = pasteboard.changeCount
         let selectedPayloadStillOnClipboard = pasteboard.data(forType: payload.format.pasteboardType) == payload.data

@@ -575,6 +575,9 @@ final class SetupModel: ObservableObject {
         return list
     }
 
+    // This app's servers that the user turned off, so clients connected earlier must stop running them.
+    var droppedServers: [String] { enableExec ? [] : ["mac-exec"] }
+
     var claudeDesktopConfig: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Claude/claude_desktop_config.json")
     }
@@ -591,7 +594,7 @@ final class SetupModel: ObservableObject {
         }
         if FileManager.default.fileExists(atPath: "/Applications/Claude.app") || FileManager.default.fileExists(atPath: claudeDesktopConfig.path) {
             let current = try? Data(contentsOf: claudeDesktopConfig)
-            record(.claudeDesktop, connected: ClientConfig.claudeDesktopMatches(current, servers: servers),
+            record(.claudeDesktop, connected: ClientConfig.claudeDesktopMatches(current, servers: servers, dropping: droppedServers),
                    hasEntry: ClientConfig.claudeDesktopHasServers(current))
         }
         for (client, command) in [(Client.claudeCode, "claude"), (Client.codex, "codex")] {
@@ -639,6 +642,10 @@ final class SetupModel: ObservableObject {
             let name = client == .codex ? server.codexName : server.name
             guard let result = try? await Installer.runInLoginShell(program, ["mcp", "get", name], timeout: 30),
                   result.exitCode == 0, result.stdout.contains(server.command) else { return false }
+        }
+        for name in droppedServers.map({ client == .codex ? $0.replacingOccurrences(of: "-", with: "_") : $0 }) {
+            if let result = try? await Installer.runInLoginShell(program, ["mcp", "get", name], timeout: 30),
+               result.exitCode == 0, ClientConfig.describesAppCommand(result.stdout) { return false }
         }
         return true
     }
@@ -857,22 +864,7 @@ final class SetupModel: ObservableObject {
                     }
                     for name in ClientConfig.managedNames {
                         let serverName = client == .codex ? name.replacingOccurrences(of: "-", with: "_") : name
-                        // Ask whether the server exists instead of reading error text, which varies by version.
-                        func registered() async throws -> Bool {
-                            try await Installer.runInLoginShell(program, ["mcp", "get", serverName], timeout: 30).exitCode == 0
-                        }
-                        let entry = try await Installer.runInLoginShell(program, ["mcp", "get", serverName], timeout: 30)
-                        guard entry.exitCode == 0 else { continue }
-                        // An entry with the same name that runs something else, such as a source build, is kept.
-                        guard ClientConfig.describesAppCommand(entry.stdout) else {
-                            note(String(localized: "Kept \(serverName) in \(client.rawValue), since it does not run MacControl."))
-                            continue
-                        }
-                        let arguments = client == .codex ? ["mcp", "remove", serverName] : ["mcp", "remove", "--scope", "user", serverName]
-                        let result = try await Installer.runInLoginShell(program, arguments)
-                        if try await registered() {
-                            throw ConfigFailure(description: String(localized: "\(client.rawValue) still has \(serverName) after removing it: \(result.stderr.suffix(300))"))
-                        }
+                        try await removeAppServer(serverName, from: client, program)
                     }
                 }
                 defaults.removeObject(forKey: fingerprintKey(client))
@@ -886,12 +878,32 @@ final class SetupModel: ObservableObject {
         await detectClients()
     }
 
+    // Removes one of this app's servers from a CLI client. Fails when it is still registered afterwards.
+    private func removeAppServer(_ serverName: String, from client: Client, _ program: String) async throws {
+        // Ask whether the server exists instead of reading error text, which varies by version.
+        func registered() async throws -> Bool {
+            try await Installer.runInLoginShell(program, ["mcp", "get", serverName], timeout: 30).exitCode == 0
+        }
+        let entry = try await Installer.runInLoginShell(program, ["mcp", "get", serverName], timeout: 30)
+        guard entry.exitCode == 0 else { return }
+        // An entry with the same name that runs something else, such as a source build, is kept.
+        guard ClientConfig.describesAppCommand(entry.stdout) else {
+            note(String(localized: "Kept \(serverName) in \(client.rawValue), since it does not run MacControl."))
+            return
+        }
+        let arguments = ClientConfig.removeCommand(serverName, codex: client == .codex)
+        let result = try await Installer.runInLoginShell(program, arguments)
+        if try await registered() {
+            throw ConfigFailure(description: String(localized: "\(client.rawValue) still has \(serverName) after removing it: \(result.stderr.suffix(300))"))
+        }
+    }
+
     private func connectClaudeDesktop() throws {
         let fm = FileManager.default
         try fm.createDirectory(at: claudeDesktopConfig.deletingLastPathComponent(), withIntermediateDirectories: true)
         // A file that exists but cannot be read is an error, never a reason to start a new file.
         let existing: Data? = fm.fileExists(atPath: claudeDesktopConfig.path) ? try Data(contentsOf: claudeDesktopConfig) : nil
-        let merged = try ClientConfig.mergeClaudeDesktop(existing, servers: servers)
+        let merged = try ClientConfig.mergeClaudeDesktop(existing, servers: servers, dropping: droppedServers)
         guard existing != merged else { return }
         if let existing { try keepOriginal(existing, of: claudeDesktopConfig) }
         // Written through a symbolic link, such as one into a dotfiles folder, instead of replacing the link.
@@ -900,7 +912,11 @@ final class SetupModel: ObservableObject {
 
     private func connectCLI(_ client: Client) async throws {
         guard let program = clientPrograms[client] else {
-            manualCommands = servers.flatMap { server in
+            let wasConnectedWith = defaults.string(forKey: fingerprintKey(client)) ?? ""
+            let removals = droppedServers.filter { wasConnectedWith.contains($0 + "\u{1f}") }.map {
+                ClientConfig.displayCommand(client == .codex ? "codex" : "claude", ClientConfig.removeCommand($0, codex: client == .codex))
+            }
+            manualCommands = removals + servers.flatMap { server in
                 (client == .codex ? ClientConfig.codexCommands(server) : ClientConfig.claudeCodeCommands(server))
                     .dropFirst().map { ClientConfig.displayCommand(client == .codex ? "codex" : "claude", $0) }
             }
@@ -910,6 +926,9 @@ final class SetupModel: ObservableObject {
         let codexFile = home.appendingPathComponent(".codex/config.toml").resolvingSymlinksInPath()
         func read(_ url: URL) -> Data? { try? Data(contentsOf: url) }
         let claudeFile = home.appendingPathComponent(".claude.json")
+        for name in droppedServers {
+            try await removeAppServer(client == .codex ? name.replacingOccurrences(of: "-", with: "_") : name, from: client, program)
+        }
         for server in servers {
             let commands = client == .codex ? ClientConfig.codexCommands(server) : ClientConfig.claudeCodeCommands(server)
             // The CLIs cannot replace an entry, so the old one is removed first, and put back if the new one is refused.

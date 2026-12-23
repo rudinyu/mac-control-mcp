@@ -312,6 +312,23 @@ struct AppApprovalTests {
         check("an update keeps the other answers", try AppApprovalStore.read(at: base).decision(mail, for: me) == .allowed
               && AppApprovalStore.read(at: base).decision(notes, for: other) == .allowed)
 
+        // A reset waits for an answer that is being saved, so that answer cannot write the forgotten ones back.
+        let beforeReset = try AppApprovalStore.read(at: base)
+        let saving = DispatchSemaphore(value: 0), resetDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            saving.wait()
+            try? AppApprovalStore.reset(at: base)
+            resetDone.signal()
+        }
+        try AppApprovalStore.update(at: base) { answers in
+            saving.signal()
+            usleep(200_000)
+            answers.record(.session, target: mail, process: me)
+        }
+        check("a reset finishes", resetDone.wait(timeout: .now() + 5) == .success)
+        check("a reset is not undone by a save in progress", try AppApprovalStore.read(at: base) == AppApprovals())
+        try AppApprovalStore.save(beforeReset, at: base)
+
         let request = AppApprovalRequest(process: me, target: mail, client: "Test", askedAt: Date())
         try AppApprovalStore.ask(request, at: base)
         check("a question reaches the app", AppApprovalStore.requests(at: base).map(\.target) == [mail])

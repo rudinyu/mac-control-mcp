@@ -66,6 +66,14 @@ enum CurtainStateStore {
     }
 }
 
+enum CurtainTransitionFailure {
+    /// The phase after a transition could not finish. A curtain that was off and never appeared is simply still off:
+    /// reporting a fault would block every client until a person at the Mac cleared it. Anything else fails closed.
+    static func phase(target: CurtainPhase, startedOff: Bool, panelsShown: Bool) -> CurtainPhase {
+        target == .active && startedOff && !panelsShown ? .off : .fault
+    }
+}
+
 struct CurtainPublication {
     let reading: CurtainReading
     let ownerPID: pid_t

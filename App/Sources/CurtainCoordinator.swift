@@ -36,6 +36,7 @@ final class CurtainCoordinator: ObservableObject {
     private var transitionDeadline: Date?
     // Set for a cover requested by an agent, which must not complete once the user takes control.
     private var transitionIsAgentRequest = false
+    private var transitionStartedOff = false
     private var hotKey: EventHotKeyRef?
     private var eventHandler: EventHandlerRef?
     private let inputLock = SharedLock("input")
@@ -160,6 +161,7 @@ final class CurtainCoordinator: ObservableObject {
             try record(interim)
             phase = interim
             transitionTarget = target
+            transitionStartedOff = previousPhase == .off
             transitionIsAgentRequest = deadline != nil
             transitionDeadline = min(Date().addingTimeInterval(10), deadline ?? .distantFuture)
             advanceTransition()
@@ -197,9 +199,10 @@ final class CurtainCoordinator: ObservableObject {
             let handoffHoldsInputLock = UserHandoffCoordinator.shared.holdsInputLock
             guard try handoffHoldsInputLock || inputLock.tryLock() else {
                 if Date() >= (transitionDeadline ?? .distantPast) {
+                    transitionTimer?.invalidate()
+                    transitionTimer = nil
                     transitionTarget = nil
-                    phase = .fault
-                    try? record(.fault)
+                    failTransition(to: target, reason: "input was still in progress")
                     return
                 }
                 if transitionTimer == nil {
@@ -243,9 +246,21 @@ final class CurtainCoordinator: ObservableObject {
             }
         } catch {
             if target == .off { try? showPanels() }
-            phase = .fault
-            try? record(.fault)
+            failTransition(to: target, reason: String(describing: error))
         }
+    }
+
+    private func failTransition(to target: CurtainPhase, reason: String) {
+        let next = CurtainTransitionFailure.phase(target: target, startedOff: transitionStartedOff,
+                                                  panelsShown: !panels.isEmpty)
+        if next == .off, (try? record(.off)) != nil {
+            hiddenForNativeLock = false
+            phase = .off
+            SetupModel.shared.note("Screen Curtain: the displays were not covered (\(reason)); the curtain is still off.", show: false)
+            return
+        }
+        phase = .fault
+        try? record(.fault)
     }
 
     private func consumeEnableRequest() {

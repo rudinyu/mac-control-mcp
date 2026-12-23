@@ -355,6 +355,14 @@ struct ClipboardSnapshot {
     }
 }
 
+enum ClipboardStaging {
+    /// macOS refuses writeObjects from a process that has not cleared the clipboard since another app wrote to it.
+    static func replaceContents(of pasteboard: NSPasteboard, with item: NSPasteboardItem) -> Bool {
+        pasteboard.clearContents()
+        return pasteboard.writeObjects([item])
+    }
+}
+
 enum ClipboardRestorePolicy {
     static func newerClipboardChangeObserved(temporaryChangeCount: Int, currentChangeCount: Int) -> Bool {
         currentChangeCount != temporaryChangeCount

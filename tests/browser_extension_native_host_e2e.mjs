@@ -318,7 +318,7 @@ async function stopAndReap(child, socket) {
   await waitForExit(child, 1_000);
 }
 
-async function runFixture(hostPath) {
+async function runFixture(hostPath, refuse = false) {
   const directory = makePrivateSocketDirectory();
   const socketPath = path.join(directory, "b");
   let server;
@@ -342,6 +342,17 @@ async function runFixture(hostPath) {
     const brokerReader = new FrameReader(brokerSocket, "synthetic local broker");
     assert.deepEqual(await brokerReader.next(), { type: "hello", browser: BROWSER },
       "native host did not relay the exact Chrome hello identity to the broker");
+    if (refuse) {
+      await writeFrame(brokerSocket, { type: "refused", browser: BROWSER }, "synthetic local broker");
+      const refusal = await nativeReader.next();
+      assert.deepEqual(refusal, { type: "refused", browser: BROWSER }, "native host did not forward the refusal");
+      chromeFixture.hooks.onMessage.emit(refusal);
+      const refusedStatus = await withTimeout(connectionPromise, 6_000, "refused extension handshake");
+      assert.equal(refusedStatus.connected, false, "a refused extension reported a connection");
+      assert.match(refusedStatus.message, /Another profile/, "a refused extension did not say why");
+      await waitForExit(child, 2_000);
+      return;
+    }
     await writeFrame(brokerSocket, { type: "ready", browser: BROWSER }, "synthetic local broker");
 
     const forwardedReady = await nativeReader.next();
@@ -412,6 +423,7 @@ async function main() {
     throw new Error("production mac-control-browser-host binary is missing or not executable");
   }
   await runFixture(absoluteHostPath);
+  await runFixture(absoluteHostPath, true);
   process.stdout.write("PASS: production Chrome extension core and native host completed a private synthetic diagnostics ping/pong; no browser, page, GUI, profile, MCP server, or Safari was used.\n");
 }
 

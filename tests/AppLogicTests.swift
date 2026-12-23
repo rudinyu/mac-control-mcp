@@ -40,6 +40,16 @@ private enum AppLogicTests {
         check("a merged file matches", ClientConfig.claudeDesktopMatches(merged, servers: [control, exec]))
         check("an old file does not match", !ClientConfig.claudeDesktopMatches(existing, servers: [control, exec]))
         check("a missing file does not match", !ClientConfig.claudeDesktopMatches(nil, servers: [control]))
+        let without = try! ClientConfig.mergeClaudeDesktop(merged, servers: [control], dropping: ["mac-exec"])
+        let kept = json(without)["mcpServers"] as? [String: Any] ?? [:]
+        check("turning mac-exec off removes its entry", kept["mac-exec"] == nil && kept["mac-control"] != nil && kept["other"] != nil)
+        check("a leftover mac-exec entry does not match", !ClientConfig.claudeDesktopMatches(merged, servers: [control], dropping: ["mac-exec"])
+              && ClientConfig.claudeDesktopMatches(without, servers: [control], dropping: ["mac-exec"]))
+        let ownBuild = Data(#"{"mcpServers":{"mac-exec":{"command":"/Users/me/src/run-exec-server.sh"}}}"#.utf8)
+        let ownKept = json(try! ClientConfig.mergeClaudeDesktop(ownBuild, servers: [control], dropping: ["mac-exec"]))["mcpServers"] as? [String: Any]
+        check("a source build named mac-exec is kept", ownKept?["mac-exec"] != nil)
+        check("removal commands name the server as the client does", ClientConfig.removeCommand("mac-exec", codex: true) == ["mcp", "remove", "mac_exec"]
+              && ClientConfig.removeCommand("mac-exec", codex: false) == ["mcp", "remove", "--scope", "user", "mac-exec"])
         check("merge creates a file from nothing", (json((try? ClientConfig.mergeClaudeDesktop(nil, servers: [control])) ?? Data())["mcpServers"] as? [String: Any])?["mac-control"] != nil)
         check("malformed JSON is refused", (try? ClientConfig.mergeClaudeDesktop(Data("{not json".utf8), servers: [control])) == nil)
         check("a non-object mcpServers is refused", (try? ClientConfig.mergeClaudeDesktop(Data(#"{"mcpServers":[1]}"#.utf8), servers: [control])) == nil)
