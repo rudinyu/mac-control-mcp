@@ -1799,7 +1799,7 @@ private final class MacControlServer: MCPServer {
             ],
             [
                 "name": "mac_paste_file",
-                "description": "Paste one explicitly selected local PNG or RTF file into a focused, non-password field of the exact window in the latest background screenshot. Requires background:true and a fresh mac_screenshot or mac_screenshot_markup screenshot_id. Use field for a currently focused AX text-field ref from the same window, or omit it after visually selecting the target with the existing screenshot-guided input flow. The target is never activated. File contents, clipboard preservation, and Cmd+V are bounded; newer clipboard changes are left untouched. A native app often ignores Command-V in the background: OUTCOME_UNKNOWN if its readable field stays unchanged. Inspect before another effect.",
+                "description": "Paste one explicitly selected local PNG or RTF file into a focused, non-password field of the exact window in the latest background screenshot. Requires background:true and a fresh mac_screenshot or mac_screenshot_markup screenshot_id. Use field for a currently focused AX text-field ref from the same window, or omit it after visually selecting the target with the existing screenshot-guided input flow. The target is never activated. File contents, clipboard preservation, and Cmd+V are bounded; newer clipboard changes are left untouched. Many apps, including Chrome and Electron apps, ignore Command-V in the background: OUTCOME_UNKNOWN if its readable field stays unchanged. Inspect before another effect.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
@@ -1829,7 +1829,7 @@ private final class MacControlServer: MCPServer {
             ],
             [
                 "name": "mac_paste_clipboard",
-                "description": "Paste the current clipboard's explicitly selected PNG or RTF format from exactly one item into the focused field of the exact window in the latest background screenshot. Reads only the selected type for the source payload, with bounded content validation and change-count checks; source contents are never returned. The existing clipboard is saved for restoration, and newer clipboard changes are preserved. Requires background:true and a fresh mac_screenshot or mac_screenshot_markup screenshot_id. The target is never activated. A native app often ignores Command-V in the background: OUTCOME_UNKNOWN if its readable field stays unchanged. Inspect before another effect.",
+                "description": "Paste the current clipboard's explicitly selected PNG or RTF format from exactly one item into the focused field of the exact window in the latest background screenshot. Reads only the selected type for the source payload, with bounded content validation and change-count checks; source contents are never returned. The existing clipboard is saved for restoration, and newer clipboard changes are preserved. Requires background:true and a fresh mac_screenshot or mac_screenshot_markup screenshot_id. The target is never activated. Many apps, including Chrome and Electron apps, ignore Command-V in the background: OUTCOME_UNKNOWN if its readable field stays unchanged. Inspect before another effect.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
@@ -10906,7 +10906,7 @@ private final class MacControlServer: MCPServer {
                       "window": window.title ?? NSNull(), "background": true,
                       "event_posted": true, "delivered": "unknown", "verified": readback == .changed]
                 .merging(ForegroundObservation(before: foregroundBefore, after: foregroundAfter).fields) { $1 }
-                .merging(["message": "Posted Command-V with the selected \(payload.format.rawValue.uppercased()) payload to the exact background window. \(readback == .changed ? "The focused field's text or insertion point changed; inspect it to confirm the content." : "The focused field could not be compared, so receipt is unverified. Native macOS apps usually ignore Command-V while they are in the background.") The clipboard was restored only if its change count stayed unchanged; any newer clipboard content was left untouched. Inspect the target before retrying."]) { $1 }
+                .merging(["message": "Posted Command-V with the selected \(payload.format.rawValue.uppercased()) payload to the exact background window. \(readback == .changed ? "The focused field's text or insertion point changed; inspect it to confirm the content." : "The focused field could not be compared, so receipt is unverified. Many apps, including native macOS, Chrome and Electron apps, ignore Command-V while they are in the background.") The clipboard was restored only if its change count stayed unchanged; any newer clipboard content was left untouched. Inspect the target before retrying."]) { $1 }
         } catch {
             operationFailure = error
         }
@@ -10949,7 +10949,7 @@ private final class MacControlServer: MCPServer {
             throw failure
         }
         if readback == .unchanged {
-            var failure = ToolFailure("Command-V was sent to \(target.localizedName ?? "the app") in the background, but its focused field did not change, so nothing seems to have been pasted. Native macOS apps usually act on Command-V only while they are in front, so repeating this call will not help. Without formatting, use mac_type_text or mac_ax_action set_value. Otherwise ask the user to paste it.", .outcomeUnknown)
+            var failure = ToolFailure("Command-V was sent to \(target.localizedName ?? "the app") in the background, but its focused field did not change, so nothing seems to have been pasted. Many apps, including native macOS, Chrome and Electron apps, act on Command-V only while they are in front, so repeating this call will not help. Without formatting, use mac_type_text or mac_ax_action set_value. Otherwise ask the user to paste it.", .outcomeUnknown)
             failure.details["event_posted"] = true
             failure.details["delivered"] = "unknown"
             failure.details["verified"] = false

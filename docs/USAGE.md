@@ -291,7 +291,7 @@ PNG files are limited to 16 MiB and 16,777,216 decoded pixels; RTF files are lim
 
 The tool saves the current clipboard (up to 40 MB), places only the selected file on it with transient/concealed markers, and posts Command-V to the exact background window. It restores the saved clipboard only when the pasteboard change count is unchanged; newer clipboard contents are left untouched when a change is observed before paste or restoration, and this is reported as `clipboard_change_preserved`. macOS has no atomic clipboard compare-and-swap, so a simultaneous clipboard write in the narrow interval around the system pasteboard write cannot be excluded. The result includes the format and byte count, but not the file path, name, or contents. `event_posted` does not confirm that the app received or handled the paste, and `delivered` is always `unknown`. `verified` is `true` only when the focused field's text or insertion point changed. Inspect the target before retrying an unknown result.
 
-Native macOS apps usually act on Command-V only while they are in front. When the focused field can be read and did not change, the call fails with `OUTCOME_UNKNOWN` and says so; repeating it does not help. This also applies to `mac_paste_clipboard`.
+Many apps, including native macOS, Chrome and Electron apps, act on Command-V only while they are in front. When the focused field can be read and did not change, the call fails with `OUTCOME_UNKNOWN` and says so; repeating it does not help. This also applies to `mac_paste_clipboard`.
 
 ### `mac_paste_clipboard`
 
