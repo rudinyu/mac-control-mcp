@@ -38,7 +38,7 @@
 | CHAT-WECHAT-01 WeChat 搜尋欄 | AX 寫入、讀回、清空成功 | 完整 harness 未跑 | 依案例執行 |
 | CHAT-VIS-01／02 聊天 App 畫面 | 失敗時會停止，不猜測 | 背景截圖回 `ACTION_UNSUPPORTED`；沒有焦點證據 | 重測擷取，或記為受限 |
 | 第 15 項 LINE／WeChat 搜尋配方 | 合成測試完成 | LINE 不限版本；WeChat 仍只接受 4.2.1，與安裝版相符 | 隨 CHAT-LINE-01／WECHAT-01 驗收 |
-| DIALOG-01 開啟／儲存面板 | 分類、選取、確認、接收端組合的合成測試完成 | 真實面板以 AX 直接操作通過；Python Open／Save 流程在 0.128.33 實機通過（Open 為列表檢視，Save 含展開的面板，呼叫由操作者轉送） | 安裝 0.128.34 後實測圖像檢視；測多選與 Python 直接連線 |
+| DIALOG-01 開啟／儲存面板 | 分類、選取、確認、接收端組合的合成測試完成 | 真實面板以 AX 直接操作通過；Python Open／Save 流程在 0.128.33 實機通過（Open 列表檢視、Save 含展開的面板），圖像檢視在 0.128.34 實機通過；呼叫由操作者轉送 | 測多選、圖庫檢視與 Python 直接連線 |
 | DIALOG-02／03 AXSheet／AXDialog | 分類器完成 | 真實 AppKit 視窗未驗收 | 隨 DIALOG-01 執行 |
 | BROWSER-01～03 網站、導覽、下載 | fake API 合約完成 | Chrome／Firefox 端到端未跑 | 用隔離 profile 和本機網站執行 |
 | BROWSER-04 網頁上傳 | 合成流程完成 | 真實瀏覽器與接收端未跑 | 排在 DIALOG-01、BROWSER-01 之後 |
