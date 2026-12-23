@@ -395,8 +395,23 @@ private final class MCPClient {
         }
     }
 
+    private static func isWaitingForApproval(_ response: [String: Any]) -> Bool {
+        guard let result = response["result"] as? [String: Any], result["isError"] as? Bool == true,
+              let content = result["content"] as? [[String: Any]], let text = content.first?["text"] as? String,
+              let body = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+              let error = body["error"] as? [String: Any], let message = error["message"] as? String else { return false }
+        return error["code"] as? String == "PERMISSION_DENIED" && error["delivered"] as? Bool == false
+            && message.contains(" yet. Nothing was read or sent. ")
+    }
+
     func callTool(_ name: String, arguments: [String: Any]) throws -> [String: Any] {
-        let response = try request("tools/call", params: ["name": name, "arguments": arguments])
+        var response = try request("tools/call", params: ["name": name, "arguments": arguments])
+        // Since 0.128.22 the person is asked first. Nothing was sent, so the call is repeated while they can answer.
+        let deadline = ProcessInfo.processInfo.systemUptime + 60
+        while Self.isWaitingForApproval(response), ProcessInfo.processInfo.systemUptime < deadline {
+            Thread.sleep(forTimeInterval: 1)
+            response = try request("tools/call", params: ["name": name, "arguments": arguments])
+        }
         guard let result = response["result"] as? [String: Any], result["isError"] as? Bool != true,
               let content = result["structuredContent"] as? [String: Any] else {
             throw FixtureFailure("The local server returned no successful structured result for \(name).")

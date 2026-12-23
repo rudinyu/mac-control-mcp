@@ -167,6 +167,73 @@ class TestStateServerContractTests(unittest.TestCase):
                 self.assertIn("The user has not approved use of " + asked_about, error["message"])
 
 
+    def answers(self, calls, always=({},), prepare=lambda directory: None):
+        with tempfile.TemporaryDirectory(prefix="mcpa-", dir="/private/tmp") as folder:
+            state = make_test_state(os.path.join(folder, "state"), always=list(always))
+            prepare(os.path.join(state, USER_HANDOFF_STATE_DIRECTORY))
+            lines = "".join(json.dumps({"jsonrpc": "2.0", "id": index, "method": "tools/call",
+                                        "params": {"name": name, "arguments": arguments}}) + "\n"
+                            for index, (name, arguments) in enumerate(calls, 1))
+            ended = subprocess.run([TEST_STATE_SERVER], input=lines, capture_output=True, text=True, timeout=60,
+                                   env={**os.environ, "MACCONTROL_APPROVAL_PROMPTS": "off", TEST_STATE_VARIABLE: state})
+        answers = [json.loads(line)["result"] for line in ended.stdout.splitlines()]
+        self.assertEqual(len(answers), len(calls))
+        return [json.loads(answer["content"][0]["text"]) for answer in answers]
+
+    @unittest.skipUnless(os.environ.get("MAC_CONTROL_TEST_STATE_SERVER") or len(sys.argv) > 2, "no test-state server was given")
+    def test_an_approval_covers_only_its_own_app(self):
+        finder, other, screen = self.answers([
+            ("mac_find", {"app": "Finder", "text": "x"}),
+            ("mac_find", {"app": "Dock", "text": "x"}),
+            ("mac_screenshot", {}),
+        ], always=[{"bundleID": "com.apple.finder"}])
+        # Past the approval, this server is stopped only by its missing macOS permission.
+        self.assertIn("Accessibility permission is missing", finder["error"]["message"])
+        self.assertNotIn("Accessibility permission is missing", other["error"]["message"])
+        self.assertIn("The user has not approved use of the whole screen", screen["error"]["message"])
+
+    @unittest.skipUnless(os.environ.get("MAC_CONTROL_TEST_STATE_SERVER") or len(sys.argv) > 2, "no test-state server was given")
+    def test_a_curtain_fault_stops_input_without_sending_it(self):
+        ended = subprocess.Popen(["/usr/bin/true"])
+        ended.wait()
+
+        def leave_an_active_curtain(directory):
+            # Written by an owner that is gone, whether or not another MacControl.app runs now.
+            path = os.path.join(directory, "status")
+            with open(path, "w") as status:
+                status.write(f"active\n{time.time()}\n{ended.pid}\n{time.time() - 60}\n{str(uuid.uuid4()).upper()}\n")
+            os.chmod(path, 0o600)
+
+        before, *inputs, after = self.answers([
+            ("mac_curtain_status", {}),
+            ("mac_key", {"key": "a"}),
+            ("mac_type_text", {"text": "x", "app": "Finder"}),
+            ("mac_mouse", {"action": "click", "x": 1, "y": 1}),
+            ("mac_ax_action", {"ref": "zzzzzz.1", "action": "press"}),
+            ("mac_curtain_status", {}),
+        ], prepare=leave_an_active_curtain)
+        self.assertEqual((before["state"], after["state"]), ("fault", "fault"))
+        for answer in inputs:
+            self.assertEqual({key: answer["error"][key] for key in ("code", "delivered", "retry")},
+                             {"code": "SETUP_PROBLEM", "delivered": False, "retry": "user"})
+
+    @unittest.skipUnless(os.environ.get("MAC_CONTROL_TEST_STATE_SERVER") or len(sys.argv) > 2, "no test-state server was given")
+    def test_a_person_in_control_stops_input_without_sending_it(self):
+        def pause(directory):
+            path = os.path.join(directory, USER_HANDOFF_STATE_FILE)
+            with open(path, "w") as state:
+                state.write(f"1\npaused\n{str(uuid.uuid4()).upper()}\n")
+            os.chmod(path, 0o600)
+
+        for answer in self.answers([
+            ("mac_key", {"key": "a"}),
+            ("mac_type_text", {"text": "x", "app": "Finder"}),
+            ("mac_mouse", {"action": "click", "x": 1, "y": 1}),
+        ], prepare=pause):
+            self.assertEqual((answer["error"]["code"], answer["error"]["delivered"]), ("SETUP_PROBLEM", False))
+            self.assertIn("paused", answer["error"]["message"].lower())
+
+
 class MCPProtocolTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

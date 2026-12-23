@@ -26,7 +26,7 @@ from select import select
 from uuid import uuid4
 from unittest import mock
 
-from protocol_environment import NO_DESKTOP_SESSION, desktop_session_missing
+from protocol_environment import NO_DESKTOP_SESSION, desktop_session_missing, waits_for_approval
 
 
 RUN_ENV = "MACCONTROL_RUN_DOCK_APP_ITEM_ACCEPTANCE"
@@ -197,6 +197,7 @@ class MCPClient:
         self.process.stdin.write(json.dumps({"jsonrpc": "2.0", "method": method}) + "\n")
         self.process.stdin.flush()
 
+    @waits_for_approval
     def request(self, method: str, params: dict) -> dict:
         request_id = self.next_id
         self.next_id += 1

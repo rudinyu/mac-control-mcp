@@ -46,7 +46,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from protocol_environment import NO_DESKTOP_SESSION, desktop_session_missing
+from protocol_environment import NO_DESKTOP_SESSION, desktop_session_missing, waits_for_approval
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -78,6 +78,7 @@ class MCPStdio:
         assert self.process.stdout is not None
         self.selector.register(self.process.stdout, selectors.EVENT_READ)
 
+    @waits_for_approval
     def request(self, method: str, params: dict[str, Any] | None = None, timeout: float = 40) -> dict[str, Any]:
         self.next_id += 1
         request_id = self.next_id

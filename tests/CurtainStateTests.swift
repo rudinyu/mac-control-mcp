@@ -304,6 +304,29 @@ private enum CurtainStateTests {
         check("a curtain that could not be removed is a fault", failed(.off, off: false, shown: true) == .fault
               && failed(.off, off: true, shown: false) == .fault)
 
+        func step(agent: Bool, paused: Bool = false, changing: Bool = false, held: Bool = false) -> CurtainHandoffPolicy.Step {
+            CurtainHandoffPolicy.step(agentRequest: agent, isPaused: paused, isChanging: changing, holdsInputLock: held)
+        }
+        check("an agent cannot cover a paused Mac", step(agent: true, paused: true, held: true) == .abandon)
+        check("an agent cannot cover a Mac that is being taken over or returned", step(agent: true, changing: true) == .abandon
+              && step(agent: true, changing: true, held: true) == .abandon)
+        check("the person can cover a paused Mac without waiting for this app's own lock",
+              step(agent: false, paused: true, held: true) == .useHeldInputLock)
+        check("the person waits for input while a pause is not confirmed",
+              step(agent: false, paused: true, changing: true) == .takeInputLock)
+        check("with no pause both wait for input", step(agent: true) == .takeInputLock && step(agent: false) == .takeInputLock)
+
+        func accepts(_ phase: CurtainPhase = .off, locked: Bool = false, paused: Bool = false, changing: Bool = false,
+                     after seconds: TimeInterval = 0) -> Bool {
+            CurtainHandoffPolicy.acceptsAgentRequest(phase: phase, sessionLocked: locked, isPaused: paused, isChanging: changing,
+                                                     now: t0.addingTimeInterval(seconds), deadline: t0.addingTimeInterval(5))
+        }
+        check("a fresh request on an uncovered Mac is accepted", accepts() && accepts(after: 4.9))
+        check("a request is refused once it expires", !accepts(after: 5) && !accepts(after: 60))
+        check("a request is refused while the Mac is locked", !accepts(locked: true))
+        check("a request is refused while the person has control", !accepts(paused: true) && !accepts(changing: true))
+        check("a request is refused unless the curtain is off", [CurtainPhase.active, .preparing, .releasing, .fault].allSatisfy { !accepts($0) })
+
         if failures > 0 { exit(1) }
         print("All curtain state tests passed")
     }
