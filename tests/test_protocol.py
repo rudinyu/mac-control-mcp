@@ -2,6 +2,7 @@ import json
 import os
 import plistlib
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,10 @@ SERVER = os.environ.get(
     "MAC_CONTROL_SERVER",
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".build", "mac-control-mcp"),
 )
+# A build of the server with its own state folder and no use of this Mac, which scripts/ci.sh makes. With it the
+# protocol tests need no approval from the person. Without it they use SERVER and the person's own approvals.
+TEST_STATE_SERVER = os.environ.get("MAC_CONTROL_TEST_STATE_SERVER")
+TEST_STATE_VARIABLE = "MACCONTROL_TEST_STATE_DIRECTORY"
 # The version the server reports comes from here when it is built.
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "App", "Info.plist"), "rb") as info:
     APP_VERSION = plistlib.load(info)["CFBundleShortVersionString"]
@@ -50,6 +55,27 @@ def is_verified_legacy_mixture(build, status, curtain):
         and curtain.get("state") == "fault"
         and LEGACY_OWNER_MISMATCH in curtain.get("message", "")
     )
+
+
+def user_state_directory():
+    runtime_directory = subprocess.run(
+        ["/usr/bin/getconf", "DARWIN_USER_DIR"], capture_output=True, text=True, check=True, timeout=5,
+    ).stdout.strip()
+    return os.path.join(runtime_directory, USER_HANDOFF_STATE_DIRECTORY)
+
+
+def make_test_state(state, always):
+    """A state folder for TEST_STATE_SERVER in which the person always allowed these apps; {} is the whole screen."""
+    directory = os.path.join(state, USER_HANDOFF_STATE_DIRECTORY)
+    os.makedirs(directory, mode=0o700)
+    os.chmod(state, 0o700)
+    with open(os.open(os.path.join(directory, "app-approvals.json"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as answers:
+        json.dump({"version": 1, "always": always, "sessions": [], "offersAlways": True}, answers)
+    # A running MacControl.app publishes that its curtain is off, and without that the server reports a fault.
+    published = os.path.join(user_state_directory(), "status")
+    if os.path.isfile(published):
+        shutil.copy(published, os.path.join(directory, "status"))
+    return state
 
 
 def is_user_handoff_paused():
@@ -91,6 +117,56 @@ def is_whole_screen_approved():
         return False
 
 
+class TestStateServerContractTests(unittest.TestCase):
+    """The build that skips the person's approvals must stay a test build that cannot use the Mac."""
+
+    def test_the_real_server_has_no_test_state(self):
+        with open(SERVER, "rb") as program:
+            self.assertNotIn(TEST_STATE_VARIABLE.encode(), program.read())
+
+    @unittest.skipUnless(os.environ.get("MAC_CONTROL_TEST_STATE_SERVER") or len(sys.argv) > 2, "no test-state server was given")
+    def test_the_test_server_needs_its_own_folder_and_has_no_permissions(self):
+        environment = {key: value for key, value in os.environ.items() if key != TEST_STATE_VARIABLE}
+        calls = "".join(json.dumps({"jsonrpc": "2.0", "id": index, "method": "tools/call", "params": call}) + "\n"
+                        for index, call in enumerate([
+                            {"name": "mac_status", "arguments": {}},
+                            {"name": "mac_find", "arguments": {"app": "Finder", "text": "x"}},
+                        ], 1))
+        ended = subprocess.run([TEST_STATE_SERVER], input=calls, capture_output=True, text=True, timeout=30, env=environment)
+        status, find = (json.loads(line)["result"] for line in ended.stdout.splitlines())
+        status = json.loads(status["content"][0]["text"])
+        self.assertFalse(status["accessibility"])
+        self.assertFalse(status["screen_recording"])
+        self.assertTrue(find["isError"])
+
+    @unittest.skipUnless(os.environ.get("MAC_CONTROL_TEST_STATE_SERVER") or len(sys.argv) > 2, "no test-state server was given")
+    def test_nothing_is_used_before_the_person_approves_it(self):
+        calls = [
+            ("mac_find", {"app": "Finder", "text": "x"}, "Finder"),
+            ("mac_ui_tree", {"app": "Finder"}, "Finder"),
+            ("mac_window", {"action": "list", "app": "Finder"}, "Finder"),
+            ("mac_menu_resolve", {"app": "Finder", "path": ["File"]}, "Finder"),
+            # In the foreground this photographs the display, with every app that is on it.
+            ("mac_screenshot", {"app": "Finder"}, "the whole screen"),
+            ("mac_computer_use", {"action": "screenshot", "app": "Finder"}, "Finder"),
+            ("mac_screenshot", {}, "the whole screen"),
+        ]
+        with tempfile.TemporaryDirectory(prefix="mcpa-", dir="/private/tmp") as folder:
+            environment = {**os.environ, "MACCONTROL_APPROVAL_PROMPTS": "off",
+                           TEST_STATE_VARIABLE: make_test_state(os.path.join(folder, "state"), always=[])}
+            lines = "".join(json.dumps({"jsonrpc": "2.0", "id": index, "method": "tools/call",
+                                        "params": {"name": name, "arguments": arguments}}) + "\n"
+                            for index, (name, arguments, _) in enumerate(calls, 1))
+            ended = subprocess.run([TEST_STATE_SERVER], input=lines, capture_output=True, text=True, timeout=30, env=environment)
+        answers = [json.loads(line)["result"] for line in ended.stdout.splitlines()]
+        self.assertEqual(len(answers), len(calls))
+        for (name, arguments, asked_about), answer in zip(calls, answers):
+            with self.subTest(name=name, arguments=arguments):
+                error = json.loads(answer["content"][0]["text"])["error"]
+                self.assertEqual((error["code"], error["delivered"]), ("PERMISSION_DENIED", False))
+                self.assertIn("The user has not approved use of " + asked_about, error["message"])
+
+
 class MCPProtocolTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -101,8 +177,11 @@ class MCPProtocolTests(unittest.TestCase):
         browser_socket_path = os.path.join(cls.browser_socket_directory.name, "bridge.sock")
         environment = os.environ.copy()
         environment["MACCONTROL_BROWSER_BRIDGE_SOCKET_PATH"] = browser_socket_path
+        if TEST_STATE_SERVER:
+            state = make_test_state(os.path.join(cls.browser_socket_directory.name, "state"), always=[{}])
+            environment[TEST_STATE_VARIABLE] = state
         cls.process = subprocess.Popen(
-            [SERVER],
+            [TEST_STATE_SERVER or SERVER],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -112,12 +191,12 @@ class MCPProtocolTests(unittest.TestCase):
         )
         cls.addClassCleanup(cls._close_process)
         cls.next_id = 0
-        if is_user_handoff_paused():
+        if not TEST_STATE_SERVER and is_user_handoff_paused():
             cls._close_process()
             raise unittest.SkipTest(
                 "live MCP protocol tests skipped: user handoff is paused in this macOS user session"
             )
-        if not is_whole_screen_approved():
+        if not TEST_STATE_SERVER and not is_whole_screen_approved():
             cls._close_process()
             raise unittest.SkipTest(
                 "live MCP protocol tests skipped: the whole screen is not always allowed in MacControl.app"
@@ -2427,4 +2506,6 @@ class BackgroundMouseFallbackSourceContractTests(unittest.TestCase):
 if __name__ == "__main__":
     if len(sys.argv) > 1:
         SERVER = sys.argv[1]
+    if len(sys.argv) > 2:
+        TEST_STATE_SERVER = sys.argv[2]
     unittest.main(argv=[sys.argv[0]], verbosity=2)
