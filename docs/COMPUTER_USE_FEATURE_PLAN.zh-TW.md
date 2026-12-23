@@ -2,7 +2,7 @@
 
 首要目標：使用者繼續使用自己的 Mac 時，代理仍能看清另一個 App 的視窗、操作指定欄位，並讀回結果。
 
-**狀態基準：原始碼 0.128.32（build 264），2026-12-23。**第 1～19 項多數已有程式與本機合成測試；主要缺口是實機驗收。本文件只記目標、目前狀態、阻礙和下一步；逐次紀錄在[開發紀錄](COMPUTER_USE_FEATURE_HISTORY.zh-TW.md)，實機步驟與結果在[驗收案例](REAL_DEVICE_ACCEPTANCE_CASES.zh-TW.md)。新的逐次紀錄請加到開發紀錄，不要加回這裡。
+**狀態基準：原始碼 0.128.33（build 265），2026-12-23。**第 1～19 項多數已有程式與本機合成測試；主要缺口是實機驗收。本文件只記目標、目前狀態、阻礙和下一步；逐次紀錄在[開發紀錄](COMPUTER_USE_FEATURE_HISTORY.zh-TW.md)，實機步驟與結果在[驗收案例](REAL_DEVICE_ACCEPTANCE_CASES.zh-TW.md)。新的逐次紀錄請加到開發紀錄，不要加回這裡。
 
 ## 從哪裡開始
 
@@ -38,7 +38,7 @@
 | CHAT-WECHAT-01 WeChat 搜尋欄 | AX 寫入、讀回、清空成功 | 完整 harness 未跑 | 依案例執行 |
 | CHAT-VIS-01／02 聊天 App 畫面 | 失敗時會停止，不猜測 | 背景截圖回 `ACTION_UNSUPPORTED`；沒有焦點證據 | 重測擷取，或記為受限 |
 | 第 15 項 LINE／WeChat 搜尋配方 | 合成測試完成 | LINE 不限版本；WeChat 仍只接受 4.2.1，與安裝版相符 | 隨 CHAT-LINE-01／WECHAT-01 驗收 |
-| DIALOG-01 開啟／儲存面板 | 分類、選取、確認、接收端組合的合成測試完成 | 真實面板以 AX 直接操作通過；Python 流程未在實機完整執行 | 用 Python 流程跑 GUI 案例 |
+| DIALOG-01 開啟／儲存面板 | 分類、選取、確認、接收端組合的合成測試完成 | 真實面板以 AX 直接操作通過；Python 流程在 0.128.32 實機為 Save 部分通過、Open 安全停止，0.128.33 已修正但只有本機測試 | 安裝 0.128.33 後重跑 Python Open／Save 流程 |
 | DIALOG-02／03 AXSheet／AXDialog | 分類器完成 | 真實 AppKit 視窗未驗收 | 隨 DIALOG-01 執行 |
 | BROWSER-01～03 網站、導覽、下載 | fake API 合約完成 | Chrome／Firefox 端到端未跑 | 用隔離 profile 和本機網站執行 |
 | BROWSER-04 網頁上傳 | 合成流程完成 | 真實瀏覽器與接收端未跑 | 排在 DIALOG-01、BROWSER-01 之後 |
@@ -47,7 +47,7 @@
 | TL-02 時間軸檢視器 | 匯入器、檢視器及跨語言匯入測試完成 | 隔離 fixture 啟動失敗，根因未確認 | 用安裝版 App 開啟合成檔案 |
 | TIMELINE-01 畫面遮蔽 | 由呼叫端提供畫面的合約完成 | 真實截圖的座標對應未做 | 後續版本 |
 | GESTURE-01 複合手勢 | 合成 GUI 驗收 PASS | 取消當下的放開時機未測 | 補取消案例 |
-| CLIP-01／02、第 18 項 PNG／RTF 貼上 | payload 與接收端合約完成 | 背景貼上在原生文字欄（RTF）、Chrome 與 Electron（RTF、PNG）無效；Firefox 可貼上 PNG 與純文字，但 RTF 樣式遺失，且欄位須先在前景對焦；結果多半只能回報未驗證；剪貼簿沒有不可分割的比對與貼上，保留為已知限制 | 在專用測試帳戶執行 CLIP-02 runner（通過標準已修正） |
+| CLIP-01／02、第 18 項 PNG／RTF 貼上 | payload 與接收端合約完成 | 背景貼上在原生文字欄（RTF）、Chrome 與 Electron（RTF、PNG）無效；Firefox 可貼上 PNG 與純文字，但 RTF 樣式遺失，且欄位須先在前景對焦；結果多半只能回報未驗證，成功回報已在自行處理 Command-V 的合成小程式確認；剪貼簿沒有不可分割的比對與貼上，保留為已知限制 | 在專用測試帳戶執行 CLIP-02 runner（通過標準已修正） |
 | VIS-01／02 截圖候選與 OCR 選點 | runner 合約完成 | GUI 未跑 | 沙盒外執行 |
 | AX-TEXT-01 文字選取 | UTF-16 合約完成 | 接收端讀回未跑 | 沙盒外執行 |
 | ADAPTER-01 OpenAI／Claude 對應 | 接到 production MCP 的合成測試完成 | GUI 接收端先前在沙盒內停止 | 沙盒外重跑 |

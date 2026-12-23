@@ -1570,8 +1570,7 @@ class NativeOpenPanelConfirmWorkflowTests(unittest.TestCase):
                 {"role": "AXSheet", "ref": "owner01.5", "actions": ["cancel"], "children": []},
             ])),
             ("incomplete tree", open_confirm_tree_reply(complete=False)),
-            ("truncated tree", open_confirm_tree_reply(truncated=True, stopped_by="element_limit")),
-            ("incomplete sheet subtree", open_confirm_tree_reply(sheet_more_children=1)),
+            ("tree that ran out of time", open_confirm_tree_reply(truncated=True, stopped_by="time_limit")),
             ("missing exact button", open_confirm_tree_reply(button_title="Continue")),
             ("ambiguous exact buttons", open_confirm_tree_reply(extra_buttons=[{
                 "role": "AXButton", "description": CONFIRM_BUTTON_LABEL,
@@ -1792,6 +1791,121 @@ def real_save_panel_tree_reply(*, value: str, before_field: list[Mapping[str, An
     return tree_reply(sheets=[{
         "role": "AXSheet", "ref": SHEET_REF, "description": "save", "actions": ["raise"], "children": [split],
     }], owner_ref=OWNER_REF)
+
+
+def shallow_open_panel_reply(**overrides: Any) -> dict[str, Any]:
+    """The window and its direct children only, as mac_ui_tree gives them with max_depth 1."""
+
+    sheet = {"role": "AXSheet", "ref": SHEET_REF, "description": "open", "actions": ["raise"], "more_children": 1,
+             **overrides.pop("sheet", {})}
+    return tree_reply(**{"sheets": [sheet], **overrides})
+
+
+def open_button_find_reply(matches: list[Mapping[str, Any]] | None = None, **overrides: Any) -> dict[str, Any]:
+    button = {"role": "AXButton", "ref": CONFIRM_BUTTON_REF, "title": CONFIRM_BUTTON_LABEL, "actions": ["press"]}
+    return find_reply([button] if matches is None else matches, **{"snapshot": "owner01", **overrides})
+
+
+class RealOpenPanelLayoutTests(unittest.IsolatedAsyncioTestCase):
+    """A real panel's sidebar and file list do not fit in one tree read."""
+
+    ORDER = [DIALOG_INSPECT_TOOL, UI_TREE_TOOL, UI_TREE_TOOL, FIND_TOOL]
+    PARTIAL_TREES = (
+        ("element limit", {"complete": False, "truncated": True, "stopped_by": "element_limit"}),
+        ("depth limit", {"sheet_more_children": 1}),
+    )
+
+    def panel(self, partial: Mapping[str, Any], shallow: Any = None, found: Any = None) -> list[dict[str, Any]]:
+        return [open_panel_selection_reply(), open_confirm_tree_reply(**partial),
+                shallow or shallow_open_panel_reply(), found or open_button_find_reply()]
+
+    async def both(self, responses: list[Any]) -> list[tuple[Any, PanelGenerations]]:
+        sync, asynchronous = FakeTransport(responses), FakeAsyncTransport(responses)
+        return [(run_confirm(sync), sync), (await run_confirm_async(asynchronous), asynchronous)]
+
+    async def test_finds_the_one_button_below_the_sheet_and_presses_it_once(self) -> None:
+        for name, partial in self.PARTIAL_TREES:
+            with self.subTest(name):
+                closed = dialog_reply(status="none", surface_kind="none", panel_kind="none", owner_match=False)
+                for result, transport in await self.both([
+                    *self.panel(partial), *self.panel(partial), action_reply(), closed,
+                ]):
+                    self.assertEqual(result.status, "verified")
+                    self.assertEqual([call[0] for call in transport.calls],
+                                     [*self.ORDER, *self.ORDER, ACTION_TOOL, DIALOG_INSPECT_TOOL])
+                    self.assertEqual(transport.calls[2][1], {"app": APP, "root": OWNER_REF, "max_depth": 1})
+                    self.assertEqual(transport.calls[3][1], {
+                        "app": APP, "role": "AXButton", "text": CONFIRM_BUTTON_LABEL, "exact": True, "root": SHEET_REF,
+                    })
+                    self.assertEqual(transport.calls[8][1],
+                                     {"app": APP, "ref": CONFIRM_BUTTON_REF, "action": "press"})
+
+    async def test_unclear_panel_or_button_is_never_pressed(self) -> None:
+        button = {"role": "AXButton", "ref": CONFIRM_BUTTON_REF, "title": CONFIRM_BUTTON_LABEL, "actions": ["press"]}
+        sheet = {"role": "AXSheet", "ref": SHEET_REF, "actions": []}
+        for name, shallow, found, status in (
+            ("no sheet", shallow_open_panel_reply(sheets=[]), None, "visual_handoff"),
+            ("two sheets", shallow_open_panel_reply(sheets=[sheet, {**sheet, "ref": "owner01.8"}]), None,
+             "visual_handoff"),
+            ("another app's tree", shallow_open_panel_reply(app="OTHER_SYNTHETIC_APP"), None, "needs_review"),
+            ("no button", None, open_button_find_reply([]), "visual_handoff"),
+            ("two buttons", None, open_button_find_reply([button, {**button, "ref": "owner01.8"}]), "visual_handoff"),
+            ("button without press", None, open_button_find_reply([{**button, "actions": []}]), "visual_handoff"),
+            ("button without a ref", None, open_button_find_reply([{**button, "ref": None}]), "visual_handoff"),
+            ("the sheet itself", None, open_button_find_reply([{**button, "ref": SHEET_REF}]), "visual_handoff"),
+            ("partial search", None, open_button_find_reply(complete=False, stopped_by="element_limit"),
+             "visual_handoff"),
+            ("another snapshot", None, open_button_find_reply([], snapshot="fresh01"), "needs_review"),
+            ("failed search", None, tool_error("TIMEOUT"), "visual_handoff"),
+        ):
+            with self.subTest(name):
+                for result, transport in await self.both(self.panel({"sheet_more_children": 1}, shallow, found)):
+                    self.assertEqual(result.status, status)
+                    self.assertFalse(any(call[0] == ACTION_TOOL for call in transport.calls))
+
+    async def test_a_panel_that_changes_between_the_two_reads_is_not_pressed(self) -> None:
+        partial = {"sheet_more_children": 1}
+        moved = {"role": "AXButton", "ref": "owner01.8", "title": CONFIRM_BUTTON_LABEL, "actions": ["press"]}
+        for second in (self.panel(partial, shallow_open_panel_reply(sheet={"description": "changed"})),
+                       self.panel(partial, None, open_button_find_reply([moved]))):
+            for result, transport in await self.both([*self.panel(partial), *second]):
+                self.assertEqual(result.status, "needs_review")
+                self.assertFalse(any(call[0] == ACTION_TOOL for call in transport.calls))
+
+
+class WindowButtonChangeTests(unittest.TestCase):
+    """macOS adds and drops an empty group in the window's zoom button while the panel stays the same."""
+
+    @staticmethod
+    def around(response: Mapping[str, Any], *, group: bool) -> dict[str, Any]:
+        changed = json.loads(json.dumps(response))
+        zoom = {"role": "AXButton", "description": "zoom", **({"children": [{"role": "AXGroup"}]} if group else {})}
+        changed["structuredContent"]["tree"]["children"].append(zoom)
+        refresh_content(changed)
+        return changed
+
+    def pair(self, response: Mapping[str, Any]) -> list[dict[str, Any]]:
+        return [self.around(response, group=False), self.around(response, group=True)]
+
+    def test_only_the_panel_has_to_stay_the_same(self) -> None:
+        closed = dialog_reply(status="none", surface_kind="none", panel_kind="none", owner_match=False)
+        save = dialog_reply(panel_kind="save_panel")
+        old, new = self.pair(real_save_panel_tree_reply(value="old.txt"))
+        written = self.around(real_save_panel_tree_reply(value=EXPECTED_BASENAME), group=False)
+        named = self.pair(real_save_panel_tree_reply(value=EXPECTED_BASENAME))
+        opened = self.pair(open_confirm_tree_reply())
+        cancelled = self.pair(tree_reply())
+        selected = open_panel_selection_reply()
+        for name, workflow, responses in (
+            ("save name", run_save_panel, [save, old, save, new, action_reply(), written]),
+            ("save", run_save_confirm, [save, named[0], save, named[1], action_reply(), closed]),
+            ("open", run_confirm, [selected, opened[0], selected, opened[1], action_reply(), closed]),
+            ("cancel", run_cancel, [dialog_reply(), cancelled[0], dialog_reply(), cancelled[1], action_reply(), closed]),
+        ):
+            with self.subTest(name):
+                transport = FakeTransport(responses)
+                self.assertEqual(workflow(transport).status, "verified")
+                self.assertEqual(sum(call[0] == ACTION_TOOL for call in transport.calls), 1)
 
 
 class RealSavePanelLayoutTests(unittest.TestCase):

@@ -268,6 +268,10 @@ struct AXDialogFilenameReader<Element> {
     let children: (Element) -> AXDialogFilenameRead<[Element]>
     let selectedChildren: (Element) -> AXDialogFilenameRead<[Element]>
     let filename: (Element) -> AXDialogFilenameRead<String>
+    let role: (Element) -> AXDialogFilenameRead<String>
+    let selectedRows: (Element) -> AXDialogFilenameRead<[Element]>
+    // The name a file row shows. Only read from an AXTextField inside a selected element.
+    let displayedName: (Element) -> AXDialogFilenameRead<String>
     // nil means the process could not be checked; false means the element belongs to another process.
     let belongsToSurfaceProcess: (Element) -> Bool?
     let equals: (Element, Element) -> Bool
@@ -287,6 +291,18 @@ enum AXDialogFilenameInspection {
     static let depthLimit = 6
     static let selectedFilenameLimit = 16
     static let basenameUTF8Limit = 255
+    static let selectedElementDepthLimit = 2
+    // These list a selection as rows. A real panel's sidebar and file list alone hold more elements than a
+    // bounded walk may visit, so only their selected rows are read.
+    static let rowListRoles: Set<String> = ["AXOutline", "AXTable"]
+
+    /// macOS draws an app's Open panel in this service, so the panel's contents can belong to it and not the app.
+    static func isPanelServicePath(_ path: String) -> Bool {
+        let service = "com.apple.appkit.xpc.openAndSavePanelService"
+        return path.hasPrefix("/System/Library/Frameworks/AppKit.framework/")
+            && path.hasSuffix("/XPCServices/\(service).xpc/Contents/MacOS/\(service)")
+            && !path.contains("/../")
+    }
 
     private struct NodeEvidence<Element> {
         let element: Element
@@ -355,7 +371,7 @@ enum AXDialogFilenameInspection {
 
         var pending: [(element: Element, depth: Int)] = [(surface, 0)]
         var visited: [Element] = []
-        var selected: [Element] = []
+        var selected: [(element: Element, isRow: Bool)] = []
         var nodeEvidence: [NodeEvidence<Element>] = []
         var hasSelectionEvidence = false
 
@@ -373,6 +389,30 @@ enum AXDialogFilenameInspection {
             visited.append(next.element)
             guard visited.count <= nodeLimit else {
                 return AXDialogFilenameInspectionResult(status: "unknown", filenames: [])
+            }
+
+            guard case let .value(role) = reader.role(next.element) else { return .unavailable }
+            if rowListRoles.contains(role) {
+                let rows: [Element]
+                let rowsRead = reader.selectedRows(next.element)
+                switch rowsRead {
+                case let .value(value): rows = value
+                case .absent: rows = []
+                case .unsupported, .unavailable: return .unavailable
+                case .limitExceeded: return AXDialogFilenameInspectionResult(status: "unknown", filenames: [])
+                }
+                hasSelectionEvidence = true
+                for row in rows {
+                    guard let belongsToSurface = reader.belongsToSurfaceProcess(row) else { return .unavailable }
+                    guard belongsToSurface, selected.count < selectedFilenameLimit,
+                          !selected.contains(where: { reader.equals($0.element, row) }) else {
+                        return AXDialogFilenameInspectionResult(status: "unknown", filenames: [])
+                    }
+                    selected.append((row, true))
+                }
+                nodeEvidence.append(NodeEvidence(element: next.element, children: [], childrenRead: .absent,
+                                                 selectedChildren: rows, selectedChildrenRead: rowsRead))
+                continue
             }
 
             let children: [Element]
@@ -424,10 +464,10 @@ enum AXDialogFilenameInspection {
                 guard belongsToSurface else {
                     return AXDialogFilenameInspectionResult(status: "unknown", filenames: [])
                 }
-                if selected.contains(where: { reader.equals($0, selectedChild) }) {
+                if selected.contains(where: { reader.equals($0.element, selectedChild) }) {
                     return AXDialogFilenameInspectionResult(status: "unknown", filenames: [])
                 }
-                selected.append(selectedChild)
+                selected.append((selectedChild, false))
                 guard selected.count <= selectedFilenameLimit else {
                     return AXDialogFilenameInspectionResult(status: "unknown", filenames: [])
                 }
@@ -462,16 +502,76 @@ enum AXDialogFilenameInspection {
         filenames.reserveCapacity(selected.count)
         var selectedFilenameEvidence: [SelectedFilenameEvidence<Element>] = []
         selectedFilenameEvidence.reserveCapacity(selected.count)
-        for element in selected {
-            guard case let .value(rawFilename) = reader.filename(element),
-                  let basename = validatedBasename(rawFilename) else {
-                return .unavailable
+        for (element, isRow) in selected {
+            switch selectedName(element, reader: reader) {
+            case let .found(rawFilename, basename):
+                filenames.append(basename)
+                selectedFilenameEvidence.append(SelectedFilenameEvidence(element: element, rawFilename: rawFilename))
+            // The sidebar's selected folder is a row with no filename and no name field.
+            case .none where isRow: continue
+            case .none, .unavailable: return .unavailable
+            case .ambiguous: return AXDialogFilenameInspectionResult(status: "unknown", filenames: [])
             }
-            filenames.append(basename)
-            selectedFilenameEvidence.append(SelectedFilenameEvidence(element: element, rawFilename: rawFilename))
         }
         snapshot = PassSnapshot(nodes: nodeEvidence, selectedFilenames: selectedFilenameEvidence)
-        return AXDialogFilenameInspectionResult(status: "found", filenames: filenames)
+        return AXDialogFilenameInspectionResult(status: filenames.isEmpty ? "none" : "found", filenames: filenames)
+    }
+
+    private enum SelectedName {
+        case found(raw: String, basename: String)
+        case none
+        case ambiguous
+        case unavailable
+    }
+
+    /// AXFilename on the selected element, else on one element inside it, else the text of its only name field.
+    private static func selectedName<Element>(_ selected: Element,
+                                              reader: AXDialogFilenameReader<Element>) -> SelectedName {
+        func attribute(_ element: Element) -> SelectedName {
+            switch reader.filename(element) {
+            case let .value(raw): return validatedBasename(raw).map { .found(raw: raw, basename: $0) } ?? .unavailable
+            case .absent, .unsupported: return .none
+            case .unavailable, .limitExceeded: return .unavailable
+            }
+        }
+        let own = attribute(selected)
+        guard case .none = own else { return own }
+
+        var pending: [(element: Element, depth: Int)] = [(selected, 0)]
+        var read = 0
+        var attributes: [SelectedName] = []
+        var nameFields: [Element] = []
+        while !pending.isEmpty {
+            let next = pending.removeFirst()
+            if next.depth > 0 {
+                read += 1
+                guard read <= directChildLimit else { return .ambiguous }
+                guard let belongsToSurface = reader.belongsToSurfaceProcess(next.element) else { return .unavailable }
+                guard belongsToSurface else { return .ambiguous }
+                let name = attribute(next.element)
+                switch name {
+                case .found: attributes.append(name)
+                case .none: break
+                case .ambiguous, .unavailable: return name
+                }
+                guard case let .value(role) = reader.role(next.element) else { return .unavailable }
+                if role == "AXTextField" { nameFields.append(next.element) }
+            }
+            guard next.depth < selectedElementDepthLimit else { continue }
+            switch reader.children(next.element) {
+            case let .value(children): pending += children.map { ($0, next.depth + 1) }
+            case .absent, .unsupported: break
+            case .unavailable: return .unavailable
+            case .limitExceeded: return .ambiguous
+            }
+        }
+        if let name = attributes.first { return attributes.count == 1 ? name : .ambiguous }
+        guard let field = nameFields.first else { return .none }
+        guard nameFields.count == 1 else { return .ambiguous }
+        // Shown text is a name, never a path: a slash in it cannot be told apart from a separator.
+        guard case let .value(shown) = reader.displayedName(field), !shown.contains("/"),
+              let basename = validatedBasename(shown) else { return .unavailable }
+        return .found(raw: shown, basename: basename)
     }
 
     private static func snapshotsMatch<Element>(_ first: PassSnapshot<Element>, _ second: PassSnapshot<Element>,

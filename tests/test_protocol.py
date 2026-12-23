@@ -1485,7 +1485,7 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertEqual(schema["required"], ["app", "owner_window_ref"])
         self.assertEqual(set(schema["properties"]), {"app", "owner_window_ref", "include_filenames"})
         self.assertEqual(schema["properties"]["include_filenames"]["type"], "boolean")
-        self.assertIn("Exact true opts into bounded selected AXFilename basename reads",
+        self.assertIn("Exact true opts into bounded basename reads of the selected files",
                       schema["properties"]["include_filenames"]["description"])
         self.assertFalse(schema["additionalProperties"])
         output = tool["outputSchema"]
@@ -1558,9 +1558,9 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertIn("Exact AXIdentifier open-panel/save-panel values classify", description)
         self.assertIn("Apple does not guarantee them", description)
         self.assertIn("ambiguity=unknown, failed/changed=unavailable", description)
-        self.assertIn("Exact include_filenames:true enables bounded AXSelectedChildren and selected-node AXFilename reads only on one stable open_panel; basenames only", description)
+        self.assertIn("Exact include_filenames:true reads only the selected files of one stable open_panel: AXFilename, else the row name as shown; basenames only", description)
         self.assertIn("Save target unsupported", description)
-        self.assertIn("never read generic AXValue or arbitrary text", description)
+        self.assertIn("no other text is read", description)
         self.assertIn("file operations", description)
         self.assertIn("activation, AX action", description)
         self.assertIn("Accessibility required", description)

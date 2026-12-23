@@ -8,6 +8,9 @@ private struct DialogFilenameEvidenceNode {
     var childrenRead: AXDialogFilenameRead<[Int]>?
     var selectedChildrenRead: AXDialogFilenameRead<[Int]>?
     var filenameRead: AXDialogFilenameRead<String>?
+    var role = "AXGroup"
+    var selectedRowsRead: AXDialogFilenameRead<[Int]> = .unsupported
+    var shown: String?
 }
 
 private final class DialogFilenameEvidenceFixture {
@@ -17,6 +20,7 @@ private final class DialogFilenameEvidenceFixture {
     private(set) var selectedChildrenReads = 0
     private(set) var filenameReads = 0
     private(set) var processChecks = 0
+    private(set) var shownReads: [Int] = []
     let fileOperations = 0
     let actionDispatches = 0
     var afterFirstFilenameRead: (() -> Void)?
@@ -55,6 +59,12 @@ private final class DialogFilenameEvidenceFixture {
                     callback?()
                 }
                 return read
+            },
+            role: { [unowned self] id in nodes[id].map { .value($0.role) } ?? .unavailable },
+            selectedRows: { [unowned self] id in nodes[id]?.selectedRowsRead ?? .unavailable },
+            displayedName: { [unowned self] id in
+                shownReads.append(id)
+                return nodes[id]?.shown.map { .value($0) } ?? .absent
             },
             belongsToSurfaceProcess: { [unowned self] id in
                 processChecks += 1
@@ -660,6 +670,8 @@ struct WindowDiscoveryTests {
                      && wrongProcessFixture.filenameReads == 0,
                      "a selected node outside the verified surface process is rejected before filename reads")
 
+        testRealOpenPanelLayout()
+
         precondition(!AXWindowDiscovery.hasExceededLimit(observedCount: 100, limit: 100), "exactly 100 windows is not truncated")
         precondition(AXWindowDiscovery.hasExceededLimit(observedCount: 101, limit: 100), "a 101st window makes the result truncated")
 
@@ -675,5 +687,84 @@ struct WindowDiscoveryTests {
         }
         precondition(visited == siblings, "direct-child pages must reach siblings past the 200-element tree budget")
         print("Window discovery tests passed")
+    }
+
+    /// The macOS 27.3 list view: a long sidebar outline, and file rows whose name is a text field in the first cell.
+    private static func testRealOpenPanelLayout() {
+        typealias Node = DialogFilenameEvidenceNode
+        func panel(selectedFiles: [Int], sidebarSelection: [Int] = [101]) -> DialogFilenameEvidenceFixture {
+            var nodes: [Int: Node] = [
+                0: Node(children: [1], role: "AXSheet"),
+                1: Node(children: [2, 3], role: "AXSplitGroup"),
+                2: Node(children: [10], role: "AXScrollArea"),
+                3: Node(children: [4], role: "AXSplitGroup"),
+                4: Node(children: [20], role: "AXScrollArea"),
+                10: Node(children: Array(101...180), childrenRead: .limitExceeded, role: "AXOutline",
+                         selectedRowsRead: .value(sidebarSelection)),
+                20: Node(children: [201, 202], childrenRead: .limitExceeded, role: "AXOutline",
+                         selectedRowsRead: .value(selectedFiles)),
+                101: Node(children: [102], role: "AXRow"),
+                102: Node(children: [103], role: "AXCell"),
+                103: Node(role: "AXStaticText", shown: "SIDEBAR_SENTINEL"),
+            ]
+            for row in [201, 202] {
+                nodes[row] = Node(children: [row * 10, row * 10 + 1], role: "AXRow")
+                nodes[row * 10] = Node(children: [row * 100, row * 100 + 1], role: "AXCell")
+                nodes[row * 10 + 1] = Node(children: [row * 100 + 2], role: "AXCell")
+                nodes[row * 100] = Node(role: "AXImage")
+                nodes[row * 100 + 1] = Node(role: "AXTextField", shown: "file-\(row).txt")
+                nodes[row * 100 + 2] = Node(role: "AXStaticText", shown: "SIZE_SENTINEL")
+            }
+            return DialogFilenameEvidenceFixture(nodes: nodes)
+        }
+        func inspect(_ fixture: DialogFilenameEvidenceFixture) -> AXDialogFilenameInspectionResult {
+            AXDialogFilenameInspection.inspectStable(requested: true, ownerVerified: true, surfaceStable: true,
+                                                     panelKind: "open_panel", surface: 0, reader: fixture.reader)
+        }
+
+        let one = panel(selectedFiles: [201])
+        precondition(inspect(one) == AXDialogFilenameInspectionResult(status: "found", filenames: ["file-201.txt"]),
+                     "a selected file row is named by its only text field; the sidebar's selected folder is no file")
+        precondition(one.shownReads == [20101, 20101], "only the selected row's name field may have its text read")
+        precondition(inspect(panel(selectedFiles: [201, 202])).filenames == ["file-201.txt", "file-202.txt"],
+                     "every selected file is reported")
+        precondition(inspect(panel(selectedFiles: [])).status == "none", "a selected folder in the sidebar is not a file")
+
+        let attribute = panel(selectedFiles: [201])
+        attribute.nodes[20101]?.filename = "/private/tmp/PATH_SENTINEL/real.txt"
+        precondition(inspect(attribute).filenames == ["real.txt"] && attribute.shownReads.isEmpty,
+                     "AXFilename inside the row wins over the shown name")
+
+        let changing = panel(selectedFiles: [201])
+        changing.afterFirstFilenameRead = { [unowned changing] in changing.nodes[20]?.selectedRowsRead = .value([202]) }
+        precondition(inspect(changing).status == "unknown", "a row selection that changes between passes is unknown")
+
+        let twoFields = panel(selectedFiles: [201])
+        twoFields.nodes[20102]?.role = "AXTextField"
+        precondition(inspect(twoFields).status == "unknown", "two name fields in one row are ambiguous")
+
+        let slash = panel(selectedFiles: [201])
+        slash.nodes[20101]?.shown = "a/b.txt"
+        precondition(inspect(slash).status == "unavailable", "a shown name with a slash must not be cut to its last part")
+
+        let foreign = panel(selectedFiles: [201])
+        foreign.nodes[20101]?.processID = 43
+        precondition(inspect(foreign).status == "unknown" && foreign.shownReads.isEmpty,
+                     "text of another process is never read")
+
+        for (read, status) in [(AXDialogFilenameRead<[Int]>.unsupported, "unavailable"), (.unavailable, "unavailable"),
+                               (.limitExceeded, "unknown")] {
+            let failed = panel(selectedFiles: [])
+            failed.nodes[20]?.selectedRowsRead = read
+            precondition(inspect(failed).status == status, "a row list without a readable selection fails closed")
+        }
+
+        let service = "/System/Library/Frameworks/AppKit.framework/Versions/C/XPCServices/"
+            + "com.apple.appkit.xpc.openAndSavePanelService.xpc/Contents/MacOS/com.apple.appkit.xpc.openAndSavePanelService"
+        precondition(AXDialogFilenameInspection.isPanelServicePath(service))
+        for path in ["/private/tmp" + service, service + "2", service.replacingOccurrences(of: "openAndSave", with: "font"),
+                     "/System/Library/Frameworks/AppKit.framework/../../../.." + service] {
+            precondition(!AXDialogFilenameInspection.isPanelServicePath(path), "only the system's own panel service is accepted")
+        }
     }
 }

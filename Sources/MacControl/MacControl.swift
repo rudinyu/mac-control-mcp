@@ -1472,13 +1472,13 @@ private final class MacControlServer: MCPServer {
             ],
             [
                 "name": "mac_dialog_inspect",
-                "description": "Read a window's direct AXChildren. Reports one same-process AXWindow/AXDialog or owner-bound AXSheet; cross-process sheets require AXParent CFEqual to the exact owner and stable process-start identity. Exact AXIdentifier open-panel/save-panel values classify, but Apple does not guarantee them. Rechecks owner, child list, role/subrole, identifier and identity; ambiguity=unknown, failed/changed=unavailable. Exact include_filenames:true enables bounded AXSelectedChildren and selected-node AXFilename reads only on one stable open_panel; basenames only. Save target unsupported without a stable public ID; never read generic AXValue or arbitrary text. No raw paths/IDs, panel contents, file operations, activation, AX action or reused refs/screenshots. Read-only; Accessibility required.",
+                "description": "Read a window's direct AXChildren. Reports one same-process AXWindow/AXDialog or owner-bound AXSheet; cross-process sheets require AXParent CFEqual to the exact owner and stable process-start identity. Exact AXIdentifier open-panel/save-panel values classify, but Apple does not guarantee them. Rechecks owner, child list, role/subrole, identifier and identity; ambiguity=unknown, failed/changed=unavailable. Exact include_filenames:true reads only the selected files of one stable open_panel: AXFilename, else the row name as shown; basenames only. Save target unsupported without a stable public ID; no other text is read. No raw paths/IDs, panel contents, file operations, activation, AX action or reused refs/screenshots. Read-only; Accessibility required.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
                         "app": appProperty("Required. Must be the running app that owns owner_window_ref; the app is not activated."),
                         "owner_window_ref": ["type": "string", "description": "Required current AXWindow ref from mac_window list or mac_ui_tree for this exact app."],
-                        "include_filenames": ["type": "boolean", "description": "Exact true opts into bounded selected AXFilename basename reads on a stable open panel; omitted or false reads no filenames. Save target text remains unsupported unless a stable public identifier exists."]
+                        "include_filenames": ["type": "boolean", "description": "Exact true opts into bounded basename reads of the selected files on a stable open panel, as the panel shows them if it has no AXFilename; omitted or false reads no filenames. Save target text remains unsupported unless a stable public identifier exists."]
                     ],
                     "required": ["app", "owner_window_ref"],
                     "additionalProperties": false
@@ -1494,7 +1494,7 @@ private final class MacControlServer: MCPServer {
                     "guidance": ["type": "string", "enum": [AXDialogInspectSummary.visualFallbackGuidance],
                                  "description": "Fixed background screenshot-bound handoff; present only for a found owner-bound sheet or same-process dialog. Contains no panel content, path, or ref."],
                     "selected_filenames_status": ["type": "string", "enum": ["not_requested", "found", "none", "unknown", "unavailable", "not_applicable"],
-                                                  "description": "Status of bounded AXSelectedChildren plus selected-node AXFilename inspection. Found values are basenames from a stable open panel; not_requested means the opt-in was omitted or false."],
+                                                  "description": "Status of the bounded selected-file inspection. Found values are basenames from a stable open panel; not_requested means the opt-in was omitted or false."],
                     "selected_filenames": ["type": "array", "maxItems": AXDialogFilenameInspection.selectedFilenameLimit,
                                            "items": ["type": "string", "maxLength": AXDialogFilenameInspection.basenameUTF8Limit]],
                     "save_target_filename_status": ["type": "string", "enum": ["not_requested", "unsupported", "unavailable", "not_applicable"],
@@ -14128,12 +14128,13 @@ private final class MacControlServer: MCPServer {
         return .value(values)
     }
 
-    private func dialogInspectFilename(_ element: AXUIElement, deadline: Date) -> AXDialogFilenameRead<String> {
+    private func dialogInspectText(_ element: AXUIElement, attribute: String,
+                                   deadline: Date) -> AXDialogFilenameRead<String> {
         let remaining = deadline.timeIntervalSinceNow
         guard remaining > 0 else { return .unavailable }
         AXUIElementSetMessagingTimeout(element, Float(min(0.25, remaining)))
         var rawFilename: CFTypeRef?
-        let error = AXUIElementCopyAttributeValue(element, kAXFilenameAttribute as CFString, &rawFilename)
+        let error = AXUIElementCopyAttributeValue(element, attribute as CFString, &rawFilename)
         guard deadline.timeIntervalSinceNow > 0 else { return .unavailable }
         switch error {
         case .success:
@@ -14159,7 +14160,18 @@ private final class MacControlServer: MCPServer {
                                               limit: AXDialogFilenameInspection.selectedFilenameLimit,
                                               deadline: deadline)
             },
-            filename: { [self] element in dialogInspectFilename(element, deadline: deadline) },
+            filename: { [self] element in
+                dialogInspectText(element, attribute: kAXFilenameAttribute, deadline: deadline)
+            },
+            role: { [self] element in dialogInspectText(element, attribute: kAXRoleAttribute, deadline: deadline) },
+            selectedRows: { [self] element in
+                dialogInspectFilenameElements(element, attribute: kAXSelectedRowsAttribute as CFString,
+                                              limit: AXDialogFilenameInspection.selectedFilenameLimit,
+                                              deadline: deadline)
+            },
+            displayedName: { [self] element in
+                dialogInspectText(element, attribute: kAXValueAttribute, deadline: deadline)
+            },
             belongsToSurfaceProcess: { element in
                 let remaining = deadline.timeIntervalSinceNow
                 guard remaining > 0 else { return nil }
@@ -14168,7 +14180,10 @@ private final class MacControlServer: MCPServer {
                 guard AXUIElementGetPid(element, &pid) == .success, deadline.timeIntervalSinceNow > 0 else {
                     return nil
                 }
-                return pid == expectedPID
+                if pid == expectedPID { return true }
+                var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+                guard proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { return nil }
+                return AXDialogFilenameInspection.isPanelServicePath(String(cString: path))
             },
             equals: { CFEqual($0, $1) }
         )
