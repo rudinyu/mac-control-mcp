@@ -559,4 +559,4 @@
 
 **0.128.30 實機檢查（2026-12-23，macOS 27.3，合成 App，單一連線）PARTIAL：**背景中鍵點擊收到 button 2 按下與放開，PASS。真實儲存面板以 AX 改檔名並按 Save、真實開啟面板以 AX 按 Open，收到的檔名都正確，PASS；開啟面板的選取檔名回報 `unknown`。`mac_paste_file`／`mac_paste_clipboard`（RTF）的 Command-V 有送達，但背景的原生文字欄不處理，FAIL；剪貼簿都正確還原。Python 儲存流程認不出真實面板的檔名欄位，FAIL。PNG 貼上、瀏覽器類 App 的背景貼上、Python 開啟／儲存流程的完整實機執行 NOT RUN。
 
-**0.128.31（build 263，2026-12-23）背景貼上與儲存面板：**背景貼上後會比對焦點欄位的文字與游標；讀得到且沒有變化時回報 `OUTCOME_UNKNOWN`，並說明原生 App 通常只在前景處理 Command-V。這是如實回報，不是讓背景貼上生效。Python 儲存流程也接受緊鄰在無標籤欄位前、內容完全相同的文字作為欄位標籤。皆為本機測試，實機驗收 NOT RUN。
+**0.128.31（build 263，2026-12-23）背景貼上與儲存面板：**背景貼上後會比對焦點欄位的文字與游標；讀得到且沒有變化時回報 `OUTCOME_UNKNOWN`，並說明原生 App 通常只在前景處理 Command-V。這是如實回報，不是讓背景貼上生效。Python 儲存流程也接受緊鄰在無標籤欄位前、內容完全相同的文字作為欄位標籤。安裝後實測（合成 App，原生文字欄，RTF）：`mac_paste_file` 與 `mac_paste_clipboard` 都回報 `OUTCOME_UNKNOWN`，剪貼簿還原，PASS。貼上成功的回報與 Python 儲存流程的實機執行 NOT RUN。
