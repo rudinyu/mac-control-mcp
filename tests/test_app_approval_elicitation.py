@@ -165,6 +165,29 @@ class ApprovalElicitationTests(unittest.TestCase):
         self.assertIn("input is paused", error["message"])
         self.assertEqual(self.client.questions, [])
 
+    def test_an_outdated_ref_is_not_reported_as_a_missing_permission(self):
+        # No app has these refs, so the calls reach nothing.
+        calls = (
+            ("mac_ax_action", {"ref": "zzzzzz.1", "action": "press"}),
+            ("mac_ui_tree", {"root": "zzzzzz.1"}),
+            ("mac_find", {"root": "zzzzzz.1", "role": "AXButton"}),
+            ("mac_wait", {"root": "zzzzzz.1", "text": WAIT["text"], "timeout_seconds": 0.5}),
+            ("mac_window", {"action": "restore", "window": "zzzzzz.1"}),
+        )
+        for name, arguments in calls:
+            with self.subTest(name):
+                reply = self.client.call("tools/call", {"name": name, "arguments": arguments}, {"action": "cancel"})
+                error = json.loads(reply["result"]["content"][0]["text"])["error"]
+                if "input is paused" in error["message"]:
+                    self.skipTest("agent input is paused, which refuses the call first")
+                self.assertEqual((error["delivered"], error["retry"]), (False, "refresh"))
+                # After a pause, an action needs a fresh look first, which is said before the ref is checked.
+                if name in ("mac_ax_action", "mac_window") and error["code"] == "STALE_SCREENSHOT":
+                    continue
+                self.assertEqual(error["code"], "STALE_REF")
+                self.assertIn("Unknown or expired ref zzzzzz.1", error["message"])
+        self.assertEqual(self.client.questions, [])
+
     def test_a_script_cannot_return_control(self):
         def call(name):
             reply = self.client.call("tools/call", {"name": name, "arguments": {}},
