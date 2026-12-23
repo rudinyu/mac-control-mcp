@@ -304,7 +304,7 @@ PNG 限制為 16 MiB、解碼後最多 16,777,216 像素；RTF 限制為 4 MiB�
 
 工具會保存目前剪貼簿（最多 40 MB），將選取檔案放上剪貼簿並加上暫存／隱藏標記，再對精確的背景視窗送出 Command-V。只有剪貼簿變更計數仍相同時才會還原已保存內容；觀察到較新的剪貼簿內容時，較新的剪貼簿內容會保留，並以 `clipboard_change_preserved` 回報。macOS 沒有原子化的剪貼簿 compare-and-swap，因此無法完全排除系統剪貼簿寫入附近同時發生的剪貼簿變更。結果只回傳格式和位元組數，不回傳路徑、檔名或內容。`event_posted` 不代表 App 已收到或處理貼上，`delivered` 一律為 `unknown`。只有焦點欄位的文字或游標位置確實改變時，`verified` 才是 `true`。結果不明時，先檢查目標再重試。
 
-原生 macOS App 通常只有在前景時才會處理 Command-V。若焦點欄位讀得到且沒有變化，呼叫會以 `OUTCOME_UNKNOWN` 失敗並說明原因；重複呼叫沒有幫助。`mac_paste_clipboard` 也一樣。
+許多 App（包括原生 macOS App、Chrome 和 Electron App）只有在前景時才會處理 Command-V。若焦點欄位讀得到且沒有變化，呼叫會以 `OUTCOME_UNKNOWN` 失敗並說明原因；重複呼叫沒有幫助。`mac_paste_clipboard` 也一樣。
 
 ### `mac_paste_clipboard`
 

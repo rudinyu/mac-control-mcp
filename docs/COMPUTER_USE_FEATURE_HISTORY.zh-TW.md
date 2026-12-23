@@ -564,3 +564,5 @@
 **CLIP-02 GUI runner 通過標準（2026-12-23；只改測試，版本不變）：**合成 receiver 從不插入內容，runner 改為只接受 `OUTCOME_UNKNOWN`、`verified=false` 的如實回報；工具回報成功為 FAIL，receiver 收到零次或一次 Command-V 都可接受。舊標準要求工具成功且 receiver 收到一次貼上，另外把回傳的 App 名稱當成 bundle ID 比對，都與實際行為不符。離線 contracts 11 項 PASS；修正後 live run NOT RUN。
 
 **瀏覽器類 App 背景貼上實測（2026-12-23，0.128.31／build 263，合成網頁，獨立副本）PARTIAL：**Firefox 162 在欄位先於前景對焦後，可在背景貼上 PNG 與 RTF 的純文字，RTF 樣式遺失。Chrome 159 與 Electron 43 的 RTF、PNG 都 FAIL：網頁收得到一般字母鍵，收不到 Command-V。沒有誤報成功，但 Firefox 貼上成功也只回報 `verified=false`。前景 Command-V 對照與 `verified=true` 回報 NOT RUN。細節見驗收案例 CLIP-01。
+
+**0.128.32（build 264，2026-12-23）背景貼上說明：**兩個貼上工具的描述、未驗證訊息與 `OUTCOME_UNKNOWN` 訊息，改為說明許多 App（包括原生 macOS、Chrome 和 Electron App）在背景會忽略 Command-V。只改文字，貼上行為不變。
