@@ -584,3 +584,5 @@
 **多選實機通過（2026-12-23，0.128.34／build 266）：**前景 Command-點擊選取兩個檔案後，兩個檔名都正確讀出；Python Open 流程回報 `needs_review`，沒有按 Open。
 
 **檔案面板檢視補測（2026-12-23，0.128.34／build 266）：**macOS 27.3 的 Open panel 沒有圖庫檢視，該項改為不適用。Python Open 流程在直欄檢視回報 `visual_handoff`，沒有按 Open。只剩 Python 直接連線未測。
+
+**0.128.35／build 267：修正選單項目無法按下與過大的權限詢問（2026-12-23）：**實機測試 MENU-02 時，`mac_menu_resolve` 的 `press_target` 一律回 `PERMISSION_DENIED`。詢問模式下，按下前的複查以 `ref` 尋找目標，但此工具只有 `app`。現在改用與入口相同的方式確認 App，仍比對 PID、啟動時間、bundle ID、前景與授權。另外，App 結束後使用它的舊 ref 或截圖 ID，會詢問「整個螢幕」的權限；現在程序已結束就不詢問，由工具回報過期。兩項各加一個檢查原始碼的測試；修正尚未實機重測。同日以 0.128.34 實機通過 OBS-01 主要路徑、OBS-02、VIS-01／02、REGION-01／02、MENU-01、DOCK-01、DIALOG-02／03 與 AX-TEXT-01，未涵蓋部分見驗收案例。
