@@ -123,6 +123,7 @@
 
 ### OBS-01：AX tree 與視窗像素配對／解配
 
+- **部分實機結果（2026-12-23，已安裝的 0.128.34／build 266，macOS 27.3，合成小程式）：影像與 AX 配對 PASS。**兩個視窗各自回報 `paired`，視窗 ID 相符；移動視窗後以新位置重新配對；小程式重啟後，舊程序的 AX ref 沒有送出動作，但 0.128.34 誤把它變成「整個螢幕」的詢問，0.128.35 已改為回報參照過期（尚未以新版重測）；前景未變。擷取途中的程序替換與位置競態沒有在實機測試。由對話直接呼叫工具，未使用案例的 runner。
 - **狀態：PARTIAL LOCALLY；完整 live pairing/unpairing acceptance 仍 BLOCKED。本次 live GUI 結果：SAFE SKIP（2026-12-18）。**純 Swift `ComputerUseObservationTests.swift` 與 `ComputerUseObservationAcceptanceTests.swift` 驗證合成 process-start/window/frame mismatch、AX timeout 與 thumbnail-only fallback；新增的 production read-and-compare seam 測試會在 AX read callback 內注入身分變動，涵蓋穩定配對、初始 mismatch 仍執行 read 且優先，以及讀取後 process-start/window/frame mismatch 時 fail closed。這只驗證合成 callback 競態合約，不代表真實 macOS AX read 或 OS 時序已驗證。一般 `.regular` AppKit fixture 的 live runner 為 [`tests/test_computer_use_observation_integration.py`](../tests/test_computer_use_observation_integration.py)，fixture 為 [`tests/ComputerUseObservationFixture.swift`](../tests/ComputerUseObservationFixture.swift)。
 - **環境與前置條件：**ACC-PRE-01 通過；專用 MCP server 已在 `$PWD/.build/mac-control-mcp`；使用者確認桌面閒置。Runner 要求 `MACCONTROL_RUN_OBSERVATION_GUI=1` 和 `MACCONTROL_OBSERVATION_USER_IDLE=1`，並先透過同一 server 只讀檢查解鎖、Screen Curtain、Screen Recording、Accessibility、display 與前景身分；preflight 不通過時不建置或啟動 fixture。每次建立唯一 bundle ID 與 `.build` 下的私有暫存目錄；fixture child 會再次驗證 opt-in 環境變數和 root sentinel，並依目前螢幕可見範圍排放兩個視窗，空間不足時安全 skip。預設 CI 只執行 gate self-test 與 default-skip 檢查，不建置或啟動 GUI。
 - **操作步驟：**明確確認桌面閒置後執行：
@@ -144,6 +145,7 @@
 
 ### OBS-02：動作結果未知後只觀察，不重送輸入
 
+- **實機結果（2026-12-23，已安裝的 0.128.34／build 266，macOS 27.3，合成小程式）：PASS。**背景點擊、3 個字元與 Enter 在接收端各恰好一次；Enter 回覆 `OUTCOME_UNKNOWN`，之後只截圖，3 秒後讀到 `DELIVERED`，Enter 次數仍為 1，前景與游標未變。由對話直接呼叫工具，未使用案例的 runner。
 - **狀態：runner 與離線前置條件分類已完成；live GUI acceptance 受環境阻擋。**入口：[`tests/test_delayed_enter_observation.py`](../tests/test_delayed_enter_observation.py)。
 - **環境與前置條件：**ACC-PRE-01 通過；登入中的同一桌面已解鎖、Screen Curtain 關閉，該 server 的 Screen Recording 與 Accessibility 已授權；`$PWD/.build/mac-control-mcp` 是新建 server。桌面保持閒置，測試會建置並啟動唯一 UUID 的本機合成 AppKit fixture。權限缺失、server 看不到登入桌面或 Launch Services 找不到 fixture 時只記 `SKIP`。
 - **操作步驟：**執行以下 opt-in live case：
@@ -312,6 +314,7 @@
 
 ### VIS-01：標記截圖、人工選點與一次性 token
 
+- **實機結果（2026-12-23，已安裝的 0.128.34／build 266，macOS 27.3，合成小程式）：PASS（未測拖曳穿過徽章）。**五個候選的編號、徽章與文字範圍對應正確；點徽章在送出前被拒絕，且同一張截圖隨即失效；重用舊截圖被拒絕，接收端次數不變。由對話直接呼叫工具，未使用案例的 runner。
 - **狀態：synthetic receiver runner 與 metadata contract 完成；GUI acceptance NOT RUN。**入口：[`tests/test_visual_candidate_gui.py`](../tests/test_visual_candidate_gui.py)。執行需明確聲明閒置桌面：`MACCONTROL_RUN_VISUAL_CANDIDATE_GUI=1 MACCONTROL_VISUAL_CANDIDATE_USER_IDLE=1 MAC_CONTROL_SERVER="$PWD/.build/mac-control-mcp" python3 -B tests/test_visual_candidate_gui.py`。預設 local CI 不啟動 GUI。
 - **環境與前置條件：**使用背景 AppKit fixture 的唯一色塊／button，取得完整新背景截圖；不在 LINE／WeChat 做此案。
 - **操作步驟：**runner 用 `mac_screenshot_markup` 設定 `include_ocr_candidates:true` 和 `number_ocr_candidates:true` 取得含本機 OCR candidate 徽章的完整標記圖，核對同一 `screenshot_id` 下唯一的 `CLICK TARGET` candidate、index、OCR bounds 和 `marker_bounds`。嘗試在徽章像素 click 並拖曳穿過徽章，確認都在 dispatch 前拒絕且 receiver 計數不變；再只用同一張 image 的 OCR bounds 中心與 screenshot ID 點選合成目標，取新圖並核對 receiver marker。最後重用舊 screenshot ID，確認拒絕且不增加計數。局部放大與人工選點仍可在後續 GUI acceptance 補驗。
@@ -321,6 +324,7 @@
 
 ### VIS-02：以 OCR 候選索引執行背景單擊
 
+- **實機結果（2026-12-23，已安裝的 0.128.34／build 266，macOS 27.3，合成小程式）：PASS（未測全部負向參數）。**只傳 `ocr_candidate_index` 的 `method=mouse` 點擊恰好送達一次，標籤變為 `CLICK RECEIVED`；重新截圖後以 `method=auto` 再點一次，實際走滑鼠路徑，也恰好一次；前景與游標未變。由對話直接呼叫工具，未使用案例的 runner。
 - **狀態：synthetic receiver runner 與 route contract 完成；GUI acceptance NOT RUN。**入口：[`tests/test_visual_candidate_gui.py`](../tests/test_visual_candidate_gui.py)，與 VIS-01 共用明確 opt-in 命令：`MACCONTROL_RUN_VISUAL_CANDIDATE_GUI=1 MACCONTROL_VISUAL_CANDIDATE_USER_IDLE=1 MAC_CONTROL_SERVER="$PWD/.build/mac-control-mcp" python3 -B tests/test_visual_candidate_gui.py`。預設 local CI 不啟動 GUI。
 - **環境與前置條件：**使用專案的背景 AppKit fixture，其可點擊合成目標內含 `CLICK TARGET` 與狀態文字；接收端只記錄 click 次數和固定 marker，不記文字或座標。解鎖桌面，確認 Accessibility、Screen Recording 及必要 event-post 權限已由操作者預先授予；測試不修改權限，也不使用 LINE／WeChat 或真實對話。
 - **操作步驟：**先確認另一個已知 App 在前景，以 `background:true` 呼叫 `mac_screenshot_markup`，設定 `include_ocr_candidates:true`、`number_ocr_candidates:true` 和 `ocr:true`。核對畫面徽章與候選 index，選定落在合成目標原始 OCR bounds 中心的候選。runner 先用一張新截圖和 `method=mouse` 只傳 `ocr_candidate_index`、不傳 x/y，確認 receiver 收到一次 click；目標標籤隨後由 `CLICK TARGET` 變為 `CLICK RECEIVED`。runner 必須再取一張新截圖並從新候選中重新解析 `CLICK RECEIVED`，以 `method=auto` 點擊一次並記錄實際 AXPress／滑鼠路由。另以已被替換的舊 screenshot ID 呼叫一次，確認在事件派送前拒絕、receiver 計數不變。未編號索引、0／小數／布林索引、座標欄位衝突、非 click action、`background:false`、`sky_click` 和可合成的受保護中心點由離線 resolver／schema contracts 覆蓋；production GUI 的完整負向案例仍待最後驗收。
@@ -330,6 +334,7 @@
 
 ### REGION-01：合成區域文字／像素差異與有界等待
 
+- **實機結果（2026-12-23，已安裝的 0.128.34／build 266，macOS 27.3，合成小程式）：PASS。**動畫持續時不回報穩定，3 秒後出現 `READY TEXT` 才成功；動畫不停時在 2 秒期限回 `TIMEOUT`，沒有發出新截圖 ID；區域外的動畫不影響結果。由對話直接呼叫工具，未使用案例的 runner。
 - **狀態：BLOCKED（GUI fixture 曾在進入 wait 前因遮擋／尺寸無法證明而安全 SKIP）；本次結果：SAFE SKIP（2026-12-18；MCP 子程序無法確認桌面解鎖）。**入口：[`tests/test_region_wait_gui.py`](../tests/test_region_wait_gui.py)。
 - **環境與前置條件：**解鎖、閒置桌面及已授權的同登入 session server；合成 RegionWait fixture 完全位於指定 anchor window 之下且 WindowServer 能確認 z-order。
 - **操作步驟：**依 runner 說明設定 `MACCONTROL_RUN_REGION_WAIT_GUI=1`、`MACCONTROL_REGION_WAIT_USER_IDLE=1` 和 `MAC_CONTROL_SERVER`。執行固定動畫停止、延遲出現測試文字與 timeout 情境；只觀察，不送鍵鼠事件。
@@ -340,6 +345,7 @@
 
 ### REGION-02：`wait_region` 分離變更區域清單
 
+- **實機結果（2026-12-23，已安裝的 0.128.34／build 266，macOS 27.3，合成小程式）：PASS。**恰好回報兩個區域，順序由上到下；像素數 1066＋1662＝2728，與總數相符，聯集範圍一致，`regions_truncated=false`。由對話直接呼叫工具，未使用案例的 runner。
 - **狀態：READY FOR FUTURE OPT-IN；本次結果：NOT RUN（本次未開啟 GUI）。**入口：[`tests/test_region_wait_gui.py`](../tests/test_region_wait_gui.py) 的 opt-in acceptance。此項延伸 REGION-01，不代表該案例的其他驗收已通過。
 - **環境與前置條件：**解鎖且有人看顧的閒置桌面、已具備權限的同登入 session server，以及可完整遮在當前 anchor 視窗下的合成 RegionWait fixture。桌面、前景 PID、游標、anchor／fixture 幾何與 z-order 都必須由既有 preflight 證明；不可為測試移動使用者視窗、變更權限或開啟權限提示。
 - **操作步驟：**使用 REGION-01 所列的三個 opt-in 環境旗標及本機 `.build/mac-control-mcp`。runner 對 fixture 的 patch-free `regions-baseline` 狀態取一張截圖，再以該新 ID 只呼叫一次 `wait_region`，設定 `include_pixel_diff: true`、`require_change: true` 與 `TARGET_REGION`；fixture 透過私有控制檔延遲切換為兩個分離色塊，同時持續繪製 ROI 外動畫。只讀取觀察結果，不送鍵盤、滑鼠或 HID 輸入。
@@ -361,6 +367,7 @@
 
 ### AX-TEXT-01：合成文字編輯器精確選取範圍／游標位置
 
+- **實機結果（2026-12-23，已安裝的 0.128.34／build 266，macOS 27.3，合成小程式）：PASS（組合字未測）。**含 emoji 的文字中，第二個「目標句」選取為 UTF-16 (16, 3)，游標放在其前方為 (16, 0)，與接收端一致；沒有前後文時因重複而拒絕。原本含組合字的欄位因操作端只能送出單一字元形式，精確比對後拒絕，沒有改變選取。由對話直接呼叫工具，未使用案例的 runner。
 - **狀態：NOT RUN（live receiver acceptance 尚未執行）。**runner 有 guarded exact-path fallback：只有 `mac_launch_app` 明確回 `APP_NOT_FOUND` 且 `delivered:false`，並確認桌面、前景、游標與唯一 UUID fixture path 均未變時，才用 `/usr/bin/open -g -n` 啟動一次。使用 fallback 時不代表 `mac_launch_app` cold launch／reuse 已驗收。入口：[`tests/test_ax_text_selection_gui.py`](../tests/test_ax_text_selection_gui.py)。
 - **環境與前置條件：**閒置、解鎖桌面；已授權 Accessibility；server 與 fixture 必須處於同一登入 session；合成編輯器含兩處相同短句、繁中、組合字與 emoji；焦點由 fixture 自行設定並確認。
 - **操作步驟：**依檔頭 opt-in flags 執行 `MACCONTROL_RUN_AX_TEXT_SELECTION_GUI=1 MACCONTROL_AX_TEXT_SELECTION_USER_IDLE=1 MAC_CONTROL_SERVER="$PWD/.build/mac-control-mcp" python3 -B tests/test_ax_text_selection_gui.py`。僅操作合成欄位，選取第二個完全相同的目標範圍，再把游標放在指定 UTF-16 邊界。
@@ -371,6 +378,7 @@
 
 ### MENU-01：唯讀 `File → Export` 完整 menu path
 
+- **實機結果（2026-12-23，已安裝的 0.128.34／build 266，macOS 27.3，合成小程式）：PASS。**背景讀取 `File → Export` 與 `File → More → Recent` 都得到唯一完整路徑，沒有送出 AXPress，前景未變。先前讀不到閉合選單是舊 fixture 的問題。由對話直接呼叫工具，未使用案例的 runner。
 - **狀態：direct-AX fixture 執行完成，但未證明 positive menu path；production MCP／mutation acceptance 仍是 fixture known issue。**`.regular` 背景 fixture 可讀到 `AXMenuBar`，但閉合 `File` 子選單不在 AX tree，production resolver 依設計 fail closed；`mac_menu_resolve` MCP assertion 因此前置條件不足而安全 skipped。明確 opt-in 的 mutation fixture 未能確認成為前景，在任何 menu AXPress 前中止。production AX/MCP acceptance：NOT RUN。入口：[`tests/test_menu_path_ax_integration.py`](../tests/test_menu_path_ax_integration.py)、[`tests/MenuPathAXIntegration.swift`](../tests/MenuPathAXIntegration.swift)。
 - **2026-12-21 opt-in 一般 `.regular` fixture 重試：**fresh MacControl `mac_status` 前後均回報桌面解鎖、Curtain off、display／Accessibility／Screen Recording 可用，iTerm2 維持前景。使用既有 repo build outputs `.build/menu-path-ax-integration` 與 sibling `.build/mac-control-mcp`，沒有覆寫 build artifacts；執行 `MACCONTROL_RUN_MENU_PATH_AX_INTEGRATION=1 MACCONTROL_MENU_PATH_AX_USER_IDLE=1` 的 read-only runner 後，runner 以 `SKIP: the desktop state is not safe for the local fixture; no child was started or settings changed.` 結束。它在 fixture child 建立／啟動、AX read 或 `mac_menu_resolve` 前停止，沒有改 TCC／設定或送出任何 menu action。外層與 runner preflight 不一致仍是 environment known issue；production AX/MCP acceptance 維持 **NOT RUN**。同日 `tests/test_menu_path_ax_integration_runner.py` 14/14 通過，既有 `MenuPathAppKitIntegration` 通過；兩者不代表 live production resolver acceptance。
 - **一般 NSMenu production result-mapping fixture（0.116.2/build 205；2026-12-17）：**預設 `scripts/ci.sh` 執行的 `MenuPathAppKitIntegration` 使用本機 in-memory `NSMenu` 與 test-side AX reader adapter，呼叫 production `MenuPathResolver` 及 production `MenuPathToolResultMapping`。它核對精確 `File → Export` component／role／ref 和 summary、唯讀預設、逐層展開 attempts／acknowledgements、leaf attempt／acknowledgement 但不宣稱 effect 已驗證，以及 duplicate `Export` 時 ambiguity 與零 target/action effect。這不啟動 `.app`、GUI、Accessibility API、TCC 或 MCP server；不證明 production AX reader 或 `mac_menu_resolve` live handler。只有離線 fixture 驗證，不改變 MENU-01 live AX/MCP 狀態。
@@ -411,6 +419,7 @@
 
 ### MENU-02：合成 submenu 展開與 leaf receiver 計數
 
+- **實機結果（2026-12-23，已安裝的 0.128.34／build 266，macOS 27.3，合成小程式）：FAIL，已在 0.128.35 修正，尚未以新版重測。**`open_submenus` 因子選單已可讀取而不需送出 AXPress，展開動作本身未測到。`press_target` 對兩個不同項目都回 `PERMISSION_DENIED`，沒有送出按下：在預設的詢問模式下，按下前的複查會尋找此工具沒有的 `ref`，因此一律拒絕。由對話直接呼叫工具，未使用案例的 runner。
 - **狀態：LOCAL SYNTHETIC COVERAGE ADDED（0.108.23/build 156；離線 AppKit fixture 加入 deterministic path/action cases，opt-in AX/MCP fixture 加入 receiver-backed submenu／leaf cases）；2026-12-18 host-permitted mutation opt-in 未能確認 fixture 前景、未進入 AXPress；real-device 與 production AX/MCP acceptance：NOT RUN，KNOWN ISSUE。**menu runner 13/13、離線 `MenuPathTests` 與 `MenuPathAppKitIntegration` 通過；完整本機 `scripts/ci.sh` 的 host-permitted 重試 exit 0，GUI opt-in 預設跳過，詳見 MENU-01 的 local CI 重跑紀錄。
 - **離線重跑：**`scripts/ci.sh` 會執行 `MenuPathAppKitIntegration`：核對 `File → Export` 與 `File → More → Recent` 完整解析、唯讀預設零 target/action、只 dispatch 精確選中的 `File`／`More` intermediate、只 dispatch `Export` leaf，並驗證一個 synthetic action effect 雖有 attempt/ack，product-side receiver confirmation 仍未知且不重送。此測試只用 in-memory `NSMenu`／`NSApplication.sendAction`，不呼叫 AX、MCP 或 GUI。
 - **Opt-in AX/MCP fixture 前置條件：**runner 除既有 `MACCONTROL_RUN_MENU_PATH_AX_INTEGRATION=1` 外，還要求 `MACCONTROL_RUN_MENU_PATH_AX_MUTATION_INTEGRATION=1` 及操作者明確確認桌面閒置 `MACCONTROL_MENU_PATH_AX_MUTATION_USER_IDLE=1`；同目錄必須有本機 `mac-control-mcp`，且 server `mac_status` 證明 Accessibility、解鎖及 Screen Curtain off。合成 receiver 會成為前景並顯示自己的唯一測試視窗，收尾時嘗試還原啟動前仍存活的前景程序。缺少 idle attestation 時 runner 在 binary/package/child launch 前安全 SKIP；preflight 不安全時不啟動 child、不提示或變更權限。
@@ -424,6 +433,7 @@
 
 ### DOCK-01：合成一般 App 的 Dock item 唯讀發現
 
+- **實機結果（2026-12-23，已安裝的 0.128.34／build 266，macOS 27.3，合成小程式）：PASS。**由已授權的 Helper 找到唯一的執行中項目，bundle ID 與 PID 相符。同名 App 的情況未測。由對話直接呼叫工具，未使用案例的 runner。
 - **狀態：RUNNER READY；本次實機 Dock 結果：SAFE SKIP（2026-12-18）／KNOWN ISSUE。**合成 `mac_dock_app_item` discovery／schema contract 已有本機測試；[`tests/test_dock_app_item_acceptance.py`](../tests/test_dock_app_item_acceptance.py) 會以唯一 `.build` 暫存目錄編譯 [`tests/DockAppItemAcceptanceFixture.swift`](../tests/DockAppItemAcceptanceFixture.swift)，再建立唯一暫存的 regular App。CI 只跑 runner self-test 和 default-skip，不啟動 MCP server 或 GUI。此狀態不代表 Dock 的實際 AXList／屬性已驗收。
 - **環境與前置條件：**使用者確認本機桌面閒置後，設定 `MACCONTROL_RUN_DOCK_APP_ITEM_ACCEPTANCE=1` 及 `MACCONTROL_DOCK_APP_ITEM_USER_IDLE=1` 兩個精確環境值。runner 先啟動一個本機 MCP stdio session，並在同一 session 呼叫 `mac_status`；只有 `accessibility=true`、`screen_locked=false`、`display_available=true`、`curtain_state="off"`，且前景 App 身分與游標位置可讀時，才建立 build/package 並啟動 fixture。安全 preflight 未通過時不編譯、不 package、不啟動 fixture child、不呼叫 `mac_dock_app_item`。唯一 build 目錄不覆寫既有 `.build` 產物；只啟動合成 `.regular` App，不開啟 LINE、WeChat 或任何第三方 UI。
 - **操作步驟：**執行 `MACCONTROL_RUN_DOCK_APP_ITEM_ACCEPTANCE=1 MACCONTROL_DOCK_APP_ITEM_USER_IDLE=1 python3 -B tests/test_dock_app_item_acceptance.py --server "$PWD/.build/mac-control-mcp"`。runner 在同一 session preflight 後啟動一個 localized title 唯一的合成一般 App，以其完整 bundle ID 呼叫一次 `mac_dock_app_item`，期待找到恰好一筆 Dock item。停止第一個 fixture 後，以兩個 bundle ID 不同、localized title 相同的合成一般 App 執行第二個案例；只以其中一個 bundle ID 呼叫一次工具，期待 fail closed。每次呼叫前後都以同一 session 的 `mac_status` 核對前景與游標。
@@ -495,6 +505,7 @@
 
 ### DIALOG-02：合成 owner window 的唯讀 AXSheet 偵測
 
+- **實機結果（2026-12-23，已安裝的 0.128.34／build 266，macOS 27.3，合成小程式）：PASS。**沒有 sheet 時回 `none`；附掛空白 sheet 後回 `found`／`sheet`／`generic`，`owner_match=true`。由對話直接呼叫工具，未使用案例的 runner。
 - **本次結果：本機整合 harness 已加入；host-permitted synthetic GUI attempt 在 owner-window discovery 時受阻；live sheet summary 與實機驗收 NOT RUN。**本切片只驗同程序的空白直接 `AXSheet` 和無 sheet 狀態。無 `AXIdentifier` 的合成 sheet 預期 `panel_kind=generic`，無 sheet 預期 `panel_kind=none`。DIALOG-01 完整開啟／儲存操作流程仍未實作。
 - **2026-12-21 shared fixture opt-in：**執行 `tests/test_dialog_inspect_gui.py` 的明確 idle-gated synthetic path；preflight 回報 `SAFE_SKIP: the existing server Accessibility permission is unavailable`，在 `runCase` 前停止。沒有建立 AppKit fixture child、視窗或 panel，也沒有呼叫 `mac_dialog_inspect`、讀取 AX tree、傳送輸入或變更 TCC。None／generic sheet、Open／Save sheet cases 都未執行；exit 0 表示 safe skip，不是通過。DIALOG-02 live AXSheet acceptance 維持 NOT RUN，記錄為 server Accessibility 可用性環境 known issue。
 - **2026-12-17 host-permitted synthetic GUI attempt：**sandbox 內的 runner 在 `DesktopSnapshot.capture` 前置條件停止，沒有啟動 fixture；相同 Xcode/toolchain 的 host-permitted 重試確認桌面未鎖、display 可用、Screen Curtain off，啟動了背景合成 child。MCP status 和 `mac_list_apps` 通過後，`mac_find` 未回傳唯一完整的合成 `AXWindow`，故沒有呼叫 `mac_dialog_inspect`、截圖、AX action 或視覺 fallback。child/server 清理成功，原前景與游標未變；這是 owner AXWindow 可見性 known issue，不代表 sheet-inspector 通過或失效。
@@ -516,6 +527,7 @@
 
 ### DIALOG-03：直接 AXDialog subrole 的一般分類
 
+- **實機結果（2026-12-23，已安裝的 0.128.34／build 266，macOS 27.3，合成小程式）：PASS。**同程序的空白 AXDialog 回 `found`／`dialog`／`generic`，`owner_match=true`。由對話直接呼叫工具，未使用案例的 runner。
 - **狀態：LOCAL SYNTHETIC CLASSIFIER／GUIDANCE CONTRACT TESTED；真實 AppKit AX、原生 Open／Save 識別與背景視覺交接實機驗收：NOT RUN。**此案例不操作 `NSOpenPanel`／`NSSavePanel`；無 exact 識別碼的 generic dialog 回 `panel_kind=generic`，不讀面板內容或執行檔案操作。Open／Save enum 僅依穩定候選 surface 上精確的 `AXIdentifier` 值分類；Apple 未保證這些字串穩定。
 - **本機離線案例：**合成 evidence 驗證 direct same-process `AXWindow` + `AXDialog` 回 `status=found`、`surface_kind=dialog`、`panel_kind=generic`、`owner_match=true`，並回傳固定 background screenshot handoff；其他 summary 測試覆蓋精確識別碼對應、缺少／不認得時 generic、衝突／不穩定時 unknown。合約要求同 app、`background:true` 截圖並檢視、以新 `screenshot_id` 一次執行一個背景視覺動作，每次檢視新圖；panel／目標未出現在圖中就停止、不送 input，且不重用 AX ref／ID。一般 `AXStandardWindow` 仍是 no-surface；foreign-process `AXDialog`、重複 dialog 或多個 surface fail closed；unstable read 回 `unavailable` 且 `panel_kind=unknown`。這只驗證 synthetic contract，不證明真實 AppKit AX 結構或原生 Open／Save 面板確實提供這些識別碼。
 - **真實 GUI 後續驗收：**只在閒置、已授權的專用 macOS fixture 檢查合成 direct AXWindow 的 role/subrole 初讀與重讀一致性；不啟用視窗、不點擊、不輸入、不跟隨 guidance 截圖或操作面板，也不開啟檔案面板。AX 結構或 subrole 不可讀、變動或跨程序時不得回報已驗證 dialog；背景 visual handoff acceptance 仍 pending。

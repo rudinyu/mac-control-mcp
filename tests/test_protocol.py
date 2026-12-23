@@ -1776,6 +1776,27 @@ class MCPProtocolTests(unittest.TestCase):
         response = self.request("tools/call", {"name": "mac_ax_action", "arguments": {"ref": "zzzzzz.1", "action": "check"}})
         self.assertIn("Unknown or expired ref", response["result"]["content"][0]["text"])
 
+    def main_source(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "Sources", "MacControl", "MacControl.swift")
+        with open(path, encoding="utf-8") as source:
+            return source.read()
+
+    def test_13_ended_process_does_not_ask_for_the_whole_screen(self):
+        # A ref or screenshot of an app that quit must be reported as outdated, not become a wider question.
+        text = self.main_source()
+        body = text.split("private func approvalTargets(", 1)[1].split("// MARK: - Sharing the Mac", 1)[0]
+        self.assertIn("current.tv_sec == start.tv_sec, current.tv_usec == start.tv_usec else { return nil }", body)
+        for lookup in ("target(ref.pid, startedAt: ref.processStart)",
+                       "target(session.frame.surface.pid, startedAt: session.frame.surface.processStart)",
+                       "target(window.pid, startedAt: window.processStart)"):
+            self.assertIn(lookup, body)
+
+    def test_13_menu_press_recheck_resolves_the_named_app(self):
+        # mac_menu_resolve takes no ref, so a recheck that looks for one refuses every press.
+        body = self.main_source().split("func recheckCurrentMenuMutationPolicy() throws {", 1)[1].split("func validateTargetPressState()", 1)[0]
+        self.assertIn("requireAXObservationTarget(args, route: currentRoute", body)
+        self.assertNotIn("managedAXPolicyTarget(args", body)
+
     def test_13_menu_resolve_defaults_read_only_and_opt_in_opens_only_submenus(self):
         listed = {tool["name"]: tool for tool in self.request("tools/list")["result"]["tools"]}
         tool = listed["mac_menu_resolve"]

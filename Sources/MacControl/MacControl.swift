@@ -2877,7 +2877,12 @@ private final class MacControlServer: MCPServer {
     private func approvalTargets(_ name: String, args: [String: Any]) -> [AppApprovalTarget] {
         // An app without a bundle identifier cannot be approved on its own.
         func target(_ app: NSRunningApplication) -> AppApprovalTarget { AppApprovalTarget(bundleID: app.bundleIdentifier) ?? .screen }
-        func target(_ pid: pid_t) -> AppApprovalTarget { NSRunningApplication(processIdentifier: pid).map(target) ?? .screen }
+        // A process that ended has nothing left to approve, and asking for the whole screen instead would ask for far
+        // too much. The tool reports the outdated reference or screenshot itself.
+        func target(_ pid: pid_t, startedAt start: timeval) -> AppApprovalTarget? {
+            guard let current = processStartTime(pid), current.tv_sec == start.tv_sec, current.tv_usec == start.tv_usec else { return nil }
+            return NSRunningApplication(processIdentifier: pid).map(target) ?? .screen
+        }
         switch AppApprovalRoute.resolve(tool: name, arguments: args) {
         case .none:
             return []
@@ -2894,16 +2899,21 @@ private final class MacControlServer: MCPServer {
         case .named:
             var targets: [AppApprovalTarget] = []
             for key in AppApprovalRoute.referenceKeys {
-                if let reference = args[key] as? String, case .found(let ref) = refs.lookup(reference) { targets.append(target(ref.pid)) }
+                if let reference = args[key] as? String, case .found(let ref) = refs.lookup(reference),
+                   let owner = target(ref.pid, startedAt: ref.processStart) { targets.append(owner) }
             }
             if let query = args["app"] as? String {
                 targets += namedApps(query, args: args).map(target)
             }
             if let id = args["screenshot_id"] as? String {
                 if let session = computerUseSessions.lookup(id, now: ProcessInfo.processInfo.systemUptime) {
-                    targets.append(target(session.frame.surface.pid))
+                    if let owner = target(session.frame.surface.pid, startedAt: session.frame.surface.processStart) { targets.append(owner) }
                 } else if let capture = lastCapture, capture.screenshotID == id {
-                    if case .window(let window, _) = capture.coordinates { targets.append(target(window.pid)) } else { targets.append(.screen) }
+                    if case .window(let window, _) = capture.coordinates {
+                        if let owner = target(window.pid, startedAt: window.processStart) { targets.append(owner) }
+                    } else {
+                        targets.append(.screen)
+                    }
                 }
             }
             // Nothing found means the tool reports the unknown app or outdated reference itself.
@@ -13324,7 +13334,9 @@ private final class MacControlServer: MCPServer {
                 return
             }
 
-            guard let currentTarget = try managedAXPolicyTarget(args, state: currentPolicy) else {
+            // This tool names an app, not a ref, so the target is resolved the same way as on entry.
+            guard let currentTarget = try requireAXObservationTarget(args, route: currentRoute,
+                                                                     state: currentPolicy) else {
                 throw deny()
             }
             let expectedOwnerIdentity = AppAccessPolicyAXProcessIdentity(
