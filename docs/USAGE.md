@@ -307,7 +307,7 @@ The source read requests only the selected pasteboard type from its single item.
 
 After source validation, the tool saves the existing clipboard so it can restore every format after the paste. This preservation snapshot reads the existing clipboard representations locally; the selected source payload is the only format returned to the paste flow, and no clipboard content is returned to the caller. If the source clipboard changes before the snapshot or before Command-V, the newer contents are left untouched and no event is posted. Once the temporary payload is installed, the existing file-paste checks apply: only an unchanged change count is restored, and a newer clipboard update is preserved. The result includes only the selected format and byte count plus delivery evidence. `event_posted` is not confirmation that the app received or handled the paste.
 
-The source selection, byte validation, and change-count decisions are tested offline with synthetic payloads and fake readers; tests do not access a named or general pasteboard. In a real native macOS text view, a background paste arrived but was ignored.
+The source selection, byte validation, and change-count decisions are tested offline with synthetic payloads and fake readers; tests do not access a named or general pasteboard. In a real native macOS text view, a background paste arrived but was ignored. In tests with a local page, Chrome and Electron did not act on it either. Firefox pasted a PNG, and RTF as plain text, when the field had been focused while Firefox was in front.
 
 ### `mac_key`
 
