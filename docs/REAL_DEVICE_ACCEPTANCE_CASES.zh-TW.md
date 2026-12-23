@@ -437,11 +437,14 @@
 
 ### DIALOG-01：開啟／儲存 panel 綁定與檔名驗證
 
+- **展開的 Save panel 實機結果（2026-12-23，已安裝的 0.128.33／build 265 加上修正後的 Python 流程，macOS 27.3，合成小程式，直欄檢視）：PASS。**完整視窗讀取以 `read_error` 中斷時，流程改讀視窗以下三層（`max_depth: 3`）；這一層完整，且檔名欄與 Save 按鈕必須是同一個、完整列出的父元素的子項。結果為 `receiver_verified`：檔名已核對，只按一次 Save，寫入 14 bytes 的合成檔案，前景未改變。呼叫由操作者以相同參數轉送。
+  - **前一次嘗試：**檔名已寫入並核對，但按 Save 前視窗參照失效，流程以 `visual_handoff` 停止，沒有按 Save。當時前景 App 剛改變；推測是使用者操作觸發參照失效保護，未證實。
+  - **圖像檢視：**0.128.34（build 266）起，`mac_dialog_inspect` 讀取已選取圖示的標題。目前只有合成測試，**實機 NOT RUN**，需安裝該版後驗收。
 - **修正後 Python 流程實機結果（2026-12-23，已簽署、公證並安裝的 0.128.33／build 265，macOS 27.3，合成小程式的真實系統 panel，列表檢視）：Open PASS，Save PASS。**每個工具呼叫都由操作者以相同參數經既有的 mac-control 連線轉送，不是 Python 直接連線。
   - **Open：**第一次讀到正確檔名，但完整視窗讀取以 `read_error` 中斷（檔案列表內有元素固定讀取失敗），流程以 `visual_handoff` 停止，沒有按 Open。Python 流程改為在 `read_error` 時也使用淺層讀取與面板內按鈕搜尋（兩者仍須完整）後，結果為 `receiver_verified`：只按一次 Open，receiver 收到正確檔案且內容相符，前景未改變。
   - **Open 的另一次嘗試：**檔案正確開啟，但小程式跳到前景，新的視窗參照隨後失效，流程回報 `outcome_unknown`，沒有重按。推測是期間有鍵鼠操作而觸發「使用者碰過的 App 參照失效」保護，未證實；閒置時重跑沒有再發生。
   - **Save：**`receiver_verified`，只按一次 Save，寫入 14 bytes 的合成檔案，前景未改變。過程中縮放按鈕的內容確實由 23 變為 24 個元素，沒有再誤停。
-  - **其他檢視與情況（同日，同一版本與小程式，App 沒有收到任何開啟或儲存事件，前景未改變）：**
+  - **其他檢視與情況（同日，修正前，同一版本與小程式，App 沒有收到任何開啟或儲存事件，前景未改變）：**
     - **圖像檢視：安全停止 PASS，讀取檔名不支援。**`selected_filenames_status` 為 `unknown`，Python 流程回報 `visual_handoff`，沒有按 Open。檔案是 `AXList` 內各群組的 `AXImage`，名稱在標題。
     - **直欄檢視：讀取檔名不支援。**`mac_dialog_inspect` 回報 `unknown`；Python 流程沒有在這個檢視執行。結構是每層資料夾各一個 `AXList`。
     - **選到其他檔案：PASS。**改選 `synthetic.rtf` 後讀到該名稱，Python 流程回報 `needs_review`，沒有按 Open。

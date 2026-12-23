@@ -1472,7 +1472,7 @@ private final class MacControlServer: MCPServer {
             ],
             [
                 "name": "mac_dialog_inspect",
-                "description": "Read a window's direct AXChildren. Reports one same-process AXWindow/AXDialog or owner-bound AXSheet; cross-process sheets require AXParent CFEqual to the exact owner and stable process-start identity. Exact AXIdentifier open-panel/save-panel values classify, but Apple does not guarantee them. Rechecks owner, child list, role/subrole, identifier and identity; ambiguity=unknown, failed/changed=unavailable. Exact include_filenames:true reads only the selected files of one stable open_panel: AXFilename, else the row name as shown; basenames only. Save target unsupported without a stable public ID; no other text is read. No raw paths/IDs, panel contents, file operations, activation, AX action or reused refs/screenshots. Read-only; Accessibility required.",
+                "description": "Read a window's direct AXChildren. Reports one same-process AXWindow/AXDialog or owner-bound AXSheet; cross-process sheets require AXParent CFEqual to the exact owner and stable process-start identity. Exact AXIdentifier open-panel/save-panel values classify, but Apple does not guarantee them. Rechecks owner, child list, role/subrole, identifier and identity; ambiguity=unknown, failed/changed=unavailable. Exact include_filenames:true reads only the selected files of one stable open_panel: AXFilename, else the name as shown; basenames only. Save target unsupported without a stable public ID; no other text is read. No raw paths/IDs, panel contents, file operations, activation, AX action or reused refs/screenshots. Read-only; Accessibility required.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
@@ -14171,6 +14171,9 @@ private final class MacControlServer: MCPServer {
             },
             displayedName: { [self] element in
                 dialogInspectText(element, attribute: kAXValueAttribute, deadline: deadline)
+            },
+            imageTitle: { [self] element in
+                dialogInspectText(element, attribute: kAXTitleAttribute, deadline: deadline)
             },
             belongsToSurfaceProcess: { element in
                 let remaining = deadline.timeIntervalSinceNow

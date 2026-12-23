@@ -1948,6 +1948,89 @@ class RealSavePanelLayoutTests(unittest.TestCase):
                 self.assertFalse(any(call[0] == ACTION_TOOL for call in transport.calls))
 
 
+def expanded_save_panel_reply(*, value: str, **overrides: Any) -> dict[str, Any]:
+    """An expanded macOS 27.3 save panel read with max_depth 3: its sidebar and file browser stay closed."""
+
+    split = {"role": "AXSplitGroup", "children": [
+        {"role": "AXScrollArea", "ref": "owner01.20", "actions": ["focus"], "more_children": 2},
+        {"role": "AXSplitGroup", "ref": "owner01.21", "actions": [], "more_children": 1},
+        {"role": "AXTextField", "ref": "owner01.22", "actions": ["set_value"], "more_children": 1},
+        {"role": "AXStaticText", "value": SAVE_FILENAME_FIELD_LABEL},
+        {"role": "AXTextField", "ref": SAVE_FILENAME_FIELD_REF, "value": value, "actions": ["set_value"],
+         **overrides.pop("field", {})},
+        *overrides.pop("extra", []),
+        {"role": "AXButton", "ref": SAVE_CONFIRM_BUTTON_REF, "title": SAVE_CONFIRM_BUTTON_LABEL,
+         "actions": ["press"], **overrides.pop("button", {})},
+    ], **overrides.pop("split", {})}
+    children = [split]
+    if overrides.pop("button_elsewhere", False):
+        children.append({"role": "AXGroup", "children": [split["children"].pop()]})
+    return tree_reply(sheets=[{
+        "role": "AXSheet", "ref": SHEET_REF, "actions": ["raise"], "children": children,
+    }], owner_ref=OWNER_REF, **overrides)
+
+
+class ExpandedSavePanelLayoutTests(unittest.IsolatedAsyncioTestCase):
+    """The file browser of an expanded panel cannot be read whole; the panel's own controls can."""
+
+    PARTIAL = {"complete": False, "truncated": True, "stopped_by": "read_error"}
+    CLOSED = dialog_reply(status="none", surface_kind="none", panel_kind="none", owner_match=False)
+
+    def reads(self, value: str, **shallow: Any) -> list[dict[str, Any]]:
+        return [expanded_save_panel_reply(value=value, **self.PARTIAL),
+                expanded_save_panel_reply(value=value, **shallow)]
+
+    async def both(self, name: str, responses: list[Any]) -> list[tuple[Any, Any]]:
+        run, run_async = {"name": (run_save_panel, run_save_panel_async),
+                          "save": (run_save_confirm, run_save_confirm_async)}[name]
+        sync, asynchronous = FakeTransport(responses), FakeAsyncTransport(responses)
+        return [(run(sync), sync), (await run_async(asynchronous), asynchronous)]
+
+    async def test_sets_the_name_and_presses_save_once(self) -> None:
+        panel = dialog_reply(panel_kind="save_panel")
+        for step, responses, ref in (
+            ("name", [panel, *self.reads("old.txt"), panel, *self.reads("old.txt"), action_reply(),
+                      *self.reads(EXPECTED_BASENAME)], SAVE_FILENAME_FIELD_REF),
+            ("save", [panel, *self.reads(EXPECTED_BASENAME), panel, *self.reads(EXPECTED_BASENAME), action_reply(),
+                      self.CLOSED], SAVE_CONFIRM_BUTTON_REF),
+        ):
+            for result, transport in await self.both(step, responses):
+                with self.subTest(step):
+                    self.assertEqual(result.status, "verified")
+                    self.assertEqual(len(transport.calls), len(responses))
+                    self.assertEqual(transport.calls[2][1], {"app": APP, "root": OWNER_REF, "max_depth": 3})
+                    self.assertEqual([call[1]["ref"] for call in transport.calls if call[0] == ACTION_TOOL], [ref])
+
+    async def test_unclear_controls_are_never_used(self) -> None:
+        second = {"role": "AXTextField", "ref": "owner01.30", "title": SAVE_FILENAME_FIELD_LABEL, "value": "",
+                  "actions": ["set_value"]}
+        button = {"role": "AXButton", "ref": "owner01.31", "title": SAVE_CONFIRM_BUTTON_LABEL, "actions": ["press"]}
+        for step, name, shallow in (
+            ("name", "still partial", self.PARTIAL),
+            ("name", "two fields", {"extra": [second]}),
+            ("name", "field not fully read", {"field": {"more_children": 1}}),
+            ("name", "controls left out", {"split": {"more_children": 1}}),
+            ("save", "still partial", self.PARTIAL),
+            ("save", "two buttons", {"extra": [button]}),
+            ("save", "button in another group", {"button_elsewhere": True}),
+            ("save", "button not fully read", {"button": {"more_children": 1}}),
+            ("save", "controls left out", {"split": {"more_children": 1}}),
+        ):
+            for result, transport in await self.both(step, [
+                dialog_reply(panel_kind="save_panel"), *self.reads(EXPECTED_BASENAME, **shallow),
+            ]):
+                with self.subTest(step=step, name=name):
+                    self.assertEqual(result.status, "visual_handoff")
+                    self.assertFalse(any(call[0] == ACTION_TOOL for call in transport.calls))
+
+    async def test_another_name_is_not_saved(self) -> None:
+        for result, transport in await self.both("save", [
+            dialog_reply(panel_kind="save_panel"), *self.reads("other.txt"),
+        ]):
+            self.assertEqual(result.status, "needs_review")
+            self.assertFalse(any(call[0] == ACTION_TOOL for call in transport.calls))
+
+
 class NativeSavePanelBasenameWorkflowTests(unittest.TestCase):
     def test_sync_success_requires_stable_owner_bound_panel_and_verifies_once(self) -> None:
         transport = FakeTransport([

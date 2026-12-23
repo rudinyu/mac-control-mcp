@@ -66,6 +66,8 @@ _MAX_RESULT_CONTENT_BYTES = 1_048_576
 _MAX_PANEL_BASENAME_CHARS = 255
 _MAX_CONFIRM_LABEL_CHARS = 200
 _REF_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}\.[1-9][0-9]{0,8}$", re.ASCII)
+# Window, sheet, its split view, then the controls: "Save As:", its field and the Save button.
+_SAVE_PANEL_CONTROLS_DEPTH = 3
 _SNAPSHOT_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$", re.ASCII)
 _ELEMENT_FIELDS = frozenset({
     "role", "title", "description", "value", "ref", "actions", "children",
@@ -538,6 +540,8 @@ class _Reply:
     delivered: bool | str | None = None
     structural_unsupported: bool = False
     invalid: bool = False
+    # A window tree that stops at the panel's own controls, without what its sidebar and file list hold.
+    panel_controls_only: bool = False
 
     @property
     def outcome_unknown(self) -> bool:
@@ -1933,11 +1937,13 @@ def _open_panel_confirm_tree_observation(
     )
 
 
-def _open_panel_tree_omits_elements(reply: _Reply, request: _OpenPanelConfirmRequest) -> bool:
+def _panel_tree_omits_elements(
+    reply: _Reply, request: _OpenPanelConfirmRequest | _SavePanelBasenameRequest | _SavePanelConfirmRequest,
+) -> bool:
     """Whether the window tree is the right one but does not hold the whole panel.
 
     A real panel's sidebar and file list alone can exceed what one tree read returns, and its file list holds
-    elements that always fail to read. The two reads used instead must be complete.
+    elements that always fail to read. The reads used instead must be complete.
     """
 
     data = reply.data
@@ -2015,7 +2021,7 @@ def _observe_open_panel(
     transport: ToolsCallTransport, request: _OpenPanelConfirmRequest,
 ) -> tuple[str, _OpenPanelConfirmTreeObservation | None]:
     reply = _ui_tree_call(transport, request)
-    if _dialog_cancelled(request) or not _open_panel_tree_omits_elements(reply, request):
+    if _dialog_cancelled(request) or not _panel_tree_omits_elements(reply, request):
         return _open_panel_confirm_tree_observation(reply, request)
     kind, panel = _open_panel_sheet_observation(_ui_tree_call(transport, request, max_depth=1), request)
     if kind != "ready" or panel is None or _dialog_cancelled(request):
@@ -2034,7 +2040,7 @@ async def _observe_open_panel_async(
     transport: AsyncToolsCallTransport, request: _OpenPanelConfirmRequest,
 ) -> tuple[str, _OpenPanelConfirmTreeObservation | None]:
     reply = await _ui_tree_call_async(transport, request)
-    if _dialog_cancelled(request) or not _open_panel_tree_omits_elements(reply, request):
+    if _dialog_cancelled(request) or not _panel_tree_omits_elements(reply, request):
         return _open_panel_confirm_tree_observation(reply, request)
     kind, panel = _open_panel_sheet_observation(await _ui_tree_call_async(transport, request, max_depth=1), request)
     if kind != "ready" or panel is None or _dialog_cancelled(request):
@@ -2086,6 +2092,44 @@ def _exact_label_text_fields(value: Mapping[str, Any], label: str) -> list[Mappi
     return matches
 
 
+def _save_panel_tree_call(
+    transport: ToolsCallTransport, request: _SavePanelBasenameRequest | _SavePanelConfirmRequest,
+) -> _Reply:
+    """The whole window, or when an expanded panel does not fit, the window down to the panel's own controls."""
+
+    reply = _ui_tree_call(transport, request)
+    if not _panel_tree_omits_elements(reply, request) or _dialog_cancelled(request):
+        return reply
+    return replace(_ui_tree_call(transport, request, max_depth=_SAVE_PANEL_CONTROLS_DEPTH), panel_controls_only=True)
+
+
+async def _save_panel_tree_call_async(
+    transport: AsyncToolsCallTransport, request: _SavePanelBasenameRequest | _SavePanelConfirmRequest,
+) -> _Reply:
+    reply = await _ui_tree_call_async(transport, request)
+    if not _panel_tree_omits_elements(reply, request) or _dialog_cancelled(request):
+        return reply
+    return replace(
+        await _ui_tree_call_async(transport, request, max_depth=_SAVE_PANEL_CONTROLS_DEPTH),
+        panel_controls_only=True,
+    )
+
+
+def _are_complete_siblings(value: Mapping[str, Any], controls: list[Mapping[str, Any]]) -> bool:
+    """Whether one fully listed parent holds all the controls, and nothing in the controls was left out.
+
+    When the tree leaves elements out, a label alone does not show that no other control has it. The panel's
+    filename field and Save button are next to each other, so this is what identifies them instead.
+    """
+
+    children = value.get("children", [])
+    if any(child is controls[0] for child in children):
+        return (value.get("more_children", 0) == 0 and
+                all(any(child is control for child in children) and _tree_subtree_complete(control)
+                    for control in controls))
+    return any(_are_complete_siblings(child, controls) for child in children)
+
+
 def _tree_refs_are_unique(value: Mapping[str, Any]) -> bool:
     refs: set[str] = set()
 
@@ -2118,12 +2162,14 @@ def _save_panel_basename_tree_observation(
     sheet_ref = sheet.get("ref")
     if (type(sheet_ref) is not str or _REF_PATTERN.fullmatch(sheet_ref) is None or
             not sheet_ref.startswith(owner_tree.snapshot + ".") or sheet_ref == request.owner_window_ref or
-            not _tree_subtree_complete(sheet)):
+            not (reply.panel_controls_only or _tree_subtree_complete(sheet))):
         return "incomplete", None
     fields = _exact_label_text_fields(sheet, request.expected_filename_field_label)
     if len(fields) != 1:
         return ("missing_field" if not fields else "ambiguous_field"), None
     field = fields[0]
+    if reply.panel_controls_only and not _are_complete_siblings(sheet, [field]):
+        return "incomplete", None
     field_ref = field.get("ref")
     actions = field.get("actions")
     if (type(field_ref) is not str or _REF_PATTERN.fullmatch(field_ref) is None or
@@ -2158,13 +2204,15 @@ def _save_panel_confirm_tree_observation(
     sheet_ref = sheet.get("ref")
     if (type(sheet_ref) is not str or sheet_ref == request.owner_window_ref or
             not sheet_ref.startswith(owner_tree.snapshot + ".") or
-            not _tree_subtree_complete(sheet)):
+            not (reply.panel_controls_only or _tree_subtree_complete(sheet))):
         return "incomplete", None
     fields = _exact_label_text_fields(sheet, request.expected_filename_field_label)
     buttons = _exact_label_buttons(sheet, request.save_button_label)
     if len(fields) != 1 or len(buttons) != 1:
         return "unsupported", None
     field, button = fields[0], buttons[0]
+    if reply.panel_controls_only and not _are_complete_siblings(sheet, [field, button]):
+        return "incomplete", None
     field_ref = field.get("ref")
     button_ref = button.get("ref")
     if (type(field_ref) is not str or field_ref == request.owner_window_ref or field_ref == sheet_ref or
@@ -3475,7 +3523,7 @@ def run_native_save_panel_basename_workflow(
     if inspected_kind != "matching":
         return NativeSavePanelBasenameResult(status="needs_review")
 
-    first_kind, first_tree = _save_panel_basename_tree_observation(_ui_tree_call(transport, request), request)
+    first_kind, first_tree = _save_panel_basename_tree_observation(_save_panel_tree_call(transport, request), request)
     if _dialog_cancelled(request):
         return NativeSavePanelBasenameResult(status="cancelled")
     if first_kind == "target_mismatch":
@@ -3491,7 +3539,7 @@ def run_native_save_panel_basename_workflow(
         return _save_panel_basename_visual_handoff()
     if rechecked_kind != "matching":
         return NativeSavePanelBasenameResult(status="needs_review")
-    second_kind, second_tree = _save_panel_basename_tree_observation(_ui_tree_call(transport, request), request)
+    second_kind, second_tree = _save_panel_basename_tree_observation(_save_panel_tree_call(transport, request), request)
     if _dialog_cancelled(request):
         return NativeSavePanelBasenameResult(status="cancelled")
     if second_kind == "target_mismatch":
@@ -3510,7 +3558,7 @@ def run_native_save_panel_basename_workflow(
         return _save_panel_basename_visual_handoff()
 
     action_reply = _save_panel_basename_action_call(transport, request, second_tree.field_ref)
-    readback, request = _read_after_action(transport, request, identity, _ui_tree_call)
+    readback, request = _read_after_action(transport, request, identity, _save_panel_tree_call)
     return _after_save_panel_basename_action(
         readback, request, second_tree, action_reply,
         was_cancelled=_dialog_cancelled(request),
@@ -3553,7 +3601,7 @@ async def run_native_save_panel_basename_workflow_async(
         return NativeSavePanelBasenameResult(status="needs_review")
 
     try:
-        first_reply = await _ui_tree_call_async(transport, request)
+        first_reply = await _save_panel_tree_call_async(transport, request)
     except asyncio.CancelledError:
         return NativeSavePanelBasenameResult(status="cancelled")
     if _dialog_cancelled(request):
@@ -3576,7 +3624,7 @@ async def run_native_save_panel_basename_workflow_async(
     if rechecked_kind != "matching":
         return NativeSavePanelBasenameResult(status="needs_review")
     try:
-        second_reply = await _ui_tree_call_async(transport, request)
+        second_reply = await _save_panel_tree_call_async(transport, request)
     except asyncio.CancelledError:
         return NativeSavePanelBasenameResult(status="cancelled")
     if _dialog_cancelled(request):
@@ -3610,7 +3658,7 @@ async def run_native_save_panel_basename_workflow_async(
         action_reply = _Reply(error_code="OUTCOME_UNKNOWN", delivered="unknown")
         action_cancelled = True
     readback, request, readback_cancelled = await _read_after_action_async(
-        transport, request, identity, _ui_tree_call_async,
+        transport, request, identity, _save_panel_tree_call_async,
     )
     return _after_save_panel_basename_action(
         readback, request, second_tree, action_reply,
@@ -3656,7 +3704,7 @@ def run_native_save_panel_confirm_workflow(
     if inspected_kind != "matching":
         return NativeSavePanelConfirmResult(status="needs_review")
 
-    first_reply = _ui_tree_call(transport, request)
+    first_reply = _save_panel_tree_call(transport, request)
     if _dialog_cancelled(request):
         return NativeSavePanelConfirmResult(status="cancelled")
     if first_reply.error_code == "TIMEOUT":
@@ -3677,7 +3725,7 @@ def run_native_save_panel_confirm_workflow(
         return _save_panel_confirm_visual_handoff()
     if rechecked_kind != "matching":
         return NativeSavePanelConfirmResult(status="needs_review")
-    second_reply = _ui_tree_call(transport, request)
+    second_reply = _save_panel_tree_call(transport, request)
     if _dialog_cancelled(request):
         return NativeSavePanelConfirmResult(status="cancelled")
     if second_reply.error_code == "TIMEOUT":
@@ -3748,7 +3796,7 @@ async def run_native_save_panel_confirm_workflow_async(
         return NativeSavePanelConfirmResult(status="needs_review")
 
     try:
-        first_reply = await _ui_tree_call_async(transport, request)
+        first_reply = await _save_panel_tree_call_async(transport, request)
     except asyncio.CancelledError:
         return NativeSavePanelConfirmResult(status="cancelled")
     if _dialog_cancelled(request):
@@ -3775,7 +3823,7 @@ async def run_native_save_panel_confirm_workflow_async(
     if rechecked_kind != "matching":
         return NativeSavePanelConfirmResult(status="needs_review")
     try:
-        second_reply = await _ui_tree_call_async(transport, request)
+        second_reply = await _save_panel_tree_call_async(transport, request)
     except asyncio.CancelledError:
         return NativeSavePanelConfirmResult(status="cancelled")
     if _dialog_cancelled(request):

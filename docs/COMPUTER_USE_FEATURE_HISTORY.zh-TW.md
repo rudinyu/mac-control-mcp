@@ -576,3 +576,5 @@
 **Python Open／Save 流程實機通過（2026-12-23，0.128.33／build 265）：**已簽署、公證並安裝。Open 首次因檔案列表固定回報 `read_error` 而安全停止；Python 流程改為此時也用淺層讀取與面板內按鈕搜尋後，Open 與 Save 都得到 `receiver_verified`，各只按一次，前景未改變。只改 Python，版本不變。另一次 Open 因小程式跳到前景、參照失效而回報 `outcome_unknown`，檔案其實已正確開啟，沒有重按。
 
 **其他面板檢視實測（2026-12-23，0.128.33／build 265）：**圖像與直欄檢視讀不到選取檔名；Python 流程在圖像檢視、選到其他檔案、展開的 Save panel 都安全停止，沒有按 Open 或 Save。多選、圖庫檢視與 Python 直接連線 NOT RUN。
+
+**圖像檢視與展開的 Save panel（2026-12-23，0.128.34／build 266）：**`mac_dialog_inspect` 讀取圖像檢視中已選取圖示的標題；直欄檢視固定回 `unknown`。Python Save 流程在完整視窗讀不完時，改讀到面板自己的控制項那一層，並要求檔名欄與 Save 按鈕在同一個完整列出的父元素內。展開的 Save panel 實機 `receiver_verified`；圖像檢視只有合成測試，尚待安裝後實測。

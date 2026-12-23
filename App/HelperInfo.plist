@@ -19,9 +19,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.128.33</string>
+	<string>0.128.34</string>
 	<key>CFBundleVersion</key>
-	<string>265</string>
+	<string>266</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>NSScreenCaptureUsageDescription</key>
