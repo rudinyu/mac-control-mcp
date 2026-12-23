@@ -562,3 +562,5 @@
 **0.128.31（build 263，2026-12-23）背景貼上與儲存面板：**背景貼上後會比對焦點欄位的文字與游標；讀得到且沒有變化時回報 `OUTCOME_UNKNOWN`，並說明原生 App 通常只在前景處理 Command-V。這是如實回報，不是讓背景貼上生效。Python 儲存流程也接受緊鄰在無標籤欄位前、內容完全相同的文字作為欄位標籤。安裝後實測（合成 App，原生文字欄，RTF）：`mac_paste_file` 與 `mac_paste_clipboard` 都回報 `OUTCOME_UNKNOWN`，剪貼簿還原，PASS。貼上成功的回報與 Python 儲存流程的實機執行 NOT RUN。
 
 **CLIP-02 GUI runner 通過標準（2026-12-23；只改測試，版本不變）：**合成 receiver 從不插入內容，runner 改為只接受 `OUTCOME_UNKNOWN`、`verified=false` 的如實回報；工具回報成功為 FAIL，receiver 收到零次或一次 Command-V 都可接受。舊標準要求工具成功且 receiver 收到一次貼上，另外把回傳的 App 名稱當成 bundle ID 比對，都與實際行為不符。離線 contracts 11 項 PASS；修正後 live run NOT RUN。
+
+**瀏覽器類 App 背景貼上實測（2026-12-23，0.128.31／build 263，合成網頁，獨立副本）PARTIAL：**Firefox 162 在欄位先於前景對焦後，可在背景貼上 PNG 與 RTF 的純文字，RTF 樣式遺失。Chrome 159 與 Electron 43 的 RTF、PNG 都 FAIL：網頁收得到一般字母鍵，收不到 Command-V。沒有誤報成功，但 Firefox 貼上成功也只回報 `verified=false`。前景 Command-V 對照與 `verified=true` 回報 NOT RUN。細節見驗收案例 CLIP-01。

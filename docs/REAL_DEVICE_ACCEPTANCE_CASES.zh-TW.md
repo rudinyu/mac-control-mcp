@@ -610,7 +610,13 @@
 
 ### CLIP-01：合成 PNG／RTF 貼上與接收端驗證
 
-- **最近實機結果（2026-12-23，macOS 27.3，合成 AppKit 小程式，原生文字欄，RTF）：貼上 FAIL，如實回報 PASS。**0.128.30（build 262）與 0.128.31（build 263）的 `mac_paste_file` 都送達 Command-V，但背景視窗不是 key window，App 沒有執行貼上。0.128.31 回報 `OUTCOME_UNKNOWN`、`verified=false` 並說明原因；剪貼簿還原、前景未改變。PNG、樣式核對、貼上成功的回報、貼上途中的剪貼簿變更：NOT RUN。
+- **最近實機結果（2026-12-23，macOS 27.3，合成 AppKit 小程式，原生文字欄，RTF）：貼上 FAIL，如實回報 PASS。**0.128.30（build 262）與 0.128.31（build 263）的 `mac_paste_file` 都送達 Command-V，但背景視窗不是 key window，App 沒有執行貼上。0.128.31 回報 `OUTCOME_UNKNOWN`、`verified=false` 並說明原因；剪貼簿還原、前景未改變。原生文字欄的 PNG、樣式核對、貼上成功的回報、貼上途中的剪貼簿變更：NOT RUN。
+- **瀏覽器類 App 實機結果（2026-12-23，macOS 27.3，0.128.31／build 263）：Firefox PASS（格式除外），Chrome 與 Electron FAIL。**使用 Chrome 159.0.8154.113、Electron 43.8.13（Chromium 150）與 Firefox 162.0.1 的獨立副本；副本改了 bundle ID、重新 ad-hoc 簽署、使用空白設定檔，只開本機合成網頁。由網頁記錄收到的事件。
+  - **Firefox：**欄位先在前景取得焦點，再退到背景。RTF（檔案與剪貼簿來源）只貼入純文字，粗體遺失；PNG 收到 105 bytes 的 `image/png`，圖片顯示正確。背景點擊（`mouse` 與 `sky_click`）都沒有送達網頁，因此無法只靠背景操作對焦。
+  - **Chrome 與 Electron：**RTF 與 PNG 都沒有貼入，網頁沒有收到 Command-V 的 `keydown` 或 `paste` 事件；同一欄位在背景收得到一般字母鍵。欄位先在前景取得焦點後，以剪貼簿 RTF 重測，結果相同。兩者都收到 `mouse` 背景點擊；`sky_click` 後，Electron 只記錄到欄位取得焦點，沒有 `mousedown`，Chrome 沒有任何事件。
+  - **回報：**12 次貼上中，11 次回傳 `verified=false`，包括 Firefox 貼上成功的 3 次；Chrome 欄位可由 AX 讀取時的 1 次回報 `OUTCOME_UNKNOWN`。沒有誤報成功。Chrome 與 Electron 也忽略 Command-V，但工具說明只提到原生 App。
+  - **剪貼簿：**每次都回報還原，前景未改變。原本只有 `public.rtf` 的合成項目，在 Firefox 貼上並還原後，多出 UTF-16 與 UTF-8 純文字類型；原因未查。
+  - **NOT RUN：**Chrome 與 Electron 的前景 Command-V 對照（使用者回到電腦前，工具以 `BUSY` 拒絕），因此尚未證實這兩個測試頁在前景可正常貼上；`verified=true` 的成功回報也沒有出現過。
 - **狀態：READY FOR OPT-IN（named-pasteboard synthetic receiver contract PASS；實際 GUI receiver acceptance 尚未執行）；本次 GUI 結果：NOT RUN。**`tests/ClipboardFileTransferTests.swift` 的 named-pasteboard integration 預設跳過；在具備 AppKit pasteboard service 的 host-permitted local process 中，以 `MACCONTROL_RUN_PRIVATE_PASTEBOARD_RECEIVER_TESTS=1` 執行，驗證 PNG／RTF bytes、privacy markers、原 synthetic item 還原與更新保護。此測試不碰 `NSPasteboard.general`、不開 GUI、不送 Cmd-V，也不代表實際 receiver pixel/style handling。
 - **環境與前置條件：**合成 AppKit receiver 可正常啟動；唯一合成 PNG／RTF 位於本次 `.build` 暫存目錄；接收欄位已確認焦點且不是密碼欄位；操作者準備了可安全還原的測試剪貼簿。
 - **操作步驟：**用最新 screenshot token 對 fixture 貼一次 PNG，再貼一次有固定 bold marker 的 RTF；receiver 檢查解碼 pixel hash 和 attributed text style。另在測試中途由另一個受控 fixture 改變剪貼簿，檢查不覆蓋較新資料。
@@ -620,7 +626,7 @@
 
 ### CLIP-02：`mac_paste_clipboard` 單一合成來源與變更保護
 
-- **最近實機結果（2026-12-23，macOS 27.3，與 CLIP-01 同一小程式，RTF）：貼上 FAIL，如實回報 PASS。**0.128.31 的行為與 CLIP-01 相同，合成來源貼上後還原。測試前剪貼簿為空，測後只清除合成內容。這次是手動操作，沒有使用下述 GUI runner；PNG：NOT RUN。
+- **最近實機結果（2026-12-23，macOS 27.3，與 CLIP-01 同一小程式，RTF）：貼上 FAIL，如實回報 PASS。**0.128.31 的行為與 CLIP-01 相同，合成來源貼上後還原。測試前剪貼簿為空，測後只清除合成內容。這次是手動操作，沒有使用下述 GUI runner；剪貼簿來源的 PNG：NOT RUN。瀏覽器類 App 的結果見 CLIP-01。
 - **GUI runner 通過標準已修正（2026-12-23；live run：NOT RUN）：**合成 receiver 不會插入任何內容，不論是否收到 Command-V，文字與游標都不變，所以 runner 現在只接受「沒有貼進去」的如實回報：`OUTCOME_UNKNOWN`、`event_posted=true`、`delivered=unknown`、`verified=false`，且剪貼簿已還原或回報保留了較新的內容。工具回報成功即為 FAIL。receiver 收到零次或一次 Command-V 都可接受，兩次以上為 FAIL。離線 contracts 11 項 PASS；修正後尚未在專用測試帳戶實際執行。
 - **狀態：PARTIAL LOCAL PASS（named-board source integration focused run：PASS；GUI payload consumption／receiver readback：NOT RUN）。**`MACCONTROL_RUN_NAMED_PASTEBOARD_SOURCE_TESTS=1` 明確 opt-in 執行 production `ClipboardFilePayload.readClipboard(formatName:from:)`；它只使用 UUID-unique synthetic named pasteboard，驗證 PNG／RTF bytes、`sourceChangeCount` 與 read-only operation 前後 board state。本機 host-permitted focused command：`MACCONTROL_RUN_NAMED_PASTEBOARD_SOURCE_TESTS=1 /Users/rudin_yu/codexworkspace/mac-control-mcp/.build/clipboard-source-baseline-default.lsPRpp/clipboard-file-transfer-tests`，輸出 `Named-pasteboard source integration passed.`；default-off focused compile/test 也 PASS。這項測試不啟動 MCP server、GUI 或 receiver，不讀寫 `NSPasteboard.general`、不送 Cmd-V、不碰第三方 App。changeCount race 仍由 deterministic injected-count unit tests 覆蓋，不以時序競爭測試模擬。`tests/test_clipboard_source_fixture_runner.py` 的 9 項 offline contracts 與完整本機 `scripts/ci.sh` 的既有通過紀錄不變；受限 opt-in GUI runner、實際 payload consumption 與 receiver readback 仍未執行／屬 known issue。
 - **環境與前置條件：**named-board integration 使用固定合成 PNG／RTF 與唯一 UUID 命名的 pasteboard，需明確設置 `MACCONTROL_RUN_NAMED_PASTEBOARD_SOURCE_TESTS=1` 並在可用的 AppKit pasteboard service 中執行。上述 host-permitted focused command 已 PASS，不需專用登入帳戶或 MCP／GUI。若要另跑 GUI receiver runner，仍只能在專用、可丟棄的測試使用者 session 執行，並先由操作者明確設置 `MACCONTROL_RUN_CLIPBOARD_SOURCE_FIXTURE=1`、`MACCONTROL_CLIPBOARD_SOURCE_FIXTURE_USER_IDLE=1`、`MACCONTROL_CLIPBOARD_SOURCE_FIXTURE_DEDICATED_ACCOUNT=1`，以及此 checkout `.build/` 內的本機 MCP server 和 `MACCONTROL_CLIPBOARD_SOURCE_FIXTURE_FORMAT=png` 或 `rtf`。runner 不驗證目前 OS 帳戶是否為專用帳戶；聲明必須屬實。任何一項缺少時，在啟動 server、fixture、輸入或存取 general pasteboard 前安全 skip。

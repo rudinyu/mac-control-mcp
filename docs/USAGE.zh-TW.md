@@ -320,7 +320,7 @@ PNG 限制為 16 MiB、解碼後最多 16,777,216 像素；RTF 限制為 4 MiB�
 
 來源驗證後，工具會像 `mac_paste_file` 一樣先保存現有剪貼簿，以便貼上後還原所有格式。此保存快照會在本機讀取原剪貼簿資料；送往目標貼上的來源 payload 只取指定格式，回應不包含任何剪貼簿內容。若來源讀取後、快照前或 Command-V 前剪貼簿改變，會保留較新內容且不送事件。臨時 payload 安裝後，沿用檔案貼上流程：只有變更計數未變才還原，較新的剪貼簿更新會保留。結果只含格式、位元組數與傳遞證據；`event_posted` 不代表 App 已收到或處理貼上。
 
-來源選取、位元組驗證與 changeCount 判斷以合成 payload 和 fake reader 離線測試；測試不存取具名或 general pasteboard。在真實的原生 macOS 文字欄，背景貼上的按鍵有送到，但被忽略。
+來源選取、位元組驗證與 changeCount 判斷以合成 payload 和 fake reader 離線測試；測試不存取具名或 general pasteboard。在真實的原生 macOS 文字欄，背景貼上的按鍵有送到，但被忽略。以本機網頁測試時，Chrome 與 Electron 也沒有執行貼上。Firefox 的欄位若先在前景取得焦點，可以貼上 PNG；RTF 只會貼成純文字。
 
 ### `mac_key`
 
