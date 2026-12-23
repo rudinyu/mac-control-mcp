@@ -439,6 +439,8 @@
 
 - **展開的 Save panel 實機結果（2026-12-23，已安裝的 0.128.33／build 265 加上修正後的 Python 流程，macOS 27.3，合成小程式，直欄檢視）：PASS。**完整視窗讀取以 `read_error` 中斷時，流程改讀視窗以下三層（`max_depth: 3`）；這一層完整，且檔名欄與 Save 按鈕必須是同一個、完整列出的父元素的子項。結果為 `receiver_verified`：檔名已核對，只按一次 Save，寫入 14 bytes 的合成檔案，前景未改變。呼叫由操作者以相同參數轉送。
   - **前一次嘗試：**檔名已寫入並核對，但按 Save 前視窗參照失效，流程以 `visual_handoff` 停止，沒有按 Save。當時前景 App 剛改變；推測是使用者操作觸發參照失效保護，未證實。
+- **直欄檢視的 Python 流程實機結果（2026-12-23，0.128.34／build 266，macOS 27.3，合成小程式）：安全停止 PASS。**`selected_filenames_status` 為 `unknown`，流程回報 `visual_handoff`，沒有按 Open，App 沒有收到開啟事件，前景未改變。
+- **圖庫檢視：不適用。**同一環境的 Open panel 檢視選單只有 Icons、List、Columns，沒有圖庫檢視。
 - **一次選多個檔案的實機結果（2026-12-23，0.128.34／build 266，macOS 27.3，合成小程式，列表檢視）：安全停止 PASS。**經使用者同意，把小程式切到前景，以 Command-點擊加選第二個檔案。`mac_dialog_inspect` 依畫面順序讀到兩個正確檔名；預期只有一個檔案的 Python 流程回報 `needs_review`，沒有按 Open，App 沒有收到開啟事件。呼叫由操作者以相同參數轉送。
 - **圖像檢視的 Open panel 實機結果（2026-12-23，已簽署、公證並安裝的 0.128.34／build 266，macOS 27.3，合成小程式）：PASS。**`mac_dialog_inspect` 由已選取圖示的標題讀到正確檔名，沒有讀取側邊欄或其他檔案的名稱。Python 流程結果為 `receiver_verified`：只按一次 Open，receiver 收到正確檔案且內容相符，前景未改變。呼叫由操作者以相同參數轉送。
 - **修正後 Python 流程實機結果（2026-12-23，已簽署、公證並安裝的 0.128.33／build 265，macOS 27.3，合成小程式的真實系統 panel，列表檢視）：Open PASS，Save PASS。**每個工具呼叫都由操作者以相同參數經既有的 mac-control 連線轉送，不是 Python 直接連線。
@@ -450,7 +452,7 @@
     - **直欄檢視：讀取檔名不支援。**`mac_dialog_inspect` 回報 `unknown`；Python 流程沒有在這個檢視執行。結構是每層資料夾各一個 `AXList`。
     - **選到其他檔案：PASS。**改選 `synthetic.rtf` 後讀到該名稱，Python 流程回報 `needs_review`，沒有按 Open。
     - **展開的 Save panel：安全停止 PASS，不支援完成儲存。**完整視窗讀取以 `read_error` 中斷，流程回報 `visual_handoff`，沒有改檔名，也沒有按 Save。
-  - **NOT RUN：**圖庫檢視（以小程式自己的設定值 4 開啟時仍是圖像檢視）；Python 直接連線（需要從測試程式啟動伺服器，屬於另一個權限身分）。
+  - **NOT RUN：**Python 直接連線（需要從測試程式啟動伺服器，屬於另一個權限身分）。
 - **修正前 Python 流程實機結果（2026-12-23，0.128.32／build 264，macOS 27.3，合成小程式的真實系統 panel，列表檢視）：Save PARTIAL，Open FAIL（安全停止）。**Python 流程的每個工具呼叫，都由操作者以相同參數經既有的 mac-control 連線轉送，不是 Python 直接連線。
   - **Save：**一次在按 Save 前以 `visual_handoff` 停止：視窗縮放按鈕內的空白 `AXGroup` 第二次讀取才出現（23 與 24 個元素），流程比對整個視窗而誤判面板改變。先多讀一次後重跑，得到 `receiver_verified`：檔名已核對、只按一次 Save、14 bytes 的合成檔案寫入，前景未改變。
   - **Open：**`selected_filenames_status` 為 `unknown`，流程以 `visual_handoff` 停止，沒有按 Open。原因是選取標示在列上，而程式只讀 `AXSelectedChildren`；側邊欄約 160 個元素，也超過 128 個節點與 6 層的上限。另外 `mac_ui_tree` 一次最多 200 個元素，流程要求的完整視窗內容不可能取得。

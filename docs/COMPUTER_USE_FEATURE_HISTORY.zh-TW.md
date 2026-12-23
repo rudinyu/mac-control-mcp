@@ -582,3 +582,5 @@
 **圖像檢視實機通過（2026-12-23，0.128.34／build 266）：**已簽署、公證並安裝。Python Open 流程在圖像檢視得到 `receiver_verified`，只按一次，檔案內容相符，前景未改變。
 
 **多選實機通過（2026-12-23，0.128.34／build 266）：**前景 Command-點擊選取兩個檔案後，兩個檔名都正確讀出；Python Open 流程回報 `needs_review`，沒有按 Open。
+
+**檔案面板檢視補測（2026-12-23，0.128.34／build 266）：**macOS 27.3 的 Open panel 沒有圖庫檢視，該項改為不適用。Python Open 流程在直欄檢視回報 `visual_handoff`，沒有按 Open。只剩 Python 直接連線未測。
