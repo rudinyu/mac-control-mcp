@@ -369,6 +369,33 @@ enum ClipboardStaging {
     }
 }
 
+/// Whether the field that should have received a paste shows it.
+enum PasteReadback: Equatable {
+    case changed
+    case unchanged
+    case unknown
+
+    struct State: Equatable {
+        let value: String?
+        let selectionLocation: Int?
+        let selectionLength: Int?
+        /// The value is only the start of a longer text.
+        let isPartial: Bool
+    }
+
+    /// An image can be left out of a field's text, so text alone never proves that nothing was pasted:
+    /// a paste also moves the insertion point.
+    static func compare(before: State?, after: State?) -> PasteReadback {
+        guard let before, let after else { return .unknown }
+        if let old = before.value, let new = after.value, old != new { return .changed }
+        guard let oldLocation = before.selectionLocation, let oldLength = before.selectionLength,
+              let newLocation = after.selectionLocation, let newLength = after.selectionLength else { return .unknown }
+        if oldLocation != newLocation || oldLength != newLength { return .changed }
+        guard before.value != nil, after.value != nil, !before.isPartial, !after.isPartial else { return .unknown }
+        return .unchanged
+    }
+}
+
 enum ClipboardRestorePolicy {
     static func newerClipboardChangeObserved(temporaryChangeCount: Int, currentChangeCount: Int) -> Bool {
         currentChangeCount != temporaryChangeCount

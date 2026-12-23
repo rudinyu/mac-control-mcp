@@ -289,9 +289,9 @@ PNG files are limited to 16 MiB and 16,777,216 decoded pixels; RTF files are lim
 {"file_path": "/absolute/path/diagram.png", "app": "TextEdit", "background": true, "screenshot_id": "latest-window-screenshot-id"}
 ```
 
-The tool saves the current clipboard (up to 40 MB), places only the selected file on it with transient/concealed markers, and posts Command-V to the exact background window. It restores the saved clipboard only when the pasteboard change count is unchanged; newer clipboard contents are left untouched when a change is observed before paste or restoration, and this is reported as `clipboard_change_preserved`. macOS has no atomic clipboard compare-and-swap, so a simultaneous clipboard write in the narrow interval around the system pasteboard write cannot be excluded. The result includes the format and byte count, but not the file path, name, or contents. `event_posted` does not confirm that the app received or handled the paste: `delivered` is `unknown` and `verified` is `false`. Inspect the target before retrying an unknown result.
+The tool saves the current clipboard (up to 40 MB), places only the selected file on it with transient/concealed markers, and posts Command-V to the exact background window. It restores the saved clipboard only when the pasteboard change count is unchanged; newer clipboard contents are left untouched when a change is observed before paste or restoration, and this is reported as `clipboard_change_preserved`. macOS has no atomic clipboard compare-and-swap, so a simultaneous clipboard write in the narrow interval around the system pasteboard write cannot be excluded. The result includes the format and byte count, but not the file path, name, or contents. `event_posted` does not confirm that the app received or handled the paste, and `delivered` is always `unknown`. `verified` is `true` only when the focused field's text or insertion point changed. Inspect the target before retrying an unknown result.
 
-This feature has only offline synthetic-file and protocol coverage; a real receiver-window GUI acceptance has not been run.
+Native macOS apps usually act on Command-V only while they are in front. When the focused field can be read and did not change, the call fails with `OUTCOME_UNKNOWN` and says so; repeating it does not help. This also applies to `mac_paste_clipboard`.
 
 ### `mac_paste_clipboard`
 
@@ -307,7 +307,7 @@ The source read requests only the selected pasteboard type from its single item.
 
 After source validation, the tool saves the existing clipboard so it can restore every format after the paste. This preservation snapshot reads the existing clipboard representations locally; the selected source payload is the only format returned to the paste flow, and no clipboard content is returned to the caller. If the source clipboard changes before the snapshot or before Command-V, the newer contents are left untouched and no event is posted. Once the temporary payload is installed, the existing file-paste checks apply: only an unchanged change count is restored, and a newer clipboard update is preserved. The result includes only the selected format and byte count plus delivery evidence. `event_posted` is not confirmation that the app received or handled the paste.
 
-The source selection, byte validation, and change-count decisions are tested offline with synthetic payloads and fake readers; tests do not access a named or general pasteboard. No real-app GUI acceptance has been run.
+The source selection, byte validation, and change-count decisions are tested offline with synthetic payloads and fake readers; tests do not access a named or general pasteboard. In a real native macOS text view, a background paste arrived but was ignored.
 
 ### `mac_key`
 
