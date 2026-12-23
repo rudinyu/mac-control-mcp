@@ -40,6 +40,7 @@
 
 ### CHAT-LINE-01：LINE 搜尋欄背景 AX 寫入、讀回與清理
 
+- **2026-12-23（0.128.35／build 267）：NOT RUN。**LINE 的使用詢問需要使用者本人回答，詢問未獲回答，工具回 `PERMISSION_DENIED`，沒有讀取或送出任何內容。
 - **狀態：READY；本次結果：PARTIAL PASS（2026-12-17；直接 MacControl 工具探測，未執行列出的 harness）。**既有入口：[`tests/test_app_compatibility.py`](../tests/test_app_compatibility.py)、[LINE／WeChat 相容性 harness](APP_COMPATIBILITY_HARNESS.zh-TW.md)。
 - **環境與前置條件：**ACC-PRE-01 通過；LINE 已由使用者開啟且留在背景；指定唯一主視窗；搜尋欄為空；能讀到 LINE 與 macOS 版本。
 - **操作步驟：**先以 `run_native_search_recipe_with_visual_handoff(..., recipe_name="line", app="LINE", value=<合成標記>)` 使用既有 MCP session 執行；記錄 `mac_find.app_version` 及 call sequence。只有版本精確為配方觀察值 `26.6.0` 時才允許一次背景 `set_value`、等待與獨立讀回，並以新 AX tree 清除標記。若版本為 `null`、缺欄或不同，應只取得一張同 App 背景截圖且 `action_attempted=false`；先檢視影像，畫面不可用或搜尋欄不明確即停止，不送視覺輸入。
@@ -55,6 +56,7 @@
 
 ### CHAT-WECHAT-01：WeChat `Search` 搜尋欄背景 AX 驗收
 
+- **2026-12-23（0.128.35／build 267）：NOT RUN。**WeChat 的使用詢問需要使用者本人回答，詢問未獲回答，工具回 `PERMISSION_DENIED`，沒有讀取或送出任何內容。
 - **狀態：READY；本次結果：AX 子測試 PASS／整體驗收 INCOMPLETE（2026-12-17；直接 MacControl 工具探測，未執行列出的 harness）。**
 - **環境與前置條件：**同 CHAT-LINE-01；WeChat 搜尋欄為空且唯一，驗證角色可為 `AXTextArea`，標籤須符合 `Search`。
 - **操作步驟：**先以 `run_native_search_recipe_with_visual_handoff(..., recipe_name="wechat", app="WeChat", value=<合成標記>)` 使用既有 MCP session 執行；記錄 `mac_find.app_version` 及 call sequence。只有版本精確為配方觀察值 `4.2.1` 時才允許一次背景 `set_value`、等待與獨立讀回，再按條件清理。若版本為 `null`、缺欄或不同，應只取得一張同 App 背景截圖且 `action_attempted=false`；先檢視影像，畫面不可用或搜尋欄不明確即停止，不送視覺輸入。
@@ -104,6 +106,7 @@
 
 ### INPUT-BG-01：合成 AppKit 背景 AX 與鍵鼠接收
 
+- **AX ref 過期後的截圖備援（2026-12-23，已安裝的 0.128.35／build 267，macOS 27.3，合成小程式）：FAIL，KNOWN ISSUE。**截圖後，小程式用一個外觀、標題與位置相同的新視窗取代原視窗，原視窗已不在畫面上。以舊截圖呼叫背景 `mac_mouse` 時，工具仍向舊視窗送出一次點擊，回報 `delivered="unknown"`，沒有先拒絕。新舊視窗的 checkbox 都沒有收到。讀程式的判斷：`requireScreenshotWindowIdentityStillCurrent` 只在沒有 AX element 時檢查視窗仍在畫面上，而 ScreenCaptureKit 清單包含已隱藏的視窗。視窗仍可見、只有 ref 過期的正向情況未測到。由對話直接呼叫工具，未使用案例的 runner。
 - **狀態：PARTIAL PASS（2026-12-21：標準 fixture 背景 AX／明確截圖滑鼠與鍵盤已通過；repo-built server 的 AX-opaque Computer Use 完整 runner PASS）。**native checkbox 的 auto `mac_mouse` 本次走 AXPress 並讀回 on，因此該自動 fallback 分支沒有被觸發；同一 fixture 另以明確 `method=mouse` 與 AX-opaque `mac_computer_use` 驗證視覺路徑。入口：[`tests/test_background_input_fixture.py`](../tests/test_background_input_fixture.py)。runner 對確認未送達的 `APP_NOT_FOUND` 有 exact-path fallback 合約測試；若 fallback 被使用，`mac_launch_app` 冷啟動與 reuse 不算驗收。
 - **環境與前置條件：**ACC-PRE-01 通過；`$PWD/.build/mac-control-mcp` 是新 build；測試以唯一暫存 AppKit fixture 執行。先確認桌面無人操作、前景 App 已知且游標穩定。
 - **操作步驟：**依 runner 頂端範例設定 `MACCONTROL_BACKGROUND_GUI_USER_IDLE=1`、`MACCONTROL_RUN_BACKGROUND_GUI=1`、`MAC_CONTROL_SERVER`。先確認本機 protocol initialization instructions contract，再以 fixture 的空白欄位／按鈕做 AX set/readback。AX-opaque 視覺路徑從同一個精確 App 的 `mac_computer_use action=screenshot`、`background:true` 開始；檢查影像後才用該張圖的新鮮 `screenshot_id` 執行一個動作，並檢查動作回傳影像後才繼續。每次沿用同一 App／視窗／模式，不重用過期 ID；後續 type/key 也用最新的 `mac_computer_use screenshot_id` 呼叫 `action=type`／`action=key`。`mac_computer_use screenshot_id` 不可交給 legacy `mac_mouse`／`mac_key`／`mac_type_text`；次要 legacy 路徑每次輸入前都要另取新鮮 `mac_screenshot`／`mac_screenshot_markup`，且其精確 `screenshot_id` 只用於一次對應 legacy 工具呼叫。再測背景 click、Unicode type 及 Enter receiver 計數，各動作後讀取獨立 receiver receipt。可以分別執行預設 AX 路徑及 `MACCONTROL_FIXTURE_COMPUTER_USE_ONLY=1` 的 AX-opaque 視覺路徑。先通過本機 protocol contract 與合成 AppKit fixture 才進行 LINE／WeChat acceptance；real-device acceptance 仍是最後階段。
@@ -166,6 +169,7 @@
 
 ### WIN-01：已顯示視窗被遮住後仍持續更新
 
+- **部分實機結果（2026-12-23，已安裝的 0.128.35／build 267，macOS 27.3，合成小程式）：keep-alive 未啟用，KNOWN ISSUE；遮住後讀取 PASS。**合成視窗沒有被任何 App 遮住時，`keep_alive_when_occluded` 三次都回 `not_armed`（一次在前景、兩次在背景；其中一次背景呼叫時的視窗順序沒有記錄）。原因是「通知中心」有一個蓋滿螢幕的透明視窗（layer 23、alpha 1），被算成遮擋物。沒有 keep-alive 時，視窗被另一個合成 App 完全蓋住，新內容 `READY TEXT` 仍能從背景截圖讀回，背景點擊也恰好送達一次，前景未變；這是一般 AppKit 視窗，不代表 Chromium 或其他 Space。由對話直接呼叫工具，未使用案例的 runner。
 - **狀態：runner contract 已完成；live acceptance 因 operation-prompt／sandbox 環境限制 BLOCKED。**入口：[`tests/test_chromium_window_occlusion_keep_alive.py`](../tests/test_chromium_window_occlusion_keep_alive.py)。Crash/restart cleanup 另由 [`tests/test_occlusion_crash_recovery.py`](../tests/test_occlusion_crash_recovery.py) 覆蓋。Electron、其他 Space、LINE 與 WeChat 尚未納入此 runner。
 - **環境與前置條件：**登入中的同一使用者 session；具備 Screen Recording 和 Accessibility；本地無其他 keep-alive journal；可用支援該 macOS 的 SkyLight 路徑；只用合成 Chromium/Electron/AppKit 窗口。
 - **操作步驟：**先讓合成頁可見並持續更新；呼叫 `mac_computer_use` 的受支援遮蔽保持選項後，以另一個安全測試 App 覆蓋，再用新的 capture 讀取後續隨機標記。分開測同一 Space 覆蓋和其他 Space；結束時關閉 fixture／server並確認釋放狀態。
@@ -314,6 +318,7 @@
 
 ### VIS-01：標記截圖、人工選點與一次性 token
 
+- **拖曳穿過徽章（2026-12-23，已安裝的 0.128.35／build 267，macOS 27.3，合成小程式）：PASS。**拖曳路徑碰到編號徽章時回 `ACTION_UNSUPPORTED`，接收端沒有任何事件；不碰徽章的對照拖曳收到按下 1 次、拖曳 12 次、放開 1 次。由對話直接呼叫工具，未使用案例的 runner。
 - **實機結果（2026-12-23，已安裝的 0.128.34／build 266，macOS 27.3，合成小程式）：PASS（未測拖曳穿過徽章）。**五個候選的編號、徽章與文字範圍對應正確；點徽章在送出前被拒絕，且同一張截圖隨即失效；重用舊截圖被拒絕，接收端次數不變。由對話直接呼叫工具，未使用案例的 runner。
 - **狀態：synthetic receiver runner 與 metadata contract 完成；GUI acceptance NOT RUN。**入口：[`tests/test_visual_candidate_gui.py`](../tests/test_visual_candidate_gui.py)。執行需明確聲明閒置桌面：`MACCONTROL_RUN_VISUAL_CANDIDATE_GUI=1 MACCONTROL_VISUAL_CANDIDATE_USER_IDLE=1 MAC_CONTROL_SERVER="$PWD/.build/mac-control-mcp" python3 -B tests/test_visual_candidate_gui.py`。預設 local CI 不啟動 GUI。
 - **環境與前置條件：**使用背景 AppKit fixture 的唯一色塊／button，取得完整新背景截圖；不在 LINE／WeChat 做此案。
@@ -324,6 +329,7 @@
 
 ### VIS-02：以 OCR 候選索引執行背景單擊
 
+- **負向參數（2026-12-23，已安裝的 0.128.35／build 267，macOS 27.3，合成小程式）：部分 PASS。**`number_ocr_candidates` 搭配 `ocr:false`，以及超出影像的遮罩，都回 `INVALID_ARGS`，沒有產生截圖。索引 0、101 或與 x／y 並用等參數未在實機測試。由對話直接呼叫工具，未使用案例的 runner。
 - **實機結果（2026-12-23，已安裝的 0.128.34／build 266，macOS 27.3，合成小程式）：PASS（未測全部負向參數）。**只傳 `ocr_candidate_index` 的 `method=mouse` 點擊恰好送達一次，標籤變為 `CLICK RECEIVED`；重新截圖後以 `method=auto` 再點一次，實際走滑鼠路徑，也恰好一次；前景與游標未變。由對話直接呼叫工具，未使用案例的 runner。
 - **狀態：synthetic receiver runner 與 route contract 完成；GUI acceptance NOT RUN。**入口：[`tests/test_visual_candidate_gui.py`](../tests/test_visual_candidate_gui.py)，與 VIS-01 共用明確 opt-in 命令：`MACCONTROL_RUN_VISUAL_CANDIDATE_GUI=1 MACCONTROL_VISUAL_CANDIDATE_USER_IDLE=1 MAC_CONTROL_SERVER="$PWD/.build/mac-control-mcp" python3 -B tests/test_visual_candidate_gui.py`。預設 local CI 不啟動 GUI。
 - **環境與前置條件：**使用專案的背景 AppKit fixture，其可點擊合成目標內含 `CLICK TARGET` 與狀態文字；接收端只記錄 click 次數和固定 marker，不記文字或座標。解鎖桌面，確認 Accessibility、Screen Recording 及必要 event-post 權限已由操作者預先授予；測試不修改權限，也不使用 LINE／WeChat 或真實對話。
@@ -367,6 +373,7 @@
 
 ### AX-TEXT-01：合成文字編輯器精確選取範圍／游標位置
 
+- **組合字（2026-12-23，已安裝的 0.128.35／build 267，macOS 27.3，合成小程式）：PASS。**欄位含兩個 `x`＋U+0302；以前文指定第二個，選取為 UTF-16 (8, 2)，與接收端一致，內容不變。只選 `x` 會切開組合字，回 `INVALID_ARGS`；沒有前後文時因重複而拒絕。由對話直接呼叫工具，未使用案例的 runner。
 - **實機結果（2026-12-23，已安裝的 0.128.34／build 266，macOS 27.3，合成小程式）：PASS（組合字未測）。**含 emoji 的文字中，第二個「目標句」選取為 UTF-16 (16, 3)，游標放在其前方為 (16, 0)，與接收端一致；沒有前後文時因重複而拒絕。原本含組合字的欄位因操作端只能送出單一字元形式，精確比對後拒絕，沒有改變選取。由對話直接呼叫工具，未使用案例的 runner。
 - **狀態：NOT RUN（live receiver acceptance 尚未執行）。**runner 有 guarded exact-path fallback：只有 `mac_launch_app` 明確回 `APP_NOT_FOUND` 且 `delivered:false`，並確認桌面、前景、游標與唯一 UUID fixture path 均未變時，才用 `/usr/bin/open -g -n` 啟動一次。使用 fallback 時不代表 `mac_launch_app` cold launch／reuse 已驗收。入口：[`tests/test_ax_text_selection_gui.py`](../tests/test_ax_text_selection_gui.py)。
 - **環境與前置條件：**閒置、解鎖桌面；已授權 Accessibility；server 與 fixture 必須處於同一登入 session；合成編輯器含兩處相同短句、繁中、組合字與 emoji；焦點由 fixture 自行設定並確認。
@@ -419,6 +426,7 @@
 
 ### MENU-02：合成 submenu 展開與 leaf receiver 計數
 
+- **延後產生的 submenu（2026-12-23，已安裝的 0.128.35／build 267，macOS 27.3，合成小程式）：PASS。**submenu 內容在開啟前是空的，讀取時由 App 自行填入；`File → Lazy → Deep` 按一次，接收端恰好收到一次。工具不需要送出展開的 AXPress，所以展開動作本身仍未測到。由對話直接呼叫工具，未使用案例的 runner。
 - **實機結果（2026-12-23，已安裝的 0.128.34／build 266，macOS 27.3，合成小程式）：FAIL，已在 0.128.35 修正。同日以已安裝的 0.128.35／build 267 重測 PASS：`File → More → Recent` 的 `press_target` 送出一次，接收端恰好收到一次。展開 submenu 仍未測到。**以下為 0.128.34 的結果：`open_submenus` 因子選單已可讀取而不需送出 AXPress，展開動作本身未測到。`press_target` 對兩個不同項目都回 `PERMISSION_DENIED`，沒有送出按下：在預設的詢問模式下，按下前的複查會尋找此工具沒有的 `ref`，因此一律拒絕。由對話直接呼叫工具，未使用案例的 runner。
 - **狀態：LOCAL SYNTHETIC COVERAGE ADDED（0.108.23/build 156；離線 AppKit fixture 加入 deterministic path/action cases，opt-in AX/MCP fixture 加入 receiver-backed submenu／leaf cases）；2026-12-18 host-permitted mutation opt-in 未能確認 fixture 前景、未進入 AXPress；real-device 與 production AX/MCP acceptance：NOT RUN，KNOWN ISSUE。**menu runner 13/13、離線 `MenuPathTests` 與 `MenuPathAppKitIntegration` 通過；完整本機 `scripts/ci.sh` 的 host-permitted 重試 exit 0，GUI opt-in 預設跳過，詳見 MENU-01 的 local CI 重跑紀錄。
 - **離線重跑：**`scripts/ci.sh` 會執行 `MenuPathAppKitIntegration`：核對 `File → Export` 與 `File → More → Recent` 完整解析、唯讀預設零 target/action、只 dispatch 精確選中的 `File`／`More` intermediate、只 dispatch `Export` leaf，並驗證一個 synthetic action effect 雖有 attempt/ack，product-side receiver confirmation 仍未知且不重送。此測試只用 in-memory `NSMenu`／`NSApplication.sendAction`，不呼叫 AX、MCP 或 GUI。
@@ -433,6 +441,7 @@
 
 ### DOCK-01：合成一般 App 的 Dock item 唯讀發現
 
+- **同名 App（2026-12-23，已安裝的 0.128.35／build 267，macOS 27.3，合成小程式）：PASS。**唯一時回 `found`，bundle ID 與 PID 相符；兩個不同 bundle ID、同名的 App 同時執行時，指定其中一個仍回 `unknown`、`complete=false`、`item=null`。App 檔名與 App 名稱不同時，Dock 顯示檔名，工具回 `none`，不猜測。由對話直接呼叫工具，未使用案例的 runner。
 - **實機結果（2026-12-23，已安裝的 0.128.34／build 266，macOS 27.3，合成小程式）：PASS。**由已授權的 Helper 找到唯一的執行中項目，bundle ID 與 PID 相符。同名 App 的情況未測。由對話直接呼叫工具，未使用案例的 runner。
 - **狀態：RUNNER READY；本次實機 Dock 結果：SAFE SKIP（2026-12-18）／KNOWN ISSUE。**合成 `mac_dock_app_item` discovery／schema contract 已有本機測試；[`tests/test_dock_app_item_acceptance.py`](../tests/test_dock_app_item_acceptance.py) 會以唯一 `.build` 暫存目錄編譯 [`tests/DockAppItemAcceptanceFixture.swift`](../tests/DockAppItemAcceptanceFixture.swift)，再建立唯一暫存的 regular App。CI 只跑 runner self-test 和 default-skip，不啟動 MCP server 或 GUI。此狀態不代表 Dock 的實際 AXList／屬性已驗收。
 - **環境與前置條件：**使用者確認本機桌面閒置後，設定 `MACCONTROL_RUN_DOCK_APP_ITEM_ACCEPTANCE=1` 及 `MACCONTROL_DOCK_APP_ITEM_USER_IDLE=1` 兩個精確環境值。runner 先啟動一個本機 MCP stdio session，並在同一 session 呼叫 `mac_status`；只有 `accessibility=true`、`screen_locked=false`、`display_available=true`、`curtain_state="off"`，且前景 App 身分與游標位置可讀時，才建立 build/package 並啟動 fixture。安全 preflight 未通過時不編譯、不 package、不啟動 fixture child、不呼叫 `mac_dock_app_item`。唯一 build 目錄不覆寫既有 `.build` 產物；只啟動合成 `.regular` App，不開啟 LINE、WeChat 或任何第三方 UI。
@@ -633,6 +642,7 @@
 
 ### GESTURE-01：修飾鍵點擊、拖曳路徑與限時按住
 
+- **前景（`background:false`）點擊（2026-12-23，已安裝的 0.128.35／build 267，macOS 27.3，合成小程式）：FAIL，KNOWN ISSUE。**目標在最前面、該點沒有東西遮住時，`mac_computer_use` 點擊仍回 `STALE_SCREENSHOT`「covered by another visible window」，沒有送出事件。原因與 WIN-01 相同：通知中心的全螢幕透明視窗被當成遮擋物。只測了點擊；拖曳走同一個檢查。由對話直接呼叫工具，未使用案例的 runner。
 - **狀態：合成 GUI receiver acceptance PASS（24 個 runner contract tests：PASS）；cancel-time release race NOT RUN。**入口：[背景輸入 fixture](../tests/test_background_input_fixture.py)。此為本機合成 AppKit acceptance，真實 App 驗收仍留在最後階段。
 - **環境與前置條件：**runner 建立唯一暫存 UUID fixture；`mac_launch_app` 正常啟動時照常驗證 cold launch／reuse，僅在確認未送達的 `APP_NOT_FOUND` 才使用 exact-path fallback。合成清單／畫布有固定選取及筆畫計數；server 與 fixture 位於同一登入 desktop。
 - **操作步驟：**先測 modifier click down/up mask，再測經過三個 synthetic waypoints 的 drag；分別以 hold_ms 測 click/key，取消前確認有 receiver reset。每次都使用 fresh screenshot ID；取消後執行一個乾淨 baseline click 檢查是否殘留按鍵或滑鼠按下。
