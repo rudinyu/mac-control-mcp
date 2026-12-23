@@ -574,3 +574,5 @@
 **0.128.33（build 265，2026-12-23）真實開啟／儲存面板：**以 0.128.32 實機執行 Python 流程時，Save 一次因視窗按鈕內容變動而誤停、一次完成；Open 讀不到選取檔名而安全停止。修正：`mac_dialog_inspect` 讀取 outline／table 的已選取列，沒有 `AXFilename` 時採用列中唯一文字欄顯示的名稱，並接受 macOS 的面板服務程序；Python 流程只比對面板本身，Open 面板內容過多時改用淺層讀取與面板內按鈕搜尋。不明確時仍停止且不按。只有本機測試，實機 NOT RUN。同日以合成小程式確認貼上成功會回報 `verified=true`。
 
 **Python Open／Save 流程實機通過（2026-12-23，0.128.33／build 265）：**已簽署、公證並安裝。Open 首次因檔案列表固定回報 `read_error` 而安全停止；Python 流程改為此時也用淺層讀取與面板內按鈕搜尋後，Open 與 Save 都得到 `receiver_verified`，各只按一次，前景未改變。只改 Python，版本不變。另一次 Open 因小程式跳到前景、參照失效而回報 `outcome_unknown`，檔案其實已正確開啟，沒有重按。
+
+**其他面板檢視實測（2026-12-23，0.128.33／build 265）：**圖像與直欄檢視讀不到選取檔名；Python 流程在圖像檢視、選到其他檔案、展開的 Save panel 都安全停止，沒有按 Open 或 Save。多選、圖庫檢視與 Python 直接連線 NOT RUN。
