@@ -566,3 +566,5 @@
 **瀏覽器類 App 背景貼上實測（2026-12-23，0.128.31／build 263，合成網頁，獨立副本）PARTIAL：**Firefox 162 在欄位先於前景對焦後，可在背景貼上 PNG 與 RTF 的純文字，RTF 樣式遺失。Chrome 159 與 Electron 43 的 RTF、PNG 都 FAIL：網頁收得到一般字母鍵，收不到 Command-V。沒有誤報成功，但 Firefox 貼上成功也只回報 `verified=false`。前景 Command-V 對照與 `verified=true` 回報 NOT RUN。細節見驗收案例 CLIP-01。
 
 **0.128.32（build 264，2026-12-23）背景貼上說明：**兩個貼上工具的描述、未驗證訊息與 `OUTCOME_UNKNOWN` 訊息，改為說明許多 App（包括原生 macOS、Chrome 和 Electron App）在背景會忽略 Command-V。只改文字，貼上行為不變。
+
+**剪貼簿還原後多出純文字類型（2026-12-23，只改文件）：**確認是 macOS 替 RTF 自動提供的純文字版本，與還原程式無關；不修改程式。0.128.32 已簽署、公證並安裝。
