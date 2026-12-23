@@ -98,6 +98,49 @@ result = await run_native_search_field_workflow_async(
 
 `mac_ax_action` 必須使用該次 `mac_find` 的新 ref 及 `background:true`，最多呼叫一次；`mac_wait` 以新值等待，且要求唯一欄位的標籤與讀值都符合，之後仍須再做一次完整 `mac_find` 獨立讀回。前景變化、取消、逾時、permission/error 或未知 action outcome 不會降級成視覺重試；未知 outcome 只做一次 fresh read，不重送。輸出只含固定狀態與布林值，不含 app label、query 或讀回文字。既有 fake transport 單元測試涵蓋 sync／async 順序、身份和格式、歧義／截斷、handoff、unknown outcome、timeout／cancel 及隱私（21 項通過）。新增的 `tests/test_maccontrol_native_app_workflow_integration.py` 另以 production `MacControlMCPSession` 與 `AsyncMacControlMCPSession`，各自連接專用 synthetic child fixture `tests/fixtures/fake_native_ax_workflow_mcp_server.py`，驗證成功與 unknown outcome 的精確工具順序和 arguments（4 項通過）；fixture 只在記憶體核對請求，不寫入 marker，四個子程序都由 session 關閉並回收。這只驗證本機 stdio client 與 workflow helper 的接合，沒有呼叫 production MacControl handler、真實 MCP server、GUI、TCC、真實 App 或第三方對話；real-device acceptance 仍為 NOT RUN。
 
+### 找到並開啟指定的聊天對話
+
+`clients/maccontrol_chat_conversation.py` 的 `open_chat_conversation(...)` 與 async 版本，在背景搜尋一個名稱，開啟唯一相符的對話，並可留下未送出的草稿。它不按任何按鍵，也不會送出訊息。
+
+```python
+from clients.maccontrol_chat_conversation import open_chat_conversation
+
+result = open_chat_conversation(
+    existing_mcp_tools_call,
+    app="Synthetic Chat",
+    conversation="測試小林",
+    search_role="AXTextField",
+    search_label="搜尋聊天和訊息",
+    composer_label="Message",       # 訊息輸入框的 AX 標題或描述
+    draft="synthetic draft",        # 省略時只開啟對話
+)
+summary = result.as_dict()           # 只有固定狀態、數量與布林值，不含名稱或訊息
+```
+
+**開啟對話可能使訊息變成已讀，呼叫前須取得使用者同意。**
+
+1. 搜尋欄必須唯一且原本是空的。流程依截圖點擊它，並由伺服器確認焦點後才輸入名稱。
+2. 結果必須已依名稱篩選（搜尋前不含該名稱的文字至少消失一半），且連續三張截圖相同，才開始比對。
+3. 只有剛好一個名稱完全相符、它位於該列的名稱位置（不是訊息預覽），而且看得到清單結尾，才點擊一次。全形與半形視為相同，大小寫視為不同。
+4. 標題必須在兩張截圖中完全相符，且訊息輸入框是空的，才寫入草稿；之後讀回，並再核對一次標題。所有欄位只在截圖的那個視窗內尋找，不會用到同一 App 的其他視窗。
+
+| 狀態 | 意思 |
+| --- | --- |
+| `opened`／`draft_ready` | 對話已開啟並核對標題／草稿也已讀回，尚未送出 |
+| `stopped` | 有一項核對不成立而停止；`reason` 說明原因，例如 `conversation_ambiguous`、`results_may_continue` |
+| `outcome_unknown` | 某一步可能已生效但無法確認，例如點擊後標題不符（`title_not_confirmed`）；不會重試，請先查看畫面 |
+| `cancelled` | 呼叫端取消 |
+
+`search_text_left` 為 true 時，名稱可能仍留在搜尋欄，流程不會自動清除。
+
+**限制：**
+
+- 視窗必須完整顯示，可以在背景；只有 Stage Manager 縮圖時，會在輸入前停止。
+- 結果多到占滿視窗，或出現「顯示更多」之類的文字時會停止，不會捲動尋找。被收合但沒有這類文字的同名對話無法發現。
+- 名稱與預覽靠上下間距分辨；版面不同的 App 可能因此停止，須先實測。
+- 群組標題若附上人數等文字，就不算完全相符，會在寫草稿前停止。
+- 只用合成聊天視窗測過；LINE 與 WeChat 尚未測試，也沒有配方。沒有命令列入口。
+
 ### LINE 與 WeChat 固定搜尋配方
 
 `clients/maccontrol_native_search_recipes.py` 提供 `run_native_search_recipe(...)` 與 async 版本，使用呼叫端既有的 MCP session transport。配方固定使用相容性紀錄中的 exact locator：LINE 26.6.0 的 `LINE`／`AXTextField`／繁體中文標籤「搜尋聊天和訊息」，以及 WeChat 4.2.1 的 `WeChat`／`AXTextArea`／英文標籤 `Search`。配方會把記錄版本作為 `expected_app_version`；只有完整且結構有效的 runtime `mac_find.app_version` 完全相符才會進行背景 `set_value`。完整回覆中版本欄位缺漏、為 `null` 或不同時，使用既有 `visual_handoff`，不派送 AX mutation；截斷或格式錯誤的 AX 結果會直接停止，不交接。版本、app 顯示名稱和標籤文字是先前觀察記錄，配方不推測 App 語系。執行時也要求 app 名稱精確符合配方，並沿用上方 helper 的完整唯一定位、有界等待和新 ref 獨立讀回。它不按 Enter、不選搜尋結果、不觸碰聊天輸入框，也不送出訊息。
