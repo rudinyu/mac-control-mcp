@@ -62,6 +62,11 @@ enum ScreenshotWindowIdentity {
                            sameFrame: sameFrame.count, sameTitle: sameTitle.count)
     }
 
+    /// ScreenCaptureKit lists hidden windows too, so being on screen needs its own proof.
+    static func isOnScreen(windowID: UInt32, ownerPID: Int32, onScreenWindows: [Window]) -> Bool {
+        onScreenWindows.filter { $0.windowID == windowID && $0.ownerPID == ownerPID }.count == 1
+    }
+
     static func skyLightCaptureIsEligible(
         accessibilityWindowID: UInt32?, windowID: UInt32, accessibilityMinimized: Bool?,
         applicationHidden: Bool?, capturedWindow: QuartzWindow?

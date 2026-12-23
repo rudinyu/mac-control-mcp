@@ -72,6 +72,13 @@ struct ScreenshotWindowIdentityTests {
         let ambiguous = matchCounts([exact, exact], frame: frame)
         precondition(ambiguous.sameTitle == 2 && !ambiguous.hasUniqueExactMatch,
                      "ambiguous duplicate windows must fail closed")
+        let twin = candidate(windowID: 8, ownerPID: 44, frame: frame, title: "Editor")
+        precondition(ScreenshotWindowIdentity.isOnScreen(windowID: 7, ownerPID: 44, onScreenWindows: [twin, exact]))
+        precondition(!ScreenshotWindowIdentity.isOnScreen(windowID: 7, ownerPID: 44, onScreenWindows: [twin]),
+                     "an identical replacement must not stand in for a hidden window")
+        precondition(!ScreenshotWindowIdentity.isOnScreen(windowID: 7, ownerPID: 45, onScreenWindows: [exact]))
+        precondition(!ScreenshotWindowIdentity.isOnScreen(windowID: 7, ownerPID: 44, onScreenWindows: []),
+                     "an unreadable window list must fail closed")
         precondition(ScreenshotWindowIdentity.titlesMatch("  Editor\n", "Editor"))
         precondition(ScreenshotWindowIdentity.titlesMatch(nil, " \n"))
 

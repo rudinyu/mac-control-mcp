@@ -9,6 +9,7 @@ import tempfile
 import time
 import unittest
 import uuid
+from pathlib import Path
 
 from tool_descriptions import check_output_schemas, check_structured_result, check_tool_descriptions
 from protocol_environment import NO_DESKTOP_SESSION, desktop_session_missing, is_locked_desktop_unavailable
@@ -2478,6 +2479,16 @@ class BackgroundMouseFallbackSourceContractTests(unittest.TestCase):
         self.assertIn("provenNotSentAXErrors.contains(axError)", unsupported_fallback)
         self.assertIn("throw AXMouseUnavailable()", unsupported_fallback)
 
+    def test_overlay_check_works_without_an_application_object(self):
+        # The public AppKit query always answers 0 in this helper, so using it would refuse every click.
+        sources = Path(__file__).resolve().parents[1] / "Sources/MacControl"
+        screen = (sources / "ComputerUseScreen.swift").read_text(encoding="utf-8")
+        self.assertEqual(screen.count("hitTest: WindowServerHitTest.window(at:)"), 2)
+        self.assertNotIn("NSWindow.windowNumber(at:", screen)
+        server = (sources / "MacControl.swift").read_text(encoding="utf-8")
+        owner = server[server.index("private func windowOwner(at"):server.index("private func approvedFrontApp(")]
+        self.assertLess(owner.index("WindowServerHitTest.window(at: point)"), owner.index("windows?.first"))
+
     def test_pre_ax_stale_window_ref_requires_exact_identity_before_visual_route(self):
         preflight = self.background_input_window
         self.assertIn("allowStaleAXWindowRefForVisualFallback", preflight)
@@ -2500,6 +2511,11 @@ class BackgroundMouseFallbackSourceContractTests(unittest.TestCase):
         self.assertIn("target.captureMethod == .skyLight", identity)
         self.assertIn("matches.hasUniqueExactMatch", identity)
         self.assertIn("visibleMatches.hasUniqueExactMatch", identity)
+        # Every fallback must prove the window is still on screen, not only one without an AX element.
+        self.assertLess(identity.index("guard ScreenshotWindowIdentity.isOnScreen("),
+                        identity.index("if target.element == nil"))
+        # Panels and dialogs use other window layers and can be captured too.
+        self.assertIn("onScreenQuartzWindows(anyLayer: true)", identity)
 
         self.assertIn("if input.staleAXWindowRef", self.mouse_dispatch)
         self.assertIn("catch let failure as ToolFailure where failure.kind == .staleRef", self.mouse_dispatch)
