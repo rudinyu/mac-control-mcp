@@ -24,7 +24,7 @@ import unicodedata
 from pathlib import Path
 from typing import Any
 
-from protocol_environment import desktop_session_missing
+from protocol_environment import desktop_session_missing, waits_for_approval
 
 
 APPS = {
@@ -99,6 +99,7 @@ class MCPClient:
         self.selector = selectors.DefaultSelector()
         self.selector.register(self.process.stdout, selectors.EVENT_READ)
 
+    @waits_for_approval
     def request(self, method: str, params: dict[str, Any] | None = None, timeout: float = 30) -> dict[str, Any]:
         self.next_id += 1
         request_id = self.next_id

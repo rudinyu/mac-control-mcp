@@ -184,8 +184,10 @@ final class CurtainCoordinator: ObservableObject {
     private func advanceTransition() {
         guard let target = transitionTarget else { return }
         do {
-            if transitionIsAgentRequest,
-               UserHandoffCoordinator.shared.isPaused || UserHandoffCoordinator.shared.isChanging {
+            let handoff = UserHandoffCoordinator.shared
+            let step = CurtainHandoffPolicy.step(agentRequest: transitionIsAgentRequest, isPaused: handoff.isPaused,
+                                                 isChanging: handoff.isChanging, holdsInputLock: handoff.holdsInputLock)
+            if step == .abandon {
                 // The user took control while this request waited for input to drain. No panel is up yet.
                 transitionTimer?.invalidate()
                 transitionTimer = nil
@@ -194,9 +196,7 @@ final class CurtainCoordinator: ObservableObject {
                 phase = .off
                 return
             }
-            // A paused handoff keeps the input lock in this app, so input has already drained. Waiting for it here
-            // would leave the displays covered until control is returned from a menu bar the curtain hides.
-            let handoffHoldsInputLock = UserHandoffCoordinator.shared.holdsInputLock
+            let handoffHoldsInputLock = step == .useHeldInputLock
             guard try handoffHoldsInputLock || inputLock.tryLock() else {
                 if Date() >= (transitionDeadline ?? .distantPast) {
                     transitionTimer?.invalidate()
@@ -275,9 +275,10 @@ final class CurtainCoordinator: ObservableObject {
         guard let deadline else { return }
         // The MCP server checks this too. Check again here because the session may lock between its request and
         // this timer tick; consuming while locked discards the request so unlocking cannot activate it later.
-        guard phase == .off, !sessionIsLocked, Date() < deadline else { return }
-        // Agents may not cover the displays of a user who has taken control.
-        guard !UserHandoffCoordinator.shared.isPaused, !UserHandoffCoordinator.shared.isChanging else { return }
+        guard CurtainHandoffPolicy.acceptsAgentRequest(phase: phase, sessionLocked: sessionIsLocked,
+                                                       isPaused: UserHandoffCoordinator.shared.isPaused,
+                                                       isChanging: UserHandoffCoordinator.shared.isChanging,
+                                                       now: Date(), deadline: deadline) else { return }
         beginTransition(to: .active, until: deadline)
     }
 

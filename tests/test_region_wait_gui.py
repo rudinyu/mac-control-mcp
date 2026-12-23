@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any
 
 import test_window_occlusion_keep_alive as occlusion
+from protocol_environment import waits_for_approval
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -132,6 +133,7 @@ class MCPStdio:
         assert self.process.stdout is not None
         self.selector.register(self.process.stdout, selectors.EVENT_READ)
 
+    @waits_for_approval
     def request(self, method: str, params: dict[str, Any] | None = None,
                 timeout: float = 40) -> dict[str, Any]:
         if method == "tools/call" and isinstance(params, dict):

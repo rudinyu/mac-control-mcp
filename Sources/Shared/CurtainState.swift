@@ -74,6 +74,31 @@ enum CurtainTransitionFailure {
     }
 }
 
+/// How the curtain and a person who takes control share the displays and the input lock.
+enum CurtainHandoffPolicy {
+    enum Step: Equatable {
+        /// Leave the displays as they are.
+        case abandon
+        /// Go on without taking the lock, which this app already holds for the person.
+        case useHeldInputLock
+        /// Wait until input that is being sent has finished.
+        case takeInputLock
+    }
+
+    /// An agent may not cover the displays of a person who has taken control or is about to. The person's own
+    /// shortcut always works. A paused handoff holds the input lock in this app, so waiting for it would leave the
+    /// displays covered until control is returned from a menu bar that the curtain hides.
+    static func step(agentRequest: Bool, isPaused: Bool, isChanging: Bool, holdsInputLock: Bool) -> Step {
+        if agentRequest, isPaused || isChanging { return .abandon }
+        return holdsInputLock ? .useHeldInputLock : .takeInputLock
+    }
+
+    static func acceptsAgentRequest(phase: CurtainPhase, sessionLocked: Bool, isPaused: Bool, isChanging: Bool,
+                                    now: Date, deadline: Date) -> Bool {
+        phase == .off && !sessionLocked && !isPaused && !isChanging && now < deadline
+    }
+}
+
 struct CurtainPublication {
     let reading: CurtainReading
     let ownerPID: pid_t

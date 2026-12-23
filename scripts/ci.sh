@@ -229,6 +229,9 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/tests/ComputerUseMouseModifiersTests.swift" \
   -o "$project_dir/.build/computer-use-mouse-modifier-tests"
 swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/Sources/MacControl/RunningAppSelection.swift" "$project_dir/tests/RunningAppSelectionTests.swift" \
+  -o "$project_dir/.build/running-app-selection-tests"
+swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/MacControl/ClipboardFileTransfer.swift" \
   "$project_dir/tests/ClipboardFileTransferTests.swift" \
   -o "$project_dir/.build/clipboard-file-transfer-tests"
@@ -344,7 +347,8 @@ swiftc -module-cache-path "$installer_helper_build_dir/module-cache" -parse-as-l
 "$project_dir/.build/agent-display-placement-tests"
 "$project_dir/.build/agent-display-ipc-tests"
 "$project_dir/.build/failure-tests"
-"$project_dir/.build/screenshot-markup-tests"
+# The text recognition here reads only pictures that the test draws.
+MACCONTROL_TEST_VISION=1 "$project_dir/.build/screenshot-markup-tests"
 "$project_dir/.build/ref-registry-tests"
 "$project_dir/.build/menu-bar-extra-discovery-tests"
 "$project_dir/.build/runtime-app-version-tests"
@@ -356,7 +360,10 @@ swiftc -module-cache-path "$installer_helper_build_dir/module-cache" -parse-as-l
 "$project_dir/.build/capability-diagnostics-tests"
 "$project_dir/.build/computer-use-sky-click-policy-tests"
 "$project_dir/.build/computer-use-mouse-modifier-tests"
-"$project_dir/.build/clipboard-file-transfer-tests"
+"$project_dir/.build/running-app-selection-tests"
+# These clipboards have names of their own, so the person's clipboard is never read or changed.
+MACCONTROL_RUN_PRIVATE_PASTEBOARD_RECEIVER_TESTS=1 MACCONTROL_RUN_NAMED_PASTEBOARD_SOURCE_TESTS=1 \
+  "$project_dir/.build/clipboard-file-transfer-tests"
 "$project_dir/.build/computer-use-drag-path-tests"
 "$project_dir/.build/computer-use-post-action-wait-tests"
 "$project_dir/.build/computer-use-input-hold-tests"

@@ -38,7 +38,7 @@ import time
 import uuid
 from pathlib import Path
 
-from protocol_environment import NO_DESKTOP_SESSION, desktop_session_missing
+from protocol_environment import NO_DESKTOP_SESSION, desktop_session_missing, waits_for_approval
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -61,6 +61,7 @@ class MCPStdio:
         self.selector = selectors.DefaultSelector()
         self.selector.register(self.process.stdout, selectors.EVENT_READ)
 
+    @waits_for_approval
     def request(self, method, params=None, timeout=40):
         if method == "tools/call" and isinstance(params, dict):
             name = params.get("name")

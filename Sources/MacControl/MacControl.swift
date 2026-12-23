@@ -4221,11 +4221,7 @@ private final class MacControlServer: MCPServer {
             }
             return app
         }
-        let apps = regularApps()
-        let byBundle = apps.filter { $0.bundleIdentifier?.caseInsensitiveCompare(query) == .orderedSame }
-        let matches = byBundle.isEmpty
-            ? apps.filter { $0.localizedName?.caseInsensitiveCompare(query) == .orderedSame }
-            : byBundle
+        let matches = RunningAppSelection.matches(query, in: regularApps(), bundleID: \.bundleIdentifier, name: \.localizedName)
         guard !matches.isEmpty else {
             throw ToolFailure("No running app with a Dock icon matches \"\(query)\". Launch it first.", .appNotFound)
         }
@@ -8848,11 +8844,7 @@ private final class MacControlServer: MCPServer {
             return try pinnedScheduledApplication(query: query)
         }
         // Only regular apps (those with a Dock icon) can be brought to the front and take keyboard input.
-        let apps = regularApps()
-        let byBundle = apps.filter { $0.bundleIdentifier?.caseInsensitiveCompare(query) == .orderedSame }
-        let matches = byBundle.isEmpty
-            ? apps.filter { $0.localizedName?.caseInsensitiveCompare(query) == .orderedSame }
-            : byBundle
+        let matches = RunningAppSelection.matches(query, in: regularApps(), bundleID: \.bundleIdentifier, name: \.localizedName)
         guard !matches.isEmpty else {
             throw ToolFailure("No running app with a Dock icon matches \"\(query)\". Launch it first.", .appNotFound)
         }
