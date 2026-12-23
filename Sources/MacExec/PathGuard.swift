@@ -6,9 +6,10 @@ import Foundation
 let sensitiveHomePaths = [
     // Credentials and keys
     ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".netrc", ".npmrc", ".pypirc",
-    ".git-credentials", ".terraform.d", ".cargo", ".gem", ".m2", ".gradle",
+    ".git-credentials", ".terraform.d", ".cargo", ".gem", ".m2", ".gradle", ".password-store",
     // Settings that run code: shells, editors, and agents, whose hooks and MCP servers run on the Mac
     ".config", ".local", ".gitconfig", ".claude", ".claude.json", ".codex", ".vscode", ".oh-my-zsh",
+    ".cursor", ".gemini",
     ".zshrc", ".zprofile", ".zshenv", ".zlogin", ".zlogout", ".zsh_history",
     ".bashrc", ".bash_profile", ".bash_login", ".bash_history", ".profile",
     "Library",
@@ -70,6 +71,12 @@ func mountRejection(_ folder: URL, home: URL, protected: [URL] = []) -> String? 
         let sensitive = resolvedPath(URL(fileURLWithPath: homePath).appendingPathComponent(name))
         if isSame(path, orInside: sensitive) { return "\(path) is or is inside \(sensitive), which holds credentials or settings." }
         if isSame(sensitive, orInside: path) { return "\(path) contains \(sensitive), which holds credentials or settings." }
+    }
+    // Any other hidden item directly in the home folder is a program's settings too, which no list can keep up with.
+    // ~/.cache is left out: it holds data that programs can create again.
+    if isSame(path, orInside: homePath) {
+        let first = path.dropFirst(homePath.count).split(separator: "/").first ?? ""
+        if first.hasPrefix("."), first != ".cache" { return "\(path) is or is inside a hidden folder in the home folder, which holds a program's settings." }
     }
     return nil
 }

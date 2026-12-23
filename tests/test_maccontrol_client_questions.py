@@ -43,6 +43,9 @@ while True:
     schema = {"type": "object", "required": ["decision"], "properties": {"decision": {"type": "string", "enum": ["這次連線允許", "Always", "No"]}}}
     if mode == "badform": schema["properties"]["decision"] = {"type": "string"}
     send(method="notifications/tools/list_changed")
+    if mode == "notice":
+        send(id=call["id"], result={"content": [{"type": "text", "text": "{}"}]})
+        continue
     send(id="q1", method="ping" if mode == "other" else "elicitation/create", params={"message": "Allow?", "requestedSchema": schema})
     if mode == "withdraw":
         time.sleep(0.1)
@@ -106,8 +109,18 @@ class SyncQuestionTests(unittest.TestCase):
         with MacControlMCPSession(argv()) as session, self.assertRaises(MCPStdioProtocolError):
             session("t", {})
 
+    def test_without_a_handler_notifications_are_skipped(self):
+        with MacControlMCPSession(argv("notice")) as session:
+            for _ in range(2):
+                self.assertEqual(seen(session("t", {})), {})
+
 
 class AsyncQuestionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_without_a_handler_notifications_are_skipped(self):
+        async with AsyncMacControlMCPSession(argv("notice")) as session:
+            for _ in range(2):
+                self.assertEqual(seen(await session("t", {})), {})
+
     async def test_the_chosen_text_is_returned(self):
         async def choose(question):
             await asyncio.sleep(0.6)

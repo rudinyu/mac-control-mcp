@@ -306,7 +306,8 @@ class SettingsTests(unittest.TestCase):
                            MAC_EXEC_RUNTIME="apple", MAC_EXEC_CONTAINER="/usr/bin/true")
 
     def test_sensitive_read_only_folders_are_refused(self):
-        for folder in ("~", "~/.ssh", "~/Library", "~/.claude"):
+        for folder in ("~", "~/.ssh", "~/Library", "~/.claude", "~/.cursor", "~/.gemini", "~/.password-store",
+                       "~/.some-new-agent/settings"):
             with self.subTest(folder=folder):
                 self.check_refused("MAC_EXEC_READONLY_DIRS", MAC_EXEC_READONLY_DIRS=folder)
 

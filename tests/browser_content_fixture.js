@@ -541,6 +541,31 @@ async function testFileInputClickUsesVisualHandoffWithoutReadingOrDispatchingFil
   }
 }
 
+async function testCheckboxActionsClickLikeAPerson() {
+  // React keeps its own state and reacts only to click; setting `checked` from script would go unnoticed.
+  const makeCheckbox = (label, keepsState) => {
+    const box = new HTMLInputElement({ type: "checkbox", attributes: { "aria-label": label } });
+    box.checked = false;
+    box.clicks = 0;
+    box.click = () => { box.clicks += 1; if (keepsState) box.checked = !box.checked; };
+    return box;
+  };
+  const agree = makeCheckbox("Agree", true);
+  const refusing = makeCheckbox("Refusing", false);
+  const dom = makeDOMAgent([agree, refusing]);
+  const { items } = await dom.getListener()({ command: "snapshot", max_items: 10 });
+  const act = (label, action) => dom.getListener()({ command: "action", action,
+    ref: items.find(item => item.text === label).ref });
+  assert.equal((await act("Agree", "check")).verified, true);
+  assert.deepEqual([agree.checked, agree.clicks], [true, 1]);
+  assert.equal((await act("Agree", "check")).verified, true);
+  assert.equal(agree.clicks, 1, "a box already in the requested state must not be clicked");
+  assert.equal((await act("Agree", "uncheck")).verified, true);
+  assert.deepEqual([agree.checked, agree.clicks], [false, 2]);
+  const refused = await act("Refusing", "check");
+  assert.deepEqual([refused.delivered, refused.verified, refusing.clicks], [true, false, 1]);
+}
+
 async function testContentEditableEditingHosts() {
   const trueDraft = "CONTENTEDITABLE_TRUE_DRAFT_SENTINEL";
   const plainDraft = "CONTENTEDITABLE_PLAINTEXT_DRAFT_SENTINEL";
@@ -1384,6 +1409,7 @@ async function testAuthorizedDownloadTracking() {
 (async () => {
   await testDOMContentBoundaries();
   await testFileInputClickUsesVisualHandoffWithoutReadingOrDispatchingFileData();
+  await testCheckboxActionsClickLikeAPerson();
   await testContentEditableEditingHosts();
   await testContentCursorPages();
   const unicodeJSON = await testUnicodeTruncation();

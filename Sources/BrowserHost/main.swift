@@ -20,12 +20,18 @@ private enum BrowserNativeHost {
             broker = try connectToBroker()
             try BrowserNativeWire.send(["type": "hello", "browser": browser], to: broker)
             let ready = try BrowserNativeWire.receive(from: broker)
+            if ready["type"] as? String == "refused", ready["browser"] as? String == browser {
+                // Another profile of this browser is connected. The extension shows that and waits longer to retry.
+                try BrowserNativeWire.send(["type": "refused", "browser": browser], to: STDOUT_FILENO)
+                exit(0)
+            }
             guard ready["type"] as? String == "ready", ready["browser"] as? String == browser else {
                 throw NSError(domain: "MacControlBrowserHost", code: 2,
                               userInfo: [NSLocalizedDescriptionKey: "MacControl did not accept the browser connection."])
             }
             try BrowserNativeWire.send(["type": "ready", "browser": browser], to: STDOUT_FILENO)
             while true {
+                try waitForRequest(from: broker)
                 let request = try BrowserNativeWire.receive(from: broker)
                 try BrowserNativeWire.send(request, to: STDOUT_FILENO)
                 let response = try BrowserNativeWire.receive(from: STDIN_FILENO)
@@ -36,6 +42,21 @@ private enum BrowserNativeHost {
             // extension's onDisconnect handler; the MCP side returns a user-action-required result.
             fputs("MacControl browser host: \(error.localizedDescription)\n", stderr)
             exit(1)
+        }
+    }
+
+    // The extension writes only in reply to a request, so input before one means that its end was closed. Leaving
+    // then frees the connection for another profile, or for this extension after a restart.
+    private static func waitForRequest(from broker: Int32) throws {
+        while true {
+            var ends = [pollfd(fd: broker, events: Int16(POLLIN), revents: 0),
+                        pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)]
+            if poll(&ends, 2, -1) < 0 {
+                if errno == EINTR { continue }
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            if ends[1].revents != 0 { _ = try BrowserNativeWire.receive(from: STDIN_FILENO) }
+            if ends[0].revents != 0 { return }
         }
     }
 

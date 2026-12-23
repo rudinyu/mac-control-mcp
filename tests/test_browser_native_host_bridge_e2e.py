@@ -166,6 +166,12 @@ def run_fixture(host_path: Path) -> None:
             raise AssertionError("host did not forward the synthetic response exactly once")
         if process.poll() is not None:
             raise AssertionError("host exited before the synthetic bridge exchange completed")
+
+        # The host must leave when the extension does, or a stale connection would keep other profiles out.
+        process.stdin.close()
+        process.wait(timeout=IO_TIMEOUT_SECONDS)
+        if connection.recv(1) != b"":
+            raise AssertionError("host kept its bridge connection after the extension closed its end")
     finally:
         if connection is not None:
             connection.close()

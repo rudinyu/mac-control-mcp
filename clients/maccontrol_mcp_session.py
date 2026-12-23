@@ -660,7 +660,8 @@ class MacControlMCPSession:
             self._write_frame(frame, deadline)
             while True:
                 response = _decode_message(self._read_frame(deadline))
-                if self._on_question is None or not _is_server_message(response):
+                # Without on_question no server request is expected, but notifications can always arrive.
+                if not _is_server_message(response) or (self._on_question is None and "id" in response):
                     return _check_response(response, request_id, method)
                 if "id" in response:
                     # Time the person takes to answer does not count towards the operation.
@@ -997,7 +998,8 @@ class AsyncMacControlMCPSession:
             await self._write_frame(frame, deadline)
             while True:
                 response = _decode_message(await self._read_frame(deadline))
-                if self._on_question is None or not _is_server_message(response):
+                # Without on_question no server request is expected, but notifications can always arrive.
+                if not _is_server_message(response) or (self._on_question is None and "id" in response):
                     return _check_response(response, request_id, method)
                 if "id" in response:
                     # Time the person takes to answer does not count towards the operation.

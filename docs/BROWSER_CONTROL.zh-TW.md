@@ -86,3 +86,5 @@ result = runner.run("upload_ready")
 ```
 
 `Locator("file", label)` 必須唯一對應同一分頁快照中的 `input[type=file]`；只有 exact boolean `file_selected: true` 才成功，`false` 會繼續輪詢。timeout 限 1–30,000 ms，poll interval 限 25–1,000 ms。缺少或無效欄位、多個相符控制項、截斷快照、分頁／browser identity 不符、取消或 transport 錯誤都會停止；擴充功能若省略 `file_selected` 也會停止。此步驟只使用完整快照，不會讀取或輸出檔名、路徑、檔案數、bytes 或內容，也不會派送瀏覽器動作。此功能目前只有離線 fake fixture 覆蓋；原生選檔器與真實瀏覽器驗收留待最後的 real-device 階段。
+
+多個 MacControl 程序共用同一個橋接。持有橋接的程序結束後，下一次瀏覽器請求會讓另一個程序接手，擴充功能再連到它。每種瀏覽器同時只能連接一個設定檔：第二個會被拒絕，彈出視窗會說明原因，並每 30 秒再試一次。

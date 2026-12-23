@@ -100,6 +100,12 @@ private enum TargetProcessSchedulerTests {
             bundleIdentifier: identity.bundleIdentifier, pid: identity.pid,
             processStartSeconds: identity.processStartSeconds + 1,
             processStartMicroseconds: identity.processStartMicroseconds))
+        let observed = TargetProcessIdentity(observedBundleIdentifier: nil, pid: 402,
+                                             processStartSeconds: 1_700_000_000, processStartMicroseconds: 5)
+        let relaunched = TargetProcessIdentity(observedBundleIdentifier: nil, pid: 402,
+                                               processStartSeconds: 1_700_000_001, processStartMicroseconds: 5)
+        check("an app without a bundle ID can be observed", observed?.isObservationOnly == true && observed != relaunched)
+        check("an ordinary identity is not observation-only", !identity.isObservationOnly)
         check("mac_wait accepts only the process identity pinned at request start",
               TargetProcessObservationPolicy.matchesPinnedProcess(identity, current: identity))
         check("mac_wait rejects a reused PID after its initial process was pinned",

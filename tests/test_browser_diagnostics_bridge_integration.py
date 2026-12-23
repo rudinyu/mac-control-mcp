@@ -226,6 +226,51 @@ def maybe_raise_operation_prompt_unavailable(tool_result):
             raise OperationPromptUnavailable(OPERATION_PROMPT_UNAVAILABLE)
 
 
+def check_second_profile_is_refused(client, peers, socket_path):
+    second = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        second.settimeout(10)
+        second.connect(socket_path)
+        send_frame(second, {"type": "hello", "browser": "chrome"})
+        answer = receive_frame(second, timeout=8.0)  # the server first gives the old connection time to close
+        if answer != {"type": "refused", "browser": "chrome"}:
+            raise AssertionError(f"a second Chrome profile was not refused: {answer!r}")
+    finally:
+        second.close()
+    assert_browsers_responding(diagnostics_probe_round(client, peers), "after refusing a second profile")
+    peers["chrome"].close()
+    peers["chrome"] = connect_peer(socket_path, "chrome")
+    assert_browsers_responding(diagnostics_probe_round(client, peers), "after the extension restarted")
+    print("ok   a second profile is refused, and a restarted extension reconnects")
+
+
+def check_takeover(owner, peers, server, environment, socket_path):
+    successor = MCPClient(subprocess.Popen(
+        [server], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, bufsize=1, env=environment,
+    ))
+    try:
+        successor.request("initialize", {
+            "protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": {"name": "browser-takeover-fixture", "version": "1"},
+        })
+        successor.notify("notifications/initialized")
+        assert_browsers_responding(diagnostics_probe_round(successor, peers), "through the first server")
+        owner.close()
+        for peer in peers.values():
+            peer.close()
+        call = successor.start_diagnostics({"probe_browser_extensions": True})
+        for browser in peers:
+            peers[browser] = connect_peer(socket_path, browser)
+        for _ in peers:
+            browser, request_id = wait_for_probe(peers)
+            acknowledge(peers[browser], browser, request_id)
+        assert_browsers_responding(successor.join_call(call), "after the first server quit")
+        print("ok   another server takes the browser bridge over when its owner quits")
+    finally:
+        successor.close()
+
+
 def main():
     if len(sys.argv) != 2:
         raise SystemExit("usage: test_browser_diagnostics_bridge_integration.py /path/to/mac-control-mcp")
@@ -388,6 +433,9 @@ def main():
                                         for browser in ("chrome", "firefox")):
                 raise AssertionError("late Chrome reply did not restore successful subsequent probes")
             print("ok   late reply is consumed before the next successful Chrome/Firefox probes")
+
+            check_second_profile_is_refused(process_client, peers, socket_path)
+            check_takeover(process_client, peers, server, environment, socket_path)
         finally:
             for peer in peers.values():
                 peer.close()

@@ -19,6 +19,7 @@
   let connectingPromise = null;
   let reconnectTimer = null;
   let safariPolling = false;
+  const otherProfileMessage = "Another profile of this browser is connected to MacControl. Close that profile or turn its extension off, then reopen this popup.";
 
   function setStatus(state, message) {
     connectionState = state;
@@ -297,6 +298,7 @@
       nativeReady = false;
       connectingPromise = new Promise(resolve => {
         let settled = false;
+        let refused = false;
         const finish = (state, message) => {
           if (settled) return;
           settled = true;
@@ -314,6 +316,9 @@
             if (message?.type === "ready" && message.browser === browserName) {
               nativeReady = true;
               finish("connected", "MacControl is connected.");
+            } else if (message?.type === "refused" && message.browser === browserName) {
+              refused = true;
+              finish("disconnected", otherProfileMessage);
             }
             return;
           }
@@ -329,9 +334,10 @@
           if (nativePort === port) {
             nativePort = null;
             nativeReady = false;
-            setStatus("disconnected", detail ? `MacControl disconnected: ${detail}` : "MacControl disconnected.");
+            setStatus("disconnected", refused ? otherProfileMessage :
+              detail ? `MacControl disconnected: ${detail}` : "MacControl disconnected.");
             if (reconnectTimer) clearTimeout(reconnectTimer);
-            reconnectTimer = setTimeout(() => { reconnectTimer = null; ensureConnected(); }, 2000);
+            reconnectTimer = setTimeout(() => { reconnectTimer = null; ensureConnected(); }, refused ? 30000 : 2000);
           }
           finish("disconnected", detail ? `MacControl native host handshake failed: ${detail}` :
             "MacControl disconnected before completing the native host handshake.");

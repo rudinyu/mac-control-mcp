@@ -67,7 +67,8 @@ enum ClientConfig {
     // Adds or replaces this app's servers in Claude Desktop's configuration and keeps everything else,
     // including other servers and settings. Malformed JSON is refused rather than overwritten. The text is
     // edited in place, so the rest of the file keeps its layout.
-    static func mergeClaudeDesktop(_ existing: Data?, servers: [ServerSpec]) throws -> Data {
+    // This app's own entries named in `dropping` are removed, such as mac-exec after the user turned it off.
+    static func mergeClaudeDesktop(_ existing: Data?, servers: [ServerSpec], dropping: [String] = []) throws -> Data {
         var root: [String: Any] = [:]
         if let existing, !existing.isEmpty {
             guard let parsed = try? JSONSerialization.jsonObject(with: existing) as? [String: Any] else {
@@ -88,11 +89,17 @@ enum ClientConfig {
             if !server.environment.isEmpty { entry["env"] = server.environment }
             entries[server.name] = entry
         }
+        let dropped = appServerNames(mcpServers).filter { dropping.contains($0) && entries[$0] == nil }
+        for name in dropped { mcpServers.removeValue(forKey: name) }
         mcpServers.merge(entries) { _, new in new }
         root["mcpServers"] = mcpServers
         let rewritten = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
         guard let existing, !existing.isEmpty, let text = String(data: existing, encoding: .utf8) else { return rewritten }
         var edited = text
+        for name in dropped {
+            guard let next = JSONEdit.removeServer(edited, name: name) else { return rewritten }
+            edited = next
+        }
         for (name, entry) in entries.sorted(by: { $0.key < $1.key }) {
             guard let next = JSONEdit.setServer(edited, name: name, value: entry) else { return rewritten }
             edited = next
@@ -130,8 +137,8 @@ enum ClientConfig {
     }
 
     // Whether Claude Desktop's configuration already points at exactly these servers.
-    static func claudeDesktopMatches(_ existing: Data?, servers: [ServerSpec]) -> Bool {
-        guard let existing, let merged = try? mergeClaudeDesktop(existing, servers: servers) else { return false }
+    static func claudeDesktopMatches(_ existing: Data?, servers: [ServerSpec], dropping: [String] = []) -> Bool {
+        guard let existing, let merged = try? mergeClaudeDesktop(existing, servers: servers, dropping: dropping) else { return false }
         return JSONEdit.same(existing, as: merged)
     }
 
@@ -142,6 +149,10 @@ enum ClientConfig {
         for key in server.environment.keys.sorted() { add += ["-e", "\(key)=\(server.environment[key]!)"] }
         add += ["--", server.command]
         return [["mcp", "remove", "--scope", "user", server.name], add]
+    }
+
+    static func removeCommand(_ name: String, codex: Bool) -> [String] {
+        codex ? ["mcp", "remove", name.replacingOccurrences(of: "-", with: "_")] : ["mcp", "remove", "--scope", "user", name]
     }
 
     static func codexCommands(_ server: ServerSpec) -> [[String]] {

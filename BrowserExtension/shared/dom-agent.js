@@ -656,10 +656,11 @@
           return { delivered: false, verified: false, message: "The ref is not a checkbox." };
         }
         if (disabledOf(element)) return { delivered: false, verified: false, message: "The checkbox is disabled." };
-        element.checked = request.action === "check";
-        element.dispatchEvent(new Event("input", { bubbles: true }));
-        element.dispatchEvent(new Event("change", { bubbles: true }));
-        return { delivered: true, verified: element.checked === (request.action === "check"), message: "Checkbox state was read back." };
+        // A click sends the page the same events as a person's click; frameworks such as React ignore a state set by script.
+        if (element.checked !== (request.action === "check")) element.click();
+        return { delivered: true, verified: element.checked === (request.action === "check"),
+          message: element.checked === (request.action === "check") ? "Checkbox state was read back." :
+            "The checkbox was clicked, but the page did not keep the requested state." };
       case "select_option": {
         if (!(element instanceof HTMLSelectElement)) return { delivered: false, verified: false, message: "The ref is not a select list." };
         if (disabledOf(element)) return { delivered: false, verified: false, message: "The select list is disabled." };

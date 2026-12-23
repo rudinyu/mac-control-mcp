@@ -21,6 +21,18 @@ struct TargetProcessIdentity: Hashable, Sendable {
         self.processStartMicroseconds = processStartMicroseconds
     }
 
+    /// Identifies an app without a usual bundle ID, for display observations only. The prefix cannot occur in a
+    /// valid bundle ID, so this never equals the identity of an app that can be a target.
+    init?(observedBundleIdentifier: String?, pid: Int32,
+          processStartSeconds: Int64, processStartMicroseconds: Int32) {
+        self.init(bundleIdentifier: Self.observationPrefix + (observedBundleIdentifier ?? ""), pid: pid,
+                  processStartSeconds: processStartSeconds, processStartMicroseconds: processStartMicroseconds)
+    }
+
+    private static let observationPrefix = "observed-only:"
+
+    var isObservationOnly: Bool { bundleIdentifier.hasPrefix(Self.observationPrefix) }
+
     func matches(bundleIdentifier: String?, pid: Int32,
                  processStartSeconds: Int64, processStartMicroseconds: Int32) -> Bool {
         self.bundleIdentifier == bundleIdentifier

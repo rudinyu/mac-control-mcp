@@ -139,6 +139,9 @@ private final class BrowserBridge {
     private var safariSetupAttempted = false
     private var safariSetupError: String?
     private var proxyOwnerActive = false
+    private let takeoverLock = NSLock()
+    // Set when this process takes the bridge over, while the extensions are still reconnecting to it.
+    private var peerGraceDeadline: Date?
     private let safariQueue = NSCondition()
     private var safariRequests: [SafariBrowserRequest] = []
     private var safariPending: [String: SafariBrowserRequest] = [:]
@@ -156,6 +159,39 @@ private final class BrowserBridge {
         } catch {
             startupError = error.localizedDescription
             proxyOwnerActive = BrowserNativeWire.activeOwnerAfterBindError(error, at: BrowserNativeWire.socketPath)
+        }
+    }
+
+    private var isProxying: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return proxyOwnerActive
+    }
+
+    /// Becomes the owner after the previous one has gone. Binding refuses while any owner still answers, so two
+    /// servers that try at once end with one owner. Returns false when this process is still not the owner.
+    private func takeOverBridge() -> Bool {
+        takeoverLock.lock(); defer { takeoverLock.unlock() }
+        guard isProxying else { return true }
+        guard let listener = try? BrowserNativeWire.bindAndListen() else { return false }
+        lock.lock()
+        proxyOwnerActive = false
+        startupError = nil
+        peerGraceDeadline = Date().addingTimeInterval(5)
+        lock.unlock()
+        DispatchQueue.global(qos: .utility).async { [weak self] in self?.acceptConnections(listener, safari: false) }
+        return true
+    }
+
+    /// The browser's native host tries to reconnect several times a second after its owner has gone.
+    private func waitForReconnectingPeer(_ browser: String, cancellation: Cancellation?) throws {
+        guard browser == "chrome" || browser == "firefox" else { return }
+        while true {
+            lock.lock()
+            let waiting = peers[browser] == nil && (peerGraceDeadline ?? .distantPast) > Date()
+            lock.unlock()
+            guard waiting else { return }
+            try cancellation?.check()
+            Thread.sleep(forTimeInterval: 0.05)
         }
     }
 
@@ -208,21 +244,29 @@ private final class BrowserBridge {
         var evidence: [String: BrowserBridgeLivenessEvidence] = [:]
         for browser in ["chrome", "firefox"] {
             try cancellation?.check()
-            if proxyOwnerActive {
+            if isProxying {
+                var requestStarted = false
                 do {
                     let result = try BrowserNativeWire.proxyRequest(
                         browser: browser, payload: ["command": "diagnostics_ping"],
-                        cancellation: cancellation, timeout: Self.diagnosticsProbeTimeout)
+                        cancellation: cancellation, requestStarted: { requestStarted = true },
+                        timeout: Self.diagnosticsProbeTimeout)
                     evidence[browser] = Self.proxiedLivenessEvidence(result, browser: browser)
                 } catch is CancelledError {
                     throw CancelledError()
                 } catch BrowserNativeWireError.timedOut {
                     evidence[browser] = .probeTimedOut
                 } catch {
-                    evidence[browser] = .unavailable
+                    if !requestStarted, takeOverBridge() {
+                        try waitForReconnectingPeer(browser, cancellation: cancellation)
+                        evidence[browser] = try probeConnectedBrowser(browser, cancellation: cancellation)
+                    } else {
+                        evidence[browser] = .unavailable
+                    }
                 }
                 continue
             }
+            try waitForReconnectingPeer(browser, cancellation: cancellation)
             evidence[browser] = try probeConnectedBrowser(browser, cancellation: cancellation)
         }
         return evidence
@@ -330,7 +374,8 @@ private final class BrowserBridge {
     }
 
     func request(browser: String, payload: [String: Any], cancellation: Cancellation?) throws -> [String: Any] {
-        if proxyOwnerActive {
+        var mayRetryProxy = true
+        while isProxying {
             var requestStarted = false
             do {
                 return try BrowserNativeWire.proxyRequest(browser: browser, payload: payload, cancellation: cancellation,
@@ -338,6 +383,11 @@ private final class BrowserBridge {
             }
             catch let error as CancelledError { throw error }
             catch {
+                // Nothing was asked of the owner yet, so asking again cannot repeat an action.
+                if !requestStarted {
+                    if takeOverBridge() { break }
+                    if mayRetryProxy { mayRetryProxy = false; continue }
+                }
                 let command = payload["command"] as? String ?? ""
                 let mayChangeState = browserRequestMayChangeState(payload)
                 let outcomeUnknown = mayChangeState && requestStarted
@@ -355,6 +405,7 @@ private final class BrowserBridge {
         }
         if browser == "safari" { return try safariRequest(payload, cancellation: cancellation) }
         guard browser == "chrome" || browser == "firefox" else { return ["message": "Unsupported browser source."] }
+        try waitForReconnectingPeer(browser, cancellation: cancellation)
         lock.lock()
         let peer = peers[browser]
         let acquired = peer?.acquireUse() ?? false
@@ -587,8 +638,22 @@ private final class BrowserBridge {
                               userInfo: [NSLocalizedDescriptionKey: "The native host sent an invalid browser handshake."])
             }
             let peer = BrowserPeer(browser: browser, descriptor: descriptor)
+            // One profile at a time: replacing a live connection would only make its extension reconnect and replace
+            // this one. A restarted extension's old connection is about to close, so give it time to.
+            let deadline = Date().addingTimeInterval(3)
             lock.lock()
-            let previous = peers.updateValue(peer, forKey: browser)
+            while peers[browser] != nil {
+                guard Date() < deadline else {
+                    lock.unlock()
+                    try? BrowserNativeWire.send(["type": "refused", "browser": browser], to: descriptor)
+                    close(descriptor)
+                    return
+                }
+                lock.unlock()
+                Thread.sleep(forTimeInterval: 0.05)
+                lock.lock()
+            }
+            peers[browser] = peer
             do {
                 try BrowserNativeWire.send(["type": "ready", "browser": browser], to: descriptor)
                 guard peer.startResponseReader(onFailure: { [weak self, weak peer] _ in
@@ -601,7 +666,7 @@ private final class BrowserBridge {
                 lock.unlock()
             } catch {
                 let shouldRetirePeer = peers[browser] === peer
-                if shouldRetirePeer { peers[browser] = previous }
+                if shouldRetirePeer { peers[browser] = nil }
                 lock.unlock()
                 if shouldRetirePeer {
                     peer.retire()
@@ -609,7 +674,6 @@ private final class BrowserBridge {
                 }
                 throw error
             }
-            if let previous { previous.retire() }
         } catch {
             if !peerClosed { close(descriptor) }
         }

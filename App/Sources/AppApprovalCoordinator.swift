@@ -51,7 +51,7 @@ final class AppApprovalCoordinator: ObservableObject {
 
     func reset() {
         do {
-            try AppApprovalStore.save(AppApprovals())
+            try AppApprovalStore.reset()
         } catch {
             problem = String(localized: "The answer could not be saved: \(error.localizedDescription)")
             return

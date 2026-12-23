@@ -295,6 +295,15 @@ private enum CurtainStateTests {
         check("no input recorded waits", decide(.infinity) == .wait)
         check("a negative age waits", decide(-1) == .wait)
 
+        func failed(_ target: CurtainPhase, off: Bool, shown: Bool) -> CurtainPhase {
+            CurtainTransitionFailure.phase(target: target, startedOff: off, panelsShown: shown)
+        }
+        check("a curtain that never appeared stays off", failed(.active, off: true, shown: false) == .off)
+        check("a curtain that partly appeared is a fault", failed(.active, off: true, shown: true) == .fault)
+        check("a curtain that was on is a fault", failed(.active, off: false, shown: false) == .fault)
+        check("a curtain that could not be removed is a fault", failed(.off, off: false, shown: true) == .fault
+              && failed(.off, off: true, shown: false) == .fault)
+
         if failures > 0 { exit(1) }
         print("All curtain state tests passed")
     }

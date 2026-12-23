@@ -329,8 +329,8 @@ struct ClipboardFileTransferTests {
         ] {
             let originalSnapshot = try ClipboardSnapshot.capture(from: pasteboard)
             let payloadItem = try payload.makePasteboardItem()
-            pasteboard.clearContents()
-            precondition(pasteboard.writeObjects([payloadItem]))
+            precondition(ClipboardStaging.replaceContents(of: pasteboard, with: payloadItem),
+                         "a filled clipboard must accept the payload")
             let stagedChangeCount = pasteboard.changeCount
 
             // This is the synthetic receiver: it reads the item from an isolated named board,
