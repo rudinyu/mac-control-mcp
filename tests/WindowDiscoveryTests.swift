@@ -66,6 +66,10 @@ private final class DialogFilenameEvidenceFixture {
                 shownReads.append(id)
                 return nodes[id]?.shown.map { .value($0) } ?? .absent
             },
+            imageTitle: { [unowned self] id in
+                shownReads.append(id)
+                return nodes[id]?.shown.map { .value($0) } ?? .absent
+            },
             belongsToSurfaceProcess: { [unowned self] id in
                 processChecks += 1
                 guard let node = nodes[id] else { return nil }
@@ -671,6 +675,7 @@ struct WindowDiscoveryTests {
                      "a selected node outside the verified surface process is rejected before filename reads")
 
         testRealOpenPanelLayout()
+        testRealIconViewLayout()
 
         precondition(!AXWindowDiscovery.hasExceededLimit(observedCount: 100, limit: 100), "exactly 100 windows is not truncated")
         precondition(AXWindowDiscovery.hasExceededLimit(observedCount: 101, limit: 100), "a 101st window makes the result truncated")
@@ -766,5 +771,65 @@ struct WindowDiscoveryTests {
                      "/System/Library/Frameworks/AppKit.framework/../../../.." + service] {
             precondition(!AXDialogFilenameInspection.isPanelServicePath(path), "only the system's own panel service is accepted")
         }
+    }
+
+    /// The macOS 27.3 icon view: the outer list reports selected icons that are children of its section list.
+    private static func testRealIconViewLayout() {
+        typealias Node = DialogFilenameEvidenceNode
+        func panel(selected: [Int]) -> DialogFilenameEvidenceFixture {
+            var nodes: [Int: Node] = [
+                0: Node(children: [1], role: "AXSheet"),
+                1: Node(children: [2, 3], role: "AXSplitGroup"),
+                2: Node(role: "AXOutline", selectedRowsRead: .value([50])),
+                50: Node(children: [51], role: "AXRow"),
+                51: Node(role: "AXImage", shown: "SIDEBAR_SENTINEL"),
+                3: Node(children: [4], role: "AXScrollArea"),
+                4: Node(children: [5], selectedChildren: selected, role: "AXList"),
+                5: Node(children: [10, 20], role: "AXList"),
+            ]
+            for icon in [10, 20] {
+                nodes[icon] = Node(children: [icon + 1], role: "AXGroup")
+                nodes[icon + 1] = Node(role: "AXImage", shown: "icon-\(icon).txt")
+            }
+            return DialogFilenameEvidenceFixture(nodes: nodes)
+        }
+        func inspect(_ fixture: DialogFilenameEvidenceFixture) -> AXDialogFilenameInspectionResult {
+            AXDialogFilenameInspection.inspectStable(requested: true, ownerVerified: true, surfaceStable: true,
+                                                     panelKind: "open_panel", surface: 0, reader: fixture.reader)
+        }
+
+        let one = panel(selected: [10])
+        precondition(inspect(one) == AXDialogFilenameInspectionResult(status: "found", filenames: ["icon-10.txt"]),
+                     "a selected icon is named by the title of its image")
+        precondition(one.shownReads == [11, 11], "no title of another icon or of a sidebar folder may be read")
+        precondition(inspect(panel(selected: [10, 20])).filenames == ["icon-10.txt", "icon-20.txt"])
+        precondition(inspect(panel(selected: [])).status == "none", "no selected icon is no file")
+
+        let direct = panel(selected: [11])
+        precondition(inspect(direct).filenames == ["icon-10.txt"], "the image itself may be the selected element")
+
+        let twoTitles = panel(selected: [10])
+        twoTitles.nodes[10]?.children = [11, 21]
+        precondition(inspect(twoTitles).status == "unknown", "two titled images in one icon are ambiguous")
+
+        let tab = panel(selected: [])
+        tab.nodes[1]?.selectedChildren = [3]
+        tab.nodes[3] = Node(children: [4], role: "AXGroup")
+        tab.nodes[4] = Node(role: "AXImage", shown: "TAB_SENTINEL")
+        precondition(inspect(tab).status == "unavailable" && tab.shownReads.isEmpty,
+                     "an image title outside an icon list is not a file name")
+
+        let untitled = panel(selected: [10])
+        untitled.nodes[11]?.shown = nil
+        precondition(inspect(untitled).status == "unavailable", "a selected icon without a name is not 'none'")
+
+        let foreign = panel(selected: [10])
+        foreign.nodes[10]?.processID = 43
+        precondition(inspect(foreign).status == "unknown" && foreign.shownReads.isEmpty)
+
+        let columns = panel(selected: [10])
+        columns.nodes[3]?.role = "AXBrowser"
+        precondition(inspect(columns).status == "unknown" && columns.shownReads.isEmpty,
+                     "column view, which selects a folder in every column, is not guessed")
     }
 }

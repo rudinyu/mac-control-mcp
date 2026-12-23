@@ -1558,7 +1558,7 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertIn("Exact AXIdentifier open-panel/save-panel values classify", description)
         self.assertIn("Apple does not guarantee them", description)
         self.assertIn("ambiguity=unknown, failed/changed=unavailable", description)
-        self.assertIn("Exact include_filenames:true reads only the selected files of one stable open_panel: AXFilename, else the row name as shown; basenames only", description)
+        self.assertIn("Exact include_filenames:true reads only the selected files of one stable open_panel: AXFilename, else the name as shown; basenames only", description)
         self.assertIn("Save target unsupported", description)
         self.assertIn("no other text is read", description)
         self.assertIn("file operations", description)
