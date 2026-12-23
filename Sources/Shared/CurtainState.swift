@@ -242,6 +242,15 @@ enum CurtainIPCStore {
         return directory
     }
 
+    #if MACCONTROL_TEST_STATE
+    // The server that the protocol tests use never falls back to the person's own state. See TestStateBuild.swift.
+    private static func darwinUserDirectory() throws -> URL {
+        guard let value = ProcessInfo.processInfo.environment["MACCONTROL_TEST_STATE_DIRECTORY"], value.hasPrefix("/") else {
+            throw CurtainPrivateFile.error(EINVAL, path: "MACCONTROL_TEST_STATE_DIRECTORY")
+        }
+        return URL(fileURLWithPath: value, isDirectory: true)
+    }
+    #else
     private static func darwinUserDirectory() throws -> URL {
         errno = 0
         let size = confstr(_CS_DARWIN_USER_DIR, nil, 0)
@@ -260,6 +269,7 @@ enum CurtainIPCStore {
         }
         return URL(fileURLWithPath: value, isDirectory: true)
     }
+    #endif
 }
 
 enum CurtainPrivateFile {

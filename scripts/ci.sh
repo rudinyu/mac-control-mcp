@@ -29,6 +29,12 @@ swiftc -module-cache-path "$parity_build_dir/module-cache" -target "$host_arch-a
   "$project_dir/Sources/MacControl/CapabilityDiagnostics.swift" \
   "$project_dir/tests/VirtualDisplayMethodSignatureTableDump.swift" \
   -o "$parity_build_dir/swift-signature-table"
+# The server for tests/test_protocol.py, with approvals of its own and no use of this Mac. See TestStateBuild.swift.
+# It stays in the temporary folder that is removed at the end.
+swiftc -module-cache-path "$cache" -parse-as-library -D MACCONTROL_TEST_STATE \
+  "$project_dir"/Sources/MacControl/*.swift "$project_dir"/Sources/Shared/*.swift \
+  "$project_dir/.build/generated/Version.swift" \
+  -o "$parity_build_dir/mac-control-mcp-test-state"
 python3 -B "$project_dir/tests/test_virtual_display_abi_parity.py" \
   "$project_dir/.build/agent-display-private-api-tests" \
   "$parity_build_dir/swift-signature-table"
@@ -398,7 +404,8 @@ MACCONTROL_RUN_DOCK_APP_ITEM_ACCEPTANCE= MACCONTROL_DOCK_APP_ITEM_USER_IDLE= \
 MACCONTROL_RUN_DOCK_APP_ITEM_ACCEPTANCE= MACCONTROL_DOCK_APP_ITEM_USER_IDLE= \
   python3 -B "$project_dir/tests/test_dock_app_item_acceptance.py"
 python3 -B "$project_dir/tests/test_app_approval_elicitation.py" "$project_dir/.build/mac-control-mcp"
-python3 "$project_dir/tests/test_protocol.py" "$project_dir/.build/mac-control-mcp"
+python3 "$project_dir/tests/test_protocol.py" "$project_dir/.build/mac-control-mcp" \
+  "$parity_build_dir/mac-control-mcp-test-state"
 python3 -B "$project_dir/tests/test_browser_diagnostics_bridge_integration.py" \
   "$project_dir/.build/mac-control-mcp"
 python3 "$project_dir/tests/test_browser_extension.py"
