@@ -712,7 +712,7 @@ class _MacControlComputerAdapter:
             expected_keyboard_ready = previous.keyboard_ready
             if action in {"click", "double_click", "triple_click"}:
                 expected_keyboard_ready = True
-            elif action in {"right_click", "drag"}:
+            elif action in {"right_click", "middle_click", "drag"}:
                 expected_keyboard_ready = False
             elif action == "key" and str(parameters.get("key", "")).lower() in {
                 "enter", "return", "tab", "escape", "esc"

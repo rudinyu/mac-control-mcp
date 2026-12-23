@@ -1854,6 +1854,18 @@ class AnthropicAdapterTests(unittest.TestCase):
         self.assertTrue(later_down.provider_output[0]["is_error"])
         self.assertEqual(len(move_fake.calls), before_move + 1)
 
+    def test_middle_click_after_a_left_click_ends_keyboard_readiness(self) -> None:
+        fake = FakeMCPTransport()
+        adapter = AnthropicComputerAdapter(fake, app="Synthetic App", window_id=55)
+        adapter.handle_response(_anthropic_response(_anthropic_call("screen", "screenshot", {})))
+        adapter.handle_response(_anthropic_response(_anthropic_call("left", "left_click", {"coordinate": [31, 42]})))
+        self.assertTrue(fake.keyboard_ready)
+        result = adapter.handle_response(
+            _anthropic_response(_anthropic_call("middle", "middle_click", {"coordinate": [31, 42]})))
+        self.assertFalse(fake.keyboard_ready)
+        self.assertNotIn("is_error", result.provider_output[0])
+        self.assertIs(result.mcp_evidence["keyboard_ready"], False)
+
     def test_middle_click_maps_screenshot_coordinates_modifiers_and_timeline(self) -> None:
         timeline = OperationTimeline()
         fake = FakeMCPTransport()

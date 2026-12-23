@@ -885,7 +885,7 @@ async function testSnapshotStopsBeforeUnrefableControl() {
 function createBackgroundFixture({ authorized = true, authorizedOrigins = null, navigateAt = null,
   redirectURL = null, failNavigationUpdate = false, browserName = "chrome", downloadsPermission = false,
   downloadsAPI = true, failDownloadStart = false, failDownloadStorageRead = false,
-  failDownloadStorageWrite = false, failDownloadSearch = false, downloadNow = 1_000_000 } = {}) {
+  failDownloadStorageWrite = false, failDownloadSearch = false, pageAction = null, downloadNow = 1_000_000 } = {}) {
   let runtimeListener;
   let nativeMessageListener;
   let scriptRuns = 0;
@@ -1021,6 +1021,7 @@ function createBackgroundFixture({ authorized = true, authorizedOrigins = null, 
         return tabID === 7 ? { ...pageIdentity } : { token: "document-b-fixture-token",
           origin: "https://example.test", href: otherTab.url, mutation_epoch: 0, mutation_tracking: true };
       }
+      if (message.command === "action" && pageAction) return pageAction();
       throw new Error("unexpected message");
     }
   };
@@ -1028,6 +1029,7 @@ function createBackgroundFixture({ authorized = true, authorizedOrigins = null, 
     async executeScript() {
       tabAPICalls += 1;
       scriptRuns += 1;
+      if (navigateAt === "injection-failed") throw new Error("fixture page refused the script");
       if (navigateAt === "injection") {
         tab.url = "https://outside.test/login";
         pageIdentity = { token: "document-b-fixture-token", origin: "https://outside.test", href: tab.url,
@@ -1406,6 +1408,74 @@ async function testAuthorizedDownloadTracking() {
   assert.equal(capped.downloadCalls.length, 32);
 }
 
+async function testActionWithALostReplyHasAnUnknownOutcome() {
+  const act = async options => {
+    const fixture = createBackgroundFixture(options);
+    await fixture.connect();
+    return await fixture.request({ command: "action", tab_id: 7, ref: "mc-fixture01", action: "click" });
+  };
+  const closed = () => { throw new Error("A listener indicated an asynchronous response, but the message channel closed"); };
+  for (const pageAction of [closed, () => undefined]) {
+    const lost = await act({ pageAction });
+    assert.equal(lost.delivered, null);
+    assert.equal(lost.outcome_unknown, true);
+    assert.equal(lost.verified, false);
+    assert.match(lost.message, /fresh snapshot before deciding whether to retry/);
+  }
+  const noPage = await act({ pageAction: () => { throw new Error("Could not establish connection. Receiving end does not exist."); } });
+  assert.equal(noPage.delivered, false, "a message that no page received did nothing");
+  assert.notEqual(noPage.outcome_unknown, true);
+  const refused = await act({ navigateAt: "injection-failed", pageAction: () => ({ delivered: true }) });
+  assert.equal(refused.delivered, false, "nothing was sent before the page script ran");
+  const answered = await act({ pageAction: () => ({ delivered: true, verified: false, message: "ok" }) });
+  assert.equal(answered.delivered, true);
+  assert.equal(answered.ok, true);
+}
+
+async function testHandshakeTimeoutReconnects() {
+  const timers = [];
+  const ports = [];
+  let listener;
+  const event = { addListener() {} };
+  const runtime = {
+    onMessage: { addListener: value => { listener = value; } }, onStartup: event, onInstalled: event,
+    connectNative() {
+      const received = [];
+      // As in a browser, disconnect() does not fire onDisconnect on the side that calls it.
+      const port = { disconnected: false, received, onMessage: { addListener: value => received.push(value) },
+        onDisconnect: event, postMessage() {}, disconnect() { this.disconnected = true; } };
+      ports.push(port);
+      return port;
+    }
+  };
+  vm.runInNewContext(backgroundSource, {
+    browser: { runtime, permissions: { contains: async () => true } }, MACCONTROL_BROWSER: "chrome", URL,
+    setTimeout(run, delay) { const timer = { run, delay, active: true }; timers.push(timer); return timer; },
+    clearTimeout(timer) { if (timer) timer.active = false; }
+  }, { filename: "background-core.js" });
+  const fire = delay => {
+    const timer = timers.find(entry => entry.active && entry.delay === delay);
+    assert.ok(timer, `a ${delay} ms timer must be waiting`);
+    timer.active = false;
+    timer.run();
+  };
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+
+  const first = listener({ kind: "maccontrol-connect" });
+  await settle();
+  fire(5000);
+  assert.equal((await first).connected, false);
+  assert.equal(ports[0].disconnected, true);
+  await settle();
+  fire(2000);
+  await settle();
+  assert.equal(ports.length, 2, "a timed-out handshake must be tried again");
+  ports[0].received.forEach(receive => receive({ type: "ready", browser: "chrome" }));
+  ports[1].received.forEach(receive => receive({ type: "ready", browser: "chrome" }));
+  await settle();
+  assert.equal((await listener({ kind: "maccontrol-status" })).connected, true);
+}
+
 (async () => {
   await testDOMContentBoundaries();
   await testFileInputClickUsesVisualHandoffWithoutReadingOrDispatchingFileData();
@@ -1419,6 +1489,8 @@ async function testAuthorizedDownloadTracking() {
   await testAuthorizationAndNavigation();
   await testAuthorizedExistingTabNavigation();
   await testAuthorizedDownloadTracking();
+  await testActionWithALostReplyHasAnUnknownOutcome();
+  await testHandshakeTimeoutReconnects();
   process.stdout.write(process.argv.includes("--emit-json") ? `${unicodeJSON}\n` : "browser content fixture passed\n");
 })().catch(error => {
   process.stderr.write(`${error.stack || error}\n`);

@@ -21,6 +21,7 @@ PROTOCOL_VERSION = "2025-11-25"
 PANEL_OWNER_REF = "owner001.1"
 PANEL_SHEET_REF = "owner001.2"
 PANEL_BUTTON_REF = "owner001.3"
+PANEL_OWNER_REF_AFTER_ACTION = "owner002.7"
 PANEL_BASENAME = "fixture-picked-file.txt"
 
 
@@ -147,10 +148,23 @@ def _dialog_tree_result() -> dict[str, Any]:
 
 def _expected_calls(scenario: str) -> list[tuple[str, dict[str, Any], dict[str, Any]]]:
     if scenario == "open_receiver_success":
-        def inspect(include_filenames: bool) -> tuple[str, dict[str, Any], dict[str, Any]]:
+        def windows(owner_ref: str) -> tuple[str, dict[str, Any], dict[str, Any]]:
+            return ("mac_window", {"action": "list", "app": APP}, _success({
+                "windows": [{
+                    "app": APP, "bundle_id": "org.example.synthetic", "pid": 501, "window_id": 4242,
+                    "title": "Synthetic", "frame": None, "minimized": False, "main": True, "focused": True,
+                    "ref": owner_ref,
+                }],
+                "truncated": False, "complete": True, "stopped_by": None, "failed_apps": [],
+                "message": "Listed 1 Accessibility windows.",
+            }))
+
+        def inspect(
+            include_filenames: bool, owner_ref: str = PANEL_OWNER_REF,
+        ) -> tuple[str, dict[str, Any], dict[str, Any]]:
             return (
                 "mac_dialog_inspect",
-                {"app": APP, "owner_window_ref": PANEL_OWNER_REF, "include_filenames": include_filenames},
+                {"app": APP, "owner_window_ref": owner_ref, "include_filenames": include_filenames},
                 _success(_dialog_inspect_result(include_filenames=include_filenames)),
             )
 
@@ -174,7 +188,10 @@ def _expected_calls(scenario: str) -> list[tuple[str, dict[str, Any], dict[str, 
                 "message": "Synthetic panel action acknowledged.",
             }),
         )
-        return [inspect(True), tree, inspect(True), tree, press, inspect(False)]
+        return [
+            inspect(True), tree, inspect(True), tree, windows(PANEL_OWNER_REF), press,
+            windows(PANEL_OWNER_REF_AFTER_ACTION), inspect(False, PANEL_OWNER_REF_AFTER_ACTION),
+        ]
 
     find_arguments = {
         "app": APP,

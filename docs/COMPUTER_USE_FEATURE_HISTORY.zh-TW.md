@@ -550,3 +550,5 @@
 **2026-12-21 MENU／DIALOG 合成 GUI known issues：**fresh-build MenuPath fixture 的背景 `AXMenuBar` 可讀但 closed submenu 未曝光；前景 fixture 被 `sandbox_extension_issue_file_to_process ... Operation not permitted` 阻擋，所有選單 action 在派送前停止。fresh-build DialogInspect fixture 的 `mac_find` 未回傳唯一完整 `AXWindow`，因此未呈現 panel。兩次測後都確認 LINE 仍在前景、桌面解鎖且沒有 fixture process；未操作 LINE／WeChat 對話、檔案或權限。MENU-01／02 及 DIALOG-01 的 production AX/MCP/native-panel acceptance 維持 NOT RUN；將 GUI activation 與 owner-window/menu discovery 留作 environment known issue，繼續其他項目。
 
 **0.128.28（build 260，2026-12-23）全程式碼審查修正：**關閉 mac-exec 後按「套用」會從各客戶端移除；剪貼簿已有內容時貼上工具可用；有 App 沒有一般 bundle ID 時仍可擷取整個桌面；瀏覽器橋接會由其他程序接手，並拒絕同瀏覽器的第二個設定檔；錄影中要求簾幕不再造成全面封鎖；checkbox 改用 click；Python session 略過工具清單通知；非 QWERTY 配置的文字輸入使用正確的貼上鍵；重設 App 核准會等待檔案鎖；沙盒拒絕家目錄下的隱藏資料夾（`~/.cache` 除外）。以上為本機合成測試，實機驗收 NOT RUN。
+
+**0.128.29（build 261，2026-12-23）程式邏輯審查修正：**逾時的 Safari 請求不會再於之後送出；Chrome／Firefox 擴充功能握手逾時後會自動重連；網頁動作送出後若收不到回覆，回報為結果不明；貼上時寫入剪貼簿失敗，不會蓋掉其他 App 剛複製的內容；左鍵後的中鍵點擊不再被 Python adapter 判為錯誤；開啟／儲存／取消面板流程在操作後以 `mac_window list` 的 `pid` 與 `window_id` 重新找到同一個視窗再讀回；時間軸把沒有 `isError` 的結果視為成功；時間軸檢視器接受 `wait_for_file_selected`；診斷匯出接受已探測瀏覽器連線的報告。以上為本機合成測試，實機驗收 NOT RUN。

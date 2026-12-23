@@ -229,8 +229,27 @@ class ExportDiagnosticsTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
         self.assertEqual(json.loads((self.directory / "export.json").read_text()), valid_report())
 
+    def test_probed_connections_are_exported(self) -> None:
+        codes = ("none", "no_connected_peer", "probe_timed_out", "probe_pending", "bridge_busy",
+                 "invalid_probe_response", "probe_unavailable")
+        for code in codes:
+            with self.subTest(code=code):
+                report = valid_report()
+                for browser in ("chrome", "firefox"):
+                    report["browser_bridges"][browser]["error_code"] = code
+                    report["browser_bridges"][browser]["extension_connection_status"] = (
+                        "responding" if code == "none" else "unknown")
+                result = self.run_export(output=f"probed-{code}.json", report=report)
+                self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+                self.assertEqual(json.loads((self.directory / f"probed-{code}.json").read_text(encoding="utf-8")), report)
+
     def test_unknown_schema_and_enums_fail_closed(self) -> None:
         cases: list[dict[str, object]] = []
+        for browser, status, code in (("chrome", "responding", "probe_timed_out"), ("firefox", "unknown", "none"),
+                                      ("safari", "responding", "none"), ("safari", "unknown", "bridge_busy")):
+            disagreeing = valid_report()
+            disagreeing["browser_bridges"][browser].update(extension_connection_status=status, error_code=code)
+            cases.append(disagreeing)
         unknown_version = valid_report()
         unknown_version["schema_version"] = 2
         cases.append(unknown_version)

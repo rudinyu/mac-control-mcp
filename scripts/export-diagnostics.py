@@ -175,22 +175,32 @@ def _version(value: Any) -> str:
     return match.group(1)
 
 
-def _sanitize_bridge(value: Any) -> dict[str, str]:
+# The values of BrowserBridgeLivenessEvidence. Only an answered probe has the status "responding".
+PROBE_ERROR_CODES = frozenset({
+    "extension_connection_not_probed", "none", "no_connected_peer", "probe_timed_out",
+    "probe_pending", "bridge_busy", "invalid_probe_response", "probe_unavailable",
+})
+
+
+def _sanitize_bridge(value: Any, *, can_be_probed: bool) -> dict[str, str]:
     source = _object(value)
+    error_code = _enum(
+        _required(source, "error_code"),
+        PROBE_ERROR_CODES if can_be_probed else frozenset({"extension_connection_not_probed"}),
+    )
+    connection_status = "responding" if error_code == "none" else "unknown"
     evidence_values = frozenset({"unknown", "no_peer_registered", "peer_registered_unverified"})
     return {
         "server_component_status": _enum(
             _required(source, "server_component_status"), frozenset({"included"})
         ),
         "extension_connection_status": _enum(
-            _required(source, "extension_connection_status"), frozenset({"unknown"})
+            _required(source, "extension_connection_status"), frozenset({connection_status})
         ),
         "in_memory_registration_evidence": _enum(
             _required(source, "in_memory_registration_evidence"), evidence_values
         ),
-        "error_code": _enum(
-            _required(source, "error_code"), frozenset({"extension_connection_not_probed"})
-        ),
+        "error_code": error_code,
     }
 
 
@@ -290,9 +300,9 @@ def sanitize_report(value: Any) -> dict[str, Any]:
             ),
         },
         "browser_bridges": {
-            "chrome": _sanitize_bridge(_required(bridges, "chrome")),
-            "firefox": _sanitize_bridge(_required(bridges, "firefox")),
-            "safari": _sanitize_bridge(_required(bridges, "safari")),
+            "chrome": _sanitize_bridge(_required(bridges, "chrome"), can_be_probed=True),
+            "firefox": _sanitize_bridge(_required(bridges, "firefox"), can_be_probed=True),
+            "safari": _sanitize_bridge(_required(bridges, "safari"), can_be_probed=False),
         },
         "capture_methods": {
             "screen_capture_kit": _sanitize_capture(

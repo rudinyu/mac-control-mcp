@@ -403,7 +403,7 @@ def _best_effort_capture_redacted_markup(
     try:
         if type(event_sequence) is not int or event_sequence < 1 or not redactions:
             return
-        if not isinstance(result, Mapping) or _mapping_value(result, "isError") is not False:
+        if not isinstance(result, Mapping) or _is_error_value(result) is not False:
             return
 
         structured_content = _mapping_value(result, "structuredContent")
@@ -501,7 +501,7 @@ def _classify_tool_result(result: Any) -> tuple[str, str | None]:
     try:
         if not isinstance(result, Mapping):
             return "no_delivery_evidence", None
-        is_error = _mapping_value(result, "isError")
+        is_error = _is_error_value(result)
         if is_error is True:
             return "tool_reported_error", _error_text_delivery(result)
         if is_error is False:
@@ -554,6 +554,13 @@ def _delivery_enum(value: Any) -> str | None:
     if type(value) is str and value == "unknown":
         return "delivered_unknown"
     return None
+
+
+def _is_error_value(result: Mapping[str, Any]) -> Any:
+    """Return ``isError``; MCP defines a result without it as successful."""
+
+    value = _mapping_value(result, "isError")
+    return False if value is _NO_VALUE else value
 
 
 def _mapping_value(value: Mapping[str, Any], key: str) -> Any:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sys
 import unittest
 from collections.abc import Mapping
@@ -25,6 +26,7 @@ from clients.maccontrol_native_app_workflow import (
     VISUAL_FALLBACK,
     VISUAL_FALLBACK_GUIDANCE,
     WAIT_TOOL,
+    WINDOW_TOOL,
     NativeDialogCancelWorkflowInputError,
     NativeOpenPanelConfirmWorkflowInputError,
     NativeOpenPanelReceiverReceiptWorkflowInputError,
@@ -600,13 +602,65 @@ class SyntheticReceiverStateObserver:
         return self.receiver_state["receipt_present"] is True
 
 
-class FakeTransport:
-    def __init__(self, responses: list[Any]):
-        self.responses = list(responses)
+class PanelGenerations:
+    """The Helper's rule for refs: an action on an app makes all its earlier refs stale.
+
+    Tests write every ref as ``owner01.N``. This gives the workflow the refs of the
+    current generation, with other numbers, and refuses refs of an earlier one.
+    ``calls`` holds the test spelling, and window lists are kept apart in ``window_calls``.
+    """
+
+    owner_window_id = 4242
+
+    def __init__(self) -> None:
+        self.generation = 1
         self.calls: list[tuple[str, dict[str, Any], float]] = []
+        self.window_calls: list[dict[str, Any]] = []
+
+    def listed_windows(self) -> list[dict[str, Any]]:
+        identity = {"app": APP, "bundle_id": "org.example.synthetic", "pid": 501}
+        return [
+            {**identity, "window_id": 17, "title": "Same title", "ref": "owner01.9"},
+            {**identity, "window_id": self.owner_window_id, "title": "Same title", "ref": OWNER_REF},
+        ]
+
+    def current(self, response: Mapping[str, Any]) -> dict[str, Any]:
+        def renumber(match: re.Match[str]) -> str:
+            return f"owner{self.generation:02}.{int(match[1]) + 20 * (self.generation - 1)}"
+
+        text = re.sub(r"owner01\.(\d+)", renumber, json.dumps(response))
+        return json.loads(text.replace("owner01", f"owner{self.generation:02}"))
+
+    def begin(self, name: str, arguments: Mapping[str, Any], timeout: float) -> Mapping[str, Any] | None:
+        """Record a call; return the answer when it does not come from the test's list."""
+
+        plain = dict(arguments)
+        for key in ("ref", "root", "owner_window_ref"):
+            match = re.fullmatch(r"owner(\d\d)\.(\d+)", str(plain.get(key)))
+            if match is None:
+                continue
+            if int(match[1]) != self.generation:
+                self.calls.append((name, plain, timeout))
+                return tool_error("STALE_REF")
+            plain[key] = f"owner01.{int(match[2]) - 20 * (self.generation - 1)}"
+        if name == WINDOW_TOOL:
+            self.window_calls.append(plain)
+            return self.current(success_reply({"windows": self.listed_windows(), "complete": True}))
+        self.calls.append((name, plain, timeout))
+        if name == ACTION_TOOL:
+            self.generation += 1
+        return None
+
+
+class FakeTransport(PanelGenerations):
+    def __init__(self, responses: list[Any]):
+        super().__init__()
+        self.responses = list(responses)
 
     def __call__(self, name: str, arguments: Mapping[str, Any], *, timeout: float) -> Mapping[str, Any]:
-        self.calls.append((name, dict(arguments), timeout))
+        answer = self.begin(name, arguments, timeout)
+        if answer is not None:
+            return answer
         if not self.responses:
             raise AssertionError("unexpected additional tools/call")
         response = self.responses.pop(0)
@@ -614,16 +668,18 @@ class FakeTransport:
             raise response
         if not isinstance(response, Mapping):
             raise AssertionError("fake response must be a mapping")
-        return response
+        return self.current(response)
 
 
-class FakeAsyncTransport:
+class FakeAsyncTransport(PanelGenerations):
     def __init__(self, responses: list[Any]):
+        super().__init__()
         self.responses = list(responses)
-        self.calls: list[tuple[str, dict[str, Any], float]] = []
 
     async def __call__(self, name: str, arguments: Mapping[str, Any], *, timeout: float) -> Mapping[str, Any]:
-        self.calls.append((name, dict(arguments), timeout))
+        answer = self.begin(name, arguments, timeout)
+        if answer is not None:
+            return answer
         if not self.responses:
             raise AssertionError("unexpected additional tools/call")
         response = self.responses.pop(0)
@@ -631,17 +687,19 @@ class FakeAsyncTransport:
             raise response
         if not isinstance(response, Mapping):
             raise AssertionError("fake response must be a mapping")
-        return response
+        return self.current(response)
 
 
-class CancelableActionTransport:
+class CancelableActionTransport(PanelGenerations):
     def __init__(self, responses: list[Any]):
+        super().__init__()
         self.responses = list(responses)
-        self.calls: list[tuple[str, dict[str, Any], float]] = []
         self.action_started = asyncio.Event()
 
     async def __call__(self, name: str, arguments: Mapping[str, Any], *, timeout: float) -> Mapping[str, Any]:
-        self.calls.append((name, dict(arguments), timeout))
+        answer = self.begin(name, arguments, timeout)
+        if answer is not None:
+            return answer
         if name == ACTION_TOOL:
             self.action_started.set()
             await asyncio.Future()
@@ -652,7 +710,7 @@ class CancelableActionTransport:
             raise response
         if not isinstance(response, Mapping):
             raise AssertionError("fake response must be a mapping")
-        return response
+        return self.current(response)
 
 
 def run(transport: Any, **overrides: Any):
@@ -3186,7 +3244,9 @@ class AsyncNativeSavePanelCallerOwnedWorkflowTests(unittest.IsolatedAsyncioTestC
                 self.action_count = 0
 
             async def __call__(self, name: str, arguments: Mapping[str, Any], *, timeout: float) -> Mapping[str, Any]:
-                self.calls.append((name, dict(arguments), timeout))
+                answer = self.begin(name, arguments, timeout)
+                if answer is not None:
+                    return answer
                 if name == ACTION_TOOL:
                     self.action_count += 1
                     if self.action_count == 2:
@@ -3199,7 +3259,7 @@ class AsyncNativeSavePanelCallerOwnedWorkflowTests(unittest.IsolatedAsyncioTestC
                     raise response
                 if not isinstance(response, Mapping):
                     raise AssertionError("fake response must be a mapping")
-                return response
+                return self.current(response)
 
         confirm_transport = CancelableSecondActionTransport([
             *confirmed_save_caller_owned_responses()[:10],
@@ -3216,6 +3276,74 @@ class AsyncNativeSavePanelCallerOwnedWorkflowTests(unittest.IsolatedAsyncioTestC
         self.assertFalse(confirm_cancelled.panel_confirmed)
         self.assertIsNone(confirm_cancelled.receiver_verified)
         self.assertEqual(observer_calls[0], 0)
+
+
+class PanelWindowAfterActionTests(unittest.IsolatedAsyncioTestCase):
+    """An action makes every ref of the app stale, so the window is found again by its identity."""
+
+    WORKFLOWS = (
+        ("cancel", run_cancel, run_cancel_async, lambda: [
+            dialog_reply(), tree_reply(), dialog_reply(), tree_reply(), action_reply(),
+            dialog_reply(status="none", surface_kind="none", panel_kind="none", owner_match=False),
+        ]),
+        ("open", run_confirm, run_confirm_async, confirmed_open_panel_responses),
+        ("basename", run_save_panel, run_save_panel_async,
+         lambda: confirmed_save_caller_owned_responses()[:6]),
+        ("save", run_save_confirm, run_save_confirm_async, confirmed_save_panel_responses),
+    )
+
+    async def outcomes(self, change: Any) -> list[tuple[str, Any, Any]]:
+        results = []
+        for name, sync, asynchronous, responses in self.WORKFLOWS:
+            for base in (FakeTransport, FakeAsyncTransport):
+                class Changed(base):  # type: ignore[misc, valid-type]
+                    def listed_windows(self) -> list[dict[str, Any]]:
+                        return change(super().listed_windows(), self.generation)
+
+                transport = Changed(responses())
+                result = sync(transport) if base is FakeTransport else await asynchronous(transport)
+                results.append((f"{name} {base.__name__}", result, transport))
+        return results
+
+    async def test_reads_the_same_window_with_its_new_ref(self) -> None:
+        for name, result, transport in await self.outcomes(lambda windows, generation: windows):
+            with self.subTest(name):
+                self.assertEqual(result.status, "verified")
+                self.assertEqual(transport.responses, [])
+                self.assertEqual(transport.window_calls, [{"action": "list", "app": APP}] * 2)
+
+    async def test_another_or_missing_window_after_the_action_is_an_unknown_outcome(self) -> None:
+        def gone(windows: list[dict[str, Any]], generation: int) -> list[dict[str, Any]]:
+            return windows if generation == 1 else windows[:1]
+
+        def other_process(windows: list[dict[str, Any]], generation: int) -> list[dict[str, Any]]:
+            return windows if generation == 1 else [{**window, "pid": 502} for window in windows]
+
+        def twice(windows: list[dict[str, Any]], generation: int) -> list[dict[str, Any]]:
+            return windows if generation == 1 else windows + windows[1:]
+
+        for change in (gone, other_process, twice):
+            for name, result, transport in await self.outcomes(change):
+                with self.subTest(f"{change.__name__} {name}"):
+                    self.assertEqual(result.status, "outcome_unknown")
+                    self.assertTrue(result.action_attempted)
+                    self.assertEqual(sum(call[0] == ACTION_TOOL for call in transport.calls), 1)
+
+    async def test_a_window_without_an_identity_is_not_acted_on(self) -> None:
+        def unnamed(windows: list[dict[str, Any]], _generation: int) -> list[dict[str, Any]]:
+            return [{**window, "window_id": None} for window in windows]
+
+        for change in (unnamed, lambda windows, _generation: []):
+            for name, result, transport in await self.outcomes(change):
+                with self.subTest(name):
+                    self.assertEqual(result.status, "visual_handoff")
+                    self.assertFalse(result.action_attempted)
+                    self.assertFalse(any(call[0] == ACTION_TOOL for call in transport.calls))
+
+    async def test_a_verified_basename_returns_the_current_owner_ref(self) -> None:
+        result = run_save_panel(FakeTransport(confirmed_save_caller_owned_responses()[:6]))
+        self.assertEqual(result.owner_window_ref, "owner02.21")
+        self.assertNotIn("owner_window_ref", result.as_dict())
 
 
 if __name__ == "__main__":

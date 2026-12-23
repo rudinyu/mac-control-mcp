@@ -123,6 +123,8 @@ private final class SafariBrowserRequest {
     let cancellation: Cancellation?
     var response: [String: Any]?
     var dispatched = false
+    /// The caller already has its answer, so the request must not be sent any more.
+    var ended = false
     init(id: String, payload: [String: Any], cancellation: Cancellation?) {
         self.id = id
         self.payload = payload
@@ -543,14 +545,13 @@ private final class BrowserBridge {
                 _ = safariQueue.wait(until: min(deadline, Date().addingTimeInterval(0.05)))
             }
         } catch {
-            if !request.dispatched { safariRequests.removeAll { $0.id == id } }
-            safariPending[id] = nil
+            endSafariRequestLocked(request)
             safariQueue.broadcast()
             // A cancelled MCP call receives no tool result; a dispatched navigation must be inspected before retry.
             throw error
         }
         let response = request.response
-        safariPending[id] = nil
+        endSafariRequestLocked(request)
         guard let response else {
             let command = payload["command"] as? String ?? ""
             let mayChangeState = browserRequestMayChangeState(payload)
@@ -615,10 +616,22 @@ private final class BrowserBridge {
         } catch { return }
     }
 
+    /// Takes a request that Safari has not received out of the queue, so a later poll cannot send it.
+    private func endSafariRequestLocked(_ request: SafariBrowserRequest) {
+        request.ended = true
+        safariRequests.removeAll { $0 === request }
+        safariPending[request.id] = nil
+    }
+
     private func markDispatched(_ request: SafariBrowserRequest) throws {
         safariQueue.lock()
         defer { safariQueue.unlock() }
         try request.cancellation?.check()
+        // A poll can take the request just before its caller stops waiting.
+        guard !request.ended else {
+            throw NSError(domain: "MacControlBrowser", code: 14,
+                          userInfo: [NSLocalizedDescriptionKey: "The browser request ended before it was sent."])
+        }
         request.dispatched = true
         safariQueue.broadcast()
     }
