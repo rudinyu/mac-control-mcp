@@ -329,7 +329,8 @@ struct ClipboardFileTransferTests {
         ] {
             let originalSnapshot = try ClipboardSnapshot.capture(from: pasteboard)
             let payloadItem = try payload.makePasteboardItem()
-            precondition(ClipboardStaging.replaceContents(of: pasteboard, with: payloadItem),
+            let replacement = ClipboardStaging.replaceContents(of: pasteboard, with: payloadItem)
+            precondition(replacement.placed && replacement.clearedChangeCount == pasteboard.changeCount,
                          "a filled clipboard must accept the payload")
             let stagedChangeCount = pasteboard.changeCount
 
@@ -391,6 +392,14 @@ struct ClipboardFileTransferTests {
                           userInfo: [NSLocalizedDescriptionKey: "The synthetic receiver update was not recognized as newer clipboard state."])
         }
         // Deliberately do not restore the snapshot: production must leave a newer update untouched.
+
+        // A write that is refused because of a newer update must not be answered with a restore either.
+        let replacement = ClipboardStaging.replaceContents(of: pasteboard, with: try png.makePasteboardItem())
+        pasteboard.clearContents()
+        precondition(pasteboard.setString("synthetic-newer-clipboard-update", forType: .string))
+        precondition(!ClipboardRestorePolicy.shouldRestore(temporaryChangeCount: replacement.clearedChangeCount,
+                                                           currentChangeCount: pasteboard.changeCount),
+                     "a change after the clear must count as newer")
     }
 
     private static func uniqueNamedPasteboard() -> NSPasteboard {

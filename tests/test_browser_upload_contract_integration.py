@@ -34,6 +34,7 @@ from clients.maccontrol_native_app_workflow import (  # noqa: E402
     ACTION_TOOL as NATIVE_ACTION_TOOL,
     DIALOG_INSPECT_TOOL,
     UI_TREE_TOOL,
+    WINDOW_TOOL,
 )
 from synthetic_upload_receiver import SyntheticUploadReceiver  # noqa: E402
 
@@ -48,6 +49,7 @@ _SYNTHETIC_PATH = "/private/tmp/browser-upload-fixture.bin"
 _SYNTHETIC_PAYLOAD = b"synthetic-browser-upload-contract-payload"
 _NATIVE_APP = "Synthetic Upload App"
 _OWNER_WINDOW_REF = "owner01.1"
+_OWNER_WINDOW_REF_AFTER_ACTION = "owner02.5"
 _PANEL_CONFIRM_LABEL = "Open"
 
 
@@ -273,7 +275,16 @@ class SyntheticNativePanelMCP:
     ) -> Mapping[str, Any]:
         copied = dict(arguments)
         self.calls.append((name, copied, timeout))
+        # As in the Helper, the confirmation makes the panel owner's first ref stale.
+        owner_ref = _OWNER_WINDOW_REF if self.panel_open else _OWNER_WINDOW_REF_AFTER_ACTION
+        if name == WINDOW_TOOL:
+            return self._reply({"windows": [{
+                "app": _NATIVE_APP, "bundle_id": "org.example.synthetic-upload",
+                "pid": 501, "window_id": 4242, "ref": owner_ref,
+            }], "complete": True})
         if name == DIALOG_INSPECT_TOOL:
+            if copied.get("owner_window_ref") != owner_ref:
+                raise AssertionError("stale owner window ref")
             return self._dialog_inspect()
         if name == UI_TREE_TOOL:
             return self._ui_tree()
@@ -359,7 +370,7 @@ class SyntheticUploadCompositionTransport:
     ) -> Mapping[str, Any]:
         copied = dict(arguments)
         self.calls.append((name, copied, timeout))
-        if name in {DIALOG_INSPECT_TOOL, UI_TREE_TOOL, NATIVE_ACTION_TOOL}:
+        if name in {DIALOG_INSPECT_TOOL, UI_TREE_TOOL, NATIVE_ACTION_TOOL, WINDOW_TOOL}:
             return self.native_panel(name, copied, timeout=timeout)
         return self.browser_mcp(name, copied, timeout=timeout)
 

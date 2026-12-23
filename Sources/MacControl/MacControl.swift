@@ -1096,7 +1096,9 @@ private final class MacControlServer: MCPServer {
                                                 "additionalProperties": false]
         let window: [String: Any] = [
             "type": "object",
-            "properties": ["app": string, "bundle_id": string, "title": string, "frame": ["type": ["object", "null"], "description": "x, y, width, and height in screen points."],
+            "properties": ["app": string, "bundle_id": string, "pid": integer,
+                           "window_id": ["type": ["integer", "null"], "description": "The window's ID, which stays the same when its ref changes; null when macOS does not give one."],
+                           "title": string, "frame": ["type": ["object", "null"], "description": "x, y, width, and height in screen points."],
                            "minimized": boolean, "main": boolean, "focused": boolean, "ref": string]
         ]
         let runningApp: [String: Any] = [
@@ -10818,11 +10820,16 @@ private final class MacControlServer: MCPServer {
             expectedForegroundIdentity: expectedForegroundIdentity,
             entryPolicy: entryPolicy, checkpoint: .beforeStaging)
         // Only the process that last cleared the clipboard may write to it.
-        guard ClipboardStaging.replaceContents(of: pasteboard, with: pasteboardItem) else {
+        let replacement = ClipboardStaging.replaceContents(of: pasteboard, with: pasteboardItem)
+        guard replacement.placed else {
+            // Another app that wrote in between is a usual reason for the refusal; what it wrote stays.
+            let mayRestore = ClipboardRestorePolicy.shouldRestore(
+                temporaryChangeCount: replacement.clearedChangeCount, currentChangeCount: pasteboard.changeCount)
             var failure = ToolFailure("The selected payload could not be placed on the clipboard; no paste was attempted.", .clipboardUnsafe)
             failure.details["event_posted"] = false
             failure.details["delivered"] = false
-            failure.details["clipboard_restored"] = clipboardSnapshot.restore(to: pasteboard)
+            failure.details["clipboard_restored"] = mayRestore && clipboardSnapshot.restore(to: pasteboard)
+            failure.details["clipboard_change_preserved"] = !mayRestore
             throw failure
         }
         let temporaryChangeCount = pasteboard.changeCount
@@ -15521,11 +15528,16 @@ private final class MacControlServer: MCPServer {
         return ["x": rect.origin.x, "y": rect.origin.y, "width": rect.width, "height": rect.height]
     }
 
+    private func windowIDJSON(_ element: AXUIElement) -> Any {
+        SkyLightWindowCapture.nativeWindowID(for: element).map { Int($0) as Any } ?? NSNull()
+    }
+
     private func describeWindow(_ element: AXUIElement, app: NSRunningApplication, appElement: AXUIElement,
                                 focusedWindow: AXUIElement? = nil, focusWasRead: Bool = false) -> [String: Any] {
         let focused = focusWasRead ? focusedWindow : elementAttribute(appElement, kAXFocusedWindowAttribute as CFString)
         var result: [String: Any] = [
             "app": app.localizedName ?? "Unknown", "bundle_id": app.bundleIdentifier ?? "",
+            "pid": Int(app.processIdentifier), "window_id": windowIDJSON(element),
             "title": shortString(attribute(element, kAXTitleAttribute as CFString)) ?? "",
             "frame": frameJSON(frame(of: element)),
             "minimized": boolState(element, kAXMinimizedAttribute) ?? false,
@@ -15588,6 +15600,7 @@ private final class MacControlServer: MCPServer {
         }
         var result: [String: Any] = [
             "app": app.localizedName ?? "Unknown", "bundle_id": app.bundleIdentifier ?? "",
+            "pid": Int(app.processIdentifier), "window_id": answered ? windowIDJSON(element) : NSNull(),
             "title": title, "frame": frameJSON(frameValue),
             "minimized": boolValue(minimizedValue) ?? false, "main": boolValue(mainValue) ?? false,
             "focused": focusedWindow.map { CFEqual($0, element) } ?? false

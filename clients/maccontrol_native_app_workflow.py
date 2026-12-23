@@ -13,8 +13,8 @@ import json
 import math
 import re
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, replace
+from typing import Any, Union
 
 from clients.maccontrol_computer import AsyncToolsCallTransport, ToolsCallTransport
 
@@ -24,6 +24,7 @@ ACTION_TOOL = "mac_ax_action"
 WAIT_TOOL = "mac_wait"
 DIALOG_INSPECT_TOOL = "mac_dialog_inspect"
 UI_TREE_TOOL = "mac_ui_tree"
+WINDOW_TOOL = "mac_window"
 VISUAL_FALLBACK = "computer_use_visual"
 VISUAL_FALLBACK_GUIDANCE = (
     "Take a fresh mac_computer_use screenshot of the same app with background:true and inspect it. "
@@ -215,7 +216,11 @@ class NativeOpenPanelReceiverReceiptResult:
 
 @dataclass(frozen=True)
 class NativeSavePanelBasenameResult:
-    """Privacy-preserving summary of one owner-bound Save-panel field update."""
+    """Privacy-preserving summary of one owner-bound Save-panel field update.
+
+    Setting the field makes every earlier ref of the app stale. After a verified
+    update, ``owner_window_ref`` is the same window's current ref for a next step.
+    """
 
     status: str
     action_attempted: bool = False
@@ -223,6 +228,7 @@ class NativeSavePanelBasenameResult:
     verified: bool = False
     fallback: str | None = None
     fallback_guidance: str | None = None
+    owner_window_ref: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -476,6 +482,11 @@ class _SavePanelConfirmRequest:
     @property
     def tree_arguments(self) -> dict[str, Any]:
         return {"app": self.app, "root": self.owner_window_ref}
+
+
+_PanelRequest = Union[
+    _DialogCancelRequest, _OpenPanelConfirmRequest, _SavePanelBasenameRequest, _SavePanelConfirmRequest,
+]
 
 
 @dataclass(frozen=True)
@@ -1534,6 +1545,123 @@ async def _dialog_inspect_call_async(
         return _Reply(invalid=True)
 
 
+@dataclass(frozen=True)
+class _OwnerWindowIdentity:
+    """What stays the same about a window when an action makes its refs stale."""
+
+    bundle_id: str
+    pid: int
+    window_id: int
+
+
+def _listed_window_identity(entry: Any, app: str) -> _OwnerWindowIdentity | None:
+    if not isinstance(entry, Mapping) or entry.get("app") != app:
+        return None
+    bundle_id, pid, window_id = entry.get("bundle_id"), entry.get("pid"), entry.get("window_id")
+    if (type(bundle_id) is not str or not bundle_id or type(pid) is not int or pid < 1 or
+            type(window_id) is not int or window_id < 1):
+        return None
+    return _OwnerWindowIdentity(bundle_id=bundle_id, pid=pid, window_id=window_id)
+
+
+def _listed_windows(reply: _Reply) -> list[Any]:
+    windows = reply.data.get("windows") if reply.data is not None else None
+    return windows if type(windows) is list else []
+
+
+def _owner_window_identity(reply: _Reply, request: _PanelRequest) -> _OwnerWindowIdentity | None:
+    """The identity of the window that the request's current ref names."""
+
+    matches = [entry for entry in _listed_windows(reply)
+               if isinstance(entry, Mapping) and entry.get("ref") == request.owner_window_ref]
+    return _listed_window_identity(matches[0], request.app) if len(matches) == 1 else None
+
+
+def _with_current_owner_ref(
+    reply: _Reply, request: _PanelRequest, identity: _OwnerWindowIdentity,
+) -> _PanelRequest | None:
+    """The request with the ref that the same process's same window has now."""
+
+    matches = [entry for entry in _listed_windows(reply)
+               if _listed_window_identity(entry, request.app) == identity]
+    ref = matches[0].get("ref") if len(matches) == 1 else None
+    if type(ref) is not str or _REF_PATTERN.fullmatch(ref) is None:
+        return None
+    return replace(request, owner_window_ref=ref)
+
+
+def _window_list_call(transport: ToolsCallTransport, request: _PanelRequest) -> _Reply:
+    try:
+        return _reply(transport(
+            WINDOW_TOOL, {"action": "list", "app": request.app}, timeout=request.request_timeout_seconds,
+        ))
+    except TimeoutError:
+        return _Reply(error_code="TIMEOUT", delivered=False)
+    except Exception:
+        return _Reply(invalid=True)
+
+
+async def _window_list_call_async(transport: AsyncToolsCallTransport, request: _PanelRequest) -> _Reply:
+    try:
+        return _reply(await transport(
+            WINDOW_TOOL, {"action": "list", "app": request.app}, timeout=request.request_timeout_seconds,
+        ))
+    except asyncio.CancelledError:
+        raise
+    except TimeoutError:
+        return _Reply(error_code="TIMEOUT", delivered=False)
+    except Exception:
+        return _Reply(invalid=True)
+
+
+def _read_after_action(
+    transport: ToolsCallTransport,
+    request: _PanelRequest,
+    identity: _OwnerWindowIdentity,
+    read: Callable[[ToolsCallTransport, _PanelRequest], _Reply],
+) -> tuple[_Reply, _PanelRequest]:
+    """Read the panel's window again after an action, which made its old ref stale."""
+
+    current = _with_current_owner_ref(_window_list_call(transport, request), request, identity)
+    if current is None:
+        return _Reply(invalid=True), request
+    return read(transport, current), current
+
+
+async def _read_after_action_async(
+    transport: AsyncToolsCallTransport,
+    request: _PanelRequest,
+    identity: _OwnerWindowIdentity,
+    read: Callable[[AsyncToolsCallTransport, _PanelRequest], Awaitable[_Reply]],
+) -> tuple[_Reply, _PanelRequest, bool]:
+    """Like :func:`_read_after_action`; a cancellation waits for the read and is reported."""
+
+    async def observe() -> tuple[_Reply, _PanelRequest]:
+        current = _with_current_owner_ref(
+            await _window_list_call_async(transport, request), request, identity,
+        )
+        if current is None:
+            return _Reply(invalid=True), request
+        return await read(transport, current), current
+
+    task = asyncio.create_task(observe())
+    try:
+        return *await asyncio.shield(task), False
+    except asyncio.CancelledError:
+        try:
+            return *await task, True
+        except BaseException:
+            return _Reply(invalid=True), request, True
+
+
+def _panel_readback(transport: ToolsCallTransport, request: _PanelRequest) -> _Reply:
+    return _dialog_inspect_call(transport, request, readback=True)
+
+
+async def _panel_readback_async(transport: AsyncToolsCallTransport, request: _PanelRequest) -> _Reply:
+    return await _dialog_inspect_call_async(transport, request, readback=True)
+
+
 def _ui_tree_call(
     transport: ToolsCallTransport,
     request: _DialogCancelRequest | _OpenPanelConfirmRequest | _SavePanelBasenameRequest | _SavePanelConfirmRequest,
@@ -1947,10 +2075,18 @@ def _same_save_panel_basename_tree(
     )
 
 
-def _same_save_panel_tree_except_field_value(
+def _same_save_panel_after_action(
     before: _SavePanelBasenameTreeObservation,
     after: _SavePanelBasenameTreeObservation,
+    *,
+    field_value_may_change: bool,
 ) -> bool:
+    """Compare the panel across an action, which gives every element a new ref.
+
+    Refs are unique in both trees, so an element matches when it is at the same
+    place with the same content, and the sheet and field are the same two elements.
+    """
+
     before_matches = 0
     after_matches = 0
 
@@ -1960,12 +2096,15 @@ def _same_save_panel_tree_except_field_value(
             if set(left) != set(right):
                 return False
             target = left.get("ref") == before.field_ref
+            if (target != (right.get("ref") == after.field_ref) or
+                    (left.get("ref") == before.sheet_ref) != (right.get("ref") == after.sheet_ref)):
+                return False
             if target:
                 before_matches += 1
-            if right.get("ref") == after.field_ref:
                 after_matches += 1
             return all(
-                (key == "value" and target) or same_tree(left[key], right[key])
+                key == "ref" or (key == "value" and target and field_value_may_change) or
+                same_tree(left[key], right[key])
                 for key in left
             )
         if type(left) is list and type(right) is list:
@@ -1975,9 +2114,6 @@ def _same_save_panel_tree_except_field_value(
     return (
         before.app == after.app
         and before.bundle_id == after.bundle_id
-        and before.snapshot == after.snapshot
-        and before.sheet_ref == after.sheet_ref
-        and before.field_ref == after.field_ref
         and same_tree(before.tree, after.tree)
         and before_matches == 1
         and after_matches == 1
@@ -2203,19 +2339,6 @@ async def _save_panel_basename_action_call_async(
         return _Reply(error_code="OUTCOME_UNKNOWN", delivered="unknown")
 
 
-async def _observe_save_panel_after_action_async(
-    transport: AsyncToolsCallTransport, request: _SavePanelBasenameRequest,
-) -> tuple[_Reply, bool]:
-    task = asyncio.create_task(_ui_tree_call_async(transport, request))
-    try:
-        return await asyncio.shield(task), False
-    except asyncio.CancelledError:
-        try:
-            return await task, True
-        except BaseException:
-            return _Reply(invalid=True), True
-
-
 def _after_save_panel_basename_action(
     reply: _Reply,
     request: _SavePanelBasenameRequest,
@@ -2235,14 +2358,15 @@ def _after_save_panel_basename_action(
             status="cancelled", action_attempted=True, observed=True,
         )
     if action_reply.structural_unsupported:
-        if _same_save_panel_basename_tree(baseline, observed):
+        if _same_save_panel_after_action(baseline, observed, field_value_may_change=False):
             return _save_panel_basename_visual_handoff(action_attempted=True, observed=True)
         return NativeSavePanelBasenameResult(status="outcome_unknown", action_attempted=True)
-    if not _same_save_panel_tree_except_field_value(baseline, observed):
+    if not _same_save_panel_after_action(baseline, observed, field_value_may_change=True):
         return NativeSavePanelBasenameResult(status="outcome_unknown", action_attempted=True)
     if observed.value_matches:
         return NativeSavePanelBasenameResult(
             status="verified", action_attempted=True, observed=True, verified=True,
+            owner_window_ref=request.owner_window_ref,
         )
     return NativeSavePanelBasenameResult(
         status="outcome_unknown", action_attempted=True, observed=True,
@@ -2284,22 +2408,6 @@ def _after_save_panel_confirm(
         status="outcome_unknown", action_attempted=True,
         panel_closed=False if kind == "matching" else None,
     )
-
-
-async def _observe_dialog_after_action_async(
-    transport: AsyncToolsCallTransport,
-    request: _DialogCancelRequest | _OpenPanelConfirmRequest | _SavePanelConfirmRequest,
-    *,
-    readback: bool = False,
-) -> tuple[_Reply, bool]:
-    task = asyncio.create_task(_dialog_inspect_call_async(transport, request, readback=readback))
-    try:
-        return await asyncio.shield(task), False
-    except asyncio.CancelledError:
-        try:
-            return await task, True
-        except BaseException:
-            return _Reply(invalid=True), True
 
 
 def _after_dialog_cancel(
@@ -2408,9 +2516,16 @@ def run_native_dialog_cancel_workflow(
     if _dialog_cancelled(request):
         return NativeDialogCancelResult(status="cancelled")
 
+    identity = _owner_window_identity(_window_list_call(transport, request), request)
+    if _dialog_cancelled(request):
+        return NativeDialogCancelResult(status="cancelled")
+    if identity is None:
+        return _dialog_visual_handoff()
+
     exact_unsupported = _cancel_action_call(transport, request, first_tree.sheet_ref)
+    readback, request = _read_after_action(transport, request, identity, _panel_readback)
     return _after_dialog_cancel(
-        _dialog_inspect_call(transport, request), request,
+        readback, request,
         exact_unsupported=exact_unsupported,
         was_cancelled=_dialog_cancelled(request),
     )
@@ -2487,12 +2602,24 @@ async def run_native_dialog_cancel_workflow_async(
         return NativeDialogCancelResult(status="cancelled")
 
     try:
+        listed = await _window_list_call_async(transport, request)
+    except asyncio.CancelledError:
+        return NativeDialogCancelResult(status="cancelled")
+    identity = _owner_window_identity(listed, request)
+    if _dialog_cancelled(request):
+        return NativeDialogCancelResult(status="cancelled")
+    if identity is None:
+        return _dialog_visual_handoff()
+
+    try:
         exact_unsupported = await _cancel_action_call_async(transport, request, first_tree.sheet_ref)
         action_cancelled = False
     except asyncio.CancelledError:
         exact_unsupported = False
         action_cancelled = True
-    readback, readback_cancelled = await _observe_dialog_after_action_async(transport, request)
+    readback, request, readback_cancelled = await _read_after_action_async(
+        transport, request, identity, _panel_readback_async,
+    )
     return _after_dialog_cancel(
         readback, request,
         exact_unsupported=exact_unsupported,
@@ -2571,8 +2698,14 @@ def run_native_open_panel_confirm_workflow(
     if _dialog_cancelled(request):
         return NativeOpenPanelConfirmResult(status="cancelled")
 
+    identity = _owner_window_identity(_window_list_call(transport, request), request)
+    if _dialog_cancelled(request):
+        return NativeOpenPanelConfirmResult(status="cancelled")
+    if identity is None:
+        return _open_panel_confirm_visual_handoff()
+
     exact_unsupported = _press_action_call(transport, request, first_tree.button_ref)
-    readback = _dialog_inspect_call(transport, request, readback=True)
+    readback, request = _read_after_action(transport, request, identity, _panel_readback)
     return _after_open_panel_confirm(
         readback,
         request,
@@ -2658,13 +2791,23 @@ async def run_native_open_panel_confirm_workflow_async(
         return NativeOpenPanelConfirmResult(status="cancelled")
 
     try:
+        listed = await _window_list_call_async(transport, request)
+    except asyncio.CancelledError:
+        return NativeOpenPanelConfirmResult(status="cancelled")
+    identity = _owner_window_identity(listed, request)
+    if _dialog_cancelled(request):
+        return NativeOpenPanelConfirmResult(status="cancelled")
+    if identity is None:
+        return _open_panel_confirm_visual_handoff()
+
+    try:
         exact_unsupported = await _press_action_call_async(transport, request, first_tree.button_ref)
         action_cancelled = False
     except asyncio.CancelledError:
         exact_unsupported = False
         action_cancelled = True
-    readback, readback_cancelled = await _observe_dialog_after_action_async(
-        transport, request, readback=True,
+    readback, request, readback_cancelled = await _read_after_action_async(
+        transport, request, identity, _panel_readback_async,
     )
     return _after_open_panel_confirm(
         readback,
@@ -3229,8 +3372,14 @@ def run_native_save_panel_basename_workflow(
     if _dialog_cancelled(request):
         return NativeSavePanelBasenameResult(status="cancelled")
 
+    identity = _owner_window_identity(_window_list_call(transport, request), request)
+    if _dialog_cancelled(request):
+        return NativeSavePanelBasenameResult(status="cancelled")
+    if identity is None:
+        return _save_panel_basename_visual_handoff()
+
     action_reply = _save_panel_basename_action_call(transport, request, second_tree.field_ref)
-    readback = _ui_tree_call(transport, request)
+    readback, request = _read_after_action(transport, request, identity, _ui_tree_call)
     return _after_save_panel_basename_action(
         readback, request, second_tree, action_reply,
         was_cancelled=_dialog_cancelled(request),
@@ -3312,6 +3461,16 @@ async def run_native_save_panel_basename_workflow_async(
         return NativeSavePanelBasenameResult(status="cancelled")
 
     try:
+        listed = await _window_list_call_async(transport, request)
+    except asyncio.CancelledError:
+        return NativeSavePanelBasenameResult(status="cancelled")
+    identity = _owner_window_identity(listed, request)
+    if _dialog_cancelled(request):
+        return NativeSavePanelBasenameResult(status="cancelled")
+    if identity is None:
+        return _save_panel_basename_visual_handoff()
+
+    try:
         action_reply = await _save_panel_basename_action_call_async(
             transport, request, second_tree.field_ref,
         )
@@ -3319,7 +3478,9 @@ async def run_native_save_panel_basename_workflow_async(
     except asyncio.CancelledError:
         action_reply = _Reply(error_code="OUTCOME_UNKNOWN", delivered="unknown")
         action_cancelled = True
-    readback, readback_cancelled = await _observe_save_panel_after_action_async(transport, request)
+    readback, request, readback_cancelled = await _read_after_action_async(
+        transport, request, identity, _ui_tree_call_async,
+    )
     return _after_save_panel_basename_action(
         readback, request, second_tree, action_reply,
         was_cancelled=(action_cancelled or readback_cancelled or _dialog_cancelled(request)),
@@ -3400,8 +3561,14 @@ def run_native_save_panel_confirm_workflow(
     if _dialog_cancelled(request):
         return NativeSavePanelConfirmResult(status="cancelled")
 
+    identity = _owner_window_identity(_window_list_call(transport, request), request)
+    if _dialog_cancelled(request):
+        return NativeSavePanelConfirmResult(status="cancelled")
+    if identity is None:
+        return _save_panel_confirm_visual_handoff()
+
     exact_unsupported = _save_panel_confirm_action_call(transport, request, second_tree.button_ref)
-    readback = _dialog_inspect_call(transport, request, readback=True)
+    readback, request = _read_after_action(transport, request, identity, _panel_readback)
     return _after_save_panel_confirm(
         readback, request, exact_unsupported=exact_unsupported,
         was_cancelled=_dialog_cancelled(request),
@@ -3495,6 +3662,16 @@ async def run_native_save_panel_confirm_workflow_async(
         return NativeSavePanelConfirmResult(status="cancelled")
 
     try:
+        listed = await _window_list_call_async(transport, request)
+    except asyncio.CancelledError:
+        return NativeSavePanelConfirmResult(status="cancelled")
+    identity = _owner_window_identity(listed, request)
+    if _dialog_cancelled(request):
+        return NativeSavePanelConfirmResult(status="cancelled")
+    if identity is None:
+        return _save_panel_confirm_visual_handoff()
+
+    try:
         exact_unsupported = await _save_panel_confirm_action_call_async(
             transport, request, second_tree.button_ref,
         )
@@ -3502,8 +3679,8 @@ async def run_native_save_panel_confirm_workflow_async(
     except asyncio.CancelledError:
         exact_unsupported = False
         action_cancelled = True
-    readback, readback_cancelled = await _observe_dialog_after_action_async(
-        transport, request, readback=True,
+    readback, request, readback_cancelled = await _read_after_action_async(
+        transport, request, identity, _panel_readback_async,
     )
     return _after_save_panel_confirm(
         readback, request, exact_unsupported=exact_unsupported,
@@ -3691,7 +3868,7 @@ def run_native_save_panel_caller_owned_workflow(
         transport,
         confirm_save=confirm_save,
         app=app,
-        owner_window_ref=owner_window_ref,
+        owner_window_ref=basename_result.owner_window_ref,
         expected_filename_field_label=expected_filename_field_label,
         expected_basename=expected_basename,
         save_button_label=save_button_label,
@@ -3749,7 +3926,7 @@ async def run_native_save_panel_caller_owned_workflow_async(
         transport,
         confirm_save=confirm_save,
         app=app,
-        owner_window_ref=owner_window_ref,
+        owner_window_ref=basename_result.owner_window_ref,
         expected_filename_field_label=expected_filename_field_label,
         expected_basename=expected_basename,
         save_button_label=save_button_label,
@@ -3763,7 +3940,7 @@ async def run_native_save_panel_caller_owned_workflow_async(
 __all__ = [
     "ACTION_TOOL", "DIALOG_CANCEL_VISUAL_GUIDANCE", "DIALOG_CONFIRM_VISUAL_GUIDANCE",
     "DIALOG_SAVE_BASENAME_VISUAL_GUIDANCE", "DIALOG_SAVE_CONFIRM_VISUAL_GUIDANCE", "DIALOG_INSPECT_TOOL",
-    "FIND_TOOL", "UI_TREE_TOOL", "VISUAL_FALLBACK", "VISUAL_FALLBACK_GUIDANCE", "WAIT_TOOL",
+    "FIND_TOOL", "UI_TREE_TOOL", "VISUAL_FALLBACK", "VISUAL_FALLBACK_GUIDANCE", "WAIT_TOOL", "WINDOW_TOOL",
     "AsyncToolsCallTransport",
     "NativeDialogCancelResult", "NativeDialogCancelWorkflowInputError", "NativeSearchFieldResult",
     "NativeOpenPanelConfirmResult", "NativeOpenPanelConfirmWorkflowInputError",

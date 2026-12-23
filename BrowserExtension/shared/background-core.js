@@ -286,6 +286,11 @@
     return await call(api.permissions, "contains", { origins: [pattern] });
   }
 
+  function scheduleReconnect(delayMs) {
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    reconnectTimer = setTimeout(() => { reconnectTimer = null; ensureConnected(); }, delayMs);
+  }
+
   function connect() {
     if (browserName === "safari") return ensureConnected();
     if (nativeReady) return Promise.resolve(status());
@@ -307,11 +312,15 @@
         };
         const handshakeTimer = setTimeout(() => {
           if (nativePort === port && !nativeReady) {
+            nativePort = null;
             finish("disconnected", "MacControl did not complete the native host handshake. Start MacControl and retry.");
             port.disconnect();
+            // Browsers do not report a disconnect to the side that asked for it.
+            scheduleReconnect(2000);
           }
         }, 5000);
         port.onMessage.addListener(message => {
+          if (nativePort !== port) return;
           if (!nativeReady) {
             if (message?.type === "ready" && message.browser === browserName) {
               nativeReady = true;
@@ -336,8 +345,7 @@
             nativeReady = false;
             setStatus("disconnected", refused ? otherProfileMessage :
               detail ? `MacControl disconnected: ${detail}` : "MacControl disconnected.");
-            if (reconnectTimer) clearTimeout(reconnectTimer);
-            reconnectTimer = setTimeout(() => { reconnectTimer = null; ensureConnected(); }, refused ? 30000 : 2000);
+            scheduleReconnect(refused ? 30000 : 2000);
           }
           finish("disconnected", detail ? `MacControl native host handshake failed: ${detail}` :
             "MacControl disconnected before completing the native host handshake.");
@@ -559,8 +567,22 @@
         return { ...base, ...result, ok: true, tab_id: request.tab_id, url: redactURL(tab.url || ""), title: tab.title || "" };
       }
       if (request.command === "action") {
-        const result = await pageMessage(request.tab_id, { command: "action", ref: request.ref,
-          action: request.action, text: request.text });
+        await executeAgent(request.tab_id);
+        let result;
+        let lost = "";
+        try {
+          result = await call(api.tabs, "sendMessage", request.tab_id, { command: "action", ref: request.ref,
+            action: request.action, text: request.text });
+        } catch (error) {
+          lost = String(error?.message || error);
+          // No page received the message, so nothing can have happened.
+          if (/receiving end does not exist/i.test(lost)) throw error;
+        }
+        if (!result || typeof result !== "object") {
+          return { ...base, tab_id: request.tab_id, action: request.action, delivered: null, outcome_unknown: true,
+            verified: false, user_action_required: true,
+            message: `The page may have performed the action, but its reply was lost. Take a fresh snapshot before deciding whether to retry; do not retry blindly.${lost ? ` Details: ${lost}` : ""}` };
+        }
         return { ...base, ...result, ok: true, tab_id: request.tab_id, action: request.action };
       }
       throw new Error("Unsupported browser command.");

@@ -173,7 +173,7 @@ enum OperationTimelineViewerParser {
               ["snapshot", "action"].contains(callKind),
               let stepKind = object["step_kind"] as? String,
               ["locate", "action", "wait_visible_text", "readback", "navigate", "wait_for_locator",
-               "wait_for_snapshot_change"].contains(stepKind),
+               "wait_for_file_selected", "wait_for_snapshot_change"].contains(stepKind),
               let duration = integer(object["duration_ms"]), (0...maxDurationMilliseconds).contains(duration),
               let state = object["state"] as? String,
               ["transport_returned", "transport_raised"].contains(state) else {

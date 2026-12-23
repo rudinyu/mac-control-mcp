@@ -356,10 +356,16 @@ struct ClipboardSnapshot {
 }
 
 enum ClipboardStaging {
+    struct Replacement {
+        let placed: Bool
+        /// The clipboard's change count after this process cleared it. Any other count means another app wrote to it.
+        let clearedChangeCount: Int
+    }
+
     /// macOS refuses writeObjects from a process that has not cleared the clipboard since another app wrote to it.
-    static func replaceContents(of pasteboard: NSPasteboard, with item: NSPasteboardItem) -> Bool {
-        pasteboard.clearContents()
-        return pasteboard.writeObjects([item])
+    static func replaceContents(of pasteboard: NSPasteboard, with item: NSPasteboardItem) -> Replacement {
+        let clearedChangeCount = pasteboard.clearContents()
+        return Replacement(placed: pasteboard.writeObjects([item]), clearedChangeCount: clearedChangeCount)
     }
 }
 

@@ -283,8 +283,8 @@ class BrowserExtensionTests(unittest.TestCase):
         self.assertIn("let outcomeUnknown = mayChangeState && request.dispatched", source)
         self.assertIn('result["delivered"] = outcomeUnknown ? NSNull() : false', source)
         self.assertIn('if mayChangeState { result["outcome_unknown"] = result["outcome_unknown"] as? Bool ?? false }', source)
-        self.assertIn("if !request.dispatched { safariRequests.removeAll", source)
-        self.assertIn("safariPending[id] = nil", source)
+        self.assertIn("safariRequests.removeAll { $0 === request }", source)
+        self.assertIn("safariPending[request.id] = nil", source)
         self.assertIn("safariPending[id]?.response = response", source)
         self.assertIn("private func invalidAction", source)
         self.assertIn('"delivered": false, "outcome_unknown": false', source)
@@ -465,6 +465,17 @@ class BrowserExtensionTests(unittest.TestCase):
         self.assertIn("connection?.connected", popup)
         self.assertIn("connection?.state === \"connecting\"", popup)
         self.assertIn("connection?.connected", safari_popup)
+
+    def test_a_safari_request_that_ended_is_never_sent(self):
+        control = (ROOT / "Sources/MacControl/BrowserControl.swift").read_text(encoding="utf-8")
+        waiting = control[control.index("private func safariRequest("):control.index("private func handleSafariMessage")]
+        # Both ways to stop waiting, a cancellation and the time limit, take the request out of the queue.
+        self.assertEqual(waiting.count("endSafariRequestLocked(request)"), 2)
+        ending = control[control.index("private func endSafariRequestLocked"):control.index("private func markDispatched")]
+        self.assertIn("request.ended = true", ending)
+        self.assertIn("safariRequests.removeAll { $0 === request }", ending)
+        dispatch = control[control.index("private func markDispatched"):control.index("private func handleNativeMessage")]
+        self.assertLess(dispatch.index("guard !request.ended"), dispatch.index("request.dispatched = true"))
 
     def test_diagnostics_ping_is_fixed_and_precedes_any_page_inspection(self):
         core = (EXTENSION / "shared/background-core.js").read_text(encoding="utf-8")

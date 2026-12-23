@@ -1363,6 +1363,23 @@ class OperationTimelineTests(unittest.TestCase):
         self.assertNotIn("0.21", exported)
         self.assertNotIn("0.26", exported)
 
+    def test_sync_success_without_is_error_keeps_delivery_and_frame(self) -> None:
+        # The Helper leaves isError out of a successful result.
+        markup = {key: value for key, value in _markup_response(_markup_png()).items() if key != "isError"}
+        responses = {"mac_ax_action": {"structuredContent": {"delivered": True}}, "mac_screenshot_markup": markup}
+        timeline = OperationTimeline()
+        wrapped = NativeMCPTimelineTransport(
+            lambda name, _arguments, *, timeout: responses[name], timeline,
+            capture_redacted_markup_images=True)
+        wrapped("mac_ax_action", {}, timeout=1.0)
+        wrapped("mac_screenshot_markup",
+                {"redactions": [{"x": 0, "y": 0, "width": 1, "height": 1}]}, timeout=1.0)
+
+        exported = json.loads(timeline.to_json())
+        self.assertEqual(exported["events"][0]["result_classification"], "tool_reported_delivery")
+        self.assertEqual(exported["events"][0]["tool_reported_delivery"], "delivered_true")
+        self.assertEqual([frame["event_sequence"] for frame in exported["frames"]], [2])
+
     def test_sync_opt_in_markup_capture_fails_closed_for_invalid_masks_blocks_and_errors(self) -> None:
         png = _markup_png()
         valid_image = {
@@ -1384,7 +1401,7 @@ class OperationTimelineTests(unittest.TestCase):
             ("tool-error", {"redactions": [{"x": 0, "y": 0, "width": 1, "height": 1}]},
              _markup_response(png, is_error=True)),
             ("ambiguous-result", {"redactions": [{"x": 0, "y": 0, "width": 1, "height": 1}]},
-             {key: value for key, value in _markup_response(png).items() if key != "isError"}),
+             {**_markup_response(png), "isError": "false"}),
             ("dimension-mismatch", {"redactions": [{"x": 0, "y": 0, "width": 1, "height": 1}]},
              _markup_response(png, width=4, height=4)),
             ("boolean-dimensions", {"redactions": [{"x": 0, "y": 0, "width": 1, "height": 1}]},
@@ -2817,7 +2834,7 @@ class AsyncNativeMCPTimelineTransportTests(unittest.IsolatedAsyncioTestCase):
             ("tool-error", {"redactions": [{"x": 0, "y": 0, "width": 1, "height": 1}]},
              _markup_response(png, is_error=True)),
             ("ambiguous-result", {"redactions": [{"x": 0, "y": 0, "width": 1, "height": 1}]},
-             {key: value for key, value in _markup_response(png).items() if key != "isError"}),
+             {**_markup_response(png), "isError": "false"}),
             ("dimension-mismatch", {"redactions": [{"x": 0, "y": 0, "width": 1, "height": 1}]},
              _markup_response(png, width=4, height=4)),
             ("boolean-dimensions", {"redactions": [{"x": 0, "y": 0, "width": 1, "height": 1}]},

@@ -9,7 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from clients.maccontrol_operation_timeline import OperationTimeline
+from clients.maccontrol_operation_timeline import _STEP_KINDS, OperationTimeline
 
 
 def main() -> None:
@@ -44,6 +44,17 @@ def main() -> None:
         mask_rectangles=((1, 0, 1, 2),),
     )
 
+    # The viewer must accept every step kind that the exporter can write.
+    for step_kind in sorted(_STEP_KINDS):
+        acts = step_kind in {"action", "navigate"}
+        timeline.record_browser_call(
+            call_kind="action" if acts else "snapshot",
+            step_kind=step_kind,
+            duration_ms=1,
+            state="transport_returned",
+            action={"action": "click", "navigate": "navigate"}.get(step_kind),
+        )
+
     with tempfile.TemporaryDirectory(prefix="operation-timeline-viewer-integration-") as directory:
         export_path = Path(directory) / "timeline.json"
         export_path.write_text(timeline.to_json(), encoding="utf-8")
@@ -55,7 +66,10 @@ def main() -> None:
             timeout=10,
         )
 
-    expected = "OperationTimelineViewer Python export import passed: events=2 frames=1 masked_pixels=2."
+    expected = (
+        "OperationTimelineViewer Python export import passed: "
+        f"events={2 + len(_STEP_KINDS)} frames=1 masked_pixels=2."
+    )
     if result.returncode != 0 or result.stdout.strip() != expected:
         raise AssertionError(
             "The Swift viewer did not accept the local Python export fixture.\n"
