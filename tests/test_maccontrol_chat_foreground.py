@@ -250,6 +250,25 @@ class ForegroundChatTests(unittest.TestCase):
         self.assertIsNone(self.assert_stopped(FakeChat(opens="測試家庭群"), "title_not_confirmed", clicks=1)
                           .conversation_opened)
 
+    def test_a_listed_hint_after_the_name_is_accepted(self) -> None:
+        hint, hints = "Hold touchpad to input by voice", {"composer_title_hints": ["Hold touchpad to input by voice"]}
+        chat = FakeChat(opens=NAME + hint)
+        self.assertEqual((self.run_chat(chat, **hints).status, chat.composer), ("draft_ready", DRAFT))
+        self.assertTrue(self.run_chat(FakeChat(opened=NAME + hint), **hints).already_open)
+        # The app may show the hint at one moment and leave it out at the next.
+        def hook(chat: FakeChat, tool: str, arguments: Mapping[str, Any]) -> None:
+            if tool == "mac_find" and chat.clicks:
+                chat.opened = NAME if chat.opened != NAME else NAME + hint
+        self.assertEqual(self.run_chat(FakeChat(hook=hook), **hints).status, "draft_ready")
+
+    def test_any_other_text_around_the_name_is_refused(self) -> None:
+        hint = "Hold touchpad to input by voice"
+        self.assert_stopped(FakeChat(opens=NAME + hint), "title_not_confirmed", clicks=1)
+        for title in (NAME + "2" + hint, "測試家庭群" + hint, hint, hint + NAME, NAME + hint + "2", NAME + hint + hint,
+                      NAME + hint.lower(), NAME + hint[:-1]):
+            with self.subTest(title=title):
+                self.assert_stopped(FakeChat(opens=title), "title_not_confirmed", clicks=1, composer_title_hints=[hint])
+
     def test_existing_draft_is_kept(self) -> None:
         chat = FakeChat()
         chat.composer = "別人的草稿"
@@ -410,7 +429,8 @@ class ForegroundChatTests(unittest.TestCase):
         for change in ({"draft": "第一行\n第二行"}, {"draft": "a\u2028b"}, {"draft": "a\u2029b"}, {"recovery_transport": 1},
                        {"bundle_id": "chat"}, {"conversation_sections": "Contacts"},
                        {"other_sections": ["Contacts"]}, {"conversation": "More"}, {"conversation": "Search"},
-                       {"settle_seconds": 20}, {"other_sections": []}):
+                       {"settle_seconds": 20}, {"other_sections": []}, {"composer_title_hints": "hint"},
+                       {"composer_title_hints": [""]}, {"composer_title_hints": [" hint"]}):
             with self.subTest(change=change):
                 chat = FakeChat()
                 with self.assertRaises(ChatConversationInputError):

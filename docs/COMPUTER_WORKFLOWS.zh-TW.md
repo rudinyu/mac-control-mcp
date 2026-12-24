@@ -157,13 +157,14 @@ result = open_chat_conversation_in_foreground(
     app="WeChat", bundle_id="com.tencent.xinWeChat",
     conversation="測試對話的完整名稱", draft="一行草稿",
     search_role="AXTextArea", search_label="Search",
+    composer_title_hints=["Hold touchpad to input by voice"],
     conversation_sections=["Most used", "Contacts", "Group Chats"],
     other_sections=["Chat History", "Favorites", "More", "Internet search results"],
 )
 ```
 
 - 名稱須在對話區段中剛好出現一次，AX 與畫面都要相符；網路搜尋建議即使文字完全相同也不會點。區段標題須依 App 顯示的語言完整列出；沒列出的標題會被當成上一個區段的一列。從搜尋開啟過的聯絡人，下次會改列在「Most used」而不是「Contacts」；沒列出「Most used」時，流程會以 `conversation_not_found` 停止，不會點擊。上例的標題都已在英文介面的實機看到。
-- 點擊只送一次。之後以聊天輸入框的 AX 標題核對對話名稱，相符才輸入草稿；輸入框原本有文字就停止。WeChat 有時會在這個標題後接上語音輸入提示，此時會以 `title_not_confirmed` 停止。
+- 點擊只送一次。之後以聊天輸入框的 AX 標題核對對話名稱，相符才輸入草稿；輸入框原本有文字就停止。WeChat 有時會在這個標題後直接接上語音輸入提示；把提示的完整文字列入 `composer_title_hints`，「名稱＋提示」才算相符。沒列出，或前後還有其他文字時，會以 `title_not_confirmed` 停止。
 - 不按 Enter 或任何按鍵，也不點送出。逐字輸入時換行可能等於送出，因此草稿只能一行。
 - 完成、停止、出錯或取消後都會切回原本的 App；使用者中途切到別的 App 時會停止，並保留使用者的選擇。無法切回時 `previous_app_restored` 為 `False`。逾時或 Ctrl-C 會讓目前的 MCP 連線失效，因此請另外提供 `recovery_transport`，由它開一個新連線來切回；async 版本被取消時會先等目前這一步結束，再切回。
 - 輸入的名稱可能會送到 App 的網路搜尋服務，即使沒有按 Enter。

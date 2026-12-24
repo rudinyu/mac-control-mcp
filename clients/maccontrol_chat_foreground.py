@@ -133,6 +133,7 @@ class _Request:
     settle_seconds: float
     request_timeout_seconds: float
     cancelled: Callable[[], bool] | None
+    composer_title_hints: tuple[str, ...] = ()
     allow_unreadable_elements: bool = False
 
 
@@ -168,16 +169,16 @@ class _Window:
     frame: tuple[float, ...]
 
 
-def _sections(name: str, value: Any) -> tuple[str, ...]:
-    if isinstance(value, str) or not isinstance(value, Sequence) or not 1 <= len(value) <= _MAX_SECTIONS:
-        raise ChatConversationInputError(f"{name} must be a list of 1 to {_MAX_SECTIONS} headings")
+def _sections(name: str, value: Any, *, fewest: int = 1) -> tuple[str, ...]:
+    if isinstance(value, str) or not isinstance(value, Sequence) or not fewest <= len(value) <= _MAX_SECTIONS:
+        raise ChatConversationInputError(f"{name} must be a list of {fewest} to {_MAX_SECTIONS} texts")
     return tuple(_normalized(_exact_text(name, item, _MAX_LOCATOR_CHARS)) for item in value)
 
 
 def _request(transport: Any, *, app: Any, bundle_id: Any, conversation: Any, draft: Any, search_role: Any,
              search_label: Any, composer_role: Any, conversation_sections: Any, other_sections: Any,
              results_timeout_seconds: Any, settle_seconds: Any, request_timeout_seconds: Any,
-             cancelled: Any, recovery_transport: Any) -> _Request:
+             cancelled: Any, recovery_transport: Any, composer_title_hints: Any) -> _Request:
     if not callable(transport):
         raise ChatConversationInputError("transport must be a callable for an existing MCP session")
     if recovery_transport is not None and not callable(recovery_transport):
@@ -208,7 +209,7 @@ def _request(transport: Any, *, app: Any, bundle_id: Any, conversation: Any, dra
         search_role=search_role, search_label=label, composer_role=composer_role,
         conversation_sections=wanted, other_sections=others, results_timeout_seconds=timeout, settle_seconds=settle,
         request_timeout_seconds=_seconds("request_timeout_seconds", request_timeout_seconds, 1, 60),
-        cancelled=cancelled,
+        cancelled=cancelled, composer_title_hints=_sections("composer_title_hints", composer_title_hints, fewest=0),
     )
 
 
@@ -299,15 +300,15 @@ def _search_field(request: _Request, window_id: int) -> _Steps:
 
 
 def _open_conversation(request: _Request, window_id: int) -> _Steps:
-    """Return the message field of the open conversation when it has exactly the wanted name, else None."""
+    """Return the message field when its title is exactly the wanted name, alone or before a listed hint, else None."""
 
     window = yield from _main_window(request, window_id)
     fields = [match for match in (yield from _fields(request, window, request.composer_role))
               if request.search_label not in _names(match)]
     if len(fields) != 1:
         return None
-    name = _normalized(request.conversation)
-    if not any(type(label) is str and _normalized(label) == name for label in _names(fields[0])):
+    accepted = {_normalized(request.conversation + hint) for hint in ("", *request.composer_title_hints)}
+    if not any(type(label) is str and _normalized(label) in accepted for label in _names(fields[0])):
         return None
     return _ref_and_value(fields[0], "message_field")
 
@@ -672,6 +673,7 @@ def open_chat_conversation_in_foreground(
     conversation_sections: Sequence[str],
     other_sections: Sequence[str],
     composer_role: str = "AXTextArea",
+    composer_title_hints: Sequence[str] = (),
     draft: str | None = None,
     results_timeout_seconds: float = 10.0,
     settle_seconds: float = 1.5,
@@ -687,6 +689,7 @@ def open_chat_conversation_in_foreground(
     ``conversation_sections`` are the headings above contacts and groups, and ``other_sections`` all other headings
     the results can show, both as the app displays them. Give every heading: rows below an unlisted one count as
     part of the section above it. ``draft`` is one line, left unsent in the empty message field.
+    ``composer_title_hints`` are fixed texts the app may add right after the name in the message field's title.
     ``recovery_transport`` is used only to give the screen back when ``transport`` fails to.
     """
 
@@ -695,7 +698,7 @@ def open_chat_conversation_in_foreground(
         search_label=search_label, composer_role=composer_role, conversation_sections=conversation_sections,
         other_sections=other_sections, results_timeout_seconds=results_timeout_seconds, settle_seconds=settle_seconds,
         request_timeout_seconds=request_timeout_seconds, cancelled=cancelled,
-        recovery_transport=recovery_transport,
+        recovery_transport=recovery_transport, composer_title_hints=composer_title_hints,
     )
     progress, front = _Progress(), _Front()
 
@@ -736,6 +739,7 @@ async def open_chat_conversation_in_foreground_async(
     conversation_sections: Sequence[str],
     other_sections: Sequence[str],
     composer_role: str = "AXTextArea",
+    composer_title_hints: Sequence[str] = (),
     draft: str | None = None,
     results_timeout_seconds: float = 10.0,
     settle_seconds: float = 1.5,
@@ -755,7 +759,7 @@ async def open_chat_conversation_in_foreground_async(
         search_label=search_label, composer_role=composer_role, conversation_sections=conversation_sections,
         other_sections=other_sections, results_timeout_seconds=results_timeout_seconds, settle_seconds=settle_seconds,
         request_timeout_seconds=request_timeout_seconds, cancelled=cancelled,
-        recovery_transport=recovery_transport,
+        recovery_transport=recovery_transport, composer_title_hints=composer_title_hints,
     )
     progress, front = _Progress(), _Front()
 
