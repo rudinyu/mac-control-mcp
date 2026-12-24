@@ -126,7 +126,13 @@
   - 第二次以 `results_may_continue` 停止：LINE 在清單底部固定顯示廣告，流程把廣告文字當成清單尚未結束。已修正 Python 流程，並在第三次確認不再停在這裡。
   - 第三次點擊結果列時，伺服器回 `APP_UNRESPONSIVE`（`delivered:false`），流程以 `result_click_refused` 停止。唯讀查詢顯示結果清單的 3 個項目都讀不到，連角色也沒有，因此無法確認點擊處不是受保護的欄位。沒有改用其他工具略過這項檢查。
   - 測試後清空搜尋欄並切回「群組」。標題核對與草稿仍為 NOT RUN。
-- **讀不到的結果列改依畫面位置點擊，合成 App 實測（2026-12-24，0.128.37／build 269，呼叫由操作者轉送）：PASS。**使用 `allow_unreadable_result_click=True`；狀態為 `draft_ready`，`unchecked_result_click` 為 true。App 收到一次搜尋、一次開啟、一次草稿，沒有 Enter，也沒有送出；前景不變。合成 App 的結果列其實讀得到，因此「讀不到」的拒絕回覆由測試程式模擬，其餘呼叫都是真的。LINE 仍為 NOT RUN。
+- **讀不到的結果列改依畫面位置點擊，合成 App 實測（2026-12-24，0.128.37／build 269，呼叫由操作者轉送）：PASS。**使用 `allow_unreadable_result_click=True`；狀態為 `draft_ready`，`unchecked_result_click` 為 true。App 收到一次搜尋、一次開啟、一次草稿，沒有 Enter，也沒有送出；前景不變。合成 App 的結果列其實讀得到，因此「讀不到」的拒絕回覆由測試程式模擬，其餘呼叫都是真的。LINE 的結果見下一項。
+- **LINE 26.7.0 開啟對話重測（2026-12-24，0.128.37／build 269，呼叫由操作者轉送）：開啟對話 PASS，標題核對 FAIL，寫入草稿 NOT RUN。沒有按 Enter 或送出。**對象仍是使用者同意的、只有自己看得到的對話；LINE 全程在背景，前景不變。
+  - 第一次：結果列的檢查點擊仍被拒絕，流程改取 `mac_computer_use` 截圖；之後操作者轉送了過期的視窗參照，流程以 `STALE_REF` 停止，沒有送出點擊。這是測試操作的錯誤。
+  - 第二次：同一列的檢查點擊這次沒有被拒絕，直接開啟了正確的對話。原因未查，可見該列是否讀得到並不固定。因此依畫面位置點擊在 LINE 仍為 NOT RUN（`unchecked_result_click` 為 false）。
+  - 對話已開啟，但流程以 `outcome_unknown`／`title_not_confirmed` 停止：文字辨識把標題兩旁的圖示讀成同一行的文字，與名稱不完全相符。沒有寫入草稿。
+  - 該對話的訊息輸入框在流程寫入前就有一個字元。流程只接受空白的輸入框，因此即使標題通過，也會以 `message_field_not_empty` 停止。該字元沒有更動。
+  - 測試後清空搜尋欄。
 - **環境與前置條件：**合成聊天視窗完整顯示且已取得 App 授權；搜尋欄與訊息輸入框為空。不得用真實聊天 App 代替。
 - **操作步驟：**以 `normal`、`duplicate`、`wrong-title`、`delayed`、`late-duplicate`、`unfinished-draft` 模式各執行一次 `open_chat_conversation`，每次重設視窗，並讀取 `chat-receipts.jsonl`。
 - **通過／失敗判準：**`normal` 與 `delayed` 只開啟正確對話一次，並收到一次草稿；`duplicate` 與 `late-duplicate` 沒有草稿；`wrong-title` 沒有草稿；`unfinished-draft` 保留原有草稿。所有模式的 Enter 與送出計數都是零。
