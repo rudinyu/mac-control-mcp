@@ -436,7 +436,7 @@
   "Set Up Your Authenticator App": "設定驗證器 App",
   "Turn On": "開啟",
   "Turned off because a wrong number was chosen. If that was not you, an agent may have guessed.": "因為有人選錯號碼，已關閉。如果不是你選的，可能是代理在猜。",
-  "To set this up, first choose Stop Queued MacControl Input in the menu, so that no agent can see the code with MacControl.": "設定前，請先在選單選「停止已排入佇列的 MacControl 輸入」，讓代理無法透過 MacControl 看到 QR code。",
+  "To set this up, first stop queued input, so that no agent can see the code with MacControl.": "設定前，請先停止已排入佇列的輸入，讓代理無法透過 MacControl 看到 QR code。",
   "That number did not match, or the code could not be saved. Try the number shown now, and check that your phone sets its time automatically.": "號碼不符，或無法儲存設定。請輸入 App 現在顯示的號碼再試一次，並確認手機已設為自動校時。",
   "To return control, choose the number your authenticator app shows for MacControl now. A wrong number turns this off until you set it up again at the Mac, so choose “None of These” if it is not in the list.": "要交還控制權，請選驗證器 App 現在為 MacControl 顯示的號碼。選錯會關閉這項功能，要回到 Mac 重新設定；清單裡沒有時，請選「都不是」。",
   "The pause stops only MacControl. Before you show the code, quit every other agent and every program that shares or records your screen.": "暫停只會停住 MacControl。顯示 QR code 前，請先結束其他代理，以及所有分享或錄製螢幕的程式。",
