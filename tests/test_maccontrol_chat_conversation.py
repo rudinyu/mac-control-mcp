@@ -62,7 +62,7 @@ class FakeChat:
             answer = fail(self, arguments)
             if answer is not None:
                 return answer
-        return {"mac_find": self.find, "mac_screenshot_markup": self.capture, "mac_mouse": self.click,
+        return {"mac_window": self.windows, "mac_find": self.find, "mac_screenshot_markup": self.capture, "mac_mouse": self.click,
                 "mac_type_text": self.type_text, "mac_ax_action": self.set_value}[tool](arguments)
 
     async def call_async(self, tool: str, arguments: Mapping[str, Any], *, timeout: float) -> Mapping[str, Any]:
@@ -105,6 +105,16 @@ class FakeChat:
         data.update(self.options.get("find", {}))
         return self.ok(data)
 
+    def windows(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        assert arguments == {"action": "list", "app": APP}
+        window = {"app": APP, "minimized": False, "main": True, "focused": True, "title": "Synthetic Chat"}
+        listed = [{**window, "ref": self.ref(9), "window_id": 7, "frame": {"x": 560, "y": 228, "width": 860, "height": 592}}]
+        # LINE keeps an invisible window like this one.
+        listed.append({**window, "ref": self.ref(10), "window_id": 8, "frame": {"x": 80, "y": 263, "width": 1, "height": 1}})
+        listed += [{**window, "ref": self.ref(11), **extra} for extra in self.options.get("extra_windows", [])]
+        return self.ok({"windows": listed, "failed_apps": [], "complete": True, "truncated": False, "stopped_by": None,
+                        **self.options.get("window_list", {})})
+
     def rows(self) -> list[tuple[str, str]]:
         rows = list(ROWS) + self.options.get("extra_rows", [])
         waited = self.now - self.typed_at if self.typed_at is not None else 0
@@ -121,7 +131,9 @@ class FakeChat:
             return ""
         return self.options.get("title", dict(ROWS + self.options.get("extra_rows", [])).get(self.opened, NAME))
 
-    def capture(self, _arguments: dict[str, Any]) -> dict[str, Any]:
+    def capture(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        if arguments.get("window") != self.ref(9):
+            return self.error("ACTION_UNSUPPORTED", message="More than one AX window can match", retry="fix")
         self.captures += 1
         self.latest_id = f"shot-{self.captures}"
         confidence = self.options.get("confidence", 0.3)
@@ -202,6 +214,7 @@ class ChatConversationTests(unittest.TestCase):
         self.assertNotIn("合成草稿", serialized)
         # Nothing the workflow can call presses a key, so it cannot send with Enter.
         self.assertLessEqual({tool for tool, _ in chat.calls}, {
+            "mac_window",
             "mac_find", "mac_screenshot_markup", "mac_mouse", "mac_type_text", "mac_ax_action"})
         return result
 
@@ -303,7 +316,7 @@ class ChatConversationTests(unittest.TestCase):
     def test_existing_text_is_never_replaced(self) -> None:
         chat = FakeChat(query="舊的搜尋")
         self.assertFalse(self.assert_stopped(chat, "search_field_not_empty").search_text_left)
-        self.assertEqual([tool for tool, _ in chat.calls], ["mac_screenshot_markup", "mac_find"])
+        self.assertEqual([tool for tool, _ in chat.calls], ["mac_window", "mac_screenshot_markup", "mac_find"])
         chat = FakeChat(composer="尚未完成的草稿")
         self.assert_stopped(chat, "message_field_not_empty", opened=["lin"])
         self.assertEqual(chat.composer, "尚未完成的草稿")
@@ -319,22 +332,43 @@ class ChatConversationTests(unittest.TestCase):
         self.assertEqual([tool for tool, _ in chat.calls].count("mac_type_text"), 3)
 
     def test_thumbnail_stops_before_any_input(self) -> None:
-        message = "SkyLight returned 196 x 194 pixels, which do not prove the full AX window at display scale"
-        chat = FakeChat(fail={"mac_screenshot_markup": lambda *_: FakeChat.error(
-            "ACTION_UNSUPPORTED", message=message, retry="fix")})
-        result = self.assert_stopped(chat, "window_not_fully_visible")
-        self.assertEqual(result.error_code, "ACTION_UNSUPPORTED")
-        self.assertEqual([tool for tool, _ in chat.calls], ["mac_screenshot_markup"])
+        for message in ("SkyLight returned 196 x 194 pixels, which do not prove the full AX window at display scale",
+                        "SkyLight did not return a full-window backing image for the selected window."):
+            chat = FakeChat(fail={"mac_screenshot_markup": lambda *_, message=message: FakeChat.error(
+                "ACTION_UNSUPPORTED", message=message, retry="fix")})
+            with self.subTest(message=message):
+                result = self.assert_stopped(chat, "window_not_fully_visible")
+                self.assertEqual(result.error_code, "ACTION_UNSUPPORTED")
+                self.assertEqual([tool for tool, _ in chat.calls], ["mac_window", "mac_screenshot_markup"])
+
+    def test_the_window_is_chosen_from_a_complete_list(self) -> None:
+        frame = {"x": 0, "y": 0, "width": 400, "height": 500}
+        self.assert_stopped(FakeChat(extra_windows=[{"window_id": 9, "frame": frame}]), "window_ambiguous")
+        self.assertEqual(self.run_chat(FakeChat(
+            extra_windows=[{"window_id": 9, "frame": frame, "minimized": True}])).status, "draft_ready")
+        for change, reason in (({"windows": []}, "window_not_found"), ({"complete": False}, "window_list_incomplete"),
+                               ({"truncated": True}, "window_list_incomplete"), ({"windows": ["x"]}, "window_list_invalid"),
+                               ({"windows": [{"app": "Other"}]}, "window_list_invalid"),
+                               ({"windows": [{"app": APP, "frame": None}]}, "window_list_invalid")):
+            with self.subTest(change=change):
+                self.assert_stopped(FakeChat(window_list=change), reason)
+
+    def test_picture_of_another_window_is_refused(self) -> None:
+        self.assert_stopped(FakeChat(capture=lambda _fake, data: data.update(window_id=8)), "window_changed")
 
     def test_not_approved_app_reports_the_code(self) -> None:
-        chat = FakeChat(fail={"mac_find": lambda *_: FakeChat.error("PERMISSION_DENIED")})
-        self.assertEqual(self.assert_stopped(chat, "search_field_unavailable").error_code, "PERMISSION_DENIED")
+        chat = FakeChat(fail={"mac_window": lambda *_: FakeChat.error("PERMISSION_DENIED")})
+        self.assertEqual(self.assert_stopped(chat, "window_list_unavailable").error_code, "PERMISSION_DENIED")
 
     def test_changed_window_and_malformed_captures_stop(self) -> None:
         def moved(fake: FakeChat, data: dict[str, Any]) -> None:
             if fake.query:
                 data["window_id"] = 8
         self.assert_stopped(FakeChat(capture=moved), "window_changed")
+        def resized(fake: FakeChat, data: dict[str, Any]) -> None:
+            if fake.query:
+                data["window_frame"] = {**data["window_frame"], "width": 870}
+        self.assert_stopped(FakeChat(capture=resized), "window_changed")
         for change in ({"width": True}, {"background": False}, {"full_resolution": False}, {"screenshot_id": ""},
                        {"window_frame": None}, {"window_frame": {"x": 10 ** 400, "y": 0, "width": 9, "height": 9}}, {"recognized_text_candidates": None}):
             with self.subTest(change=change):

@@ -37,6 +37,7 @@ from clients.maccontrol_native_app_workflow import _reply, _Reply
 
 
 FIND_TOOL = "mac_find"
+WINDOW_TOOL = "mac_window"
 CAPTURE_TOOL = "mac_screenshot_markup"
 MOUSE_TOOL = "mac_mouse"
 TYPE_TOOL = "mac_type_text"
@@ -59,6 +60,8 @@ _MIN_STABLE_CAPTURES = 3
 _POLL_SECONDS = 0.4
 _FOCUS_ATTEMPTS = 3
 _MAX_SCREEN_POINT = 1_000_000
+# Some apps keep an invisible helper window of about one point beside the real one.
+_MIN_WINDOW_POINTS = 100
 # A row can be read as one line, such as a name followed by its time.
 _ROW_TIME = re.compile(r"\d|今天|昨天|前天|上午|下午|星期|[週周][一二三四五六日]|"
                        r"\b(?:today|yesterday|now|am|pm|mon|tue|wed|thu|fri|sat|sun)", re.IGNORECASE)
@@ -282,7 +285,8 @@ def _without_images(raw: Any) -> Any:
 def _shows_thumbnail_only(raw: Any) -> bool:
     try:
         error = json.loads(raw["content"][0]["text"])["error"]
-        return error["code"] == "ACTION_UNSUPPORTED" and "do not prove the full" in error["message"]
+        return error["code"] == "ACTION_UNSUPPORTED" and any(
+            words in error["message"] for words in ("do not prove the full", "did not return a full-window"))
     except (KeyError, IndexError, TypeError, ValueError, RecursionError):
         return False
 
@@ -334,6 +338,34 @@ def _capture_result(data: Mapping[str, Any]) -> _Capture | None:
         return None
     surface = (data["window_id"], width, height, *edges)
     return _Capture(screenshot_id, window_ref, surface, width, height, tuple(texts))
+
+
+def _window_to_capture(data: Mapping[str, Any], request: _Request, window_id: int | None) -> tuple[str, int]:
+    """Name the one real window; the server refuses to choose when an app also has helper windows."""
+
+    windows = data.get("windows")
+    if data.get("complete") is not True or data.get("truncated") is not False or type(windows) is not list:
+        raise _Stop("window_list_incomplete")
+    found = []
+    for window in windows:
+        frame = window.get("frame") if isinstance(window, Mapping) else None
+        if not isinstance(window, Mapping) or window.get("app") != request.app:
+            raise _Stop("window_list_invalid")
+        if window_id is not None:
+            if window.get("window_id") == window_id:
+                found.append(window)
+            continue
+        sides = [frame.get("width"), frame.get("height")] if isinstance(frame, Mapping) else [None]
+        if any(isinstance(side, bool) or not isinstance(side, (int, float)) for side in sides):
+            raise _Stop("window_list_invalid")
+        if min(sides) >= _MIN_WINDOW_POINTS and window.get("minimized") is not True:
+            found.append(window)
+    if len(found) != 1:
+        raise _Stop("window_ambiguous" if found else "window_not_found" if window_id is None else "window_changed")
+    ref, number = found[0].get("ref"), found[0].get("window_id")
+    if type(ref) is not str or _REF_PATTERN.fullmatch(ref) is None or type(number) is not int:
+        raise _Stop("window_not_identified")
+    return ref, number
 
 
 def _find_matches(data: Mapping[str, Any], request: _Request) -> list[Mapping[str, Any]]:
@@ -449,14 +481,20 @@ def _read(call: _Call, request: _Request) -> _Steps:
 
 
 def _capture(request: _Request, surface: tuple[Any, ...] | None) -> _Steps:
+    # Refs expire after every effect, so the window is looked up again each time.
+    listed: _Reply = yield from _read(_Call(WINDOW_TOOL, {"action": "list", "app": request.app}), request)
+    if listed.data is None:
+        raise _Stop("window_list_unavailable", error_code=listed.error_code)
+    ref, window_id = _window_to_capture(listed.data, request, None if surface is None else surface[0])
     reply: _Reply = yield from _read(_Call(CAPTURE_TOOL, {
-        "app": request.app, "background": True, "full_resolution": True, "include_ocr_candidates": True,
+        "app": request.app, "window": ref, "background": True, "full_resolution": True, "include_ocr_candidates": True,
     }), request)
     if reply.data is None:
         raise _Stop("window_not_fully_visible" if reply.error_code == "THUMBNAIL" else "screenshot_unavailable",
                     error_code="ACTION_UNSUPPORTED" if reply.error_code == "THUMBNAIL" else reply.error_code)
     capture = _capture_result(reply.data)
-    if capture is not None and surface is not None and capture.surface != surface:
+    if capture is not None and (capture.surface[0] != window_id or
+                                (surface is not None and capture.surface != surface)):
         raise _Stop("window_changed")
     return capture
 
