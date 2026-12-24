@@ -10,6 +10,10 @@ import Foundation
 enum VisibleWindowCover {
     static let notificationCenterPath = "/System/Library/CoreServices/NotificationCenter.app"
 
+    /// The level of floating panels, such as the search results that some chat apps show only while in front.
+    /// Menus, alerts, and system overlays are on other levels and stay out of reach.
+    static let floatingLayer = Int(CGWindowLevelForKey(.floatingWindow))
+
     struct Window {
         let id: CGWindowID
         let ownerPID: pid_t

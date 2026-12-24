@@ -59,6 +59,8 @@ struct VisibleWindowCoverTests {
               !uncovered([window(7, target.frame, pid: 10)], reaches: 7))
         check("no window at the point refuses", !uncovered([notification], reaches: 7))
 
+        check("only the ordinary floating level counts as floating", VisibleWindowCover.floatingLayer == 3)
+
         let samples = VisibleWindowCover.samplePoints(in: target.frame)
         check("a visible part is checked at five different points inside it", samples.count == 5
             && Set(samples.map { "\($0.x),\($0.y)" }).count == 5 && samples.allSatisfy(target.frame.contains))

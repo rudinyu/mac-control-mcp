@@ -504,3 +504,4 @@ python3 -B "$project_dir/tests/test_maccontrol_native_app_visual_handoff_integra
 python3 -B "$project_dir/tests/test_maccontrol_native_app_adapter_adoption.py"
 # Finding a chat conversation is offline here: a fake chat window answers, and nothing is ever sent.
 python3 -B "$project_dir/tests/test_maccontrol_chat_conversation.py"
+python3 -B "$project_dir/tests/test_maccontrol_chat_foreground.py"
