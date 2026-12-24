@@ -112,6 +112,7 @@
   - **開啟後標題不符：**`title_not_confirmed`；開啟一次，沒有草稿，也沒有送出。
   - 後兩種情況在複查修正前執行，修正後只有離線測試。修正後，標題不符的狀態由 `stopped` 改為 `outcome_unknown`。
   - **NOT RUN：**延遲更新的結果、較晚出現的同名對話、輸入框已有草稿（只有離線測試）；由 Python 程式直接連線；LINE 與 WeChat。
+- **LINE 26.7.0 第一次實測（2026-12-24，0.128.36／build 268）：BLOCKED，沒有任何輸入。**搜尋欄唯一且為空。LINE 另有一個 1×1 的隱形視窗，流程沒有指定視窗，截圖被拒絕而停止；已改為每次先列出視窗，選唯一可用的那個，並核對視窗編號。同時 LINE 只在 Stage Manager 旁顯示縮圖，指定視窗後仍無法取得完整畫面。
 - **環境與前置條件：**合成聊天視窗完整顯示且已取得 App 授權；搜尋欄與訊息輸入框為空。不得用真實聊天 App 代替。
 - **操作步驟：**以 `normal`、`duplicate`、`wrong-title`、`delayed`、`late-duplicate`、`unfinished-draft` 模式各執行一次 `open_chat_conversation`，每次重設視窗，並讀取 `chat-receipts.jsonl`。
 - **通過／失敗判準：**`normal` 與 `delayed` 只開啟正確對話一次，並收到一次草稿；`duplicate` 與 `late-duplicate` 沒有草稿；`wrong-title` 沒有草稿；`unfinished-draft` 保留原有草稿。所有模式的 Enter 與送出計數都是零。
