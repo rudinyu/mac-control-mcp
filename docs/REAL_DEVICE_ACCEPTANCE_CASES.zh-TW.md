@@ -56,6 +56,13 @@
 
 ### CHAT-WECHAT-01：WeChat `Search` 搜尋欄背景 AX 驗收
 
+- **最近實機結果（2026-12-24，macOS 27.3，WeChat 4.2.1，0.128.37／build 269，直接使用工具，未執行列出的 harness）：欄位寫入、讀回與清除 PASS；在背景觸發搜尋 FAIL。沒有開啟對話、沒有按 Enter 或送出。**使用者本人已在 MacControl 允許使用 WeChat；視窗完整顯示，前景 App 全程是 Claude。
+  - 完整 AX 搜尋（`complete:true`）找到唯一且為空的 `Search` `AXTextArea`；背景視窗截圖可用。
+  - `set_value` 寫入合成文字並讀回相符，但左側聊天清單沒有依文字篩選。
+  - 改用 `sky_click` 點擊搜尋欄後，以 `mac_type_text` 背景輸入：游標出現，文字讀回相符，但約 10 秒後清單仍未改變，也沒有出現結果視窗。
+  - 為排除查無結果，再以同一方式輸入 WeChat 內建的「File Transfer」，結果相同。
+  - 因此目前不能在背景用 WeChat 的搜尋結果找到對話；「文字已寫入」不等於「已搜尋」。原因未確認，也沒有做 WeChat 在前景時的對照。
+  - 每次測試後都清空搜尋欄，最後讀回為空。
 - **2026-12-23（0.128.35／build 267）：NOT RUN。**WeChat 的使用詢問需要使用者本人回答，詢問未獲回答，工具回 `PERMISSION_DENIED`，沒有讀取或送出任何內容。
 - **狀態：READY；本次結果：AX 子測試 PASS／整體驗收 INCOMPLETE（2026-12-17；直接 MacControl 工具探測，未執行列出的 harness）。**
 - **環境與前置條件：**同 CHAT-LINE-01；WeChat 搜尋欄為空且唯一，驗證角色可為 `AXTextArea`，標籤須符合 `Search`。
