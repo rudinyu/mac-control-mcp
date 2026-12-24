@@ -108,7 +108,8 @@ struct AppApprovalTests {
 
         let form = ClientForm<ControlReturnAnswer>.controlReturn(ControlReturnChallenge(round: 1, options: ["012345", "678901"]))
         func accept(_ label: String) -> [String: Any] { ["action": "accept", "content": ["decision": label]] }
-        check("a number is shown in two groups", form.choices.map(\.label).prefix(2) == ["012 345", "678 901"]
+        check("the choices that return nothing come first", form.choices.map(\.label) == ["Stay Paused", "None of These", "012 345", "678 901"])
+        check("a number is shown in two groups", form.choices.map(\.label).suffix(2) == ["012 345", "678 901"]
             && form.outcome(accept("012 345")) == .answered(.number("012345")))
         check("only an exact choice counts", form.outcome(accept("012345")) == .unusable && form.outcome(accept("yes")) == .unusable)
         check("anything else stays paused", form.outcome(accept("Stay Paused")) == .answered(.stayPaused) && form.outcome(accept("None of These")) == .answered(.noneMatch)

@@ -220,8 +220,9 @@ extension ClientForm where Answer == ControlReturnAnswer {
         return Self(message: [String(localized: "Return control to MacControl?"), instruction,
                               String(localized: "For 30 minutes, every connected agent will be able to use the apps you allowed on this Mac again. Do this only if nobody is using the Mac.")]
                         .joined(separator: "\n\n"),
-                    choices: challenge.options.map { ("\($0.prefix(3)) \($0.dropFirst(3))", .number($0)) }
-                        + [(String(localized: "None of These"), .noneMatch), (String(localized: "Stay Paused"), .stayPaused)],
+                    // First, because a client may hide the end of a long list or choose the first entry by itself.
+                    choices: [(String(localized: "Stay Paused"), .stayPaused), (String(localized: "None of These"), .noneMatch)]
+                        + challenge.options.map { ("\($0.prefix(3)) \($0.dropFirst(3))", .number($0)) },
                     refusal: .stayPaused)
     }
 }
