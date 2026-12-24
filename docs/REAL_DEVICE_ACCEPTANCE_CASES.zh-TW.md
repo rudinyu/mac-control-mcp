@@ -113,6 +113,13 @@
   - 後兩種情況在複查修正前執行，修正後只有離線測試。修正後，標題不符的狀態由 `stopped` 改為 `outcome_unknown`。
   - **NOT RUN：**延遲更新的結果、較晚出現的同名對話、輸入框已有草稿（只有離線測試）；由 Python 程式直接連線；LINE 與 WeChat。
 - **LINE 26.7.0 第一次實測（2026-12-24，0.128.36／build 268）：BLOCKED，沒有任何輸入。**搜尋欄唯一且為空。LINE 另有一個 1×1 的隱形視窗，流程沒有指定視窗，截圖被拒絕而停止；已改為每次先列出視窗，選唯一可用的那個，並核對視窗編號。同時 LINE 只在 Stage Manager 旁顯示縮圖，指定視窗後仍無法取得完整畫面。
+- **LINE 26.7.0 再次實測（2026-12-24，0.128.36／build 268，呼叫由操作者轉送）：BLOCKED。沒有開啟對話、沒有寫入草稿、沒有按 Enter 或送出。**LINE 視窗完整顯示且在背景；測試對象是使用者同意的、只有自己看得到的對話。
+  - 「群組」分頁：選視窗、截圖、辨識搜尋欄、點擊、背景輸入與讀回都成功，前景不變。該分頁只搜尋群組，因此顯示找不到；操作者在流程回報結果前停止，並清空搜尋欄。
+  - 切換分頁：`mac_ax_action press` 已送出但分頁沒有改變；依截圖點擊才切換，LINE 同時清掉搜尋文字。
+  - 「全部」分頁：四次 AX 搜尋都回 `read_error`（`only_unreadable_elements` 為 true）。預設設定在輸入前以 `accessibility_search_incomplete` 停止。
+  - 改用 `allow_unreadable_elements=True` 後找到唯一的搜尋欄，但 `sky_click` 回 `APP_UNRESPONSIVE`（`delivered:false`），流程以 `search_field_click_failed` 停止。依錯誤文字與原始碼，點擊前的檢查會走訪整個視窗，任何一個元素的子項目讀不到就拒絕；尚未找出是哪個元素。
+  - 之後 LINE 成為前景 App，判斷使用者正在使用而停止。搜尋欄沒有留下測試文字；分頁停在「全部」，沒有切回「群組」。
+  - 訊息輸入框是 `AXTextArea`，標題為「輸入訊息」。開啟對話、標題核對與草稿仍為 NOT RUN。
 - **環境與前置條件：**合成聊天視窗完整顯示且已取得 App 授權；搜尋欄與訊息輸入框為空。不得用真實聊天 App 代替。
 - **操作步驟：**以 `normal`、`duplicate`、`wrong-title`、`delayed`、`late-duplicate`、`unfinished-draft` 模式各執行一次 `open_chat_conversation`，每次重設視窗，並讀取 `chat-receipts.jsonl`。
 - **通過／失敗判準：**`normal` 與 `delayed` 只開啟正確對話一次，並收到一次草稿；`duplicate` 與 `late-duplicate` 沒有草稿；`wrong-title` 沒有草稿；`unfinished-draft` 保留原有草稿。所有模式的 Enter 與送出計數都是零。
