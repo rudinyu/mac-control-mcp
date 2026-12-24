@@ -145,11 +145,11 @@ summary = result.as_dict()           # 只有固定狀態、數量與布林值�
 - 名稱與預覽靠上下間距分辨；版面不同的 App 可能因此停止，須先實測。
 - 群組標題若附上人數等文字，就不算完全相符，會在寫草稿前停止。
 - 標題旁有圖示時，文字辨識可能把圖示讀成同一行的字（LINE 26.7.0 就是如此），預設會以 `title_not_confirmed` 停止。可加上 `title_role="AXButton"`：畫面上的標題行只須包含該名稱，但搜尋欄同一層必須剛好有一個該角色的控制項，其 AX 標題或描述與名稱完全相符。兩者都成立才算核對通過；控制項讀取不完整時視為不通過。
-- LINE 26.7.0 以一個測試對話通過搜尋、標題核對與寫入草稿，需要 `title_role="AXButton"` 及上述兩個讀不到元素的選項；延遲更新、同名與群組對話只在合成視窗或離線測試驗證。WeChat 尚未測試。兩者都沒有配方。沒有命令列入口。
+- LINE 26.7.0 以一個測試對話通過搜尋、標題核對與寫入草稿，需要 `title_role="AXButton"` 及上述兩個讀不到元素的選項；延遲更新、同名與群組對話只在合成視窗或離線測試驗證。WeChat 4.2.1 在背景輸入搜尋文字後不會出現結果，因此目前不能使用。兩者都沒有配方。沒有命令列入口。
 
 ### LINE 與 WeChat 固定搜尋配方
 
-`clients/maccontrol_native_search_recipes.py` 提供 `run_native_search_recipe(...)` 與 async 版本，使用呼叫端既有的 MCP session transport。配方固定使用相容性紀錄中的 exact locator：LINE 26.6.0 的 `LINE`／`AXTextField`／繁體中文標籤「搜尋聊天和訊息」，以及 WeChat 4.2.1 的 `WeChat`／`AXTextArea`／英文標籤 `Search`。配方會把記錄版本作為 `expected_app_version`；只有完整且結構有效的 runtime `mac_find.app_version` 完全相符才會進行背景 `set_value`。完整回覆中版本欄位缺漏、為 `null` 或不同時，使用既有 `visual_handoff`，不派送 AX mutation；截斷或格式錯誤的 AX 結果會直接停止，不交接。版本、app 顯示名稱和標籤文字是先前觀察記錄，配方不推測 App 語系。執行時也要求 app 名稱精確符合配方，並沿用上方 helper 的完整唯一定位、有界等待和新 ref 獨立讀回。它不按 Enter、不選搜尋結果、不觸碰聊天輸入框，也不送出訊息。
+`clients/maccontrol_native_search_recipes.py` 提供 `run_native_search_recipe(...)` 與 async 版本，使用呼叫端既有的 MCP session transport。配方固定使用相容性紀錄中的 exact locator：LINE 26.6.0 的 `LINE`／`AXTextField`／繁體中文標籤「搜尋聊天和訊息」，以及 WeChat 4.2.1 的 `WeChat`／`AXTextArea`／英文標籤 `Search`。配方會把記錄版本作為 `expected_app_version`；只有完整且結構有效的 runtime `mac_find.app_version` 完全相符才會進行背景 `set_value`。完整回覆中版本欄位缺漏、為 `null` 或不同時，使用既有 `visual_handoff`，不派送 AX mutation；截斷或格式錯誤的 AX 結果會直接停止，不交接。版本、app 顯示名稱和標籤文字是先前觀察記錄，配方不推測 App 語系。執行時也要求 app 名稱精確符合配方，並沿用上方 helper 的完整唯一定位、有界等待和新 ref 獨立讀回。它不按 Enter、不選搜尋結果、不觸碰聊天輸入框，也不送出訊息。**配方成功只表示文字已寫入並讀回，不表示 App 已開始搜尋：**2026-12-24 實測，WeChat 4.2.1 在背景寫入後沒有出現搜尋結果。
 
 ```python
 from clients.maccontrol_native_search_recipes import run_native_search_recipe
