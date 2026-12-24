@@ -117,7 +117,7 @@
   - 「群組」分頁：選視窗、截圖、辨識搜尋欄、點擊、背景輸入與讀回都成功，前景不變。該分頁只搜尋群組，因此顯示找不到；操作者在流程回報結果前停止，並清空搜尋欄。
   - 切換分頁：`mac_ax_action press` 已送出但分頁沒有改變；依截圖點擊才切換，LINE 同時清掉搜尋文字。
   - 「全部」分頁：四次 AX 搜尋都回 `read_error`（`only_unreadable_elements` 為 true）。預設設定在輸入前以 `accessibility_search_incomplete` 停止。
-  - 改用 `allow_unreadable_elements=True` 後找到唯一的搜尋欄，但 `sky_click` 回 `APP_UNRESPONSIVE`（`delivered:false`），流程以 `search_field_click_failed` 停止。依錯誤文字與原始碼，點擊前的檢查會走訪整個視窗，任何一個元素的子項目讀不到就拒絕；尚未找出是哪個元素。
+  - 改用 `allow_unreadable_elements=True` 後找到唯一的搜尋欄，但 `sky_click` 回 `APP_UNRESPONSIVE`（`delivered:false`），流程以 `search_field_click_failed` 停止。依錯誤文字與原始碼，點擊前的檢查會走訪整個視窗，任何一個元素的子項目讀不到就拒絕。後續唯讀查詢確認，讀不到的元素都在兩個 `AXList` 長清單內。0.128.37 已修正原始碼，尚未在 LINE 重測。
   - 之後 LINE 成為前景 App，判斷使用者正在使用而停止。搜尋欄沒有留下測試文字；分頁停在「全部」，沒有切回「群組」。
   - 訊息輸入框是 `AXTextArea`，標題為「輸入訊息」。開啟對話、標題核對與草稿仍為 NOT RUN。
 - **環境與前置條件：**合成聊天視窗完整顯示且已取得 App 授權；搜尋欄與訊息輸入框為空。不得用真實聊天 App 代替。

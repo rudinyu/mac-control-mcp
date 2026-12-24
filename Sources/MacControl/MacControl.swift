@@ -8326,80 +8326,57 @@ private final class MacControlServer: MCPServer {
     private func skyLightAXElementAtPoint(_ windowElement: AXUIElement, target: NSRunningApplication,
                                           window: ScreenshotWindowTarget,
                                           screenPoint: CGPoint) throws -> AXUIElement? {
-        struct Candidate {
-            let element: AXUIElement
-            let depth: Int
-            let ancestors: [AXUIElement]
-        }
-        let nodeLimit = 240
-        let depthLimit = 32
-        let timeLimit: TimeInterval = 0.8
-        let deadline = Date().addingTimeInterval(timeLimit)
-        AXUIElementSetMessagingTimeout(windowElement, 0.25)
-        var stack: [(element: AXUIElement, depth: Int, ancestors: [AXUIElement])] = [(windowElement, 0, [])]
-        var candidates: [Candidate] = []
-        var visited = 0
-
-        while let node = stack.popLast() {
-            guard visited < nodeLimit, Date() <= deadline else {
-                throw ToolFailure("The selected window's AX point search exceeded its bounded limit; no SkyLight click was sent.", .appUnresponsive)
-            }
-            visited += 1
-            AXUIElementSetMessagingTimeout(node.element, 0.25)
-            if node.depth > 0, let nodeFrame = frame(of: node.element), screenshotValidWindowFrame(nodeFrame),
-               nodeFrame.contains(screenPoint) {
+        // Long lists hold many rows, so the count is generous; the deadline bounds the wait.
+        let messagingTimeout: TimeInterval = 0.25
+        let deadline = Date().addingTimeInterval(0.8)
+        return try SkyLightPointSearch.element(
+            at: windowElement, nodeLimit: 1000, depthLimit: 32, expired: { Date() > deadline },
+            same: { CFEqual($0, $1) },
+            placement: { element in
+                AXUIElementSetMessagingTimeout(element, Float(messagingTimeout))
+                guard let nodeFrame = frame(of: element), screenshotValidWindowFrame(nodeFrame) else { return .unknown }
+                guard nodeFrame.contains(screenPoint) else { return .away }
                 guard nodeFrame.intersection(window.frame).contains(screenPoint) else {
                     throw ToolFailure("The selected window's AX point geometry conflicts with the captured frame; no SkyLight click was sent.", .staleScreenshot)
                 }
                 var pid: pid_t = 0
-                guard AXUIElementGetPid(node.element, &pid) == .success else {
+                guard AXUIElementGetPid(element, &pid) == .success else {
                     throw ToolFailure("Accessibility could not confirm ownership of the screenshot-point node; no SkyLight click was sent.", .appUnresponsive)
                 }
                 guard pid == target.processIdentifier else {
                     throw ToolFailure("The selected window's AX point tree contains a foreign-process node; no SkyLight click was sent.", .staleScreenshot)
                 }
-                if let index = candidates.firstIndex(where: { CFEqual($0.element, node.element) }) {
-                    if node.depth > candidates[index].depth {
-                        candidates[index] = Candidate(element: node.element, depth: node.depth,
-                                                      ancestors: node.ancestors)
+                return .covers
+            },
+            isList: { SkyLightPointSearch.isList(role: attribute($0, kAXRoleAttribute as CFString) as? String) },
+            children: { element in
+                AXUIElementSetMessagingTimeout(element, Float(messagingTimeout))
+                var rawChildren: CFTypeRef?
+                let started = Date()
+                let readError = AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &rawChildren)
+                let elapsed = Date().timeIntervalSince(started)
+                switch readError {
+                case .success:
+                    guard let children = rawChildren as? [AXUIElement] else {
+                        throw ToolFailure("Accessibility returned an unreadable child list during screenshot-point resolution; no SkyLight click was sent.", .appUnresponsive)
                     }
-                } else {
-                    candidates.append(Candidate(element: node.element, depth: node.depth,
-                                                ancestors: node.ancestors))
+                    return .read(children)
+                case .noValue, .attributeUnsupported:
+                    return .read([])
+                case .apiDisabled:
+                    throw ToolFailure("Accessibility permission is missing. \(PermissionHint.accessibility)", .permissionDenied)
+                default:
+                    guard !SkyLightPointSearch.gaveNoAnswer(elapsed: elapsed, timeout: messagingTimeout) else {
+                        throw ToolFailure("The target app did not answer the screenshot-point AX check; no SkyLight click was sent.", .appUnresponsive)
+                    }
+                    let role = attribute(element, kAXRoleAttribute as CFString) as? String ?? ""
+                    let subrole = attribute(element, kAXSubroleAttribute as CFString) as? String
+                    guard !SkyLightInputPolicy.isProtectedAXRole(role: role, subrole: subrole) else {
+                        throw ToolFailure("The window holds a protected control that Accessibility cannot fully read; SkyLight click was refused.", .unsupported)
+                    }
+                    return .unreadable
                 }
-            }
-            guard node.depth < depthLimit else { continue }
-            var rawChildren: CFTypeRef?
-            let childrenError = timedOut {
-                AXUIElementCopyAttributeValue(node.element, kAXChildrenAttribute as CFString, &rawChildren)
-            }.error
-            switch childrenError {
-            case .success:
-                guard let children = rawChildren as? [AXUIElement] else {
-                    throw ToolFailure("Accessibility returned an unreadable child list during screenshot-point resolution; no SkyLight click was sent.", .appUnresponsive)
-                }
-                let childAncestors = node.ancestors + [node.element]
-                for child in children.reversed() {
-                    stack.append((child, node.depth + 1, childAncestors))
-                }
-            case .noValue, .attributeUnsupported:
-                continue
-            case .apiDisabled:
-                throw ToolFailure("Accessibility permission is missing. \(PermissionHint.accessibility)", .permissionDenied)
-            default:
-                throw ToolFailure("The selected window's AX point tree could not be confirmed; no SkyLight click was sent.", .appUnresponsive)
-            }
-        }
-        guard let deepest = candidates.map(\.depth).max() else { return nil }
-        let matches = candidates.filter { $0.depth == deepest }
-        guard matches.count == 1, let match = matches.first,
-              candidates.allSatisfy({ candidate in
-                  candidate.depth == deepest || match.ancestors.contains(where: { CFEqual($0, candidate.element) })
-                      || CFEqual(match.element, candidate.element)
-              }) else {
-            throw ToolFailure("The selected-window AX hit is on multiple overlapping branches at the screenshot point; no SkyLight click was sent.", .staleScreenshot)
-        }
-        return match.element
+            })
     }
 
     private func requireSkyLightClickElementNotProtected(_ hitElement: AXUIElement,

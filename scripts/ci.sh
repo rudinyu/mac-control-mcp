@@ -234,6 +234,11 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/tests/ComputerUseSkyClickPolicyTests.swift" \
   -o "$project_dir/.build/computer-use-sky-click-policy-tests"
 swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/Sources/MacControl/Failure.swift" "$project_dir/Sources/Shared/JSON.swift" \
+  "$project_dir/Sources/MacControl/SkyLightPointSearch.swift" \
+  "$project_dir/tests/SkyLightPointSearchTests.swift" \
+  -o "$project_dir/.build/skylight-point-search-tests"
+swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/MacControl/ComputerUseMouseModifiers.swift" \
   "$project_dir/tests/ComputerUseMouseModifiersTests.swift" \
   -o "$project_dir/.build/computer-use-mouse-modifier-tests"
@@ -369,6 +374,7 @@ MACCONTROL_TEST_VISION=1 "$project_dir/.build/screenshot-markup-tests"
 "$project_dir/.build/visible-window-cover-tests"
 "$project_dir/.build/capability-diagnostics-tests"
 "$project_dir/.build/computer-use-sky-click-policy-tests"
+"$project_dir/.build/skylight-point-search-tests"
 "$project_dir/.build/computer-use-mouse-modifier-tests"
 "$project_dir/.build/running-app-selection-tests"
 # These clipboards have names of their own, so the person's clipboard is never read or changed.
