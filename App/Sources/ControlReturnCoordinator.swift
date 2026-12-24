@@ -141,8 +141,13 @@ struct ControlReturnOption: View {
             Toggle("Let me return control from a conversation", isOn: Binding(get: { isOn }, set: { if $0 { isSettingUp = true } else { control.turnOff() } }))
                 .disabled(approvals.problem != nil || (!isOn && !agentsArePaused))
             if !isOn, !agentsArePaused {
-                Text("To set this up, first choose Stop Queued MacControl Input in the menu, so that no agent can see the code with MacControl.")
+                Text("To set this up, first stop queued input, so that no agent can see the code with MacControl.")
                     .font(.caption).foregroundStyle(.orange)
+            }
+            // The menu has this too, but macOS hides the menu bar icon when the menu bar is full.
+            if !handoff.isPaused {
+                Button(handoff.isChanging ? "Waiting for MacControl Input…" : "Stop Queued MacControl Input") { handoff.pause() }
+                    .disabled(handoff.isChanging)
             }
             if !isOn, control.endedByWrongNumber {
                 Text("Turned off because a wrong number was chosen. If that was not you, an agent may have guessed.").font(.caption).foregroundStyle(.red)

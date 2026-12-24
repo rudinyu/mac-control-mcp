@@ -101,9 +101,10 @@ final class UserHandoffCoordinator: ObservableObject {
         }
     }
 
-    func toggle() {
-        guard !isChanging else { return }
-        change(to: !isPaused)
+    /// Only ever pauses: a click that lands just after another pause must not return control.
+    func pause() {
+        guard !isPaused, !isChanging else { return }
+        change(to: true)
     }
 
     func retryPauseConfirmation() {

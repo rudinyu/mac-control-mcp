@@ -204,7 +204,7 @@ private struct MenuContent: View {
                     if handoff.hasOlderHelper() { showingReturnControlConfirmation = true } else { handoff.returnControl() }
                 }
             } else {
-                Button("Stop Queued MacControl Input") { handoff.toggle() }
+                Button("Stop Queued MacControl Input") { handoff.pause() }
             }
             if !handoff.isPaused, let until = handoff.returnedUntil {
                 Text("Returned from a conversation. Agents pause again at \(until.formatted(date: .omitted, time: .shortened)).")
