@@ -27,7 +27,8 @@ from clients.maccontrol_chat_foreground import (  # noqa: E402
 APP, BUNDLE, OTHER, THIRD = "Synthetic Chat", "com.example.chat", "com.example.editor", "com.example.notes"
 NAME, DRAFT = "測試小林", "合成草稿"
 ROWS = ["Contacts", NAME, "Chat History", "測試家庭群", "More", "Search ID", "Internet search results", NAME, "測試小林 蛋糕"]
-HEADINGS = {"Contacts", "Group Chats", "Chat History", "Favorites", "More", "Internet search results", "Official Accounts"}
+HEADINGS = {"Contacts", "Group Chats", "Chat History", "Favorites", "More", "Internet search results", "Official Accounts",
+            "Most used", "最常使用", "聯絡人", "聊天記錄"}
 OPTIONS = dict(app=APP, bundle_id=BUNDLE, conversation=NAME, search_role="AXTextArea", search_label="Search",
                conversation_sections=["Contacts", "Group Chats"],
                other_sections=["Chat History", "Favorites", "More", "Internet search results"])
@@ -204,6 +205,21 @@ class ForegroundChatTests(unittest.TestCase):
     def test_a_web_suggestion_with_the_exact_name_is_never_clicked(self) -> None:
         rows = ["Chat History", "測試家庭群", "Internet search results", NAME]
         self.assertEqual(self.assert_stopped(FakeChat(rows=rows), "conversation_not_found").match_count, 0)
+
+    def test_a_recently_opened_chat_moves_to_another_section(self) -> None:
+        # WeChat 4.2.1 shows a contact under "Most used" instead of "Contacts" once it was opened from a search.
+        rows = ["Most used", *ROWS[1:]]
+        self.assert_stopped(FakeChat(rows=rows), "conversation_not_found")
+        chat = FakeChat(rows=rows)
+        result = self.run_chat(chat, conversation_sections=["Contacts", "Group Chats", "Most used"])
+        self.assertEqual((result.status, result.match_count, len(chat.clicks)), ("draft_ready", 1, 1))
+
+    def test_headings_in_another_language(self) -> None:
+        for heading in ("聯絡人", "最常使用"):
+            with self.subTest(heading=heading):
+                chat = FakeChat(rows=[heading, NAME, "聊天記錄", "測試家庭群"])
+                result = self.run_chat(chat, conversation_sections=["聯絡人", "最常使用"], other_sections=["聊天記錄"])
+                self.assertEqual((result.status, len(chat.clicks)), ("draft_ready", 1))
 
     def test_two_conversations_with_the_name_stop(self) -> None:
         rows = ["Contacts", NAME, "Group Chats", NAME, "More", "Search ID"]
