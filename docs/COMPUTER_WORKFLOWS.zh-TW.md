@@ -138,7 +138,8 @@ summary = result.as_dict()           # 只有固定狀態、數量與布林值�
 - App 只能有一個可用視窗；1×1 之類的隱形輔助視窗會略過，另有彈出的聊天視窗時會停止（`window_ambiguous`）。
 - 視窗必須完整顯示，可以在背景；只有 Stage Manager 縮圖時，會在輸入前停止。
 - LINE 只搜尋目前的分頁，須先切到包含該對話的分頁。流程不會切換分頁。
-- App 有元素讀不到時，預設以 `accessibility_search_incomplete` 停止。`allow_unreadable_elements=True` 可略過這些元素，但點擊仍可能被伺服器拒絕（`search_field_click_failed`）。LINE 26.7.0 需要這個設定；0.128.37 可以搜尋並找到對話，但結果列讀不到，點擊會被拒絕（`result_click_refused`），因此目前不能開啟對話。
+- App 有元素讀不到時，預設以 `accessibility_search_incomplete` 停止。`allow_unreadable_elements=True` 可略過這些元素，但點擊仍可能被伺服器拒絕（`search_field_click_failed`）。LINE 26.7.0 需要這個設定。
+- 結果列本身讀不到時（LINE 26.7.0 就是如此），點擊會被拒絕（`result_click_refused`），因為伺服器無法排除該處是密碼欄位。**`allow_unreadable_result_click=True` 會略過這項檢查，預設關閉，使用前須取得使用者同意。**它只用於已確認唯一相符的那一列，而且只在伺服器明確回報「讀不到」、且沒有送出點擊時使用；搜尋欄與其他拒絕原因都不適用。點擊前會重新截圖，視窗或清單有變動就停止（`window_changed`、`results_changed`）；點擊後仍須核對標題才寫草稿。系統的安全輸入啟用時仍會拒絕，但第三方密碼欄位若沒有啟用它，就無法辨認。`unchecked_result_click` 為 true 表示用了這種點擊。此選項尚未在 LINE 實測。
 - 清單底部固定的廣告或按鈕列，只有在搜尋前就在同一位置、位於視窗最下方四分之一，而且上方有足夠空白時，才不算清單的一部分；否則以 `results_may_continue` 停止。
 - 結果多到占滿視窗，或出現「顯示更多」之類的文字時會停止，不會捲動尋找。被收合但沒有這類文字的同名對話無法發現。
 - 名稱與預覽靠上下間距分辨；版面不同的 App 可能因此停止，須先實測。
