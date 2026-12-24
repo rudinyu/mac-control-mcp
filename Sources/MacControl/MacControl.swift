@@ -2819,7 +2819,7 @@ private final class MacControlServer: MCPServer {
         case .untrustedClient:
             return ToolFailure("MacControl could not verify that this client belongs to a signed desktop app, so a question here may not reach the user.\(atTheMac)", .permissionDenied)
         case .macInUse:
-            return ToolFailure("Someone used this Mac's keyboard or mouse less than a minute ago.\(atTheMac)", .busy)
+            return ToolFailure("Someone used this Mac's keyboard or mouse less than a minute ago, so control did not return and MacControl input stays paused. If the user is away, ask them to leave the keyboard and mouse alone for a minute and to answer from their phone or another device. Only if they are at the Mac, they can return control in the MacControl window instead.", .busy)
         case .curtain: return ToolFailure("Control does not return from a conversation while the Screen Curtain is on.\(atTheMac)", .setup)
         case .screenLocked: return ToolFailure("Control does not return from a conversation while the screen is locked or another user is active.\(atTheMac)", .screenLocked)
         case .olderHelper: return ToolFailure("A client still runs a Helper from before MacControl 0.128.21 and must restart first.\(atTheMac)", .setup)
