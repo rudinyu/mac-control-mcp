@@ -126,6 +126,7 @@
   - 第二次以 `results_may_continue` 停止：LINE 在清單底部固定顯示廣告，流程把廣告文字當成清單尚未結束。已修正 Python 流程，並在第三次確認不再停在這裡。
   - 第三次點擊結果列時，伺服器回 `APP_UNRESPONSIVE`（`delivered:false`），流程以 `result_click_refused` 停止。唯讀查詢顯示結果清單的 3 個項目都讀不到，連角色也沒有，因此無法確認點擊處不是受保護的欄位。沒有改用其他工具略過這項檢查。
   - 測試後清空搜尋欄並切回「群組」。標題核對與草稿仍為 NOT RUN。
+- **讀不到的結果列改依畫面位置點擊，合成 App 實測（2026-12-24，0.128.37／build 269，呼叫由操作者轉送）：PASS。**使用 `allow_unreadable_result_click=True`；狀態為 `draft_ready`，`unchecked_result_click` 為 true。App 收到一次搜尋、一次開啟、一次草稿，沒有 Enter，也沒有送出；前景不變。合成 App 的結果列其實讀得到，因此「讀不到」的拒絕回覆由測試程式模擬，其餘呼叫都是真的。LINE 仍為 NOT RUN。
 - **環境與前置條件：**合成聊天視窗完整顯示且已取得 App 授權；搜尋欄與訊息輸入框為空。不得用真實聊天 App 代替。
 - **操作步驟：**以 `normal`、`duplicate`、`wrong-title`、`delayed`、`late-duplicate`、`unfinished-draft` 模式各執行一次 `open_chat_conversation`，每次重設視窗，並讀取 `chat-receipts.jsonl`。
 - **通過／失敗判準：**`normal` 與 `delayed` 只開啟正確對話一次，並收到一次草稿；`duplicate` 與 `late-duplicate` 沒有草稿；`wrong-title` 沒有草稿；`unfinished-draft` 保留原有草稿。所有模式的 Enter 與送出計數都是零。

@@ -26,6 +26,8 @@ from clients.maccontrol_chat_conversation import (  # noqa: E402
 
 APP, NAME, DRAFT = "Synthetic Chat", "測試小林", "合成草稿\n第二行"
 SEARCH = "搜尋聊天和訊息"
+UNREADABLE = ("An element that Accessibility cannot read may be at the screenshot point; "
+              "no SkyLight click was sent.")
 ROWS = [("family", "測試家庭群"), ("lin", NAME), ("lin-work", "測試小林（公司）")]
 
 
@@ -42,6 +44,7 @@ class FakeChat:
         self.opened_rows: list[str] = []
         self.drafts: list[str] = []
         self.captures = 0
+        self.visual_id = None
 
     def clock(self) -> float:
         return self.now
@@ -63,7 +66,7 @@ class FakeChat:
             if answer is not None:
                 return answer
         return {"mac_window": self.windows, "mac_find": self.find, "mac_screenshot_markup": self.capture, "mac_mouse": self.click,
-                "mac_type_text": self.type_text, "mac_ax_action": self.set_value}[tool](arguments)
+                "mac_computer_use": self.visual, "mac_type_text": self.type_text, "mac_ax_action": self.set_value}[tool](arguments)
 
     async def call_async(self, tool: str, arguments: Mapping[str, Any], *, timeout: float) -> Mapping[str, Any]:
         return self(tool, arguments, timeout=timeout)
@@ -169,6 +172,28 @@ class FakeChat:
             return self.error("STALE_SCREENSHOT")
         self.latest_id = None
         x, y = arguments["x"], arguments["y"]
+        if self.options.get("unreadable_rows") and y > 200:
+            return self.error("APP_UNRESPONSIVE", message=UNREADABLE, retry="safe")
+        return self.clicked(x, y)
+
+    def visual(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        assert (arguments["window_id"], arguments["background"], arguments["full_resolution"]) == (7, True, True)
+        frame = {"x": 560, "y": 228, "width": 860, "height": 592}
+        data = {"app": APP, "window_id": 7, "background": True, "full_resolution": True, "width": 1720, "height": 1184,
+                "coordinate_space": "image_pixels_top_left", "window_frame": frame, "event_posted": False,
+                "foreground_changed": False, "delivered": False}
+        if arguments["action"] == "screenshot":
+            self.visual_id = f"visual-{self.snapshot}"
+            data.update({"screenshot_id": self.visual_id, **self.options.get("visual", {})})
+            return self.ok(data, image=True)
+        assert (arguments["action"], arguments["method"]) == ("click", "sky_click")
+        if arguments["screenshot_id"] != self.visual_id:
+            return self.error("STALE_SCREENSHOT")
+        self.visual_id = None
+        self.clicked(arguments["x"], arguments["y"])
+        return self.ok({**data, "event_posted": True, "delivered": "unknown", "screenshot_id": "next"}, image=True)
+
+    def clicked(self, x: int, y: int) -> dict[str, Any]:
         self.effect()
         if y < 200:
             self.focused = None if self.options.get("focus_never") else "search"
@@ -215,7 +240,9 @@ class ChatConversationTests(unittest.TestCase):
         # Nothing the workflow can call presses a key, so it cannot send with Enter.
         self.assertLessEqual({tool for tool, _ in chat.calls}, {
             "mac_window",
-            "mac_find", "mac_screenshot_markup", "mac_mouse", "mac_type_text", "mac_ax_action"})
+            "mac_find", "mac_screenshot_markup", "mac_mouse", "mac_type_text", "mac_ax_action", "mac_computer_use"})
+        self.assertLessEqual({arguments["action"] for tool, arguments in chat.calls if tool == "mac_computer_use"},
+                             {"screenshot", "click"})
         return result
 
     def assert_stopped(self, chat: FakeChat, reason: str, *, opened: list[str] | None = None, **options: Any):
@@ -233,7 +260,7 @@ class ChatConversationTests(unittest.TestCase):
         result = self.run_chat(chat)
         self.assertEqual(result.as_dict(), {
             "status": "draft_ready", "reason": None, "error_code": None, "match_count": 1, "search_text_left": True,
-            "conversation_opened": True, "title_verified": True, "draft_written": True, "sent": False})
+            "conversation_opened": True, "title_verified": True, "draft_written": True, "unchecked_result_click": False, "sent": False})
         self.assertEqual((chat.opened_rows, chat.drafts), (["lin"], [DRAFT]))
         self.assertEqual([tool for tool, _ in chat.calls].count("mac_mouse"), 2)
 
@@ -457,7 +484,8 @@ class ChatConversationTests(unittest.TestCase):
         for options in ({"conversation": ""}, {"conversation": " x"}, {"conversation": "a\nb"}, {"draft": "a\x00b"},
                         {"draft": ""}, {"conversation": "x" * 101}, {"settle_seconds": 0}, {"settle_seconds": True},
                         {"results_timeout_seconds": float("nan")}, {"results_timeout_seconds": 2.0},
-                        {"composer_role": "Button"}, {"cancelled": 1}, {"allow_unreadable_elements": 1}):
+                        {"composer_role": "Button"}, {"cancelled": 1}, {"allow_unreadable_elements": 1},
+                        {"allow_unreadable_result_click": "yes"}):
             with self.subTest(options=options), self.assertRaises(ChatConversationInputError):
                 self.run_chat(chat, **options)
         self.assertEqual(chat.calls, [])
@@ -503,6 +531,102 @@ class ChatConversationTests(unittest.TestCase):
         }.items():
             with self.subTest(label):
                 self.assert_stopped(FakeChat(**options), "results_may_continue")
+
+    @staticmethod
+    def visual_actions(chat: FakeChat) -> list[str]:
+        return [arguments["action"] for tool, arguments in chat.calls if tool == "mac_computer_use"]
+
+    def test_unreadable_result_row_is_only_clicked_when_the_caller_allows_it(self) -> None:
+        chat = FakeChat(unreadable_rows=True)
+        result = self.assert_stopped(chat, "result_click_refused")
+        self.assertEqual((result.error_code, result.unchecked_result_click, self.visual_actions(chat)),
+                         ("APP_UNRESPONSIVE", False, []))
+        chat = FakeChat(unreadable_rows=True)
+        result = self.run_chat(chat, allow_unreadable_result_click=True)
+        self.assertEqual((result.status, result.unchecked_result_click), ("draft_ready", True))
+        self.assertEqual((chat.opened_rows, chat.drafts), (["lin"], [DRAFT]))
+        self.assertEqual(self.visual_actions(chat), ["screenshot", "click"])
+
+    def test_replies_inside_a_json_rpc_envelope_give_the_same_result(self) -> None:
+        chat = FakeChat(unreadable_rows=True)
+        result = open_chat_conversation(
+            lambda *args, **options: {"jsonrpc": "2.0", "id": 1, "result": chat(*args, **options)}, app=APP,
+            conversation=NAME, draft=DRAFT, search_role="AXTextField", search_label=SEARCH,
+            allow_unreadable_result_click=True, clock=chat.clock, sleep=chat.sleep)
+        self.assertEqual((result.status, result.unchecked_result_click, chat.drafts), ("draft_ready", True, [DRAFT]))
+
+    def test_readable_rows_keep_the_checked_click(self) -> None:
+        chat = FakeChat()
+        result = self.run_chat(chat, allow_unreadable_result_click=True)
+        self.assertEqual((result.status, result.unchecked_result_click, self.visual_actions(chat)),
+                         ("draft_ready", False, []))
+
+    def test_other_refusals_and_the_search_field_never_use_the_unchecked_click(self) -> None:
+        for code, message, delivered in (("ACTION_UNSUPPORTED", "The screenshot point targets a password field", False),
+                                         ("APP_UNRESPONSIVE", "The target app did not answer", False),
+                                         ("APP_UNRESPONSIVE", UNREADABLE, "unknown"),
+                                         ("STALE_SCREENSHOT", UNREADABLE, False)):
+            chat = FakeChat(fail={"mac_mouse": lambda _fake, arguments, reply=(code, delivered, message):
+                                  FakeChat.error(
+                                      *reply, retry="fix" if reply[0] == "ACTION_UNSUPPORTED" else "safe") if arguments["y"] > 200 else None})
+            with self.subTest(code=code, message=message, delivered=delivered):
+                reason = "result_click_refused" if delivered is False else "result_click_unknown"
+                self.assert_stopped(chat, reason, allow_unreadable_result_click=True)
+                self.assertEqual(self.visual_actions(chat), [])
+        chat = FakeChat(fail={"mac_mouse": lambda *_: FakeChat.error("APP_UNRESPONSIVE", message=UNREADABLE)})
+        result = self.assert_stopped(chat, "search_field_click_failed", allow_unreadable_result_click=True)
+        self.assertEqual((result.error_code, self.visual_actions(chat)), ("APP_UNRESPONSIVE", []))
+
+    def test_unchecked_click_needs_the_same_window_and_the_same_list(self) -> None:
+        for change, reason in (({"window_id": 8}, "window_changed"), ({"width": 1719}, "window_changed"),
+                               ({"window_frame": None}, "window_changed"), ({"screenshot_id": None}, "screenshot_invalid"),
+                               ({"full_resolution": False}, "screenshot_invalid")):
+            chat = FakeChat(unreadable_rows=True, visual=change)
+            with self.subTest(change=change):
+                self.assert_stopped(chat, reason, allow_unreadable_result_click=True)
+                self.assertEqual(self.visual_actions(chat), ["screenshot"])
+
+        def moved(fake: FakeChat, data: dict[str, Any]) -> None:
+            if fake.visual_id:
+                for item in data["recognized_text_candidates"]:
+                    item["bounds"]["y"] += 108 if item["bounds"]["y"] > 200 else 0
+        chat = FakeChat(unreadable_rows=True, capture=moved)
+        self.assert_stopped(chat, "results_changed", allow_unreadable_result_click=True)
+        self.assertEqual(self.visual_actions(chat), ["screenshot"])
+
+    def test_unchecked_click_outcomes(self) -> None:
+        def answer(reply):
+            return lambda _fake, arguments: reply() if arguments["action"] == "click" else None
+
+        def lost():
+            raise TimeoutError
+        for reply, status, reason, opened, unchecked in (
+                (lambda: FakeChat.error("FOCUS_LOST"), "stopped", "result_click_refused", False, False),
+                (lost, "outcome_unknown", "result_click_unknown", None, True),
+                (lambda: FakeChat.error("OUTCOME_UNKNOWN", "unknown"), "outcome_unknown", "result_click_unknown", None, True)):
+            chat = FakeChat(unreadable_rows=True, fail={"mac_computer_use": answer(reply)})
+            result = self.run_chat(chat, allow_unreadable_result_click=True)
+            with self.subTest(reason=reason, status=status):
+                self.assertEqual((result.status, result.reason, result.conversation_opened, result.unchecked_result_click),
+                                 (status, reason, opened, unchecked))
+                self.assertEqual((self.visual_actions(chat), chat.drafts), (["screenshot", "click"], []))
+
+    def test_wrong_title_after_an_unchecked_click_stops_before_the_draft(self) -> None:
+        result = self.assert_stopped(FakeChat(unreadable_rows=True, title="測試家庭群"), "title_not_confirmed",
+                                     opened=["lin"], allow_unreadable_result_click=True)
+        self.assertTrue(result.unchecked_result_click)
+
+    def test_cancelling_during_the_unchecked_click(self) -> None:
+        options = {"allow_unreadable_result_click": True}
+        whole = FakeChat(unreadable_rows=True)
+        self.run_chat(whole, **options)
+        for limit in range(len(whole.calls)):
+            chat = FakeChat(unreadable_rows=True)
+            result = self.run_chat(chat, cancelled=lambda chat=chat, limit=limit: len(chat.calls) >= limit, **options)
+            with self.subTest(limit=limit):
+                self.assertEqual((result.status, len(chat.calls)), ("cancelled", limit))
+                self.assertEqual(result.conversation_opened is False, not chat.opened_rows)
+                self.assertEqual(result.unchecked_result_click, bool(chat.opened_rows))
 
     def test_old_list_that_only_moved_or_grew_is_not_an_answer(self) -> None:
         def busy(fake: FakeChat, data: dict[str, Any]) -> None:

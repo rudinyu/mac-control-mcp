@@ -16,8 +16,14 @@ title) instead of relying on that value.
 
 The caller injects a tools/call transport bound to an already initialized MCP
 session. Every step works on a background window that is fully visible to
-capture; a Stage Manager thumbnail stops the workflow before any input. Results
-hold only fixed words, counts, and booleans, never names or message text.
+capture; a Stage Manager thumbnail stops the workflow before any input.
+
+Some apps, such as LINE, keep result rows that Accessibility cannot read, so the
+server refuses to click them: it cannot rule out a password field there. Only
+with ``allow_unreadable_result_click`` is the one proven result then clicked by
+its position in the picture, without that check. No other click does this.
+
+Results hold only fixed words, counts, and booleans, never names or message text.
 """
 
 from __future__ import annotations
@@ -40,6 +46,7 @@ FIND_TOOL = "mac_find"
 WINDOW_TOOL = "mac_window"
 CAPTURE_TOOL = "mac_screenshot_markup"
 MOUSE_TOOL = "mac_mouse"
+VISUAL_TOOL = "mac_computer_use"
 TYPE_TOOL = "mac_type_text"
 ACTION_TOOL = "mac_ax_action"
 
@@ -74,6 +81,9 @@ _ROLE_PATTERN = re.compile(r"AX[A-Za-z][A-Za-z0-9]*", re.ASCII)
 _REF_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,64}\.[1-9][0-9]{0,8}", re.ASCII)
 
 
+_UNREADABLE_POINT = "UNREADABLE_POINT"
+
+
 class ChatConversationInputError(ValueError):
     """The caller supplied an invalid argument; no tool was called."""
 
@@ -85,6 +95,8 @@ class ChatConversationResult:
     ``conversation_opened`` and ``draft_written`` are None when the outcome of
     that step is unknown, and the status is then never ``stopped``. ``search_text_left`` says the name may still be in the
     search field; the results stay on screen so the user can choose.
+    ``unchecked_result_click`` says the result was clicked, or may have been,
+    without the server's password field check.
     """
 
     status: str
@@ -95,6 +107,7 @@ class ChatConversationResult:
     conversation_opened: bool | None = False
     title_verified: bool = False
     draft_written: bool | None = False
+    unchecked_result_click: bool = False
     sent: bool = False
 
     def as_dict(self) -> dict[str, Any]:
@@ -112,6 +125,7 @@ class _Request:
     composer_role: str
     composer_label: str | None
     allow_unreadable_elements: bool
+    allow_unreadable_result_click: bool
     results_timeout_seconds: float
     settle_seconds: float
     request_timeout_seconds: float
@@ -125,6 +139,7 @@ class _Progress:
     conversation_opened: bool | None = False
     title_verified: bool = False
     draft_written: bool | None = False
+    unchecked_result_click: bool = False
 
     def result(self, status: str, reason: str | None = None,
                error_code: str | None = None) -> ChatConversationResult:
@@ -221,15 +236,18 @@ def _seconds(name: str, value: Any, minimum: float, maximum: float) -> float:
 
 def _request(transport: Any, *, app: Any, conversation: Any, draft: Any, search_role: Any,
              search_label: Any, search_placeholder: Any, composer_role: Any, composer_label: Any,
-             allow_unreadable_elements: Any, results_timeout_seconds: Any, settle_seconds: Any,
+             allow_unreadable_elements: Any, allow_unreadable_result_click: Any,
+             results_timeout_seconds: Any, settle_seconds: Any,
              request_timeout_seconds: Any, cancelled: Any) -> _Request:
     if not callable(transport):
         raise ChatConversationInputError("transport must be a callable for an existing MCP session")
     for name, role in (("search_role", search_role), ("composer_role", composer_role)):
         if type(role) is not str or _ROLE_PATTERN.fullmatch(role) is None:
             raise ChatConversationInputError(f"{name} must be an exact AX role name")
-    if type(allow_unreadable_elements) is not bool:
-        raise ChatConversationInputError("allow_unreadable_elements must be a boolean")
+    for name, allowed in (("allow_unreadable_elements", allow_unreadable_elements),
+                          ("allow_unreadable_result_click", allow_unreadable_result_click)):
+        if type(allowed) is not bool:
+            raise ChatConversationInputError(f"{name} must be a boolean")
     if cancelled is not None and not callable(cancelled):
         raise ChatConversationInputError("cancelled must be a callable when provided")
     label = _exact_text("search_label", search_label, _MAX_LOCATOR_CHARS)
@@ -249,6 +267,7 @@ def _request(transport: Any, *, app: Any, conversation: Any, draft: Any, search_
         composer_label=(None if composer_label is None else
                         _exact_text("composer_label", composer_label, _MAX_LOCATOR_CHARS)),
         allow_unreadable_elements=allow_unreadable_elements,
+        allow_unreadable_result_click=allow_unreadable_result_click,
         results_timeout_seconds=timeout,
         settle_seconds=settle,
         request_timeout_seconds=_seconds("request_timeout_seconds", request_timeout_seconds, 1, 60),
@@ -288,6 +307,18 @@ def _shows_thumbnail_only(raw: Any) -> bool:
         return error["code"] == "ACTION_UNSUPPORTED" and any(
             words in error["message"] for words in ("do not prove the full", "did not return a full-window"))
     except (KeyError, IndexError, TypeError, ValueError, RecursionError):
+        return False
+
+
+def _point_is_unreadable(raw: Any) -> bool:
+    """True only when the server clicked nothing because it cannot read what is at the point."""
+
+    try:
+        raw = raw.get("result", raw)
+        error = json.loads(raw["content"][0]["text"])["error"]
+        return (error["code"] == "APP_UNRESPONSIVE" and error["delivered"] is False and
+                error["message"].startswith("An element that Accessibility cannot read may be at the screenshot point"))
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError, RecursionError):
         return False
 
 
@@ -338,6 +369,20 @@ def _capture_result(data: Mapping[str, Any]) -> _Capture | None:
         return None
     surface = (data["window_id"], width, height, *edges)
     return _Capture(screenshot_id, window_ref, surface, width, height, tuple(texts))
+
+
+def _visual_screenshot_id(data: Mapping[str, Any], surface: tuple[Any, ...]) -> str:
+    """The visual tool has its own screenshot IDs; its picture must be of the same window, place, and size."""
+
+    frame, screenshot_id = data.get("window_frame"), data.get("screenshot_id")
+    edges = tuple(frame.get(key) for key in ("x", "y", "width", "height")) if isinstance(frame, Mapping) else ()
+    if (data.get("window_id"), data.get("width"), data.get("height"), *edges) != surface:
+        raise _Stop("window_changed")
+    if (data.get("background") is not True or data.get("full_resolution") is not True or
+            data.get("coordinate_space") != "image_pixels_top_left" or
+            type(screenshot_id) is not str or not screenshot_id):
+        raise _Stop("screenshot_invalid")
+    return screenshot_id
 
 
 def _window_to_capture(data: Mapping[str, Any], request: _Request, window_id: int | None) -> tuple[str, int]:
@@ -568,6 +613,29 @@ def _click(request: _Request, capture: _Capture, target: _Text) -> _Steps:
     }, changes_app=True))
 
 
+def _click_unreadable_result(request: _Request, progress: _Progress, settled: _Capture, result: _Text,
+                             anchor: _Text) -> _Steps:
+    """Click the proven result by its position alone, after checking that the list is still the same."""
+
+    target = {"app": request.app, "window_id": settled.surface[0], "background": True, "full_resolution": True}
+    reply: _Reply = yield from _read(_Call(VISUAL_TOOL, {**target, "action": "screenshot"}), request)
+    if reply.data is None:
+        raise _Stop("screenshot_unavailable", error_code=reply.error_code)
+    screenshot_id = _visual_screenshot_id(reply.data, settled.surface)
+    # Read the list after that picture was taken, so a list that moved in between is noticed.
+    latest = yield from _steady_capture(request, settled.surface)
+    if (not _search_echo_matches(latest, anchor, _normalized(request.conversation)) or
+            not _same_list(_list_texts(latest, anchor), _list_texts(settled, anchor), anchor.height / 2)):
+        raise _Stop("results_changed")
+    _ensure_active(request)
+    progress.conversation_opened = None
+    progress.unchecked_result_click = True
+    x, y = result.center
+    return (yield _Call(VISUAL_TOOL, {
+        **target, "action": "click", "method": "sky_click", "screenshot_id": screenshot_id, "x": x, "y": y,
+    }, changes_app=True))
+
+
 def _posted_in_background(reply: _Reply) -> bool:
     return (reply.data is not None and reply.data.get("event_posted") is True and
             reply.data.get("foreground_changed") is False)
@@ -695,15 +763,21 @@ def _workflow(request: _Request, progress: _Progress, clock: Callable[[], float]
     _ensure_active(request)
     clicked = yield from _click(request, before, anchor)
     if not _posted_in_background(clicked):
-        raise _Stop("search_field_click_failed", error_code=clicked.error_code)
+        code = "APP_UNRESPONSIVE" if clicked.error_code == _UNREADABLE_POINT else clicked.error_code
+        raise _Stop("search_field_click_failed", error_code=code)
     yield from _type_name(request, progress, before.surface)
     capture, result = yield from _settled_result(request, progress, before, anchor, clock)
 
     _ensure_active(request)
     progress.conversation_opened = None
     opened = yield from _click(request, capture, result)
-    if opened.data is None and opened.delivered is False:
+    if opened.error_code == _UNREADABLE_POINT:
         progress.conversation_opened = False
+        if not request.allow_unreadable_result_click:
+            raise _Stop("result_click_refused", error_code="APP_UNRESPONSIVE")
+        opened = yield from _click_unreadable_result(request, progress, capture, result, anchor)
+    if opened.data is None and opened.delivered is False:
+        progress.conversation_opened = progress.unchecked_result_click = False
         raise _Stop("result_click_refused", error_code=opened.error_code)
     if not _posted_in_background(opened):
         raise _Stop("result_click_unknown", error_code=opened.error_code)
@@ -724,11 +798,13 @@ def _workflow(request: _Request, progress: _Progress, clock: Callable[[], float]
 
 
 def _parsed(call: _Call, raw: Any) -> _Reply:
-    if call.tool == CAPTURE_TOOL:
+    if call.tool in (CAPTURE_TOOL, VISUAL_TOOL):
         raw = _without_images(raw)
-        if _shows_thumbnail_only(raw):
-            return _Reply(error_code="THUMBNAIL", delivered=False)
+    if call.tool == CAPTURE_TOOL and _shows_thumbnail_only(raw):
+        return _Reply(error_code="THUMBNAIL", delivered=False)
     reply = _reply(raw)
+    if call.tool == MOUSE_TOOL and reply.data is None and not reply.invalid and _point_is_unreadable(raw):
+        return _Reply(error_code=_UNREADABLE_POINT, delivered=False)
     if call.changes_app and reply.invalid:
         return _Reply(error_code="OUTCOME_UNKNOWN", delivered="unknown")
     return reply
@@ -763,6 +839,7 @@ def open_chat_conversation(
     draft: str | None = None,
     search_placeholder: str | None = None,
     allow_unreadable_elements: bool = False,
+    allow_unreadable_result_click: bool = False,
     results_timeout_seconds: float = 15.0,
     settle_seconds: float = 2.0,
     request_timeout_seconds: float = 20.0,
@@ -774,14 +851,16 @@ def open_chat_conversation(
 
     ``app`` is the exact display name returned by ``mac_find``. The labels match
     the Accessibility title or description; ``search_placeholder`` is the text
-    shown in the empty search field when it differs from ``search_label``. No
-    step that may have had an effect is repeated.
+    shown in the empty search field when it differs from ``search_label``.
+    ``allow_unreadable_result_click`` skips the server's password field check for
+    the one result, and only when the server cannot read that row. No step that may have had an effect is repeated.
     """
 
     request = _request(
         transport, app=app, conversation=conversation, draft=draft, search_role=search_role,
         search_label=search_label, search_placeholder=search_placeholder, composer_role=composer_role,
         composer_label=composer_label, allow_unreadable_elements=allow_unreadable_elements,
+        allow_unreadable_result_click=allow_unreadable_result_click,
         results_timeout_seconds=results_timeout_seconds, settle_seconds=settle_seconds,
         request_timeout_seconds=request_timeout_seconds, cancelled=cancelled,
     )
@@ -814,6 +893,7 @@ async def open_chat_conversation_async(
     draft: str | None = None,
     search_placeholder: str | None = None,
     allow_unreadable_elements: bool = False,
+    allow_unreadable_result_click: bool = False,
     results_timeout_seconds: float = 15.0,
     settle_seconds: float = 2.0,
     request_timeout_seconds: float = 20.0,
@@ -827,6 +907,7 @@ async def open_chat_conversation_async(
         transport, app=app, conversation=conversation, draft=draft, search_role=search_role,
         search_label=search_label, search_placeholder=search_placeholder, composer_role=composer_role,
         composer_label=composer_label, allow_unreadable_elements=allow_unreadable_elements,
+        allow_unreadable_result_click=allow_unreadable_result_click,
         results_timeout_seconds=results_timeout_seconds, settle_seconds=settle_seconds,
         request_timeout_seconds=request_timeout_seconds, cancelled=cancelled,
     )
