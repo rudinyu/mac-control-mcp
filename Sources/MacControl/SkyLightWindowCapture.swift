@@ -72,7 +72,11 @@ enum SkyLightWindowCapture {
         var isEligibleForPrivateCapture: Bool {
             // Off-screen can mean another Space/Stage Manager, so visibility alone is not a denial signal.
             // The caller separately requires a live, non-hidden app and a non-minimized AX window.
-            layer == 0 && alpha > 0.01 && isPubliclyShareable
+            isShareable(onLayer: 0)
+        }
+
+        func isShareable(onLayer expected: Int) -> Bool {
+            layer == expected && alpha > 0.01 && isPubliclyShareable
         }
     }
 

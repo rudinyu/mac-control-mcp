@@ -39,6 +39,8 @@ enum ComputerUseScreen {
         let foregroundPID: pid_t
         let foregroundProcessStart: timeval
         let captureMethod: String
+        /// 0 for an ordinary window, or the floating level of a window the caller named.
+        let layer: Int
     }
 
     struct Frame {
@@ -71,7 +73,7 @@ enum ComputerUseScreen {
                               nativeScale: source.nativeScale,
                               foregroundPID: source.foregroundPID,
                               foregroundProcessStart: source.foregroundProcessStart,
-                              captureMethod: source.captureMethod)
+                              captureMethod: source.captureMethod, layer: source.layer)
         return Frame(surface: surface, image: image)
     }
 
@@ -90,8 +92,10 @@ enum ComputerUseScreen {
             .init(id: id, ownerPID: pid, frame: frame, alpha: alpha, isPassThroughOverlay: isPassThroughOverlay)
         }
 
-        var isEligible: Bool {
-            guard id != 0, pid > 0, layer == 0, let alpha, alpha > 0.01,
+        var isEligible: Bool { isEligible(onLayer: 0) }
+
+        func isEligible(onLayer expected: Int) -> Bool {
+            guard id != 0, pid > 0, layer == expected, let alpha, alpha > 0.01,
                   isOnScreen == true, isValid(frame), let sharingState else { return false }
             return sharingState == Int(CGWindowSharingType.readOnly.rawValue)
                 || sharingState == Int(CGWindowSharingType.readWrite.rawValue)
@@ -153,7 +157,12 @@ enum ComputerUseScreen {
         let topologyBefore = try displayTopology()
         let windowsBefore = onScreenWindows()
         try checkCaptureDeadline(deadline, cancellation: cancellation)
-        let candidates = windowsBefore.filter { $0.pid == currentApp.processIdentifier && $0.isEligible }
+        // A floating window is used only when the caller names it and works on the visible desktop.
+        let candidates = windowsBefore.filter {
+            $0.pid == currentApp.processIdentifier
+                && ($0.isEligible || (!background && $0.id == windowID
+                                      && $0.isEligible(onLayer: VisibleWindowCover.floatingLayer)))
+        }
         let selected = try selectWindow(windowID: windowID, candidates: candidates, app: currentApp)
         if !background,
            !topmostOwnedWindow(windowID: selected.id, pid: selected.pid, windows: windowsBefore) {
@@ -267,7 +276,7 @@ enum ComputerUseScreen {
         }
         guard let processAfter = processStartTime(currentApp.processIdentifier), sameStart(processAfter, processStart),
               let currentWindow = onScreenWindows().first(where: { $0.id == selected.id && $0.pid == selected.pid }),
-              currentWindow.isEligible, currentWindow.frame == selected.frame,
+              currentWindow.isEligible(onLayer: selected.layer ?? 0), currentWindow.frame == selected.frame,
               try displayTopology() == topologyBefore else {
             throw ToolFailure("The app, window, or display topology changed during screenshot capture; discard the image and capture again.", .staleScreenshot)
         }
@@ -286,7 +295,7 @@ enum ComputerUseScreen {
                               nativeScale: display.backingScale,
                               foregroundPID: foregroundBefore.pid,
                               foregroundProcessStart: foregroundBefore.start,
-                              captureMethod: method)
+                              captureMethod: method, layer: selected.layer ?? 0)
         try checkCaptureDeadline(deadline, cancellation: cancellation)
         try validate(surface, for: currentApp, points: [], keyboard: false)
         try checkCaptureDeadline(deadline, cancellation: cancellation)
@@ -315,7 +324,7 @@ enum ComputerUseScreen {
         guard target.isEligible, target.frame == surface.presentationFrame,
               let quartz = SkyLightWindowCapture.publicQuartzWindow(windowID: surface.windowID,
                                                                      ownerPID: surface.pid),
-              quartz.isEligibleForPrivateCapture, quartz.isOnScreen == true,
+              quartz.isShareable(onLayer: surface.layer), quartz.isOnScreen == true,
               quartz.frame == surface.presentationFrame,
               SkyLightWindowCapture.windowServerBounds(windowID: surface.windowID,
                                                        ownerPID: surface.pid) == surface.frame,
@@ -378,12 +387,16 @@ enum ComputerUseScreen {
             throw ToolFailure("The display identity, native scale, or topology changed since the screenshot; no input was sent.", .staleScreenshot)
         }
         guard let window = onScreenWindows().first(where: { $0.id == surface.windowID && $0.pid == surface.pid }),
-              window.isEligible, window.frame == surface.presentationFrame,
+              window.isEligible(onLayer: surface.layer), window.frame == surface.presentationFrame,
               let quartz = SkyLightWindowCapture.publicQuartzWindow(windowID: surface.windowID,
                                                                     ownerPID: surface.pid),
-              quartz.isEligibleForPrivateCapture, quartz.isOnScreen == true,
+              quartz.isShareable(onLayer: surface.layer), quartz.isOnScreen == true,
               quartz.frame == surface.presentationFrame else {
             throw ToolFailure("The selected window is no longer the same live, publicly shareable on-screen window; no input was sent.", .staleScreenshot)
+        }
+        // Keys would go to the key window behind a floating one.
+        guard surface.layer == 0 || (!surface.background && !keyboard) else {
+            throw ToolFailure("A floating window accepts only foreground pointer input; no input was sent.", .unsupported)
         }
         if surface.background {
             guard let backingFrame = SkyLightWindowCapture.windowServerBounds(
@@ -455,7 +468,7 @@ enum ComputerUseScreen {
         }
         let windows = onScreenWindows()
         guard let current = windows.first(where: { $0.id == surface.windowID && $0.pid == surface.pid }),
-              current.isEligible, current.frame == surface.presentationFrame else {
+              current.isEligible(onLayer: surface.layer), current.frame == surface.presentationFrame else {
             throw unknown("The selected window moved, disappeared, or stopped being publicly shareable.")
         }
         if surface.background {

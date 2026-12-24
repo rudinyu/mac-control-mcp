@@ -1945,7 +1945,7 @@ private final class MacControlServer: MCPServer {
                         "hold_ms": ["type": "integer", "minimum": 1, "maximum": ComputerUseInputHold.maximumMilliseconds,
                                     "description": "Optional for action=click or action=key. Holds the left mouse button or key chord down for 1–1000 ms before release, revalidating cancellation, window identity, foreground and input safety at intervals no longer than 25 ms. For action=key, use either key for one ordinary key or keys for a unique 2–4 ordinary-key chord; keys requires hold_ms. Optional modifiers form a modifier chord: they are pressed first and released last. Every posted key and modifier is released on success and best-effort on abort. Omitted preserves immediate click/key behavior. Unsupported with method=sky_click."],
                         "background": ["type": "boolean", "description": "Must match the screenshot's mode. Default true; background actions do not activate the app or move the hardware pointer. Set false explicitly on the screenshot call to opt into visible desktop input."],
-                        "window_id": ["type": "integer", "minimum": 1, "maximum": 4294967295, "description": "Optional exact window ID from mac_window list or a prior candidate list; the same ID is pinned for every action."],
+                        "window_id": ["type": "integer", "minimum": 1, "maximum": 4294967295, "description": "Optional exact window ID from mac_window list or a prior candidate list; the same ID is pinned for every action. With background:false it can also name the app's own floating window, such as a list of search results, for pointer actions only."],
                         "full_resolution": ["type": "boolean", "description": "Capture native pixels instead of one image pixel per point. Must match the screenshot mode. Default false."],
                         "wait_after_ms": ["type": "integer", "minimum": 0, "maximum": ComputerUsePostActionWait.maximumMilliseconds, "default": 0,
                                           "description": "Input actions only: wait this many milliseconds after posting the one action and before its fresh capture. 0–5000; default 0. Does not repeat input."],
@@ -6367,7 +6367,8 @@ private final class MacControlServer: MCPServer {
 
         let postedKeyNames = resolvedMultiKeys?.map { $0.name }
             ?? ((args["key"] as? String).map { [$0] } ?? [])
-        let nextKeyboardReady = ComputerUseKeyboardReadiness.next(
+        // A floating window takes no keys, so clicking in one never makes it ready for them.
+        let nextKeyboardReady = surface.layer == 0 && ComputerUseKeyboardReadiness.next(
             after: action, current: session.keyboardReady, keyNames: postedKeyNames)
         let message: String
         if skyClickPlan != nil {

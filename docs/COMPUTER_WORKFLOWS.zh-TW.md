@@ -145,7 +145,29 @@ summary = result.as_dict()           # 只有固定狀態、數量與布林值�
 - 名稱與預覽靠上下間距分辨；版面不同的 App 可能因此停止，須先實測。
 - 群組標題若附上人數等文字，就不算完全相符，會在寫草稿前停止。
 - 標題旁有圖示時，文字辨識可能把圖示讀成同一行的字（LINE 26.7.0 就是如此），預設會以 `title_not_confirmed` 停止。可加上 `title_role="AXButton"`：畫面上的標題行只須包含該名稱，但搜尋欄同一層必須剛好有一個該角色的控制項，其 AX 標題或描述與名稱完全相符。兩者都成立才算核對通過；控制項讀取不完整時視為不通過。
-- LINE 26.7.0 以一個測試對話通過搜尋、標題核對與寫入草稿，需要 `title_role="AXButton"` 及上述兩個讀不到元素的選項；延遲更新、同名與群組對話只在合成視窗或離線測試驗證。WeChat 4.2.1 只有在前景輸入時才顯示搜尋結果，而且結果開在另一個視窗；這個流程只在背景執行，因此目前不能使用。兩者都沒有配方。沒有命令列入口。
+- LINE 26.7.0 以一個測試對話通過搜尋、標題核對與寫入草稿，需要 `title_role="AXButton"` 及上述兩個讀不到元素的選項；延遲更新、同名與群組對話只在合成視窗或離線測試驗證。WeChat 4.2.1 只有在前景輸入時才顯示搜尋結果，而且結果開在另一個視窗；這個流程只在背景執行，因此不能用在 WeChat，請改用下一節的前景流程。兩者都沒有配方。沒有命令列入口。
+
+### 只在前景搜尋的聊天 App（WeChat）
+
+`clients/maccontrol_chat_foreground.py` 的 `open_chat_conversation_in_foreground(...)` 與 async 版本，會讓聊天 App 短暫到最前面，像真人一樣用鍵盤輸入名稱、用滑鼠點擊結果，再以鍵盤留下一行未送出的草稿，最後切回原本的 App。背景流程不會自動改用它；呼叫前須取得使用者對「短暫佔用畫面」和「開啟這個對話」的同意，執行期間不要使用電腦。
+
+```python
+result = open_chat_conversation_in_foreground(
+    transport,
+    app="WeChat", bundle_id="com.tencent.xinWeChat",
+    conversation="測試對話的完整名稱", draft="一行草稿",
+    search_role="AXTextArea", search_label="Search",
+    conversation_sections=["Contacts", "Group Chats"],
+    other_sections=["Chat History", "Favorites", "More", "Internet search results"],
+)
+```
+
+- 名稱須在對話區段中剛好出現一次，AX 與畫面都要相符；網路搜尋建議即使文字完全相同也不會點。區段標題須依 App 顯示的語言完整列出；沒列出的標題會被當成上一個區段的一列。上例的「Group Chats」尚未在實機看到。
+- 點擊只送一次。之後以聊天輸入框的 AX 標題核對對話名稱，相符才輸入草稿；輸入框原本有文字就停止。
+- 不按 Enter 或任何按鍵，也不點送出。逐字輸入時換行可能等於送出，因此草稿只能一行。
+- 完成、停止、出錯或取消後都會切回原本的 App；使用者中途切到別的 App 時會停止，並保留使用者的選擇。無法切回時 `previous_app_restored` 為 `False`。逾時或 Ctrl-C 會讓目前的 MCP 連線失效，因此請另外提供 `recovery_transport`，由它開一個新連線來切回；async 版本被取消時會先等目前這一步結束，再切回。
+- 輸入的名稱可能會送到 App 的網路搜尋服務，即使沒有按 Enter。
+- 需要 0.128.37 之後的版本；0.128.37 會拒絕點擊浮動的結果視窗。目前只有離線測試，尚未在 WeChat 實測。
 
 ### LINE 與 WeChat 固定搜尋配方
 

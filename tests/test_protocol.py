@@ -2489,6 +2489,19 @@ class BackgroundMouseFallbackSourceContractTests(unittest.TestCase):
         owner = server[server.index("private func windowOwner(at"):server.index("private func approvedFrontApp(")]
         self.assertLess(owner.index("WindowServerHitTest.window(at: point)"), owner.index("windows?.first"))
 
+    def test_a_floating_window_is_reachable_only_by_name_in_front_and_never_for_keys(self):
+        screen = (Path(__file__).resolve().parents[1] / "Sources/MacControl/ComputerUseScreen.swift").read_text(encoding="utf-8")
+        self.assertEqual(screen.count("VisibleWindowCover.floatingLayer"), 1)
+        self.assertIn("(!background && $0.id == windowID\n"
+                      "                                      && $0.isEligible(onLayer: VisibleWindowCover.floatingLayer))", screen)
+        validate = screen[screen.index("static func validate(_ surface"):screen.index("static func validateClickContext(")]
+        self.assertIn("guard surface.layer == 0 || (!surface.background && !keyboard) else", validate)
+        # Every later check must see the same window still on the level it was captured on.
+        self.assertEqual(screen.count("isEligible(onLayer: surface.layer)"), 2)
+        self.assertIn("quartz.isShareable(onLayer: surface.layer)", validate)
+        server = (Path(__file__).resolve().parents[1] / "Sources/MacControl/MacControl.swift").read_text(encoding="utf-8")
+        self.assertIn("surface.layer == 0 && ComputerUseKeyboardReadiness.next(", server)
+
     def test_pre_ax_stale_window_ref_requires_exact_identity_before_visual_route(self):
         preflight = self.background_input_window
         self.assertIn("allowStaleAXWindowRefForVisualFallback", preflight)
