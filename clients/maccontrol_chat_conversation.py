@@ -23,6 +23,10 @@ server refuses to click them: it cannot rule out a password field there. Only
 with ``allow_unreadable_result_click`` is the one proven result then clicked by
 its position in the picture, without that check. No other click does this.
 
+Icons beside a title can be read as letters of the same line. With ``title_role``
+the picture only has to show the name inside that line, but the Accessibility
+control of that role beside the search field must then have exactly that name.
+
 Results hold only fixed words, counts, and booleans, never names or message text.
 """
 
@@ -43,6 +47,7 @@ from clients.maccontrol_native_app_workflow import _reply, _Reply
 
 
 FIND_TOOL = "mac_find"
+TREE_TOOL = "mac_ui_tree"
 WINDOW_TOOL = "mac_window"
 CAPTURE_TOOL = "mac_screenshot_markup"
 MOUSE_TOOL = "mac_mouse"
@@ -66,6 +71,8 @@ _MIN_CONFIDENCE = 0.25
 _MIN_STABLE_CAPTURES = 3
 _POLL_SECONDS = 0.4
 _FOCUS_ATTEMPTS = 3
+# Deep enough for the controls beside the search field, without reading list rows or messages.
+_TITLE_TREE_DEPTH = 2
 _MAX_SCREEN_POINT = 1_000_000
 # Some apps keep an invisible helper window of about one point beside the real one.
 _MIN_WINDOW_POINTS = 100
@@ -124,6 +131,7 @@ class _Request:
     search_placeholder: str
     composer_role: str
     composer_label: str | None
+    title_role: str | None
     allow_unreadable_elements: bool
     allow_unreadable_result_click: bool
     results_timeout_seconds: float
@@ -235,13 +243,15 @@ def _seconds(name: str, value: Any, minimum: float, maximum: float) -> float:
 
 
 def _request(transport: Any, *, app: Any, conversation: Any, draft: Any, search_role: Any,
-             search_label: Any, search_placeholder: Any, composer_role: Any, composer_label: Any,
+             search_label: Any, search_placeholder: Any, composer_role: Any, composer_label: Any, title_role: Any,
              allow_unreadable_elements: Any, allow_unreadable_result_click: Any,
              results_timeout_seconds: Any, settle_seconds: Any,
              request_timeout_seconds: Any, cancelled: Any) -> _Request:
     if not callable(transport):
         raise ChatConversationInputError("transport must be a callable for an existing MCP session")
-    for name, role in (("search_role", search_role), ("composer_role", composer_role)):
+    for name, role in (("search_role", search_role), ("composer_role", composer_role), ("title_role", title_role)):
+        if name == "title_role" and role is None:
+            continue
         if type(role) is not str or _ROLE_PATTERN.fullmatch(role) is None:
             raise ChatConversationInputError(f"{name} must be an exact AX role name")
     for name, allowed in (("allow_unreadable_elements", allow_unreadable_elements),
@@ -266,6 +276,7 @@ def _request(transport: Any, *, app: Any, conversation: Any, draft: Any, search_
         composer_role=composer_role,
         composer_label=(None if composer_label is None else
                         _exact_text("composer_label", composer_label, _MAX_LOCATOR_CHARS)),
+        title_role=title_role,
         allow_unreadable_elements=allow_unreadable_elements,
         allow_unreadable_result_click=allow_unreadable_result_click,
         results_timeout_seconds=timeout,
@@ -516,9 +527,12 @@ def _search_echo_matches(capture: _Capture, anchor: _Text, name: str) -> bool:
                abs(text.x - anchor.x) <= anchor.height for text in capture.texts)
 
 
-def _titles(capture: _Capture, anchor: _Text, result: _Text, name: str) -> list[_Text]:
+def _titles(capture: _Capture, anchor: _Text, result: _Text, name: str, *, with_icons: bool) -> list[_Text]:
+    """``with_icons`` accepts other characters around the name, so it proves nothing about the exact title."""
+
     left = max(anchor.right, result.right)
-    return [text for text in capture.texts if text.text == name and text.x >= left and _in_header(text, anchor)]
+    return [text for text in capture.texts if text.x >= left and _in_header(text, anchor) and
+            (name in text.text if with_icons else text.text == name)]
 
 
 def _same_list(first: list[_Text], second: list[_Text], tolerance: float) -> bool:
@@ -725,12 +739,42 @@ def _verified_title(request: _Request, progress: _Progress, surface: tuple[Any, 
                 # A second conversation with this name arrived late, so the right one was not proven.
                 progress.match_count = len(matches)
                 raise _Stop("conversation_ambiguous")
-            seen = seen + 1 if len(_titles(capture, anchor, result, name)) == 1 else 0
+            shown = len(_titles(capture, anchor, result, name, with_icons=request.title_role is not None)) == 1
+            if shown and request.title_role is not None:
+                shown = yield from _title_control_matches(request, capture, name)
+            seen = seen + 1 if shown else 0
             if seen >= captures:
                 return capture
         if clock() >= deadline:
             raise _Stop("title_not_confirmed")
         yield _Pause(_POLL_SECONDS)
+
+
+def _title_control_matches(request: _Request, window: _Capture, name: str) -> _Steps:
+    """The title control stands beside the search field, so result rows and sidebar buttons never count."""
+
+    reply: _Reply = yield from _read(
+        _Call(TREE_TOOL, {"app": request.app, "root": window.window_ref, "max_depth": _TITLE_TREE_DEPTH}), request)
+    data = reply.data
+    if (data is None or data.get("app") != request.app or data.get("root") != window.window_ref or
+            data.get("complete") is not True or data.get("truncated") is not False):
+        return False
+    groups, waiting = [], [data.get("tree")]
+    while waiting:
+        node = waiting.pop()
+        children = node.get("children") if isinstance(node, Mapping) else None
+        if type(children) is not list:
+            continue
+        waiting += children
+        children = [child for child in children if isinstance(child, Mapping)]
+        if any(child.get("role") == request.search_role and
+               request.search_label in (child.get("title"), child.get("description")) for child in children):
+            groups.append(children)
+    if len(groups) != 1:
+        return False
+    return 1 == sum(child.get("role") == request.title_role and
+                    any(type(child.get(key)) is str and _normalized(child[key]) == name
+                        for key in ("title", "description")) for child in groups[0])
 
 
 def _write_draft(request: _Request, progress: _Progress, window: _Capture) -> _Steps:
@@ -836,6 +880,7 @@ def open_chat_conversation(
     search_label: str,
     composer_role: str = "AXTextArea",
     composer_label: str | None = None,
+    title_role: str | None = None,
     draft: str | None = None,
     search_placeholder: str | None = None,
     allow_unreadable_elements: bool = False,
@@ -852,6 +897,8 @@ def open_chat_conversation(
     ``app`` is the exact display name returned by ``mac_find``. The labels match
     the Accessibility title or description; ``search_placeholder`` is the text
     shown in the empty search field when it differs from ``search_label``.
+    ``title_role`` is for apps whose title has icons beside it: the control of
+    that role beside the search field must then have exactly this name.
     ``allow_unreadable_result_click`` skips the server's password field check for
     the one result, and only when the server cannot read that row. No step that may have had an effect is repeated.
     """
@@ -859,7 +906,7 @@ def open_chat_conversation(
     request = _request(
         transport, app=app, conversation=conversation, draft=draft, search_role=search_role,
         search_label=search_label, search_placeholder=search_placeholder, composer_role=composer_role,
-        composer_label=composer_label, allow_unreadable_elements=allow_unreadable_elements,
+        composer_label=composer_label, title_role=title_role, allow_unreadable_elements=allow_unreadable_elements,
         allow_unreadable_result_click=allow_unreadable_result_click,
         results_timeout_seconds=results_timeout_seconds, settle_seconds=settle_seconds,
         request_timeout_seconds=request_timeout_seconds, cancelled=cancelled,
@@ -890,6 +937,7 @@ async def open_chat_conversation_async(
     search_label: str,
     composer_role: str = "AXTextArea",
     composer_label: str | None = None,
+    title_role: str | None = None,
     draft: str | None = None,
     search_placeholder: str | None = None,
     allow_unreadable_elements: bool = False,
@@ -906,7 +954,7 @@ async def open_chat_conversation_async(
     request = _request(
         transport, app=app, conversation=conversation, draft=draft, search_role=search_role,
         search_label=search_label, search_placeholder=search_placeholder, composer_role=composer_role,
-        composer_label=composer_label, allow_unreadable_elements=allow_unreadable_elements,
+        composer_label=composer_label, title_role=title_role, allow_unreadable_elements=allow_unreadable_elements,
         allow_unreadable_result_click=allow_unreadable_result_click,
         results_timeout_seconds=results_timeout_seconds, settle_seconds=settle_seconds,
         request_timeout_seconds=request_timeout_seconds, cancelled=cancelled,

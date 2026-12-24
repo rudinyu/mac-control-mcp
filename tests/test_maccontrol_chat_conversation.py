@@ -65,7 +65,8 @@ class FakeChat:
             answer = fail(self, arguments)
             if answer is not None:
                 return answer
-        return {"mac_window": self.windows, "mac_find": self.find, "mac_screenshot_markup": self.capture, "mac_mouse": self.click,
+        return {"mac_window": self.windows, "mac_find": self.find, "mac_ui_tree": self.tree,
+                "mac_screenshot_markup": self.capture, "mac_mouse": self.click,
                 "mac_computer_use": self.visual, "mac_type_text": self.type_text, "mac_ax_action": self.set_value}[tool](arguments)
 
     async def call_async(self, tool: str, arguments: Mapping[str, Any], *, timeout: float) -> Mapping[str, Any]:
@@ -107,6 +108,18 @@ class FakeChat:
                 "complete": True, "stopped_by": None}
         data.update(self.options.get("find", {}))
         return self.ok(data)
+
+    def tree(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        assert arguments == {"app": APP, "root": self.ref(9), "max_depth": 2}
+        control = self.options.get("title_control", dict(ROWS).get(self.opened, ""))
+        beside = [{"role": "AXTextField", "title": SEARCH, "value": self.query}, {"role": "AXList", "more_children": 9},
+                  {"role": "AXButton", "title": control}, {"role": "AXGrowArea"},
+                  *self.options.get("beside", [])]
+        # LINE also has a sidebar button with the name of this one conversation.
+        tree = {"role": "AXWindow", "title": "Synthetic Chat", "children": [
+            {"role": "AXButton", "title": NAME}, {"role": "AXSplitGroup", "title": "", "children": beside}]}
+        return self.ok({"app": APP, "root": self.ref(9), "tree": tree, "complete": True, "truncated": False,
+                        "stopped_by": None, **self.options.get("tree", {})})
 
     def windows(self, arguments: dict[str, Any]) -> dict[str, Any]:
         assert arguments == {"action": "list", "app": APP}
@@ -239,7 +252,7 @@ class ChatConversationTests(unittest.TestCase):
         self.assertNotIn("合成草稿", serialized)
         # Nothing the workflow can call presses a key, so it cannot send with Enter.
         self.assertLessEqual({tool for tool, _ in chat.calls}, {
-            "mac_window",
+            "mac_window", "mac_ui_tree",
             "mac_find", "mac_screenshot_markup", "mac_mouse", "mac_type_text", "mac_ax_action", "mac_computer_use"})
         self.assertLessEqual({arguments["action"] for tool, arguments in chat.calls if tool == "mac_computer_use"},
                              {"screenshot", "click"})
@@ -315,6 +328,60 @@ class ChatConversationTests(unittest.TestCase):
         result = self.assert_stopped(FakeChat(title="測試家庭群"), "title_not_confirmed", opened=["lin"])
         self.assertIsNone(result.conversation_opened)
         self.assertFalse(result.title_verified)
+
+    def test_title_read_together_with_its_icons_needs_the_exact_title_control(self) -> None:
+        icons = f"D {NAME} G"
+        self.assert_stopped(FakeChat(title=icons), "title_not_confirmed", opened=["lin"])
+        for title in (icons, f"ロ{NAME} 乓", NAME):
+            with self.subTest(title=title):
+                chat = FakeChat(title=title)
+                result = self.run_chat(chat, title_role="AXButton")
+                self.assertEqual((result.status, result.title_verified), ("draft_ready", True))
+                self.assertEqual((chat.opened_rows, chat.drafts), (["lin"], [DRAFT]))
+        result = asyncio.run(self.async_with_icons(icons))
+        self.assertEqual(result.status, "draft_ready")
+
+    @staticmethod
+    async def async_with_icons(title: str):
+        chat = FakeChat(title=title)
+        return await open_chat_conversation_async(
+            chat.call_async, app=APP, conversation=NAME, draft=DRAFT, search_role="AXTextField", search_label=SEARCH,
+            title_role="AXButton", clock=chat.clock, sleep=chat.sleep_async)
+
+    def test_title_control_that_does_not_prove_the_name_stops_before_the_draft(self) -> None:
+        field = {"role": "AXTextField", "title": SEARCH}
+        cases = {
+            "longer name": {"title_control": "測試小林（公司）"},
+            "other name": {"title_control": "測試家庭群"},
+            "no control": {"title_control": ""},
+            "two controls": {"beside": [{"role": "AXButton", "title": NAME}]},
+            "other role": {"title_control": "", "beside": [{"role": "AXStaticText", "title": NAME}]},
+            "deeper row": {"title_control": "", "beside": [
+                {"role": "AXList", "children": [{"role": "AXButton", "title": NAME}]}]},
+            "two search fields": {"beside": [{"role": "AXGroup", "children": [field]}]},
+            "incomplete": {"tree": {"complete": False}},
+            "truncated": {"tree": {"truncated": True}},
+            "other app": {"tree": {"app": "Other"}},
+            "other window": {"tree": {"root": "s1.10"}},
+            "malformed": {"tree": {"tree": [None]}},
+            "refused": {"fail": {"mac_ui_tree": lambda fake, arguments: fake.error("STALE_REF")}},
+            "name not in the picture": {"title": "測試家庭群", "title_control": NAME},
+        }
+        for case, options in cases.items():
+            with self.subTest(case=case):
+                self.assert_stopped(FakeChat(**{"title": f"D {NAME} G", **options}), "title_not_confirmed",
+                                    opened=["lin"], title_role="AXButton")
+
+    def test_title_control_that_changes_after_the_draft_is_reported(self) -> None:
+        def set_then_switch(arguments: dict[str, Any]) -> dict[str, Any]:
+            answer = original(arguments)
+            chat.options["title_control"] = "測試家庭群"
+            return answer
+        chat = FakeChat(title=f"D {NAME} G")
+        original, chat.set_value = chat.set_value, set_then_switch
+        result = self.run_chat(chat, title_role="AXButton")
+        self.assertEqual((result.reason, result.draft_written, result.title_verified),
+                         ("title_not_confirmed", True, False))
 
     def test_a_sender_name_below_the_header_is_not_a_title(self) -> None:
         texts = [(NAME, 602, 227, 108, 29)]
@@ -484,7 +551,7 @@ class ChatConversationTests(unittest.TestCase):
         for options in ({"conversation": ""}, {"conversation": " x"}, {"conversation": "a\nb"}, {"draft": "a\x00b"},
                         {"draft": ""}, {"conversation": "x" * 101}, {"settle_seconds": 0}, {"settle_seconds": True},
                         {"results_timeout_seconds": float("nan")}, {"results_timeout_seconds": 2.0},
-                        {"composer_role": "Button"}, {"cancelled": 1}, {"allow_unreadable_elements": 1},
+                        {"composer_role": "Button"}, {"title_role": "Button"}, {"title_role": ""}, {"cancelled": 1}, {"allow_unreadable_elements": 1},
                         {"allow_unreadable_result_click": "yes"}):
             with self.subTest(options=options), self.assertRaises(ChatConversationInputError):
                 self.run_chat(chat, **options)
