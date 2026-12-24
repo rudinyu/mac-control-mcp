@@ -138,7 +138,7 @@ summary = result.as_dict()           # 只有固定狀態、數量與布林值�
 - App 只能有一個可用視窗；1×1 之類的隱形輔助視窗會略過，另有彈出的聊天視窗時會停止（`window_ambiguous`）。
 - 視窗必須完整顯示，可以在背景；只有 Stage Manager 縮圖時，會在輸入前停止。
 - LINE 只搜尋目前的分頁，須先切到包含該對話的分頁。流程不會切換分頁。
-- App 有元素讀不到時，預設以 `accessibility_search_incomplete` 停止。`allow_unreadable_elements=True` 可略過這些元素，但點擊仍可能被伺服器拒絕（`search_field_click_failed`）；LINE 26.7.0 的「全部」分頁目前就是如此。
+- App 有元素讀不到時，預設以 `accessibility_search_incomplete` 停止。`allow_unreadable_elements=True` 可略過這些元素，但點擊仍可能被伺服器拒絕（`search_field_click_failed`）。LINE 26.7.0 的「全部」分頁在 0.128.36 就是如此；0.128.37 已修正原始碼，尚未在 LINE 重測。
 - 結果多到占滿視窗，或出現「顯示更多」之類的文字時會停止，不會捲動尋找。被收合但沒有這類文字的同名對話無法發現。
 - 名稱與預覽靠上下間距分辨；版面不同的 App 可能因此停止，須先實測。
 - 群組標題若附上人數等文字，就不算完全相符，會在寫草稿前停止。
