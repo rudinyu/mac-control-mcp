@@ -481,6 +481,29 @@ class ChatConversationTests(unittest.TestCase):
         # A filter tab is not a sign of hidden results.
         self.assertEqual(self.run_chat(FakeChat(result_texts=[("全部", 147, 176, 60, 20)])).status, "draft_ready")
 
+    # A footer like LINE's advertisement, and enough other rows to show that the search filtered the list.
+    FOOTER = [("合成廣告標題", 147, 1068, 298, 33), ("合成廣告內容", 147, 1108, 308, 26)]
+    OTHERS = [(f"unrelated-{index}", f"合成聯絡人{index}") for index in range(4)]
+
+    def test_fixed_footer_below_the_list_does_not_hide_its_end(self) -> None:
+        chat = FakeChat(extra_rows=self.OTHERS, extra_texts=self.FOOTER)
+        self.assertEqual((self.run_chat(chat).status, chat.opened_rows), ("draft_ready", ["lin"]))
+
+    def test_footer_never_hides_that_results_may_continue(self) -> None:
+        # The results reach the footer, so more of them can be behind it.
+        reaching = self.OTHERS + [(f"other-{index}", f"{NAME}{index}號") for index in range(6)]
+        fixed = [(f"固定文字{index}", 147, 1100 - index * 60, 200, 30) for index in range(5)]
+        for label, options in {
+            "results reach the footer": {"extra_rows": reaching, "extra_texts": self.FOOTER},
+            "footer appeared with the results": {"extra_rows": self.OTHERS, "result_texts": self.FOOTER},
+            "footer moved": {"extra_rows": self.OTHERS, "extra_texts": self.FOOTER[:1],
+                             "result_texts": [("合成廣告標題", 147, 1108, 298, 33)]},
+            "footer is too tall": {"extra_rows": self.OTHERS + [(f"more-{index}", f"其他{index}") for index in range(3)],
+                                   "extra_texts": fixed},
+        }.items():
+            with self.subTest(label):
+                self.assert_stopped(FakeChat(**options), "results_may_continue")
+
     def test_old_list_that_only_moved_or_grew_is_not_an_answer(self) -> None:
         def busy(fake: FakeChat, data: dict[str, Any]) -> None:
             if fake.query:

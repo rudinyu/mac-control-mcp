@@ -117,9 +117,15 @@
   - 「群組」分頁：選視窗、截圖、辨識搜尋欄、點擊、背景輸入與讀回都成功，前景不變。該分頁只搜尋群組，因此顯示找不到；操作者在流程回報結果前停止，並清空搜尋欄。
   - 切換分頁：`mac_ax_action press` 已送出但分頁沒有改變；依截圖點擊才切換，LINE 同時清掉搜尋文字。
   - 「全部」分頁：四次 AX 搜尋都回 `read_error`（`only_unreadable_elements` 為 true）。預設設定在輸入前以 `accessibility_search_incomplete` 停止。
-  - 改用 `allow_unreadable_elements=True` 後找到唯一的搜尋欄，但 `sky_click` 回 `APP_UNRESPONSIVE`（`delivered:false`），流程以 `search_field_click_failed` 停止。依錯誤文字與原始碼，點擊前的檢查會走訪整個視窗，任何一個元素的子項目讀不到就拒絕。後續唯讀查詢確認，讀不到的元素都在兩個 `AXList` 長清單內。0.128.37 已修正原始碼，尚未在 LINE 重測。
+  - 改用 `allow_unreadable_elements=True` 後找到唯一的搜尋欄，但 `sky_click` 回 `APP_UNRESPONSIVE`（`delivered:false`），流程以 `search_field_click_failed` 停止。依錯誤文字與原始碼，點擊前的檢查會走訪整個視窗，任何一個元素的子項目讀不到就拒絕。後續唯讀查詢確認，讀不到的元素都在兩個 `AXList` 長清單內。0.128.37 已修正，見下方重測。
   - 之後 LINE 成為前景 App，判斷使用者正在使用而停止。搜尋欄沒有留下測試文字；分頁停在「全部」，沒有切回「群組」。
   - 訊息輸入框是 `AXTextArea`，標題為「輸入訊息」。開啟對話、標題核對與草稿仍為 NOT RUN。
+- **LINE 26.7.0 以 0.128.37／build 269 重測（2026-12-24，呼叫由操作者轉送）：搜尋通過，開啟對話 BLOCKED。沒有開啟對話、沒有寫入草稿、沒有按 Enter 或送出。**對象仍是使用者同意的、只有自己看得到的對話；LINE 全程在背景，前景不變。
+  - 修正有效：「全部」分頁的分頁按鈕與搜尋欄都能以 `sky_click` 點擊；背景輸入名稱並讀回成功，找到唯一完全相符的對話。
+  - 第一次以 `results_not_settled` 停止：人工轉送比設定的 20 秒慢，屬於測試方式的限制。之後改用 60 秒。
+  - 第二次以 `results_may_continue` 停止：LINE 在清單底部固定顯示廣告，流程把廣告文字當成清單尚未結束。已修正 Python 流程，並在第三次確認不再停在這裡。
+  - 第三次點擊結果列時，伺服器回 `APP_UNRESPONSIVE`（`delivered:false`），流程以 `result_click_refused` 停止。唯讀查詢顯示結果清單的 3 個項目都讀不到，連角色也沒有，因此無法確認點擊處不是受保護的欄位。沒有改用其他工具略過這項檢查。
+  - 測試後清空搜尋欄並切回「群組」。標題核對與草稿仍為 NOT RUN。
 - **環境與前置條件：**合成聊天視窗完整顯示且已取得 App 授權；搜尋欄與訊息輸入框為空。不得用真實聊天 App 代替。
 - **操作步驟：**以 `normal`、`duplicate`、`wrong-title`、`delayed`、`late-duplicate`、`unfinished-draft` 模式各執行一次 `open_chat_conversation`，每次重設視窗，並讀取 `chat-receipts.jsonl`。
 - **通過／失敗判準：**`normal` 與 `delayed` 只開啟正確對話一次，並收到一次草稿；`duplicate` 與 `late-duplicate` 沒有草稿；`wrong-title` 沒有草稿；`unfinished-draft` 保留原有草稿。所有模式的 Enter 與送出計數都是零。

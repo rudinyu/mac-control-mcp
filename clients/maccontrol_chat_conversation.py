@@ -440,11 +440,28 @@ def _list_was_filtered(before: list[_Text], after: list[_Text], name: str) -> bo
     return 2 * len(others & {text.text for text in after}) <= len(others)
 
 
-def _list_end_is_visible(capture: _Capture, texts: list[_Text], anchor: _Text) -> bool:
-    """Require empty space below the last row, so no further row can be hidden there."""
+def _list_end_is_visible(capture: _Capture, texts: list[_Text], before: list[_Text], match: _Text,
+                         anchor: _Text) -> bool:
+    """Require empty space below the last row, so no further row can be hidden there.
 
-    return (all(text.bottom + 3 * anchor.height <= capture.height for text in texts) and
-            not any(_MORE_RESULTS.fullmatch(text.text) for text in texts))
+    Some apps keep an advertisement or a button bar at the bottom of the list. Text counts as part of
+    such a footer only in the lowest quarter of the window, and only when it was already there, in the
+    same place, before the search. The empty space must then be above the footer.
+    """
+
+    if any(_MORE_RESULTS.fullmatch(text.text) for text in texts):
+        return False
+    tolerance = anchor.height / 2
+    floor = capture.height
+    for text in sorted(texts, key=lambda text: text.bottom, reverse=True):
+        if text.bottom + 3 * anchor.height <= floor:
+            break
+        in_footer = (text is not match and text.text and text.y >= capture.height * 0.75 and
+                     any(_same_list([text], [old], tolerance) for old in before))
+        if not in_footer:
+            return False
+        floor = min(floor, text.y)
+    return True
 
 
 def _search_echo_matches(capture: _Capture, anchor: _Text, name: str) -> bool:
@@ -618,7 +635,7 @@ def _settled_result(request: _Request, progress: _Progress, before: _Capture, an
                         raise _Stop("low_confidence")
                     if not _is_row_title(shown, matches[0]):
                         raise _Stop("result_not_a_conversation_name")
-                    if not _list_end_is_visible(capture, shown, anchor):
+                    if not _list_end_is_visible(capture, shown, original, matches[0], anchor):
                         raise _Stop("results_may_continue")
                     return capture, matches[0]
                 reason = "conversation_not_found"
