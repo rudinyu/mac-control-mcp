@@ -301,9 +301,15 @@
     - 一分鐘內用過鍵鼠時不詢問，回報 `BUSY` 並維持暫停；詢問顯示後才用鍵鼠回答，號碼與「都不是」也都不採用，選項不會因此關閉：**PASS。**
     - 沒有暫停時不詢問，直接回報 `input_paused` 為 false：**PASS。**
     - 不碰 Mac，從手機連續兩次選出號碼：控制權交還、`input_paused` 為 false，期限為 30 分鐘：**PASS。**
-    - 30 分鐘後自動再暫停：@@REPAUSE@@
+    - 30 分鐘後自動再暫停：期限 00:32:19，00:32:20 自動暫停，沒有人操作：**PASS。**
     - 「都不是」換一組號碼（實機上選過，但當時剛用過 Mac，因此先被擋下）、選錯一次關閉選項、選單顯示再次暫停的時間、限時內結束 MacControl.app、選項關閉時與簾幕開啟時不詢問、其他螢幕擷取看不到 QR code、紀錄檢視器中的請求：**NOT RUN。**
-    - 使用上的發現：「都不是」和「維持暫停」排在十個號碼之後，使用者一開始在 ChatGPT 裡找不到；`BUSY` 的回覆請使用者到 MacControl 交還控制權，而測試中暫停也有數次在詢問前就先從 MacControl 解除，這句說明可能造成誤導。0.128.40 已把兩個選項移到最前面並改寫說明；**新版實機未測。**
+    - 使用上的發現：「都不是」和「維持暫停」排在十個號碼之後，使用者一開始在 ChatGPT 裡找不到；`BUSY` 的回覆請使用者到 MacControl 交還控制權，而測試中暫停也有數次在詢問前就先從 MacControl 解除，這句說明可能造成誤導。0.128.40 已把兩個選項移到最前面並改寫說明；新版結果見下一項。
+  - **0.128.40／build 272 在對話裡交還控制權實機紀錄（2026-12-25，同一環境，新的 ChatGPT 對話，從手機回答；結果：下列項目 PASS；上一項其餘的 NOT RUN 仍未測）：**
+    - 安裝新版並重開後，暫停與驗證器設定都保留：**PASS。**
+    - 一分鐘內用過鍵鼠時不詢問，並顯示新的說明，請使用者放開鍵鼠一分鐘，再從手機或其他裝置回答：**PASS。**
+    - 不碰 Mac，從手機選號碼交還控制權，期限 30 分鐘，`input_paused` 為 false：**PASS。**
+    - 「維持暫停」和「都不是」排在最前面：**PASS**（使用者在手機上確認）。
+    - 選「都不是」換一組號碼：**PASS**（使用者在手機上確認；工具紀錄不含選擇過程）。
   - 終端機版 Claude Code 的對話詢問、整個螢幕的詢問、「提供『永遠允許』選項」開關、真人點按：**NOT RUN。**
 
 - **本機 managed `mac_window` action-grant 切片（0.128.0/build 232；PR #311 已合併）：**在 AX window read 前驗證目標 PID、process-start 與 bundle ID；`focus` 要求 `foregroundInput`，`move`／`resize`／`minimize`／`restore` 依操作開始時目標是否為前景程序選擇 foreground／background grant，並在每次 AX mutation／activation 前重讀 grant 與身分。Synthetic route、zero-dispatch 與鎖內撤權測試及完整本機 CI 已通過；本機 CI 預設略過 GUI。此切片的 GUI／實機 acceptance：**NOT RUN**。
