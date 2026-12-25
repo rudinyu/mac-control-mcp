@@ -9,7 +9,7 @@
 - **NOT IMPLEMENTED**：功能或所需驗收介面尚未實作。不得以手動替代操作宣稱通過。
 - **本次結果**：每個案例記錄截至文件更新時最近一次驗收結果；沒有實際執行者標為 `NOT RUN`，每次實際嘗試另記 `PASS`、`FAIL` 或 `SKIP` 和固定原因碼。
 
-## 尚未實機測試的清單（2026-12-25，核對到 0.128.49，同日實測後更新）
+## 尚未實機測試的清單（2026-12-25，核對到 0.128.50，同日實測後更新）
 
 本清單取代各案例裡零散的「NOT RUN」作為總覽；測完一項就從這裡移除，並在案例內寫下結果。離線測試通過不算在內，Safari 不在範圍。同一案例可能列出多項。
 
@@ -70,11 +70,6 @@
 | 36 | AUTH-01 | 選「維持暫停」後，同一次暫停不再詢問 | 使用者決定先不測（2026-12-25）；ChatGPT 自己的審核會先擋下 |
 | 37 | CHAT-VIS-02 | 只靠畫面判斷搜尋欄焦點 | 設計上仍拒絕輸入，沒有可測的功能 |
 | 38 | MENU-02 | 送出展開子選單的動作 | macOS 27.3 的原生選單在讀取時就會填入內容，工具不需要展開 |
-
-### 實測找到、已在 0.128.50 修正但尚未在實機重測的問題
-
-- **浮動視窗上的 `mac_mouse method=sky_click`：**不送出輸入，0.128.49 回 `STALE_SCREENSHOT` 並要求重新截圖，照做也不會成功。0.128.50 改回 `ACTION_UNSUPPORTED`，說明只支援一般視窗，並建議改用 `mac_ax_action` 或 `method=mouse`；`sky_key` 等其他 SkyLight 輸入也一樣。
-- **操作時間軸視窗：**沒有載入內容或開檔失敗時，0.128.49 的標題列與按鈕掉到視窗中間，上方留白。0.128.50 固定在視窗上方。只影響版面。
 
 ### 42 個案例的整體狀態
 
@@ -356,7 +351,7 @@
 - **0.128.49／build 281 其餘項目實機紀錄（2026-12-25，macOS 27.3，合成小程式，每個動作只送一次）：**
   - 結束 MacControl.app 後使用未允許的 App：約 0.1 秒內回 `PERMISSION_DENIED`，並說明 MacControl.app 沒有開啟；先前已允許的 App 仍可使用；重開後控制狀態不變：**PASS。**
   - 指定視窗的 `sky_key`（`key_method=windowed`）：先以 `sky_click` 點選後，一個按鍵與一段含中文的文字各送達一次，前景未變：**PASS。**沒有先點選時，按鍵沒有送達，工具回 `delivered=unknown`。
-  - 浮動視窗上的 `mac_mouse method=sky_click`：沒有送出，但回 `STALE_SCREENSHOT` 並要求重新截圖：**FAIL**（訊息會誤導，沒有誤送輸入）。
+  - 浮動視窗上的 `mac_mouse method=sky_click`：沒有送出，但回 `STALE_SCREENSHOT` 並要求重新截圖：**FAIL**（訊息會誤導，沒有誤送輸入）。0.128.50／build 282（已公證安裝）重測：回 `ACTION_UNSUPPORTED`，說明只支援一般視窗並建議替代做法，按鈕沒有收到事件：**PASS。**照建議改用 `method=mouse`，按鈕恰好收到一次點擊；小程式短暫成為前景，工具如實回報 `foreground_changed=true`。
   - 最前面的程式沒有 bundle ID 時，`sky_key` 與 `mac_paste_file` 都不送出，回 `ACTION_UNSUPPORTED` 並說明原因：**PASS。**
   - 前景 `mac_type_text`：文字正確貼上一次，剪貼簿還原：**PASS**（小程式自行處理 Command-V）。
   - `mac_prepare_web_accessibility`（Chrome 獨立副本）：兩個旗標如實回 `unsupported`，仍讀到網頁按鈕：**PASS。**
@@ -841,7 +836,7 @@
 
 ### TL-02：含遮蔽畫面的完整視覺 timeline UI
 
-- **實機結果（2026-12-25，已公證安裝的 0.128.49／build 281，macOS 27.3，合成匯出檔）：PASS，另有版面問題。**視窗正確顯示事件欄位與已遮蔽的畫面；「清除時間軸」後內容消失；格式錯誤與 7 MB 的檔案都只顯示通用訊息，沒有路徑或解析細節。沒有內容時，標題列會掉到視窗中間。
+- **實機結果（2026-12-25，已公證安裝的 0.128.49／build 281，macOS 27.3，合成匯出檔）：PASS，另有版面問題。**視窗正確顯示事件欄位與已遮蔽的畫面；「清除時間軸」後內容消失；格式錯誤與 7 MB 的檔案都只顯示通用訊息，沒有路徑或解析細節。沒有內容時，標題列會掉到視窗中間。0.128.50／build 282（已公證安裝）重測沒有內容的視窗，標題列固定在上方：**PASS**；開檔失敗的畫面只以離線繪製確認。
 - **狀態：PARTIAL（native 離線匯入檢視 UI 已實作；本機 parser/model 與 bounded file-reader contract tests PASS；GUI acceptance、live screenshot 擷取及真機驗收：NOT RUN）。**`OperationTimeline.to_html()` 仍輸出有界、自包含、無 JavaScript HTML；native MacControl.app 另有選單列入口，可讓使用者明確選取操作時間軸 JSON 匯出檔，在視窗內檢視經驗證的 allowlisted metadata 和 v4 已遮蔽 PNG frame。UI 不顯示來源路徑或解析細節；「清除時間軸」只釋放記憶體中的檢視內容。匯入檢查支援 exporter schema v1–v4，並套用 JSON、event、frame、pixel、mask、PNG 和 aggregate byte limits；檔案讀取僅接受 bounded regular file，使用 `O_NOFOLLOW`／`O_NONBLOCK` 並驗證最大 6 MiB。此切片不新增 live screenshot capture、MCP transport、dispatch/replay、網路或來源檔案寫入／刪除。
 - **環境與前置條件：**本機 model tests 使用合成 v1–v4 JSON、固定已遮蔽 PNG、錯誤／未知 schema、重複 key 和大小上限；不會打開 App 視窗、檔案面板、Accessibility、TCC、第三方 App 或真實對話。本次沒有取得閒置桌面 attestation，因此 native GUI acceptance 維持 NOT RUN。
 - **2026-12-20 UI preflight：**桌面未鎖定、display 可用且 MacControl 回報 Accessibility／Screen Recording 已授權；但當前畫面有 macOS `MenuPathAXIntegration quit unexpectedly` crash alert。未重開、關閉或回報該 alert，也未啟動 TL-02 視窗／檔案選擇器測試；GUI acceptance 安全略過，仍為 **NOT RUN**。
