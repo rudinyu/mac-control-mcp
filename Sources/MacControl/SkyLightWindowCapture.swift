@@ -75,6 +75,14 @@ enum SkyLightWindowCapture {
             isShareable(onLayer: 0)
         }
 
+        /// ScreenCaptureKit cannot capture a window on another Space and reports only a generic failure, which
+        /// must not be blamed on the Screen Recording permission. Nil when that is not the known cause.
+        func otherSpaceCaptureFailure(permissionGranted: Bool, appHidden: Bool?, minimized: Bool?) -> String? {
+            guard permissionGranted, isOnScreen != true, appHidden == false, minimized == false,
+                  isEligibleForPrivateCapture else { return nil }
+            return "This window is not on the desktop Space shown now, and the default capture cannot read it there. Screen Recording permission is granted, so no permission change is needed. No image was returned. Try again with capture_method=skylight."
+        }
+
         /// SkyLight input is limited to layer 0. Another screenshot cannot change a window's layer, so this
         /// refusal must not look like a stale screenshot.
         var skyLightInputLayerRefusal: String? {
