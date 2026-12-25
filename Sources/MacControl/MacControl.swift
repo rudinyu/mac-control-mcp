@@ -2394,11 +2394,18 @@ private final class MacControlServer: MCPServer {
         }
         if requiresMutationLock {
             if let targetRoute, let targetIdentity {
-                guard let lease = try targetProcessScheduler.acquire(
-                    targetIdentity, timeout: inputLockSeconds, cancellation: cancellation,
-                    stopWaiting: userHandoffIsPaused) else {
-                    throw lockTimeoutFailure(
-                        busyMessage: "Another mac-control server is using this app or the shared input channel. Try again.")
+                let lease: TargetProcessLockLease
+                if let regionWaitContext {
+                    lease = try computerUseWaitRegionLease(targetIdentity, arguments: args,
+                                                           deadline: regionWaitContext.deadline)
+                } else {
+                    guard let acquired = try targetProcessScheduler.acquire(
+                        targetIdentity, timeout: inputLockSeconds, cancellation: cancellation,
+                        stopWaiting: userHandoffIsPaused) else {
+                        throw lockTimeoutFailure(
+                            busyMessage: "Another mac-control server is using this app or the shared input channel. Try again.")
+                    }
+                    lease = acquired
                 }
                 targetLease = lease
                 guard scheduledTargetStillMatches(targetRoute, identity: targetIdentity) else {
@@ -5546,6 +5553,30 @@ private final class MacControlServer: MCPServer {
             }
     }
 
+    /// A background region wait holds only its own app, so other agents keep working in other apps. Waiting for the
+    /// lease counts against the wait's deadline, and a wait that never starts still uses up its screenshot token.
+    private func computerUseWaitRegionLease(_ identity: TargetProcessIdentity, arguments: [String: Any],
+                                            deadline: ComputerUseWaitDeadline) throws -> TargetProcessLockLease {
+        do {
+            let remaining = TimeInterval(deadline.remainingNanoseconds() ?? 0) / 1_000_000_000
+            guard let lease = try targetProcessScheduler.acquire(
+                identity, timeout: remaining, cancellation: cancellation, stopWaiting: userHandoffIsPaused) else {
+                if userHandoffIsPaused() {
+                    throw lockTimeoutFailure(
+                        busyMessage: "The user's control handoff changed while this region wait was queued. Try again.")
+                }
+                throw ToolFailure("The region wait expired while another agent was using this app or the shared input channel; no screenshot token was issued.", .timeout)
+            }
+            return lease
+        } catch let cancellationError as CancelledError {
+            computerUseWaitRegionExpireQueuedToken(arguments: arguments)
+            throw cancellationError
+        } catch let failure as ToolFailure where failure.kind == .timeout {
+            computerUseWaitRegionExpireQueuedToken(arguments: arguments)
+            throw failure
+        }
+    }
+
     private func computerUseWaitRegionLock(deadline: ComputerUseWaitDeadline) throws -> Bool {
         try ComputerUseWaitDeadlineLock.acquire(
             deadline: deadline, cancellation: cancellation,
@@ -5939,7 +5970,9 @@ private final class MacControlServer: MCPServer {
                                                     operation: @escaping () throws -> T) throws -> T {
         try cancellation.check()
         try deadline.check(message: "The bounded region wait expired; no screenshot token was issued.")
-        let captureLock = SharedLock("computer-use-region-capture")
+        // One outstanding capture per app, so waits in different apps do not turn each other away.
+        let captureLock = SharedLock(activeTargetProcessIdentity.map { "region-capture-\($0.lockName)" }
+                                     ?? "computer-use-region-capture")
         guard try captureLock.tryLock() else {
             throw ToolFailure("A previous read-only region capture is still completing; this wait did not start another capture.", .busy)
         }

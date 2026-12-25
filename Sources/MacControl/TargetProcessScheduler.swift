@@ -358,7 +358,7 @@ enum TargetProcessRoutePolicy {
             guard isTrueBoolean(arguments["background"]) else { return nil }
             return appCandidate(arguments)
         case "mac_computer_use":
-            guard arguments["action"] as? String == "screenshot",
+            guard ["screenshot", "wait_region"].contains(arguments["action"] as? String ?? ""),
                   backgroundDefaultsToTrue(arguments["background"]) else { return nil }
             return appCandidate(arguments, acceptsPID: true)
         case "mac_ax_action":

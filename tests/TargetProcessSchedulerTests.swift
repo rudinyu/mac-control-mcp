@@ -69,6 +69,7 @@ private enum TargetProcessSchedulerTests {
         testIdentityAndRoutePolicy()
         testUserHandoffLockTimeoutClassification()
         testUserHandoffLockTimeoutWiring()
+        testRegionWaitHoldsOnlyItsApp()
         testMenuBarExtraTargetScheduling()
         testDockApplicationItemTargetScheduling()
         testMenuBarExtraAccessoryIdentityRevalidationWiring()
@@ -269,9 +270,9 @@ private enum TargetProcessSchedulerTests {
         }
         let timeoutPolicyCallCount = source.components(separatedBy: "throw lockTimeoutFailure(").count - 1
         check("every required lock timeout path uses the handoff-aware failure helper",
-              timeoutPolicyCallCount == 6)
+              timeoutPolicyCallCount == 7)
         check("every shared input wait stops as soon as the user has control",
-              source.components(separatedBy: "stopWaiting: userHandoffIsPaused").count - 1 == 3
+              source.components(separatedBy: "stopWaiting: userHandoffIsPaused").count - 1 == 4
                 && source.contains("guard !userHandoffIsPaused() else {"))
         check("a wait that never read the app does not report that nothing matched",
               source.contains("if userHandoffIsPaused(), try inputLockIsTaken() { throw lockTimeoutFailure(busyMessage: busyMessage) }")
@@ -309,6 +310,33 @@ private enum TargetProcessSchedulerTests {
         check("non-background screenshot markup falls back to global exclusive lock",
               foreground == .globalExclusive && foreground.requiresLock
               && foreground.targetRoute == nil)
+    }
+
+    private static func testRegionWaitHoldsOnlyItsApp() {
+        func plan(_ arguments: [String: Any]) -> TargetProcessOperationLockPlan {
+            TargetProcessOperationLockPlan.make(tool: "mac_computer_use", arguments: arguments, isInputTool: true,
+                                                hasObservationScope: true, mutatingMenuOperation: false)
+        }
+        let app = "org.example.reader"
+        check("a background region wait holds only its app",
+              plan(["app": app, "action": "wait_region"]) == .processTarget(.appQuery(app, pid: nil))
+              && plan(["app": app, "action": "wait_region", "background": true, "pid": 42])
+                == .processTarget(.appQuery(app, pid: 42)))
+        check("a foreground region wait and background input stay globally exclusive",
+              plan(["app": app, "action": "wait_region", "background": false]) == .globalExclusive
+              && plan(["app": app, "action": "click"]) == .globalExclusive
+              && plan(["app": app, "action": "type"]) == .globalExclusive)
+        check("a region wait changes no generation",
+              TargetProcessRoutePolicy.mutationScope(tool: "mac_computer_use",
+                                                     arguments: ["app": app, "action": "wait_region"],
+                                                     mutatingMenuOperation: false) == .none)
+        let source = (try? String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Sources/MacControl/MacControl.swift"),
+                                  encoding: .utf8)) ?? ""
+        check("a region wait's lease and capture gate belong to its app and use its deadline",
+              source.contains("lease = try computerUseWaitRegionLease(targetIdentity, arguments: args,")
+              && source.contains("\"region-capture-\\($0.lockName)\"")
+              && source.contains("TimeInterval(deadline.remainingNanoseconds() ?? 0) / 1_000_000_000"))
     }
 
     private static func testMenuBarExtraTargetScheduling() {
