@@ -887,7 +887,8 @@ function createBackgroundFixture({ authorized = true, authorizedOrigins = null, 
   redirectURL = null, failNavigationUpdate = false, browserName = "chrome", downloadsPermission = false,
   downloadsAPI = true, failDownloadStart = false, failDownloadStorageRead = false,
   failDownloadStorageWrite = false, failDownloadSearch = false, pageAction = null, downloadNow = 1_000_000,
-  tabURL = "https://example.test/page", rememberedOrigins = null, nativePermission = true } = {}) {
+  tabURL = "https://example.test/page", rememberedOrigins = null, nativePermission = true, nativeAPI = true } = {}) {
+  let reloads = 0;
   let runtimeListener;
   let nativeMessageListener;
   let scriptRuns = 0;
@@ -962,6 +963,7 @@ function createBackgroundFixture({ authorized = true, authorizedOrigins = null, 
     onMessage: { addListener: listener => { runtimeListener = listener; } },
     onStartup: { addListener() {} }, onInstalled: { addListener() {} },
     getURL: path => `moz-extension://fixture/${path}`,
+    reload() { reloads += 1; },
     connectNative() {
       const onMessageListeners = [];
       port = {
@@ -981,6 +983,7 @@ function createBackgroundFixture({ authorized = true, authorizedOrigins = null, 
       return port;
     }
   };
+  if (!nativeAPI) delete runtime.connectNative;
   const tabs = {
     async query() { tabAPICalls += 1; return [{ ...tab }, { ...otherTab }]; },
     async get(tabID) { tabAPICalls += 1; return tabID === 7 ? { ...tab } : tabID === 8 ? { ...otherTab } : null; },
@@ -1087,6 +1090,7 @@ function createBackgroundFixture({ authorized = true, authorizedOrigins = null, 
       for (let turn = 0; turn < 5; turn += 1) await new Promise(resolve => setImmediate(resolve));
     },
     get connected() { return Boolean(port); },
+    get reloads() { return reloads; },
     get rememberedOrigins() { return [...(storedLocal.maccontrolGrantedOriginsV1 || [])]; },
     showDownloadAPI() { context.browser.downloads = downloads; },
     grantDownloadPermission() { grantedPermissions.add("downloads"); },
@@ -1156,6 +1160,28 @@ async function testFirefoxUsesOnlyTheChosenPort() {
   const chromeClosed = createBackgroundFixture({ nativePermission: false });
   await chromeClosed.browserGrants(["https://example.test/*"]);
   assert.equal(chromeClosed.connected, true, "Chrome's prompt can close the popup too");
+  assert.equal(chromeClosed.reloads, 0);
+}
+
+// Chrome 159 leaves connectNative out of a background script that was already running when it was granted.
+async function testGrantRestartsABackgroundWithoutTheNativeAPI() {
+  const running = createBackgroundFixture({ nativePermission: false, nativeAPI: false });
+  await running.connect();
+  assert.equal(running.reloads, 0, "nothing restarts before the permission is granted");
+  await running.browserGrants(["https://example.test/*"]);
+  assert.equal(running.reloads, 1, "the grant must restart the background script");
+  const popup = createBackgroundFixture({ nativeAPI: false });
+  assert.equal((await popup.send({ kind: "maccontrol-connect" })).state, "connecting");
+  assert.equal(popup.reloads, 1, "opening the popup must repair a missed connection");
+}
+
+async function testOpeningThePopupReconnects() {
+  const granted = loadPopup({ granted: true });
+  await granted.settle();
+  assert.deepEqual(granted.calls, [["send", { kind: "maccontrol-connect" }]]);
+  const notGranted = loadPopup();
+  await notGranted.settle();
+  assert.deepEqual(notGranted.calls, []);
 }
 
 function loadPopup({ firefox = false, url = "https://example.test/page", downloads = undefined, granted = false,
@@ -1683,6 +1709,8 @@ async function testHandshakeTimeoutReconnects() {
   await testActionWithALostReplyHasAnUnknownOutcome();
   await testHandshakeTimeoutReconnects();
   await testFirefoxUsesOnlyTheChosenPort();
+  await testGrantRestartsABackgroundWithoutTheNativeAPI();
+  await testOpeningThePopupReconnects();
   await testPopupOffersDownloadsBeforeTheirAPIExists();
   await testPopupAsksForARuleTheBrowserCanMatch();
   await testFieldsKeepTheirNamesWithTheDefaultClip();

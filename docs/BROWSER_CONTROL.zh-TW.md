@@ -17,7 +17,7 @@ sh scripts/package-browser-extensions.sh /絕對路徑/mac-control-browser-packa
 
 主機 manifest 指向套件資料夾中的執行檔，因此請維持套件路徑不變。如果已建置 `MacControl.app`，manifest 會改指向已封裝的 `MacControlHelper.app` 中、已簽署的 browser-host 執行檔。MacControl 也會把已簽署的 Helper 複製到 `~/Library/Application Support/MacControl/MacControlHelper.app`，讓它取得獨立的 macOS 權限。
 
-開啟一般的 HTTP 或 HTTPS 網頁，點選擴充功能按鈕，授權該網站並連接 MacControl。擴充功能只會要求目前網站的選擇性主機權限。`activeTab` 僅用於工具列點擊後辨識目前頁面，本身不會授予 MCP 背景存取權。每個網站都要分別授權。Firefox 不支援帶連接埠的權限規則，因此它的權限視窗會顯示整個主機；擴充功能另外記住使用者在小視窗選擇的完整位址（含連接埠），只使用這些位址，同一主機的其他連接埠仍會拒絕。從外掛 1.0.0 更新到 1.0.1 後，Firefox 的每個網站都要再按一次授權。瀏覽器設定頁、內部頁面與本機檔案網址不支援控制。
+開啟一般的 HTTP 或 HTTPS 網頁，點選擴充功能按鈕，授權該網站並連接 MacControl。擴充功能只會要求目前網站的選擇性主機權限。`activeTab` 僅用於工具列點擊後辨識目前頁面，本身不會授予 MCP 背景存取權。每個網站都要分別授權。第一次授權後，擴充功能可能會自動重新載入一次並關閉小視窗，這是正常的；若沒有連上，再打開小視窗就會重試。Firefox 不支援帶連接埠的權限規則，因此它的權限視窗會顯示整個主機；擴充功能另外記住使用者在小視窗選擇的完整位址（含連接埠），只使用這些位址，同一主機的其他連接埠仍會拒絕。從外掛 1.0.0 更新到 1.0.1 或更新版本後，Firefox 的每個網站都要再按一次授權。瀏覽器設定頁、內部頁面與本機檔案網址不支援控制。
 
 ## 設定 Safari
 

@@ -59,6 +59,13 @@ function tellBackground(message) {
   }
 })();
 
+// Opening the popup is how a person retries a connection that did not start.
+(async () => {
+  if (!await call(api.permissions, "contains", { permissions: ["nativeMessaging"] })) return;
+  const connection = await call(api.runtime, "sendMessage", { kind: "maccontrol-connect" });
+  if (!status.textContent && connection?.message) status.textContent = connection.message;
+})().catch(() => {});
+
 button.addEventListener("click", async () => {
   button.disabled = true;
   status.textContent = "Waiting for browser permission…";
