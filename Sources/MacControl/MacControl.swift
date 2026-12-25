@@ -1914,7 +1914,7 @@ private final class MacControlServer: MCPServer {
             ],
             [
                 "name": "mac_computer_use",
-                "description": "Capture a window. Up to 6 background one-use screenshot_id tokens last 60 seconds (384 MiB estimated image memory). Another window's screenshot leaves them valid; a new capture replaces the same window's token. Any mac_computer_use input ends every token, including other apps'; only the fresh one it returns can be used. Foreground input and global safety invalidations also clear all. Actions return a fresh token; posting is unverified, so inspect before retry. wait_region uses local Vision and pixel checks; it returns no OCR text or pixel data. background:true preserves foreground/cursor; background:false clears sessions. full_resolution uses native pixels. sky_click targets the captured window without AX hit-testing or moving the cursor; its IDs are separate from mac_mouse.",
+                "description": "Capture a window. Up to 6 background one-use screenshot_id tokens last 60 seconds (384 MiB estimated image memory). Another window's screenshot leaves them valid; a new capture replaces the same window's token. Background input ends that app's tokens; other apps' stay valid unless the front app changes. Use the fresh one it returns. Foreground input and global safety invalidations also clear all. Actions return a fresh token; posting is unverified, so inspect before retry. wait_region uses local Vision and pixel checks; it returns no OCR text or pixel data. background:true preserves foreground/cursor; background:false clears sessions. full_resolution uses native pixels. sky_click targets the captured window without AX hit-testing or moving the cursor; its IDs are separate from mac_mouse.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
@@ -2379,8 +2379,6 @@ private final class MacControlServer: MCPServer {
         let targetIdentity = targetRoute.flatMap(resolveScheduledTargetIdentity)
         let plannedMutationScope = TargetProcessRoutePolicy.mutationScope(
             tool: name, arguments: args, mutatingMenuOperation: mutatingMenuOperation)
-        let mutationScope: TargetProcessGenerationMutationScope =
-            plannedMutationScope == .target && targetIdentity == nil ? .global : plannedMutationScope
         let previousTargetIdentity = activeTargetProcessIdentity
         let previousObservationStamp = activeObservationStamp
         var targetLease: TargetProcessLockLease?
@@ -2493,15 +2491,32 @@ private final class MacControlServer: MCPServer {
         if requiresMutationLock || name == "mac_curtain_enable" {
             try giveWayToUser(args: args, route: activityRoute, scope: activityScope, activity: activity)
         }
+        var backgroundInputFrontmost: (pid: pid_t?, isWatched: Bool) = (nil, false)
+        // Runs before the lock is released. An app that came to the front may have changed what any app shows.
+        defer {
+            if backgroundInputFrontmost.isWatched,
+               frontmostFromWorkspace()?.processIdentifier != backgroundInputFrontmost.pid {
+                _ = try? targetProcessScheduler.generations.advanceGlobalEpoch()
+            }
+        }
         if requiresMutationLock {
-            switch mutationScope {
+            switch plannedMutationScope {
             case .none:
                 break
             case .target:
-                guard let targetIdentity else {
-                    throw ToolFailure("The target process identity was not stable; no action was dispatched.", .staleRef)
+                // Background input holds the global lock, so its app is identified here. Without one exact app,
+                // everything seen before ends.
+                let inputIdentity = targetIdentity == nil
+                    ? TargetProcessRoutePolicy.backgroundInputCandidate(tool: name, arguments: args)
+                        .flatMap(resolveScheduledTargetIdentity) : nil
+                if let identity = targetIdentity ?? inputIdentity {
+                    try targetProcessScheduler.generations.advanceTargetGeneration(for: identity)
+                    if inputIdentity != nil {
+                        backgroundInputFrontmost = (frontmostFromWorkspace()?.processIdentifier, true)
+                    }
+                } else {
+                    try targetProcessScheduler.generations.advanceGlobalEpoch()
                 }
-                try targetProcessScheduler.generations.advanceTargetGeneration(for: targetIdentity)
             case .global:
                 try targetProcessScheduler.generations.advanceGlobalEpoch()
             }
