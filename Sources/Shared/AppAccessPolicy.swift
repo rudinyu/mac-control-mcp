@@ -670,6 +670,27 @@ enum AppAccessPolicyEnforcement {
         }
     }
 
+    /// What the caller can do about a refused browser request, or nil if the access policy itself refused it.
+    static func browserProcessRefusal(state: AppAccessPolicyStoreState,
+                                      browserKind: String,
+                                      tool: String,
+                                      processIdentity: BrowserProcessIdentityResolution) -> String? {
+        guard let bundleIdentifier = browserBundleIdentifier(for: browserKind),
+              let operations = requiredBrowserOperations(tool: tool),
+              allows(state, bundleIdentifier: bundleIdentifier, operations: operations) else { return nil }
+        let name = browserKind.prefix(1).uppercased() + browserKind.dropFirst()
+        switch processIdentity {
+        case .ambiguous:
+            return "More than one copy of \(name) is running, so MacControl cannot tell which one to use. Quit the other copies and retry. Nothing was sent."
+        case .missing:
+            return "\(name) is not running. Open it and retry. Nothing was sent."
+        case .unavailable:
+            return "\(name) is running but could not be identified. Wait until it has finished opening and retry. Nothing was sent."
+        case .identified, .identifiedProcess:
+            return nil
+        }
+    }
+
     static func requiredBrowserOperations(tool: String) -> [AppAccessPolicyOperation]? {
         switch tool {
         case "mac_browser_tabs", "mac_browser_snapshot", "mac_browser_download_status":

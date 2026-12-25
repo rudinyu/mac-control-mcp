@@ -507,10 +507,11 @@ private struct BackgroundWindowCapture {
     let image: CGImage
     let method: BackgroundWindowCaptureMethod
     let quartzWindow: SkyLightWindowCapture.QuartzWindow?
+    var attachedLeftOut = false
 }
 
 private enum ScreenCaptureKitWindowAttempt {
-    case image(CGImage)
+    case image(CGImage, attachedLeftOut: Bool)
     case geometryMismatch(String)
 }
 
@@ -4817,6 +4818,7 @@ private final class MacControlServer: MCPServer {
         } else if !canRetainSession {
             responseMessage += " No screenshot_id was issued because the captured image exceeds the bounded session memory budget."
         }
+        if surface.attachedLeftOut { responseMessage += " " + SkyLightWindowCapture.attachedWindowsLeftOutMessage }
         var info: [String: Any] = [
             "action": action,
             "app": name,
@@ -7219,6 +7221,7 @@ private final class MacControlServer: MCPServer {
             let changed = !frontSteady
             let units = fullResolution ? "pixels" : "screen points"
             var description = "Captured \(selected.appName)'s window without bringing it to the front using \(capturedWindow.method.rawValue): \(image.pixelsWide) x \(image.pixelsHigh) \(units). Coordinates are relative to this window image. Use this screenshot_id for explicit window-targeted mouse or visual keyboard input; capture and inspect a fresh screenshot after clicking and before typing."
+            if capturedWindow.attachedLeftOut { description += " " + SkyLightWindowCapture.attachedWindowsLeftOutMessage }
             if changed { description += " The foreground app or its window changed during capture; verify the current app before acting." }
             let info: [String: Any] = [
                 "width": image.pixelsWide, "height": image.pixelsHigh, "full_resolution": fullResolution,
@@ -7600,9 +7603,9 @@ private final class MacControlServer: MCPServer {
         }
 
         switch try captureScreenCaptureKitWindow(target, topology: topology, fullResolution: fullResolution) {
-        case .image(let image):
+        case .image(let image, let attachedLeftOut):
             return BackgroundWindowCapture(image: image, method: .screenCaptureKit,
-                                           quartzWindow: target.quartzWindow)
+                                           quartzWindow: target.quartzWindow, attachedLeftOut: attachedLeftOut)
         case .geometryMismatch(let reason):
             guard preference == .auto else {
                 throw ToolFailure("\(reason) No screenshot or coordinate baseline was kept.", .unsupported)
@@ -7703,13 +7706,16 @@ private final class MacControlServer: MCPServer {
               processStart.tv_usec == target.processStart.tv_usec else {
             throw ToolFailure("The target app quit or relaunched before ScreenCaptureKit could capture its selected window; no image was returned.", .staleScreenshot)
         }
-        let capture = { @Sendable () async throws -> CGImage in
+        let windowID = target.windowID
+        let ownerPID = target.pid
+        let captureOnce = { @Sendable (includeAttached: Bool) async throws -> CGImage in
             if #available(macOS 26.0, *), fullResolution {
                 let configuration = SCScreenshotConfiguration()
                 configuration.showsCursor = false
                 configuration.ignoreClipping = true
                 configuration.ignoreShadows = true
                 configuration.dynamicRange = .sdr
+                configuration.includeChildWindows = includeAttached
                 let output: SCScreenshotOutput = try await withCheckedThrowingContinuation {
                     (continuation: CheckedContinuation<SCScreenshotOutput, Error>) in
                     SCScreenshotManager.captureScreenshot(contentFilter: filter, configuration: configuration) { output, error in
@@ -7734,12 +7740,22 @@ private final class MacControlServer: MCPServer {
             configuration.captureResolution = .best
             configuration.ignoreShadowsSingleWindow = true
             configuration.ignoreGlobalClipSingleWindow = true
+            if #available(macOS 14.2, *) {
+                configuration.includeChildWindows = includeAttached
+            } else if !includeAttached {
+                throw ToolFailure("Another window of the app reaches outside this window, and this macOS version cannot capture the window alone. Update to macOS 14.2 or later, or use a visible desktop screenshot.", .unsupported)
+            }
             return try await SCScreenshotManager.captureImage(
                 contentFilter: filter, configuration: configuration)
         }
+        let capture = { @Sendable () async throws -> (image: CGImage, attachedLeftOut: Bool) in
+            try await SkyLightWindowCapture.captureKeepingCoordinates(
+                windowID: windowID, ownerPID: ownerPID, filter: filter, capture: captureOnce)
+        }
         let image: CGImage
+        let attachedLeftOut: Bool
         do {
-            image = try awaitCapture(capture)
+            (image, attachedLeftOut) = try awaitCapture(capture)
         } catch let failure as ToolFailure where failure.kind == .setup {
             if let reason = SkyLightWindowCapture.publicQuartzWindow(windowID: target.windowID, ownerPID: target.pid)?
                 .otherSpaceCaptureFailure(permissionGranted: CGPreflightScreenCaptureAccess(),
@@ -7761,9 +7777,9 @@ private final class MacControlServer: MCPServer {
             guard let resized = resizeWindowImage(image, width: outputWidth, height: outputHeight) else {
                 throw ToolFailure("The verified ScreenCaptureKit window image could not be resized safely.", .internalError)
             }
-            return .image(resized)
+            return .image(resized, attachedLeftOut: attachedLeftOut)
         }
-        return .image(image)
+        return .image(image, attachedLeftOut: attachedLeftOut)
     }
 
     private func captureSkyLightWindow(_ target: ScreenshotWindowTarget, topology: [DisplayGeometry],

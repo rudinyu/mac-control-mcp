@@ -4,7 +4,10 @@ const status = document.getElementById("status");
 const button = document.getElementById("grant");
 const downloadPermissionButton = document.getElementById("download-permission");
 const downloadStatus = document.getElementById("download-status");
+const manifest = api.runtime.getManifest();
+const isFirefox = Boolean(manifest.browser_specific_settings?.gecko);
 let pattern = null;
+let origin = null;
 
 function call(owner, method, ...args) {
   if (globalThis.browser) return owner[method](...args);
@@ -14,14 +17,23 @@ function call(owner, method, ...args) {
   }));
 }
 
+function tellBackground(message) {
+  call(api.runtime, "sendMessage", message).catch(() => {});
+}
+
 (async () => {
   const tabs = await call(api.tabs, "query", { active: true, currentWindow: true });
   const tab = tabs[0];
   try {
     const url = new URL(tab?.url || "");
     if (!["http:", "https:"].includes(url.protocol)) throw new Error("This browser page cannot be authorized.");
-    pattern = `${url.origin}/*`;
+    origin = url.origin;
+    // A Firefox rule with a port never matches a page. The background page keeps the exact origin.
+    pattern = isFirefox ? `${url.protocol}//${url.hostname}/*` : `${url.origin}/*`;
     site.textContent = `Current site: ${url.origin}`;
+    if (isFirefox && url.port) {
+      site.textContent += `. Firefox asks for all of ${url.hostname}; MacControl uses only port ${url.port}.`;
+    }
     button.disabled = false;
   } catch {
     site.textContent = "Open an ordinary HTTP or HTTPS page to grant access.";
@@ -29,7 +41,8 @@ function call(owner, method, ...args) {
 })().catch(error => { site.textContent = `Could not read the current tab: ${error.message}`; });
 
 (async () => {
-  if (!api.downloads?.download || !api.downloads?.search) {
+  // The downloads API stays hidden until its permission is granted, so its absence says nothing about support.
+  if (!manifest.optional_permissions?.includes("downloads")) {
     downloadPermissionButton.textContent = "Download tracking unavailable";
     downloadStatus.textContent = "This browser does not expose download tracking.";
     return;
@@ -50,9 +63,14 @@ button.addEventListener("click", async () => {
   button.disabled = true;
   status.textContent = "Waiting for browser permission…";
   try {
+    // Do not wait for this: the browser accepts the request below only directly after the click.
+    if (isFirefox) tellBackground({ kind: "maccontrol-grant-pending", origin });
     const granted = await call(api.permissions, "request", { permissions: ["nativeMessaging"], origins: [pattern] });
-    if (!granted) throw new Error("Permission was not granted.");
-    const connection = await call(api.runtime, "sendMessage", { kind: "maccontrol-connect" });
+    if (!granted) {
+      if (isFirefox) tellBackground({ kind: "maccontrol-grant-pending", origin: null });
+      throw new Error("Permission was not granted.");
+    }
+    const connection = await call(api.runtime, "sendMessage", { kind: "maccontrol-connect", origin });
     if (connection?.connected) status.textContent = "Site permission granted; MacControl connected.";
     else if (connection?.state === "connecting") status.textContent = `Site permission granted. ${connection.message}`;
     else status.textContent = `Site permission granted. ${connection?.message || "MacControl is not connected yet."}`;

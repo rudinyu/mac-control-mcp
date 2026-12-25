@@ -5,6 +5,7 @@ const vm = require("node:vm");
 
 const root = path.resolve(__dirname, "..");
 const domAgentSource = fs.readFileSync(path.join(root, "BrowserExtension/shared/dom-agent.js"), "utf8");
+const popupSource = fs.readFileSync(path.join(root, "BrowserExtension/popup.js"), "utf8");
 const backgroundSource = fs.readFileSync(path.join(root, "BrowserExtension/shared/background-core.js"), "utf8");
 
 class FakeText {
@@ -885,7 +886,8 @@ async function testSnapshotStopsBeforeUnrefableControl() {
 function createBackgroundFixture({ authorized = true, authorizedOrigins = null, navigateAt = null,
   redirectURL = null, failNavigationUpdate = false, browserName = "chrome", downloadsPermission = false,
   downloadsAPI = true, failDownloadStart = false, failDownloadStorageRead = false,
-  failDownloadStorageWrite = false, failDownloadSearch = false, pageAction = null, downloadNow = 1_000_000 } = {}) {
+  failDownloadStorageWrite = false, failDownloadSearch = false, pageAction = null, downloadNow = 1_000_000,
+  tabURL = "https://example.test/page", rememberedOrigins = null, nativePermission = true } = {}) {
   let runtimeListener;
   let nativeMessageListener;
   let scriptRuns = 0;
@@ -902,14 +904,18 @@ function createBackgroundFixture({ authorized = true, authorizedOrigins = null, 
   const permissionChecks = new Map();
   const sitePattern = "https://example.test/*";
   const grantedOrigins = new Set(authorizedOrigins || (authorized ? [sitePattern] : []));
-  const tab = { id: 7, url: "https://example.test/page", title: "Example" };
+  const storedLocal = rememberedOrigins ? { maccontrolGrantedOriginsV1: rememberedOrigins }
+    : { maccontrolGrantedOriginsV1: [...grantedOrigins].map(pattern => pattern.slice(0, -2)) };
+  const permissionListeners = [];
+  const tab = { id: 7, url: tabURL, title: "Example" };
   const otherTab = { id: 8, url: "https://example.test/other", title: "Other" };
   let pageIdentity = { token: "document-a-fixture-token", origin: "https://example.test",
     href: tab.url, mutation_epoch: 0, mutation_tracking: true };
   let port;
-  const grantedPermissions = new Set(["nativeMessaging", ...(downloadsPermission ? ["downloads"] : [])]);
+  const grantedPermissions = new Set([...(nativePermission ? ["nativeMessaging"] : []), ...(downloadsPermission ? ["downloads"] : [])]);
   let randomCounter = 0;
   const permissions = {
+    onAdded: { addListener: listener => { permissionListeners.push(listener); } },
     contains: async query => {
       permissionAPICalls += 1;
       if (query.permissions) return query.permissions.every(permission => grantedPermissions.has(permission));
@@ -923,7 +929,7 @@ function createBackgroundFixture({ authorized = true, authorizedOrigins = null, 
       return false;
     }
   };
-  const downloads = downloadsAPI ? {
+  const downloads = {
     async download(options) {
       downloadCalls.push({ ...options });
       assert.deepEqual(Object.keys(options), ["url"], "download must not override browser defaults or provide local paths");
@@ -938,8 +944,11 @@ function createBackgroundFixture({ authorized = true, authorizedOrigins = null, 
       if (failDownloadSearch) throw new Error("fixture status lookup failed");
       return downloadItems.has(query.id) ? [{ ...downloadItems.get(query.id) }] : [];
     }
-  } : undefined;
-  const storage = browserName === "chrome" ? { session: {
+  };
+  const storage = browserName === "firefox" ? { local: {
+    async get(key) { return key in storedLocal ? { [key]: [...storedLocal[key]] } : {}; },
+    async set(values) { for (const [key, value] of Object.entries(values)) storedLocal[key] = [...value]; }
+  } } : { session: {
     async get(key) {
       if (failDownloadStorageRead) throw new Error("fixture session read failed");
       return { [key]: storedDownloadEntries.map(entry => ({ ...entry })) };
@@ -948,10 +957,11 @@ function createBackgroundFixture({ authorized = true, authorizedOrigins = null, 
       if (failDownloadStorageWrite) throw new Error("fixture session write failed");
       storedDownloadEntries = values.maccontrolDownloadRefsV1.map(entry => ({ ...entry }));
     }
-  } } : undefined;
+  } };
   const runtime = {
     onMessage: { addListener: listener => { runtimeListener = listener; } },
     onStartup: { addListener() {} }, onInstalled: { addListener() {} },
+    getURL: path => `moz-extension://fixture/${path}`,
     connectNative() {
       const onMessageListeners = [];
       port = {
@@ -1039,7 +1049,7 @@ function createBackgroundFixture({ authorized = true, authorizedOrigins = null, 
     }
   };
   class FakeDate extends Date { static now() { return downloadNowValue; } }
-  const context = { browser: { runtime, permissions, tabs, scripting, ...(downloads ? { downloads } : {}), ...(storage ? { storage } : {}) },
+  const context = { browser: { runtime, permissions, tabs, scripting, storage, ...(downloadsAPI ? { downloads } : {}) },
     MACCONTROL_BROWSER: browserName, URL, Promise, Map, Set, String, Number, Uint8Array,
     Boolean, Object, Array, Math, RegExp, Date: FakeDate, crypto: { getRandomValues(bytes) {
       randomCounter += 1;
@@ -1069,11 +1079,181 @@ function createBackgroundFixture({ authorized = true, authorizedOrigins = null, 
       assert.ok(item, "a download must have started before setting its state");
       Object.assign(item, properties, { state });
     },
+    async send(message, url = "moz-extension://fixture/popup/popup.html") { return await runtimeListener(message, { url }); },
+    async browserGrants(origins) {
+      grantedPermissions.add("nativeMessaging");
+      origins.forEach(origin => grantedOrigins.add(origin));
+      await Promise.all(permissionListeners.map(listener => listener({ permissions: ["nativeMessaging"], origins })));
+      for (let turn = 0; turn < 5; turn += 1) await new Promise(resolve => setImmediate(resolve));
+    },
+    get connected() { return Boolean(port); },
+    get rememberedOrigins() { return [...(storedLocal.maccontrolGrantedOriginsV1 || [])]; },
+    showDownloadAPI() { context.browser.downloads = downloads; },
     grantDownloadPermission() { grantedPermissions.add("downloads"); },
     revokeDownloadPermission() { grantedPermissions.delete("downloads"); },
     revokeOrigin(pattern) { grantedOrigins.delete(pattern); },
     advanceTime(milliseconds) { downloadNowValue += milliseconds; }
   };
+}
+
+// Firefox ignores a rule that contains a port, so the browser grants the host and the extension keeps the exact origin.
+async function testFirefoxUsesOnlyTheChosenPort() {
+  const host = "http://127.0.0.1/*";
+  const site = "http://127.0.0.1:18431";
+  const start = () => createBackgroundFixture({ browserName: "firefox", authorizedOrigins: [], rememberedOrigins: [],
+    nativePermission: false, tabURL: `${site}/form` });
+  const works = async (fixture, name) => {
+    const tabs = await fixture.request({ command: "tabs" });
+    assert.equal(tabs.tabs[0].authorized, true, name);
+    const next = await fixture.request({ command: "navigate", tab_id: 7, url: `${site}/second` });
+    assert.equal(next.delivered, true, name);
+    assert.equal((await fixture.request({ command: "snapshot", tab_id: 7 })).ok, true, `${name}: after navigation`);
+    for (const other of ["http://127.0.0.1:18432/", "http://127.0.0.1/", "https://127.0.0.1:18431/"]) {
+      const refused = await fixture.request({ command: "navigate", tab_id: 7, url: other });
+      assert.equal(refused.delivered, false, `${name}: ${other} was not chosen`);
+    }
+  };
+
+  const open = start();
+  await open.send({ kind: "maccontrol-grant-pending", origin: site });
+  await open.browserGrants([host]);
+  await open.send({ kind: "maccontrol-connect", origin: site });
+  assert.deepEqual(open.rememberedOrigins, [site]);
+  await works(open, "the popup stayed open");
+
+  const closed = start();
+  await closed.send({ kind: "maccontrol-grant-pending", origin: site });
+  await closed.browserGrants([host]);
+  assert.equal(closed.connected, true, "a grant must connect even if the prompt closed the popup");
+  await works(closed, "the prompt closed the popup");
+
+  const denied = start();
+  await denied.send({ kind: "maccontrol-grant-pending", origin: site });
+  await denied.send({ kind: "maccontrol-connect", origin: site });
+  assert.deepEqual(denied.rememberedOrigins, [], "an origin is kept only once the browser granted its host");
+  await denied.send({ kind: "maccontrol-grant-pending", origin: null });
+  await denied.browserGrants([host]);
+  assert.deepEqual(denied.rememberedOrigins, [], "a refused site must not be added by a later grant");
+
+  const late = start();
+  await late.send({ kind: "maccontrol-grant-pending", origin: site });
+  late.advanceTime(5 * 60 * 1000);
+  await late.browserGrants([host]);
+  assert.deepEqual(late.rememberedOrigins, [], "a grant long after the click is not for that site");
+
+  const page = start();
+  await page.browserGrants([host]);
+  await page.send({ kind: "maccontrol-grant-pending", origin: site }, `${site}/form`);
+  await page.send({ kind: "maccontrol-connect", origin: site }, `${site}/form`);
+  assert.deepEqual(page.rememberedOrigins, [], "only the popup may choose a site");
+  assert.equal((await page.request({ command: "tabs" })).tabs[0].authorized, false);
+
+  const chrome = createBackgroundFixture({ authorizedOrigins: [`${site}/*`], tabURL: `${site}/form` });
+  await chrome.connect();
+  assert.equal((await chrome.request({ command: "navigate", tab_id: 7, url: `${site}/second` })).delivered, true);
+  assert.equal((await chrome.request({ command: "navigate", tab_id: 7, url: "http://127.0.0.1:18432/" })).delivered, false);
+
+  const chromeClosed = createBackgroundFixture({ nativePermission: false });
+  await chromeClosed.browserGrants(["https://example.test/*"]);
+  assert.equal(chromeClosed.connected, true, "Chrome's prompt can close the popup too");
+}
+
+function loadPopup({ firefox = false, url = "https://example.test/page", downloads = undefined, granted = false,
+  optional = ["nativeMessaging", "downloads"], answer = true } = {}) {
+  const elements = {};
+  for (const id of ["site", "status", "grant", "download-permission", "download-status"]) {
+    elements[id] = { textContent: "", disabled: id === "grant" || id === "download-permission",
+      addEventListener(_name, listener) { this.click = listener; } };
+  }
+  const calls = [];
+  const browser = {
+    runtime: {
+      getManifest: () => ({ optional_permissions: optional, ...(firefox ? { browser_specific_settings: { gecko: {} } } : {}) }),
+      sendMessage: async message => { calls.push(["send", { ...message }]); return { connected: true }; }
+    },
+    tabs: { query: async () => [{ url }] },
+    permissions: {
+      contains: async () => granted,
+      request: async query => { calls.push(["request", JSON.parse(JSON.stringify(query))]); return answer; }
+    },
+    ...(downloads ? { downloads } : {})
+  };
+  vm.runInNewContext(popupSource, { browser, document: { getElementById: id => elements[id] }, URL, Error },
+    { filename: "popup.js" });
+  return { elements, calls, settle: () => new Promise(resolve => setImmediate(resolve)) };
+}
+
+async function testPopupOffersDownloadsBeforeTheirAPIExists() {
+  for (const firefox of [false, true]) {
+    const popup = loadPopup({ firefox });
+    await popup.settle();
+    const button = popup.elements["download-permission"];
+    assert.equal(button.disabled, false, "the API is hidden until the permission is granted, so its absence must not block the button");
+    assert.equal(button.textContent, "Enable browser download tracking");
+    await button.click();
+    assert.deepEqual(popup.calls, [["request", { permissions: ["downloads"] }]]);
+    assert.equal(button.textContent, "Download tracking enabled");
+  }
+  const enabled = loadPopup({ granted: true });
+  await enabled.settle();
+  assert.equal(enabled.elements["download-permission"].disabled, true);
+  const none = loadPopup({ optional: ["nativeMessaging"] });
+  await none.settle();
+  assert.equal(none.elements["download-permission"].disabled, true);
+}
+
+async function testPopupAsksForARuleTheBrowserCanMatch() {
+  const url = "http://127.0.0.1:18431/form?q=1";
+  const origin = "http://127.0.0.1:18431";
+  const chrome = loadPopup({ url });
+  await chrome.settle();
+  await chrome.elements.grant.click();
+  assert.deepEqual(chrome.calls, [
+    ["request", { permissions: ["nativeMessaging"], origins: ["http://127.0.0.1:18431/*"] }],
+    ["send", { kind: "maccontrol-connect", origin }]]);
+
+  const firefox = loadPopup({ firefox: true, url });
+  await firefox.settle();
+  assert.match(firefox.elements.site.textContent, /asks for all of 127\.0\.0\.1; MacControl uses only port 18431/);
+  const clicked = firefox.elements.grant.click();
+  assert.equal(firefox.calls.at(-1)[0], "request", "Firefox accepts the request only directly after the click");
+  await clicked;
+  assert.deepEqual(firefox.calls, [
+    ["send", { kind: "maccontrol-grant-pending", origin }],
+    ["request", { permissions: ["nativeMessaging"], origins: ["http://127.0.0.1/*"] }],
+    ["send", { kind: "maccontrol-connect", origin }]]);
+
+  const refused = loadPopup({ firefox: true, url, answer: false });
+  await refused.settle();
+  await refused.elements.grant.click();
+  assert.deepEqual(refused.calls.at(-1), ["send", { kind: "maccontrol-grant-pending", origin: null }]);
+  assert.match(refused.elements.status.textContent, /was not granted/);
+}
+
+// Browsers give text fields, menus and file fields overflow: clip by default.
+async function testFieldsKeepTheirNamesWithTheDefaultClip() {
+  const clip = { overflow: "clip", overflowX: "clip", overflowY: "clip" };
+  const input = new HTMLInputElement({ type: "text", value: "typed secret", style: clip, attributes: { "aria-label": "Note" } });
+  const file = new HTMLInputElement({ type: "file", style: clip, attributes: { "aria-label": "Test file" } });
+  const area = new HTMLTextAreaElement({ value: "area secret", style: { overflow: "auto" }, attributes: { placeholder: "Details" } });
+  const menu = new HTMLSelectElement({ style: clip, attributes: { title: "Color" } });
+  const cutOff = new HTMLInputElement({ type: "text", style: { ...clip, clipPath: "inset(50%)" }, attributes: { "aria-label": "cut off secret" } });
+  const box = new Element("div", { style: { overflow: "hidden" }, rect: { left: 0, top: 0, width: 100, height: 40 } });
+  const outside = new HTMLInputElement({ type: "text", style: clip, attributes: { "aria-label": "outside secret" },
+    rect: { left: 90, top: 10, width: 60, height: 20 } });
+  box.append(outside);
+  file.files = [];
+  const result = await makeDOMAgent([input, file, area, menu, cutOff, box]).getListener()({ command: "snapshot", max_items: 100 });
+  const names = result.items.map(item => item.text);
+  for (const name of ["Note", "Test file", "Details", "Color"]) assert.ok(names.includes(name), `${name} in ${JSON.stringify(names)}`);
+  assert.doesNotMatch(JSON.stringify(result), /secret/);
+}
+
+async function testSnapshotsSayTheyWereRead() {
+  const fixture = createBackgroundFixture();
+  await fixture.connect();
+  assert.equal((await fixture.request({ command: "snapshot", tab_id: 7 })).message, "Page snapshot read.");
+  assert.equal((await fixture.request({ command: "snapshot", tab_id: 7, include_content: true })).message, "Page snapshot read.");
 }
 
 async function testDiagnosticsPingDoesNotReadTabsOrSiteData() {
@@ -1344,12 +1524,23 @@ async function testAuthorizedDownloadTracking() {
     assert.equal(invalid.downloadCalls.length, 0, url);
   }
 
-  const noAPI = createBackgroundFixture({ browserName: "chrome", authorizedOrigins: grants, downloadsPermission: true,
-    downloadsAPI: false });
-  await noAPI.connect();
-  const unsupported = await noAPI.request({ command: "download", tab_id: 7, url: "https://download.test/a" });
-  assert.equal(unsupported.status, "unsupported");
-  assert.equal(noAPI.downloadCalls.length, 0);
+  for (const browserName of ["chrome", "firefox"]) {
+    // Browsers hide the downloads API until its permission is granted.
+    const notYet = createBackgroundFixture({ browserName, authorizedOrigins: grants, downloadsAPI: false });
+    await notYet.connect();
+    const permissionFirst = await notYet.request({ command: "download", tab_id: 7, url: "https://download.test/a" });
+    assert.equal(permissionFirst.status, "permission_required", `${browserName} must ask for the permission, not report no support`);
+    assert.equal(permissionFirst.user_action_required, true);
+    notYet.grantDownloadPermission();
+    const missing = await notYet.request({ command: "download", tab_id: 7, url: "https://download.test/a" });
+    assert.equal(missing.status, "unavailable");
+    assert.equal(missing.delivered, false);
+    assert.match(missing.message, /off and on/);
+    assert.equal(notYet.downloadCalls.length, 0);
+    notYet.showDownloadAPI();
+    const started = await notYet.request({ command: "download", tab_id: 7, url: "https://download.test/a" });
+    assert.equal(started.status, "started", `${browserName} must notice an API that appears after the grant`);
+  }
 
   const permissionRace = createBackgroundFixture({ authorizedOrigins: grants, downloadsPermission: true,
     navigateAt: "permission-revoked-before-dispatch" });
@@ -1491,6 +1682,11 @@ async function testHandshakeTimeoutReconnects() {
   await testAuthorizedDownloadTracking();
   await testActionWithALostReplyHasAnUnknownOutcome();
   await testHandshakeTimeoutReconnects();
+  await testFirefoxUsesOnlyTheChosenPort();
+  await testPopupOffersDownloadsBeforeTheirAPIExists();
+  await testPopupAsksForARuleTheBrowserCanMatch();
+  await testFieldsKeepTheirNamesWithTheDefaultClip();
+  await testSnapshotsSayTheyWereRead();
   process.stdout.write(process.argv.includes("--emit-json") ? `${unicodeJSON}\n` : "browser content fixture passed\n");
 })().catch(error => {
   process.stderr.write(`${error.stack || error}\n`);

@@ -900,6 +900,19 @@ private enum AppAccessPolicyEnforcementTests {
         check("managed policy dispatches every allowed browser route after its pre-bridge gate",
               allBrowserRoutesDispatched && browserDispatches == browserRoutes.count)
 
+        func refusal(_ state: AppAccessPolicyStoreState, _ browser: String,
+                     _ identity: BrowserProcessIdentityResolution) -> String? {
+            AppAccessPolicyEnforcement.browserProcessRefusal(state: state, browserKind: browser,
+                                                             tool: "mac_browser_tabs", processIdentity: identity)
+        }
+        check("two copies of an allowed browser are named as the reason",
+              refusal(browserManaged, "chrome", .ambiguous)?.hasPrefix("More than one copy of Chrome is running") == true)
+        check("an allowed browser that is not running is named as the reason",
+              refusal(browserManaged, "chrome", .missing)?.hasPrefix("Chrome is not running") == true)
+        check("a refusal by the access policy says nothing about the browser's processes",
+              refusal(.unavailable, "chrome", .ambiguous) == nil && refusal(browserManaged, "other", .ambiguous) == nil
+                && refusal(browserManaged, "chrome", liveChromeProcess) == nil)
+
         let observationBrowserRoutes = ["mac_browser_tabs", "mac_browser_snapshot", "mac_browser_download_status"]
         func dispatchFreshObservation(browserKind: String,
                                       tool: String,
