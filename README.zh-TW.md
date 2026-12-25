@@ -20,7 +20,7 @@
 | `mac_list_apps` | 列出執行中的 App，包含目前沒有視窗的 App |
 | `mac_launch_app` | 依 bundle ID 開啟已安裝的 App |
 | `mac_curtain_status` | 回報 MacControl.app 蓋在所有顯示器上的本機螢幕簾幕狀態（見 [docs/USAGE.zh-TW.md](docs/USAGE.zh-TW.md#mac_curtain_status)） |
-| `mac_curtain_enable` | 請 MacControl.app 遮住所有顯示器，不會鎖定 macOS；仍可使用支援的 App 輔助使用操作，只能在本機按住 Esc 兩秒，或按 Control-Option-Command-F12 恢復畫面 |
+| `mac_curtain_enable` | 請 MacControl.app 遮住所有顯示器，不會鎖定 macOS；仍可使用支援的 App 輔助使用操作，只能在本機按住 Esc 兩秒，或按 Control-Command-B 恢復畫面 |
 | `mac_request_control_return` | 在對話裡問你是否結束暫停，要先由你開啟（見 [docs/USAGE.zh-TW.md](docs/USAGE.zh-TW.md#在對話裡交還控制權)） |
 | `mac_request_screen_recording` | 觸發 macOS 螢幕錄製權限提示 |
 | `mac_screenshot` | 擷取顯示器或單一背景視窗，回傳 JPEG |

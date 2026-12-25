@@ -306,7 +306,7 @@ private struct MenuContent: View {
 
     private var curtainNotes: [String] {
         var notes = [curtain.isActive ? "Active" : "Off",
-                     String(localized: "Turn on or off: Control-Option-Command-F12")]
+                     String(localized: "Turn on or off: Control-Command-B")]
         if !curtain.lockOnLocalUse { notes.append(String(localized: "Turn off: hold Esc for 2 seconds")) }
         return notes
     }

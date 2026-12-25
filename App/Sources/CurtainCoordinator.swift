@@ -119,7 +119,7 @@ final class CurtainCoordinator: ObservableObject {
         }
     }
 
-    // Control-Option-Command-F12 is reserved for local recovery. It is handled by the app,
+    // Control-Command-B is reserved for local recovery. It is handled by the app,
     // while the MCP helper blocks synthetic keyboard input whenever the curtain is active.
     private func installRecoveryHotKey() {
         var eventTypes = [kEventHotKeyPressed, kEventHotKeyReleased].map {
@@ -130,13 +130,13 @@ final class CurtainCoordinator: ObservableObject {
         SetupModel.shared.note("Screen Curtain: hotkey event handler install returned \(installed).", show: false)
         guard installed == noErr else { return }
         let identifier = EventHotKeyID(signature: curtainHotKeySignature, id: toggleKeyID)
-        let registered = RegisterEventHotKey(UInt32(kVK_F12), UInt32(controlKey | optionKey | cmdKey), identifier,
+        let registered = RegisterEventHotKey(UInt32(kVK_ANSI_B), UInt32(controlKey | cmdKey), identifier,
                                              GetApplicationEventTarget(), 0, &hotKey)
         SetupModel.shared.note("Screen Curtain: hotkey registration returned \(registered).", show: false)
         if registered != noErr { hotKey = nil }
     }
 
-    // Four keys at once are hard to press in the dark, so holding Escape restores the displays too. Not while the Mac
+    // Several keys at once are hard to press in the dark, so holding Escape restores the displays too. Not while the Mac
     // locks on local use: there the hint would tell anyone nearby how to get past that lock.
     private func watchEscape() {
         let now = ProcessInfo.processInfo.systemUptime

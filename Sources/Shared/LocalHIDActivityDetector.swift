@@ -131,11 +131,11 @@ struct CurtainShortcutModifiers: Equatable {
     var command = false
     var shift = false
 
-    var isShortcut: Bool { control && option && command && !shift }
+    var isShortcut: Bool { control && command && !option && !shift }
     var isEmpty: Bool { !control && !option && !command && !shift }
 }
 
-/// Lets a person cover the displays with Control-Option-Command-F12 without that key press pausing the agents
+/// Lets a person cover the displays with Control-Command-B without that key press pausing the agents
 /// the curtain is meant to hide. Only that shortcut while the curtain is off is let through: the mouse, any other
 /// key, modifiers that do not become the shortcut in time, and the shortcut that uncovers the displays all pause.
 struct CurtainShortcutActivityPolicy {

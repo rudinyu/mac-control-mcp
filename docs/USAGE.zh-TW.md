@@ -691,7 +691,7 @@ Accessibility 沒有能同時比對 `AXValue` 並設定 `AXSelectedTextRange` �
 
 升級後，請重新開啟新版 MacControl.app，讓它恢復先前的簾幕狀態並通知 Helper。如果選單列仍在執行舊版主程式，新版 Helper 可能會回報 `fault` 並暫停輸入，直到新版主程式接手。
 
-螢幕簾幕是 MacControl.app 蓋在每部顯示器上的黑色遮罩，讓 Mac 旁邊的人看不到代理在做什麼。`mac_curtain_enable` 可以請已在執行的 MacControl.app 蓋住所有顯示器；不會啟動 App，只有在 macOS 未鎖定且已確認每部顯示器都被遮住時才回報成功。任何工具都不能移除簾幕；只能由 Mac 前的人恢復畫面：照黑幕上的提示按住 Esc 兩秒，或按 Control-Option-Command-F12。簾幕只遮住畫面，不是 macOS 鎖定畫面，也不能阻止在 Mac 前的人使用電腦。macOS 自己的部分視窗，例如權限詢問，會顯示在簾幕上面。
+螢幕簾幕是 MacControl.app 蓋在每部顯示器上的黑色遮罩，讓 Mac 旁邊的人看不到代理在做什麼。`mac_curtain_enable` 可以請已在執行的 MacControl.app 蓋住所有顯示器；不會啟動 App，只有在 macOS 未鎖定且已確認每部顯示器都被遮住時才回報成功。任何工具都不能移除簾幕；只能由 Mac 前的人恢復畫面：照黑幕上的提示按住 Esc 兩秒，或按 Control-Command-B。簾幕只遮住畫面，不是 macOS 鎖定畫面，也不能阻止在 Mac 前的人使用電腦。macOS 自己的部分視窗，例如權限詢問，會顯示在簾幕上面。
 
 | `state` | 代理能做什麼 |
 | --- | --- |
@@ -708,7 +708,7 @@ Accessibility 沒有能同時比對 `AXValue` 並設定 `AXSelectedTextRange` �
 
 ### `mac_curtain_enable`
 
-請已在執行的 MacControl.app 開啟螢幕簾幕。沒有參數；只有在 App 確認簾幕蓋住每部顯示器後才會回報成功。若 MacControl.app 未執行、使用者已接手控制、原生工作階段已鎖定，或無法確認完整覆蓋，要求會失敗。這是單向操作；只能在 Mac 前按住 Esc 兩秒，或按 Control-Option-Command-F12 移除簾幕。
+請已在執行的 MacControl.app 開啟螢幕簾幕。沒有參數；只有在 App 確認簾幕蓋住每部顯示器後才會回報成功。若 MacControl.app 未執行、使用者已接手控制、原生工作階段已鎖定，或無法確認完整覆蓋，要求會失敗。這是單向操作；只能在 Mac 前按住 Esc 兩秒，或按 Control-Command-B 移除簾幕。
 
 ### `mac_record_start`、`mac_record_status`、`mac_record_stop`
 

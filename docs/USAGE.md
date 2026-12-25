@@ -668,7 +668,7 @@ Reports the local Screen Curtain: `state`, `native_screen_locked`, `display_coun
 
 After an upgrade, reopen the updated MacControl.app so it can restore the previous curtain state and publish it to the Helper. While an older copy of the menu bar app is still running, a new Helper can report `fault` and pause input until the updated app takes over.
 
-The Screen Curtain is a black cover that MacControl.app puts over every display, so people near the Mac do not see what the agent is doing. `mac_curtain_enable` can ask the already-running app to cover the displays; it does not launch the app and returns success only after full coverage is verified while macOS is unlocked. No tool can uncover the displays. The person at the Mac restores them by holding Esc for 2 seconds, as the black screen says, or with Control-Option-Command-F12. The curtain is a visual cover, not the macOS lock screen, and does not stop someone at the Mac from using it. macOS shows some of its own prompts, such as permission requests, above the curtain.
+The Screen Curtain is a black cover that MacControl.app puts over every display, so people near the Mac do not see what the agent is doing. `mac_curtain_enable` can ask the already-running app to cover the displays; it does not launch the app and returns success only after full coverage is verified while macOS is unlocked. No tool can uncover the displays. The person at the Mac restores them by holding Esc for 2 seconds, as the black screen says, or with Control-Command-B. The curtain is a visual cover, not the macOS lock screen, and does not stop someone at the Mac from using it. macOS shows some of its own prompts, such as permission requests, above the curtain.
 
 | `state` | What agents can do |
 | --- | --- |
@@ -685,7 +685,7 @@ A recording that is running when the curtain goes up can still be stopped, but i
 
 ### `mac_curtain_enable`
 
-Asks the already-running MacControl.app to activate the Screen Curtain. It takes no parameters and returns only after the app's panels are verified to cover every display. The request fails if MacControl.app is not running, the user has taken control, the native session is locked, or full coverage cannot be confirmed. It is one-way: hold Esc for 2 seconds or press Control-Option-Command-F12 at the Mac to uncover the displays.
+Asks the already-running MacControl.app to activate the Screen Curtain. It takes no parameters and returns only after the app's panels are verified to cover every display. The request fails if MacControl.app is not running, the user has taken control, the native session is locked, or full coverage cannot be confirmed. It is one-way: hold Esc for 2 seconds or press Control-Command-B at the Mac to uncover the displays.
 
 ### `mac_record_start`, `mac_record_status`, `mac_record_stop`
 
