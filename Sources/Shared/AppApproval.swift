@@ -160,6 +160,12 @@ struct ClientForm<Answer: Equatable> {
         return elicitation.isEmpty || elicitation["form"] != nil
     }
 
+    /// Claude Code declares forms, but Claude Desktop keeps its question without showing it, so nobody could answer
+    /// before the call gives up. Another program that runs there can show questions itself.
+    static func isHidden(clientName: String, hostBundleID: String?) -> Bool {
+        hostBundleID?.lowercased() == "com.anthropic.claudefordesktop" && clientName.lowercased().hasPrefix("claude")
+    }
+
     var parameters: [String: Any] {
         ["message": message,
          "requestedSchema": ["type": "object", "required": ["decision"],
