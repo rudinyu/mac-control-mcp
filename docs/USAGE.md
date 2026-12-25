@@ -360,7 +360,8 @@ In the conversation, the call waits up to 5 minutes. If you close the question, 
 
 While the question is open, no agent can use the app that shows it, so another agent cannot answer for you. MacControl.app opens its own window instead when:
 
-- the client does not support questions. Claude Desktop, including its Code tab, shows them only when Anthropic has turned that feature on. On 2026-12-22 the Code tab did not show them, whether or not `mac-control` was also in the desktop configuration, so removing that entry does not help;
+- the client does not support questions;
+- Claude Desktop runs the agent, including in its Code tab. On 2026-12-25 it accepted a question from Claude Code without showing it, so MacControl does not ask there. Claude Code in a terminal is still asked in the conversation;
 - the client turns the question down by itself, within 0.7 seconds;
 - MacControl cannot tell which app the client runs in, for example under tmux.
 

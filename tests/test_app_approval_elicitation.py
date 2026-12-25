@@ -31,7 +31,7 @@ def host_apps():
 
 
 class Client:
-    def __init__(self, capabilities, delay=0.8):
+    def __init__(self, capabilities, delay=0.8, name="approval-test"):
         # Quicker refusals count as the client's own, not a person's.
         self.delay = delay
         self.process = subprocess.Popen(
@@ -42,7 +42,7 @@ class Client:
         self.questions = []
         self.while_open = None
         self.call("initialize", {"protocolVersion": "2025-11-25", "capabilities": capabilities,
-                                 "clientInfo": {"name": "approval-test", "version": "1"}})
+                                 "clientInfo": {"name": name, "version": "1"}})
 
     def send(self, message):
         self.process.stdin.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n")
@@ -121,6 +121,16 @@ class ApprovalElicitationTests(unittest.TestCase):
             self.assertNotIn("did not allow", message)
         # It is not asked again on this connection.
         self.assertEqual(len(self.client.questions), 1)
+
+    def test_claude_desktop_is_not_asked_because_it_hides_the_question(self):
+        if "com.anthropic.claudefordesktop" not in host_apps()[:1]:
+            self.skipTest("this test does not run under Claude Desktop")
+        self.refuse({"action": "cancel"})
+        code = Client({"elicitation": {"form": {}}}, name="claude-code")
+        self.addCleanup(code.close)
+        error = code.read({"action": "cancel"})
+        self.assertEqual((error["code"], error["delivered"]), ("PERMISSION_DENIED", False))
+        self.assertEqual(code.questions, [])
 
     def test_other_agents_cannot_use_the_app_that_shows_the_question(self):
         other = Client({})

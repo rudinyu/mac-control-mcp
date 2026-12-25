@@ -2126,10 +2126,11 @@ private final class MacControlServer: MCPServer {
     func connected(to client: MCPClient) { mcpClient = client }
 
     func initialized(_ params: [String: Any]) {
-        clientShowsForms = AppApprovalForm.isSupported(initializeParams: params)
         operationPromptClientName = OperationPromptPresentationPolicy.clientName(
             initializeParams: params,
             fallback: OperationPromptPresenter.localizedUnknownClientName)
+        clientShowsForms = AppApprovalForm.isSupported(initializeParams: params)
+            && !AppApprovalForm.isHidden(clientName: operationPromptClientName, hostBundleID: hostApp?.bundleIdentifier)
     }
 
     func retireOperationPromptForExit() {

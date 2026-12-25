@@ -279,6 +279,10 @@ struct AppApprovalTests {
         func supports(_ capabilities: [String: Any]) -> Bool { AppApprovalForm.isSupported(initializeParams: ["capabilities": capabilities]) }
         check("a client that declares forms is asked", supports(["elicitation": ["form": [:] as [String: Any], "url": [:] as [String: Any]]]) && supports(["elicitation": [:] as [String: Any]]))
         check("others are not", !supports([:]) && !supports(["elicitation": ["url": [:] as [String: Any]]]) && !AppApprovalForm.isSupported(initializeParams: [:]))
+        let desktop = "com.anthropic.claudefordesktop"
+        check("Claude Code in Claude Desktop hides its questions", AppApprovalForm.isHidden(clientName: "claude-code", hostBundleID: desktop))
+        check("Claude Code in a terminal shows them", !AppApprovalForm.isHidden(clientName: "claude-code", hostBundleID: "com.apple.Terminal") && !AppApprovalForm.isHidden(clientName: "claude-code", hostBundleID: nil))
+        check("other clients in Claude Desktop show them", !AppApprovalForm.isHidden(clientName: "approval-test", hostBundleID: desktop))
         let form = AppApprovalForm(target: notes, appName: "Notes", offersAlways: true)
         check("the question is valid JSON", JSONSerialization.isValidJSONObject(form.parameters))
         check("it names the app and its bundle ID", form.message.contains("Notes") && form.message.contains("com.apple.notes"))
