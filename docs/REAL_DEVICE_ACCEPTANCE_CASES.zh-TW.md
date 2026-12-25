@@ -9,80 +9,78 @@
 - **NOT IMPLEMENTED**：功能或所需驗收介面尚未實作。不得以手動替代操作宣稱通過。
 - **本次結果**：每個案例記錄截至文件更新時最近一次驗收結果；沒有實際執行者標為 `NOT RUN`，每次實際嘗試另記 `PASS`、`FAIL` 或 `SKIP` 和固定原因碼。
 
-## 尚未實機測試的清單（2026-12-25，核對到 0.128.49）
+## 尚未實機測試的清單（2026-12-25，核對到 0.128.49，同日實測後更新）
 
 本清單取代各案例裡零散的「NOT RUN」作為總覽；測完一項就從這裡移除，並在案例內寫下結果。離線測試通過不算在內，Safari 不在範圍。同一案例可能列出多項。
 
-### 優先：控制權與授權（13 項）
+### 優先：控制權與授權（12 項）
 
 | 編號 | 案例 | 還沒測的部分 | 需要使用者在 Mac 前 |
 |---|---|---|---|
 | 1 | HANDOFF-01 | 只避開使用者正在用的 App：在 B 打字、點按時，代理在 A 的背景操作繼續；使用者碰 A 時代理讓開；只移動指標時，背景操作繼續、前景操作拒絕 | 要 |
 | 2 | HANDOFF-01 | 停用 A 一段時間後，舊截圖與舊參照必須回報過期 | 要 |
 | 3 | HANDOFF-01 | 操作進行中按下停止，以及排隊中的操作不會送出 | 要 |
-| 4 | HANDOFF-01 | 活動紀錄檔無法寫入時，任何操作都拒絕 | 否 |
+| 4 | HANDOFF-01 | 活動紀錄檔無法寫入時，任何操作都拒絕 | 要（由使用者讓紀錄檔暫時無法寫入） |
 | 5 | CURTAIN-01 | 步驟 1：代理開啟簾幕後，以快捷鍵恢復（0.128.43 只測過以 Esc 恢復） | 要 |
 | 6 | CURTAIN-01 | 步驟 2：簾幕期間移動滑鼠使代理暫停，再以快捷鍵恢復 | 要 |
 | 7 | AUTH-01 | 詢問視窗由真人點按、視窗出現後一秒內不能按，以及第 1、5 步其餘部分 | 要 |
 | 8 | AUTH-01 | 整個螢幕的詢問，以及允許後仍不能操作已拒絕的 App | 要 |
 | 9 | AUTH-01 | 「提供『永遠允許』」選項與「永遠允許」 | 要 |
-| 10 | AUTH-01 | 結束 MacControl.app 後，未允許的 App 立即拒絕 | 否 |
-| 11 | AUTH-01 | 操作途中撤銷授權（受管理模式，各輸入與瀏覽器路徑） | 否 |
-| 12 | SESSION-01 | 兩個代理同時操作，以及同一 App 的排程 | 否 |
-| 13 | PROMPT-01 | 選單列橘點的亮起與熄滅 | 要 |
+| 10 | AUTH-01 | 操作途中撤銷授權（受管理模式，各輸入與瀏覽器路徑） | 要（切換到受管理模式；視窗沒有切回的開關） |
+| 11 | SESSION-01 | 兩個代理同時操作，以及同一 App 的排程 | 要（允許第二個代理） |
+| 12 | PROMPT-01 | 選單列橘點的亮起與熄滅 | 要 |
 
 ### 其次：瀏覽器、聊天與其他功能（13 項）
 
 | 編號 | 案例 | 還沒測的部分 | 需要使用者在 Mac 前 |
 |---|---|---|---|
-| 14 | AUTH-01 | 終端機版 Claude Code 在對話裡的詢問 | 要 |
-| 15 | AUTH-01 | 在 ChatGPT 對話裡回答「不允許」後，同一連線不再詢問 | 要 |
-| 16 | BROWSER-01 | 網站控制項快照與單次操作（Chrome、Firefox） | 先授權外掛 |
-| 17 | BROWSER-02 | 網頁正文、同網站導覽與未授權轉址 | 先授權外掛 |
-| 18 | BROWSER-03 | 網頁下載 | 先授權外掛 |
-| 19 | BROWSER-04 | 網頁檔案上傳 | 先授權外掛 |
-| 20 | WORKFLOW-01 | 真實瀏覽器上的表單流程 | 先授權外掛 |
-| 21 | WORKFLOW-02 | 等待網頁穩定與快照差異 | 先授權外掛 |
-| 22 | DIAG-01 | 瀏覽器外掛的診斷回應 | 先授權外掛 |
-| 23 | CHAT-WECHAT-01 | 中文等其他介面語言（需要更改 WeChat 的語言） | 要 |
-| 24 | CHAT-VIS-01 | WeChat 畫面 OCR 診斷 | 否 |
-| 25 | CHAT-OPEN-01、DIALOG-01 | 由 Python 程式直接連線 | 先授權測試程式 |
-| 26 | VDISP-01 | 代理顯示器搬移、復原與取消 | 要 |
+| 13 | AUTH-01 | 終端機版 Claude Code 在對話裡的詢問 | 要 |
+| 14 | AUTH-01 | 在 ChatGPT 對話裡回答「不允許」後，同一連線不再詢問 | 要 |
+| 15 | BROWSER-01 | 網站控制項快照與單次操作（Chrome、Firefox） | 先授權外掛 |
+| 16 | BROWSER-02 | 網頁正文、同網站導覽與未授權轉址 | 先授權外掛 |
+| 17 | BROWSER-03 | 網頁下載 | 先授權外掛 |
+| 18 | BROWSER-04 | 網頁檔案上傳 | 先授權外掛 |
+| 19 | WORKFLOW-01 | 真實瀏覽器上的表單流程 | 先授權外掛 |
+| 20 | WORKFLOW-02 | 等待網頁穩定與快照差異 | 先授權外掛 |
+| 21 | DIAG-01 | 瀏覽器外掛的診斷回應 | 先授權外掛 |
+| 22 | CHAT-WECHAT-01 | 中文等其他介面語言（需要更改 WeChat 的語言） | 要 |
+| 23 | CHAT-VIS-01 | WeChat 畫面 OCR 診斷（會擷取真實聊天畫面） | 先取得同意 |
+| 24 | CHAT-OPEN-01、DIALOG-01 | 由 Python 程式直接連線 | 先授權測試程式 |
+| 25 | VDISP-01 | 代理顯示器搬移、復原與取消 | 要 |
 
-### 最後：邊界情況與開發工具（16 項）
+### 最後：邊界情況與開發工具（9 項）
 
 | 編號 | 案例 | 還沒測的部分 | 需要使用者在 Mac 前 |
 |---|---|---|---|
-| 27 | INPUT-BG-01 | 視窗仍可見、只有 AX 參照過期時的截圖備援 | 否 |
-| 28 | OBS-01 | 擷取途中的程序替換與位置變動 | 否 |
-| 29 | WIN-01 | Chromium、其他 Space，以及結束後的還原 | 否 |
-| 30 | VIS-02 | 其餘無效參數（索引 0、101、與 x／y 並用） | 否 |
-| 31 | MENU-02 | 送出展開子選單的動作（目前測過的選單都不需要） | 否 |
-| 32 | GESTURE-01 | 取消時的放開時機；點在真正的通知橫幅上 | 否 |
-| 33 | AUTH-01 | 指定視窗的 `sky_key`、浮動視窗上的 `sky_click`，以及 `sky_key` 與背景貼上在前景程式沒有 bundle ID 時的訊息 | 否 |
-| 34 | AUTH-01 | 前景截圖點擊、前景打字，以及 `mac_prepare_web_accessibility` | 否 |
-| 35 | CLIP-01 | 原生文字欄的 PNG、樣式核對，以及貼上途中的剪貼簿變更 | 否 |
-| 36 | CLIP-02 | GUI runner，以及剪貼簿來源的 PNG | 否 |
-| 37 | TL-01 | 以正式伺服器與實際截圖產生時間軸 | 否 |
-| 38 | TL-02 | 時間軸檢視視窗 | 否 |
-| 39 | TIMELINE-01 | 來源畫面的遮罩位置 | 否 |
-| 40 | ADAPTER-01 | Python adapter 操作合成 App | 先授權測試程式 |
-| 41 | ADAPTER-02 | 真實 OpenAI／Claude API（會產生費用，並把測試資料送到外部） | 先取得同意 |
-| 42 | 0.128.28 與 0.128.29 | 審查修正中未在實機確認的項目，例如關閉 mac-exec、非 QWERTY 打字、錄影中要求簾幕 | 否 |
+| 26 | INPUT-BG-01 | 視窗仍可見、只有 AX 參照過期時的截圖備援（2026-12-25 找不到能重現的做法） | 否 |
+| 27 | OBS-01 | 擷取途中的程序替換 | 否 |
+| 28 | WIN-01 | 其他 Space，以及結束後的還原 | 否 |
+| 29 | GESTURE-01 | 取消時的放開時機（需要能中途取消呼叫的客戶端） | 否 |
+| 30 | AUTH-01 | 以 `mac_mouse` 做前景截圖點擊 | 要（允許整個螢幕） |
+| 31 | CLIP-02 | GUI runner（需要專用測試帳戶） | 要 |
+| 32 | ADAPTER-01 | Python adapter 操作合成 App | 先授權測試程式 |
+| 33 | ADAPTER-02 | 真實 OpenAI／Claude API（會產生費用，並把測試資料送到外部） | 先取得同意 |
+| 34 | 0.128.28 與 0.128.29 | 審查修正中未在實機確認的項目，例如關閉 mac-exec、非 QWERTY 打字、錄影中要求簾幕 | 部分要（會改設定或輸入法） |
 
-### 暫不測（3 項）
+### 暫不測（4 項）
 
 | 編號 | 案例 | 還沒測的部分 | 原因 |
 |---|---|---|---|
-| 43 | AUTH-01 | 螢幕分享與第三方擷取程式看不到 QR code | 使用者決定先不測（2026-12-25） |
-| 44 | AUTH-01 | 選「維持暫停」後，同一次暫停不再詢問 | 使用者決定先不測（2026-12-25）；ChatGPT 自己的審核會先擋下 |
-| 45 | CHAT-VIS-02 | 只靠畫面判斷搜尋欄焦點 | 設計上仍拒絕輸入，沒有可測的功能 |
+| 35 | AUTH-01 | 螢幕分享與第三方擷取程式看不到 QR code | 使用者決定先不測（2026-12-25） |
+| 36 | AUTH-01 | 選「維持暫停」後，同一次暫停不再詢問 | 使用者決定先不測（2026-12-25）；ChatGPT 自己的審核會先擋下 |
+| 37 | CHAT-VIS-02 | 只靠畫面判斷搜尋欄焦點 | 設計上仍拒絕輸入，沒有可測的功能 |
+| 38 | MENU-02 | 送出展開子選單的動作 | macOS 27.3 的原生選單在讀取時就會填入內容，工具不需要展開 |
+
+### 實測找到、尚未修正的問題
+
+- **浮動視窗上的 `mac_mouse method=sky_click`：**不送出輸入，但回 `STALE_SCREENSHOT` 並要求重新截圖；照做也不會成功。應改為說明不支援浮動視窗。
+- **操作時間軸視窗：**沒有載入內容或開檔失敗時，標題列與按鈕掉到視窗中間，上方留白。只影響版面。
 
 ### 42 個案例的整體狀態
 
-- **主要步驟已在實機通過（11 個）：**ACC-PRE-01、CHAT-LINE-01、OBS-02、VIS-01、REGION-01、REGION-02、AX-TEXT-01、MENU-01、DOCK-01、DIALOG-02、DIALOG-03。ACC-PRE-01 是每次測試前的檢查；CHAT-LINE-01 的搜尋欄輸入與讀回，另由 CHAT-OPEN-01 在 LINE 26.7.0 通過。
-- **部分通過（15 個）：**CHAT-WECHAT-01、CHAT-OPEN-01、INPUT-BG-01、OBS-01、WIN-01、HANDOFF-01、AUTH-01、CURTAIN-01、VIS-02、DIAG-01、MENU-02、DIALOG-01、GESTURE-01、CLIP-01、CLIP-02。
-- **還沒有實機結果（16 個）：**CHAT-VIS-01、CHAT-VIS-02、VDISP-01、SESSION-01、PROMPT-01、BROWSER-01、BROWSER-02、BROWSER-03、BROWSER-04、WORKFLOW-01、WORKFLOW-02、TL-01、TL-02、TIMELINE-01、ADAPTER-01、ADAPTER-02。
+- **主要步驟已實機測完（16 個）：**ACC-PRE-01、CHAT-LINE-01、OBS-02、VIS-01、VIS-02、REGION-01、REGION-02、AX-TEXT-01、MENU-01、DOCK-01、DIALOG-02、DIALOG-03、CLIP-01、TL-01、TL-02、TIMELINE-01。ACC-PRE-01 是每次測試前的檢查；CHAT-LINE-01 的搜尋欄輸入與讀回，另由 CHAT-OPEN-01 在 LINE 26.7.0 通過；CLIP-01 測完的結論是，原生 App 在背景通常不處理 Command-V，工具會如實回報。
+- **部分通過（13 個）：**CHAT-WECHAT-01、CHAT-OPEN-01、INPUT-BG-01、OBS-01、WIN-01、HANDOFF-01、AUTH-01、CURTAIN-01、DIAG-01、MENU-02、DIALOG-01、GESTURE-01、CLIP-02。
+- **還沒有實機結果（13 個）：**CHAT-VIS-01、CHAT-VIS-02、VDISP-01、SESSION-01、PROMPT-01、BROWSER-01、BROWSER-02、BROWSER-03、BROWSER-04、WORKFLOW-01、WORKFLOW-02、ADAPTER-01、ADAPTER-02。
 
 ## 全案例安全條件
 
@@ -270,6 +268,7 @@
 
 ### OBS-01：AX tree 與視窗像素配對／解配
 
+- **擷取途中視窗移動（2026-12-25，已公證安裝的 0.128.49／build 281，macOS 27.3，合成小程式）：PASS。**視窗每 20 毫秒來回移動 60 點時，`include_accessibility=true` 的擷取三次都只回 AX 資料，`paired=false`，沒有發出截圖編號。擷取途中的程序替換未測。
 - **部分實機結果（2026-12-23，已安裝的 0.128.34／build 266，macOS 27.3，合成小程式）：影像與 AX 配對 PASS。**兩個視窗各自回報 `paired`，視窗 ID 相符；移動視窗後以新位置重新配對；小程式重啟後，舊程序的 AX ref 沒有送出動作，但 0.128.34 誤把它變成「整個螢幕」的詢問，0.128.35 已改為回報參照過期，同日實機重測回 `STALE_REF`，沒有再詢問；前景未變。擷取途中的程序替換與位置競態沒有在實機測試。由對話直接呼叫工具，未使用案例的 runner。
 - **較早的狀態（目前結果以本案例的實機紀錄與文件開頭的清單為準）：PARTIAL LOCALLY；完整 live pairing/unpairing acceptance 仍 BLOCKED。本次 live GUI 結果：SAFE SKIP（2026-12-18）。**純 Swift `ComputerUseObservationTests.swift` 與 `ComputerUseObservationAcceptanceTests.swift` 驗證合成 process-start/window/frame mismatch、AX timeout 與 thumbnail-only fallback；新增的 production read-and-compare seam 測試會在 AX read callback 內注入身分變動，涵蓋穩定配對、初始 mismatch 仍執行 read 且優先，以及讀取後 process-start/window/frame mismatch 時 fail closed。這只驗證合成 callback 競態合約，不代表真實 macOS AX read 或 OS 時序已驗證。一般 `.regular` AppKit fixture 的 live runner 為 [`tests/test_computer_use_observation_integration.py`](../tests/test_computer_use_observation_integration.py)，fixture 為 [`tests/ComputerUseObservationFixture.swift`](../tests/ComputerUseObservationFixture.swift)。
 - **環境與前置條件：**ACC-PRE-01 通過；專用 MCP server 已在 `$PWD/.build/mac-control-mcp`；使用者確認桌面閒置。Runner 要求 `MACCONTROL_RUN_OBSERVATION_GUI=1` 和 `MACCONTROL_OBSERVATION_USER_IDLE=1`，並先透過同一 server 只讀檢查解鎖、Screen Curtain、Screen Recording、Accessibility、display 與前景身分；preflight 不通過時不建置或啟動 fixture。每次建立唯一 bundle ID 與 `.build` 下的私有暫存目錄；fixture child 會再次驗證 opt-in 環境變數和 root sentinel，並依目前螢幕可見範圍排放兩個視窗，空間不足時安全 skip。預設 CI 只執行 gate self-test 與 default-skip 檢查，不建置或啟動 GUI。
@@ -313,6 +312,7 @@
 
 ### WIN-01：已顯示視窗被遮住後仍持續更新
 
+- **Chrome 159.0.8154.113 獨立副本（2026-12-25，已公證安裝的 0.128.49／build 281，macOS 27.3）：PASS。**副本改了 bundle ID、使用空白設定檔，只開本機合成網頁。未被遮住時 `keep_alive_when_occluded` 回 `enabled`；被小程式完全蓋住後，每 0.5 秒加一的計數由 100 走到 121（間隔約 10 秒），前景未變。其他 Space 與結束後的還原未測。
 - **部分實機結果（2026-12-23，已安裝的 0.128.35／build 267，macOS 27.3，合成小程式）：keep-alive 未啟用，KNOWN ISSUE；遮住後讀取 PASS。**合成視窗沒有被任何 App 遮住時，`keep_alive_when_occluded` 三次都回 `not_armed`（一次在前景、兩次在背景；其中一次背景呼叫時的視窗順序沒有記錄）。原因是「通知中心」有一個蓋滿螢幕的透明視窗（layer 23、alpha 1），被算成遮擋物。沒有 keep-alive 時，視窗被另一個合成 App 完全蓋住，新內容 `READY TEXT` 仍能從背景截圖讀回，背景點擊也恰好送達一次，前景未變；這是一般 AppKit 視窗，不代表 Chromium 或其他 Space。由對話直接呼叫工具，未使用案例的 runner。 0.128.36 已修正：只對系統通知中心、且蓋滿整個螢幕的視窗，改問 window server 該點的點擊會落在哪個視窗，必須正好是目標；其他遮擋與查不到時照舊拒絕。2026-12-24 以已安裝的 0.128.36／build 268 重測 PASS：未被遮住時 `enabled`，再次呼叫為 `already_enabled`；已被另一個 App 完全蓋住時仍為 `not_armed`；啟用後蓋住視窗，新內容 `READY TEXT` 可讀回。Chromium、其他 Space 與結束後的還原未測。
 - **較早的狀態（目前結果以本案例的實機紀錄與文件開頭的清單為準）：runner contract 已完成；live acceptance 因 operation-prompt／sandbox 環境限制 BLOCKED。**入口：[`tests/test_chromium_window_occlusion_keep_alive.py`](../tests/test_chromium_window_occlusion_keep_alive.py)。Crash/restart cleanup 另由 [`tests/test_occlusion_crash_recovery.py`](../tests/test_occlusion_crash_recovery.py) 覆蓋。Electron、其他 Space、LINE 與 WeChat 尚未納入此 runner。
 - **環境與前置條件：**登入中的同一使用者 session；具備 Screen Recording 和 Accessibility；本地無其他 keep-alive journal；可用支援該 macOS 的 SkyLight 路徑；只用合成 Chromium/Electron/AppKit 窗口。
@@ -353,6 +353,14 @@
 
 ### AUTH-01：逐 App 觀察／輸入授權撤銷與本機停止
 
+- **0.128.49／build 281 其餘項目實機紀錄（2026-12-25，macOS 27.3，合成小程式，每個動作只送一次）：**
+  - 結束 MacControl.app 後使用未允許的 App：約 0.1 秒內回 `PERMISSION_DENIED`，並說明 MacControl.app 沒有開啟；先前已允許的 App 仍可使用；重開後控制狀態不變：**PASS。**
+  - 指定視窗的 `sky_key`（`key_method=windowed`）：先以 `sky_click` 點選後，一個按鍵與一段含中文的文字各送達一次，前景未變：**PASS。**沒有先點選時，按鍵沒有送達，工具回 `delivered=unknown`。
+  - 浮動視窗上的 `mac_mouse method=sky_click`：沒有送出，但回 `STALE_SCREENSHOT` 並要求重新截圖：**FAIL**（訊息會誤導，沒有誤送輸入）。
+  - 最前面的程式沒有 bundle ID 時，`sky_key` 與 `mac_paste_file` 都不送出，回 `ACTION_UNSUPPORTED` 並說明原因：**PASS。**
+  - 前景 `mac_type_text`：文字正確貼上一次，剪貼簿還原：**PASS**（小程式自行處理 Command-V）。
+  - `mac_prepare_web_accessibility`（Chrome 獨立副本）：兩個旗標如實回 `unsupported`，仍讀到網頁按鈕：**PASS。**
+  - 前景截圖點擊：`mac_screenshot` 需要允許整個螢幕，未代使用者回答：**NOT RUN。**
 - **0.128.22／build 254 改變預設行為，以下步驟先於本案例其餘步驟執行（實機：PARTIAL，2026-12-22 以計算機通過第 2～4、7 步，以及第 1、5、6 步的一部分；一秒延遲、真實點按、整個螢幕與第 8 步未測）。0.128.23 起，客戶端支援時改在對話裡詢問，要在 Claude Code 與 Codex 各跑一次「不允許」「這次連線允許」「永遠允許」與關閉詢問（NOT RUN）；以下步驟適用於退回 MacControl 視窗的情況：**
   1. 沒有任何選擇時，代理讀取測試 App A：應出現詢問視窗，鍵盤焦點與前景 App 不變，視窗出現後一秒內不能按。
   2. 選「不允許」：呼叫傳回 `PERMISSION_DENIED`，A 沒有任何變化，再次呼叫不會重問。
@@ -540,6 +548,7 @@
 
 ### VIS-02：以 OCR 候選索引執行背景單擊
 
+- **其餘無效參數（2026-12-25，已公證安裝的 0.128.49／build 281，macOS 27.3，合成小程式）：PASS。**索引 0 與 101 被客戶端的參數檢查擋下，沒有到達 MacControl；索引與 x／y 並用、搭配 `double_click` 都回 `INVALID_ARGS`。小程式沒有收到任何事件。被拒絕的呼叫也會讓該截圖失效，需要重新截圖。小數與布林索引未測。
 - **負向參數（2026-12-23，已安裝的 0.128.35／build 267，macOS 27.3，合成小程式）：部分 PASS。**`number_ocr_candidates` 搭配 `ocr:false`，以及超出影像的遮罩，都回 `INVALID_ARGS`，沒有產生截圖。索引 0、101 或與 x／y 並用等參數未在實機測試。由對話直接呼叫工具，未使用案例的 runner。
 - **實機結果（2026-12-23，已安裝的 0.128.34／build 266，macOS 27.3，合成小程式）：PASS（未測全部負向參數）。**只傳 `ocr_candidate_index` 的 `method=mouse` 點擊恰好送達一次，標籤變為 `CLICK RECEIVED`；重新截圖後以 `method=auto` 再點一次，實際走滑鼠路徑，也恰好一次；前景與游標未變。由對話直接呼叫工具，未使用案例的 runner。
 - **較早的狀態（目前結果以本案例的實機紀錄與文件開頭的清單為準）：synthetic receiver runner 與 route contract 完成；GUI acceptance NOT RUN。**入口：[`tests/test_visual_candidate_gui.py`](../tests/test_visual_candidate_gui.py)，與 VIS-01 共用明確 opt-in 命令：`MACCONTROL_RUN_VISUAL_CANDIDATE_GUI=1 MACCONTROL_VISUAL_CANDIDATE_USER_IDLE=1 MAC_CONTROL_SERVER="$PWD/.build/mac-control-mcp" python3 -B tests/test_visual_candidate_gui.py`。預設 local CI 不啟動 GUI。
@@ -638,6 +647,7 @@
 
 ### MENU-02：合成 submenu 展開與 leaf receiver 計數
 
+- **只在打開時才填入的子選單（2026-12-25，已公證安裝的 0.128.49／build 281，macOS 27.3，合成小程式）：不需要展開。**小程式只在 `menuWillOpen` 時加入項目，但讀取選單就會觸發它，所以不論 `open_submenus` 是否開啟都讀得到完整路徑，也沒有送出 AXPress。以原生選單無法測到展開動作。
 - **延後產生的 submenu（2026-12-23，已安裝的 0.128.35／build 267，macOS 27.3，合成小程式）：PASS。**submenu 內容在開啟前是空的，讀取時由 App 自行填入；`File → Lazy → Deep` 按一次，接收端恰好收到一次。工具不需要送出展開的 AXPress，所以展開動作本身仍未測到。由對話直接呼叫工具，未使用案例的 runner。
 - **實機結果（2026-12-23，已安裝的 0.128.34／build 266，macOS 27.3，合成小程式）：FAIL，已在 0.128.35 修正。同日以已安裝的 0.128.35／build 267 重測 PASS：`File → More → Recent` 的 `press_target` 送出一次，接收端恰好收到一次。展開 submenu 仍未測到。**以下為 0.128.34 的結果：`open_submenus` 因子選單已可讀取而不需送出 AXPress，展開動作本身未測到。`press_target` 對兩個不同項目都回 `PERMISSION_DENIED`，沒有送出按下：在預設的詢問模式下，按下前的複查會尋找此工具沒有的 `ref`，因此一律拒絕。由對話直接呼叫工具，未使用案例的 runner。
 - **較早的狀態（目前結果以本案例的實機紀錄與文件開頭的清單為準）：LOCAL SYNTHETIC COVERAGE ADDED（0.108.23/build 156；離線 AppKit fixture 加入 deterministic path/action cases，opt-in AX/MCP fixture 加入 receiver-backed submenu／leaf cases）；2026-12-18 host-permitted mutation opt-in 未能確認 fixture 前景、未進入 AXPress；real-device 與 production AX/MCP acceptance：NOT RUN，KNOWN ISSUE。**menu runner 13/13、離線 `MenuPathTests` 與 `MenuPathAppKitIntegration` 通過；完整本機 `scripts/ci.sh` 的 host-permitted 重試 exit 0，GUI opt-in 預設跳過，詳見 MENU-01 的 local CI 重跑紀錄。
@@ -820,6 +830,7 @@
 
 ### TL-01：本機 transport timeline 與離線 replay 不派送
 
+- **以真實回應產生時間軸（2026-12-25，已公證安裝的 0.128.49／build 281，macOS 27.3，合成小程式）：PASS。**由對話呼叫已安裝的伺服器，再把實際的 PNG 交給時間軸程式，不是 Python 直接連線。結果見 TIMELINE-01；`replay()` 回傳 1 筆事件，沒有再呼叫工具。
 - **狀態：PASS（85 項離線 timeline contract tests + 4 項 synthetic MCP stdio E2E）；production MacControl server、live screenshot source 與實機結果仍 NOT RUN。**既有 `python3 -B tests/test_maccontrol_operation_timeline.py` 85 項全數通過，覆蓋 versioned JSON、v1/v2/v3 相容、v4 RGBA／bounded RGB/RGBA PNG／caller-selected MCP image block 遮罩、default-off sync／async markup capture、event association、五種 row filters、tEXt／sRGB／eXIf metadata stripping、orientation absent/1 規則、typed object／exact mapping、strict bounded base64、invalid block failure atomicity、frame JSON/HTML 匯入匯出、clear、allowlisted metadata、sanitized replay 與 replay 零派送；沒有呼叫 provider/API、真實 browser 或 GUI。這只證明 caller-supplied pixel contract，不驗證實際 screenshot 或遮罩座標。
 - **2026-12-20 synthetic MCP stdio E2E：**`python3 -B tests/test_maccontrol_timeline_stdio_e2e.py` 4/4 通過。透過 production sync／async caller-owned `MacControlMCPSession` 連到專用本機 fixture，確認每種路徑只送一筆 `tools/call`、回傳同一 response object、child 以 exit 0 結束。default-off 不呼叫 redaction/image capture helper 且沒有 frame；opt-in 把 8×4 PNG 遮罩後附到 exact event sequence 2。`replay()`、JSON 和 HTML 不含 request／response／PNG metadata sentinel。這不連 production server，也不驗證 live screenshot provenance、GUI 或真實 App。
 - **環境與前置條件：**只用本機合成 MCP response、RGBA bytes 與受限格式 PNG bytes；不接 live screenshot source、不使用 provider SDK/API。
@@ -830,6 +841,7 @@
 
 ### TL-02：含遮蔽畫面的完整視覺 timeline UI
 
+- **實機結果（2026-12-25，已公證安裝的 0.128.49／build 281，macOS 27.3，合成匯出檔）：PASS，另有版面問題。**視窗正確顯示事件欄位與已遮蔽的畫面；「清除時間軸」後內容消失；格式錯誤與 7 MB 的檔案都只顯示通用訊息，沒有路徑或解析細節。沒有內容時，標題列會掉到視窗中間。
 - **狀態：PARTIAL（native 離線匯入檢視 UI 已實作；本機 parser/model 與 bounded file-reader contract tests PASS；GUI acceptance、live screenshot 擷取及真機驗收：NOT RUN）。**`OperationTimeline.to_html()` 仍輸出有界、自包含、無 JavaScript HTML；native MacControl.app 另有選單列入口，可讓使用者明確選取操作時間軸 JSON 匯出檔，在視窗內檢視經驗證的 allowlisted metadata 和 v4 已遮蔽 PNG frame。UI 不顯示來源路徑或解析細節；「清除時間軸」只釋放記憶體中的檢視內容。匯入檢查支援 exporter schema v1–v4，並套用 JSON、event、frame、pixel、mask、PNG 和 aggregate byte limits；檔案讀取僅接受 bounded regular file，使用 `O_NOFOLLOW`／`O_NONBLOCK` 並驗證最大 6 MiB。此切片不新增 live screenshot capture、MCP transport、dispatch/replay、網路或來源檔案寫入／刪除。
 - **環境與前置條件：**本機 model tests 使用合成 v1–v4 JSON、固定已遮蔽 PNG、錯誤／未知 schema、重複 key 和大小上限；不會打開 App 視窗、檔案面板、Accessibility、TCC、第三方 App 或真實對話。本次沒有取得閒置桌面 attestation，因此 native GUI acceptance 維持 NOT RUN。
 - **2026-12-20 UI preflight：**桌面未鎖定、display 可用且 MacControl 回報 Accessibility／Screen Recording 已授權；但當前畫面有 macOS `MenuPathAXIntegration quit unexpectedly` crash alert。未重開、關閉或回報該 alert，也未啟動 TL-02 視窗／檔案選擇器測試；GUI acceptance 安全略過，仍為 **NOT RUN**。
@@ -843,6 +855,7 @@
 
 ### TIMELINE-01：來源畫面遮罩位置與時間軸隱私
 
+- **實機結果（2026-12-25，已公證安裝的 0.128.49／build 281，macOS 27.3，合成小程式）：PASS。**工具由對話呼叫，再把實際回應交給時間軸程式。預設沒有畫面；開啟後恰好一張，並關聯到該事件。兩塊遮罩內全是不透明黑色，遮罩外的標記仍可辨識。匯出的 PNG 只有 `IHDR`、`IDAT`、`IEND`，JSON 與 HTML 沒有 App 名稱、畫面文字或截圖編號，HTML 沒有 script 或外部資源；清除後畫面為 0 張。
 - **狀態：READY FOR synthetic-app acceptance；NOT RUN。**離線 RGBA／PNG 與 fake transport tests 驗證遮罩 parser 和 storage contract；本案例驗證同一登入桌面上的 `mac_screenshot_markup` source、caller 指定的 normalized masks，以及 `NativeMCPTimelineTransport` 的 in-memory frame association。只使用專用合成 AppKit 視窗，不擷取聊天、帳戶、文件或其他真實私密畫面；不代表 TL-02 native UI 已實作。
 - **環境與前置條件：**操作者明確確認桌面閒置；repo-built MCP server 必須能在同一登入 GUI session 回報 Accessibility／Screen Recording 可用、`display_available=true`、`screen_locked=false`、`curtain_state=off`。若回報無登入 session、任何值 unknown，或需要變更 TCC／設定才能繼續，安全 `SKIP`，不啟動合成視窗、不嘗試修權限。合成 App 僅顯示兩個固定位置的合成敏感標記與一個 public canary，並提供其 pixel bounds；不含網路、真實資料或檔案操作。
 - **操作步驟：**(1) 先以預設 `capture_redacted_markup_images=false` 建立新的 in-memory timeline，對合成 App 明確呼叫一次 `mac_screenshot_markup`，提供僅覆蓋合成敏感標記的 normalized `redactions`；確認 transport 原樣回傳結果，但 timeline 沒有 image frame。(2) 丟棄該 response 後，建立新的 timeline／transport，設 `capture_redacted_markup_images=true`，以相同 fixture 和遮罩再呼叫一次；確認只新增一個和該次工具事件關聯的 masked PNG frame。 (3) 僅在記憶體中產生 timeline JSON 與靜態 HTML，解析其 PNG，確認兩個遮罩完整覆蓋 synthetic marker、區內為不透明黑色、未遮部分仍可辨識 public canary，且 PNG 不保留來源 metadata；確認 HTML 沒有 script 或外部資源。 (4) 清除 timeline，確認 frame 不再出現在 JSON／HTML，釋放 response／PNG bytes 並停止 fixture；全程不保存截圖、HTML 或 JSON 到磁碟。
@@ -854,6 +867,7 @@
 
 ### GESTURE-01：修飾鍵點擊、拖曳路徑與限時按住
 
+- **點在通知橫幅上（2026-12-25，已公證安裝的 0.128.49／build 281，macOS 27.3，合成小程式）：PASS。**合成通知橫幅顯示時，前景點擊該位置回「covered by another visible window」，沒有送出；橫幅消失後點同一位置有送出，之後工具發現該點又被別的視窗蓋住，如實回 `OUTCOME_UNKNOWN`。取消時的放開時機仍未測。
 - **前景（`background:false`）點擊（2026-12-23，已安裝的 0.128.35／build 267，macOS 27.3，合成小程式）：FAIL，KNOWN ISSUE。**目標在最前面、該點沒有東西遮住時，`mac_computer_use` 點擊仍回 `STALE_SCREENSHOT`「covered by another visible window」，沒有送出事件。原因與 WIN-01 相同：通知中心的全螢幕透明視窗被當成遮擋物。只測了點擊；拖曳走同一個檢查。由對話直接呼叫工具，未使用案例的 runner。 0.128.36 已修正，見 WIN-01。2026-12-24 以已安裝的 0.128.36／build 268 重測 PASS：通知中心視窗仍在最上層時，點擊恰好送達一次；拖曳收到按下 1 次、拖曳 6 次、放開 1 次；被另一個 App 蓋住後，用蓋住前的截圖點擊仍回 `STALE_SCREENSHOT`，沒有送達。點在真正的通知橫幅上未測。
 - **狀態：合成 GUI receiver acceptance PASS（24 個 runner contract tests：PASS）；cancel-time release race NOT RUN。**入口：[背景輸入 fixture](../tests/test_background_input_fixture.py)。此為本機合成 AppKit acceptance，真實 App 驗收仍留在最後階段。
 - **環境與前置條件：**runner 建立唯一暫存 UUID fixture；`mac_launch_app` 正常啟動時照常驗證 cold launch／reuse，僅在確認未送達的 `APP_NOT_FOUND` 才使用 exact-path fallback。合成清單／畫布有固定選取及筆畫計數；server 與 fixture 位於同一登入 desktop。
@@ -865,6 +879,7 @@
 
 ### CLIP-01：合成 PNG／RTF 貼上與接收端驗證
 
+- **PNG、樣式與剪貼簿變更（2026-12-25，已公證安裝的 0.128.49／build 281，macOS 27.3，合成小程式）：PASS。**一般的背景文字欄沒有貼入 PNG，回 `verified=false`，剪貼簿還原。小程式自行處理 Command-V 時：PNG 恰好貼上一次，尺寸 12×8，顏色讀回值因色彩轉換略有差異；RTF 文字正確，只有 `BOLDMARK` 是粗體；兩者都回 `verified=true`。貼上途中由小程式改寫剪貼簿時，較新的內容保留，回 `clipboard_restored=false`、`clipboard_change_preserved=true`。測試前後剪貼簿都是空的。
 - **最近實機結果（2026-12-23，macOS 27.3，合成 AppKit 小程式，原生文字欄，RTF）：貼上 FAIL，如實回報 PASS。**0.128.30（build 262）與 0.128.31（build 263）的 `mac_paste_file` 都送達 Command-V，但背景視窗不是 key window，App 沒有執行貼上。0.128.31 回報 `OUTCOME_UNKNOWN`、`verified=false` 並說明原因；剪貼簿還原、前景未改變。原生文字欄的 PNG、樣式核對、貼上途中的剪貼簿變更：NOT RUN。
 - **瀏覽器類 App 實機結果（2026-12-23，macOS 27.3，0.128.31／build 263）：Firefox PASS（格式除外），Chrome 與 Electron FAIL。**使用 Chrome 159.0.8154.113、Electron 43.8.13（Chromium 150）與 Firefox 162.0.1 的獨立副本；副本改了 bundle ID、重新 ad-hoc 簽署、使用空白設定檔，只開本機合成網頁。由網頁記錄收到的事件。
   - **Firefox：**欄位先在前景取得焦點，再退到背景。RTF（檔案與剪貼簿來源）只貼入純文字，粗體遺失；PNG 收到 105 bytes 的 `image/png`，圖片顯示正確。背景點擊（`mouse` 與 `sky_click`）都沒有送達網頁，因此無法只靠背景操作對焦。
@@ -883,6 +898,7 @@
 
 ### CLIP-02：`mac_paste_clipboard` 單一合成來源與變更保護
 
+- **剪貼簿來源的 PNG（2026-12-25，已公證安裝的 0.128.49／build 281，macOS 27.3，合成小程式，小程式自行處理 Command-V）：PASS。**恰好貼上一次，`verified=true`，合成來源還原。未使用 GUI runner。
 - **最近實機結果（2026-12-23，macOS 27.3，與 CLIP-01 同一小程式，RTF）：貼上 FAIL，如實回報 PASS。**0.128.31 的行為與 CLIP-01 相同，合成來源貼上後還原。測試前剪貼簿為空，測後只清除合成內容。這次是手動操作，沒有使用下述 GUI runner；剪貼簿來源的 PNG：NOT RUN。瀏覽器類 App 的結果見 CLIP-01。
 - **GUI runner 通過標準已修正（2026-12-23；live run：NOT RUN）：**合成 receiver 不會插入任何內容，不論是否收到 Command-V，文字與游標都不變，所以 runner 現在只接受「沒有貼進去」的如實回報：`OUTCOME_UNKNOWN`、`event_posted=true`、`delivered=unknown`、`verified=false`，且剪貼簿已還原或回報保留了較新的內容。工具回報成功即為 FAIL。receiver 收到零次或一次 Command-V 都可接受，兩次以上為 FAIL。離線 contracts 11 項 PASS；修正後尚未在專用測試帳戶實際執行。
 - **較早的狀態（目前結果以本案例的實機紀錄與文件開頭的清單為準）：PARTIAL LOCAL PASS（named-board source integration focused run：PASS；GUI payload consumption／receiver readback：NOT RUN）。**`MACCONTROL_RUN_NAMED_PASTEBOARD_SOURCE_TESTS=1` 明確 opt-in 執行 production `ClipboardFilePayload.readClipboard(formatName:from:)`；它只使用 UUID-unique synthetic named pasteboard，驗證 PNG／RTF bytes、`sourceChangeCount` 與 read-only operation 前後 board state。本機 host-permitted focused command：`MACCONTROL_RUN_NAMED_PASTEBOARD_SOURCE_TESTS=1 /Users/rudin_yu/codexworkspace/mac-control-mcp/.build/clipboard-source-baseline-default.lsPRpp/clipboard-file-transfer-tests`，輸出 `Named-pasteboard source integration passed.`；default-off focused compile/test 也 PASS。這項測試不啟動 MCP server、GUI 或 receiver，不讀寫 `NSPasteboard.general`、不送 Cmd-V、不碰第三方 App。changeCount race 仍由 deterministic injected-count unit tests 覆蓋，不以時序競爭測試模擬。`tests/test_clipboard_source_fixture_runner.py` 的 9 項 offline contracts 與完整本機 `scripts/ci.sh` 的既有通過紀錄不變；受限 opt-in GUI runner、實際 payload consumption 與 receiver readback 仍未執行／屬 known issue。
