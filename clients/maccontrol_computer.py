@@ -788,9 +788,7 @@ class _MacControlComputerAdapter:
                 "enter", "return", "tab", "escape", "esc"
             }:
                 expected_keyboard_ready = False
-            # A floating window takes no keys, so the server reports false even after a click in one. Less than
-            # expected is safe, because typing stays blocked; more than expected is not.
-            if metadata["keyboard_ready"] and not expected_keyboard_ready:
+            if metadata["keyboard_ready"] is not expected_keyboard_ready:
                 raise MCPProtocolError("MacControl returned an unexpected keyboard_ready transition.")
 
         pid = metadata.get("pid")

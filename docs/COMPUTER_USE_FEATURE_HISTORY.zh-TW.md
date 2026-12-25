@@ -677,4 +677,4 @@
 
 **Python adapter 的點擊與拖放（2026-12-26）：**實機測試發現 OpenAI 與 Claude 格式的 adapter 會把每次成功送出的輸入誤判為結果不明，因為伺服器回應固定帶有 `OUTCOME_UNKNOWN`。修正後，點擊、Shift-click 與三種拖放都通過（5/5）。只改 Python 程式。完整本機 CI 196/196 通過。未測清單剩 10 項。
 
-**Python adapter 點擊浮動小視窗（2026-12-26）：**修正點擊後因 `keyboard_ready=false` 而誤報結果不明的問題；打字與按鍵仍會被拒絕。只改 Python 程式，完整本機 CI 196/196 通過，尚未實機確認。
+**Python adapter 與浮動小視窗（2026-12-26）：**曾依程式碼推測，把點擊後的 `keyboard_ready=false` 視為可接受。實機測試顯示 MacControl 在背景模式會先拒絕浮動視窗的截圖，adapter 走不到點擊，所以這個改動沒有作用，已還原為原本較嚴格的檢查。
