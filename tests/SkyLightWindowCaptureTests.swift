@@ -158,6 +158,19 @@ struct SkyLightWindowCaptureTests {
             windowID: 9, ownerPID: 33, frame: frame, layer: 1,
             alpha: 1, isOnScreen: true, sharingState: Int(CGWindowSharingType.readOnly.rawValue)
         ).isEligibleForPrivateCapture, "non-window layers must be rejected")
+        for otherSpace in [compositorOffscreen, visibilityUnknown] {
+            let reason = otherSpace.otherSpaceCaptureFailure(permissionGranted: true, appHidden: false, minimized: false)
+            precondition(reason?.contains("capture_method=skylight") == true && reason?.contains("permission is granted") == true,
+                         "a window on another Space needs the working capture method, not a permission hint")
+            precondition(otherSpace.otherSpaceCaptureFailure(permissionGranted: false, appHidden: false, minimized: false) == nil,
+                         "a missing permission must keep the permission hint")
+            precondition(otherSpace.otherSpaceCaptureFailure(permissionGranted: true, appHidden: true, minimized: false) == nil
+                         && otherSpace.otherSpaceCaptureFailure(permissionGranted: true, appHidden: false, minimized: true) == nil
+                         && otherSpace.otherSpaceCaptureFailure(permissionGranted: true, appHidden: nil, minimized: nil) == nil,
+                         "SkyLight must not be suggested for a hidden, minimized, or unknown window")
+        }
+        precondition(visible.otherSpaceCaptureFailure(permissionGranted: true, appHidden: false, minimized: false) == nil,
+                     "a visible window must keep the original failure")
         precondition(visible.skyLightInputLayerRefusal == nil, "a normal window must not be refused by its layer")
         for layer in [-1, 3] {
             let refusal = SkyLightWindowCapture.QuartzWindow(

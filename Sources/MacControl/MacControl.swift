@@ -7702,7 +7702,7 @@ private final class MacControlServer: MCPServer {
               processStart.tv_usec == target.processStart.tv_usec else {
             throw ToolFailure("The target app quit or relaunched before ScreenCaptureKit could capture its selected window; no image was returned.", .staleScreenshot)
         }
-        let image = try awaitCapture { () async throws -> CGImage in
+        let capture = { @Sendable () async throws -> CGImage in
             if #available(macOS 26.0, *), fullResolution {
                 let configuration = SCScreenshotConfiguration()
                 configuration.showsCursor = false
@@ -7735,6 +7735,18 @@ private final class MacControlServer: MCPServer {
             configuration.ignoreGlobalClipSingleWindow = true
             return try await SCScreenshotManager.captureImage(
                 contentFilter: filter, configuration: configuration)
+        }
+        let image: CGImage
+        do {
+            image = try awaitCapture(capture)
+        } catch let failure as ToolFailure where failure.kind == .setup {
+            if let reason = SkyLightWindowCapture.publicQuartzWindow(windowID: target.windowID, ownerPID: target.pid)?
+                .otherSpaceCaptureFailure(permissionGranted: CGPreflightScreenCaptureAccess(),
+                                          appHidden: NSRunningApplication(processIdentifier: target.pid)?.isHidden,
+                                          minimized: target.accessibilityMinimized) {
+                throw ToolFailure(reason, .unsupported)
+            }
+            throw failure
         }
         guard image.width > 0, image.height > 0,
               image.width <= 16_384, image.height <= 16_384,
