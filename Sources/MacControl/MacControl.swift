@@ -3713,11 +3713,16 @@ private final class MacControlServer: MCPServer {
         // Do not hold inputLock here. MacControl.app needs that lock to cover the displays safely.
         let waitDeadline = requestDeadline.addingTimeInterval(1)
         var started = false
+        var mismatch = CurtainMismatchWait()
         while Date() < waitDeadline {
             try cancellation.check()
             if let reason = inputBlockReason() { throw ToolFailure(reason, .screenLocked) }
 
             let check = curtainCheck()
+            if mismatch.shouldWait(check, at: ProcessInfo.processInfo.systemUptime) {
+                Thread.sleep(forTimeInterval: 0.1)
+                continue
+            }
             if check.phase == .preparing { started = true }
             if started, check.phase == .off {
                 throw ToolFailure("MacControl.app could not cover the displays, because other input or a screen recording was still in progress or its request expired. The Screen Curtain is off; try again.", .busy)
@@ -8731,9 +8736,7 @@ private final class MacControlServer: MCPServer {
         sessionInputBlockReason(CGSessionCopyCurrentDictionary() as? [String: Any])
     }
 
-    private func curtainCheck() -> CurtainCheck { CurtainCheck.settled(readCurtain) }
-
-    private func readCurtain() -> CurtainCheck {
+    private func curtainCheck() -> CurtainCheck {
         let locked = (CGSessionCopyCurrentDictionary() as? [String: Any])
             .flatMap { ($0["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue } == true
         do {
