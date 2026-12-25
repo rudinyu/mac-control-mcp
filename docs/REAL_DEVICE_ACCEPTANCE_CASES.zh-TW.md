@@ -664,7 +664,7 @@
 
 ### DIAG-01：能力與狀態診斷不觸發權限提示
 
-- **先前實機結果（2026-12-25，已安裝的 0.128.53／build 285、外掛 1.0.0，隔離 profile 與 `127.0.0.1` 合成網站）：外掛回應 PASS（Chrome 159、Firefox 162）。**連線前回報 `no_connected_peer`，連線後以 `probe_browser_extensions:true` 探測都回報 `responding`。
+- **最近實機結果（2026-12-25，已安裝的 0.128.53／build 285、外掛 1.0.0，隔離 profile 與 `127.0.0.1` 合成網站）：外掛回應 PASS（Chrome 159、Firefox 162）。**連線前回報 `no_connected_peer`，連線後以 `probe_browser_extensions:true` 探測都回報 `responding`。
 - **最近實機結果（2026-12-24，macOS 27.3，已安裝的 0.128.38／build 270）：唯讀診斷 PASS；權限提示未以畫面確認。**由對話直接呼叫 `mac_status` 與 `mac_diagnostics`。狀態只使用固定值，未知項目維持 unknown；三個瀏覽器都回報未探測 extension，沒有送出探測。已安裝的 Helper 版本與執行中版本一致。工具結果沒有回報權限提示，但操作者沒有另外查看畫面。
 - **狀態：READY；瀏覽器 extension 回應：已實機通過。**
 - **環境與前置條件：**一般本機登入桌面；可以使用 `mac_status`／`mac_diagnostics` 唯讀路徑。只觀察當前既有設定，不刻意製造缺權限情境。
@@ -874,7 +874,7 @@
 ### BROWSER-02：可見正文、同 origin 導覽與未授權 redirect
 
 - **Firefox 重測（2026-12-25，已公證安裝的 0.128.54／build 286、外掛 1.0.2，隔離 profile 與 `127.0.0.1` 合成網站）：Firefox 162 PASS。**長頁面分兩次讀完，段落沒有缺漏或重複，重用 cursor 被拒絕；同網站導覽後仍可讀取，回覆不含 query 與 fragment；同一主機的另一個連接埠在送出前被拒絕；經轉址到達時不回傳網址、標題或內容。
-- **先前實機結果（2026-12-25，已安裝的 0.128.53／build 285、外掛 1.0.0，隔離 profile 與 `127.0.0.1` 合成網站）：Chrome 159 PASS；Firefox 162 部分完成。**Chrome：只讀到可見正文；視窗內的 52 項分兩次讀完，重用 cursor 被拒絕；同網站導覽成功，回覆不含 query 與 fragment；直接前往未授權網站在送出前被拒絕；經轉址到達時不回傳網址、標題或內容，之後的導覽也被拒絕。Firefox：正文讀取與直接前往未授權網站的拒絕通過；換頁後因連接埠問題回報未授權，其餘未測。
+- **最近實機結果（2026-12-25，已安裝的 0.128.53／build 285、外掛 1.0.0，隔離 profile 與 `127.0.0.1` 合成網站）：Chrome 159 PASS；Firefox 162 部分完成。**Chrome：只讀到可見正文；視窗內的 52 項分兩次讀完，重用 cursor 被拒絕；同網站導覽成功，回覆不含 query 與 fragment；直接前往未授權網站在送出前被拒絕；經轉址到達時不回傳網址、標題或內容，之後的導覽也被拒絕。Firefox：正文讀取與直接前往未授權網站的拒絕通過；換頁後因連接埠問題回報未授權，其餘未測。
 - **狀態：READY（Chrome／Firefox）；Safari：OUT OF SCOPE；實機部分通過。**
 - **環境與前置條件：**本機 web server 提供兩個同 origin 頁面和一個不在 extension 授權清單的本機 origin；頁面只含隨機合成段落、表格與 hidden sentinel。
 - **操作步驟：**以 `include_content=true` 分頁讀取可見內容；同一既有 tab 導覽到第二頁並用 fresh snapshot/readback 核對；最後以 fixture redirect 嘗試跨至未授權 origin。
@@ -886,7 +886,7 @@
 
 - **Firefox 重測（2026-12-25，已公證安裝的 0.128.54／build 286、外掛 1.0.2，隔離 profile 與 `127.0.0.1` 合成網站）：Firefox 162 PASS。**下載回報 `started` 後讀到 `complete`，大小與 SHA-256 相符，receiver 收到一次；未授權的目的地被拒絕，沒有收到請求。
 - **Chrome 重測（2026-12-25，已公證安裝的 0.128.54／build 286、外掛 1.0.2，隔離 profile 與 `127.0.0.1` 合成網站）：PASS。**下載回報 `started` 後讀到 `complete`，大小與 SHA-256 相符，receiver 收到一次；未授權的目的地被拒絕，沒有收到請求。使用者剛用過 Chrome 時，工具先要求重新觀察，沒有送出。
-- **先前實機結果（2026-12-25，已安裝的 0.128.53／build 285、外掛 1.0.0，隔離 profile 與 `127.0.0.1` 合成網站）：無法測試。**兩個瀏覽器的下載授權按鈕都無法使用，工具回報 `unsupported`、`delivered:false`，receiver 沒有收到請求。
+- **最近實機結果（2026-12-25，已安裝的 0.128.53／build 285、外掛 1.0.0，隔離 profile 與 `127.0.0.1` 合成網站）：無法測試。**兩個瀏覽器的下載授權按鈕都無法使用，工具回報 `unsupported`、`delivered:false`，receiver 沒有收到請求。
 - **狀態：部分完成（Chrome／Firefox 離線下載與 managed dispatch-time grant／identity contract PASS；Swift enforcement contract PASS、`tests/test_browser_extension.py` 25/25；實際瀏覽器／receiver hash 尚未驗收；Safari：OUT OF SCOPE）；live 結果：NOT RUN。**
 - **環境與前置條件：**隔離 browser profile；local server 提供固定小檔和完整接收端雜湊；Chrome／Firefox 的 `downloads` 權限已由使用者事先授予。
 - **操作步驟：**在已授權 local origin 呼叫一次 download，使用唯讀 status 輪詢到 completed，再由本機 fixture 核對內容 hash。
@@ -898,7 +898,7 @@
 
 - **Firefox 重測（2026-12-25，已公證安裝的 0.128.54／build 286、外掛 1.0.2，隔離 profile 與 `127.0.0.1` 合成網站）：Firefox 162 PASS。**以 `background:false` 操作選檔面板。取消後 `file_selected` 為 false，receiver 沒有收到上傳；選取合成檔案後變為 true，上傳一次，receiver 收到一筆且雜湊相符。打開或關閉面板的動作，工具都回報結果未知，並要求先觀察。
 - **Chrome 重測（2026-12-25，已公證安裝的 0.128.54／build 286、外掛 1.0.2，隔離 profile 與 `127.0.0.1` 合成網站）：取消選檔 PASS。**按取消後面板關閉，`file_selected` 為 false，receiver 沒有收到上傳。背景截圖的座標正確；背景點擊沒有讓面板反應，工具回報結果未知，改用 `background:false` 一次完成。
-- **先前實機結果（2026-12-25，已安裝的 0.128.53／build 285、外掛 1.0.0，隔離 profile 與 `127.0.0.1` 合成網站）：Chrome 159 選檔上傳 PASS；取消選檔與 Firefox NOT RUN。**檔案欄的 `click` 在送出前被拒絕並回報 `computer_use_visual`；未選檔時按上傳，receiver 沒有收到檔案。以前景模式的 `mac_computer_use` 選取合成檔案後，`file_selected` 由 false 變 true，快照不含檔名；上傳一次，receiver 收到一筆且雜湊相符。背景模式的面板截圖座標錯誤，沒有用來點擊。
+- **最近實機結果（2026-12-25，已安裝的 0.128.53／build 285、外掛 1.0.0，隔離 profile 與 `127.0.0.1` 合成網站）：Chrome 159 選檔上傳 PASS；取消選檔與 Firefox NOT RUN。**檔案欄的 `click` 在送出前被拒絕並回報 `computer_use_visual`；未選檔時按上傳，receiver 沒有收到檔案。以前景模式的 `mac_computer_use` 選取合成檔案後，`file_selected` 由 false 變 true，快照不含檔名；上傳一次，receiver 收到一筆且雜湊相符。背景模式的面板截圖座標錯誤，沒有用來點擊。
 - **狀態：本機合成 workflow composition 與完整 local CI PASS；native-panel GUI／真實瀏覽器與實機驗收仍 NOT RUN。**`tests/test_browser_extension.py` 26/26、`tests/test_synthetic_upload_receiver.py` 9/9、更新後 `tests/test_browser_upload_contract_integration.py` 10/10、`tests/test_maccontrol_native_app_workflow.py` 66/66 通過。完整本機 `scripts/ci.sh` 在隔離 checkout 以 Python 3.15.3、Xcode 27.3 host-permitted 執行 exit 0；GitHub Actions workflow 未觸發。native-panel opt-in GUI fixture 因 local server Accessibility permission unavailable 安全 SKIP，沒有要求或修改權限；browser GUI／實際選檔／receiver hash 仍未驗收。**
 - **視覺交接離線合約：**合成 DOM fixture 核對 `input[type=file]` 的 `click` 在 DOM click 前回 `delivered:false`、`outcome_unknown:false`、`verified:false`、`fallback:"computer_use_visual"`，且不讀取或回傳本機路徑、檔名或 bytes sentinel；Swift contract fixture 只接受 `action=click`、固定 fallback enum，且三個狀態值都是精確 JSON boolean false。MCP schema 僅列出固定 fallback enum。這不是選檔或上傳通過紀錄。
 - **選檔狀態離線合約：**新版 snapshot 可在 `input[type=file]` 回傳選填的 exact boolean `file_selected`，只表示 file list 是否非空。`browser_content_fixture.js`、`test_browser_extension.py`、browser workflow 與 snapshot-diff fixtures 驗證 true／false 轉換、舊版欄位省略、錯型／非 file input fail closed，且不讀取 File 物件或回傳檔名、路徑、MIME、大小、數量、bytes／內容。選取狀態不代表已送出或 receiver 收件。
@@ -915,7 +915,7 @@
 
 - **Firefox 重測（2026-12-25，已公證安裝的 0.128.54／build 286、外掛 1.0.2，隔離 profile 與 `127.0.0.1` 合成網站）：Firefox 162 逐一呼叫工具與 Python 流程都 PASS。**填寫、勾選與選單都有讀回確認，送出一次，receiver 收到一筆且內容相符；送出後再用舊的 ref 被拒絕，沒有重送。Python 直接連線的表單流程完成，receiver 恰好收到一筆；找不到、兩個同名與中途取消都在動作前停止。未知結果只有離線測試。
 - **Python 流程（2026-12-25，已公證安裝的 0.128.54／build 286、外掛 1.0.2，隔離 profile 與 `127.0.0.1` 合成網站）：Chrome 159 PASS（Firefox 見上）。**由 Python 直接連線。導覽、填寫、勾選、選單、送出與讀回都完成，receiver 恰好收到一筆且內容相符。找不到、兩個同名與中途取消時，都在動作前停止，receiver 沒有變化。stale ref 與未知結果只有離線測試。
-- **先前實機結果（2026-12-25，已安裝的 0.128.53／build 285、外掛 1.0.0，隔離 profile 與 `127.0.0.1` 合成網站）：Chrome 159 逐一呼叫工具 PASS；Python 流程與 Firefox NOT RUN。**填寫、勾選與選單都有讀回確認，送出一次，receiver 收到一筆且內容相符。
+- **最近實機結果（2026-12-25，已安裝的 0.128.53／build 285、外掛 1.0.0，隔離 profile 與 `127.0.0.1` 合成網站）：Chrome 159 逐一呼叫工具 PASS；Python 流程與 Firefox NOT RUN。**填寫、勾選與選單都有讀回確認，送出一次，receiver 收到一筆且內容相符。
 - **狀態：本機 host relay synthetic E2E PASS；live known issue（真實 browser-to-MCP fixture 尚未執行）；本次 browser 結果：NOT RUN，未啟動瀏覽器。**除 38 項 Swift wire assertions 外，預設 `scripts/ci.sh` 會啟動編譯出的 production `mac-control-browser-host`，確認 test-scoped socket 繼承、Chrome hello／ready handshake，以及一筆 synthetic request/response 只轉送一次。使用說明：[Browser workflows](COMPUTER_WORKFLOWS.zh-TW.md)。
 - **所需隔離 seam：**專用 MCP server 與測試瀏覽器必須使用相同的 `MACCONTROL_BROWSER_BRIDGE_SOCKET_PATH`，另需專用 native-host manifest 和隔離 profile；socket 父目錄需預先建立為目前使用者擁有的 `0700` 目錄，listener 與 client connection 都會 fail closed 驗證。合成 E2E 只直接啟動 production host process，不證明瀏覽器啟動 host 時的環境繼承、manifest/profile 或 extension permission；它不建立 manifest、不修改瀏覽器設定。隔離 profile 的 `nativeMessaging` 與 localhost site permission 必須預先存在；runner 不要求、不自動授予權限。
 - **環境與前置條件：**BROWSER-01 的隔離 profile/local origin；需有能把 `BrowserWorkflowRunner` 綁到該專案 MCP session 的本機 client。只用合成表單，送出後 receiver 只增加本機計數。
@@ -927,7 +927,7 @@
 ### WORKFLOW-02：等待變更穩定與 snapshot diff opt-in
 
 - **Python 流程（2026-12-25，已公證安裝的 0.128.54／build 286、外掛 1.0.2，隔離 profile 與 `127.0.0.1` 合成網站）：Chrome 159 與 Firefox 162 PASS。**兩次變更都等到穩定，差異只列出增加與移除的控制項，不含 ref、網址或分頁編號；頁面沒有變化時逾時且沒有差異。循環、截斷與傳輸錯誤只有離線測試。
-- **先前實機結果（2026-12-25，已安裝的 0.128.53／build 285、外掛 1.0.0，隔離 profile 與 `127.0.0.1` 合成網站）：Python 流程 NOT RUN。**Chrome 159 的連續快照依序讀到變更前、變更中與變更後的控制項；沒有測試穩定判斷與差異輸出。
+- **最近實機結果（2026-12-25，已安裝的 0.128.53／build 285、外掛 1.0.0，隔離 profile 與 `127.0.0.1` 合成網站）：Python 流程 NOT RUN。**Chrome 159 的連續快照依序讀到變更前、變更中與變更後的控制項；沒有測試穩定判斷與差異輸出。
 - **狀態：KNOWN ISSUE（sync／async fake-transport 整合、穩定性、opt-in diff、隱私與失敗路徑測試已完成並合併；WORKFLOW-01 的 socket seam 與 production Native Messaging host→synthetic broker E2E 已完成，但 browser-launched host、browser profile／manifest、extension 與 MCP fixture 尚未做端到端驗收）；本次結果：NOT RUN，未啟動瀏覽器。**參考：[PR #77](https://github.com/rudinyu/mac-control-mcp/pull/77)。
 - **環境與前置條件：**僅在 WORKFLOW-01 的隔離 bridge seam 與 live fixture ready，且相關實作已完成 review/validation 後執行；baseline 和 changed controls 全是合成資料。
 - **操作步驟：**讓 fixture 依序呈現 baseline、一次 changed、連續兩次相同 changed；另測 refs 更新但內容不變、A→B→A cycle、截斷、URL/tab mismatch、transport error、timeout/cancel。
