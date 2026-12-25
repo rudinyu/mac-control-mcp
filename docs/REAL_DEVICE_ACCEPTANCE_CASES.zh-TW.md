@@ -32,7 +32,7 @@
 | 11 | AUTH-01 | 在 ChatGPT 對話裡回答「不允許」後，同一連線不再詢問 | 要 |
 | 17 | CHAT-WECHAT-01 | 中文等其他介面語言（需要更改 WeChat 的語言） | 要 |
 | 18 | CHAT-VIS-01 | WeChat 畫面 OCR 診斷（會擷取真實聊天畫面） | 先取得同意 |
-| 19 | CHAT-OPEN-01、DIALOG-01 | 由 Python 程式直接連線 | 先授權測試程式 |
+| 19 | CHAT-OPEN-01、DIALOG-01 | 由 Python 程式直接連線完成整個流程（2026-12-25 確認：啟動 Python 的程式沒有輔助使用權限時會安全拒絕） | 要（由使用者決定是否給啟動 Python 的程式輔助使用權限） |
 | 20 | VDISP-01 | 代理顯示器搬移、復原與取消 | 要 |
 
 ### 最後：邊界情況與開發工具（5 項）
@@ -41,7 +41,7 @@
 |---|---|---|---|
 | 21 | GESTURE-01 | 由客戶端真正取消呼叫時的放開（同一段中止程式已在 2026-12-25 通過） | 否，但需要能中途取消呼叫的客戶端 |
 | 22 | CLIP-02 | GUI runner（需要專用測試帳戶） | 要 |
-| 23 | ADAPTER-01 | Python adapter 操作合成 App | 先授權測試程式 |
+| 23 | ADAPTER-01 | Python adapter 的點擊與拖放（截圖已在 2026-12-25 通過） | 要（同 19） |
 | 24 | ADAPTER-02 | 真實 OpenAI／Claude API（會產生費用，並把測試資料送到外部） | 先取得同意 |
 | 25 | 0.128.28 與 0.128.29 | 審查修正中未在實機確認的項目，例如關閉 mac-exec、非 QWERTY 打字、錄影中要求簾幕 | 要（會改設定、輸入法，或要允許整個螢幕） |
 
@@ -73,10 +73,9 @@
 
 編號對應上面的清單。每一輪開始前由代理準備好合成視窗，使用者照畫面上的提示操作。
 
-1. **授權詢問剩下的部分（5）：**使用者在詢問視窗允許整個螢幕，測完在「App access」按「Ask Again」收回。其餘由代理執行。
-2. **對話裡的詢問（10、11）與第二個代理（8）：**需要另外開啟終端機版 Claude Code 或 ChatGPT。第二個代理連上後，順便看橘點（9）。
-3. **控制權剩下的部分（1、2）：**捲動、切換視窗，以及輸入進行中停止。
-4. **會改變設定的項目（3、6、7、17、20）：**每一項開始前先說明會改什麼、怎麼還原，並個別取得同意。
+1. **對話裡的詢問（10、11）與第二個代理（8）：**需要另外開啟終端機版 Claude Code 或 ChatGPT。第二個代理連上後，順便看橘點（9）。
+2. **控制權剩下的部分（2）：**輸入進行中停止；停止由代理按，使用者最後交還一次。
+3. **會改變設定的項目（3、6、7、17、20）：**每一項開始前先說明會改什麼、怎麼還原，並個別取得同意。
 
 ### 42 個案例的整體狀態
 
@@ -975,6 +974,11 @@
 
 ### ADAPTER-01：OpenAI／Claude 格式的本機合成 request mapping
 
+- **2026-12-25 Python 直接連線（已公證安裝的 0.128.55／build 287，macOS 27.3，合成小程式）：PARTIAL。**連線由 Claude 啟動的 Python 建立，`mac_status` 回報有螢幕錄製、沒有輔助使用權限。
+  - OpenAI 與 Claude 格式的截圖都成功，前景未改變：**PASS。**
+  - 兩種格式的點擊，以及 `mac_ui_tree`、`mac_find`、`mac_window`，都因沒有輔助使用權限回 `PERMISSION_DENIED`，`delivered=false`；小程式沒有收到點擊：**安全拒絕 PASS。**
+  - 點擊與拖放成功的路徑：**BLOCKED**，需要使用者決定是否給啟動 Python 的程式輔助使用權限；沒有更改或繞過權限。CHAT-OPEN-01 與 DIALOG-01 的 Python 直接連線同樣受阻。
+  - **KNOWN ISSUE：**伺服器已回 `delivered=false`，adapter 仍以 `outcome_unknown=True` 回報「可能已送出」，也沒有轉達原因。這是保守的說法，不會造成重送，但不準確。
 - **狀態：PARTIAL LOCAL PASS（sync／async adapters → production MCP stdio E2E：5/5 PASS；adapter-to-AppKit GUI receiver acceptance：BLOCKED before fixture launch）。**入口：[本機 adapter runner](../tests/test_computer_client_gui.py)。
 - **環境與前置條件：**使用隔離的 UUID-scoped `BackgroundInputFixture` 和本機 MCP session，以手寫 provider-shaped JSON 驗證；不安裝 SDK、不設定 API key、不連 provider 網路。執行需設定 `MACCONTROL_RUN_ADAPTER_GUI=1`、`MACCONTROL_ADAPTER_GUI_USER_IDLE=1` 和 `MAC_CONTROL_SERVER`，並由該 server 確認桌面解鎖、display、既有 Screen Recording／Accessibility、Screen Curtain off、已知前景與穩定游標；缺少或無法確認任何條件時，fixture 不會登記或啟動。
 - **操作步驟：**OpenAI adapter 取得合成視窗 screenshot，以新 token 做一次 Shift-click 並檢查它回傳的新 screenshot。Anthropic adapter 先以成功的 `mouse_move` 設定虛擬游標，在 matching `left_mouse_up` 前依序送 `left_mouse_down` 和零至多個 `mouse_move`；receiver 在 up 前不得收到 click／drag 事件。另以至少三個 `mouse_move` 點（前兩點為中間 waypoint，最後一點為終點）做一次 segmented drag；matching up 後檢查只 dispatch 一個完整 drag、路徑順序正確且回傳新 screenshot。確認 toolset 仍停用 `cursor_position`。獨立 pixel inspector 與 receiver receipt 核對操作。Malformed input、orphan／duplicate gesture、stale token、waypoint limit、取消、timeout 與 no-retry 由離線 adapter tests 覆蓋。
