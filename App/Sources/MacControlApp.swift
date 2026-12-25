@@ -153,6 +153,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+/// Text in the menu that is there to be read. macOS draws items that cannot be chosen in pale gray, whatever color they
+/// are given, so these can be chosen but do nothing.
+struct MenuNote: View {
+    private let text: Text
+    private let systemImage: String?
+
+    init(_ text: Text, systemImage: String? = nil, isProblem: Bool = false) {
+        self.text = isProblem ? text.foregroundStyle(.red) : text
+        self.systemImage = systemImage
+    }
+
+    var body: some View {
+        Button {} label: {
+            if let systemImage {
+                Label { text.font(.callout) } icon: { Image(systemName: systemImage) }
+            } else {
+                text.font(.callout)
+            }
+        }
+    }
+}
+
+struct MenuHeading: View {
+    private let text: Text
+
+    init(_ text: Text) { self.text = text }
+
+    var body: some View {
+        Button {} label: { text.font(.callout.bold()) }.accessibilityAddTraits(.isHeader)
+    }
+}
+
 private struct MenuContent: View {
     @State private var showingReturnControlConfirmation = false
     @ObservedObject var model: SetupModel
@@ -164,7 +196,7 @@ private struct MenuContent: View {
     let delegate: AppDelegate
 
     var body: some View {
-        Text(model.summary.text)
+        MenuNote(Text(model.summary.text))
         Divider()
         Button("Apps Used by Agents…") { openWindow(id: "agent-activity"); NSApp.activate(ignoringOtherApps: true) }
         Button("Open Operation Timeline…") { openWindow(id: "operation-timeline") }
@@ -174,9 +206,9 @@ private struct MenuContent: View {
             .keyboardShortcut("5", modifiers: [.control, .option, .command])
             .disabled(screenshot.isCapturing || screenshot.isProcessing || screenshot.draft != nil)
         if screenshot.shortcutRegistered {
-            Text(verbatim: ScreenshotEditorModel.shortcutLabel)
+            MenuNote(Text(verbatim: ScreenshotEditorModel.shortcutLabel))
         } else {
-            Text("Global shortcut unavailable. Use Capture Screenshot… from this menu.")
+            MenuNote(Text("Global shortcut unavailable. Use Capture Screenshot… from this menu."))
         }
         Button("Check Now") { Task { await model.refresh(); await model.checkForUpdate(force: true) } }
             .disabled(model.busy)
@@ -184,15 +216,13 @@ private struct MenuContent: View {
             Button("Download Version \(update.version)…") { NSWorkspace.shared.open(update.page) }
         }
         Section {
-            Label {
-                Text(handoff.isChanging
-                     ? (handoff.isReturningControl ? "Returning control…" : "Pausing MacControl Input…")
-                     : (handoff.isPaused
-                        ? (handoff.isAcknowledged ? "Control handed to you" : "Waiting for MacControl Input…")
-                        : "MacControl input is available"))
-            } icon: {
-                Image(systemName: handoff.isPaused ? "hand.raised.fill" : "cursorarrow.rays")
-            }
+            MenuHeading(Text("Control Handoff"))
+            MenuNote(Text(handoff.isChanging
+                          ? (handoff.isReturningControl ? "Returning control…" : "Pausing MacControl Input…")
+                          : (handoff.isPaused
+                             ? (handoff.isAcknowledged ? "Control handed to you" : "Waiting for MacControl Input…")
+                             : "MacControl input is available")),
+                     systemImage: handoff.isPaused ? "hand.raised.fill" : "cursorarrow.rays")
             if handoff.isChanging {
                 Button(handoff.isReturningControl ? "Waiting to Return Control…" : "Waiting for MacControl Input…") {}.disabled(true)
             } else if handoff.isPaused {
@@ -207,64 +237,54 @@ private struct MenuContent: View {
                 Button("Stop Queued MacControl Input") { handoff.pause() }
             }
             if !handoff.isPaused, let until = handoff.returnedUntil {
-                Text("Returned from a conversation. Agents pause again at \(until.formatted(date: .omitted, time: .shortened)).")
-                    .font(.caption)
+                MenuNote(Text("Returned from a conversation. Agents pause again at \(until.formatted(date: .omitted, time: .shortened))."))
             }
             if !handoff.isPaused {
-                Text("Agents leave the app you are using alone and keep working in other apps.")
-                    .font(.caption)
-                    .fixedSize(horizontal: false, vertical: true)
+                MenuNote(Text("Agents leave the app you are using alone and keep working in other apps."))
             }
             // A menu shows each text on one line and cuts off the rest, so keep these short.
             if handoff.isPaused {
-                Text("New input from agents is blocked.").font(.caption)
-                Text("After you return control, agents must look at an app again before they use it.").font(.caption)
+                MenuNote(Text("New input from agents is blocked."))
+                MenuNote(Text("After you return control, agents must look at an app again before they use it."))
             } else {
-                Text("Stopping does not cancel an action that has already started.").font(.caption)
-                Text("If that action takes too long, the menu does not confirm the pause, but new input is still blocked.").font(.caption)
+                MenuNote(Text("Stopping does not cancel an action that has already started."))
+                MenuNote(Text("If that action takes too long, the menu does not confirm the pause."))
+                MenuNote(Text("New input is still blocked then."))
             }
             if let problem = handoff.problem {
-                Text(problem).font(.caption).foregroundStyle(.red)
+                MenuNote(Text(problem), isProblem: true)
             }
-        } header: {
-            Text("Control Handoff")
         }
         .returnControlConfirmation(isPresented: $showingReturnControlConfirmation)
         OperationPromptOverviewMenuSection()
         Section {
-            Label {
-                Text(verbatim: curtain.isActive ? "Active" : "Off")
-            } icon: {
-                Image(systemName: curtain.isActive ? "rectangle.slash" : "rectangle")
-            }
-            Text("Press Control-Option-Command-F12 to cover or restore the displays.")
-            if !curtain.lockOnLocalUse { Text("You can also hold Esc for 2 seconds to restore them.") }
+            MenuHeading(Text(verbatim: "Screen Curtain"))
+            MenuNote(Text(verbatim: curtain.isActive ? "Active" : "Off"),
+                     systemImage: curtain.isActive ? "rectangle.slash" : "rectangle")
+            MenuNote(Text("Press Control-Option-Command-F12 to cover or restore the displays."))
+            if !curtain.lockOnLocalUse { MenuNote(Text("You can also hold Esc for 2 seconds to restore them.")) }
             Toggle("Lock the Mac When Someone Uses It", isOn: Binding(get: { curtain.lockOnLocalUse },
                                                                        set: { curtain.setLockOnLocalUse($0) }))
-        } header: {
-            Text(verbatim: "Screen Curtain")
         }
         Section {
+            MenuHeading(Text("Agent Display"))
             Toggle("Allow Moving Windows to an Agent Display", isOn: Binding(
                 get: { agentDisplay.enabled }, set: { agentDisplay.setEnabled($0) }
             ))
             .disabled(!agentDisplay.isAvailable && !agentDisplay.enabled)
-            Text("Experimental. Agents can temporarily move a window off your desktop.").font(.caption)
-            Text("Turn this on only when you plan to use the agent display.").font(.caption)
+            MenuNote(Text("Experimental. Agents can temporarily move a window off your desktop."))
+            MenuNote(Text("Turn this on only when you plan to use the agent display."))
             if !agentDisplay.isAvailable {
-                Text("This macOS runtime does not expose the required virtual-display API. Window movement is unavailable.")
-                    .font(.caption)
+                MenuNote(Text("This version of macOS does not offer the display that this needs."))
             }
             if let problem = agentDisplay.lastProblem {
-                Text(problem).font(.caption).foregroundStyle(.red)
+                MenuNote(Text(problem), isProblem: true)
             }
             if agentDisplay.hasPendingRestore {
                 Button("Restore Parked Windows…") {
                     Task { await model.restoreAgentDisplayWindows() }
                 }
             }
-        } header: {
-            Text("Agent Display")
         }
         Toggle("Open at Login", isOn: Binding(get: { model.openAtLogin }, set: { model.setOpenAtLogin($0) }))
         Divider()
