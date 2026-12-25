@@ -676,3 +676,5 @@
 **Python 直接連線與取消 panel（2026-12-26）：**聊天與檔案 panel 流程由 Python 直接連線通過。過程中發現取消流程不能用於真實的系統 panel，因為 sheet 沒有 `cancel` 動作；新增 `cancel_button_label` 改按取消按鈕，實機確認 Open 與 Save panel 都能取消。只改 `clients/` 的 Python 程式，不需要重新發布 App。完整本機 CI 196/196 通過。未測清單剩 11 項。
 
 **Python adapter 的點擊與拖放（2026-12-26）：**實機測試發現 OpenAI 與 Claude 格式的 adapter 會把每次成功送出的輸入誤判為結果不明，因為伺服器回應固定帶有 `OUTCOME_UNKNOWN`。修正後，點擊、Shift-click 與三種拖放都通過（5/5）。只改 Python 程式。完整本機 CI 196/196 通過。未測清單剩 10 項。
+
+**Python adapter 點擊浮動小視窗（2026-12-26）：**修正點擊後因 `keyboard_ready=false` 而誤報結果不明的問題；打字與按鍵仍會被拒絕。只改 Python 程式，完整本機 CI 196/196 通過，尚未實機確認。
