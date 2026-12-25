@@ -5472,6 +5472,10 @@ private final class MacControlServer: MCPServer {
         var restorationError: Error?
         do {
             try spi.beginTargetFocus(focus)
+            // Text views and many controls ignore the first click in a window that is not key. Background
+            // screenshots are only taken of ordinary windows, so this cannot take the key state from a menu or panel.
+            try spi.makeTargetWindowKey(focus)
+            usleep(10_000)
             for pair in pairs {
                 try cancellation.check()
                 try computerUseValidateSkyLightClick(group, target: target, session: session,
@@ -6533,6 +6537,16 @@ private final class MacControlServer: MCPServer {
         return (current, AppAccessPolicyAXProcessIdentity(
             pid: Int32(pid), processStartSeconds: Int64(start.tv_sec),
             processStartMicroseconds: start.tv_usec, bundleIdentifier: bundleIdentifier))
+    }
+
+    /// The per-app rules check that the same app stays in front, which needs its bundle ID. A program without one
+    /// would only fail as an outdated screenshot, and a new screenshot would not help.
+    private func requireForegroundBundleID(_ foreground: NSRunningApplication) throws {
+        if case .legacy = AppApprovalStore.policy() { return }
+        guard let bundleIdentifier = foreground.bundleIdentifier,
+              AppAccessPolicy.isValidBundleIdentifier(bundleIdentifier) else {
+            throw ToolFailure("The program in front has no valid bundle ID, so MacControl cannot check that it stays in front. No input was sent. Bring another app to the front, then capture the target window again.", .unsupported)
+        }
     }
 
     /// Says that a ref is outdated before the per-app rules, which can only refuse a ref that names no process.
@@ -9827,6 +9841,7 @@ private final class MacControlServer: MCPServer {
         }
         let (checkedTarget, checkedWindow, capture, foregroundBefore, _, _, _) =
             try skyLightInputTarget(args, requireKeyboardRoute: false, policyTool: "mac_mouse")
+        try requireForegroundBundleID(foregroundBefore)
         let expectedTargetIdentity = appAccessPolicyIdentity(target)?.identity
         let expectedForegroundIdentity = appAccessPolicyIdentity(foregroundBefore)?.identity
         guard checkedTarget.processIdentifier == target.processIdentifier,
@@ -9885,6 +9900,12 @@ private final class MacControlServer: MCPServer {
             }
             focus = targetFocus
             try spi.beginTargetFocus(targetFocus)
+            // Text views and many controls ignore the first click in a window that is not key. A floating window,
+            // such as a list of results, could close when the key window changes, so it is clicked as it is.
+            if window.screenWindow.windowLayer == 0 {
+                try spi.makeTargetWindowKey(targetFocus)
+                usleep(10_000)
+            }
             _ = try validateSkyLightInputContext(target, window: window, capture: capture)
             for pair in pairs {
                 try cancellation.check()
@@ -10698,6 +10719,7 @@ private final class MacControlServer: MCPServer {
         case .unavailable:
             throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
         case .managed:
+            try requireForegroundBundleID(foregroundBefore)
             guard let operations = AppAccessPolicyEnforcement.requiredNativeInputOperations(
                 tool: toolName, background: true, consumesScreenshotBaseline: true),
                   operations == [.observation, .backgroundInput],
@@ -11816,6 +11838,7 @@ private final class MacControlServer: MCPServer {
         guard spi.keyboardCapability.isAvailable else {
             throw ToolFailure("key_method=sky_key is unavailable: \(spi.keyboardCapability.unavailableReason); no key was sent.", .unsupported)
         }
+        try requireForegroundBundleID(foreground)
         let expectedTargetIdentity = appAccessPolicyIdentity(target)?.identity
         let expectedForegroundIdentity = appAccessPolicyIdentity(foreground)?.identity
         var focus: SkyLightTargetFocus?
