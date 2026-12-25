@@ -327,7 +327,7 @@
   "Stop and restart every agent and MCP client connected to MacControl before returning control. At least one of them still runs a Helper from before MacControl 0.128.21, which can use an old screenshot or Accessibility reference and cannot tell which app you are using.": "交還控制權前，請先停止並重新啟動所有連線至 MacControl 的代理與 MCP 用戶端。其中至少一個仍在執行 MacControl 0.128.21 以前的 Helper，它可能使用過期的截圖或輔助使用參照，也無法分辨你正在使用哪個 App。",
   "Confirm Pause": "確認暫停",
   "Stop Queued MacControl Input": "停止已排入佇列的 MacControl 輸入",
-  "An action that has already started still finishes.": "已經開始的操作仍會完成。",
+  "Typing, clicks and drags stop at once. Other actions that have started still finish.": "打字、點擊與拖曳會立刻停止。其他已經開始的操作仍會完成。",
   "New input is blocked while the pause is confirmed.": "確認暫停期間，新的輸入會被阻擋。",
   "New input from agents is blocked.": "代理的新輸入已被封鎖。",
   "Agents must look at an app again before using it.": "代理必須先重新查看 App 才能操作。",

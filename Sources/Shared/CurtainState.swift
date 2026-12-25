@@ -444,6 +444,12 @@ struct UserHandoffState: Equatable {
 enum UserHandoffInputGate {
     static func blocksMutation(state: UserHandoffState) -> Bool { state.isPaused }
 
+    /// Pointer and keyboard input that a stop ends partway, releasing what it holds down. Window moves, browser
+    /// commands and pastes have their own steps to undo or confirm, so they finish and the pause waits for them.
+    static func endsRunningInput(tool: String) -> Bool {
+        ["mac_computer_use", "mac_mouse", "mac_scroll", "mac_type_text", "mac_key"].contains(tool)
+    }
+
     static func blocksTermination(isPaused: Bool, isChanging: Bool, isAcknowledged: Bool) -> Bool {
         isChanging || (isPaused && !isAcknowledged)
     }
