@@ -352,6 +352,17 @@ struct SkyLightWindowCaptureTests {
             windowServerFrame: targetFrame.offsetBy(dx: 1, dy: 0), requirements: requirements),
             "the final pre-capture WindowServer geometry recheck must refuse changed bounds")
 
+        let window = CGRect(x: 560, y: 60, width: 900, height: 700)
+        let sheet = CGRect(x: 570, y: 186, width: 880, height: 448)
+        precondition(SkyLightWindowCapture.attachedWindowsStayInside(window, others: []),
+                     "a window on its own keeps its coordinates")
+        precondition(SkyLightWindowCapture.attachedWindowsStayInside(window, others: [sheet, window]),
+                     "a sheet inside its window may be drawn with it")
+        precondition(!SkyLightWindowCapture.attachedWindowsStayInside(sheet, others: [window]),
+                     "a sheet must not be captured together with the larger window behind it")
+        precondition(!SkyLightWindowCapture.attachedWindowsStayInside(window, others: [sheet, sheet.offsetBy(dx: 100, dy: 0)]),
+                     "one attached window that sticks out moves the whole picture")
+
         print("SkyLight window capture tests passed")
     }
 }

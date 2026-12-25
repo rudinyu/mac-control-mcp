@@ -11,6 +11,11 @@
   const maximumDownloadRefs = 32;
   const downloadRefLifetimeMs = 30 * 60 * 1000;
   const downloadDestinationLabel = "browser_default_downloads";
+  const downloadAPIMissingMessage = "Download tracking is allowed, but the browser has not made it available to the extension yet. Turn the extension off and on, then retry.";
+  const grantedOriginsKey = "maccontrolGrantedOriginsV1";
+  const maximumGrantedOrigins = 200;
+  const pendingGrantLifetimeMs = 5 * 60 * 1000;
+  let pendingGrant = null;
   let memoryDownloadEntries = [];
   let nativePort = null;
   let nativeReady = false;
@@ -19,6 +24,7 @@
   let connectingPromise = null;
   let reconnectTimer = null;
   let safariPolling = false;
+  const snapshotReadMessage = "Page snapshot read.";
   const otherProfileMessage = "Another profile of this browser is connected to MacControl. Close that profile or turn its extension off, then reopen this popup.";
 
   function setStatus(state, message) {
@@ -45,7 +51,8 @@
     try {
       const url = new URL(rawURL);
       if (url.protocol !== "https:" && url.protocol !== "http:") return null;
-      return `${url.origin}/*`;
+      // A Firefox rule with a port never matches a page, so Firefox grants a host with all its ports.
+      return browserName === "firefox" ? `${url.protocol}//${url.hostname}/*` : `${url.origin}/*`;
     } catch { return null; }
   }
 
@@ -80,8 +87,12 @@
   }
 
   function downloadTrackingSupported() {
-    return browserName !== "safari" && typeof api.downloads?.download === "function" &&
-      typeof api.downloads?.search === "function";
+    return browserName !== "safari";
+  }
+
+  // Browsers hide this API until the optional downloads permission is granted.
+  function downloadAPIReady() {
+    return typeof api.downloads?.download === "function" && typeof api.downloads?.search === "function";
   }
 
   async function downloadPermissionGranted() {
@@ -169,6 +180,9 @@
       if (!await downloadPermissionGranted()) {
         return downloadStartResult(base, request, "permission_required", "Enable download tracking from the browser extension popup before starting a download.", { userActionRequired: true });
       }
+      if (!downloadAPIReady()) {
+        return downloadStartResult(base, request, "unavailable", `${downloadAPIMissingMessage} No download was started.`, { userActionRequired: true });
+      }
       const storedEntries = await readDownloadEntries();
       const now = Date.now();
       entries = storedEntries.filter(entry => validDownloadEntry(entry) && now >= entry.created_at &&
@@ -252,6 +266,10 @@
       return downloadStatusResult(base, request, "permission_required", "The original site or optional downloads permission is no longer granted.", { userActionRequired: true });
     }
 
+    if (!downloadAPIReady()) {
+      return downloadStatusResult(base, request, "unavailable", downloadAPIMissingMessage, { userActionRequired: true });
+    }
+
     let items;
     try { items = await call(api.downloads, "search", { id: entry.download_id }); }
     catch {
@@ -283,7 +301,47 @@
   async function hasSitePermission(url) {
     const pattern = originPattern(url);
     if (!pattern) return false;
-    return await call(api.permissions, "contains", { origins: [pattern] });
+    if (await call(api.permissions, "contains", { origins: [pattern] }) !== true) return false;
+    // Firefox's own grant covers every port of the host. Use only the exact origins the user chose in the popup.
+    return browserName !== "firefox" || (await readGrantedOrigins()).includes(pageOrigin(url));
+  }
+
+  async function readGrantedOrigins() {
+    const stored = await call(api.storage.local, "get", grantedOriginsKey);
+    const origins = stored?.[grantedOriginsKey];
+    return Array.isArray(origins) ? origins.filter(origin => typeof origin === "string") : [];
+  }
+
+  async function rememberGrantedOrigin(origin) {
+    const pattern = originPattern(origin);
+    if (!pattern || pageOrigin(origin) !== origin) return;
+    if (await call(api.permissions, "contains", { origins: [pattern] }) !== true) return;
+    const others = (await readGrantedOrigins()).filter(candidate => candidate !== origin);
+    await call(api.storage.local, "set", { [grantedOriginsKey]: [...others, origin].slice(-maximumGrantedOrigins) });
+  }
+
+  // The browser's permission prompt can close the popup before it hears the answer, so finish its work here.
+  async function permissionsAdded(added) {
+    const pending = pendingGrant;
+    if (browserName === "firefox" && pending && Date.now() - pending.at < pendingGrantLifetimeMs &&
+        added?.origins?.includes(originPattern(pending.origin))) {
+      pendingGrant = null;
+      await rememberGrantedOrigin(pending.origin);
+    }
+    return await ensureConnected();
+  }
+
+  function fromPopup(sender) {
+    return typeof sender?.url === "string" && typeof api.runtime.getURL === "function" &&
+      sender.url.split(/[?#]/, 1)[0] === api.runtime.getURL("popup/popup.html");
+  }
+
+  async function popupConnect(message, sender) {
+    if (browserName === "firefox" && typeof message.origin === "string" && fromPopup(sender)) {
+      pendingGrant = null;
+      await rememberGrantedOrigin(message.origin);
+    }
+    return await ensureConnected();
   }
 
   function scheduleReconnect(delayMs) {
@@ -561,10 +619,10 @@
               message: "The tab navigated or its authorization changed while reading visible page content. Take a new snapshot and retry." };
           }
           const { document_identity: _documentIdentity, ...visibleResult } = result;
-          return { ...base, ...visibleResult, ok: true, tab_id: request.tab_id,
+          return { ...base, message: snapshotReadMessage, ...visibleResult, ok: true, tab_id: request.tab_id,
             url: redactURL(currentTab.url || ""), title: currentTab.title || "" };
         }
-        return { ...base, ...result, ok: true, tab_id: request.tab_id, url: redactURL(tab.url || ""), title: tab.title || "" };
+        return { ...base, message: snapshotReadMessage, ...result, ok: true, tab_id: request.tab_id, url: redactURL(tab.url || ""), title: tab.title || "" };
       }
       if (request.command === "action") {
         await executeAgent(request.tab_id);
@@ -600,11 +658,18 @@
     }
   }
 
-  api.runtime.onMessage.addListener(message => {
-    if (message?.kind === "maccontrol-connect") return ensureConnected();
+  api.runtime.onMessage.addListener((message, sender) => {
+    if (message?.kind === "maccontrol-connect") return popupConnect(message, sender);
+    if (message?.kind === "maccontrol-grant-pending" && fromPopup(sender)) {
+      pendingGrant = typeof message.origin === "string" ? { origin: message.origin, at: Date.now() } : null;
+      return Promise.resolve(status());
+    }
     if (message?.kind === "maccontrol-status") return Promise.resolve(status());
     return undefined;
   });
+  if (browserName !== "safari") {
+    api.permissions?.onAdded?.addListener(added => { permissionsAdded(added).catch(() => {}); });
+  }
   api.runtime.onStartup?.addListener(() => { ensureConnected(); });
   api.runtime.onInstalled?.addListener(() => { ensureConnected(); });
   globalThis.MacControlBrowser = { connect, ensureConnected, status };

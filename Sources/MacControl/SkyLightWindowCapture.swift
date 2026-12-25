@@ -3,6 +3,7 @@ import AppKit
 import CoreGraphics
 import Darwin
 import Foundation
+import ScreenCaptureKit
 
 /// A narrowly scoped, runtime-only bridge for capturing one already-authorized window backing store.
 ///
@@ -202,6 +203,66 @@ enum SkyLightWindowCapture {
     }
 
     /// Reads public Quartz metadata for exactly one window. Missing or ambiguous metadata is a refusal.
+    /// ScreenCaptureKit draws a window together with its sheets and other attached windows, and a sheet together with the
+    /// window that it is attached to. If any of them reaches outside the target, the whole group is scaled into the
+    /// target's size and no point in the image matches the screen. No public API tells which windows are attached, so
+    /// every other window of the app counts.
+    static func attachedWindowsStayInside(_ target: CGRect, others: [CGRect]) -> Bool {
+        let allowed = target.insetBy(dx: -1, dy: -1)
+        return others.allSatisfy { allowed.contains($0) }
+    }
+
+    /// Whether the window can be captured together with its attached windows and keep its coordinates. False if unknown.
+    static func canCaptureWithAttachedWindows(windowID: CGWindowID, ownerPID: pid_t) -> Bool {
+        guard let raw = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        var target: CGRect?
+        var others: [CGRect] = []
+        for item in raw where (item[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == ownerPID {
+            guard let id = (item[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+                  let bounds = item[kCGWindowBounds as String] as? [String: Any],
+                  let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary) else { return false }
+            if id == windowID { target = frame }
+            // A window that may not be shared is never drawn. A fully transparent one still moves the picture.
+            else if (item[kCGWindowSharingState as String] as? NSNumber)?.intValue != 0 { others.append(frame) }
+        }
+        guard let target else { return false }
+        return attachedWindowsStayInside(target, others: others)
+    }
+
+    static let attachedWindowsLeftOutMessage = "A window attached to this one that reaches outside it is not drawn in this image; if you expect one, capture it by its own window_id."
+
+    /// Most apps have several unrelated windows, which the check above cannot tell from attached ones. macOS 26 can
+    /// return the group at its real size, so there it is measured.
+    private static func attachedWindowsFit(windowID: CGWindowID, ownerPID: pid_t, filter: SCContentFilter) async -> Bool {
+        if canCaptureWithAttachedWindows(windowID: windowID, ownerPID: ownerPID) { return true }
+        guard #available(macOS 26.0, *) else { return false }
+        let configuration = SCScreenshotConfiguration()
+        configuration.showsCursor = false
+        configuration.ignoreClipping = true
+        configuration.ignoreShadows = true
+        configuration.dynamicRange = .sdr
+        configuration.includeChildWindows = true
+        guard let group = try? await SCScreenshotManager.captureScreenshot(
+            contentFilter: filter, configuration: configuration).sdrImage else { return false }
+        let scale = CGFloat(filter.pointPixelScale)
+        return abs(CGFloat(group.width) - filter.contentRect.width * scale) <= 1
+            && abs(CGFloat(group.height) - filter.contentRect.height * scale) <= 1
+    }
+
+    /// Captures with the attached windows if they fit, and without them if they do not or if that changed meanwhile.
+    static func captureKeepingCoordinates(
+        windowID: CGWindowID, ownerPID: pid_t, filter: SCContentFilter,
+        capture: (_ includeAttached: Bool) async throws -> CGImage
+    ) async throws -> (image: CGImage, attachedLeftOut: Bool) {
+        if await attachedWindowsFit(windowID: windowID, ownerPID: ownerPID, filter: filter) {
+            let image = try await capture(true)
+            if await attachedWindowsFit(windowID: windowID, ownerPID: ownerPID, filter: filter) { return (image, false) }
+        }
+        return (try await capture(false), true)
+    }
+
     static func publicQuartzWindow(windowID: CGWindowID, ownerPID: pid_t) -> QuartzWindow? {
         guard let raw = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowID) as? [[String: Any]] else {
             return nil

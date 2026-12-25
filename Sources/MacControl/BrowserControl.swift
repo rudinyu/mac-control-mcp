@@ -47,6 +47,15 @@ func browserActionFallbackValue(
 }
 
 private let browserFileInputVisualFallbackMessage = "Take a fresh mac_computer_use screenshot of the browser, then use its screenshot-anchored visual UI to open the native file chooser and select only the user-designated file. This action does not select or upload files."
+
+/// Extensions before 1.0.1 send no message with a snapshot that was read.
+func browserReplyMessage(_ result: [String: Any]) -> String {
+    if let message = result["message"] as? String { return message }
+    guard browserContentBooleanValue(result["connected"] ?? NSNull()) == true else { return "Browser connection is unavailable." }
+    return browserContentBooleanValue(result["ok"] ?? NSNull()) == true
+        ? "The browser answered the request." : "The browser answered without details."
+}
+
 private let browserAccessPolicyDenialMessage = "The browser request is denied by the local app access policy."
 
 private func isExactBrowserLivenessAcknowledgement(_ response: [String: Any], browser: String,
@@ -801,32 +810,36 @@ final class BrowserControl {
 
     private func policyDenied(_ name: String, browser: String,
                               arguments: [String: Any]) -> [String: Any] {
+        let refusal = AppAccessPolicyEnforcement.browserProcessRefusal(
+            state: AppApprovalStore.policy(), browserKind: browser, tool: name,
+            processIdentity: currentBrowserProcessIdentity(browserKind: browser))
+        let message = refusal ?? browserAccessPolicyDenialMessage
         switch name {
         case "mac_browser_tabs":
             return toolResult(["browser": browser, "source": "mac-control", "connected": false,
-                               "user_action_required": false, "busy": false, "owner_active": false,
-                               "tabs": [], "message": browserAccessPolicyDenialMessage])
+                               "user_action_required": refusal != nil, "busy": false, "owner_active": false,
+                               "tabs": [], "message": message])
         case "mac_browser_snapshot":
             return toolResult(["browser": browser, "source": "mac-control", "connected": false,
-                               "user_action_required": false, "busy": false, "owner_active": false,
+                               "user_action_required": refusal != nil, "busy": false, "owner_active": false,
                                "tab_id": arguments["tab_id"] as? Int ?? 0, "url": "", "title": "",
                                "items": [], "truncated": false,
-                               "message": browserAccessPolicyDenialMessage])
+                               "message": message])
         case "mac_browser_action":
             return invalidAction(browser: browser, tabID: arguments["tab_id"],
-                                 action: arguments["action"], message: browserAccessPolicyDenialMessage)
+                                 action: arguments["action"], message: message)
         case "mac_browser_navigate":
             return invalidNavigation(browser: browser, tabID: arguments["tab_id"],
                                      url: nil,
-                                     message: browserAccessPolicyDenialMessage)
+                                     message: message)
         case "mac_browser_download":
             return invalidDownload(browser: browser, tabID: arguments["tab_id"],
-                                   message: browserAccessPolicyDenialMessage)
+                                   message: message)
         case "mac_browser_download_status":
             return invalidDownloadStatus(browser: browser, tabID: arguments["tab_id"],
-                                         message: browserAccessPolicyDenialMessage)
+                                         message: message)
         default:
-            return invalid(browser: browser, message: browserAccessPolicyDenialMessage)
+            return invalid(browser: browser, message: message)
         }
     }
 
@@ -1284,7 +1297,7 @@ final class BrowserControl {
                                "connected": result["connected"] ?? false,
                                "user_action_required": result["user_action_required"] ?? false,
                                "busy": result["busy"] ?? false, "owner_active": result["owner_active"] ?? false,
-                               "tabs": result["tabs"] ?? [], "message": result["message"] ?? "Browser connection is unavailable."])
+                               "tabs": result["tabs"] ?? [], "message": browserReplyMessage(result)])
         }
         if name == "mac_browser_snapshot" {
             var snapshot: [String: Any] = ["browser": result["browser"] ?? browser, "source": result["source"] ?? "mac-control",
@@ -1294,7 +1307,7 @@ final class BrowserControl {
                                            "tab_id": result["tab_id"] ?? arguments["tab_id"] ?? 0, "url": result["url"] ?? "",
                                            "title": result["title"] ?? "", "items": result["items"] ?? [],
                                            "truncated": result["truncated"] ?? false,
-                                           "message": result["message"] ?? "Browser connection is unavailable."]
+                                           "message": browserReplyMessage(result)]
             if includeContent {
                 if let content = result["content"] { snapshot["content"] = content }
                 if let contentTruncated = result["content_truncated"] { snapshot["content_truncated"] = contentTruncated }
@@ -1322,7 +1335,7 @@ final class BrowserControl {
                                            "tab_id": result["tab_id"] ?? arguments["tab_id"] ?? 0, "action": result["action"] ?? action,
                                            "delivered": delivered, "outcome_unknown": outcomeUnknown,
                                            "verified": result["verified"] ?? false,
-                                           "message": result["message"] ?? "Browser connection is unavailable."]
+                                           "message": browserReplyMessage(result)]
             if action == "click",
                let fallback = browserActionFallbackValue(result["fallback"], action: result["action"],
                                                         delivered: result["delivered"],
@@ -1349,7 +1362,7 @@ final class BrowserControl {
                                "url": destinationURL,
                                "delivered": delivered, "outcome_unknown": outcomeUnknown,
                                "verified": false,
-                               "message": result["message"] ?? "Browser connection is unavailable."])
+                               "message": browserReplyMessage(result)])
         }
         if name == "mac_browser_download" {
             let outcomeUnknown = result["outcome_unknown"] as? Bool ?? false
@@ -1365,7 +1378,7 @@ final class BrowserControl {
                                "file_size": result["file_size"] ?? NSNull(),
                                "destination": "browser_default_downloads", "delivered": delivered,
                                "outcome_unknown": outcomeUnknown,
-                               "message": result["message"] ?? "Browser connection is unavailable."])
+                               "message": browserReplyMessage(result)])
         }
         if name == "mac_browser_download_status" {
             return toolResult(["browser": result["browser"] ?? browser, "source": result["source"] ?? "mac-control",
@@ -1377,7 +1390,7 @@ final class BrowserControl {
                                "status": result["status"] ?? "unavailable",
                                "bytes_received": result["bytes_received"] ?? NSNull(),
                                "file_size": result["file_size"] ?? NSNull(), "destination": "browser_default_downloads",
-                               "message": result["message"] ?? "Browser connection is unavailable."])
+                               "message": browserReplyMessage(result)])
         }
         return toolResult(result)
     }

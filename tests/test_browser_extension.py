@@ -35,7 +35,7 @@ class BrowserExtensionTests(unittest.TestCase):
                     self.assertIn("downloads", manifest.get("optional_permissions", []))
                 elif browser == "firefox":
                     self.assertIn("downloads", manifest.get("optional_permissions", []))
-                    self.assertNotIn("storage", manifest.get("permissions", []))
+                    self.assertIn("storage", manifest.get("permissions", []))
                 else:
                     self.assertNotIn("downloads", manifest.get("permissions", []))
                     self.assertNotIn("downloads", manifest.get("optional_permissions", []))
@@ -54,7 +54,8 @@ class BrowserExtensionTests(unittest.TestCase):
         self.assertIn("downloads", chrome["optional_permissions"])
         self.assertIn("downloads", firefox["optional_permissions"])
         self.assertIn("storage", chrome["permissions"])
-        self.assertNotIn("storage", firefox["permissions"])
+        # Firefox cannot match a port, so the extension itself keeps the exact sites that the user chose.
+        self.assertIn("storage", firefox["permissions"])
         self.assertNotIn("downloads", safari.get("permissions", []))
         self.assertNotIn("downloads", safari.get("optional_permissions", []))
         self.assertIn("nativeMessaging", safari["permissions"])

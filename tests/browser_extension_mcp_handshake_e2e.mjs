@@ -276,6 +276,7 @@ function makeChromeAPI(hostChild) {
   };
 
   const permissions = new Proxy({
+    onAdded: { addListener() {} },
     contains(details, callback) {
       permissionCalls.push(details);
       if (JSON.stringify(details) !== JSON.stringify({ permissions: ["nativeMessaging"] })) {

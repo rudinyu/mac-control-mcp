@@ -1,11 +1,11 @@
 {
   "manifest_version": 2,
   "name": "MacControl Browser Bridge",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "icons": { "128": "icons/icon128.png" },
   "description": "Per-site authorized, bounded DOM control for MacControl.",
   "browser_specific_settings": { "gecko": { "id": "maccontrol-browser@openai.example", "strict_min_version": "115.0" } },
-  "permissions": ["activeTab"],
+  "permissions": ["activeTab", "storage"],
   "optional_permissions": ["nativeMessaging", "downloads", "http://*/*", "https://*/*"],
   "background": { "scripts": ["background.js", "shared/background-core.js"], "persistent": true },
   "browser_action": { "default_popup": "popup/popup.html", "default_title": "MacControl site access" }

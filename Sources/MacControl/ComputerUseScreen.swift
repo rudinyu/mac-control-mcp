@@ -41,6 +41,8 @@ enum ComputerUseScreen {
         let captureMethod: String
         /// 0 for an ordinary window, or the floating level of a window the caller named.
         let layer: Int
+        /// Attached windows that reach outside this one were not drawn, to keep its coordinates.
+        var attachedLeftOut = false
     }
 
     struct Frame {
@@ -73,7 +75,8 @@ enum ComputerUseScreen {
                               nativeScale: source.nativeScale,
                               foregroundPID: source.foregroundPID,
                               foregroundProcessStart: source.foregroundProcessStart,
-                              captureMethod: source.captureMethod, layer: source.layer)
+                              captureMethod: source.captureMethod, layer: source.layer,
+                              attachedLeftOut: source.attachedLeftOut)
         return Frame(surface: surface, image: image)
     }
 
@@ -192,11 +195,12 @@ enum ComputerUseScreen {
 
         let image: CGImage
         let method: String
+        var attachedLeftOut = false
         if background {
             let rawImage: CGImage
             let selectedMethod: String
             do {
-                rawImage = try captureScreenCaptureKitWindow(selected, processStart: processStart,
+                (rawImage, attachedLeftOut) = try captureScreenCaptureKitWindow(selected, processStart: processStart,
                                                              nativeFrame: captureFrame,
                                                              display: display, expected: expected,
                                                              deadline: deadline,
@@ -295,7 +299,8 @@ enum ComputerUseScreen {
                               nativeScale: display.backingScale,
                               foregroundPID: foregroundBefore.pid,
                               foregroundProcessStart: foregroundBefore.start,
-                              captureMethod: method, layer: selected.layer ?? 0)
+                              captureMethod: method, layer: selected.layer ?? 0,
+                              attachedLeftOut: attachedLeftOut)
         try checkCaptureDeadline(deadline, cancellation: cancellation)
         try validate(surface, for: currentApp, points: [], keyboard: false)
         try checkCaptureDeadline(deadline, cancellation: cancellation)
@@ -541,7 +546,7 @@ enum ComputerUseScreen {
                                                       display: Display,
                                                       expected: (width: Int, height: Int),
                                                       deadline: ComputerUseWaitDeadline?,
-                                                      cancellation: Cancellation?) throws -> CGImage {
+                                                      cancellation: Cancellation?) throws -> (image: CGImage, attachedLeftOut: Bool) {
         let windowID = selected.id
         let ownerPID = selected.pid
         let targetStart = processStart
@@ -549,7 +554,7 @@ enum ComputerUseScreen {
         let nativeScale = display.backingScale
         do {
             return try awaitScreenCapture(deadline: deadline,
-                                          cancellation: cancellation) { () async throws -> CGImage in
+                                          cancellation: cancellation) { () async throws -> (image: CGImage, attachedLeftOut: Bool) in
                 guard let app = NSRunningApplication(processIdentifier: ownerPID),
                       !app.isTerminated, !app.isHidden,
                       !OperationPromptWindowPolicy.excludesCaptureWindow(bundleIdentifier: app.bundleIdentifier),
@@ -590,19 +595,27 @@ enum ComputerUseScreen {
                       pointPixelScale.isFinite, abs(pointPixelScale - nativeScale) <= 0.01 else {
                     throw NativeWindowGeometryMismatch(description: "ScreenCaptureKit could not prove the full window bounds and native display scale; a reduced Stage Manager thumbnail is not safe for coordinates.")
                 }
-                let configuration = SCStreamConfiguration()
-                configuration.width = expected.width
-                configuration.height = expected.height
-                configuration.showsCursor = false
-                configuration.captureResolution = .best
-                configuration.ignoreShadowsSingleWindow = true
-                configuration.ignoreGlobalClipSingleWindow = true
-                let image = try await SCScreenshotManager.captureImage(contentFilter: filter,
+                let (image, attachedLeftOut) = try await SkyLightWindowCapture.captureKeepingCoordinates(
+                    windowID: windowID, ownerPID: ownerPID, filter: filter) { includeAttached in
+                    let configuration = SCStreamConfiguration()
+                    configuration.width = expected.width
+                    configuration.height = expected.height
+                    configuration.showsCursor = false
+                    configuration.captureResolution = .best
+                    configuration.ignoreShadowsSingleWindow = true
+                    configuration.ignoreGlobalClipSingleWindow = true
+                    if #available(macOS 14.2, *) {
+                        configuration.includeChildWindows = includeAttached
+                    } else if !includeAttached {
+                        throw NativeWindowGeometryMismatch(description: "Another window of the app reaches outside this window, and this macOS version cannot capture the window alone.")
+                    }
+                    return try await SCScreenshotManager.captureImage(contentFilter: filter,
                                                                       configuration: configuration)
+                }
                 guard image.width == expected.width, image.height == expected.height else {
                     throw NativeWindowGeometryMismatch(description: "ScreenCaptureKit returned reduced or mismatched native pixels.")
                 }
-                return image
+                return (image, attachedLeftOut)
             }
         } catch let mismatch as NativeWindowGeometryMismatch {
             throw mismatch

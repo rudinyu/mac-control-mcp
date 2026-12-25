@@ -176,7 +176,9 @@
     return bounds.left >= 0 && bounds.top >= 0 && bounds.right <= width && bounds.bottom <= height;
   }
 
-  function visibleTextElement(element) {
+  // ownText: whether the text is drawn inside the element. A field's name comes from its attributes, and browsers clip
+  // the contents of every text field, menu and file field by default.
+  function visibleTextElement(element, ownText = true) {
     if (textScanState.ancestorCheckLimitReached || !visible(element)) return false;
     const bounds = elementBounds(element);
     if (!bounds || !fullyInsideViewport(bounds)) return false;
@@ -187,7 +189,10 @@
       const axes = overflowAxes(style);
       if (!axes.x && !axes.y) continue;
       // An element can clip its own contents, so its text is not safe to read as a whole.
-      if (current === element) return false;
+      if (current === element) {
+        if (ownText) return false;
+        continue;
+      }
       if (!fullyInsideOverflowClip(bounds, overflowClipBounds(current), axes)) return false;
     }
     return true;
@@ -354,7 +359,9 @@
     }
     if (hasContentEditableAncestor(element) || hasSemanticEditorAncestor(element, true) ||
         element.matches("script,style,template")) return { text: "", budgetLimited: false, withheld: false };
-    if (!visibleTextElement(element)) return { text: "", budgetLimited: false, withheld: true };
+    if (!visibleTextElement(element, !element.matches("input,textarea,select"))) {
+      return { text: "", budgetLimited: false, withheld: true };
+    }
     const label = textAttribute(element);
     if (label.text) return { ...label, withheld: false };
     if (element.getAttribute("aria-label") || element.getAttribute("title") ||
