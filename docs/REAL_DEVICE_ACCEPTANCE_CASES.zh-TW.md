@@ -310,6 +310,24 @@
     - 不碰 Mac，從手機選號碼交還控制權，期限 30 分鐘，`input_paused` 為 false：**PASS。**
     - 「維持暫停」和「都不是」排在最前面：**PASS**（使用者在手機上確認）。
     - 選「都不是」換一組號碼：**PASS**（使用者在手機上確認；工具紀錄不含選擇過程）。
+    - 在 Mac 上點選號碼的兩次都回報 `BUSY`、維持暫停，改從手機的 ChatGPT App 回答才交還：**PASS。**
+    - 選單顯示再次暫停的時間：**PASS**（使用者拍照確認）；選單裡的長說明被截掉，0.128.41 已改成短句。
+    - 請求寫進紀錄檔：**PASS**；檢視器把它算進「整個桌面」，0.128.41 已改成單獨一列。
+    - 限時內結束 MacControl.app，不會跳出暫停中的結束確認，紀錄仍保留期限：**PASS。**關閉期間時間到後操作仍被拒絕：**NOT RUN。**
+  - **0.128.41／build 273 實機紀錄（2026-12-25，同一環境；結果：下列項目 PASS，另有未確認項目）：**
+    - 限時內安裝新版並重開後，期限與驗證器設定都保留：**PASS。**
+    - 紀錄檢視器把交還控制權的請求單獨列成一列，不再算進「整個桌面」：**PASS**（這一列的名稱受欄寬限制，會被截短）。
+    - 簾幕開著且暫停時不詢問，回覆簾幕開著時不能從對話交還，並維持暫停：**PASS**（由 Claude 的連線提出；ChatGPT 的連線未測）。
+    - 選單裡的新短句：**NOT RUN**（使用者尚未確認畫面）。
+    - 發現：`mac_curtain_enable` 在簾幕已開啟時仍回報失敗；macOS 的權限詢問顯示在簾幕上面；簾幕開著時強制結束 MacControl.app 再重開，會照設計恢復簾幕。
+  - **0.128.42／build 274 實機紀錄（2026-12-25，同一環境；結果：PARTIAL）：**
+    - 安裝新版並重開後，暫停與驗證器設定都保留：**PASS。**
+    - 30 秒內用過 Mac 時，`mac_curtain_enable` 回報 `BUSY`，不開簾幕：**PASS。**
+    - 簾幕開著時按住 Esc，黑幕移除，紀錄寫明由 Esc 恢復，代理隨後暫停：**PASS。**黑幕上的提示文字、開啟「有人使用這台 Mac 時鎖定」時不提供 Esc：**NOT RUN。**
+    - `mac_curtain_enable` 在簾幕開啟成功後回報成功：**FAIL**，仍誤報沒有蓋住所有顯示器；0.128.43 已修正，尚未安裝實測。
+    - 從手機的 ChatGPT 對話選錯號碼：不交還、維持暫停，選項關閉，設定檔與視窗都顯示已關閉，視窗寫明是因為選錯號碼：**PASS。**
+    - 選項關閉時不詢問，直接回報已關閉並維持暫停：**PASS**（由 Claude 的連線提出）。
+    - 選錯後重新掃描 QR code 再用、其他螢幕擷取看不到 QR code：**NOT RUN。**
   - 終端機版 Claude Code 的對話詢問、整個螢幕的詢問、「提供『永遠允許』選項」開關、真人點按：**NOT RUN。**
 
 - **本機 managed `mac_window` action-grant 切片（0.128.0/build 232；PR #311 已合併）：**在 AX window read 前驗證目標 PID、process-start 與 bundle ID；`focus` 要求 `foregroundInput`，`move`／`resize`／`minimize`／`restore` 依操作開始時目標是否為前景程序選擇 foreground／background grant，並在每次 AX mutation／activation 前重讀 grant 與身分。Synthetic route、zero-dispatch 與鎖內撤權測試及完整本機 CI 已通過；本機 CI 預設略過 GUI。此切片的 GUI／實機 acceptance：**NOT RUN**。
