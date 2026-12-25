@@ -701,3 +701,5 @@
 **終端機版 Claude Code 的對話詢問（2026-12-26，0.128.61，Claude Code 2.1.352）：**詢問出現在對話裡；拒絕後同一連線不再詢問，允許後截圖成功且不再詢問。使用者第一次想允許，Claude Code 卻送回 decline，MacControl 依設計拒絕；使用說明已補充要用「Accept」送出。第 10 項從未測清單移除，剩 6 項。
 
 **較早的瀏覽器修正實機通過（2026-12-26，Chrome 159、外掛 1.0.2）：**勾選方塊會觸發網頁的變更事件；動作送出後失去回覆時回報結果未知，不重送；同一個 Chrome 的第二個設定檔被拒絕，不影響第一個；持有瀏覽器連線的伺服器結束後，另一個會接手。第 25 項還剩關閉 mac-exec、非 QWERTY 貼上與錄影中要求簾幕，未測清單仍為 6 項。
+
+**關閉 mac-exec 實機通過（2026-12-26，0.128.61）：**使用者在 Sandbox settings 取消勾選 mac-exec 並按 Apply 後，Claude Code、Claude Desktop 與 Codex 的使用者設定都不再有 mac-exec，`claude mcp get` 與 `codex mcp get` 也回報找不到。重新勾選並 Apply 後，三邊的 mac-exec 設定與測試前逐項相同，包括 Codex 的 `tool_timeout_sec`。兩次套用都沒有改變其他 MCP 伺服器的設定。已開啟的對話仍保有原本啟動的 mac-exec 程序；沒有在套用後另開新對話確認工具清單。第 25 項還剩非 QWERTY 貼上與錄影中要求簾幕，未測清單仍為 6 項。
