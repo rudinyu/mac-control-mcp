@@ -320,6 +320,18 @@
     await call(api.storage.local, "set", { [grantedOriginsKey]: [...others, origin].slice(-maximumGrantedOrigins) });
   }
 
+  // Chrome gives connectNative only to scripts that start after the grant, so a running background script must restart.
+  // Only a grant or the popup gets here, so a browser that never offers it cannot cause a loop.
+  async function connectAfterGrant() {
+    if (browserName !== "safari" && typeof api.runtime.connectNative !== "function" &&
+        typeof api.runtime.reload === "function" &&
+        await call(api.permissions, "contains", { permissions: ["nativeMessaging"] })) {
+      api.runtime.reload();
+      return setStatus("connecting", "The extension is restarting to connect to MacControl.");
+    }
+    return await ensureConnected();
+  }
+
   // The browser's permission prompt can close the popup before it hears the answer, so finish its work here.
   async function permissionsAdded(added) {
     const pending = pendingGrant;
@@ -328,7 +340,7 @@
       pendingGrant = null;
       await rememberGrantedOrigin(pending.origin);
     }
-    return await ensureConnected();
+    return await connectAfterGrant();
   }
 
   function fromPopup(sender) {
@@ -341,7 +353,7 @@
       pendingGrant = null;
       await rememberGrantedOrigin(message.origin);
     }
-    return await ensureConnected();
+    return await connectAfterGrant();
   }
 
   function scheduleReconnect(delayMs) {

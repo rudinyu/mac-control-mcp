@@ -9,7 +9,7 @@
 - **NOT IMPLEMENTED**：功能或所需驗收介面尚未實作。不得以手動替代操作宣稱通過。
 - **本次結果**：每個案例記錄截至文件更新時最近一次驗收結果；沒有實際執行者標為 `NOT RUN`，每次實際嘗試另記 `PASS`、`FAIL` 或 `SKIP` 和固定原因碼。
 
-## 尚未實機測試的清單（2026-12-25，核對到 0.128.53，同日實測後更新）
+## 尚未實機測試的清單（2026-12-25，核對到 0.128.54，同日實測後更新）
 
 本清單取代各案例裡零散的「NOT RUN」作為總覽；測完一項就從這裡移除，並在案例內寫下結果。離線測試通過不算在內，Safari 不在範圍。同一案例可能列出多項。
 
@@ -27,17 +27,16 @@
 | 8 | SESSION-01 | 兩個代理同時操作，以及同一 App 的排程 | 要（允許第二個代理） |
 | 9 | PROMPT-01 | 多筆操作並行時橘點持續亮起；代理或 Helper 中途結束後熄滅（單一操作的亮起與熄滅已在 2026-12-25 通過） | 要 |
 
-### 其次：瀏覽器、聊天與其他功能（11 項）
+### 其次：瀏覽器、聊天與其他功能（10 項）
 
 | 編號 | 案例 | 還沒測的部分 | 需要使用者在 Mac 前 |
 |---|---|---|---|
 | 10 | AUTH-01 | 終端機版 Claude Code 在對話裡的詢問 | 要 |
 | 11 | AUTH-01 | 在 ChatGPT 對話裡回答「不允許」後，同一連線不再詢問 | 要 |
 | 12 | BROWSER-02 | Firefox 的長頁面續讀、同網站導覽與未授權轉址（Chrome 已在 2026-12-25 通過） | 先授權外掛 |
-| 13 | BROWSER-03 | 網頁下載（Chrome、Firefox） | 先授權外掛 |
-| 14 | BROWSER-04 | Firefox 的檔案上傳，以及兩個瀏覽器選檔時按取消（Chrome 選檔上傳已在 2026-12-25 通過） | 先授權外掛 |
-| 15 | WORKFLOW-01 | 由 Python 流程執行表單；Firefox 的表單操作（Chrome 逐一呼叫工具已在 2026-12-25 通過） | 先授權外掛與測試程式 |
-| 16 | WORKFLOW-02 | 由 Python 流程等待穩定並輸出差異（Chrome 快照能讀到每次變化） | 先授權外掛與測試程式 |
+| 13 | BROWSER-03 | Firefox 的網頁下載（Chrome 已在 2026-12-25 通過） | 先授權外掛 |
+| 14 | BROWSER-04 | Firefox 的檔案上傳與取消選檔（Chrome 都已在 2026-12-25 通過） | 先授權外掛 |
+| 15 | WORKFLOW-01 | Firefox 的表單操作（Chrome 逐一呼叫工具與 Python 流程都已在 2026-12-25 通過） | 先授權外掛 |
 | 17 | CHAT-WECHAT-01 | 中文等其他介面語言（需要更改 WeChat 的語言） | 要 |
 | 18 | CHAT-VIS-01 | WeChat 畫面 OCR 診斷（會擷取真實聊天畫面） | 先取得同意 |
 | 19 | CHAT-OPEN-01、DIALOG-01 | 由 Python 程式直接連線 | 先授權測試程式 |
@@ -62,18 +61,18 @@
 | 28 | CHAT-VIS-02 | 只靠畫面判斷搜尋欄焦點 | 設計上仍拒絕輸入，沒有可測的功能 |
 | 29 | MENU-02 | 送出展開子選單的動作 | macOS 27.3 的原生選單在讀取時就會填入內容，工具不需要展開 |
 
-### 原始碼 0.128.54 已修正、等待實機確認的問題
+### 0.128.54 與外掛 1.0.2 已修正的問題
 
-2026-12-25 在隔離的 Chrome 159 與 Firefox 162、外掛 1.0.0、已安裝的 0.128.53 找到。0.128.54（build 286）與外掛 1.0.1 已修正並有離線測試；新版 App 已在 2026-12-25 公證並安裝，**但還沒有搭配重新載入的外掛在實機確認**，確認方式寫在各項後面：
+2026-12-25 在隔離的 Chrome 159 與 Firefox 162、外掛 1.0.0、已安裝的 0.128.53 找到。已在 0.128.54（build 286）與外掛 1.0.2 修正。**2026-12-25 在 Chrome 159 實機確認第 1、3、4、5、6 項；第 2 項與 Firefox 的部分還沒有實機確認：**
 
-1. **下載追蹤無法啟用（Chrome、Firefox）。**`downloads` API 要先有權限才會出現，外掛卻先檢查 API 才開放授權按鈕。現在依 manifest 判斷是否支援；權限已開但 API 還沒出現時，回 `unavailable` 並請使用者把外掛關閉再開啟。確認：案例 13。
-2. **Firefox 不能使用帶連接埠的網站。**[Firefox 不支援帶連接埠的比對規則](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Match_patterns)；已在真實的 Firefox 162 引擎確認，不含連接埠的規則能比對任何連接埠。現在向 Firefox 要求整個主機，外掛另外記住使用者在小視窗選擇的完整位址，只使用這些位址。確認：案例 12。
-3. **背景截取附在視窗上的面板時，畫面與座標不符。**原因是系統把面板與它所附的視窗畫在一起再縮小，任何 App 都可能發生。現在附屬視窗超出目標範圍時只畫目標視窗，並在訊息說明；已用合成視窗確認。確認：在案例 14 的選檔面板上用背景模式截圖，核對座標。
-4. **文字欄、選單與檔案欄的名稱是空的。**瀏覽器對這些欄位預設使用 `overflow: clip`，外掛誤以為名稱被裁切。已在真實的 Chrome 159 與 Firefox 162 引擎（無視窗模式）確認：舊版名稱是空的，新版讀得到，欄位內容與密碼欄仍不回傳。確認：案例 15。
+1. **下載追蹤無法啟用（Chrome、Firefox）。**`downloads` API 要先有權限才會出現，外掛卻先檢查 API 才開放授權按鈕。現在依 manifest 判斷是否支援；權限已開但 API 還沒出現時，回 `unavailable` 並請使用者把外掛關閉再開啟。Chrome 已確認可啟用並完成下載。
+2. **Firefox 不能使用帶連接埠的網站。**[Firefox 不支援帶連接埠的比對規則](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Match_patterns)；已在真實的 Firefox 162 引擎確認，不含連接埠的規則能比對任何連接埠。現在向 Firefox 要求整個主機，外掛另外記住使用者在小視窗選擇的完整位址，只使用這些位址。待確認：案例 12。
+3. **背景截取附在視窗上的面板時，畫面與座標不符。**原因是系統把面板與它所附的視窗畫在一起再縮小，任何 App 都可能發生。現在附屬視窗超出目標範圍時只畫目標視窗，並在訊息說明；已在 Chrome 的選檔面板確認背景與前景截圖的位置相同。背景點擊仍不會讓這個面板反應，工具回報結果未知；要用 `background:false` 操作。
+4. **文字欄、選單與檔案欄的名稱是空的。**瀏覽器對這些欄位預設使用 `overflow: clip`，外掛誤以為名稱被裁切。已在真實的 Chrome 159 與 Firefox 162 引擎（無視窗模式）確認：舊版名稱是空的，新版讀得到，欄位內容與密碼欄仍不回傳。Chrome 已實機確認。
 5. **同一瀏覽器開著兩個程序時，拒絕訊息會誤導。**現在說明有多個程序、請結束多餘的，並表示沒有送出任何動作；瀏覽器沒有開啟時也會明說。
 6. **成功的網頁快照附上錯誤訊息。**現在回「Page snapshot read.」。
 
-另外修正一個閱讀程式時發現的問題：瀏覽器的權限視窗可能關閉外掛小視窗，使授權後沒有連線。現在由背景程式在取得權限時連線。
+另外修正授權後沒有連線的問題。外掛 1.0.1 在 Chrome 實測仍會發生：已在執行的背景程式在授權後拿不到 `connectNative`，要重開瀏覽器才會連線。外掛 1.0.2 在授權後自動重新載入一次，之後打開小視窗也會重試；2026-12-25 在全新設定檔確認，授權後不必重開 Chrome 就連線。
 
 0.128.53 的兩項訊息修正已在 2026-12-25 實機確認，見 AUTH-01；其中沒有指定 App 的 `mac_scroll` 回覆只有離線測試，未在實機確認。
 
@@ -82,16 +81,16 @@
 編號對應上面的清單。每一輪開始前由代理準備好合成視窗，使用者照畫面上的提示操作。
 
 1. **授權詢問剩下的部分（4、5）：**使用者在詢問視窗點「允許」或「不允許」。測完把選擇重設。
-2. **瀏覽器外掛（12 到 16）：**0.128.54 已安裝；使用者載入外掛 1.0.1 並授權本機測試網站，其餘由代理執行；順便確認上面 6 項修正。測試期間要先結束平常使用的同一個瀏覽器。
+2. **Firefox 外掛（12 到 15）：**0.128.54 已安裝；使用者載入外掛 1.0.2 並授權本機測試網站，其餘由代理執行；順便確認上面第 1、2、4 項。測試期間要先結束平常使用的同一個瀏覽器。
 3. **對話裡的詢問（10、11）與第二個代理（8）：**需要另外開啟終端機版 Claude Code 或 ChatGPT。第二個代理連上後，順便看橘點（9）。
 4. **控制權剩下的部分（1、2）：**捲動、切換視窗，以及輸入進行中停止。
 5. **會改變設定的項目（3、6、7、17、20）：**每一項開始前先說明會改什麼、怎麼還原，並個別取得同意。
 
 ### 42 個案例的整體狀態
 
-- **主要步驟已實機測完（22 個）：**ACC-PRE-01、CHAT-LINE-01、OBS-02、VIS-01、VIS-02、REGION-01、REGION-02、AX-TEXT-01、MENU-01、DOCK-01、DIALOG-02、DIALOG-03、CLIP-01、TL-01、TL-02、TIMELINE-01、INPUT-BG-01、OBS-01、WIN-01、CURTAIN-01、BROWSER-01、DIAG-01。ACC-PRE-01 是每次測試前的檢查；CHAT-LINE-01 的搜尋欄輸入與讀回，另由 CHAT-OPEN-01 在 LINE 26.7.0 通過；CLIP-01 測完的結論是，原生 App 在背景通常不處理 Command-V，工具會如實回報。
-- **部分通過（11 個）：**CHAT-WECHAT-01、CHAT-OPEN-01、HANDOFF-01、AUTH-01、BROWSER-02、BROWSER-04、MENU-02、DIALOG-01、GESTURE-01、CLIP-02、PROMPT-01。
-- **還沒有實機結果（9 個）：**CHAT-VIS-01、CHAT-VIS-02、VDISP-01、SESSION-01、BROWSER-03、WORKFLOW-01、WORKFLOW-02、ADAPTER-01、ADAPTER-02。
+- **主要步驟已實機測完（23 個）：**ACC-PRE-01、CHAT-LINE-01、OBS-02、VIS-01、VIS-02、REGION-01、REGION-02、AX-TEXT-01、MENU-01、DOCK-01、DIALOG-02、DIALOG-03、CLIP-01、TL-01、TL-02、TIMELINE-01、INPUT-BG-01、OBS-01、WIN-01、CURTAIN-01、BROWSER-01、DIAG-01、WORKFLOW-02。ACC-PRE-01 是每次測試前的檢查；CHAT-LINE-01 的搜尋欄輸入與讀回，另由 CHAT-OPEN-01 在 LINE 26.7.0 通過；CLIP-01 測完的結論是，原生 App 在背景通常不處理 Command-V，工具會如實回報。
+- **部分通過（13 個）：**CHAT-WECHAT-01、CHAT-OPEN-01、HANDOFF-01、AUTH-01、BROWSER-02、BROWSER-03、BROWSER-04、WORKFLOW-01、MENU-02、DIALOG-01、GESTURE-01、CLIP-02、PROMPT-01。
+- **還沒有實機結果（6 個）：**CHAT-VIS-01、CHAT-VIS-02、VDISP-01、SESSION-01、ADAPTER-01、ADAPTER-02。
 
 ## 全案例安全條件
 
@@ -836,6 +835,7 @@
 
 ### BROWSER-03：Chrome／Firefox 本機合成下載
 
+- **Chrome 重測（2026-12-25，已公證安裝的 0.128.54／build 286、外掛 1.0.2，隔離 profile 與 `127.0.0.1` 合成網站）：PASS；Firefox NOT RUN。**下載回報 `started` 後讀到 `complete`，大小與 SHA-256 相符，receiver 收到一次；未授權的目的地被拒絕，沒有收到請求。使用者剛用過 Chrome 時，工具先要求重新觀察，沒有送出。
 - **最近實機結果（2026-12-25，已安裝的 0.128.53／build 285、外掛 1.0.0，隔離 profile 與 `127.0.0.1` 合成網站）：無法測試。**兩個瀏覽器的下載授權按鈕都無法使用，工具回報 `unsupported`、`delivered:false`，receiver 沒有收到請求。
 - **狀態：部分完成（Chrome／Firefox 離線下載與 managed dispatch-time grant／identity contract PASS；Swift enforcement contract PASS、`tests/test_browser_extension.py` 25/25；實際瀏覽器／receiver hash 尚未驗收；Safari：OUT OF SCOPE）；live 結果：NOT RUN。**
 - **環境與前置條件：**隔離 browser profile；local server 提供固定小檔和完整接收端雜湊；Chrome／Firefox 的 `downloads` 權限已由使用者事先授予。
@@ -846,6 +846,7 @@
 
 ### BROWSER-04：網頁檔案上傳
 
+- **Chrome 重測（2026-12-25，已公證安裝的 0.128.54／build 286、外掛 1.0.2，隔離 profile 與 `127.0.0.1` 合成網站）：取消選檔 PASS。**按取消後面板關閉，`file_selected` 為 false，receiver 沒有收到上傳。背景截圖的座標正確；背景點擊沒有讓面板反應，工具回報結果未知，改用 `background:false` 一次完成。
 - **最近實機結果（2026-12-25，已安裝的 0.128.53／build 285、外掛 1.0.0，隔離 profile 與 `127.0.0.1` 合成網站）：Chrome 159 選檔上傳 PASS；取消選檔與 Firefox NOT RUN。**檔案欄的 `click` 在送出前被拒絕並回報 `computer_use_visual`；未選檔時按上傳，receiver 沒有收到檔案。以前景模式的 `mac_computer_use` 選取合成檔案後，`file_selected` 由 false 變 true，快照不含檔名；上傳一次，receiver 收到一筆且雜湊相符。背景模式的面板截圖座標錯誤，沒有用來點擊。
 - **狀態：本機合成 workflow composition 與完整 local CI PASS；native-panel GUI／真實瀏覽器與實機驗收仍 NOT RUN。**`tests/test_browser_extension.py` 26/26、`tests/test_synthetic_upload_receiver.py` 9/9、更新後 `tests/test_browser_upload_contract_integration.py` 10/10、`tests/test_maccontrol_native_app_workflow.py` 66/66 通過。完整本機 `scripts/ci.sh` 在隔離 checkout 以 Python 3.15.3、Xcode 27.3 host-permitted 執行 exit 0；GitHub Actions workflow 未觸發。native-panel opt-in GUI fixture 因 local server Accessibility permission unavailable 安全 SKIP，沒有要求或修改權限；browser GUI／實際選檔／receiver hash 仍未驗收。**
 - **視覺交接離線合約：**合成 DOM fixture 核對 `input[type=file]` 的 `click` 在 DOM click 前回 `delivered:false`、`outcome_unknown:false`、`verified:false`、`fallback:"computer_use_visual"`，且不讀取或回傳本機路徑、檔名或 bytes sentinel；Swift contract fixture 只接受 `action=click`、固定 fallback enum，且三個狀態值都是精確 JSON boolean false。MCP schema 僅列出固定 fallback enum。這不是選檔或上傳通過紀錄。
@@ -861,6 +862,7 @@
 
 ### WORKFLOW-01：在真實 MCP session 上跑本機合成表單流程
 
+- **Python 流程（2026-12-25，已公證安裝的 0.128.54／build 286、外掛 1.0.2，隔離 profile 與 `127.0.0.1` 合成網站）：Chrome 159 PASS；Firefox NOT RUN。**由 Python 直接連線。導覽、填寫、勾選、選單、送出與讀回都完成，receiver 恰好收到一筆且內容相符。找不到、兩個同名與中途取消時，都在動作前停止，receiver 沒有變化。stale ref 與未知結果只有離線測試。
 - **最近實機結果（2026-12-25，已安裝的 0.128.53／build 285、外掛 1.0.0，隔離 profile 與 `127.0.0.1` 合成網站）：Chrome 159 逐一呼叫工具 PASS；Python 流程與 Firefox NOT RUN。**填寫、勾選與選單都有讀回確認，送出一次，receiver 收到一筆且內容相符。
 - **狀態：本機 host relay synthetic E2E PASS；live known issue（真實 browser-to-MCP fixture 尚未執行）；本次 browser 結果：NOT RUN，未啟動瀏覽器。**除 38 項 Swift wire assertions 外，預設 `scripts/ci.sh` 會啟動編譯出的 production `mac-control-browser-host`，確認 test-scoped socket 繼承、Chrome hello／ready handshake，以及一筆 synthetic request/response 只轉送一次。使用說明：[Browser workflows](COMPUTER_WORKFLOWS.zh-TW.md)。
 - **所需隔離 seam：**專用 MCP server 與測試瀏覽器必須使用相同的 `MACCONTROL_BROWSER_BRIDGE_SOCKET_PATH`，另需專用 native-host manifest 和隔離 profile；socket 父目錄需預先建立為目前使用者擁有的 `0700` 目錄，listener 與 client connection 都會 fail closed 驗證。合成 E2E 只直接啟動 production host process，不證明瀏覽器啟動 host 時的環境繼承、manifest/profile 或 extension permission；它不建立 manifest、不修改瀏覽器設定。隔離 profile 的 `nativeMessaging` 與 localhost site permission 必須預先存在；runner 不要求、不自動授予權限。
@@ -872,6 +874,7 @@
 
 ### WORKFLOW-02：等待變更穩定與 snapshot diff opt-in
 
+- **Python 流程（2026-12-25，已公證安裝的 0.128.54／build 286、外掛 1.0.2，隔離 profile 與 `127.0.0.1` 合成網站）：Chrome 159 PASS。**兩次變更都等到穩定，差異只列出增加與移除的控制項，不含 ref、網址或分頁編號；頁面沒有變化時逾時且沒有差異。循環、截斷與傳輸錯誤只有離線測試。
 - **最近實機結果（2026-12-25，已安裝的 0.128.53／build 285、外掛 1.0.0，隔離 profile 與 `127.0.0.1` 合成網站）：Python 流程 NOT RUN。**Chrome 159 的連續快照依序讀到變更前、變更中與變更後的控制項；沒有測試穩定判斷與差異輸出。
 - **狀態：KNOWN ISSUE（sync／async fake-transport 整合、穩定性、opt-in diff、隱私與失敗路徑測試已完成並合併；WORKFLOW-01 的 socket seam 與 production Native Messaging host→synthetic broker E2E 已完成，但 browser-launched host、browser profile／manifest、extension 與 MCP fixture 尚未做端到端驗收）；本次結果：NOT RUN，未啟動瀏覽器。**參考：[PR #77](https://github.com/rudinyu/mac-control-mcp/pull/77)。
 - **環境與前置條件：**僅在 WORKFLOW-01 的隔離 bridge seam 與 live fixture ready，且相關實作已完成 review/validation 後執行；baseline 和 changed controls 全是合成資料。
