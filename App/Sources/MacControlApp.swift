@@ -243,7 +243,7 @@ private struct MenuContent: View {
             } else {
                 Button { handoff.pause() } label: {
                     MenuLabel(Text("Stop Queued MacControl Input"), notes: [
-                        String(localized: "An action that has already started still finishes."),
+                        String(localized: "Typing, clicks and drags stop at once. Other actions that have started still finish."),
                         String(localized: "New input is blocked while the pause is confirmed."),
                     ])
                 }

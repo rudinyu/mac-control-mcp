@@ -43,6 +43,16 @@ struct ComputerUsePostActionWaitTests {
         }
         precondition(cancellationObserved, "cancellation during the delay must stop before capture")
 
+        let stopped = Cancellation()
+        var stopObserved = false
+        do {
+            try ComputerUsePostActionWait.wait(5_000, cancellation: stopped, nowNanoseconds: { 0 },
+                                               sleepNanoseconds: { _ in stopped.stopCheck = { throw ToolFailure("stopped", .setup) } })
+        } catch let failure as ToolFailure {
+            stopObserved = failure.kind == .setup
+        }
+        precondition(stopObserved, "the user's stop during the delay must end it")
+
         print("Computer-use post-action wait tests passed")
     }
 

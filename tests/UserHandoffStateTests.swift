@@ -18,6 +18,7 @@ struct UserHandoffStateTests {
         observationsStayScopedAfterHandoff()
         acknowledgedPauseRetainsTheSharedInputLock(at: root)
         queuedHelperAcquiresAfterPauseAndRefusesDispatch(at: root)
+        stopEndsInputThatIsRunning(at: root)
         limitedReturnEndsByItself(at: root)
         corruptStateFailsClosed(at: root)
 
@@ -291,6 +292,38 @@ struct UserHandoffStateTests {
             }
         } catch {
             check("limited returns can be saved: \(error)", false)
+        }
+    }
+
+    private static func stopEndsInputThatIsRunning(at root: URL) {
+        for tool in ["mac_computer_use", "mac_mouse", "mac_scroll", "mac_type_text", "mac_key"] {
+            check("a stop ends running input: \(tool)", UserHandoffInputGate.endsRunningInput(tool: tool))
+        }
+        // These undo or confirm their own steps, so the pause waits for them instead.
+        for tool in ["mac_agent_display", "mac_browser_action", "mac_paste_clipboard", "mac_window", "mac_screenshot"] {
+            check("a stop lets this finish: \(tool)", !UserHandoffInputGate.endsRunningInput(tool: tool))
+        }
+        do {
+            struct Stopped: Error {}
+            let cancellation = Cancellation()
+            cancellation.stopCheck = {
+                if UserHandoffInputGate.blocksMutation(state: try UserHandoffStateStore.read(at: root)) { throw Stopped() }
+            }
+            try UserHandoffStateStore.write(UserHandoffState(isPaused: false, epoch: UUID()), at: root)
+            try cancellation.check()
+            try UserHandoffStateStore.write(UserHandoffState(isPaused: true, epoch: UUID()), at: root)
+            do {
+                try cancellation.check()
+                check("a saved stop is noticed at the next check", false)
+            } catch { check("a stop is not reported as a client's cancellation", error is Stopped) }
+            check("a stop does not mark the request as cancelled", !cancellation.isCancelled)
+            cancellation.cancel()
+            do {
+                try cancellation.check()
+                check("a cancelled request stops", false)
+            } catch { check("a client's cancellation comes first", error is CancelledError) }
+        } catch {
+            check("a stop can be saved while input runs: \(error)", false)
         }
     }
 

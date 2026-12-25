@@ -274,6 +274,9 @@ private enum TargetProcessSchedulerTests {
         check("every shared input wait stops as soon as the user has control",
               source.components(separatedBy: "stopWaiting: userHandoffIsPaused").count - 1 == 4
                 && source.contains("guard !userHandoffIsPaused() else {"))
+        check("a stop also ends pointer and keyboard input that is already running",
+              source.contains("if UserHandoffInputGate.endsRunningInput(tool: name) {\n                    cancellation.stopCheck = {")
+                && source.components(separatedBy: "cancellation.stopCheck = ").count - 1 == 1)
         check("a wait that never read the app does not report that nothing matched",
               source.contains("if userHandoffIsPaused(), try inputLockIsTaken() { throw lockTimeoutFailure(busyMessage: busyMessage) }")
                 && source.contains("guard checked else { throw lockTimeoutFailure(busyMessage: busyMessage) }"))
