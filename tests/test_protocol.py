@@ -1,3 +1,4 @@
+import fcntl
 import json
 import os
 import plistlib
@@ -217,6 +218,27 @@ class TestStateServerContractTests(unittest.TestCase):
         for answer in inputs:
             self.assertEqual({key: answer["error"][key] for key in ("code", "delivered", "retry")},
                              {"code": "SETUP_PROBLEM", "delivered": False, "retry": "user"})
+
+    @unittest.skipUnless(os.environ.get("MAC_CONTROL_TEST_STATE_SERVER") or len(sys.argv) > 2, "no test-state server was given")
+    def test_the_test_server_keeps_its_locks_in_its_own_folder(self):
+        # MacControl.app holds the real input lock while agents are paused, and every call here would wait for it.
+        taken = []
+
+        def take_the_input_lock(directory):
+            lock = open(os.path.join(os.path.dirname(directory), "mac-control-input.lock"), "w")
+            os.chmod(lock.name, 0o600)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            taken.append(lock)
+            with open(os.path.join(directory, USER_HANDOFF_STATE_FILE), "w") as state:
+                state.write(f"1\nresumed\n{str(uuid.uuid4()).upper()}\n")
+            os.chmod(state.name, 0o600)
+
+        try:
+            answer, = self.answers([("mac_key", {"key": "a"})], prepare=take_the_input_lock)
+        finally:
+            for lock in taken:
+                lock.close()
+        self.assertEqual((answer["error"]["code"], answer["error"]["delivered"]), ("BUSY", False))
 
     @unittest.skipUnless(os.environ.get("MAC_CONTROL_TEST_STATE_SERVER") or len(sys.argv) > 2, "no test-state server was given")
     def test_a_person_in_control_stops_input_without_sending_it(self):
@@ -2109,15 +2131,20 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertEqual(response["error"]["code"], -32601)
 
     def test_15_a_new_version_knows_recordings_that_ended_before_it(self):
-        with tempfile.NamedTemporaryFile(suffix=".mov") as movie:
+        with tempfile.TemporaryDirectory(prefix="mcpr-", dir="/private/tmp") as folder, \
+                tempfile.NamedTemporaryFile(suffix=".mov") as movie:
             movie.write(b"movie")
             movie.flush()
             handoff = {"state": {"recordings": [{"id": "earlier", "path": movie.name, "duration": 5, "started_at": time.time() - 60.5}]}}
             calls = "".join(json.dumps({"jsonrpc": "2.0", "id": number, "method": "tools/call",
                                         "params": {"name": tool, "arguments": {"recording_id": "earlier"}}}) + "\n"
                             for number, tool in enumerate(("mac_record_status", "mac_record_stop")))
-            ended = subprocess.run([SERVER], input=calls, capture_output=True, text=True, timeout=20,
-                                   env={**os.environ, "MACCONTROL_UPDATE_HANDOFF": json.dumps(handoff)})
+            environment = {**os.environ, "MACCONTROL_UPDATE_HANDOFF": json.dumps(handoff)}
+            if TEST_STATE_SERVER:
+                # Not the person's own state, in which a pause would refuse both calls.
+                environment[TEST_STATE_VARIABLE] = make_test_state(os.path.join(folder, "state"), always=[{}])
+            ended = subprocess.run([TEST_STATE_SERVER or SERVER], input=calls, capture_output=True, text=True, timeout=20,
+                                   env=environment)
             for line in ended.stdout.splitlines():
                 content = json.loads(line)["result"]["content"][0]["text"]
                 self.assertNotIn("Unknown recording_id", content)

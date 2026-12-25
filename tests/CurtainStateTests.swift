@@ -282,6 +282,27 @@ private enum CurtainStateTests {
               CurtainCheck.evaluate(CurtainReading(recorded: .off, stale: false), sessionLocked: false, coverage: .full)
                 .problem?.contains("still on the displays") == true)
 
+        func settled(_ checks: [CurtainPhase]) -> (phase: CurtainPhase, reads: Int) {
+            var reads = 0
+            let check = CurtainCheck.settled { reads += 1; return CurtainCheck(phase: checks[reads - 1], problem: nil) }
+            return (check.phase, reads)
+        }
+        check("a fault seen while the curtain goes up is read again", settled([.fault, .active]) == (.active, 2))
+        check("a fault that stays is reported", settled([.fault, .fault]) == (.fault, 2))
+        check("any other state is read once", settled([.active]) == (.active, 1))
+
+        var hold = EscapeHold()
+        check("Escape that was not pressed restores nothing", !hold.isHeld(at: 100) && !hold.completes(at: 100))
+        hold.press(at: 100)
+        check("a short press restores nothing", hold.isHeld(at: 101.9) && !hold.completes(at: 101.9))
+        hold.press(at: 101.5)
+        check("a repeated press does not start again", hold.completes(at: 102))
+        check("a press whose release is lost is forgotten", !hold.isHeld(at: 115) && !hold.completes(at: 115))
+        hold.release()
+        check("a release ends the hold", !hold.isHeld(at: 102) && !hold.completes(at: 102))
+        hold.press(at: 200)
+        check("a later press counts from its own start", !hold.completes(at: 201) && hold.completes(at: 202))
+
         let t0 = Date(timeIntervalSince1970: 1_000_000)
         func decide(_ age: TimeInterval, armed: TimeInterval = 0, shortcut: TimeInterval = -100, at now: TimeInterval = 10) -> LocalUseDecision {
             LocalUseDecision.decide(now: t0.addingTimeInterval(now), armedAt: t0.addingTimeInterval(armed),

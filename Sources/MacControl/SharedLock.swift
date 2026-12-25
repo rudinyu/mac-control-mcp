@@ -24,9 +24,14 @@ final class SharedLock: @unchecked Sendable {
     // The user's temporary folder as the system assigns it. A client can start its server with another TMPDIR,
     // which would put its lock files somewhere the other servers do not look.
     private static let folder: String = {
+        #if MACCONTROL_TEST_STATE
+        // MacControl.app holds the real input lock during a pause, and a test must neither wait for it nor take it.
+        return ProcessInfo.processInfo.environment["MACCONTROL_TEST_STATE_DIRECTORY"] ?? "/var/empty"
+        #else
         var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
         let length = confstr(_CS_DARWIN_USER_TEMP_DIR, &buffer, buffer.count)
         return length > 0 && length <= buffer.count ? String(cString: buffer) : NSTemporaryDirectory()
+        #endif
     }()
 
     var isHeld: Bool {
