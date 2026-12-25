@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import re
 import sys
 import unittest
 from dataclasses import replace
@@ -27,6 +28,7 @@ from clients.maccontrol_computer import (
     StaleScreenshotError,
     UnsupportedActionError,
     _MAX_DRAG_WAYPOINTS,
+    _REFUSAL_REASONS,
     _jpeg_dimensions,
 )
 from clients.maccontrol_operation_timeline import MAX_EVENTS, OperationTimeline
@@ -72,6 +74,8 @@ class FakeMCPTransport:
         self.keyboard_ready = False
         self.raise_next: BaseException | None = None
         self.error_next = False
+        self.failure_next: str | None = None
+        self.failure_actions = {"click", "type"}
         self.metadata_override: dict[str, Any] = {}
         self.metadata_extra: dict[str, Any] = {}
         self.response_extra: dict[str, Any] = {}
@@ -92,6 +96,9 @@ class FakeMCPTransport:
             error = self.raise_next
             self.raise_next = None
             raise error
+        if self.failure_next is not None and args["action"] in self.failure_actions:
+            failure, self.failure_next = self.failure_next, None
+            return {"isError": True, "content": [{"type": "text", "text": failure}]}
         if self.error_next:
             self.error_next = False
             return {"isError": True, "content": [{"type": "text", "text": "stale screenshot"}]}
@@ -189,6 +196,12 @@ def _openai_call(call_id: str, *actions: dict[str, Any]) -> dict[str, Any]:
         "pending_safety_checks": [],
         "actions": list(actions),
     }
+
+
+def _refusal(code: str, *, delivered: Any = False) -> str:
+    return json.dumps({"error": {
+        "code": code, "delivered": delivered, "retry": "user", "message": "SERVER_MESSAGE_SENTINEL",
+    }})
 
 
 def _anthropic_response(*blocks: dict[str, Any]) -> dict[str, Any]:
@@ -3032,6 +3045,94 @@ class AnthropicAdapterTests(unittest.TestCase):
         self.assertNotIn("may have been posted", result.provider_output[0]["content"][0]["text"])
         self.assertIsNone(adapter._screenshot)
         self.assertEqual(len(fake.calls), 2)
+
+    def test_confirmed_refusal_says_nothing_was_sent_and_why(self) -> None:
+        fake, openai = self._refusing_openai(_refusal("PERMISSION_DENIED"))
+        with self.assertRaises(MCPDispatchError) as caught:
+            openai.handle_call(_openai_call("refused", {"type": "click", "button": "left", "x": 1, "y": 1}))
+        self.assertFalse(caught.exception.outcome_unknown)
+        self.assertEqual(caught.exception.refusal_code, "PERMISSION_DENIED")
+        self._assert_refusal_text(str(caught.exception))
+        calls = len(fake.calls)
+        with self.assertRaises(StaleScreenshotError):
+            openai.handle_call(_openai_call("after", {"type": "click", "button": "left", "x": 1, "y": 1}))
+        self.assertEqual(len(fake.calls), calls)
+
+        self._capture()
+        self.fake.failure_next = _refusal("PERMISSION_DENIED")
+        result = self.adapter.handle_response(
+            _anthropic_response(_anthropic_call("refused-tool", "left_click", {"coordinate": [1, 2]}))
+        )
+        self.assertTrue(result.provider_output[0]["is_error"])
+        self._assert_refusal_text(result.provider_output[0]["content"][0]["text"])
+
+    def test_confirmed_refusal_stops_batches_without_an_unknown_outcome(self) -> None:
+        fake, openai = self._refusing_openai(_refusal("BUSY"), actions={"type"})
+        with self.assertRaises(OpenAIComputerBatchError) as caught:
+            openai.handle_call(_openai_call(
+                "refused-batch",
+                {"type": "click", "button": "left", "x": 1, "y": 1},
+                {"type": "type", "text": "BATCH_PRIVATE_TEXT_SENTINEL"},
+                {"type": "click", "button": "left", "x": 2, "y": 2},
+            ))
+        self.assertFalse(caught.exception.outcome_unknown)
+        self.assertEqual(caught.exception.refusal_code, "BUSY")
+        self.assertEqual(caught.exception.completed_actions, 1)
+        self.assertIn("refused and not sent. BUSY:", str(caught.exception))
+        self.assertEqual([call[1]["action"] for call in fake.calls], ["screenshot", "click", "type"])
+
+        self._capture()
+        self.fake.failure_actions = {"type"}
+        self.fake.failure_next = _refusal("BUSY")
+        result = self.adapter.handle_response(_anthropic_response(
+            _anthropic_call("batch-click", "left_click", {"coordinate": [1, 2]}),
+            _anthropic_call("batch-type", "type", {"text": "x"}),
+            _anthropic_call("batch-last", "left_click", {"coordinate": [1, 2]}),
+        ))
+        self.assertFalse(result.mcp_evidence["batch"]["outcome_unknown"])
+        self.assertEqual(result.mcp_evidence["batch"]["failed_action_index"], 2)
+        message = result.provider_output[1]["content"][0]["text"]
+        self.assertIn("refused and not sent. BUSY:", message)
+        self.assertNotIn("SERVER_MESSAGE_SENTINEL", json.dumps(result.provider_output))
+
+    def test_unconfirmed_failures_still_warn_that_input_may_have_been_sent(self) -> None:
+        body = json.loads(_refusal("BUSY"))["error"]
+        unclear = [
+            _refusal("OUTCOME_UNKNOWN"), _refusal("OUTCOME_UNKNOWN", delivered="unknown"),
+            _refusal("BUSY", delivered=True), _refusal("BUSY", delivered="unknown"), _refusal("BUSY", delivered=0),
+            _refusal("NEW_CODE"), json.dumps({"error": {k: v for k, v in body.items() if k != "delivered"}}),
+            json.dumps({"error": {**body, "code": ["BUSY"]}}), json.dumps({"error": "BUSY"}), json.dumps([body]),
+            "not JSON", "[" * 100_000,
+        ]
+        for text in unclear:
+            with self.subTest(text=text[:80]):
+                _, openai = self._refusing_openai(text)
+                with self.assertRaises(MCPDispatchError) as caught:
+                    openai.handle_call(_openai_call("unclear", {"type": "click", "button": "left", "x": 1, "y": 1}))
+                self.assertTrue(caught.exception.outcome_unknown)
+                self.assertIsNone(caught.exception.refusal_code)
+                self.assertIn("may have been sent", str(caught.exception))
+
+    def test_every_server_failure_code_has_a_refusal_reason(self) -> None:
+        source = (Path(__file__).resolve().parents[1] / "Sources/MacControl/Failure.swift").read_text("utf-8")
+        codes = set(re.findall(r'^    case \w+ = "([A-Z_]+)"', source, re.MULTILINE))
+        self.assertIn("OUTCOME_UNKNOWN", codes)
+        self.assertEqual(set(_REFUSAL_REASONS), codes - {"OUTCOME_UNKNOWN"})
+
+    def _refusing_openai(self, failure: str, actions: set[str] | None = None):
+        fake = FakeMCPTransport()
+        fake.failure_actions = actions or fake.failure_actions
+        adapter = OpenAIComputerAdapter(fake, app="TestApp", window_id=55)
+        adapter.handle_call(_openai_call("refusal-screenshot", {"type": "screenshot"}))
+        fake.failure_next = failure
+        return fake, adapter
+
+    def _assert_refusal_text(self, message: str) -> None:
+        self.assertIn("nothing was sent to the app", message)
+        self.assertIn("PERMISSION_DENIED: A macOS permission, such as Accessibility", message)
+        self.assertIn("fresh screenshot", message)
+        self.assertNotIn("may have been", message)
+        self.assertNotIn("SERVER_MESSAGE_SENTINEL", message)
 
     def test_anthropic_server_timeout_returns_error_without_retry(self) -> None:
         self._capture()
