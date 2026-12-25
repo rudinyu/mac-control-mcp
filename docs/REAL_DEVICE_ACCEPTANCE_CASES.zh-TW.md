@@ -9,7 +9,7 @@
 - **NOT IMPLEMENTED**：功能或所需驗收介面尚未實作。不得以手動替代操作宣稱通過。
 - **本次結果**：每個案例記錄截至文件更新時最近一次驗收結果；沒有實際執行者標為 `NOT RUN`，每次實際嘗試另記 `PASS`、`FAIL` 或 `SKIP` 和固定原因碼。
 
-## 尚未實機測試的清單（2026-12-25，核對到 0.128.58，同日實測後更新）
+## 尚未實機測試的清單（2026-12-26，核對到 0.128.58，實測後更新）
 
 本清單取代各案例裡零散的「NOT RUN」作為總覽；測完一項就從這裡移除，並在案例內寫下結果。離線測試通過不算在內，Safari 不在範圍。同一案例可能列出多項。
 
@@ -20,7 +20,7 @@
 | 7 | AUTH-01 | 操作途中撤銷授權（受管理模式，各輸入與瀏覽器路徑） | 要（切換到受管理模式；視窗沒有切回的開關） |
 | 9 | SESSION-01 | 兩個都有輔助使用權限的代理同時輸入（截圖、等待與單一代理輸入的並行和排隊已在 2026-12-25 通過） | 要（需要第二個有權限的客戶端；Claude Code 的子代理沒有輔助使用權限，不能用） |
 
-### 其次：瀏覽器、聊天與其他功能（6 項）
+### 其次：瀏覽器、聊天與其他功能（5 項）
 
 | 編號 | 案例 | 還沒測的部分 | 需要使用者在 Mac 前 |
 |---|---|---|---|
@@ -28,7 +28,6 @@
 | 11 | AUTH-01 | 在 ChatGPT 對話裡回答「不允許」後，同一連線不再詢問 | 要 |
 | 17 | CHAT-WECHAT-01 | 中文等其他介面語言（需要更改 WeChat 的語言） | 要 |
 | 18 | CHAT-VIS-01 | WeChat 畫面 OCR 診斷（會擷取真實聊天畫面） | 先取得同意 |
-| 19 | CHAT-OPEN-01、DIALOG-01 | 由 Python 程式直接連線完成整個流程（2026-12-25 確認：啟動 Python 的程式沒有輔助使用權限時會安全拒絕） | 要（由使用者決定是否給啟動 Python 的程式輔助使用權限） |
 | 20 | VDISP-01 | 代理顯示器搬移、復原與取消 | 要 |
 
 ### 最後：邊界情況與開發工具（4 項）
@@ -36,7 +35,7 @@
 | 編號 | 案例 | 還沒測的部分 | 需要使用者在 Mac 前 |
 |---|---|---|---|
 | 22 | CLIP-02 | GUI runner（需要專用測試帳戶） | 要 |
-| 23 | ADAPTER-01 | Python adapter 的點擊與拖放（截圖已在 2026-12-25 通過） | 要（同 19） |
+| 23 | ADAPTER-01 | Python adapter 的點擊與拖放（截圖已在 2026-12-25 通過） | 要（由使用者在有輔助使用權限的終端機執行） |
 | 24 | ADAPTER-02 | 真實 OpenAI／Claude API（會產生費用，並把測試資料送到外部） | 先取得同意 |
 | 25 | 0.128.28 與 0.128.29 | 審查修正中未在實機確認的項目，例如關閉 mac-exec、非 QWERTY 打字、錄影中要求簾幕 | 要（會改設定、輸入法，或要允許整個螢幕） |
 
@@ -148,7 +147,7 @@
   - **群組對話 PASS（同日，使用者指定的群組）：**群組列在「Group Chats」區段，剛好一列；同名的網路搜尋建議和提到該名稱的聊天記錄都沒有被選中。回報 `draft_ready`、`already_open=false`、`title_verified=true`、`previous_app_restored=true`、`sent=false`。草稿測後已清空。這輪使用真實時鐘，從開始等待到結果通過核對共 10.6 秒（含測試轉送的停頓），在設定的 30 秒內。
   - **BUSY 停止 PASS（同日）：**第一次執行時使用者正在用 Claude，流程以 `previous_app_not_available`／`BUSY` 停止，沒有輸入任何內容。
   - **已知限制：**訊息欄的 AX 標題有時會在對話名稱後接上「Hold touchpad to input by voice」提示。出現條件不明；這次測試的對話沒有出現。沒有列出這個提示時，名稱核對不會相符，流程會在開啟對話後以 `title_not_confirmed` 停止，不寫草稿。之後已加入 `composer_title_hints`，列出提示即可通過；這項修正只有離線測試，尚未在出現提示的目標對話實測。
-  - **仍未實測：**中文等其他介面語言，以及直接連線（不經轉送）時的速度。
+  - **仍未實測：**中文等其他介面語言。
   - **隱私：**結果含網路搜尋建議，表示輸入的文字很可能會送到 WeChat 的搜尋服務，即使沒有按 Enter。是否能關閉尚未確認。
   - 切回 Claude 後，結果視窗消失，搜尋欄也自動變空。因此 WeChat 4.2.1 須在前景時輸入才會顯示結果，而且結果在離開前景後不保留。沒有點擊結果。
   - WeChat 切到前景後，搜尋欄不再是焦點；`mac_type_text` 的 `field` 檢查以 `FOCUS_LOST` 拒絕，沒有送出文字。
@@ -208,7 +207,8 @@
   - **兩個同名對話：**`conversation_ambiguous`，相符數為 2；沒有開啟，也沒有草稿。
   - **開啟後標題不符：**`title_not_confirmed`；開啟一次，沒有草稿，也沒有送出。
   - 後兩種情況在複查修正前執行，修正後只有離線測試。修正後，標題不符的狀態由 `stopped` 改為 `outcome_unknown`。
-  - **NOT RUN：**由 Python 程式直接連線。LINE 與 WeChat 的結果另列於後。
+  - **由 Python 程式直接連線（2026-12-25 至 26，已公證安裝的 0.128.58／build 290，macOS 27.3，合成聊天視窗，使用者在 Claude App 的終端機面板執行；該面板已有輔助使用與螢幕錄製權限，沒有更改權限）：PASS。**正常：`draft_ready`，搜尋、開啟、草稿各一次，沒有 Enter 或送出，31 次呼叫共 8.5 秒。兩個同名：`conversation_ambiguous`，沒有開啟。標題不符：`title_not_confirmed`，開啟一次，沒有草稿。前景全程為 Claude。第一次執行正常案例時，因使用者剛操作過而回 `BUSY`，沒有送出點擊；閒置後重跑通過。延遲結果、延遲出現的同名對話與未完成草稿沒有用直接連線測。
+  - LINE 與 WeChat 的結果另列於後。
 - **其餘三種情況（2026-12-24，macOS 27.3，0.128.38／build 270，合成聊天視窗，呼叫由操作者逐一轉送）：PASS。**工具回報前景 App 全程為 Claude；沒有 Enter，也沒有送出。
   - **輸入框已有草稿：**`message_field_not_empty`；開啟一次，原有草稿不變。第一次因轉送太慢超過 30 秒，以 `results_not_settled` 停止且沒有點擊結果；重跑後通過。
   - **較晚出現的同名對話：**第一次讀取只有一個同名，之後才出現第二個；結果為 `conversation_ambiguous`，相符數為 2，沒有開啟，也沒有草稿。
@@ -743,6 +743,9 @@
 
 ### DIALOG-01：開啟／儲存 panel 綁定與檔名驗證
 
+- **Python 直接連線（2026-12-25 至 26，已公證安裝的 0.128.58／build 290，macOS 27.3，合成小程式的真實系統 panel，使用者在有權限的終端機面板執行）：PASS。**
+  - **Open 與 Save：**都是 `receiver_verified`。Open 收到正確檔案且內容相符；Save 只按一次，寫入 14 bytes 的合成檔案。前景全程為 Claude。
+  - **取消：先 FAIL（安全停止），修正後 PASS。**原流程要求 sheet 提供 `cancel` 動作，但真實的 Save panel sheet 只有 `raise`，所以回 `visual_handoff`，沒有按任何鍵；離線測試原本假設有這個動作。現在可用 `cancel_button_label` 指定取消按鈕的完整文字，流程兩次確認同一個 panel 內只有一個相符的按鈕後按一次。Open 與 Save panel 各取消一次都是 `verified`，小程式收到取消，沒有開啟或寫入檔案。沒有指定文字時，行為與原來相同。流程無法判斷呼叫端給錯按鈕文字（例如 Save）。
 - **展開的 Save panel 實機結果（2026-12-23，已安裝的 0.128.33／build 265 加上修正後的 Python 流程，macOS 27.3，合成小程式，直欄檢視）：PASS。**完整視窗讀取以 `read_error` 中斷時，流程改讀視窗以下三層（`max_depth: 3`）；這一層完整，且檔名欄與 Save 按鈕必須是同一個、完整列出的父元素的子項。結果為 `receiver_verified`：檔名已核對，只按一次 Save，寫入 14 bytes 的合成檔案，前景未改變。呼叫由操作者以相同參數轉送。
   - **前一次嘗試：**檔名已寫入並核對，但按 Save 前視窗參照失效，流程以 `visual_handoff` 停止，沒有按 Save。當時前景 App 剛改變；推測是使用者操作觸發參照失效保護，未證實。
 - **直欄檢視的 Python 流程實機結果（2026-12-23，0.128.34／build 266，macOS 27.3，合成小程式）：安全停止 PASS。**`selected_filenames_status` 為 `unknown`，流程回報 `visual_handoff`，沒有按 Open，App 沒有收到開啟事件，前景未改變。
@@ -758,7 +761,7 @@
     - **直欄檢視：讀取檔名不支援。**`mac_dialog_inspect` 回報 `unknown`；Python 流程沒有在這個檢視執行。結構是每層資料夾各一個 `AXList`。
     - **選到其他檔案：PASS。**改選 `synthetic.rtf` 後讀到該名稱，Python 流程回報 `needs_review`，沒有按 Open。
     - **展開的 Save panel：安全停止 PASS，不支援完成儲存。**完整視窗讀取以 `read_error` 中斷，流程回報 `visual_handoff`，沒有改檔名，也沒有按 Save。
-  - **NOT RUN：**Python 直接連線（需要從測試程式啟動伺服器，屬於另一個權限身分）。
+  - Python 直接連線的結果見本案例最前面的紀錄。
 - **修正前 Python 流程實機結果（2026-12-23，0.128.32／build 264，macOS 27.3，合成小程式的真實系統 panel，列表檢視）：Save PARTIAL，Open FAIL（安全停止）。**Python 流程的每個工具呼叫，都由操作者以相同參數經既有的 mac-control 連線轉送，不是 Python 直接連線。
   - **Save：**一次在按 Save 前以 `visual_handoff` 停止：視窗縮放按鈕內的空白 `AXGroup` 第二次讀取才出現（23 與 24 個元素），流程比對整個視窗而誤判面板改變。先多讀一次後重跑，得到 `receiver_verified`：檔名已核對、只按一次 Save、14 bytes 的合成檔案寫入，前景未改變。
   - **Open：**`selected_filenames_status` 為 `unknown`，流程以 `visual_handoff` 停止，沒有按 Open。原因是選取標示在列上，而程式只讀 `AXSelectedChildren`；側邊欄約 160 個元素，也超過 128 個節點與 6 層的上限。另外 `mac_ui_tree` 一次最多 200 個元素，流程要求的完整視窗內容不可能取得。
@@ -995,7 +998,7 @@
 - **2026-12-25 Python 直接連線（已公證安裝的 0.128.55／build 287，macOS 27.3，合成小程式）：PARTIAL。**連線由 Claude 啟動的 Python 建立，`mac_status` 回報有螢幕錄製、沒有輔助使用權限。
   - OpenAI 與 Claude 格式的截圖都成功，前景未改變：**PASS。**
   - 兩種格式的點擊，以及 `mac_ui_tree`、`mac_find`、`mac_window`，都因沒有輔助使用權限回 `PERMISSION_DENIED`，`delivered=false`；小程式沒有收到點擊：**安全拒絕 PASS。**
-  - 點擊與拖放成功的路徑：**BLOCKED**，需要使用者決定是否給啟動 Python 的程式輔助使用權限；沒有更改或繞過權限。CHAT-OPEN-01 與 DIALOG-01 的 Python 直接連線同樣受阻。
+  - 點擊與拖放成功的路徑：**BLOCKED**，需要使用者決定是否給啟動 Python 的程式輔助使用權限；沒有更改或繞過權限。CHAT-OPEN-01 與 DIALOG-01 已改由使用者在有權限的終端機面板執行並通過。
   - **已修正：**伺服器已回 `delivered=false` 時，adapter 原本仍說「可能已送出」，也沒有原因。現在兩種格式都說明沒有送出，並附上 `PERMISSION_DENIED` 的固定原因；同日以真實連線重測，小程式沒有收到點擊：**PASS。**
 - **狀態：PARTIAL LOCAL PASS（sync／async adapters → production MCP stdio E2E：5/5 PASS；adapter-to-AppKit GUI receiver acceptance：BLOCKED before fixture launch）。**入口：[本機 adapter runner](../tests/test_computer_client_gui.py)。
 - **環境與前置條件：**使用隔離的 UUID-scoped `BackgroundInputFixture` 和本機 MCP session，以手寫 provider-shaped JSON 驗證；不安裝 SDK、不設定 API key、不連 provider 網路。執行需設定 `MACCONTROL_RUN_ADAPTER_GUI=1`、`MACCONTROL_ADAPTER_GUI_USER_IDLE=1` 和 `MAC_CONTROL_SERVER`，並由該 server 確認桌面解鎖、display、既有 Screen Recording／Accessibility、Screen Curtain off、已知前景與穩定游標；缺少或無法確認任何條件時，fixture 不會登記或啟動。
