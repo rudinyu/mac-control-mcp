@@ -97,6 +97,11 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/MacControl/AppApprovalRouting.swift" "$project_dir/App/Sources/ControlReturnMatching.swift" \
   "$project_dir/tests/AppApprovalTests.swift" \
   -o "$project_dir/.build/app-approval-tests"
+swiftc -module-cache-path "$cache" -parse-as-library -D MACCONTROL_TEST_STATE \
+  "$project_dir"/Sources/Shared/*.swift "$project_dir/.build/generated/Version.swift" \
+  "$project_dir/Sources/MacControl/Failure.swift" "$project_dir/Sources/MacControl/SharedLock.swift" \
+  "$project_dir/App/Sources/AppApprovalCoordinator.swift" "$project_dir/tests/AppApprovalCoordinatorTests.swift" \
+  -o "$project_dir/.build/app-approval-coordinator-tests"
 swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/Shared/LocalHIDActivityDetector.swift" \
   "$project_dir/tests/LocalHIDActivityDetectorTests.swift" \
@@ -362,6 +367,7 @@ swiftc -module-cache-path "$installer_helper_build_dir/module-cache" -parse-as-l
 "$project_dir/.build/user-handoff-state-tests"
 "$project_dir/.build/user-activity-tests"
 "$project_dir/.build/app-approval-tests"
+"$project_dir/.build/app-approval-coordinator-tests"
 "$project_dir/.build/local-hid-activity-detector-tests"
 "$project_dir/.build/frontmost-application-change-detector-tests"
 "$project_dir/.build/agent-display-placement-tests"
