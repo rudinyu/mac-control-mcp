@@ -271,6 +271,7 @@ final class UserHandoffCoordinator: ObservableObject {
         return curtainShortcutPolicy.decide(
             curtainIsOff: curtainIsOff(),
             keyDown: localHIDActivityDetector.isNewerThanBaseline(age: keyDownAge, at: uptime),
+            keyDownAge: keyDownAge,
             mouse: mouseMovedSinceBaseline(at: uptime),
             modifiers: Self.heldModifiers(), at: uptime)
     }
@@ -341,7 +342,7 @@ final class UserHandoffCoordinator: ObservableObject {
         let uptime = ProcessInfo.processInfo.systemUptime
         switch localHIDActivityDetector.observe(sample: sample, at: uptime) {
         case .noActivity:
-            curtainShortcutPolicy.noActivity(modifiers: Self.heldModifiers())
+            curtainShortcutPolicy.noActivity(modifiers: Self.heldModifiers(), at: uptime)
         case .keyboardActivity:
             switch curtainShortcutDecision() {
             case .pause:

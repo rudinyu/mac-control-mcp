@@ -14,6 +14,7 @@ struct LocalHIDActivityDetectorTests {
         firstObservedActivityAfterAnEmptyBaselineIsDetected()
         invalidSamplesFailClosedUntilReinitialized()
         curtainShortcutContinuesAgents()
+        lateReportsOfTheShortcutContinueAgents()
         otherInputStillPausesAroundCurtainShortcut()
         baselineComparisonFailsClosed()
 
@@ -191,12 +192,46 @@ struct LocalHIDActivityDetectorTests {
             modifiers: CurtainShortcutModifiers(control: true), at: 11) == .pause)
     }
 
+    // macOS reports input times in half-second steps but the held modifiers at once.
+    private static func lateReportsOfTheShortcutContinueAgents() {
+        let none = CurtainShortcutModifiers()
+        func decide(_ policy: inout CurtainShortcutActivityPolicy, key: Bool = false, age: TimeInterval = 0,
+                    _ modifiers: CurtainShortcutModifiers, at uptime: TimeInterval) -> CurtainShortcutActivityPolicy.Decision {
+            policy.decide(curtainIsOff: false, keyDown: key, keyDownAge: age, mouse: false, modifiers: modifiers, at: uptime)
+        }
+        var late = CurtainShortcutActivityPolicy()
+        late.shortcutPressed(at: 10)
+        late.noActivity(modifiers: none, at: 10.2)
+        check("a release reported after the keys are up is accepted", decide(&late, none, at: 10.45) == .accept)
+        late.noActivity(modifiers: none, at: 10.7)
+        check("the last modifier's release, reported in the next step, is accepted", decide(&late, none, at: 10.95) == .accept)
+        check("input after the release was reported pauses", decide(&late, none, at: 11.2) == .pause)
+
+        var tap = CurtainShortcutActivityPolicy()
+        tap.shortcutPressed(at: 20)
+        check("the shortcut's own key reported after a quick tap is accepted",
+              decide(&tap, key: true, age: 0.2, none, at: 20.6) == .accept)
+        check("the next key pauses", decide(&tap, key: true, age: 0.1, none, at: 21) == .pause)
+
+        var old = CurtainShortcutActivityPolicy()
+        old.shortcutPressed(at: 40)
+        old.noActivity(modifiers: none, at: 42.5)
+        check("an old shortcut does not affect the next one", old.decide(
+            curtainIsOff: true, keyDown: false, mouse: false, modifiers: CurtainShortcutModifiers(control: true), at: 50) == .wait)
+
+        var again = CurtainShortcutActivityPolicy()
+        again.shortcutPressed(at: 30)
+        again.noActivity(modifiers: none, at: 30.2)
+        check("pressing a modifier again pauses",
+              decide(&again, CurtainShortcutModifiers(command: true), at: 30.45) == .pause)
+    }
+
     private static func otherInputStillPausesAroundCurtainShortcut() {
         func decide(accepted: Bool = false, off: Bool = true, key: Bool = false, mouse: Bool = false,
-                    _ modifiers: CurtainShortcutModifiers) -> CurtainShortcutActivityPolicy.Decision {
+                    _ modifiers: CurtainShortcutModifiers, at uptime: TimeInterval = 20.25) -> CurtainShortcutActivityPolicy.Decision {
             var policy = CurtainShortcutActivityPolicy()
             if accepted { policy.shortcutPressed(at: 20) }
-            return policy.decide(curtainIsOff: off, keyDown: key, mouse: mouse, modifiers: modifiers, at: 20.25)
+            return policy.decide(curtainIsOff: off, keyDown: key, mouse: mouse, modifiers: modifiers, at: uptime)
         }
         check("an ordinary key pauses", decide(key: true, CurtainShortcutModifiers()) == .pause)
         check("Command with a key pauses", decide(key: true, CurtainShortcutModifiers(command: true)) == .pause)
@@ -206,8 +241,8 @@ struct LocalHIDActivityDetectorTests {
         check("a tapped modifier pauses", decide(CurtainShortcutModifiers()) == .pause)
         check("the mouse pauses while modifiers are held", decide(mouse: true, shortcut) == .pause)
         check("uncovering the displays pauses", decide(off: false, key: true, shortcut) == .pause)
-        check("typing right after the shortcut pauses", decide(accepted: true, off: false, key: true,
-                                                              CurtainShortcutModifiers()) == .pause)
+        check("typing after the shortcut pauses", decide(accepted: true, off: false, key: true,
+                                                        CurtainShortcutModifiers(), at: 20.75) == .pause)
         check("the mouse right after the shortcut pauses", decide(accepted: true, off: false, mouse: true,
                                                                  CurtainShortcutModifiers()) == .pause)
         var slow = CurtainShortcutActivityPolicy()
