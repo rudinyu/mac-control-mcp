@@ -371,15 +371,12 @@ struct MacControlApp: App {
                 let systemImage = curtain.isActive ? "rectangle.slash" :
                     (model.summary.level == .ready || model.summary.level == .working
                      ? "cursorarrow.rays" : "exclamationmark.triangle")
-                ZStack(alignment: .topTrailing) {
-                    Image(systemName: systemImage)
-                    if !curtain.isActive && operationOverview.hasActiveOperations {
-                        Circle()
-                            .fill(Color.orange)
-                            .frame(width: 7, height: 7)
-                            .overlay(Circle().stroke(Color.black.opacity(0.35), lineWidth: 0.75))
-                            .offset(x: 2, y: -2)
-                            .accessibilityHidden(true)
+                Group {
+                    if !curtain.isActive, operationOverview.hasActiveOperations,
+                       let icon = MenuBarStatusIcon.active(systemImage: systemImage) {
+                        Image(nsImage: icon)
+                    } else {
+                        Image(systemName: systemImage)
                     }
                 }
                 .accessibilityElement(children: .ignore)

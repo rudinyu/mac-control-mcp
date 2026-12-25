@@ -414,6 +414,11 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/tests/OperationTimelineViewerModelTests.swift" \
   -o "$project_dir/.build/operation-timeline-viewer-model-tests"
 "$project_dir/.build/operation-timeline-viewer-model-tests"
+# Shows a test icon in the menu bar for about two seconds and checks what macOS keeps of it.
+swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/App/Sources/MenuBarStatusIcon.swift" "$project_dir/tests/MenuBarStatusIconTests.swift" \
+  -o "$project_dir/.build/menu-bar-status-icon-tests"
+"$project_dir/.build/menu-bar-status-icon-tests"
 python3 -B "$project_dir/tests/test_operation_timeline_viewer_integration.py" \
   "$project_dir/.build/operation-timeline-viewer-model-tests"
 python3 "$project_dir/tests/test_mcp_server.py" "$project_dir/.build/fake-mcp-server"
