@@ -419,7 +419,7 @@ The secret is in your login keychain, where macOS lets only MacControl.app read 
 
 Before a tool reads or operates an app, the Helper adds a line to `~/Library/Logs/MacControl/agent-activity.log`. If it cannot, the call is refused. Each line has the time, agent, tool, action name, app name, bundle ID and process ID, whether it was a read or an operation, whether it ran in the background or in front, and the result, including when the agent gave way to you. It holds no text, window titles, coordinates, or anything you did yourself. Tools that only report MacControl's own state or list running apps are not logged; `mac_request_control_return` is.
 
-Choose **Apps Used by Agents…** in the MacControl menu for a list by app. The log keeps five files of up to 5 MB. A Helper built from source writes `agent-activity-development.log` instead, which the window does not show. The log is not protected from other programs that run as you.
+Choose **Apps Used by Agents…** in the MacControl menu for a list by app. Requests to return control have their own row. The log keeps five files of up to 5 MB. A Helper built from source writes `agent-activity-development.log` instead, which the window does not show. The log is not protected from other programs that run as you.
 
 ### App compatibility
 

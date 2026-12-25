@@ -432,7 +432,7 @@ PNG 限制為 16 MiB、解碼後最多 16,777,216 像素；RTF 限制為 4 MiB�
 
 工具讀取或操作 App 之前，Helper 會先寫一行到 `~/Library/Logs/MacControl/agent-activity.log`；寫不進去就拒絕執行。每行包含時間、代理、工具、動作名稱、App 名稱、bundle ID、程序 ID、讀取或操作、背景或前景，以及結果（包括代理為你讓出）。不含文字內容、視窗標題、座標，也不記錄你自己做了什麼。只回報 MacControl 自身狀態或列出執行中 App 的工具不會記錄。
 
-在 MacControl 選單選擇「代理使用過的 App…」，可依 App 查看。紀錄最多保留五個檔案，每個 5 MB。從原始碼建置的 Helper 會改寫 `agent-activity-development.log`，視窗不會顯示。以你的身分執行的其他程式仍可修改這份紀錄。
+在 MacControl 選單選擇「代理使用過的 App…」，可依 App 查看；交還控制權的請求會單獨列成一列。紀錄最多保留五個檔案，每個 5 MB。從原始碼建置的 Helper 會改寫 `agent-activity-development.log`，視窗不會顯示。以你的身分執行的其他程式仍可修改這份紀錄。
 
 ### App 相容性
 
