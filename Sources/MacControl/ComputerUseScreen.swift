@@ -873,11 +873,13 @@ enum ComputerUseScreen {
         var displays: [Display] = []
         for id in ids.prefix(Int(count)) where CGDisplayMirrorsDisplay(id) == kCGNullDirectDisplay {
             let bounds = CGDisplayBounds(id)
-            guard isValid(bounds), let mode = CGDisplayCopyDisplayMode(id),
-                  let scale = provenScale(id: id, bounds: bounds, modeWidth: mode.pixelWidth,
-                                          modeHeight: mode.pixelHeight,
-                                          rotation: CGDisplayRotation(id), screens: screens,
-                                          screenNumberKey: screenNumberKey) else {
+            let mode = CGDisplayCopyDisplayMode(id)
+            let modeScale = mode.flatMap {
+                provenScale(id: id, bounds: bounds, modeWidth: $0.pixelWidth, modeHeight: $0.pixelHeight,
+                            rotation: CGDisplayRotation(id), screens: screens, screenNumberKey: screenNumberKey)
+            }
+            guard isValid(bounds),
+                  let scale = modeScale ?? DisplayNativeScale.scale(for: id, bounds: bounds) else {
                 throw ToolFailure("Could not prove the native pixel scale for every active display.", .unsupported)
             }
             guard let pixelWidth = boundedCeiling(bounds.width * scale),
@@ -886,8 +888,8 @@ enum ComputerUseScreen {
             }
             displays.append(Display(id: id, bounds: bounds, pixelWidth: pixelWidth,
                                     pixelHeight: pixelHeight, backingScale: scale,
-                                    modePixelWidth: mode.pixelWidth,
-                                    modePixelHeight: mode.pixelHeight,
+                                    modePixelWidth: mode?.pixelWidth ?? 0,
+                                    modePixelHeight: mode?.pixelHeight ?? 0,
                                     rotation: CGDisplayRotation(id)))
         }
         guard !displays.isEmpty else {

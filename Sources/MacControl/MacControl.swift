@@ -2948,6 +2948,11 @@ private final class MacControlServer: MCPServer {
         case .none: return .none
         case .desktop: return .desktop
         case .process(let pid): return scope(pid)
+        case .parkedWindow(let recordID):
+            // Without its record nothing is moved, and the tool itself says why.
+            guard let id = UUID(uuidString: recordID),
+                  let record = try? agentDisplayRequest(action: .list).records.first(where: { $0.recordID == id }) else { return .none }
+            return scope(record.identity.process.pid)
         case .ref(let name):
             // A reference that no longer names an element is refused by the tool itself.
             guard case .found(let ref) = refs.lookup(name), refs.confirmCurrentRun(ref) else { return .none }
@@ -8574,8 +8579,8 @@ private final class MacControlServer: MCPServer {
                 $0.owningApplication?.bundleIdentifier
             }
             let mode = CGDisplayCopyDisplayMode(display.displayID)
-            let pixelWidth = mode?.pixelWidth ?? Int(CGDisplayPixelsWide(display.displayID))
-            let pixelHeight = mode?.pixelHeight ?? Int(CGDisplayPixelsHigh(display.displayID))
+            let pixelWidth = mode?.pixelWidth ?? DisplayNativeScale.pixelSize(of: display).width
+            let pixelHeight = mode?.pixelHeight ?? DisplayNativeScale.pixelSize(of: display).height
             guard pixelWidth > 0, pixelHeight > 0 else {
                 throw ToolFailure("The main display's native pixel dimensions are unavailable; no screenshot was captured.", .setup)
             }
@@ -8615,8 +8620,8 @@ private final class MacControlServer: MCPServer {
             }
             let configuration = SCStreamConfiguration()
             let mode = CGDisplayCopyDisplayMode(id)
-            let pixelWidth = mode?.pixelWidth ?? Int(CGDisplayPixelsWide(id))
-            let pixelHeight = mode?.pixelHeight ?? Int(CGDisplayPixelsHigh(id))
+            let pixelWidth = mode?.pixelWidth ?? DisplayNativeScale.pixelSize(of: display).width
+            let pixelHeight = mode?.pixelHeight ?? DisplayNativeScale.pixelSize(of: display).height
             guard pixelWidth > 0, pixelHeight > 0 else {
                 throw ToolFailure("The display's native pixel dimensions are unavailable; no screenshot was captured.", .setup)
             }

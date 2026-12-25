@@ -133,6 +133,11 @@ struct UserActivityTests {
         check("focusing and restoring a window are not", target("mac_window", ["action": "focus", "window": "abcdef.1"]) == .desktop
                 && target("mac_window", ["action": "restore", "window": "abcdef.1"]) == .desktop)
         check("listing windows shares nothing", target("mac_window", ["action": "list"]) == .none)
+        let parked = UserActivityRoute.resolve(tool: "mac_agent_display", arguments: ["action": "restore", "record_id": "R"], mutatingMenuOperation: false)
+        check("bringing a parked window back uses its own app and needs no new look",
+              parked.target == .parkedWindow("R") && !parked.requiresObservation && parked.desktopReason == nil)
+        check("a restore without a record shares nothing", target("mac_agent_display", ["action": "restore"]) == .none)
+        check("parking a window uses its app", target("mac_agent_display", ["action": "move", "pid": 42]) == .process(42))
         check("pressing a menu item is background work", target("mac_menu_resolve", ["app": "Mail"], menu: true) == named)
         check("browser actions use the browser", target("mac_browser_action", ["browser": "chrome"]) == .browser("chrome"))
         check("a display screenshot shares nothing", target("mac_screenshot", [:]) == .none)

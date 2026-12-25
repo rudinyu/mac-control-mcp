@@ -10,6 +10,8 @@ struct UserActivityRoute: Equatable {
         case process(Int32)
         case ref(String)
         case browser(String)
+        /// A window MacControl moved, by its restore record.
+        case parkedWindow(String)
         case desktop
     }
 
@@ -81,7 +83,12 @@ struct UserActivityRoute: Equatable {
             case "move":
                 return (arguments["pid"] as? NSNumber).flatMap { Int32(exactly: $0) }
                     .map { UserActivityRoute(target: .process($0)) } ?? .none
-            case "restore": return desktop("window_not_identified")
+            case "restore":
+                // Sets one window's position through Accessibility, like mac_window. The restore checks the exact
+                // process, window, and place against its record, so it needs no new look.
+                return text(arguments["record_id"]).map {
+                    UserActivityRoute(target: .parkedWindow($0), requiresObservation: false)
+                } ?? .none
             default: return .none
             }
         case "mac_browser_action", "mac_browser_navigate", "mac_browser_download":
