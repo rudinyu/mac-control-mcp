@@ -1,13 +1,49 @@
 import functools
 import json
+import os
+import shutil
+import subprocess
 import sys
 import time
+
+TEST_STATE_VARIABLE = "MACCONTROL_TEST_STATE_DIRECTORY"
+USER_HANDOFF_STATE_DIRECTORY = "tw.com.eaman.MacControl.curtain"
 
 NO_DESKTOP_SESSION = (
     "This server process cannot reach the macOS desktop session, so the real lock state is unknown. "
     "It was probably started inside a command sandbox or over SSH; run the test outside the sandbox. "
     "Retrying from the same place gives the same result."
 )
+
+
+def user_state_directory():
+    runtime_directory = subprocess.run(
+        ["/usr/bin/getconf", "DARWIN_USER_DIR"], capture_output=True, text=True, check=True, timeout=5,
+    ).stdout.strip()
+    return os.path.join(runtime_directory, USER_HANDOFF_STATE_DIRECTORY)
+
+
+def make_test_state(state, always):
+    """A state folder for the test-state server in which the person always allowed these apps; {} is the whole screen."""
+    directory = os.path.join(state, USER_HANDOFF_STATE_DIRECTORY)
+    os.makedirs(directory, mode=0o700)
+    os.chmod(state, 0o700)
+    with open(os.open(os.path.join(directory, "app-approvals.json"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as answers:
+        json.dump({"version": 1, "always": always, "sessions": [], "offersAlways": True}, answers)
+    # A running MacControl.app publishes that its curtain is off, and without that the server reports a fault.
+    published = os.path.join(user_state_directory(), "status")
+    if os.path.isfile(published):
+        shutil.copy(published, os.path.join(directory, "status"))
+    return state
+
+
+def require_test_state_server(path):
+    """Tests that answer questions must not reach the person's own approvals, so they refuse the real server."""
+    with open(path, "rb") as program:
+        if TEST_STATE_VARIABLE.encode() not in program.read():
+            sys.exit(f"{path} would save this test's answers in your own approvals. "
+                     "Pass the server that scripts/ci.sh builds with -D MACCONTROL_TEST_STATE.")
+    return path
 
 
 def desktop_session_missing(status):

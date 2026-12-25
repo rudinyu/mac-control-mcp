@@ -1,16 +1,25 @@
 """Checks that the Helper asks through its client before an agent uses an app.
 
 The client here is this test, so no window opens and no app is used: every answer it gives refuses the call.
+The answers go to a temporary folder, never to the person's own approvals.
 """
 
+import fcntl
 import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
+import uuid
 
-SERVER = sys.argv.pop(1) if len(sys.argv) > 1 else ".build/mac-control-mcp"
+from protocol_environment import (TEST_STATE_VARIABLE, USER_HANDOFF_STATE_DIRECTORY, make_test_state,
+                                  require_test_state_server)
+
+if len(sys.argv) < 2:
+    sys.exit("usage: test_app_approval_elicitation.py TEST_STATE_SERVER")
+SERVER = require_test_state_server(sys.argv.pop(1))
 
 
 # Every answer here refuses the call, so nothing about this browser is read and it need not be running.
@@ -31,12 +40,12 @@ def host_apps():
 
 
 class Client:
-    def __init__(self, capabilities, delay=0.8, name="approval-test"):
+    def __init__(self, state, capabilities, delay=0.8, name="approval-test"):
         # Quicker refusals count as the client's own, not a person's.
         self.delay = delay
         self.process = subprocess.Popen(
             [SERVER], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1,
-            env={**os.environ, "MACCONTROL_APPROVAL_PROMPTS": "client"},
+            env={**os.environ, "MACCONTROL_APPROVAL_PROMPTS": "client", TEST_STATE_VARIABLE: state},
         )
         self.next_id = 0
         self.questions = []
@@ -82,7 +91,10 @@ class Client:
 
 class ApprovalElicitationTests(unittest.TestCase):
     def setUp(self):
-        self.client = Client({"elicitation": {"form": {}}})
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.state = make_test_state(os.path.join(folder.name, "state"), always=[])
+        self.client = Client(self.state, {"elicitation": {"form": {}}})
         self.addCleanup(self.client.close)
 
     def refuse(self, answer):
@@ -126,14 +138,14 @@ class ApprovalElicitationTests(unittest.TestCase):
         if "com.anthropic.claudefordesktop" not in host_apps()[:1]:
             self.skipTest("this test does not run under Claude Desktop")
         self.refuse({"action": "cancel"})
-        code = Client({"elicitation": {"form": {}}}, name="claude-code")
+        code = Client(self.state, {"elicitation": {"form": {}}}, name="claude-code")
         self.addCleanup(code.close)
         error = code.read({"action": "cancel"})
         self.assertEqual((error["code"], error["delivered"]), ("PERMISSION_DENIED", False))
         self.assertEqual(code.questions, [])
 
     def test_other_agents_cannot_use_the_app_that_shows_the_question(self):
-        other = Client({})
+        other = Client(self.state, {})
         self.addCleanup(other.close)
         seen = []
 
@@ -158,13 +170,19 @@ class ApprovalElicitationTests(unittest.TestCase):
 
     def test_a_paused_read_does_not_ask(self):
         self.client.delay = 0
+        # Pauses only the servers that use this test's folder. Like MacControl.app, it holds the input lock meanwhile.
+        lock = os.open(os.path.join(self.state, "mac-control-input.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, lock)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        paused = os.path.join(self.state, USER_HANDOFF_STATE_DIRECTORY, "user-handoff-state")
+        with open(os.open(paused, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
+            file.write(f"1\npaused\n{str(uuid.uuid4()).upper()}\n")
 
         def read(name, arguments):
             reply = self.client.call("tools/call", {"name": name, "arguments": arguments}, {"action": "cancel"})
             return json.loads(reply["result"]["content"][0]["text"]).get("error") or {}
 
-        if "input is paused" not in read("mac_find", {"app": "com.apple.finder", "role": "AXButton"}).get("message", ""):
-            self.skipTest("agent input is not paused")
+        self.assertIn("input is paused", read("mac_find", {"app": "com.apple.finder", "role": "AXButton"}).get("message", ""))
         status = self.client.call("tools/call", {"name": "mac_status", "arguments": {}})["result"]
         self.assertIs(json.loads(status["content"][0]["text"])["input_paused"], True)
         # A wait says so at once too, instead of reporting after its whole time that nothing matched.

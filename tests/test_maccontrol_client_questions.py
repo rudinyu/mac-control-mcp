@@ -7,6 +7,7 @@ import json
 import os
 import pty
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -14,6 +15,8 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from protocol_environment import TEST_STATE_VARIABLE, make_test_state, require_test_state_server
 
 from clients.maccontrol_ask_cli import ask_in_terminal, printable
 from clients.maccontrol_mcp_session import (
@@ -23,7 +26,7 @@ from clients.maccontrol_mcp_session import (
     MCPStdioProtocolError,
 )
 
-HELPER = sys.argv.pop(1) if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else None
+HELPER = require_test_state_server(sys.argv.pop(1)) if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else None
 CHOICES = ["這次連線允許", "Always", "No"]
 
 # Asks once in every tool call and returns what the client answered.
@@ -181,7 +184,10 @@ class TerminalTests(unittest.TestCase):
 class HelperTests(unittest.TestCase):
     def test_the_helper_asks_this_client(self):
         questions = []
-        with mock.patch.dict(os.environ, {"MACCONTROL_APPROVAL_PROMPTS": "client"}):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        state = make_test_state(os.path.join(folder.name, "state"), always=[])
+        with mock.patch.dict(os.environ, {"MACCONTROL_APPROVAL_PROMPTS": "client", TEST_STATE_VARIABLE: state}):
             session = MacControlMCPSession([HELPER], on_question=questions.append)
         with session:
             result = session("mac_browser_download_status", {"browser": "chrome", "tab_id": 1, "download_ref": "synthetic"})
