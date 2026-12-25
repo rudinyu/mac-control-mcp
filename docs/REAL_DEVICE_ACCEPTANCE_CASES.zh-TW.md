@@ -999,7 +999,7 @@
   - **修正：**adapter 接受這個代碼，其他代碼仍停下；離線假伺服器改為和真實回應一致。
   - **修正後 PASS：**OpenAI 格式的 Shift-click 與 4 點拖放，Claude 格式的點擊、按下／移動三次／放開，以及 `left_click_drag`。每個手勢只有一次按下與放開，拖放依序經過每個指定點（誤差 2.5 個截圖像素內），Shift 狀態正確，並回傳不同的新截圖。放開之前小程式沒有收到事件，也沒有送出呼叫。前景全程為 Claude，游標位置未變，`cursor_position` 維持停用。
   - **沒有測：**async adapter、其他動作（捲動、輸入文字、按鍵等）、舊的 GUI runner，以及真實的 provider API。
-  - **浮動小視窗（2026-12-26 修正，只有離線測試，實機 NOT RUN）：**點擊後 MacControl 回報 `keyboard_ready=false`，因為這類視窗不接受按鍵；adapter 原本預期為 true，會誤報結果不明。現在接受 false，並繼續拒絕打字與按鍵；不該可用卻回報 true 時仍停下。
+  - **浮動小視窗：adapter 不支援（2026-12-26 實機確認）。**adapter 固定使用背景模式，MacControl 在背景模式不接受浮動層的視窗：對只有浮動視窗的合成小程式截圖時回 `ACTION_UNSUPPORTED`，沒有送出輸入。先前由程式碼推測「點擊浮動視窗會誤報結果不明」是錯的，這個情況不會發生；為此做的 adapter 改動已還原。
 - **2026-12-25 Python 直接連線（已公證安裝的 0.128.55／build 287，macOS 27.3，合成小程式）：PARTIAL。**連線由 Claude 啟動的 Python 建立，`mac_status` 回報有螢幕錄製、沒有輔助使用權限。
   - OpenAI 與 Claude 格式的截圖都成功，前景未改變：**PASS。**
   - 兩種格式的點擊，以及 `mac_ui_tree`、`mac_find`、`mac_window`，都因沒有輔助使用權限回 `PERMISSION_DENIED`，`delivered=false`；小程式沒有收到點擊：**安全拒絕 PASS。**

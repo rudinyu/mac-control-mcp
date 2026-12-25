@@ -1096,38 +1096,12 @@ class OpenAIAdapterTests(unittest.TestCase):
         fresh_transport = FakeMCPTransport()
         fresh_adapter = OpenAIComputerAdapter(fresh_transport, app="TestApp", window_id=55)
         fresh_adapter.handle_call(_openai_call("call-ready-screen", {"type": "screenshot"}))
-        fresh_transport.metadata_override = {"keyboard_ready": True}
+        fresh_transport.metadata_override = {"keyboard_ready": False}
         with self.assertRaises(MCPProtocolError) as ready_error:
-            fresh_adapter.handle_call(_openai_call("call-ready-drag", {
-                "type": "drag", "path": [{"x": 1, "y": 1}, {"x": 9, "y": 9}],
-            }))
+            fresh_adapter.handle_call(
+                _openai_call("call-ready-click", {"type": "click", "button": "left", "x": 1, "y": 1})
+            )
         self.assertTrue(ready_error.exception.outcome_unknown)
-
-    def test_click_in_a_floating_window_succeeds_but_keeps_typing_blocked(self) -> None:
-        click = {"type": "click", "button": "left", "x": 1, "y": 1}
-        fake = FakeMCPTransport()
-        fake.metadata_extra = {"keyboard_ready": False}
-        openai = OpenAIComputerAdapter(fake, app="TestApp")
-        openai.handle_call(_openai_call("screen", {"type": "screenshot"}))
-        for call_id, action in (("click", click), ("double", {"type": "double_click", "x": 1, "y": 1}),
-                                ("next", click)):
-            result = openai.handle_call(_openai_call(call_id, action))
-            self.assertIs(result.mcp_evidence["keyboard_ready"], False)
-        with self.assertRaises(UnsupportedActionError):
-            openai.handle_call(_openai_call("type", {"type": "type", "text": "x"}))
-        self.assertEqual([call[1]["action"] for call in fake.calls],
-                         ["screenshot", "click", "double_click", "click"])
-
-        fake = FakeMCPTransport()
-        fake.metadata_extra = {"keyboard_ready": False}
-        claude = AnthropicComputerAdapter(fake, app="TestApp")
-        claude.handle_response(_anthropic_response(_anthropic_call("screen", "screenshot", {})))
-        result = claude.handle_response(_anthropic_response(
-            _anthropic_call("click", "left_click", {"coordinate": [1, 1]})))
-        self.assertFalse(result.provider_output[0].get("is_error", False))
-        typed = claude.handle_response(_anthropic_response(_anthropic_call("type", "type", {"text": "x"})))
-        self.assertTrue(typed.provider_output[0]["is_error"])
-        self.assertEqual([call[1]["action"] for call in fake.calls], ["screenshot", "click"])
 
     def test_opt_in_timeline_records_static_events_without_provider_or_image_data(self) -> None:
         image_marker = b"JPEG_IMAGE_BYTES_SENTINEL"
