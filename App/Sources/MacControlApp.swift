@@ -215,11 +215,14 @@ private struct MenuContent: View {
                     .font(.caption)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Text(handoff.isPaused
-                 ? String(localized: "Queued and future mutations remain blocked. Earlier screenshots and Accessibility references are invalid. After you return control, agents need a fresh screenshot or Accessibility observation for the next action. Browser actions need a fresh DOM snapshot from the same browser and tab.")
-                 : String(localized: "Stop does not cancel an action already in progress. The pause waits for the current shared-lock owner to finish and can time out after 15 seconds; if it does, input remains blocked and the menu does not confirm the handoff. After acknowledgement, queued and future mutations are blocked, and earlier screenshots and Accessibility references are invalidated."))
-                .font(.caption)
-                .fixedSize(horizontal: false, vertical: true)
+            // A menu shows each text on one line and cuts off the rest, so keep these short.
+            if handoff.isPaused {
+                Text("New input from agents is blocked.").font(.caption)
+                Text("After you return control, agents must look at an app again before they use it.").font(.caption)
+            } else {
+                Text("Stopping does not cancel an action that has already started.").font(.caption)
+                Text("If that action takes too long, the menu does not confirm the pause, but new input is still blocked.").font(.caption)
+            }
             if let problem = handoff.problem {
                 Text(problem).font(.caption).foregroundStyle(.red)
             }
@@ -245,9 +248,8 @@ private struct MenuContent: View {
                 get: { agentDisplay.enabled }, set: { agentDisplay.setEnabled($0) }
             ))
             .disabled(!agentDisplay.isAvailable && !agentDisplay.enabled)
-            Text("This experimental option can temporarily move a selected window off your desktop. MacControl.app keeps a local restore record; leave it enabled only when you intend to use the agent display.")
-                .font(.caption)
-                .fixedSize(horizontal: false, vertical: true)
+            Text("Experimental. Agents can temporarily move a window off your desktop.").font(.caption)
+            Text("Turn this on only when you plan to use the agent display.").font(.caption)
             if !agentDisplay.isAvailable {
                 Text("This macOS runtime does not expose the required virtual-display API. Window movement is unavailable.")
                     .font(.caption)

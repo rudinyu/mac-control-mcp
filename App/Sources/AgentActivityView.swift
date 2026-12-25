@@ -21,8 +21,12 @@ struct AgentActivityView: View {
                 Table(summaries) {
                     TableColumn("App") { item in
                         VStack(alignment: .leading) {
-                            Text(verbatim: item.id.isEmpty ? String(localized: "Whole desktop") : item.name)
-                            Text(verbatim: item.id).font(.caption).foregroundStyle(.secondary)
+                            if item.id == AgentAppUseSummary.controlReturnID {
+                                Text("Requests to return control")
+                            } else {
+                                Text(verbatim: item.id.isEmpty ? String(localized: "Whole desktop") : item.name)
+                            }
+                            Text(verbatim: item.id.trimmingCharacters(in: .newlines)).font(.caption).foregroundStyle(.secondary)
                         }
                     }
                     TableColumn("Last Used") { Text($0.lastUsed, format: .dateTime.month().day().hour().minute().second()) }

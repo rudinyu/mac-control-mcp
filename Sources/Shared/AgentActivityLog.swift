@@ -102,7 +102,12 @@ enum AgentActivityLog {
 
 /// How agents used one app, for the viewer.
 struct AgentAppUseSummary: Identifiable, Equatable {
-    /// A bundle ID, a name for an app without one, or empty for calls on the whole desktop.
+    /// A question to the user that touches no app. Shown apart, so it does not look like use of the whole desktop.
+    static let controlReturnTool = "mac_request_control_return"
+    /// The line break keeps the row apart from an app that has the tool's name.
+    static let controlReturnID = "\n" + controlReturnTool
+
+    /// A bundle ID, a name for an app without one, `controlReturnID`, or empty for calls on the whole desktop.
     let id: String
     var name: String
     var lastUsed: Date
@@ -115,7 +120,7 @@ struct AgentAppUseSummary: Identifiable, Equatable {
         var found: [String: AgentAppUseSummary] = [:]
         // The line written before each call counts it; a refused call touched nothing.
         for entry in entries where entry.event == .started {
-            let id = entry.bundleID ?? entry.appName ?? ""
+            let id = entry.bundleID ?? entry.appName ?? (entry.tool == controlReturnTool ? controlReturnID : "")
             var summary = found[id] ?? AgentAppUseSummary(id: id, name: entry.appName ?? id, lastUsed: entry.time)
             if let name = entry.appName { summary.name = name }
             summary.lastUsed = max(summary.lastUsed, entry.time)

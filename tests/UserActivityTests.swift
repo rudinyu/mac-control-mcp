@@ -231,8 +231,8 @@ struct UserActivityTests {
         let base = FileManager.default.temporaryDirectory.appendingPathComponent("agent-log-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: base) }
         let url = base.appendingPathComponent("agent-activity.log")
-        func entry(_ event: AgentActivityEntry.Event, _ kind: AgentActivityEntry.Kind, _ mode: AgentActivityEntry.Mode, app: String?, at time: TimeInterval) -> AgentActivityEntry {
-            AgentActivityEntry(time: Date(timeIntervalSince1970: time), id: UUID(), event: event, kind: kind, mode: mode, tool: "mac_ax_action",
+        func entry(_ event: AgentActivityEntry.Event, _ kind: AgentActivityEntry.Kind, _ mode: AgentActivityEntry.Mode, app: String?, tool: String = "mac_ax_action", at time: TimeInterval) -> AgentActivityEntry {
+            AgentActivityEntry(time: Date(timeIntervalSince1970: time), id: UUID(), event: event, kind: kind, mode: mode, tool: tool,
                                action: "press", bundleID: app, appName: app, appPID: 1, client: "Agent", helperPID: 2,
                                desktopReason: nil, error: nil, waitSeconds: nil)
         }
@@ -246,6 +246,12 @@ struct UserActivityTests {
         let summaries = AgentAppUseSummary.summaries(entries)
         check("a refused action does not count as use", summaries.map(\.id) == ["", "a"])
         check("background actions and reads are counted apart", summaries.last?.backgroundActions == 1 && summaries.last?.reads == 1 && summaries.last?.desktopActions == 0)
+        let asked = AgentAppUseSummary.summaries(entries + [
+            entry(.started, .operate, .background, app: nil, tool: "mac_request_control_return", at: 6),
+            entry(.started, .operate, .background, app: "mac_request_control_return", at: 7)])
+        check("a request to return control is listed apart from the whole desktop and from an app with its name",
+              asked.map(\.id) == ["mac_request_control_return", AgentAppUseSummary.controlReturnID, "", "a"]
+                && asked[2].backgroundActions == 0 && asked[2].desktopActions == 1)
 
         let handle = try FileHandle(forWritingTo: url); try handle.seekToEnd(); try handle.write(contentsOf: Data("broken\n".utf8)); try handle.close()
         check("a damaged line is reported", try AgentActivityLog.read(from: url).unreadableLines == 1)
