@@ -105,7 +105,7 @@
 - **畫面鎖定時的拒絕（2026-12-25，已公證安裝的 0.128.51／build 283，macOS 27.3，合成小程式，Mac 真的鎖定）：PASS。**
   - `mac_screenshot`（預設與 `skylight`）、`mac_screenshot_markup`、`mac_computer_use` 截圖、背景 `mac_key`、`mac_type_text`、`mac_ax_action` 與 `mac_launch_app` 都回 `SCREEN_LOCKED`、`delivered=false`；小程式沒有收到任何點擊或按鍵。
   - `mac_mouse` 因為沒有截圖而先回 `STALE_SCREENSHOT`；`mac_window move` 因為鎖定時讀不到視窗而回 `APP_NOT_FOUND`。兩者都沒有送出操作，但沒有走到鎖定檢查。
-  - `mac_find` 在鎖定時仍讀得到選單項目，包括系統「最近使用的項目」名稱；目前的設計只在鎖定時停止輸入與擷取，沒有停止唯讀的 AX 讀取。是否要一併拒絕，尚待使用者決定。
+  - `mac_find` 在鎖定時仍讀得到選單項目，包括系統「最近使用的項目」名稱；目前的設計只在鎖定時停止輸入與擷取，沒有停止唯讀的 AX 讀取。使用者決定維持現狀（2026-12-25）。
   - 沒有測前景輸入（避免落到登入畫面）、整個螢幕的截圖，以及簾幕。
 - **狀態：READY；最近結果：SKIP（2026-12-20；`screen_locked`）。**
 - **環境與前置條件：**登入中的一般使用者桌面；使用者明確確認桌面暫時閒置；有該專案最新本機 build 的 server。
