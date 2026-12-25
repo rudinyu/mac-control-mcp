@@ -978,7 +978,7 @@
   - OpenAI 與 Claude 格式的截圖都成功，前景未改變：**PASS。**
   - 兩種格式的點擊，以及 `mac_ui_tree`、`mac_find`、`mac_window`，都因沒有輔助使用權限回 `PERMISSION_DENIED`，`delivered=false`；小程式沒有收到點擊：**安全拒絕 PASS。**
   - 點擊與拖放成功的路徑：**BLOCKED**，需要使用者決定是否給啟動 Python 的程式輔助使用權限；沒有更改或繞過權限。CHAT-OPEN-01 與 DIALOG-01 的 Python 直接連線同樣受阻。
-  - **KNOWN ISSUE：**伺服器已回 `delivered=false`，adapter 仍以 `outcome_unknown=True` 回報「可能已送出」，也沒有轉達原因。這是保守的說法，不會造成重送，但不準確。
+  - **已修正：**伺服器已回 `delivered=false` 時，adapter 原本仍說「可能已送出」，也沒有原因。現在兩種格式都說明沒有送出，並附上 `PERMISSION_DENIED` 的固定原因；同日以真實連線重測，小程式沒有收到點擊：**PASS。**
 - **狀態：PARTIAL LOCAL PASS（sync／async adapters → production MCP stdio E2E：5/5 PASS；adapter-to-AppKit GUI receiver acceptance：BLOCKED before fixture launch）。**入口：[本機 adapter runner](../tests/test_computer_client_gui.py)。
 - **環境與前置條件：**使用隔離的 UUID-scoped `BackgroundInputFixture` 和本機 MCP session，以手寫 provider-shaped JSON 驗證；不安裝 SDK、不設定 API key、不連 provider 網路。執行需設定 `MACCONTROL_RUN_ADAPTER_GUI=1`、`MACCONTROL_ADAPTER_GUI_USER_IDLE=1` 和 `MAC_CONTROL_SERVER`，並由該 server 確認桌面解鎖、display、既有 Screen Recording／Accessibility、Screen Curtain off、已知前景與穩定游標；缺少或無法確認任何條件時，fixture 不會登記或啟動。
 - **操作步驟：**OpenAI adapter 取得合成視窗 screenshot，以新 token 做一次 Shift-click 並檢查它回傳的新 screenshot。Anthropic adapter 先以成功的 `mouse_move` 設定虛擬游標，在 matching `left_mouse_up` 前依序送 `left_mouse_down` 和零至多個 `mouse_move`；receiver 在 up 前不得收到 click／drag 事件。另以至少三個 `mouse_move` 點（前兩點為中間 waypoint，最後一點為終點）做一次 segmented drag；matching up 後檢查只 dispatch 一個完整 drag、路徑順序正確且回傳新 screenshot。確認 toolset 仍停用 `cursor_position`。獨立 pixel inspector 與 receiver receipt 核對操作。Malformed input、orphan／duplicate gesture、stale token、waypoint limit、取消、timeout 與 no-retry 由離線 adapter tests 覆蓋。

@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import json
 import math
 import time
 from collections.abc import Mapping, Sequence
@@ -149,13 +150,74 @@ class MCPProtocolError(ComputerClientError):
         super().__init__(message)
 
 
+# Failure codes MacControl returns with "delivered": false, each with fixed text. The server's own message can
+# name apps, so it is never repeated here. OUTCOME_UNKNOWN is left out: that input may have been sent.
+_REFUSAL_REASONS: Mapping[str, str] = {
+    "INVALID_ARGS": "MacControl did not accept the arguments.",
+    "PERMISSION_DENIED": (
+        "A macOS permission, such as Accessibility, or the user's approval of this app is missing. "
+        "The user has to grant it."
+    ),
+    "SCREEN_LOCKED": "The screen is locked or not available.",
+    "SETUP_PROBLEM": "MacControl is paused or its setup is not ready. The user has to resolve it.",
+    "CLIPBOARD_UNSAFE": "The clipboard could not be used safely.",
+    "APP_NOT_FOUND": "The app or window was not found.",
+    "APP_AMBIGUOUS": "More than one app or window matched.",
+    "ACTION_UNSUPPORTED": "This app or window does not support the action.",
+    "STALE_SCREENSHOT": "The screenshot was no longer current.",
+    "STALE_REF": "The Accessibility reference was no longer current.",
+    "FOCUS_LOST": "The expected focus or foreground app changed.",
+    "APP_UNRESPONSIVE": "The app did not respond.",
+    "BUSY": "The user or another agent is using this app or this Mac.",
+    "INTERNAL": "MacControl had an internal error.",
+    "TIMEOUT": "MacControl ran out of time before sending anything.",
+}
+_MAX_REFUSAL_CHARACTERS = 65_536
+
+
+def _confirmed_refusal_code(result: Mapping[str, Any]) -> str | None:
+    """Return the failure code only when MacControl states that nothing was sent."""
+
+    content = result.get("content")
+    if not isinstance(content, (list, tuple)) or len(content) != 1 or not isinstance(content[0], Mapping):
+        return None
+    text = content[0].get("text")
+    if content[0].get("type") != "text" or not isinstance(text, str) or len(text) > _MAX_REFUSAL_CHARACTERS:
+        return None
+    try:
+        parsed = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    error = parsed.get("error") if isinstance(parsed, dict) else None
+    if not isinstance(error, dict) or error.get("delivered") is not False:
+        return None
+    code = error.get("code")
+    return code if isinstance(code, str) and code in _REFUSAL_REASONS else None
+
+
 class MCPDispatchError(ComputerClientError):
     """A tools/call failed; the operation is never automatically retried."""
 
-    def __init__(self, action: str, *, outcome_unknown: bool, timed_out: bool = False):
+    def __init__(
+        self,
+        action: str,
+        *,
+        outcome_unknown: bool,
+        timed_out: bool = False,
+        refusal_code: str | None = None,
+    ):
         self.action = action
         self.outcome_unknown = outcome_unknown
         self.timed_out = timed_out
+        # Set only when MacControl itself confirmed that nothing was sent.
+        self.refusal_code = refusal_code
+        if refusal_code is not None:
+            super().__init__(
+                f"MacControl {action} was refused and nothing was sent to the app. "
+                f"{refusal_code}: {_REFUSAL_REASONS[refusal_code]} "
+                "No retry was attempted. Capture a fresh screenshot before further input."
+            )
+            return
         state = "may have been sent" if outcome_unknown else "was not confirmed"
         reason = "timed out" if timed_out else "failed"
         super().__init__(
@@ -176,6 +238,7 @@ class OpenAIComputerBatchError(ComputerClientError):
         outcome_unknown: bool = False,
         timed_out: bool = False,
         fresh_observation_required: bool = False,
+        refusal_code: str | None = None,
     ) -> None:
         self.action_index = action_index
         self.action_count = action_count
@@ -183,6 +246,7 @@ class OpenAIComputerBatchError(ComputerClientError):
         self.outcome_unknown = outcome_unknown
         self.timed_out = timed_out
         self.fresh_observation_required = fresh_observation_required
+        self.refusal_code = refusal_code
         if completed_actions:
             completed = (
                 f"{completed_actions} earlier action(s) completed at the transport level; "
@@ -192,6 +256,8 @@ class OpenAIComputerBatchError(ComputerClientError):
             completed = "No earlier action completed."
         if fresh_observation_required:
             state = "The next action was not dispatched."
+        elif refusal_code is not None:
+            state = f"The failing action was refused and not sent. {refusal_code}: {_REFUSAL_REASONS[refusal_code]}"
         elif outcome_unknown:
             state = "The failing action outcome is unknown; do not resend it."
         else:
@@ -658,9 +724,11 @@ class _MacControlComputerAdapter:
         metadata = result.get("structuredContent")
         observation_action = action in {"screenshot", "zoom"}
         if result.get("isError") is True:
+            refusal_code = _confirmed_refusal_code(result)
             raise MCPDispatchError(
                 action,
-                outcome_unknown=not observation_action,
+                outcome_unknown=refusal_code is None and not observation_action,
+                refusal_code=refusal_code,
             )
         if not isinstance(metadata, Mapping):
             raise MCPProtocolError("MacControl returned no structuredContent evidence.")
@@ -943,6 +1011,7 @@ class OpenAIComputerAdapter(_MacControlComputerAdapter):
             outcome_unknown=bool(getattr(error, "outcome_unknown", False)),
             timed_out=bool(getattr(error, "timed_out", False)),
             fresh_observation_required=fresh_observation_required,
+            refusal_code=getattr(error, "refusal_code", None),
         )
 
     def _perform_openai_batch(self, mapped: list[tuple[str, dict[str, Any]]]) -> _Capture:
@@ -1605,9 +1674,15 @@ class AnthropicComputerAdapter(_MacControlComputerAdapter):
         completed_actions: int,
         outcome_unknown: bool,
         fresh_observation_required: bool,
+        refusal_code: str | None = None,
     ) -> str:
         if fresh_observation_required:
             detail = "The action was not dispatched because screenshot dimensions changed; a fresh observation is required."
+        elif refusal_code is not None:
+            detail = (
+                f"The failing action was refused and not sent. {refusal_code}: {_REFUSAL_REASONS[refusal_code]} "
+                "Do not retry automatically; inspect a fresh screenshot first."
+            )
         elif outcome_unknown:
             detail = "The failing action outcome is unknown. Do not retry it; inspect a fresh screenshot first."
         else:
@@ -1756,14 +1831,16 @@ class AnthropicComputerAdapter(_MacControlComputerAdapter):
             except Exception as error:
                 if self._pending_mouse_gesture is not None:
                     self._clear_mouse_gesture_state()
+                refusal_code = getattr(error, "refusal_code", None)
                 outcome_unknown = bool(getattr(error, "outcome_unknown", False)) or (
-                    action not in {"screenshot", "zoom", "wait"} and self._screenshot is None
+                    refusal_code is None and action not in {"screenshot", "zoom", "wait"} and self._screenshot is None
                 )
                 message = self._anthropic_batch_failure_text(
                     action_index=index + 1,
                     completed_actions=completed_actions,
                     outcome_unknown=outcome_unknown,
                     fresh_observation_required=False,
+                    refusal_code=refusal_code,
                 )
                 if last_capture is not None and last_success_result is not None:
                     if not any(item.get("type") == "image" for item in last_success_result["content"]):
@@ -2339,14 +2416,16 @@ class AsyncAnthropicComputerAdapter(AnthropicComputerAdapter):
             except Exception as error:
                 if self._pending_mouse_gesture is not None:
                     self._clear_mouse_gesture_state()
+                refusal_code = getattr(error, "refusal_code", None)
                 outcome_unknown = bool(getattr(error, "outcome_unknown", False)) or (
-                    action not in {"screenshot", "zoom", "wait"} and self._screenshot is None
+                    refusal_code is None and action not in {"screenshot", "zoom", "wait"} and self._screenshot is None
                 )
                 message = self._anthropic_batch_failure_text(
                     action_index=index + 1,
                     completed_actions=completed_actions,
                     outcome_unknown=outcome_unknown,
                     fresh_observation_required=False,
+                    refusal_code=refusal_code,
                 )
                 if last_capture is not None and last_success_result is not None:
                     last_success_result["content"].append(self._anthropic_image(last_capture.image_base64))

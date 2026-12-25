@@ -161,6 +161,7 @@ OpenAI action 中其他 click buttons，以及上表未明列支援 modifier 的
 
 ## 錯誤處理
 
+- MacControl 明確回報沒有送出（`delivered` 為 `false`，且錯誤代碼已知）時，單一動作與批次錯誤都會說明「沒有送出」，並以 `refusal_code` 與固定文字說明原因，例如 `PERMISSION_DENIED`；`outcome_unknown` 為 `False`。伺服器的原始訊息不會轉出。其他無法確認的失敗，輸入仍視為可能已送出。兩種情況都不會自動重試，也都要先取新截圖。
 - 單 action Python 呼叫遇到 timeout 或 MCP 錯誤時會拋 `MCPDispatchError`，其中 `outcome_unknown` 區分截圖觀察和可能已送出的輸入。OpenAI 批次會用 `OpenAIComputerBatchError` 提供失敗 index、已完成項數和 unknown／timeout 狀態，不帶原始 action／transport 錯誤文字。協定或回應證據不符時會拋 `MCPProtocolError`；若視覺輸入可能已張貼，錯誤文字會要求不要重送並先取新截圖。
 - Anthropic tool call 以 `tool_result` 和 `is_error: true` 回報拒絕／失敗。若輸入已送出、回覆未知或圖片無法提供，錯誤文字會明示可能已張貼、效果未確認、禁止直接重送，且應先擷取新圖。
 - 單一動作或批次 action 錯誤都不會自動重試。OpenAI 批次失敗時會停止後續項目；若已有項目完成，token 會作廢，錯誤只回報索引、完成數與 unknown 狀態，不包含原始 action 或例外文字。Anthropic 批次 prevalidation 失敗時不 dispatch 並保留 token；執行期錯誤停止後續項目、將後續 call 標成未執行，且不包含原始 action 或例外文字。若錯誤發生於 transport 呼叫中，該次 one-use token 已消耗；如果是在派送前的 readiness gate 停止，剛取得的截圖仍可由 caller 使用。
