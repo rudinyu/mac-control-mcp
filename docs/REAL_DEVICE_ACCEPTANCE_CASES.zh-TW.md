@@ -48,33 +48,34 @@
 | 24 | CHAT-OPEN-01、DIALOG-01 | 由 Python 程式直接連線 | 先授權測試程式 |
 | 25 | VDISP-01 | 代理顯示器搬移、復原與取消 | 要 |
 
-### 最後：邊界情況與開發工具（9 項）
+### 最後：邊界情況與開發工具（6 項）
 
 | 編號 | 案例 | 還沒測的部分 | 需要使用者在 Mac 前 |
 |---|---|---|---|
-| 26 | INPUT-BG-01 | 視窗仍可見、只有 AX 參照過期時的截圖備援（2026-12-25 找不到能重現的做法） | 否 |
-| 27 | OBS-01 | 擷取途中的程序替換 | 否 |
-| 28 | WIN-01 | 其他 Space，以及結束後的還原 | 否 |
-| 29 | GESTURE-01 | 取消時的放開時機（需要能中途取消呼叫的客戶端） | 否 |
-| 30 | AUTH-01 | 以 `mac_mouse` 做前景截圖點擊 | 要（允許整個螢幕） |
-| 31 | CLIP-02 | GUI runner（需要專用測試帳戶） | 要 |
-| 32 | ADAPTER-01 | Python adapter 操作合成 App | 先授權測試程式 |
-| 33 | ADAPTER-02 | 真實 OpenAI／Claude API（會產生費用，並把測試資料送到外部） | 先取得同意 |
-| 34 | 0.128.28 與 0.128.29 | 審查修正中未在實機確認的項目，例如關閉 mac-exec、非 QWERTY 打字、錄影中要求簾幕 | 部分要（會改設定或輸入法） |
+| 26 | GESTURE-01 | 由客戶端真正取消呼叫時的放開（同一段中止程式已在 2026-12-25 通過） | 否，但需要能中途取消呼叫的客戶端 |
+| 27 | AUTH-01 | 以 `mac_mouse` 做前景截圖點擊 | 要（允許整個螢幕） |
+| 28 | CLIP-02 | GUI runner（需要專用測試帳戶） | 要 |
+| 29 | ADAPTER-01 | Python adapter 操作合成 App | 先授權測試程式 |
+| 30 | ADAPTER-02 | 真實 OpenAI／Claude API（會產生費用，並把測試資料送到外部） | 先取得同意 |
+| 31 | 0.128.28 與 0.128.29 | 審查修正中未在實機確認的項目，例如關閉 mac-exec、非 QWERTY 打字、錄影中要求簾幕 | 要（會改設定、輸入法，或要允許整個螢幕） |
 
 ### 暫不測（4 項）
 
 | 編號 | 案例 | 還沒測的部分 | 原因 |
 |---|---|---|---|
-| 35 | AUTH-01 | 螢幕分享與第三方擷取程式看不到 QR code | 使用者決定先不測（2026-12-25） |
-| 36 | AUTH-01 | 選「維持暫停」後，同一次暫停不再詢問 | 使用者決定先不測（2026-12-25）；ChatGPT 自己的審核會先擋下 |
-| 37 | CHAT-VIS-02 | 只靠畫面判斷搜尋欄焦點 | 設計上仍拒絕輸入，沒有可測的功能 |
-| 38 | MENU-02 | 送出展開子選單的動作 | macOS 27.3 的原生選單在讀取時就會填入內容，工具不需要展開 |
+| 32 | AUTH-01 | 螢幕分享與第三方擷取程式看不到 QR code | 使用者決定先不測（2026-12-25） |
+| 33 | AUTH-01 | 選「維持暫停」後，同一次暫停不再詢問 | 使用者決定先不測（2026-12-25）；ChatGPT 自己的審核會先擋下 |
+| 34 | CHAT-VIS-02 | 只靠畫面判斷搜尋欄焦點 | 設計上仍拒絕輸入，沒有可測的功能 |
+| 35 | MENU-02 | 送出展開子選單的動作 | macOS 27.3 的原生選單在讀取時就會填入內容，工具不需要展開 |
+
+### 實測找到、尚未修正的問題
+
+- **視窗在另一個桌面空間時的背景擷取：**`mac_screenshot background:true` 用預設方式會失敗，並回 `SETUP_PROBLEM`，要求檢查「螢幕錄製」權限；實際上權限正常。改用 `capture_method=skylight` 就能擷取。訊息應改為說明原因並建議這個做法。
 
 ### 42 個案例的整體狀態
 
-- **主要步驟已實機測完（16 個）：**ACC-PRE-01、CHAT-LINE-01、OBS-02、VIS-01、VIS-02、REGION-01、REGION-02、AX-TEXT-01、MENU-01、DOCK-01、DIALOG-02、DIALOG-03、CLIP-01、TL-01、TL-02、TIMELINE-01。ACC-PRE-01 是每次測試前的檢查；CHAT-LINE-01 的搜尋欄輸入與讀回，另由 CHAT-OPEN-01 在 LINE 26.7.0 通過；CLIP-01 測完的結論是，原生 App 在背景通常不處理 Command-V，工具會如實回報。
-- **部分通過（13 個）：**CHAT-WECHAT-01、CHAT-OPEN-01、INPUT-BG-01、OBS-01、WIN-01、HANDOFF-01、AUTH-01、CURTAIN-01、DIAG-01、MENU-02、DIALOG-01、GESTURE-01、CLIP-02。
+- **主要步驟已實機測完（19 個）：**ACC-PRE-01、CHAT-LINE-01、OBS-02、VIS-01、VIS-02、REGION-01、REGION-02、AX-TEXT-01、MENU-01、DOCK-01、DIALOG-02、DIALOG-03、CLIP-01、TL-01、TL-02、TIMELINE-01、INPUT-BG-01、OBS-01、WIN-01。ACC-PRE-01 是每次測試前的檢查；CHAT-LINE-01 的搜尋欄輸入與讀回，另由 CHAT-OPEN-01 在 LINE 26.7.0 通過；CLIP-01 測完的結論是，原生 App 在背景通常不處理 Command-V，工具會如實回報。
+- **部分通過（10 個）：**CHAT-WECHAT-01、CHAT-OPEN-01、HANDOFF-01、AUTH-01、CURTAIN-01、DIAG-01、MENU-02、DIALOG-01、GESTURE-01、CLIP-02。
 - **還沒有實機結果（13 個）：**CHAT-VIS-01、CHAT-VIS-02、VDISP-01、SESSION-01、PROMPT-01、BROWSER-01、BROWSER-02、BROWSER-03、BROWSER-04、WORKFLOW-01、WORKFLOW-02、ADAPTER-01、ADAPTER-02。
 
 ## 全案例安全條件
@@ -243,6 +244,7 @@
 
 ### INPUT-BG-01：合成 AppKit 背景 AX 與鍵鼠接收
 
+- **視窗仍可見、只有 AX 參照過期時的截圖備援（2026-12-25，已公證安裝的 0.128.50／build 282，macOS 27.3，合成小程式）：PASS。**截圖後，小程式暫時改變視窗的 AX 角色，再讀一次讓該參照回 `STALE_REF`，然後改回來；視窗沒有移動或關閉。以原截圖呼叫背景 `mac_mouse`，畫面恰好收到一次按下與放開；另一次以相同做法呼叫 `mac_key`，`k` 恰好收到一次。前景都沒有改變。
 - **AX ref 過期後的截圖備援（2026-12-23，已安裝的 0.128.35／build 267，macOS 27.3，合成小程式）：FAIL，KNOWN ISSUE。**截圖後，小程式用一個外觀、標題與位置相同的新視窗取代原視窗，原視窗已不在畫面上。以舊截圖呼叫背景 `mac_mouse` 時，工具仍向舊視窗送出一次點擊，回報 `delivered="unknown"`，沒有先拒絕。新舊視窗的 checkbox 都沒有收到。讀程式的判斷：`requireScreenshotWindowIdentityStillCurrent` 只在沒有 AX element 時檢查視窗仍在畫面上，而 ScreenCaptureKit 清單包含已隱藏的視窗。視窗仍可見、只有 ref 過期的正向情況未測到。由對話直接呼叫工具，未使用案例的 runner。 0.128.36 的備援一律先確認擷取的視窗仍在畫面上，否則回 `STALE_SCREENSHOT`。2026-12-24 以已安裝的 0.128.36／build 268 重測 PASS：同一情況回「captured window is no longer on screen」，沒有送出事件；重新截圖後的對照點擊，checkbox 恰好切換一次。
 - **狀態：PARTIAL PASS（2026-12-21：標準 fixture 背景 AX／明確截圖滑鼠與鍵盤已通過；repo-built server 的 AX-opaque Computer Use 完整 runner PASS）。**native checkbox 的 auto `mac_mouse` 本次走 AXPress 並讀回 on，因此該自動 fallback 分支沒有被觸發；同一 fixture 另以明確 `method=mouse` 與 AX-opaque `mac_computer_use` 驗證視覺路徑。入口：[`tests/test_background_input_fixture.py`](../tests/test_background_input_fixture.py)。runner 對確認未送達的 `APP_NOT_FOUND` 有 exact-path fallback 合約測試；若 fallback 被使用，`mac_launch_app` 冷啟動與 reuse 不算驗收。
 - **環境與前置條件：**ACC-PRE-01 通過；`$PWD/.build/mac-control-mcp` 是新 build；測試以唯一暫存 AppKit fixture 執行。先確認桌面無人操作、前景 App 已知且游標穩定。
@@ -263,6 +265,7 @@
 
 ### OBS-01：AX tree 與視窗像素配對／解配
 
+- **擷取途中的程序替換（2026-12-25，已公證安裝的 0.128.50／build 282，macOS 27.3，合成小程式）：PASS。**在小程式每 0.5～0.8 秒被結束並重開的期間擷取 8 次（`include_accessibility=true`）。一次正好在取得影像後、讀取 AX 前被替換：回 `STALE_SCREENSHOT`、`status=invalidated`，要求丟棄影像，沒有截圖編號。其餘在視窗尚未就緒時只回 AX 或錯誤，也沒有截圖編號；唯一回 `paired` 的一次，影像與 AX 來自同一個程序。
 - **擷取途中視窗移動（2026-12-25，已公證安裝的 0.128.49／build 281，macOS 27.3，合成小程式）：PASS。**視窗每 20 毫秒來回移動 60 點時，`include_accessibility=true` 的擷取三次都只回 AX 資料，`paired=false`，沒有發出截圖編號。擷取途中的程序替換未測。
 - **部分實機結果（2026-12-23，已安裝的 0.128.34／build 266，macOS 27.3，合成小程式）：影像與 AX 配對 PASS。**兩個視窗各自回報 `paired`，視窗 ID 相符；移動視窗後以新位置重新配對；小程式重啟後，舊程序的 AX ref 沒有送出動作，但 0.128.34 誤把它變成「整個螢幕」的詢問，0.128.35 已改為回報參照過期，同日實機重測回 `STALE_REF`，沒有再詢問；前景未變。擷取途中的程序替換與位置競態沒有在實機測試。由對話直接呼叫工具，未使用案例的 runner。
 - **較早的狀態（目前結果以本案例的實機紀錄與文件開頭的清單為準）：PARTIAL LOCALLY；完整 live pairing/unpairing acceptance 仍 BLOCKED。本次 live GUI 結果：SAFE SKIP（2026-12-18）。**純 Swift `ComputerUseObservationTests.swift` 與 `ComputerUseObservationAcceptanceTests.swift` 驗證合成 process-start/window/frame mismatch、AX timeout 與 thumbnail-only fallback；新增的 production read-and-compare seam 測試會在 AX read callback 內注入身分變動，涵蓋穩定配對、初始 mismatch 仍執行 read 且優先，以及讀取後 process-start/window/frame mismatch 時 fail closed。這只驗證合成 callback 競態合約，不代表真實 macOS AX read 或 OS 時序已驗證。一般 `.regular` AppKit fixture 的 live runner 為 [`tests/test_computer_use_observation_integration.py`](../tests/test_computer_use_observation_integration.py)，fixture 為 [`tests/ComputerUseObservationFixture.swift`](../tests/ComputerUseObservationFixture.swift)。
@@ -307,6 +310,7 @@
 
 ### WIN-01：已顯示視窗被遮住後仍持續更新
 
+- **其他桌面空間與結束後的還原（2026-12-25，已公證安裝的 0.128.50／build 282，macOS 27.3，合成小程式）：PASS，另有訊息問題。**小程式進入全螢幕的獨立空間、前景在別的空間時，`capture_method=skylight` 讀得到完整視窗，計數由 163 走到 174（約 5 秒）；預設方式回 `SETUP_PROBLEM` 並誤指螢幕錄製權限，`mac_computer_use` 則回 `ACTION_UNSUPPORTED`。啟用 `keep_alive_when_occluded` 後會建立還原紀錄：之後對同一視窗的新擷取，或小程式結束後約 1 秒，紀錄都已清除；視窗關閉但仍被程式保留時，紀錄會留著。還原與否只由紀錄判斷，沒有直接讀到系統設定值；由 Helper 自己結束觸發的還原沒有測。
 - **Chrome 159.0.8154.113 獨立副本（2026-12-25，已公證安裝的 0.128.49／build 281，macOS 27.3）：PASS。**副本改了 bundle ID、使用空白設定檔，只開本機合成網頁。未被遮住時 `keep_alive_when_occluded` 回 `enabled`；被小程式完全蓋住後，每 0.5 秒加一的計數由 100 走到 121（間隔約 10 秒），前景未變。其他 Space 與結束後的還原未測。
 - **部分實機結果（2026-12-23，已安裝的 0.128.35／build 267，macOS 27.3，合成小程式）：keep-alive 未啟用，KNOWN ISSUE；遮住後讀取 PASS。**合成視窗沒有被任何 App 遮住時，`keep_alive_when_occluded` 三次都回 `not_armed`（一次在前景、兩次在背景；其中一次背景呼叫時的視窗順序沒有記錄）。原因是「通知中心」有一個蓋滿螢幕的透明視窗（layer 23、alpha 1），被算成遮擋物。沒有 keep-alive 時，視窗被另一個合成 App 完全蓋住，新內容 `READY TEXT` 仍能從背景截圖讀回，背景點擊也恰好送達一次，前景未變；這是一般 AppKit 視窗，不代表 Chromium 或其他 Space。由對話直接呼叫工具，未使用案例的 runner。 0.128.36 已修正：只對系統通知中心、且蓋滿整個螢幕的視窗，改問 window server 該點的點擊會落在哪個視窗，必須正好是目標；其他遮擋與查不到時照舊拒絕。2026-12-24 以已安裝的 0.128.36／build 268 重測 PASS：未被遮住時 `enabled`，再次呼叫為 `already_enabled`；已被另一個 App 完全蓋住時仍為 `not_armed`；啟用後蓋住視窗，新內容 `READY TEXT` 可讀回。Chromium、其他 Space 與結束後的還原未測。
 - **較早的狀態（目前結果以本案例的實機紀錄與文件開頭的清單為準）：runner contract 已完成；live acceptance 因 operation-prompt／sandbox 環境限制 BLOCKED。**入口：[`tests/test_chromium_window_occlusion_keep_alive.py`](../tests/test_chromium_window_occlusion_keep_alive.py)。Crash/restart cleanup 另由 [`tests/test_occlusion_crash_recovery.py`](../tests/test_occlusion_crash_recovery.py) 覆蓋。Electron、其他 Space、LINE 與 WeChat 尚未納入此 runner。
@@ -862,6 +866,7 @@
 
 ### GESTURE-01：修飾鍵點擊、拖曳路徑與限時按住
 
+- **按住途中中止時的放開（2026-12-25，已公證安裝的 0.128.50／build 282，macOS 27.3，合成小程式）：PASS。**`hold_ms=1000`，按下約 0.3 秒後視窗自己移動 40 點：滑鼠在移動後約 20 毫秒放開，Shift+H 的兩個鍵也在約 25 毫秒內依序放開，都回 `OUTCOME_UNKNOWN` 且沒有重送；之後系統沒有殘留按住的鍵或按鈕。由客戶端取消走同一段中止程式，但沒有直接測。
 - **點在通知橫幅上（2026-12-25，已公證安裝的 0.128.49／build 281，macOS 27.3，合成小程式）：PASS。**合成通知橫幅顯示時，前景點擊該位置回「covered by another visible window」，沒有送出；橫幅消失後點同一位置有送出，之後工具發現該點又被別的視窗蓋住，如實回 `OUTCOME_UNKNOWN`。取消時的放開時機仍未測。
 - **前景（`background:false`）點擊（2026-12-23，已安裝的 0.128.35／build 267，macOS 27.3，合成小程式）：FAIL，KNOWN ISSUE。**目標在最前面、該點沒有東西遮住時，`mac_computer_use` 點擊仍回 `STALE_SCREENSHOT`「covered by another visible window」，沒有送出事件。原因與 WIN-01 相同：通知中心的全螢幕透明視窗被當成遮擋物。只測了點擊；拖曳走同一個檢查。由對話直接呼叫工具，未使用案例的 runner。 0.128.36 已修正，見 WIN-01。2026-12-24 以已安裝的 0.128.36／build 268 重測 PASS：通知中心視窗仍在最上層時，點擊恰好送達一次；拖曳收到按下 1 次、拖曳 6 次、放開 1 次；被另一個 App 蓋住後，用蓋住前的截圖點擊仍回 `STALE_SCREENSHOT`，沒有送達。點在真正的通知橫幅上未測。
 - **狀態：合成 GUI receiver acceptance PASS（24 個 runner contract tests：PASS）；cancel-time release race NOT RUN。**入口：[背景輸入 fixture](../tests/test_background_input_fixture.py)。此為本機合成 AppKit acceptance，真實 App 驗收仍留在最後階段。
