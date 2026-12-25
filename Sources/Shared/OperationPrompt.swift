@@ -194,9 +194,13 @@ enum OperationPromptIPCStore {
     /// A read-only, nonblocking snapshot for MacControl.app's menu. A missing runtime directory or a busy
     /// registry lock returns nil so the UI cannot mistake an unavailable registry for zero active operations.
     /// The read is bounded by maximumRecordFiles and never creates a directory or lock file.
+    /// A Helper that crashed or was killed cannot retire its record, so a record whose process is gone is left out
+    /// here; its file stays until it expires.
     static func readOnlyActiveRecords(at baseDirectory: URL? = nil,
                                       now: TimeInterval? = nil,
-                                      maximumRecordFiles: Int) throws -> [OperationPromptRecord]? {
+                                      maximumRecordFiles: Int,
+                                      isProcessAlive: (Int32) -> Bool = processExists)
+        throws -> [OperationPromptRecord]? {
         guard maximumRecordFiles > 0, maximumRecordFiles <= Self.maximumOverviewRecordFiles,
               now?.isFinite != false else {
             throw CurtainPrivateFile.error(EINVAL, path: "operation prompt overview limits")
@@ -208,8 +212,14 @@ enum OperationPromptIPCStore {
             try readActiveRecords(in: directory, now: timestamp,
                                   maximumRecordFiles: maximumRecordFiles,
                                   maximumDirectoryEntries: maximumOverviewDirectoryEntries,
-                                  pruneExpired: false)
+                                  pruneExpired: false).filter { isProcessAlive($0.processID) }
         }
+    }
+
+    /// Only a confirmed missing process counts as gone. Any other answer, such as no permission, keeps the record.
+    static func processExists(_ processID: Int32) -> Bool {
+        guard processID > 0 else { return false }
+        return kill(processID, 0) == 0 || errno != ESRCH
     }
 
     /// Removes expired registrations without returning their contents. If another Helper is using the
@@ -438,10 +448,13 @@ enum OperationPromptOverviewPolicy {
     static let maximumRegistryFiles = OperationPromptIPCStore.maximumOverviewRecordFiles
 
     static func read(at baseDirectory: URL? = nil,
-                     now: TimeInterval? = nil) -> OperationPromptOverviewPresentation {
+                     now: TimeInterval? = nil,
+                     isProcessAlive: (Int32) -> Bool = OperationPromptIPCStore.processExists)
+        -> OperationPromptOverviewPresentation {
         do {
             guard let records = try OperationPromptIPCStore.readOnlyActiveRecords(
-                at: baseDirectory, now: now, maximumRecordFiles: maximumRegistryFiles) else {
+                at: baseDirectory, now: now, maximumRecordFiles: maximumRegistryFiles,
+                isProcessAlive: isProcessAlive) else {
                 return .unavailable
             }
             return presentation(for: records)

@@ -22,6 +22,7 @@ private struct OperationPromptTests {
         try testOverviewAggregatesHelpersFromNeutralRuntime()
         try testNoWindowRegistrationDrivesMenuBarIndicatorUntilRetired()
         try testOverviewBoundsEntriesAndLeavesExpiredRecordsUntouched()
+        try testOverviewLeavesOutKilledHelpers()
         try testOverviewUsesUnavailableForMissingOrCorruptRegistry()
         try testOverviewBusyRegistryLockIsUnavailable()
         testOverviewPresentationContainsOnlyDisplayMetadata()
@@ -201,7 +202,7 @@ private struct OperationPromptTests {
               && promptDirectory.lastPathComponent == "operation-prompts",
               "overview reads through the existing app-neutral CurtainIPCStore runtime path")
 
-        let presentation = OperationPromptOverviewPolicy.read(at: root, now: 100)
+        let presentation = OperationPromptOverviewPolicy.read(at: root, now: 100, isProcessAlive: { _ in true })
         guard case let .available(activeCount, entries, omittedCount) = presentation else {
             fatalError("a valid synthetic registry must be available")
         }
@@ -229,7 +230,7 @@ private struct OperationPromptTests {
         check(reservation.instanceID == instanceID && reservation.slot == 0,
               "a Helper registration needs only its own instance and a free slot")
 
-        let activePresentation = OperationPromptOverviewPolicy.read(at: root, now: 100)
+        let activePresentation = OperationPromptOverviewPolicy.read(at: root, now: 100, isProcessAlive: { _ in true })
         let expectedEntry = OperationPromptOverviewEntry(clientName: "Fixture client", targetApp: "Fixture app",
                                                          location: .background)
         check(activePresentation == .available(activeCount: 1, entries: [expectedEntry], omittedCount: 0)
@@ -237,7 +238,7 @@ private struct OperationPromptTests {
               "the menu-bar indicator counts a live no-window registration")
 
         try OperationPromptIPCStore.retire(instanceID, at: root)
-        let retiredPresentation = OperationPromptOverviewPolicy.read(at: root, now: 100)
+        let retiredPresentation = OperationPromptOverviewPolicy.read(at: root, now: 100, isProcessAlive: { _ in true })
         check(retiredPresentation == .available(activeCount: 0, entries: [], omittedCount: 0)
               && OperationPromptOverviewPolicy.activeOperationCount(in: retiredPresentation) == 0,
               "retiring a no-window registration clears the menu-bar indicator")
@@ -263,7 +264,7 @@ private struct OperationPromptTests {
         let promptDirectory = try overviewPromptDirectory(at: root)
         let expiredURL = promptDirectory.appendingPathComponent("prompt-\(expiredID.uuidString.lowercased()).json")
 
-        let presentation = OperationPromptOverviewPolicy.read(at: root, now: 111)
+        let presentation = OperationPromptOverviewPolicy.read(at: root, now: 111, isProcessAlive: { _ in true })
         guard case let .available(activeCount, entries, omittedCount) = presentation else {
             fatalError("an expired record beside valid registrations must leave the overview available")
         }
@@ -297,14 +298,40 @@ private struct OperationPromptTests {
             let url = oversizedDirectory.appendingPathComponent("prompt-\(id.uuidString.lowercased()).json")
             try CurtainPrivateFile.writeAtomically(try JSONEncoder().encode(record), to: url)
         }
-        check(OperationPromptOverviewPolicy.read(at: oversizedRoot, now: 100) == .unavailable,
+        check(OperationPromptOverviewPolicy.read(at: oversizedRoot, now: 100, isProcessAlive: { _ in true }) == .unavailable,
               "an oversized record directory is unavailable rather than partially counted")
+    }
+
+    private static func testOverviewLeavesOutKilledHelpers() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        child.arguments = ["30"]
+        try child.run()
+        defer { if child.isRunning { terminateAndWait(child) } }
+        let context = OperationPromptContext(clientName: "Client", targetApp: "Fixture", location: .background)
+        let killedID = UUID()
+        _ = try OperationPromptIPCStore.reserve(instanceID: killedID, processID: child.processIdentifier,
+                                                context: context, at: root)
+        _ = try OperationPromptIPCStore.reserve(instanceID: UUID(), processID: getpid(), context: context, at: root)
+        func count() -> Int { OperationPromptOverviewPolicy.activeOperationCount(in: OperationPromptOverviewPolicy.read(at: root)) }
+        check(count() == 2, "running Helpers count as active operations")
+        kill(child.processIdentifier, SIGKILL)
+        child.waitUntilExit()
+        check(count() == 1, "a killed Helper stops counting at once while the other operation stays")
+        let killedURL = try overviewPromptDirectory(at: root)
+            .appendingPathComponent("prompt-\(killedID.uuidString.lowercased()).json")
+        check(FileManager.default.fileExists(atPath: killedURL.path),
+              "the read-only overview leaves the killed Helper's file for the normal expiry")
+        check(OperationPromptIPCStore.processExists(1) && !OperationPromptIPCStore.processExists(0),
+              "a process owned by another user still counts as running")
     }
 
     private static func testOverviewUsesUnavailableForMissingOrCorruptRegistry() throws {
         let missingRoot = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: missingRoot) }
-        check(OperationPromptOverviewPolicy.read(at: missingRoot, now: 100) == .unavailable,
+        check(OperationPromptOverviewPolicy.read(at: missingRoot, now: 100, isProcessAlive: { _ in true }) == .unavailable,
               "a missing runtime registry is unavailable rather than a false zero")
 
         let corruptRoot = try temporaryDirectory()
@@ -318,7 +345,7 @@ private struct OperationPromptTests {
         let recordURL = try overviewPromptDirectory(at: corruptRoot)
             .appendingPathComponent("prompt-\(id.uuidString.lowercased()).json")
         try CurtainPrivateFile.writeAtomically(Data("{not-json".utf8), to: recordURL)
-        check(OperationPromptOverviewPolicy.read(at: corruptRoot, now: 100) == .unavailable,
+        check(OperationPromptOverviewPolicy.read(at: corruptRoot, now: 100, isProcessAlive: { _ in true }) == .unavailable,
               "a corrupt registry is unavailable rather than a false zero")
     }
 
@@ -355,7 +382,7 @@ private struct OperationPromptTests {
         }
 
         let startedAt = Date()
-        let presentation = OperationPromptOverviewPolicy.read(at: root, now: 100)
+        let presentation = OperationPromptOverviewPolicy.read(at: root, now: 100, isProcessAlive: { _ in true })
         let readDuration = Date().timeIntervalSince(startedAt)
         try Data().write(to: releaseURL)
         let childExited = waitForChild(child, timeout: 3)

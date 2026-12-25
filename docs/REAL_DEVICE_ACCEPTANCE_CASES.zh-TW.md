@@ -13,7 +13,7 @@
 
 本清單取代各案例裡零散的「NOT RUN」作為總覽；測完一項就從這裡移除，並在案例內寫下結果。離線測試通過不算在內，Safari 不在範圍。同一案例可能列出多項。
 
-### 優先：控制權與授權（6 項）
+### 優先：控制權與授權（5 項）
 
 | 編號 | 案例 | 還沒測的部分 | 需要使用者在 Mac 前 |
 |---|---|---|---|
@@ -21,8 +21,7 @@
 | 3 | HANDOFF-01 | 活動紀錄檔無法寫入時，任何操作都拒絕 | 要（由使用者讓紀錄檔暫時無法寫入） |
 | 6 | AUTH-01 | 「提供『永遠允許』」選項與「永遠允許」 | 要 |
 | 7 | AUTH-01 | 操作途中撤銷授權（受管理模式，各輸入與瀏覽器路徑） | 要（切換到受管理模式；視窗沒有切回的開關） |
-| 8 | SESSION-01 | 兩個代理同時操作，以及同一 App 的排程 | 要（允許第二個代理） |
-| 9 | PROMPT-01 | 多筆操作並行時橘點持續亮起；代理或 Helper 中途結束後熄滅（單一操作的亮起與熄滅已在 2026-12-25 通過） | 要 |
+| 9 | PROMPT-01、SESSION-01 | 安裝下一版後複測兩項修正：代理中途當掉後橘點熄滅；`wait_region` 等待時，其他代理仍可在背景操作其他 App | 要（允許第二個代理，並看一眼橘點） |
 
 ### 其次：瀏覽器、聊天與其他功能（6 項）
 
@@ -73,15 +72,15 @@
 
 編號對應上面的清單。每一輪開始前由代理準備好合成視窗，使用者照畫面上的提示操作。
 
-1. **對話裡的詢問（10、11）與第二個代理（8）：**需要另外開啟終端機版 Claude Code 或 ChatGPT。第二個代理連上後，順便看橘點（9）。
+1. **對話裡的詢問（10、11）：**需要另外開啟終端機版 Claude Code 或 ChatGPT。修正安裝後，順便複測第二個代理與橘點（9）。
 2. **控制權剩下的部分（2）：**輸入進行中停止；停止由代理按，使用者最後交還一次。
 3. **會改變設定的項目（3、6、7、17、20）：**每一項開始前先說明會改什麼、怎麼還原，並個別取得同意。
 
 ### 42 個案例的整體狀態
 
 - **主要步驟已實機測完（27 個）：**ACC-PRE-01、CHAT-LINE-01、OBS-02、VIS-01、VIS-02、REGION-01、REGION-02、AX-TEXT-01、MENU-01、DOCK-01、DIALOG-02、DIALOG-03、CLIP-01、TL-01、TL-02、TIMELINE-01、INPUT-BG-01、OBS-01、WIN-01、CURTAIN-01、BROWSER-01、BROWSER-02、BROWSER-03、BROWSER-04、DIAG-01、WORKFLOW-01、WORKFLOW-02。ACC-PRE-01 是每次測試前的檢查；CHAT-LINE-01 的搜尋欄輸入與讀回，另由 CHAT-OPEN-01 在 LINE 26.7.0 通過；CLIP-01 測完的結論是，原生 App 在背景通常不處理 Command-V，工具會如實回報。
-- **部分通過（9 個）：**CHAT-WECHAT-01、CHAT-OPEN-01、HANDOFF-01、AUTH-01、MENU-02、DIALOG-01、GESTURE-01、CLIP-02、PROMPT-01。
-- **還沒有實機結果（6 個）：**CHAT-VIS-01、CHAT-VIS-02、VDISP-01、SESSION-01、ADAPTER-01、ADAPTER-02。
+- **部分通過（10 個）：**CHAT-WECHAT-01、CHAT-OPEN-01、HANDOFF-01、AUTH-01、MENU-02、DIALOG-01、GESTURE-01、CLIP-02、PROMPT-01、SESSION-01。
+- **還沒有實機結果（5 個）：**CHAT-VIS-01、CHAT-VIS-02、VDISP-01、ADAPTER-01、ADAPTER-02。
 
 ## 全案例安全條件
 
@@ -530,6 +529,12 @@
 
 ### SESSION-01：獨立工作階段、並行控制與可見提示
 
+- **2026-12-25 兩個代理同時操作（已公證安裝的 0.128.55／build 287，macOS 27.3，兩個合成小程式 A、B）：PARTIAL。**第二個代理是 Claude 啟動的 Python 連線，沒有輔助使用權限，所以只負責截圖與等待；兩個代理都能輸入的情況沒有測。
+  - 不同 App 可同時進行：第二個代理擷取 B 的 232 毫秒之中，第一個代理對 A 的按鈕動作在第 154 毫秒送達：PASS。
+  - 同一 App 會排隊：兩者都指定 A 時，按鈕動作只送達一次，重疊的那次截圖花了 701 毫秒，平常約 230 毫秒：PASS（順序由時間推定）。
+  - 第二個代理用第一個代理的 `screenshot_id` 點擊與放大，都回 `STALE_SCREENSHOT`，沒有送達：PASS。前景 App 全程沒有改變。
+  - 第二個代理對 A 執行 `wait_region` 約 10 秒，期間第一個代理對 B 的寫入也要等它結束（約 9.7 秒）：FAIL。原因是等待期間持有整台 Mac 的輸入鎖。現在背景等待只占用它的目標 App；完整本機 CI 通過，**尚未安裝，未在實機確認**。`background:false` 的等待與前景操作仍會占用整台 Mac。
+
 - **支援範圍（2026-12-22）：**最低支援 Helper 為 0.108.56。更早的 Helper 操作後不會更新 generation，新 Helper 無法得知舊觀察已失效；這是支援界線，不是已修正的問題。更新 MacControl 後，目前版本的 Helper 會自行換版；驗收前以 `mac_status` 確認版本，只有仍在執行舊版時才重啟該客戶端。
 
 - **狀態：PARTIAL LOCALLY（0.108.57/build 190；保留每 Helper 最多 6 個 computer-use token、60 秒及 384 MiB 上限與 Helper-local `mac_status` 摘要。新 Helper 對可證明的背景 AX／唯讀觀察／指定截圖使用 input shared flock + per-process exclusive flock；不同程序可並行，同程序不同視窗序列化。Helper-local 截圖 token 與 AX refs 綁定 global epoch 和 bundle ID／PID／process-start target generation；target/global mutation 在副作用前遞增 generation，舊戳記派送前拒絕。`mac_wait` 每次 AX poll 才短暫持有 target lease，鎖外等待。舊 Helper 的 exclusive input flock 仍互通，但舊版 mutation 不會遞增 generation，完整 stale-observation 保證需所有 client Helper 升級並重啟。前景、CGEvent／實體指標、剪貼簿、browser bridge、window/display、launch、recording、curtain、menu mutation 與未知路由保持 global exclusive。Focused scheduler／session／ref tests：PASS；雙 `MacControlMCPSession` synthetic stdio fixture 與提示 policy／store tests：PASS；host-permitted 完整本機 `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer sh scripts/ci.sh`：PASS（MCP protocol 47 passed／2 environment skips）。選單列橘點的實際可見性與清除時機、真實 App／receiver／real-device acceptance：**NOT RUN**。**對應功能計畫第 7 項。
@@ -545,6 +550,12 @@
 - **測試資料邊界：**missing／corrupt registry 與 Application Support decoy 只以離線 synthetic temp-directory tests 驗證；不得破壞或修改登入使用者的 runtime registry 或任何 App 的 Application Support。
 
 ### PROMPT-01：操作狀態選單列指示
+
+- **2026-12-25 多筆並行與中途結束（已公證安裝的 0.128.55／build 287，macOS 27.3，合成小程式）：PARTIAL。**
+  - 兩個代理同時操作時有 2 筆登記，一個結束後剩 1 筆，全部結束後立刻為 0；使用者看到橘點全程持續亮著：PASS。這次使用者沒有回報最後是否熄滅。
+  - 代理正常離開時登記立刻清除：PASS。
+  - 等待途中強制結束第二個代理的 Helper，登記至少再留 9 秒，最長會到 60 秒：FAIL。現在選單列讀取時會略過程序已不存在的登記，橘點會在下一次讀取（0.75 秒）時更新；完整本機 CI 通過，**尚未安裝，未在實機確認**。
+  - 選單列圖示太多時，圖示可能被 macOS 收到「«」後面，要先展開才看得到。
 
 - **2026-12-25 重測（已公證安裝的 0.128.52／build 284，macOS 27.3，合成小程式）：PASS。**`mac_wait` 執行 12 秒期間，使用者在選單列看到橘點亮起，結束後熄滅。沒有計時，也沒有測多筆並行與中途結束。
 - **2026-12-25 實機結果（0.128.51／build 283）：FAIL。**`mac_wait` 執行 8 秒期間，使用者在選單列看不到橘點。`MenuBarExtra` 的標籤以 `ZStack` 疊上圓點，但 macOS 只採用其中的單色圖示，圓點會被丟掉。0.128.52 改為把圖示與圓點畫成同一張影像，並以真的選單列按鈕加入自動測試。
