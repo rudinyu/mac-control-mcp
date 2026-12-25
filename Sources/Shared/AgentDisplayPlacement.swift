@@ -140,6 +140,26 @@ enum AgentDisplayPlacementError: Error, Equatable {
     case agentDisplayUnavailable
 }
 
+/// Decides when a display that was just created can be used. macOS lists it a moment later, and can still move it
+/// while other displays come and go, so its position has to be the same for several readings in a row.
+struct AgentDisplayReadiness: Equatable {
+    static let requiredReadings = 3
+    private var last: AgentDisplayRect?
+    private var readings = 0
+
+    /// Returns the bounds once they are settled. `listed` says whether macOS lists the display now.
+    mutating func observe(listed: Bool, bounds: AgentDisplayRect) -> AgentDisplayRect? {
+        guard listed, bounds.isValid else {
+            last = nil
+            readings = 0
+            return nil
+        }
+        readings = last == bounds ? readings + 1 : 1
+        last = bounds
+        return readings >= Self.requiredReadings ? bounds : nil
+    }
+}
+
 /// Pure placement and restoration decisions shared by the Helper and app-owned display coordinator.
 /// It contains no AX calls, display creation, filesystem I/O, or runtime probing.
 struct AgentDisplayPlacementState: Codable, Equatable {

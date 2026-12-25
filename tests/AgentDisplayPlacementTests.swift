@@ -3,6 +3,33 @@ import Foundation
 @main
 struct AgentDisplayPlacementTests {
     static func main() throws {
+        let nowhere = AgentDisplayRect(x: 0, y: 0, width: 0, height: 0)
+        let placed = AgentDisplayRect(x: 1512, y: 0, width: 2560, height: 1440)
+        let shifted = AgentDisplayRect(x: 4072, y: 0, width: 2560, height: 1440)
+        var readiness = AgentDisplayReadiness()
+        precondition(readiness.observe(listed: false, bounds: nowhere) == nil,
+                     "a display that macOS does not list yet is not ready")
+        precondition(readiness.observe(listed: true, bounds: nowhere) == nil,
+                     "a listed display without a size is not ready")
+        precondition(readiness.observe(listed: true, bounds: shifted) == nil
+                     && readiness.observe(listed: true, bounds: shifted) == nil
+                     && readiness.observe(listed: true, bounds: placed) == nil
+                     && readiness.observe(listed: true, bounds: placed) == nil,
+                     "a position that changed has to settle again")
+        precondition(readiness.observe(listed: true, bounds: placed) == placed, "a settled display is ready")
+        precondition(readiness.observe(listed: false, bounds: placed) == nil
+                     && readiness.observe(listed: true, bounds: placed) == nil,
+                     "a display that disappeared has to settle again")
+        for broken in [AgentDisplayRect(x: .nan, y: 0, width: 2560, height: 1440),
+                       AgentDisplayRect(x: 0, y: .infinity, width: 2560, height: 1440),
+                       AgentDisplayRect(x: 0, y: 0, width: .nan, height: 1440),
+                       AgentDisplayRect(x: 0, y: 0, width: 2560, height: 0)] {
+            var check = AgentDisplayReadiness()
+            for _ in 0..<5 {
+                precondition(check.observe(listed: true, bounds: broken) == nil, "unusable bounds are never ready")
+            }
+        }
+
         precondition(AgentDisplayLocalRestorePreflight.evaluate(accessibilityTrusted: true,
                                                                 sessionAvailable: true,
                                                                 curtainIsOff: true) == .ready,
