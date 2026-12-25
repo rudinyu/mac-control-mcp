@@ -109,6 +109,9 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/Shared/AgentDisplayPlacement.swift" "$project_dir/tests/AgentDisplayPlacementTests.swift" \
   -o "$project_dir/.build/agent-display-placement-tests"
 swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/Sources/MacControl/DisplayNativeScale.swift" "$project_dir/tests/DisplayNativeScaleTests.swift" \
+  -o "$project_dir/.build/display-native-scale-tests"
+swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/Shared/CurtainState.swift" "$project_dir/Sources/Shared/AgentDisplayPlacement.swift" \
   "$project_dir/tests/AgentDisplayIPCAndArchiveTests.swift" \
   -o "$project_dir/.build/agent-display-ipc-tests"
@@ -362,6 +365,7 @@ swiftc -module-cache-path "$installer_helper_build_dir/module-cache" -parse-as-l
 "$project_dir/.build/local-hid-activity-detector-tests"
 "$project_dir/.build/frontmost-application-change-detector-tests"
 "$project_dir/.build/agent-display-placement-tests"
+"$project_dir/.build/display-native-scale-tests"
 "$project_dir/.build/agent-display-ipc-tests"
 "$project_dir/.build/failure-tests"
 # The text recognition here reads only pictures that the test draws.

@@ -75,7 +75,7 @@
 - **主要步驟已實機測完（29 個）：**GESTURE-01、PROMPT-01、ACC-PRE-01、CHAT-LINE-01、OBS-02、VIS-01、VIS-02、REGION-01、REGION-02、AX-TEXT-01、MENU-01、DOCK-01、DIALOG-02、DIALOG-03、CLIP-01、TL-01、TL-02、TIMELINE-01、INPUT-BG-01、OBS-01、WIN-01、CURTAIN-01、BROWSER-01、BROWSER-02、BROWSER-03、BROWSER-04、DIAG-01、WORKFLOW-01、WORKFLOW-02。ACC-PRE-01 是每次測試前的檢查；CHAT-LINE-01 的搜尋欄輸入與讀回，另由 CHAT-OPEN-01 在 LINE 26.7.0 通過；CLIP-01 測完的結論是，原生 App 在背景通常不處理 Command-V，工具會如實回報。
 - **部分通過（8 個）：**CHAT-WECHAT-01、CHAT-OPEN-01、HANDOFF-01、AUTH-01、MENU-02、DIALOG-01、CLIP-02、SESSION-01。
 - **還沒有實機結果（3 個）：**CHAT-VIS-01、CHAT-VIS-02、ADAPTER-02。
-- **實機失敗、已修正待重測（1 個）：**VDISP-01。
+- **部分通過、已修正待重測（1 個）：**VDISP-01。
 
 ## 全案例安全條件
 
@@ -367,9 +367,9 @@
 
 ### VDISP-01：代理顯示器搬移、復原與取消
 
-- **狀態：IMPLEMENTED LOCALLY（0.99.0/build 124 提供 opt-in、App-owned restore journal／display lifecycle、Helper IPC 與 `mac_agent_display` move/restore 路徑；0.115.1/build 202 加入僅用合成 Objective-C classes 的預期 selector ABI shape／fail-closed 測試；0.123.0/build 218 加入 `mac_diagnostics` 的唯讀 aggregate method metadata probe；0.123.1/build 219 加入合成 create lifecycle 與 ARC ownership regression，69 項 guard/lifecycle assertions 通過、arm64 ABI parity 16 個簽章相符、完整本機 CI 通過；2026-12-26 以 0.128.58 實機測試：FAIL，建立顯示器後太早檢查而回傳 `agent_display_unavailable`，未移動視窗；已修正，待新版安裝後重測）。**`mac_diagnostics` 現會回報 runtime class presence，以及 classes 齊全時預期 method signature encoding 的 aggregate 相容性；這只讀 metadata，不呼叫 private selector。純 synthetic matcher tests 使用注入的 method metadata，不把合成結果當作目標 macOS runtime ABI evidence。新增 lifecycle fixture 只使用注入的合成類別與固定 bounds；它不解析真實 `CGVirtualDisplay` 類別、不呼叫 production runtime wrapper，也不建立虛擬顯示器。離線 injected state／IPC 測試、合成 ABI／lifecycle fixture 與 Swift/Objective-C 編譯檢查均不會建立虛擬顯示器或移動視窗。真實 runtime ABI、建立成功、搬移後截圖完整度和真實裝置 GUI acceptance 都尚未驗證，因此不得標示 VDISP-01 已通過；即使 live probe 回報 `all_match`，也不代表 create/move/restore 可用。
+- **狀態：IMPLEMENTED LOCALLY（0.99.0/build 124 提供 opt-in、App-owned restore journal／display lifecycle、Helper IPC 與 `mac_agent_display` move/restore 路徑；0.115.1/build 202 加入僅用合成 Objective-C classes 的預期 selector ABI shape／fail-closed 測試；0.123.0/build 218 加入 `mac_diagnostics` 的唯讀 aggregate method metadata probe；0.123.1/build 219 加入合成 create lifecycle 與 ARC ownership regression，69 項 guard/lifecycle assertions 通過、arm64 ABI parity 16 個簽章相符、完整本機 CI 通過；2026-12-26 以 0.128.58 實機測試：FAIL，建立顯示器後太早檢查而回傳 `agent_display_unavailable`，未移動視窗；0.128.59：搬移、舊截圖失效、復原、兩個視窗同時停放 PASS，搬移後截圖 FAIL、使用者用過 Mac 後的復原 FAIL，兩者已修正待重測；取消、斷線與 Helper 結束 NOT RUN）。**`mac_diagnostics` 現會回報 runtime class presence，以及 classes 齊全時預期 method signature encoding 的 aggregate 相容性；這只讀 metadata，不呼叫 private selector。純 synthetic matcher tests 使用注入的 method metadata，不把合成結果當作目標 macOS runtime ABI evidence。新增 lifecycle fixture 只使用注入的合成類別與固定 bounds；它不解析真實 `CGVirtualDisplay` 類別、不呼叫 production runtime wrapper，也不建立虛擬顯示器。離線 injected state／IPC 測試、合成 ABI／lifecycle fixture 與 Swift/Objective-C 編譯檢查均不會建立虛擬顯示器或移動視窗。真實 runtime ABI、建立成功、搬移後截圖完整度和真實裝置 GUI acceptance 都尚未驗證，因此不得標示 VDISP-01 已通過；即使 live probe 回報 `all_match`，也不代表 create/move/restore 可用。
 - **環境與前置條件：**後續由使用者在解鎖且閒置的登入桌面，使用兩個合成 AppKit fixture 視窗與可記錄原始顯示器／位置／尺寸的測試環境；先確認該 macOS runtime 可建立私有虛擬顯示器，再明確開啟選單列 opt-in。不使用 LINE、WeChat 或真實文件；不得以手動更改顯示器、拖曳視窗或第三方虛擬顯示器工具代替產品測試。
-- **操作步驟：**0.128.58 只測到搬移前的失敗。新版要分別測：使用者取消搬移前的請求、搬移成功後正常復原、搬移中取消、MCP 斷線及 Helper 結束後復原；每次由產品入口操作，並以新截圖確認搬移後尺寸。取消情境核對是否未搬移或已安全復原。
+- **操作步驟：**0.128.59 已測搬移與復原。下一版要分別測：使用者取消搬移前的請求、搬移成功後正常復原、搬移中取消、MCP 斷線及 Helper 結束後復原；每次由產品入口操作，並以新截圖確認搬移後尺寸。取消情境核對是否未搬移或已安全復原。
 - **通過／失敗判準：**實機 acceptance 未完成。未來只有同一 PID／程序啟動身分／window ID 的視窗成功搬移、產生完整新截圖、舊 token 失效，且復原後原顯示器、位置與尺寸均符合搬移前記錄，才通過；取消、斷線或 Helper 結束不得留下未說明的搬移狀態。身分不明或視窗已被使用者移動時不得自動復原。
 - **停止／安全條件：**不得現在手動搬移視窗來模擬功能。功能交付後若目標身分改變、使用者接手或原顯示器消失，立即停止自動復原並保留本機取回路徑；不切換使用者 Space、不拔除實體顯示器、不改系統設定。
 - **證據欄位：**implementation status/build、synthetic fixture ID（匿名）、初始／結束 display-position-size 比對布林值、搬移／取消／復原狀態 enum、舊 token invalidated、完整截圖尺寸 bucket、MCP／Helper cleanup、使用者接手狀態。
