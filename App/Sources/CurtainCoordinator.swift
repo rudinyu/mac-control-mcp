@@ -182,7 +182,10 @@ final class CurtainCoordinator: ObservableObject {
         beginTransition(to: .active)
     }
 
+    // Only a person restores the displays this way, so agents pause first. The regular check for local input can run
+    // after a quick key press has already removed the curtain, and would then give up only the app in front.
     private func restore() {
+        UserHandoffCoordinator.shared.pause()
         beginTransition(to: .off)
     }
 
