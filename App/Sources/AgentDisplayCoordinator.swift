@@ -31,6 +31,8 @@ final class AgentDisplayCoordinator: ObservableObject {
     private var screenObserver: NSObjectProtocol?
     private var hasStarted = false
     private var isHandlingRequests = false
+    private var missingWindows = AgentDisplayMissingWindows()
+    private var nextWindowCheck: TimeInterval = 0
     private var archiveLoadFailed = false
 
     private static let displayWidth: UInt32 = 2560
@@ -121,6 +123,7 @@ final class AgentDisplayCoordinator: ObservableObject {
         guard hasStarted, !isHandlingRequests else { return }
         isHandlingRequests = true
         defer { isHandlingRequests = false }
+        forgetClosedWindows()
         let requests: [AgentDisplayIPCRequest]
         do {
             requests = try AgentDisplayIPCStore.consumeRequests(coordinatorID: coordinatorID)
@@ -360,6 +363,35 @@ final class AgentDisplayCoordinator: ObservableObject {
             try? await Task.sleep(nanoseconds: 50_000_000)
         }
         return nil
+    }
+
+    // A parked window that its app closed, or whose app quit, can never be restored. Without this its record would
+    // keep the display and keep MacControl from quitting, even after a restart of the Mac.
+    private func forgetClosedWindows() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard hasPendingRestore, !archiveLoadFailed, now >= nextWindowCheck else { return }
+        nextWindowCheck = now + 1
+        let rows = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [[String: Any]] ?? []
+        let windows = Set(rows.compactMap { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value })
+        let readings = state.records.map { record -> (UUID, AgentDisplayMissingWindows.Presence) in
+            let saved = record.identity.process
+            guard kill(saved.pid, 0) == 0 || errno != ESRCH else { return (record.recordID, .processEnded) }
+            guard let current = ActivityProcess(pid: saved.pid) else { return (record.recordID, .unknown) }
+            guard current.startSeconds == saved.startSeconds,
+                  current.startMicroseconds == saved.startMicroseconds else { return (record.recordID, .processEnded) }
+            guard !windows.isEmpty else { return (record.recordID, .unknown) }
+            return (record.recordID, windows.contains(record.identity.windowID) ? .present : .missing)
+        }
+        let gone = missingWindows.goneRecords(Dictionary(uniqueKeysWithValues: readings))
+        guard !gone.isEmpty else { return }
+        var next = state
+        guard next.removeRecords(gone) else { return }
+        do {
+            try persist(next)
+            releaseDisplayIfUnused()
+        } catch {
+            lastProblem = String(localized: "Could not save the local display recovery record.")
+        }
     }
 
     private func releaseDisplayIfUnused() {
