@@ -373,6 +373,13 @@ class _DialogCancelRequest:
     expected_panel_kind: str
     request_timeout_seconds: float
     cancelled: Callable[[], bool] | None
+    cancel_button_label: str | None = None
+
+    @property
+    def confirm_button_label(self) -> str:
+        """The button that the shared panel search looks for."""
+
+        return self.cancel_button_label or ""
 
     @property
     def inspect_arguments(self) -> dict[str, Any]:
@@ -489,6 +496,7 @@ class _SavePanelConfirmRequest:
 _PanelRequest = Union[
     _DialogCancelRequest, _OpenPanelConfirmRequest, _SavePanelBasenameRequest, _SavePanelConfirmRequest,
 ]
+_PanelButtonRequest = Union[_DialogCancelRequest, _OpenPanelConfirmRequest]
 
 
 @dataclass(frozen=True)
@@ -1291,6 +1299,7 @@ def _dialog_cancel_request(
     expected_panel_kind: Any,
     request_timeout_seconds: Any,
     cancelled: Any,
+    cancel_button_label: Any = None,
 ) -> _DialogCancelRequest:
     if not callable(transport):
         raise NativeDialogCancelWorkflowInputError("transport must be a callable for an existing MCP session")
@@ -1317,12 +1326,25 @@ def _dialog_cancel_request(
         raise NativeDialogCancelWorkflowInputError("request_timeout_seconds is outside the supported bound")
     if cancelled is not None and not callable(cancelled):
         raise NativeDialogCancelWorkflowInputError("cancelled must be a callable when provided")
+    if cancel_button_label is not None:
+        if (type(cancel_button_label) is not str or not cancel_button_label or
+                cancel_button_label != cancel_button_label.strip() or
+                len(cancel_button_label) > _MAX_CONFIRM_LABEL_CHARS or
+                any(ord(character) < 0x20 or 0x7F <= ord(character) <= 0x9F for character in cancel_button_label)):
+            raise NativeDialogCancelWorkflowInputError(
+                "cancel_button_label must be bounded exact localized button text",
+            )
+        try:
+            cancel_button_label.encode("utf-8", errors="strict")
+        except UnicodeEncodeError:
+            raise NativeDialogCancelWorkflowInputError("cancel_button_label must be valid Unicode") from None
     return _DialogCancelRequest(
         app=app,
         owner_window_ref=owner_window_ref,
         expected_panel_kind=expected_panel_kind,
         request_timeout_seconds=timeout,
         cancelled=cancelled,
+        cancel_button_label=cancel_button_label,
     )
 
 
@@ -1901,7 +1923,7 @@ def _exact_label_buttons(value: Mapping[str, Any], label: str) -> list[Mapping[s
 
 
 def _open_panel_confirm_tree_observation(
-    reply: _Reply, request: _OpenPanelConfirmRequest,
+    reply: _Reply, request: _PanelButtonRequest,
 ) -> tuple[str, _OpenPanelConfirmTreeObservation | None]:
     kind, owner_tree = _owner_rooted_tree_observation(
         reply, app=request.app, owner_window_ref=request.owner_window_ref,
@@ -1938,7 +1960,7 @@ def _open_panel_confirm_tree_observation(
 
 
 def _panel_tree_omits_elements(
-    reply: _Reply, request: _OpenPanelConfirmRequest | _SavePanelBasenameRequest | _SavePanelConfirmRequest,
+    reply: _Reply, request: _PanelRequest,
 ) -> bool:
     """Whether the window tree is the right one but does not hold the whole panel.
 
@@ -1961,7 +1983,7 @@ def _panel_tree_omits_elements(
 
 
 def _open_panel_sheet_observation(
-    reply: _Reply, request: _OpenPanelConfirmRequest,
+    reply: _Reply, request: _PanelButtonRequest,
 ) -> tuple[str, _OwnerRootedTreeObservation | None]:
     """The window's only sheet, from a tree that stops at the window's direct children."""
 
@@ -1978,7 +2000,7 @@ def _open_panel_sheet_observation(
     return "ready", replace(owner_tree, tree=sheets[0])
 
 
-def _open_panel_button_arguments(request: _OpenPanelConfirmRequest, sheet_ref: str) -> dict[str, Any]:
+def _open_panel_button_arguments(request: _PanelButtonRequest, sheet_ref: str) -> dict[str, Any]:
     return {
         "app": request.app, "role": "AXButton", "text": request.confirm_button_label,
         "exact": True, "root": sheet_ref,
@@ -1986,7 +2008,7 @@ def _open_panel_button_arguments(request: _OpenPanelConfirmRequest, sheet_ref: s
 
 
 def _open_panel_button_observation(
-    reply: _Reply, request: _OpenPanelConfirmRequest, panel: _OwnerRootedTreeObservation,
+    reply: _Reply, request: _PanelButtonRequest, panel: _OwnerRootedTreeObservation,
 ) -> tuple[str, _OpenPanelConfirmTreeObservation | None]:
     """The panel's only button with the exact label, from a complete search below the sheet."""
 
@@ -2018,7 +2040,7 @@ def _open_panel_button_observation(
 
 
 def _observe_open_panel(
-    transport: ToolsCallTransport, request: _OpenPanelConfirmRequest,
+    transport: ToolsCallTransport, request: _PanelButtonRequest,
 ) -> tuple[str, _OpenPanelConfirmTreeObservation | None]:
     reply = _ui_tree_call(transport, request)
     if _dialog_cancelled(request) or not _panel_tree_omits_elements(reply, request):
@@ -2037,7 +2059,7 @@ def _observe_open_panel(
 
 
 async def _observe_open_panel_async(
-    transport: AsyncToolsCallTransport, request: _OpenPanelConfirmRequest,
+    transport: AsyncToolsCallTransport, request: _PanelButtonRequest,
 ) -> tuple[str, _OpenPanelConfirmTreeObservation | None]:
     reply = await _ui_tree_call_async(transport, request)
     if _dialog_cancelled(request) or not _panel_tree_omits_elements(reply, request):
@@ -2348,14 +2370,39 @@ def _dialog_sheet_observation(
     )
 
 
-def _same_dialog_sheet_observation(
-    first: _DialogSheetObservation, second: _DialogSheetObservation,
+_CancelTarget = Union[_DialogSheetObservation, _OpenPanelConfirmTreeObservation]
+
+
+def _observe_cancel_target(
+    transport: ToolsCallTransport, request: _DialogCancelRequest,
+) -> tuple[str, _CancelTarget | None]:
+    """The sheet itself, or its cancel button when the caller names one."""
+
+    if request.cancel_button_label is None:
+        return _dialog_sheet_observation(_ui_tree_call(transport, request), request)
+    return _observe_open_panel(transport, request)
+
+
+async def _observe_cancel_target_async(
+    transport: AsyncToolsCallTransport, request: _DialogCancelRequest,
+) -> tuple[str, _CancelTarget | None]:
+    if request.cancel_button_label is None:
+        return _dialog_sheet_observation(await _ui_tree_call_async(transport, request), request)
+    return await _observe_open_panel_async(transport, request)
+
+
+def _cancel_target_call(transport: ToolsCallTransport, request: _DialogCancelRequest, target: _CancelTarget) -> bool:
+    if isinstance(target, _OpenPanelConfirmTreeObservation):
+        return _press_action_call(transport, request, target.button_ref)
+    return _cancel_action_call(transport, request, target.sheet_ref)
+
+
+async def _cancel_target_call_async(
+    transport: AsyncToolsCallTransport, request: _DialogCancelRequest, target: _CancelTarget,
 ) -> bool:
-    return (
-        first.snapshot == second.snapshot
-        and first.sheet_ref == second.sheet_ref
-        and first.tree == second.tree
-    )
+    if isinstance(target, _OpenPanelConfirmTreeObservation):
+        return await _press_action_call_async(transport, request, target.button_ref)
+    return await _cancel_action_call_async(transport, request, target.sheet_ref)
 
 
 def _cancel_action_call(transport: ToolsCallTransport, request: _DialogCancelRequest, ref: str) -> bool:
@@ -2423,7 +2470,7 @@ def _exact_cancel_unsupported_error(raw: Any) -> bool:
 
 
 def _press_action_call(
-    transport: ToolsCallTransport, request: _OpenPanelConfirmRequest, ref: str,
+    transport: ToolsCallTransport, request: _PanelButtonRequest, ref: str,
 ) -> bool:
     arguments = {"app": request.app, "ref": ref, "action": "press"}
     try:
@@ -2434,7 +2481,7 @@ def _press_action_call(
 
 
 async def _press_action_call_async(
-    transport: AsyncToolsCallTransport, request: _OpenPanelConfirmRequest, ref: str,
+    transport: AsyncToolsCallTransport, request: _PanelButtonRequest, ref: str,
 ) -> bool:
     arguments = {"app": request.app, "ref": ref, "action": "press"}
     try:
@@ -2644,6 +2691,7 @@ def run_native_dialog_cancel_workflow(
     app: str,
     owner_window_ref: str,
     expected_panel_kind: str,
+    cancel_button_label: str | None = None,
     request_timeout_seconds: float = 10.0,
     cancelled: Callable[[], bool] | None = None,
 ) -> NativeDialogCancelResult:
@@ -2651,11 +2699,16 @@ def run_native_dialog_cancel_workflow(
 
     This helper never reads filenames or sends visual input. The app and owner ref
     must come from the caller's existing session and a current AXWindow observation.
+
+    A real macOS panel's sheet offers no cancel action, so pass ``cancel_button_label``,
+    the exact localized text of its Cancel button; that one button is then pressed instead.
+    ``verified`` means that the panel closed. The helper cannot tell a wrong label, such as
+    that of the Save button, from the right one.
     """
 
     request = _dialog_cancel_request(
         transport, app=app, owner_window_ref=owner_window_ref,
-        expected_panel_kind=expected_panel_kind,
+        expected_panel_kind=expected_panel_kind, cancel_button_label=cancel_button_label,
         request_timeout_seconds=request_timeout_seconds, cancelled=cancelled,
     )
     if _dialog_cancelled(request):
@@ -2669,7 +2722,7 @@ def run_native_dialog_cancel_workflow(
     if summary_kind != "matching":
         return NativeDialogCancelResult(status="needs_review")
 
-    tree_kind, first_tree = _dialog_sheet_observation(_ui_tree_call(transport, request), request)
+    tree_kind, first_tree = _observe_cancel_target(transport, request)
     if _dialog_cancelled(request):
         return NativeDialogCancelResult(status="cancelled")
     if tree_kind == "target_mismatch":
@@ -2687,14 +2740,14 @@ def run_native_dialog_cancel_workflow(
         return _dialog_visual_handoff()
     if rechecked_kind != "matching":
         return NativeDialogCancelResult(status="needs_review")
-    rechecked_tree_kind, second_tree = _dialog_sheet_observation(_ui_tree_call(transport, request), request)
+    rechecked_tree_kind, second_tree = _observe_cancel_target(transport, request)
     if _dialog_cancelled(request):
         return NativeDialogCancelResult(status="cancelled")
     if rechecked_tree_kind == "target_mismatch":
         return NativeDialogCancelResult(status="needs_review")
     if rechecked_tree_kind != "ready" or second_tree is None:
         return _dialog_visual_handoff()
-    if not _same_dialog_sheet_observation(first_tree, second_tree):
+    if first_tree != second_tree:
         return NativeDialogCancelResult(status="needs_review")
     if _dialog_cancelled(request):
         return NativeDialogCancelResult(status="cancelled")
@@ -2705,7 +2758,7 @@ def run_native_dialog_cancel_workflow(
     if identity is None:
         return _dialog_visual_handoff()
 
-    exact_unsupported = _cancel_action_call(transport, request, first_tree.sheet_ref)
+    exact_unsupported = _cancel_target_call(transport, request, first_tree)
     readback, request = _read_after_action(transport, request, identity, _panel_readback)
     return _after_dialog_cancel(
         readback, request,
@@ -2720,6 +2773,7 @@ async def run_native_dialog_cancel_workflow_async(
     app: str,
     owner_window_ref: str,
     expected_panel_kind: str,
+    cancel_button_label: str | None = None,
     request_timeout_seconds: float = 10.0,
     cancelled: Callable[[], bool] | None = None,
 ) -> NativeDialogCancelResult:
@@ -2727,7 +2781,7 @@ async def run_native_dialog_cancel_workflow_async(
 
     request = _dialog_cancel_request(
         transport, app=app, owner_window_ref=owner_window_ref,
-        expected_panel_kind=expected_panel_kind,
+        expected_panel_kind=expected_panel_kind, cancel_button_label=cancel_button_label,
         request_timeout_seconds=request_timeout_seconds, cancelled=cancelled,
     )
     if _dialog_cancelled(request):
@@ -2744,12 +2798,11 @@ async def run_native_dialog_cancel_workflow_async(
     if summary_kind != "matching":
         return NativeDialogCancelResult(status="needs_review")
     try:
-        tree_reply = await _ui_tree_call_async(transport, request)
+        tree_kind, first_tree = await _observe_cancel_target_async(transport, request)
     except asyncio.CancelledError:
         return NativeDialogCancelResult(status="cancelled")
     if _dialog_cancelled(request):
         return NativeDialogCancelResult(status="cancelled")
-    tree_kind, first_tree = _dialog_sheet_observation(tree_reply, request)
     if tree_kind == "target_mismatch":
         return NativeDialogCancelResult(status="needs_review")
     if tree_kind != "ready" or first_tree is None:
@@ -2769,17 +2822,16 @@ async def run_native_dialog_cancel_workflow_async(
     if rechecked_kind != "matching":
         return NativeDialogCancelResult(status="needs_review")
     try:
-        rechecked_tree_reply = await _ui_tree_call_async(transport, request)
+        rechecked_tree_kind, second_tree = await _observe_cancel_target_async(transport, request)
     except asyncio.CancelledError:
         return NativeDialogCancelResult(status="cancelled")
     if _dialog_cancelled(request):
         return NativeDialogCancelResult(status="cancelled")
-    rechecked_tree_kind, second_tree = _dialog_sheet_observation(rechecked_tree_reply, request)
     if rechecked_tree_kind == "target_mismatch":
         return NativeDialogCancelResult(status="needs_review")
     if rechecked_tree_kind != "ready" or second_tree is None:
         return _dialog_visual_handoff()
-    if not _same_dialog_sheet_observation(first_tree, second_tree):
+    if first_tree != second_tree:
         return NativeDialogCancelResult(status="needs_review")
     if _dialog_cancelled(request):
         return NativeDialogCancelResult(status="cancelled")
@@ -2795,7 +2847,7 @@ async def run_native_dialog_cancel_workflow_async(
         return _dialog_visual_handoff()
 
     try:
-        exact_unsupported = await _cancel_action_call_async(transport, request, first_tree.sheet_ref)
+        exact_unsupported = await _cancel_target_call_async(transport, request, first_tree)
         action_cancelled = False
     except asyncio.CancelledError:
         exact_unsupported = False

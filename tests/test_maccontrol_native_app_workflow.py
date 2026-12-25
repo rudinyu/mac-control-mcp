@@ -1876,6 +1876,73 @@ class RealOpenPanelLayoutTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(any(call[0] == ACTION_TOOL for call in transport.calls))
 
 
+class RealPanelCancelTests(unittest.IsolatedAsyncioTestCase):
+    """A real panel's sheet offers no cancel action, so its Cancel button is pressed."""
+
+    SHEET = {"role": "AXSheet", "ref": SHEET_REF, "actions": ["raise"], "more_children": 10}
+    BUTTON = {"role": "AXButton", "ref": CONFIRM_BUTTON_REF, "title": "Cancel", "actions": ["press"]}
+
+    def panel(self, found: Any = None, *, kind: str = "save_panel", complete: bool = False) -> list[dict[str, Any]]:
+        full = tree_reply(sheets=[self.SHEET]) if complete else tree_reply(
+            sheets=[self.SHEET], complete=False, truncated=True, stopped_by="read_error")
+        return [dialog_reply(panel_kind=kind), full, tree_reply(sheets=[self.SHEET]),
+                found or open_button_find_reply([self.BUTTON])]
+
+    async def both(self, responses: list[Any], **arguments: Any) -> list[tuple[Any, PanelGenerations]]:
+        sync, asynchronous = FakeTransport(responses), FakeAsyncTransport(responses)
+        return [(run_cancel(sync, **arguments), sync), (await run_cancel_async(asynchronous, **arguments), asynchronous)]
+
+    async def test_presses_the_named_button_once_and_reads_the_closed_panel(self) -> None:
+        closed = dialog_reply(status="none", surface_kind="none", panel_kind="none", owner_match=False)
+        for kind in ("open_panel", "save_panel"):
+            for complete in (False, True):
+                with self.subTest(kind=kind, complete=complete):
+                    panel = self.panel(kind=kind, complete=complete)
+                    for result, transport in await self.both(
+                            [*panel, *panel, action_reply(), closed], expected_panel_kind=kind, cancel_button_label="Cancel"):
+                        self.assertEqual((result.status, result.verified), ("verified", True))
+                        self.assertEqual([call[1] for call in transport.calls if call[0] == ACTION_TOOL],
+                                         [{"app": APP, "ref": CONFIRM_BUTTON_REF, "action": "press"}])
+                        self.assertEqual(transport.calls[3][1], {
+                            "app": APP, "role": "AXButton", "text": "Cancel", "exact": True, "root": SHEET_REF})
+                        self.assertEqual(transport.responses, [])
+
+    async def test_nothing_is_pressed_without_one_steady_named_button(self) -> None:
+        moved = open_button_find_reply([{**self.BUTTON, "ref": "owner01.8"}])
+        label = {"cancel_button_label": "Cancel"}
+        for name, responses, arguments, status in (
+            ("no label", self.panel(complete=True)[:2], {}, "visual_handoff"),
+            ("no button", self.panel(open_button_find_reply([])), label, "visual_handoff"),
+            ("two buttons", self.panel(open_button_find_reply([self.BUTTON, {**self.BUTTON, "ref": "owner01.8"}])),
+             label, "visual_handoff"),
+            ("another button", self.panel(open_button_find_reply([{**self.BUTTON, "title": "Save"}])), label,
+             "visual_handoff"),
+            ("changed panel", [*self.panel(), *self.panel(moved)], label, "needs_review"),
+            ("another panel kind", [dialog_reply(panel_kind="open_panel")], label, "needs_review"),
+        ):
+            with self.subTest(name):
+                for result, transport in await self.both(
+                        responses, **{"expected_panel_kind": "save_panel", **arguments}):
+                    self.assertEqual(result.status, status)
+                    self.assertFalse(any(call[0] == ACTION_TOOL for call in transport.calls))
+
+    async def test_an_unclear_press_is_not_repeated(self) -> None:
+        panel = self.panel()
+        still_open = dialog_reply(panel_kind="save_panel")
+        for result, transport in await self.both(
+                [*panel, *panel, TimeoutError(), still_open],
+                expected_panel_kind="save_panel", cancel_button_label="Cancel"):
+            self.assertEqual(result.status, "outcome_unknown")
+            self.assertEqual(sum(call[0] == ACTION_TOOL for call in transport.calls), 1)
+
+    def test_invalid_labels_make_no_calls(self) -> None:
+        transport = FakeTransport([])
+        for label in ("", " Cancel", "Can\ncel", "x" * 201, True, "\ud800"):
+            with self.subTest(label=label), self.assertRaises(NativeDialogCancelWorkflowInputError):
+                run_cancel(transport, cancel_button_label=label)
+        self.assertEqual(transport.calls, [])
+
+
 class WindowButtonChangeTests(unittest.TestCase):
     """macOS adds and drops an empty group in the window's zoom button while the panel stays the same."""
 
