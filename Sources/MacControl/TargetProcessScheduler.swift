@@ -401,8 +401,27 @@ enum TargetProcessRoutePolicy {
             mutates = false
         }
         guard mutates else { return .none }
-        return candidate(tool: tool, arguments: arguments,
-                         mutatingMenuOperation: mutatingMenuOperation) == nil ? .global : .target
+        let isTargetScoped = candidate(tool: tool, arguments: arguments,
+                                       mutatingMenuOperation: mutatingMenuOperation) != nil
+            || backgroundInputCandidate(tool: tool, arguments: arguments) != nil
+        return isTargetScoped ? .target : .global
+    }
+
+    /// Background pointer and keyboard input goes to one named app, so it ends only that app's observations. It is
+    /// not a lock candidate: these events still take the global exclusive lock, one agent at a time.
+    static func backgroundInputCandidate(tool: String, arguments: [String: Any]) -> TargetProcessRouteCandidate? {
+        switch tool {
+        case "mac_computer_use":
+            guard backgroundDefaultsToTrue(arguments["background"]),
+                  ["click", "double_click", "triple_click", "right_click", "middle_click",
+                   "move", "drag", "scroll", "type", "key"].contains(arguments["action"] as? String ?? "") else { return nil }
+            return appCandidate(arguments, acceptsPID: true)
+        case "mac_type_text", "mac_key", "mac_mouse":
+            guard isTrueBoolean(arguments["background"]) else { return nil }
+            return appCandidate(arguments)
+        default:
+            return nil
+        }
     }
 
     private static func appCandidate(_ arguments: [String: Any],

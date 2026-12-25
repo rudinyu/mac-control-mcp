@@ -196,12 +196,36 @@ private enum TargetProcessSchedulerTests {
             ("mac_record_start", ["duration_seconds": 10]),
             ("mac_window", ["action": "move"]),
             ("mac_agent_display", ["action": "restore"]),
-            ("mac_computer_use", ["action": "click", "background": true])
+            ("mac_computer_use", ["action": "click", "background": true]),
+            ("mac_computer_use", ["app": "org.example.reader", "action": "click", "background": false]),
+            ("mac_computer_use", ["app": "org.example.reader", "action": "key", "background": 1]),
+            ("mac_computer_use", ["app": "org.example.reader", "action": "screenshot", "background": false]),
+            ("mac_type_text", ["app": "org.example.reader", "text": "a"]),
+            ("mac_type_text", ["app": "org.example.reader", "text": "a", "background": false]),
+            ("mac_type_text", ["text": "a", "background": true]),
+            ("mac_key", ["app": " ", "key": "a", "background": true]),
+            ("mac_scroll", ["app": "org.example.reader", "vertical": 1, "background": true]),
+            ("mac_paste_clipboard", ["app": "org.example.reader", "background": true])
         ]
         for (tool, arguments) in globalMutationRoutes {
             check("\(tool) mutation advances global epoch",
                   TargetProcessRoutePolicy.mutationScope(tool: tool, arguments: arguments,
                                                         mutatingMenuOperation: false) == .global)
+        }
+        let backgroundInputRoutes: [(String, [String: Any])] = [
+            ("mac_computer_use", ["app": "org.example.reader", "action": "click"]),
+            ("mac_computer_use", ["app": "org.example.reader", "action": "key", "background": true]),
+            ("mac_type_text", ["app": "org.example.reader", "text": "a", "background": true]),
+            ("mac_key", ["app": "org.example.reader", "key": "a", "background": true]),
+            ("mac_mouse", ["app": "org.example.reader", "action": "click", "background": true])
+        ]
+        for (tool, arguments) in backgroundInputRoutes {
+            check("background \(tool) input ends only its app's observations but still takes turns",
+                  TargetProcessRoutePolicy.mutationScope(tool: tool, arguments: arguments,
+                                                        mutatingMenuOperation: false) == .target
+                  && TargetProcessOperationLockPlan.make(tool: tool, arguments: arguments,
+                                                         isInputTool: true, hasObservationScope: false,
+                                                         mutatingMenuOperation: false) == .globalExclusive)
         }
         check("curtain enable holds no call-wide lease, which MacControl.app needs to cover the displays",
               TargetProcessOperationLockPlan.make(tool: "mac_curtain_enable", arguments: [:],
