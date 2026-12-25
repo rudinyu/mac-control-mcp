@@ -112,20 +112,14 @@ static BOOL MCVirtualDisplaySignaturesAvailable(Class descriptor, Class display,
 
 typedef struct {
     Class (*classForName)(NSString *name);
-    CGRect (*boundsForDisplayID)(uint32_t displayID);
 } MCVirtualDisplayRuntimeHooks;
 
 static Class MCSystemClassForName(NSString *name) {
     return NSClassFromString(name);
 }
 
-static CGRect MCSystemBoundsForDisplayID(uint32_t displayID) {
-    return CGDisplayBounds(displayID);
-}
-
 static const MCVirtualDisplayRuntimeHooks kSystemVirtualDisplayRuntime = {
     .classForName = MCSystemClassForName,
-    .boundsForDisplayID = MCSystemBoundsForDisplayID,
 };
 
 static BOOL MCVirtualDisplayRuntimeAvailableWithHooks(const MCVirtualDisplayRuntimeHooks *hooks) {
@@ -143,12 +137,9 @@ BOOL MCVirtualDisplayRuntimeAvailable(void) {
 
 // Returned handle is retained across the C/Swift boundary and must be released by MacControl.app.
 static void *MCVirtualDisplayCreateWithHooks(uint32_t width, uint32_t height, uint32_t *displayID,
-                                            double *x, double *y, double *boundsWidth,
-                                            double *boundsHeight,
                                             const MCVirtualDisplayRuntimeHooks *hooks) {
-    if (!displayID || !x || !y || !boundsWidth || !boundsHeight
-        || width < 640 || height < 480 || width > 8192 || height > 8192
-        || !hooks || !hooks->classForName || !hooks->boundsForDisplayID
+    if (!displayID || width < 640 || height < 480 || width > 8192 || height > 8192
+        || !hooks || !hooks->classForName
         || !MCVirtualDisplayRuntimeAvailableWithHooks(hooks)) return NULL;
 
     @try {
@@ -184,25 +175,17 @@ static void *MCVirtualDisplayCreateWithHooks(uint32_t width, uint32_t height, ui
 
         uint32_t identifier = ((uint32_t (*)(id, SEL))objc_msgSend)(display, @selector(displayID));
         if (identifier == 0) return NULL;
-        CGRect bounds = hooks->boundsForDisplayID(identifier);
-        if (!isfinite(bounds.origin.x) || !isfinite(bounds.origin.y)
-            || !isfinite(bounds.size.width) || !isfinite(bounds.size.height)
-            || bounds.size.width <= 0 || bounds.size.height <= 0) return NULL;
         *displayID = identifier;
-        *x = bounds.origin.x;
-        *y = bounds.origin.y;
-        *boundsWidth = bounds.size.width;
-        *boundsHeight = bounds.size.height;
         return (__bridge_retained void *)display;
     } @catch (__unused NSException *exception) {
         return NULL;
     }
 }
 
-void *MCVirtualDisplayCreate(uint32_t width, uint32_t height, uint32_t *displayID,
-                             double *x, double *y, double *boundsWidth, double *boundsHeight) {
-    return MCVirtualDisplayCreateWithHooks(width, height, displayID, x, y, boundsWidth,
-                                          boundsHeight, &kSystemVirtualDisplayRuntime);
+// The new display is not in this process's display list yet: macOS adds it only after the main run loop has
+// run. The caller must wait for that before it reads the position and size.
+void *MCVirtualDisplayCreate(uint32_t width, uint32_t height, uint32_t *displayID) {
+    return MCVirtualDisplayCreateWithHooks(width, height, displayID, &kSystemVirtualDisplayRuntime);
 }
 
 void MCVirtualDisplayRelease(void *handle) {

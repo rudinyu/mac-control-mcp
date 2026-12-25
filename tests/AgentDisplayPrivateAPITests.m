@@ -3,8 +3,8 @@
 #include <stdio.h>
 
 // Include the production guard so the local fixture exercises its exact signature tables, matcher,
-// and guarded create lifecycle. Runtime hooks below resolve only uniquely named synthetic classes
-// and injected bounds; the fixture never looks up a real CGVirtualDisplay class or display.
+// and guarded create lifecycle. Runtime hooks below resolve uniquely named synthetic classes
+// only; the fixture never looks up a real CGVirtualDisplay class or display.
 #import "../App/Sources/AgentDisplayPrivateAPI.m"
 
 typedef enum {
@@ -114,10 +114,7 @@ typedef struct {
     BOOL failModeInit;
     BOOL applySettingsResult;
     uint32_t displayID;
-    CGRect bounds;
     NSUInteger classLookupCount;
-    NSUInteger boundsLookupCount;
-    uint32_t lastBoundsDisplayID;
     NSUInteger descriptorInitCount;
     NSUInteger displayInitCount;
     NSUInteger settingsInitCount;
@@ -287,7 +284,6 @@ static BOOL MCTestInitializeFakeRuntime(MCTestFakeRuntimeState *state) {
     memset(state, 0, sizeof(*state));
     state->applySettingsResult = YES;
     state->displayID = 771;
-    state->bounds = CGRectMake(31.5, 48.25, 1920.0, 1080.0);
     gWeakSyntheticDisplay = nil;
     gFakeRuntimeState = state;
 
@@ -316,16 +312,8 @@ static Class MCTestResolveSyntheticClass(NSString *name) {
     return Nil;
 }
 
-static CGRect MCTestSyntheticBounds(uint32_t displayID) {
-    if (!gFakeRuntimeState) return CGRectZero;
-    gFakeRuntimeState->boundsLookupCount++;
-    gFakeRuntimeState->lastBoundsDisplayID = displayID;
-    return displayID == gFakeRuntimeState->displayID ? gFakeRuntimeState->bounds : CGRectZero;
-}
-
 static const MCVirtualDisplayRuntimeHooks kSyntheticVirtualDisplayRuntime = {
     .classForName = MCTestResolveSyntheticClass,
-    .boundsForDisplayID = MCTestSyntheticBounds,
 };
 
 typedef enum {
@@ -335,12 +323,6 @@ typedef enum {
     MCTestFailModeInit,
     MCTestFailApplySettings,
     MCTestFailZeroDisplayID,
-    MCTestFailBoundsX,
-    MCTestFailBoundsY,
-    MCTestFailBoundsWidth,
-    MCTestFailBoundsWidthNonpositive,
-    MCTestFailBoundsHeightNonfinite,
-    MCTestFailBoundsHeight,
 } MCTestCreateFailure;
 
 static void MCTestCheckCreateFailure(MCTestCreateFailure failure, const char *name) {
@@ -357,31 +339,13 @@ static void MCTestCheckCreateFailure(MCTestCreateFailure failure, const char *na
         case MCTestFailModeInit: state.failModeInit = YES; break;
         case MCTestFailApplySettings: state.applySettingsResult = NO; break;
         case MCTestFailZeroDisplayID: state.displayID = 0; break;
-        case MCTestFailBoundsX: state.bounds.origin.x = NAN; break;
-        case MCTestFailBoundsY: state.bounds.origin.y = INFINITY; break;
-        case MCTestFailBoundsWidth: state.bounds.size.width = NAN; break;
-        case MCTestFailBoundsWidthNonpositive: state.bounds.size.width = 0; break;
-        case MCTestFailBoundsHeightNonfinite: state.bounds.size.height = NAN; break;
-        case MCTestFailBoundsHeight: state.bounds.size.height = 0; break;
     }
 
     uint32_t displayID = 123;
-    double x = 1.25;
-    double y = 2.5;
-    double width = 3.75;
-    double height = 4.5;
-    void *handle = MCVirtualDisplayCreateWithHooks(1920, 1080, &displayID, &x, &y, &width,
-                                                  &height, &kSyntheticVirtualDisplayRuntime);
+    void *handle = MCVirtualDisplayCreateWithHooks(1920, 1080, &displayID, &kSyntheticVirtualDisplayRuntime);
     MCTestCheck(handle == NULL, name);
     if (handle) MCVirtualDisplayRelease(handle);
-    MCTestCheck(displayID == 123 && x == 1.25 && y == 2.5 && width == 3.75 && height == 4.5,
-                "failed create leaves output values untouched");
-    BOOL expectsBoundsLookup = failure >= MCTestFailBoundsX;
-    MCTestCheck(state.boundsLookupCount == (expectsBoundsLookup ? 1 : 0),
-                "bounds lookup occurs only after a nonzero display identifier");
-    if (state.boundsLookupCount == 1) {
-        MCTestCheck(state.lastBoundsDisplayID == 771, "bounds hook receives the injected display identifier");
-    }
+    MCTestCheck(displayID == 123, "failed create leaves the output identifier untouched");
     gFakeRuntimeState = NULL;
 }
 
@@ -393,39 +357,17 @@ static void MCTestCheckCreatePreflight(void) {
         return;
     }
     uint32_t displayID = 123;
-    double x = 1.25;
-    double y = 2.5;
-    double width = 3.75;
-    double height = 4.5;
-    MCTestCheck(MCVirtualDisplayCreateWithHooks(1920, 1080, NULL, &x, &y, &width, &height,
-                                               &kSyntheticVirtualDisplayRuntime) == NULL,
+    MCTestCheck(MCVirtualDisplayCreateWithHooks(1920, 1080, NULL, &kSyntheticVirtualDisplayRuntime) == NULL,
                 "missing display ID output is rejected before runtime lookup");
-    MCTestCheck(MCVirtualDisplayCreateWithHooks(1920, 1080, &displayID, NULL, &y, &width, &height,
-                                               &kSyntheticVirtualDisplayRuntime) == NULL,
-                "missing x output is rejected before runtime lookup");
-    MCTestCheck(MCVirtualDisplayCreateWithHooks(1920, 1080, &displayID, &x, NULL, &width, &height,
-                                               &kSyntheticVirtualDisplayRuntime) == NULL,
-                "missing y output is rejected before runtime lookup");
-    MCTestCheck(MCVirtualDisplayCreateWithHooks(1920, 1080, &displayID, &x, &y, NULL, &height,
-                                               &kSyntheticVirtualDisplayRuntime) == NULL,
-                "missing bounds width output is rejected before runtime lookup");
-    MCTestCheck(MCVirtualDisplayCreateWithHooks(1920, 1080, &displayID, &x, &y, &width, NULL,
-                                               &kSyntheticVirtualDisplayRuntime) == NULL,
-                "missing bounds height output is rejected before runtime lookup");
-    MCTestCheck(MCVirtualDisplayCreateWithHooks(639, 1080, &displayID, &x, &y, &width, &height,
-                                               &kSyntheticVirtualDisplayRuntime) == NULL,
+    MCTestCheck(MCVirtualDisplayCreateWithHooks(639, 1080, &displayID, &kSyntheticVirtualDisplayRuntime) == NULL,
                 "width below the minimum is rejected before runtime lookup");
-    MCTestCheck(MCVirtualDisplayCreateWithHooks(1920, 479, &displayID, &x, &y, &width, &height,
-                                               &kSyntheticVirtualDisplayRuntime) == NULL,
+    MCTestCheck(MCVirtualDisplayCreateWithHooks(1920, 479, &displayID, &kSyntheticVirtualDisplayRuntime) == NULL,
                 "height below the minimum is rejected before runtime lookup");
-    MCTestCheck(MCVirtualDisplayCreateWithHooks(8193, 1080, &displayID, &x, &y, &width, &height,
-                                               &kSyntheticVirtualDisplayRuntime) == NULL,
+    MCTestCheck(MCVirtualDisplayCreateWithHooks(8193, 1080, &displayID, &kSyntheticVirtualDisplayRuntime) == NULL,
                 "width above the maximum is rejected before runtime lookup");
-    MCTestCheck(MCVirtualDisplayCreateWithHooks(1920, 8193, &displayID, &x, &y, &width, &height,
-                                               &kSyntheticVirtualDisplayRuntime) == NULL,
+    MCTestCheck(MCVirtualDisplayCreateWithHooks(1920, 8193, &displayID, &kSyntheticVirtualDisplayRuntime) == NULL,
                 "height above the maximum is rejected before runtime lookup");
-    MCTestCheck(state.classLookupCount == 0 && state.boundsLookupCount == 0,
-                "argument validation does not resolve classes or bounds");
+    MCTestCheck(state.classLookupCount == 0, "argument validation does not resolve classes");
     gFakeRuntimeState = NULL;
 }
 
@@ -437,14 +379,9 @@ static void MCTestCheckSuccessfulCreateAndRelease(void) {
         return;
     }
     uint32_t displayID = 0;
-    double x = 0;
-    double y = 0;
-    double width = 0;
-    double height = 0;
     void *handle = NULL;
     @autoreleasepool {
-        handle = MCVirtualDisplayCreateWithHooks(1920, 1080, &displayID, &x, &y, &width,
-                                                 &height, &kSyntheticVirtualDisplayRuntime);
+        handle = MCVirtualDisplayCreateWithHooks(1920, 1080, &displayID, &kSyntheticVirtualDisplayRuntime);
     }
     MCTestCheck(handle != NULL, "synthetic guarded create returns a retained display handle");
     MCTestCheck(state.classLookupCount == 8, "guard and create use only injected synthetic class lookups");
@@ -464,10 +401,7 @@ static void MCTestCheckSuccessfulCreateAndRelease(void) {
                 && state.modeRefreshRate == 60.0 && state.displayAppliedExpectedSettings
                 && state.applySettingsCount == 1,
                 "successful lifecycle creates and applies the requested synthetic mode");
-    MCTestCheck(state.boundsLookupCount == 1 && state.lastBoundsDisplayID == 771,
-                "successful lifecycle validates bounds through injected metadata");
-    MCTestCheck(displayID == 771 && x == 31.5 && y == 48.25 && width == 1920 && height == 1080,
-                "successful lifecycle copies validated injected metadata to outputs");
+    MCTestCheck(displayID == 771, "successful lifecycle returns the display identifier");
     BOOL syntheticClassNames = YES;
     Class classes[] = { state.descriptorClass, state.displayClass, state.settingsClass, state.modeClass };
     const char *prefix = "MCTestVDISP01_";
@@ -505,12 +439,6 @@ static void MCTestVirtualDisplayLifecycle(void) {
     MCTestCheckCreateFailure(MCTestFailModeInit, "mode constructor failure returns NULL");
     MCTestCheckCreateFailure(MCTestFailApplySettings, "settings rejection returns NULL");
     MCTestCheckCreateFailure(MCTestFailZeroDisplayID, "zero display identifier returns NULL");
-    MCTestCheckCreateFailure(MCTestFailBoundsX, "nonfinite bounds x returns NULL");
-    MCTestCheckCreateFailure(MCTestFailBoundsY, "nonfinite bounds y returns NULL");
-    MCTestCheckCreateFailure(MCTestFailBoundsWidth, "nonfinite bounds width returns NULL");
-    MCTestCheckCreateFailure(MCTestFailBoundsWidthNonpositive, "nonpositive bounds width returns NULL");
-    MCTestCheckCreateFailure(MCTestFailBoundsHeightNonfinite, "nonfinite bounds height returns NULL");
-    MCTestCheckCreateFailure(MCTestFailBoundsHeight, "nonpositive bounds height returns NULL");
     MCTestCheckSuccessfulCreateAndRelease();
     MCTestCheckStandaloneHandleRelease();
 }

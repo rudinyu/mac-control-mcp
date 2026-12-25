@@ -9,10 +9,7 @@ private func mcVirtualDisplayRuntimeAvailable() -> Bool
 
 @_silgen_name("MCVirtualDisplayCreate")
 private func mcVirtualDisplayCreate(_ width: UInt32, _ height: UInt32,
-                                    _ displayID: UnsafeMutablePointer<UInt32>,
-                                    _ x: UnsafeMutablePointer<Double>, _ y: UnsafeMutablePointer<Double>,
-                                    _ boundsWidth: UnsafeMutablePointer<Double>,
-                                    _ boundsHeight: UnsafeMutablePointer<Double>) -> UnsafeMutableRawPointer?
+                                    _ displayID: UnsafeMutablePointer<UInt32>) -> UnsafeMutableRawPointer?
 
 @_silgen_name("MCVirtualDisplayRelease")
 private func mcVirtualDisplayRelease(_ handle: UnsafeMutableRawPointer)
@@ -33,10 +30,12 @@ final class AgentDisplayCoordinator: ObservableObject {
     private var timer: Timer?
     private var screenObserver: NSObjectProtocol?
     private var hasStarted = false
+    private var isHandlingRequests = false
     private var archiveLoadFailed = false
 
     private static let displayWidth: UInt32 = 2560
     private static let displayHeight: UInt32 = 1440
+    private static let displayReadyTimeout: TimeInterval = 3
     private static let preferenceKey = "agentDisplayPlacementEnabled"
 
     // Helper discovers this same per-launch ID from CurtainCoordinator's existing private owner
@@ -60,7 +59,7 @@ final class AgentDisplayCoordinator: ObservableObject {
         var initial = loaded ?? AgentDisplayPlacementState()
         initial.setEnabled(UserDefaults.standard.bool(forKey: Self.preferenceKey))
         initial.markAllRecoverable()
-        for id in initial.records.compactMap(\.agentDisplayID) where CGDisplayIsOnline(id) == 0 {
+        for id in initial.records.compactMap(\.agentDisplayID) where !Self.isOnline(id) {
             initial.markAgentDisplayUnavailable(id)
         }
         state = initial
@@ -91,9 +90,9 @@ final class AgentDisplayCoordinator: ObservableObject {
             Task { @MainActor in self?.screenConfigurationChanged() }
         }
         timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.consumeRequests() }
+            Task { @MainActor in await self?.consumeRequests() }
         }
-        consumeRequests()
+        Task { await consumeRequests() }
     }
 
     func setEnabled(_ requested: Bool) {
@@ -116,8 +115,12 @@ final class AgentDisplayCoordinator: ObservableObject {
         }
     }
 
-    private func consumeRequests() {
-        guard hasStarted else { return }
+    // Creating the display waits for macOS, so a timer tick can arrive while a request is being handled.
+    // Requests are handled one at a time; the next tick picks up what is left.
+    private func consumeRequests() async {
+        guard hasStarted, !isHandlingRequests else { return }
+        isHandlingRequests = true
+        defer { isHandlingRequests = false }
         let requests: [AgentDisplayIPCRequest]
         do {
             requests = try AgentDisplayIPCStore.consumeRequests(coordinatorID: coordinatorID)
@@ -128,7 +131,7 @@ final class AgentDisplayCoordinator: ObservableObject {
         for request in requests {
             let cancelledBefore = (try? AgentDisplayIPCStore.isCancelled(request.requestID,
                                                                           coordinatorID: coordinatorID)) == true
-            let handled = cancelledBefore ? cancelUnappliedRequest(request) : handle(request)
+            let handled = cancelledBefore ? cancelUnappliedRequest(request) : await handle(request)
             let cancelledDuringHandling = !cancelledBefore
                 && (try? AgentDisplayIPCStore.isCancelled(request.requestID,
                                                           coordinatorID: coordinatorID)) == true
@@ -182,7 +185,7 @@ final class AgentDisplayCoordinator: ObservableObject {
         }
     }
 
-    private func handle(_ request: AgentDisplayIPCRequest) -> AgentDisplayIPCResponse {
+    private func handle(_ request: AgentDisplayIPCRequest) async -> AgentDisplayIPCResponse {
         do {
             switch request.action {
             case .list:
@@ -196,7 +199,7 @@ final class AgentDisplayCoordinator: ObservableObject {
                 }
                 guard enabled else { throw AgentDisplayPlacementError.disabled }
                 guard !archiveLoadFailed else { throw AgentDisplayPlacementError.invalidGeometry }
-                guard CGDisplayIsOnline(sourceDisplayID) != 0 else { throw AgentDisplayPlacementError.originalDisplayUnavailable }
+                guard Self.isOnline(sourceDisplayID) else { throw AgentDisplayPlacementError.originalDisplayUnavailable }
                 let sourceBounds = AgentDisplayRect(CGDisplayBounds(sourceDisplayID))
                 guard agentDisplayUUID(sourceDisplayID) == sourceDisplayUUID,
                       sourceBounds.approximatelyEquals(requestedSourceBounds),
@@ -209,7 +212,9 @@ final class AgentDisplayCoordinator: ObservableObject {
                                                       originalFrame: originalFrame)
                 try persist()
                 do {
-                    try ensureDisplay()
+                    try await ensureDisplay()
+                    // The option can be turned off while macOS adds the display.
+                    guard enabled else { throw AgentDisplayPlacementError.disabled }
                     guard let displayID, let displayBounds else { throw AgentDisplayPlacementError.agentDisplayUnavailable }
                     preparing = try state.attachAgentDisplay(recordID: preparing.recordID,
                                                              displayID: displayID,
@@ -228,7 +233,7 @@ final class AgentDisplayCoordinator: ObservableObject {
             case .moveConfirm:
                 guard let recordID = request.recordID, let identity = request.identity,
                       let observedFrame = request.observedFrame else { throw AgentDisplayPlacementError.invalidIdentity }
-                guard let displayID, let displayBounds, CGDisplayIsOnline(displayID) != 0 else {
+                guard let displayID, let displayBounds, Self.isOnline(displayID) else {
                     throw AgentDisplayPlacementError.agentDisplayUnavailable
                 }
                 let parked = try state.confirmMove(recordID: recordID, observedIdentity: identity,
@@ -261,7 +266,7 @@ final class AgentDisplayCoordinator: ObservableObject {
                    existing.phase == .preparing || existing.phase == .restoring {
                     try state.markRecoveryRequired(recordID: recordID)
                 }
-                let availableIDs = onlineDisplayIDs()
+                let availableIDs = Self.onlineDisplayIDs()
                 let record = try state.prepareRestore(identity: identity, currentFrame: currentFrame,
                                                       availableDisplayIDs: availableIDs,
                                                       localRecoveryConfirmed: request.localRecoveryConfirmed)
@@ -316,9 +321,9 @@ final class AgentDisplayCoordinator: ObservableObject {
                                 targetFrame: targetFrame)
     }
 
-    private func ensureDisplay() throws {
+    private func ensureDisplay() async throws {
         if let displayHandle, let displayID, let displayBounds {
-            guard CGDisplayIsOnline(displayID) != 0,
+            guard Self.isOnline(displayID),
                   AgentDisplayRect(CGDisplayBounds(displayID)).approximatelyEquals(displayBounds) else {
                 state.markAgentDisplayUnavailable(displayID)
                 try persist()
@@ -329,16 +334,10 @@ final class AgentDisplayCoordinator: ObservableObject {
         }
         guard mcVirtualDisplayRuntimeAvailable() else { throw AgentDisplayPlacementError.agentDisplayUnavailable }
         var newID: UInt32 = 0
-        var x = 0.0
-        var y = 0.0
-        var width = 0.0
-        var height = 0.0
-        guard let handle = mcVirtualDisplayCreate(Self.displayWidth, Self.displayHeight,
-                                                  &newID, &x, &y, &width, &height) else {
+        guard let handle = mcVirtualDisplayCreate(Self.displayWidth, Self.displayHeight, &newID) else {
             throw AgentDisplayPlacementError.agentDisplayUnavailable
         }
-        let bounds = AgentDisplayRect(x: x, y: y, width: width, height: height)
-        guard newID != 0, bounds.isValid, CGDisplayIsOnline(newID) != 0 else {
+        guard newID != 0, let bounds = await Self.settledBounds(of: newID) else {
             mcVirtualDisplayRelease(handle)
             throw AgentDisplayPlacementError.agentDisplayUnavailable
         }
@@ -346,6 +345,21 @@ final class AgentDisplayCoordinator: ObservableObject {
         displayID = newID
         displayBounds = bounds
         isAvailable = true
+    }
+
+    // macOS updates this app's display list only while the main thread is free, so this has to give it up
+    // between readings. Blocking here would never see the new display.
+    private static func settledBounds(of displayID: UInt32) async -> AgentDisplayRect? {
+        var readiness = AgentDisplayReadiness()
+        let deadline = ProcessInfo.processInfo.systemUptime + displayReadyTimeout
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            if let bounds = readiness.observe(listed: isOnline(displayID),
+                                              bounds: AgentDisplayRect(CGDisplayBounds(displayID))) {
+                return bounds
+            }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        return nil
     }
 
     private func releaseDisplayIfUnused() {
@@ -358,7 +372,7 @@ final class AgentDisplayCoordinator: ObservableObject {
 
     private func screenConfigurationChanged() {
         guard let displayID, let displayBounds else { return }
-        guard CGDisplayIsOnline(displayID) != 0,
+        guard Self.isOnline(displayID),
               AgentDisplayRect(CGDisplayBounds(displayID)).approximatelyEquals(displayBounds) else {
             state.markAgentDisplayUnavailable(displayID)
             do { try persist() } catch {
@@ -373,7 +387,10 @@ final class AgentDisplayCoordinator: ObservableObject {
         }
     }
 
-    private func onlineDisplayIDs() -> Set<UInt32> {
+    // CGDisplayIsOnline answers -1, not 0, for a display that does not exist, so ask for the list instead.
+    private static func isOnline(_ displayID: UInt32) -> Bool { onlineDisplayIDs().contains(displayID) }
+
+    private static func onlineDisplayIDs() -> Set<UInt32> {
         var count: UInt32 = 0
         guard CGGetOnlineDisplayList(32, nil, &count) == .success, count > 0 else { return [] }
         var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
@@ -389,7 +406,7 @@ final class AgentDisplayCoordinator: ObservableObject {
     private func originalDisplayIsAvailable(_ record: AgentDisplayRestoreRecord,
                                             allowChangedBounds: Bool) -> Bool {
         let displayID = record.sourceDisplayID
-        guard CGDisplayIsOnline(displayID) != 0,
+        guard Self.isOnline(displayID),
               let uuid = agentDisplayUUID(displayID) else { return false }
         let bounds = AgentDisplayRect(CGDisplayBounds(displayID))
         return record.matchesOriginalDisplay(id: displayID, uuid: uuid, bounds: bounds,
