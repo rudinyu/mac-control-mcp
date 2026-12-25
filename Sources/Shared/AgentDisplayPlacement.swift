@@ -160,6 +160,30 @@ struct AgentDisplayReadiness: Equatable {
     }
 }
 
+/// Decides when a parked window is gone for good. A window that ended with its process is gone at once; one missing
+/// from the window list has to stay missing, because a single list can be incomplete.
+struct AgentDisplayMissingWindows {
+    enum Presence { case present, missing, processEnded, unknown }
+    static let requiredMisses = 3
+    private var misses: [UUID: Int] = [:]
+
+    mutating func goneRecords(_ readings: [UUID: Presence]) -> Set<UUID> {
+        misses = misses.filter { readings[$0.key] != nil }
+        var gone = Set<UUID>()
+        for (id, presence) in readings {
+            switch presence {
+            case .present: misses[id] = nil
+            case .unknown: break
+            case .processEnded: gone.insert(id)
+            case .missing:
+                misses[id, default: 0] += 1
+                if misses[id, default: 0] >= Self.requiredMisses { gone.insert(id) }
+            }
+        }
+        return gone
+    }
+}
+
 /// Pure placement and restoration decisions shared by the Helper and app-owned display coordinator.
 /// It contains no AX calls, display creation, filesystem I/O, or runtime probing.
 struct AgentDisplayPlacementState: Codable, Equatable {
@@ -364,6 +388,14 @@ struct AgentDisplayPlacementState: Codable, Equatable {
             throw AgentDisplayPlacementError.recordNotFound
         }
         records[index].phase = .recoveryRequired
+    }
+
+    /// Forgets windows that no longer exist: there is nothing left to bring back, and a record kept for one could
+    /// never be restored. Returns whether anything changed.
+    mutating func removeRecords(_ ids: Set<UUID>) -> Bool {
+        let before = records.count
+        records.removeAll { ids.contains($0.recordID) }
+        return records.count != before
     }
 
     mutating func markAllRecoverable() {

@@ -30,6 +30,18 @@ struct AgentDisplayPlacementTests {
             }
         }
 
+        let first = UUID(), second = UUID()
+        var missing = AgentDisplayMissingWindows()
+        precondition(missing.goneRecords([first: .missing, second: .present]).isEmpty
+                     && missing.goneRecords([first: .missing, second: .unknown]).isEmpty
+                     && missing.goneRecords([first: .missing, second: .present]) == [first],
+                     "only a window that stays missing is gone")
+        missing = AgentDisplayMissingWindows()
+        precondition(missing.goneRecords([first: .missing]).isEmpty && missing.goneRecords([first: .missing]).isEmpty
+                     && missing.goneRecords([first: .present]).isEmpty && missing.goneRecords([first: .missing]).isEmpty,
+                     "a window that is seen again starts over")
+        precondition(missing.goneRecords([second: .processEnded]) == [second], "a window ends with its process")
+
         precondition(AgentDisplayLocalRestorePreflight.evaluate(accessibilityTrusted: true,
                                                                 sessionAvailable: true,
                                                                 curtainIsOff: true) == .ready,
@@ -253,6 +265,12 @@ struct AgentDisplayPlacementTests {
             )
             preconditionFailure("duplicate archive record IDs must fail closed before IPC can select one")
         } catch is DecodingError {}
+        let kept = bounded.records.count
+        var forgetting = bounded
+        precondition(!forgetting.removeRecords([UUID()]) && forgetting.records.count == kept
+                     && forgetting.removeRecords([bounded.records[0].recordID]) && forgetting.records.count == kept - 1
+                     && !forgetting.records.contains { $0.recordID == bounded.records[0].recordID },
+                     "forgetting a closed window leaves the other records")
         do {
             _ = try bounded.prepareMove(identity: AgentDisplayWindowIdentity(
                 process: AgentDisplayProcessIdentity(pid: 999, startSeconds: 1_700_000_100,
