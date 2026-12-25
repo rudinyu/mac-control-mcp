@@ -282,14 +282,15 @@ private enum CurtainStateTests {
               CurtainCheck.evaluate(CurtainReading(recorded: .off, stale: false), sessionLocked: false, coverage: .full)
                 .problem?.contains("still on the displays") == true)
 
-        func settled(_ checks: [CurtainPhase]) -> (phase: CurtainPhase, reads: Int) {
-            var reads = 0
-            let check = CurtainCheck.settled { reads += 1; return CurtainCheck(phase: checks[reads - 1], problem: nil) }
-            return (check.phase, reads)
-        }
-        check("a fault seen while the curtain goes up is read again", settled([.fault, .active]) == (.active, 2))
-        check("a fault that stays is reported", settled([.fault, .fault]) == (.fault, 2))
-        check("any other state is read once", settled([.active]) == (.active, 1))
+        var mismatch = CurtainMismatchWait()
+        let uncovered = CurtainCheck(phase: .fault, problem: "not covered")
+        check("a mismatch while the curtain goes up is given time", mismatch.shouldWait(uncovered, at: 10)
+            && mismatch.shouldWait(uncovered, at: 10.9))
+        check("a mismatch that lasts is reported", !mismatch.shouldWait(uncovered, at: 11))
+        check("a covered display ends the wait", !mismatch.shouldWait(CurtainCheck(phase: .active, problem: nil), at: 11.1))
+        check("a later mismatch gets its own time", mismatch.shouldWait(uncovered, at: 20))
+        check("a fault that the app recorded is reported at once",
+              !mismatch.shouldWait(CurtainCheck(phase: .fault, problem: nil), at: 20.1))
 
         var hold = EscapeHold()
         check("Escape that was not pressed restores nothing", !hold.isHeld(at: 100) && !hold.completes(at: 100))

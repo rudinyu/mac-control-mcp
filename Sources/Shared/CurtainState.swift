@@ -970,12 +970,20 @@ struct CurtainCheck: Equatable {
     }
 }
 
-extension CurtainCheck {
-    /// Reads again after a fault: the panels and the recorded state are read one after the other, so a curtain that
-    /// is just going up or coming down can look wrong once.
-    static func settled(_ read: () -> CurtainCheck) -> CurtainCheck {
-        let first = read()
-        return first.phase == .fault ? read() : first
+/// macOS lists new panels a moment after MacControl.app shows them and records active, so a mismatch seen while the
+/// curtain is going up counts only once it lasts. A fault that the app itself recorded counts at once.
+struct CurtainMismatchWait {
+    static let seconds: TimeInterval = 1
+    private var firstSeenAt: TimeInterval?
+
+    mutating func shouldWait(_ check: CurtainCheck, at now: TimeInterval) -> Bool {
+        guard check.phase == .fault, check.problem != nil else {
+            firstSeenAt = nil
+            return false
+        }
+        let first = firstSeenAt ?? now
+        firstSeenAt = first
+        return now - first < Self.seconds
     }
 }
 
