@@ -30,12 +30,11 @@
 | 18 | CHAT-VIS-01 | WeChat 畫面 OCR 診斷（會擷取真實聊天畫面） | 先取得同意 |
 | 20 | VDISP-01 | 代理顯示器搬移、復原與取消 | 要 |
 
-### 最後：邊界情況與開發工具（4 項）
+### 最後：邊界情況與開發工具（3 項）
 
 | 編號 | 案例 | 還沒測的部分 | 需要使用者在 Mac 前 |
 |---|---|---|---|
 | 22 | CLIP-02 | GUI runner（需要專用測試帳戶） | 要 |
-| 23 | ADAPTER-01 | Python adapter 的點擊與拖放（截圖已在 2026-12-25 通過） | 要（由使用者在有輔助使用權限的終端機執行） |
 | 24 | ADAPTER-02 | 真實 OpenAI／Claude API（會產生費用，並把測試資料送到外部） | 先取得同意 |
 | 25 | 0.128.28 與 0.128.29 | 審查修正中未在實機確認的項目，例如關閉 mac-exec、非 QWERTY 打字、錄影中要求簾幕 | 要（會改設定、輸入法，或要允許整個螢幕） |
 
@@ -75,7 +74,7 @@
 
 - **主要步驟已實機測完（29 個）：**GESTURE-01、PROMPT-01、ACC-PRE-01、CHAT-LINE-01、OBS-02、VIS-01、VIS-02、REGION-01、REGION-02、AX-TEXT-01、MENU-01、DOCK-01、DIALOG-02、DIALOG-03、CLIP-01、TL-01、TL-02、TIMELINE-01、INPUT-BG-01、OBS-01、WIN-01、CURTAIN-01、BROWSER-01、BROWSER-02、BROWSER-03、BROWSER-04、DIAG-01、WORKFLOW-01、WORKFLOW-02。ACC-PRE-01 是每次測試前的檢查；CHAT-LINE-01 的搜尋欄輸入與讀回，另由 CHAT-OPEN-01 在 LINE 26.7.0 通過；CLIP-01 測完的結論是，原生 App 在背景通常不處理 Command-V，工具會如實回報。
 - **部分通過（8 個）：**CHAT-WECHAT-01、CHAT-OPEN-01、HANDOFF-01、AUTH-01、MENU-02、DIALOG-01、CLIP-02、SESSION-01。
-- **還沒有實機結果（5 個）：**CHAT-VIS-01、CHAT-VIS-02、VDISP-01、ADAPTER-01、ADAPTER-02。
+- **還沒有實機結果（4 個）：**CHAT-VIS-01、CHAT-VIS-02、VDISP-01、ADAPTER-02。
 
 ## 全案例安全條件
 
@@ -995,12 +994,18 @@
 
 ### ADAPTER-01：OpenAI／Claude 格式的本機合成 request mapping
 
+- **2026-12-26 Python 直接連線的點擊與拖放（已公證安裝的 0.128.58／build 290，macOS 27.3，記錄滑鼠事件的合成小程式，使用者在有輔助使用權限的終端機面板執行）：先 FAIL，修正後 PASS（5/5）。**
+  - **先 FAIL（兩次都是 0/5）：**點擊與拖放都正確送達小程式，但 adapter 回報結果不明並停下。MacControl 對每次已送出的輸入都附上 `OUTCOME_UNKNOWN`（已送出、效果未驗證），adapter 卻把任何 `code` 當成失敗；離線假伺服器沒有這個欄位，所以沒有發現。
+  - **修正：**adapter 接受這個代碼，其他代碼仍停下；離線假伺服器改為和真實回應一致。
+  - **修正後 PASS：**OpenAI 格式的 Shift-click 與 4 點拖放，Claude 格式的點擊、按下／移動三次／放開，以及 `left_click_drag`。每個手勢只有一次按下與放開，拖放依序經過每個指定點（誤差 2.5 個截圖像素內），Shift 狀態正確，並回傳不同的新截圖。放開之前小程式沒有收到事件，也沒有送出呼叫。前景全程為 Claude，游標位置未變，`cursor_position` 維持停用。
+  - **沒有測：**async adapter、其他動作（捲動、輸入文字、按鍵等）、舊的 GUI runner，以及真實的 provider API。
+  - **已知問題（由程式碼判斷，未實測）：**點擊浮動小視窗後，MacControl 回報 `keyboard_ready=false`，adapter 預期為 true，可能仍會誤報結果不明。
 - **2026-12-25 Python 直接連線（已公證安裝的 0.128.55／build 287，macOS 27.3，合成小程式）：PARTIAL。**連線由 Claude 啟動的 Python 建立，`mac_status` 回報有螢幕錄製、沒有輔助使用權限。
   - OpenAI 與 Claude 格式的截圖都成功，前景未改變：**PASS。**
   - 兩種格式的點擊，以及 `mac_ui_tree`、`mac_find`、`mac_window`，都因沒有輔助使用權限回 `PERMISSION_DENIED`，`delivered=false`；小程式沒有收到點擊：**安全拒絕 PASS。**
-  - 點擊與拖放成功的路徑：**BLOCKED**，需要使用者決定是否給啟動 Python 的程式輔助使用權限；沒有更改或繞過權限。CHAT-OPEN-01 與 DIALOG-01 已改由使用者在有權限的終端機面板執行並通過。
+  - 點擊與拖放成功的路徑當時因沒有權限而 BLOCKED；2026-12-26 已由使用者在有權限的終端機面板執行，結果見上。CHAT-OPEN-01 與 DIALOG-01 也以同樣方式通過。
   - **已修正：**伺服器已回 `delivered=false` 時，adapter 原本仍說「可能已送出」，也沒有原因。現在兩種格式都說明沒有送出，並附上 `PERMISSION_DENIED` 的固定原因；同日以真實連線重測，小程式沒有收到點擊：**PASS。**
-- **狀態：PARTIAL LOCAL PASS（sync／async adapters → production MCP stdio E2E：5/5 PASS；adapter-to-AppKit GUI receiver acceptance：BLOCKED before fixture launch）。**入口：[本機 adapter runner](../tests/test_computer_client_gui.py)。
+- **狀態：sync adapter 的點擊與拖放實機 PASS；sync／async adapters → production MCP stdio E2E：5/5 PASS；下述舊 GUI runner：BLOCKED before fixture launch。**入口：[本機 adapter runner](../tests/test_computer_client_gui.py)。
 - **環境與前置條件：**使用隔離的 UUID-scoped `BackgroundInputFixture` 和本機 MCP session，以手寫 provider-shaped JSON 驗證；不安裝 SDK、不設定 API key、不連 provider 網路。執行需設定 `MACCONTROL_RUN_ADAPTER_GUI=1`、`MACCONTROL_ADAPTER_GUI_USER_IDLE=1` 和 `MAC_CONTROL_SERVER`，並由該 server 確認桌面解鎖、display、既有 Screen Recording／Accessibility、Screen Curtain off、已知前景與穩定游標；缺少或無法確認任何條件時，fixture 不會登記或啟動。
 - **操作步驟：**OpenAI adapter 取得合成視窗 screenshot，以新 token 做一次 Shift-click 並檢查它回傳的新 screenshot。Anthropic adapter 先以成功的 `mouse_move` 設定虛擬游標，在 matching `left_mouse_up` 前依序送 `left_mouse_down` 和零至多個 `mouse_move`；receiver 在 up 前不得收到 click／drag 事件。另以至少三個 `mouse_move` 點（前兩點為中間 waypoint，最後一點為終點）做一次 segmented drag；matching up 後檢查只 dispatch 一個完整 drag、路徑順序正確且回傳新 screenshot。確認 toolset 仍停用 `cursor_position`。獨立 pixel inspector 與 receiver receipt 核對操作。Malformed input、orphan／duplicate gesture、stale token、waypoint limit、取消、timeout 與 no-retry 由離線 adapter tests 覆蓋。
 - **通過／失敗判準：**OpenAI 收到一次 Shift-click；Anthropic 的未完成 down／move 階段為零 receiver 輸入，完成後只出現預期的一次 click 或 drag，mouse down/up 計數與 waypoint 順序完全符合該完整手勢，且 matching up 消耗當前 screenshot token 並回傳不同的新圖。`cursor_position` 必須保持 disabled。全程前景與實體游標不變；MacControl 對輸入仍回報 posted/unverified，不將 transport return 當成 UI 已驗證。

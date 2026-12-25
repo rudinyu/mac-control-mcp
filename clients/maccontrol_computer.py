@@ -768,7 +768,9 @@ class _MacControlComputerAdapter:
         else:
             if event_posted is not True or delivered != "unknown":
                 raise MCPProtocolError("An input response did not report the expected unverified event evidence.")
-            if metadata.get("code") is not None:
+            # MacControl marks every posted input OUTCOME_UNKNOWN, because it does not read the effect back.
+            # The fields above already say so, and a fresh screenshot comes with it. Any other code is a failure.
+            if metadata.get("code") not in (None, "OUTCOME_UNKNOWN"):
                 raise MCPProtocolError("MacControl returned an input outcome code; inspect with a new screenshot.")
             if previous is None:
                 raise MCPProtocolError("The input token disappeared before response validation.")

@@ -150,6 +150,9 @@ class FakeMCPTransport:
             "foreground_changed": False,
             "foreground_app_before": "OtherApp",
             "foreground_app_after": "OtherApp",
+            # The server reports every posted input this way, also when all went well.
+            "code": "OUTCOME_UNKNOWN" if action not in {"screenshot", "zoom"} else None,
+            "retry": "check" if action not in {"screenshot", "zoom"} else None,
         }
         metadata.update(self.metadata_extra)
         metadata.update(self.metadata_override)
@@ -1050,6 +1053,30 @@ class OpenAIAdapterTests(unittest.TestCase):
             self.adapter.handle_call(
                 _openai_call("call-not-retried", {"type": "click", "button": "left", "x": 1, "y": 1})
             )
+
+    def test_only_the_code_for_an_unverified_input_is_accepted(self) -> None:
+        click = {"type": "click", "button": "left", "x": 1, "y": 1}
+        for code in (None, "OUTCOME_UNKNOWN"):
+            with self.subTest(code=code):
+                fake = FakeMCPTransport()
+                adapter = OpenAIComputerAdapter(fake, app="TestApp")
+                adapter.handle_call(_openai_call("screen", {"type": "screenshot"}))
+                fake.metadata_override = {"code": code}
+                adapter.handle_call(_openai_call("first", click))
+                adapter.handle_call(_openai_call("next", click))
+                self.assertEqual([call[1]["action"] for call in fake.calls], ["screenshot", "click", "click"])
+        for override in ({"code": "STALE_SCREENSHOT"}, {"code": "outcome_unknown"}, {"code": True}, {"code": []},
+                         {"screenshot_id": None}):
+            with self.subTest(override=override):
+                fake = FakeMCPTransport()
+                adapter = OpenAIComputerAdapter(fake, app="TestApp")
+                adapter.handle_call(_openai_call("screen", {"type": "screenshot"}))
+                fake.metadata_override = override
+                with self.assertRaises(MCPProtocolError) as caught:
+                    adapter.handle_call(_openai_call("click", click))
+                self.assertTrue(caught.exception.outcome_unknown)
+                with self.assertRaises(StaleScreenshotError):
+                    adapter.handle_call(_openai_call("again", click))
 
     def test_target_or_keyboard_transition_mismatch_is_unknown_and_consumes_token(self) -> None:
         self._capture()
