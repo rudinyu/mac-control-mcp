@@ -498,6 +498,18 @@ enum AppAccessPolicyEnforcement {
                                           target: target, refOwner: refOwner)
     }
 
+    /// Rechecks a read that lasts, such as a wait, each time it looks at the app again. A request that began under
+    /// per-app rules never falls back to allowing everything if those rules disappear while it runs.
+    static func allowsContinuedObservation(entryState: AppAccessPolicyStoreState,
+                                           currentState: AppAccessPolicyStoreState,
+                                           bundleIdentifier: String?) -> Bool {
+        if case .legacy = currentState {
+            if case .legacy = entryState { return true }
+            return false
+        }
+        return allows(currentState, bundleIdentifier: bundleIdentifier, operations: [.observation])
+    }
+
     static func matchesAXProcessIdentity(_ lhs: AppAccessPolicyAXProcessIdentity,
                                          _ rhs: AppAccessPolicyAXProcessIdentity) -> Bool {
         guard let lhsBundle = lhs.bundleIdentifier,
