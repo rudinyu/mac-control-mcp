@@ -668,24 +668,24 @@ Reports the local Screen Curtain: `state`, `native_screen_locked`, `display_coun
 
 After an upgrade, reopen the updated MacControl.app so it can restore the previous curtain state and publish it to the Helper. While an older copy of the menu bar app is still running, a new Helper can report `fault` and pause input until the updated app takes over.
 
-The Screen Curtain is a black cover that MacControl.app puts over every display, so people near the Mac do not see what the agent is doing. `mac_curtain_enable` can ask the already-running app to cover the displays; it does not launch the app and returns success only after full coverage is verified while macOS is unlocked. No tool can uncover the displays. The person at the Mac restores them with Control-Option-Command-F12. The curtain is a visual cover, not the macOS lock screen, and does not stop someone at the Mac from using it.
+The Screen Curtain is a black cover that MacControl.app puts over every display, so people near the Mac do not see what the agent is doing. `mac_curtain_enable` can ask the already-running app to cover the displays; it does not launch the app and returns success only after full coverage is verified while macOS is unlocked. No tool can uncover the displays. The person at the Mac restores them by holding Esc for 2 seconds, as the black screen says, or with Control-Option-Command-F12. The curtain is a visual cover, not the macOS lock screen, and does not stop someone at the Mac from using it. macOS shows some of its own prompts, such as permission requests, above the curtain.
 
 | `state` | What agents can do |
 | --- | --- |
 | `off` | Everything, as without a curtain |
 | `active` | Read and act through Accessibility: `mac_ui_tree`, `mac_find`, `mac_wait`, `mac_ax_action`, `mac_ax_select_text`, and `mac_window` `list`. `mac_screenshot` without `app` shows the desktop beneath the curtain, and `mac_type_text` and `mac_key` work with `background`. Recording, mouse, scroll, other keyboard input, and window changes fail with `ACTION_UNSUPPORTED` |
 | `preparing`, `releasing` | Nothing but `mac_status` and `mac_curtain_status`, while the curtain is being put up or taken down. Other tools fail with `SETUP_PROBLEM` |
-| `fault` | The same, until the person at the Mac presses the shortcut again. This also covers a curtain the server cannot confirm: MacControl.app has stopped updating it, its panels do not cover every display, or panels still show while the curtain is recorded as off |
+| `fault` | The same, until the person at the Mac holds Esc or presses the shortcut again. This also covers a curtain the server cannot confirm: MacControl.app has stopped updating it, its panels do not cover every display, or panels still show while the curtain is recorded as off |
 
-Covering the displays with the shortcut does not pause agents. Any other key, the mouse, or using the shortcut to restore the displays hands control to you, and agents stay paused until you return control from the MacControl menu or at the top of its window. Press the keys within about a second; a slower press pauses agents too.
+Covering the displays with the shortcut does not pause agents. Any other key, the mouse, or restoring the displays hands control to you, and agents stay paused until you return control from the MacControl menu or at the top of its window. Press the keys within about a second; a slower press pauses agents too.
 
-With **Lock the Mac When Someone Uses It** on in the MacControl menu, any keyboard or mouse input at the Mac while the curtain is active, other than its shortcut and the modifier keys, locks the Mac within about half a second, as Control-Command-Q does. That first key or click still reaches the app behind the curtain. Unlocking it then restores the displays, since the person who unlocked it is you. Input from another program that posts keyboard or mouse events also counts, while agents' background input does not. If the Mac does not lock within 3 seconds, the curtain stays and agents pause. The setting is off by default.
+With **Lock the Mac When Someone Uses It** on in the MacControl menu, the black screen shows no hint and holding Esc does not restore the displays. Any keyboard or mouse input at the Mac while the curtain is active, other than its shortcut and the modifier keys, locks the Mac within about half a second, as Control-Command-Q does. That first key or click still reaches the app behind the curtain. Unlocking it then restores the displays, since the person who unlocked it is you. Input from another program that posts keyboard or mouse events also counts, while agents' background input does not. If the Mac does not lock within 3 seconds, the curtain stays and agents pause. The setting is off by default.
 
 A recording that is running when the curtain goes up can still be stopped, but its file is not returned. While macOS is locked, the curtain stays hidden behind the lock screen, and the lock's own limits apply.
 
 ### `mac_curtain_enable`
 
-Asks the already-running MacControl.app to activate the Screen Curtain. It takes no parameters and returns only after the app's panels are verified to cover every display. The request fails if MacControl.app is not running, the user has taken control, the native session is locked, or full coverage cannot be confirmed. It is one-way: use Control-Option-Command-F12 at the Mac to uncover the displays.
+Asks the already-running MacControl.app to activate the Screen Curtain. It takes no parameters and returns only after the app's panels are verified to cover every display. The request fails if MacControl.app is not running, the user has taken control, the native session is locked, or full coverage cannot be confirmed. It is one-way: hold Esc for 2 seconds or press Control-Option-Command-F12 at the Mac to uncover the displays.
 
 ### `mac_record_start`, `mac_record_status`, `mac_record_stop`
 

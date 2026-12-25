@@ -970,6 +970,29 @@ struct CurtainCheck: Equatable {
     }
 }
 
+extension CurtainCheck {
+    /// Reads again after a fault: the panels and the recorded state are read one after the other, so a curtain that
+    /// is just going up or coming down can look wrong once.
+    static func settled(_ read: () -> CurtainCheck) -> CurtainCheck {
+        let first = read()
+        return first.phase == .fault ? read() : first
+    }
+}
+
+/// Escape held long enough at the Mac restores the displays. Times are seconds of system uptime.
+struct EscapeHold {
+    static let seconds: TimeInterval = 2
+    /// A press whose release never arrived is forgotten after this long.
+    static let longestSeconds: TimeInterval = 15
+    private var pressedAt: TimeInterval?
+
+    mutating func press(at now: TimeInterval) { if pressedAt == nil { pressedAt = now } }
+    mutating func release() { pressedAt = nil }
+
+    func isHeld(at now: TimeInterval) -> Bool { pressedAt.map { now - $0 < Self.longestSeconds } ?? false }
+    func completes(at now: TimeInterval) -> Bool { isHeld(at: now) && pressedAt.map { now - $0 >= Self.seconds } == true }
+}
+
 // Whether keyboard or mouse input at the Mac, while the curtain is active, should lock it. Input counts once it is
 // after the grace that ends at armedAt and has been seen for a moment, so the recovery shortcut, whose own key
 // press is input too, can take the curtain down first; input close to that shortcut is let through.

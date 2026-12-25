@@ -20,7 +20,7 @@ The repository also contains **mac-exec**, a separate MCP server that runs comma
 | `mac_list_apps` | Lists running apps, including apps with no open window |
 | `mac_launch_app` | Opens the installed app with the specified bundle ID |
 | `mac_curtain_status` | Reports the local Screen Curtain, which MacControl.app draws over every display (see [docs/USAGE.md](docs/USAGE.md#mac_curtain_status)) |
-| `mac_curtain_enable` | Asks MacControl.app to cover every display without locking macOS; supported app Accessibility control remains available, and only local Control-Option-Command-F12 restores the displays |
+| `mac_curtain_enable` | Asks MacControl.app to cover every display without locking macOS; supported app Accessibility control remains available, and only the person at the Mac restores the displays, by holding Esc for 2 seconds or with Control-Option-Command-F12 |
 | `mac_request_control_return` | Asks you in the conversation to end a pause, if you turned that on (see [docs/USAGE.md](docs/USAGE.md#returning-control-from-a-conversation)) |
 | `mac_request_screen_recording` | Triggers the macOS Screen Recording permission prompt |
 | `mac_screenshot` | Captures a display or a single background window as JPEG |

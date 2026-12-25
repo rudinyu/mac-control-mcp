@@ -237,7 +237,8 @@ private struct MenuContent: View {
             } icon: {
                 Image(systemName: curtain.isActive ? "rectangle.slash" : "rectangle")
             }
-            Text(verbatim: "Press Control-Option-Command-F12 to cover or restore the displays.")
+            Text("Press Control-Option-Command-F12 to cover or restore the displays.")
+            if !curtain.lockOnLocalUse { Text("You can also hold Esc for 2 seconds to restore them.") }
             Toggle("Lock the Mac When Someone Uses It", isOn: Binding(get: { curtain.lockOnLocalUse },
                                                                        set: { curtain.setLockOnLocalUse($0) }))
         } header: {

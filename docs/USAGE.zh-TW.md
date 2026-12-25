@@ -691,24 +691,24 @@ Accessibility 沒有能同時比對 `AXValue` 並設定 `AXSelectedTextRange` �
 
 升級後，請重新開啟新版 MacControl.app，讓它恢復先前的簾幕狀態並通知 Helper。如果選單列仍在執行舊版主程式，新版 Helper 可能會回報 `fault` 並暫停輸入，直到新版主程式接手。
 
-螢幕簾幕是 MacControl.app 蓋在每部顯示器上的黑色遮罩，讓 Mac 旁邊的人看不到代理在做什麼。`mac_curtain_enable` 可以請已在執行的 MacControl.app 蓋住所有顯示器；不會啟動 App，只有在 macOS 未鎖定且已確認每部顯示器都被遮住時才回報成功。任何工具都不能移除簾幕；只能由 Mac 前的人按 Control-Option-Command-F12 恢復畫面。簾幕只遮住畫面，不是 macOS 鎖定畫面，也不能阻止在 Mac 前的人使用電腦。
+螢幕簾幕是 MacControl.app 蓋在每部顯示器上的黑色遮罩，讓 Mac 旁邊的人看不到代理在做什麼。`mac_curtain_enable` 可以請已在執行的 MacControl.app 蓋住所有顯示器；不會啟動 App，只有在 macOS 未鎖定且已確認每部顯示器都被遮住時才回報成功。任何工具都不能移除簾幕；只能由 Mac 前的人恢復畫面：照黑幕上的提示按住 Esc 兩秒，或按 Control-Option-Command-F12。簾幕只遮住畫面，不是 macOS 鎖定畫面，也不能阻止在 Mac 前的人使用電腦。macOS 自己的部分視窗，例如權限詢問，會顯示在簾幕上面。
 
 | `state` | 代理能做什麼 |
 | --- | --- |
 | `off` | 全部，和沒有簾幕時相同 |
 | `active` | 透過輔助使用讀取及操作：`mac_ui_tree`、`mac_find`、`mac_wait`、`mac_ax_action`、`mac_ax_select_text`，以及 `mac_window` 的 `list`。不帶 `app` 的 `mac_screenshot` 會顯示簾幕底下的桌面，`mac_type_text` 和 `mac_key` 可加 `background` 使用。錄影、滑鼠、捲動、其他鍵盤輸入和變更視窗會以 `ACTION_UNSUPPORTED` 失敗 |
 | `preparing`、`releasing` | 簾幕正在蓋上或移除，只能用 `mac_status` 和 `mac_curtain_status`，其他工具以 `SETUP_PROBLEM` 失敗 |
-| `fault` | 同上，直到在 Mac 前的人再按一次快捷鍵。伺服器無法確認簾幕時也是這個狀態：MacControl.app 停止更新狀態、遮罩沒有蓋住每部顯示器，或記錄為關閉時仍有遮罩 |
+| `fault` | 同上，直到在 Mac 前的人按住 Esc 或再按一次快捷鍵。伺服器無法確認簾幕時也是這個狀態：MacControl.app 停止更新狀態、遮罩沒有蓋住每部顯示器，或記錄為關閉時仍有遮罩 |
 
-用快捷鍵開啟簾幕不會暫停代理。按其他鍵、使用滑鼠，或用快捷鍵恢復畫面，都會把控制權交給你；代理會維持暫停，直到你從 MacControl 選單或視窗上方交還控制。快捷鍵要在約一秒內按完，按得太慢也會暫停代理。
+用快捷鍵開啟簾幕不會暫停代理。按其他鍵、使用滑鼠，或恢復畫面，都會把控制權交給你；代理會維持暫停，直到你從 MacControl 選單或視窗上方交還控制。快捷鍵要在約一秒內按完，按得太慢也會暫停代理。
 
-在 MacControl 選單開啟「**有人使用這台 Mac 時鎖定**」後，簾幕開著時只要在 Mac 上有任何鍵盤或滑鼠輸入（快捷鍵本身和修飾鍵除外），就會在約半秒內像按 Control-Command-Q 一樣鎖定 Mac。這第一個按鍵或點擊仍會送到簾幕後面的 App。之後用密碼解鎖會恢復畫面，因為能解鎖的就是你本人。其他程式送出的鍵盤或滑鼠事件也算在內，但代理的背景輸入不算。若 3 秒內沒有鎖定成功，簾幕保留，代理暫停。此設定預設關閉。
+在 MacControl 選單開啟「**有人使用這台 Mac 時鎖定**」後，黑幕不會顯示提示，按住 Esc 也不能恢復畫面。簾幕開著時只要在 Mac 上有任何鍵盤或滑鼠輸入（快捷鍵本身和修飾鍵除外），就會在約半秒內像按 Control-Command-Q 一樣鎖定 Mac。這第一個按鍵或點擊仍會送到簾幕後面的 App。之後用密碼解鎖會恢復畫面，因為能解鎖的就是你本人。其他程式送出的鍵盤或滑鼠事件也算在內，但代理的背景輸入不算。若 3 秒內沒有鎖定成功，簾幕保留，代理暫停。此設定預設關閉。
 
 簾幕蓋上時正在進行的錄影仍可停止，但不會回傳檔案。macOS 鎖定期間，簾幕藏在鎖定畫面後，由鎖定本身的限制決定代理能做什麼。
 
 ### `mac_curtain_enable`
 
-請已在執行的 MacControl.app 開啟螢幕簾幕。沒有參數；只有在 App 確認簾幕蓋住每部顯示器後才會回報成功。若 MacControl.app 未執行、使用者已接手控制、原生工作階段已鎖定，或無法確認完整覆蓋，要求會失敗。這是單向操作；只能在 Mac 前按 Control-Option-Command-F12 移除簾幕。
+請已在執行的 MacControl.app 開啟螢幕簾幕。沒有參數；只有在 App 確認簾幕蓋住每部顯示器後才會回報成功。若 MacControl.app 未執行、使用者已接手控制、原生工作階段已鎖定，或無法確認完整覆蓋，要求會失敗。這是單向操作；只能在 Mac 前按住 Esc 兩秒，或按 Control-Option-Command-F12 移除簾幕。
 
 ### `mac_record_start`、`mac_record_status`、`mac_record_stop`
 

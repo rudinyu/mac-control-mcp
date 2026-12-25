@@ -1324,7 +1324,7 @@ private final class MacControlServer: MCPServer {
             ],
             [
                 "name": "mac_curtain_enable",
-                "description": "Ask the already-running MacControl.app to cover every display. Returns only after full coverage is verified; this tool cannot uncover displays. Control-Option-Command-F12 at the Mac remains the recovery shortcut.",
+                "description": "Ask the already-running MacControl.app to cover every display. Returns only after full coverage is verified; this tool cannot uncover displays. At the Mac, holding Esc for 2 seconds or pressing Control-Option-Command-F12 restores them.",
                 "inputSchema": ["type": "object", "properties": [:], "additionalProperties": false],
                 "outputSchema": output([
                     "state": ["type": "string", "enum": ["active"]],
@@ -8731,12 +8731,15 @@ private final class MacControlServer: MCPServer {
         sessionInputBlockReason(CGSessionCopyCurrentDictionary() as? [String: Any])
     }
 
-    private func curtainCheck() -> CurtainCheck {
+    private func curtainCheck() -> CurtainCheck { CurtainCheck.settled(readCurtain) }
+
+    private func readCurtain() -> CurtainCheck {
         let locked = (CGSessionCopyCurrentDictionary() as? [String: Any])
             .flatMap { ($0["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue } == true
-        let coverage = curtainCoverage()
         do {
+            // First, because MacControl.app shows its panels before it records active.
             let publication = try CurtainIPCStore.readPublication()
+            let coverage = curtainCoverage()
             let ownership = CurtainPublicationOwnerDecision.evaluate(publication, running: curtainProcessIdentities())
             switch ownership {
             case .noPublicationAndNoCoordinator:
@@ -8764,7 +8767,9 @@ private final class MacControlServer: MCPServer {
     }
 
     private func runningCurtainApps() -> [NSRunningApplication] {
-        NSWorkspace.shared.runningApplications.filter {
+        // Without this, a MacControl.app reopened since the last request looks like one that published nothing.
+        catchUpWithWorkspace()
+        return NSWorkspace.shared.runningApplications.filter {
             $0.bundleIdentifier == curtainAppBundleID && !$0.isTerminated
         }
     }

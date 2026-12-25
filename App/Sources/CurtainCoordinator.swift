@@ -39,6 +39,10 @@ final class CurtainCoordinator: ObservableObject {
     private var transitionStartedOff = false
     private var hotKey: EventHotKeyRef?
     private var eventHandler: EventHandlerRef?
+    // Taken only while the curtain can be restored with it, so Escape works as usual at any other time.
+    private var escapeKey: EventHotKeyRef?
+    private var escapeHold = EscapeHold()
+    private var hints: [NSTextField] = []
     private let inputLock = SharedLock("input")
     private let recordingLock = SharedLock("recording")
     private let coordinatorID = UUID().uuidString
@@ -99,6 +103,7 @@ final class CurtainCoordinator: ObservableObject {
                 self?.updateForNativeLock()
                 self?.confirmCoverage()
                 self?.watchForLocalUse()
+                self?.watchEscape()
                 self?.consumeEnableRequest()
             }
         }
@@ -117,16 +122,45 @@ final class CurtainCoordinator: ObservableObject {
     // Control-Option-Command-F12 is reserved for local recovery. It is handled by the app,
     // while the MCP helper blocks synthetic keyboard input whenever the curtain is active.
     private func installRecoveryHotKey() {
-        var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        let installed = InstallEventHandler(GetApplicationEventTarget(), curtainHotKeyHandler, 1, &eventType,
+        var eventTypes = [kEventHotKeyPressed, kEventHotKeyReleased].map {
+            EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32($0))
+        }
+        let installed = InstallEventHandler(GetApplicationEventTarget(), curtainHotKeyHandler, eventTypes.count, &eventTypes,
                                             nil, &eventHandler)
         SetupModel.shared.note("Screen Curtain: hotkey event handler install returned \(installed).", show: false)
         guard installed == noErr else { return }
-        let identifier = EventHotKeyID(signature: OSType(0x4D434354), id: 1)
+        let identifier = EventHotKeyID(signature: curtainHotKeySignature, id: toggleKeyID)
         let registered = RegisterEventHotKey(UInt32(kVK_F12), UInt32(controlKey | optionKey | cmdKey), identifier,
                                              GetApplicationEventTarget(), 0, &hotKey)
         SetupModel.shared.note("Screen Curtain: hotkey registration returned \(registered).", show: false)
         if registered != noErr { hotKey = nil }
+    }
+
+    // Four keys at once are hard to press in the dark, so holding Escape restores the displays too. Not while the Mac
+    // locks on local use: there the hint would tell anyone nearby how to get past that lock.
+    private func watchEscape() {
+        let now = ProcessInfo.processInfo.systemUptime
+        let offered = !panels.isEmpty && (phase == .active || phase == .fault) && !lockOnLocalUse
+            && !hiddenForNativeLock && !sessionIsLocked
+        if offered, escapeKey == nil, eventHandler != nil {
+            escapeHold = EscapeHold()
+            let identifier = EventHotKeyID(signature: curtainHotKeySignature, id: escapeKeyID)
+            let registered = RegisterEventHotKey(UInt32(kVK_Escape), 0, identifier, GetApplicationEventTarget(), 0, &escapeKey)
+            if registered != noErr { escapeKey = nil }
+        } else if !offered, let key = escapeKey, !escapeHold.isHeld(at: now) {
+            // Kept until the key is up, or its repeats would reach the app behind the curtain.
+            UnregisterEventHotKey(key)
+            escapeKey = nil
+        }
+        hints.forEach { $0.isHidden = !(offered && escapeKey != nil) }
+        if offered, escapeHold.completes(at: now) {
+            SetupModel.shared.note("Screen Curtain: Escape was held; restoring the displays.", show: false)
+            restore()
+        }
+    }
+
+    func escapeChanged(isDown: Bool) {
+        if isDown { escapeHold.press(at: ProcessInfo.processInfo.systemUptime) } else { escapeHold.release() }
     }
 
     func toggleFromLocalHotKey() {
@@ -241,6 +275,7 @@ final class CurtainCoordinator: ObservableObject {
             } else {
                 panels.forEach { $0.orderOut(nil); $0.close() }
                 panels.removeAll()
+                hints.removeAll()
                 try record(.off)
                 phase = .off
             }
@@ -285,6 +320,7 @@ final class CurtainCoordinator: ObservableObject {
     private func showPanels() throws {
         let screens = NSScreen.screens
         guard !screens.isEmpty else { throw CurtainError.noDisplays }
+        var newHints: [NSTextField] = []
         let replacement = screens.map { screen -> NSPanel in
             let panel = NSPanel(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel],
                                 backing: .buffered, defer: false, screen: screen)
@@ -297,6 +333,17 @@ final class CurtainCoordinator: ObservableObject {
             panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
             panel.hidesOnDeactivate = false
             panel.isReleasedWhenClosed = false
+            let hint = NSTextField(labelWithString: String(localized: "Hold Esc for 2 seconds to show the screen"))
+            hint.textColor = NSColor(white: 0.45, alpha: 1)
+            hint.font = .systemFont(ofSize: 15)
+            hint.isHidden = true
+            hint.translatesAutoresizingMaskIntoConstraints = false
+            if let content = panel.contentView {
+                content.addSubview(hint)
+                NSLayoutConstraint.activate([hint.centerXAnchor.constraint(equalTo: content.centerXAnchor),
+                                             hint.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -80)])
+                newHints.append(hint)
+            }
             panel.orderFrontRegardless()
             return panel
         }
@@ -306,6 +353,7 @@ final class CurtainCoordinator: ObservableObject {
         }
         panels.forEach { $0.close() }
         panels = replacement
+        hints = newHints
         hiddenForNativeLock = false
     }
 
@@ -434,6 +482,9 @@ final class CurtainCoordinator: ObservableObject {
 }
 
 private let lockOnLocalUseKey = "curtainLockOnLocalUse"
+private let curtainHotKeySignature = OSType(0x4D434354)
+private let toggleKeyID: UInt32 = 1
+private let escapeKeyID: UInt32 = 2
 private let localUseGraceSeconds: TimeInterval = 2
 private let lockConfirmSeconds: TimeInterval = 3
 
@@ -457,12 +508,16 @@ private enum CurtainError: Error {
 
 private let curtainHotKeyHandler: EventHandlerUPP = { _, event, _ in
     guard let event else { return OSStatus(eventNotHandledErr) }
+    let isDown = GetEventKind(event) == UInt32(kEventHotKeyPressed)
     var pressed = EventHotKeyID()
     let status = GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
                                    nil, MemoryLayout<EventHotKeyID>.size, nil, &pressed)
-    guard status == noErr, pressed.signature == OSType(0x4D434354), pressed.id == 1 else {
-        return OSStatus(eventNotHandledErr)
+    guard status == noErr, pressed.signature == curtainHotKeySignature else { return OSStatus(eventNotHandledErr) }
+    if pressed.id == escapeKeyID {
+        Task { @MainActor in CurtainCoordinator.shared.escapeChanged(isDown: isDown) }
+        return noErr
     }
+    guard pressed.id == toggleKeyID, isDown else { return OSStatus(eventNotHandledErr) }
     Task { @MainActor in
         SetupModel.shared.note("Screen Curtain: recovery hotkey received.", show: false)
         CurtainCoordinator.shared.toggleFromLocalHotKey()
