@@ -48,22 +48,22 @@ struct OperationPromptOverviewMenuSection: View {
 
     var body: some View {
         Section {
-            MenuHeading(Text("Active Operations"))
-            switch model.presentation {
-            case .unavailable:
-                MenuNote(Text("Active operations unavailable"))
-            case let .available(activeCount, entries, omittedCount):
-                MenuNote(Text("Active operations: \(activeCount)"))
-                ForEach(Array(entries.enumerated()), id: \.offset) { item in
-                    MenuNote(Text(verbatim: "\(item.element.clientName) · \(item.element.targetApp)"))
-                    MenuNote(Text(item.element.location == .background ? "Background operation" : "Desktop operation"))
-                }
-                if omittedCount > 0 {
-                    MenuNote(Text("\(omittedCount) more active operations"))
-                }
-            }
+            MenuHeading(Text("Active Operations"), notes: notes)
             Button("Refresh Active Operations") { model.refresh() }
         }
         .onAppear { model.refresh() }
+    }
+
+    private var notes: [String] {
+        guard case let .available(activeCount, entries, omittedCount) = model.presentation else {
+            return [String(localized: "Active operations unavailable")]
+        }
+        var notes = [String(localized: "Active operations: \(activeCount)")]
+        for entry in entries {
+            notes.append("\(entry.clientName) · \(entry.targetApp)")
+            notes.append(entry.location == .background ? String(localized: "Background operation") : String(localized: "Desktop operation"))
+        }
+        if omittedCount > 0 { notes.append(String(localized: "\(omittedCount) more active operations")) }
+        return notes
     }
 }

@@ -110,7 +110,6 @@ struct ScreenshotDraft: Equatable {
 @MainActor
 final class ScreenshotEditorModel: NSObject, ObservableObject, NSWindowDelegate {
     static let shared = ScreenshotEditorModel()
-    static let shortcutLabel = "Control-Option-Command-5"
 
     @Published private(set) var image: CGImage?
     @Published private(set) var annotations: [ScreenshotMarkup.Annotation] = []
