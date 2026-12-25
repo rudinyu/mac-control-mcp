@@ -1324,7 +1324,7 @@ private final class MacControlServer: MCPServer {
             ],
             [
                 "name": "mac_curtain_enable",
-                "description": "Ask the already-running MacControl.app to cover every display. Returns only after full coverage is verified; this tool cannot uncover displays. At the Mac, holding Esc for 2 seconds or pressing Control-Option-Command-F12 restores them.",
+                "description": "Ask the already-running MacControl.app to cover every display. Returns only after full coverage is verified; this tool cannot uncover displays. At the Mac, holding Esc for 2 seconds or pressing Control-Command-B restores them.",
                 "inputSchema": ["type": "object", "properties": [:], "additionalProperties": false],
                 "outputSchema": output([
                     "state": ["type": "string", "enum": ["active"]],

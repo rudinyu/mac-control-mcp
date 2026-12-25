@@ -170,14 +170,14 @@ struct LocalHIDActivityDetectorTests {
         )
     }
 
-    private static let shortcut = CurtainShortcutModifiers(control: true, option: true, command: true)
+    private static let shortcut = CurtainShortcutModifiers(control: true, command: true)
 
     private static func curtainShortcutContinuesAgents() {
         var policy = CurtainShortcutActivityPolicy()
         check("a first modifier waits for the shortcut", policy.decide(
             curtainIsOff: true, keyDown: false, mouse: false,
             modifiers: CurtainShortcutModifiers(control: true), at: 10) == .wait)
-        check("F12 seen before the shortcut callback waits", policy.decide(
+        check("the letter seen before the shortcut callback waits", policy.decide(
             curtainIsOff: true, keyDown: true, mouse: false, modifiers: shortcut, at: 10.25) == .wait)
         policy.shortcutPressed(at: 10.3)
         check("releasing keys is accepted after the curtain is on", policy.decide(
@@ -200,6 +200,8 @@ struct LocalHIDActivityDetectorTests {
         }
         check("an ordinary key pauses", decide(key: true, CurtainShortcutModifiers()) == .pause)
         check("Command with a key pauses", decide(key: true, CurtainShortcutModifiers(command: true)) == .pause)
+        check("another set of modifiers with a key pauses",
+              decide(key: true, CurtainShortcutModifiers(control: true, option: true, command: true)) == .pause)
         check("Shift pauses", decide(CurtainShortcutModifiers(shift: true)) == .pause)
         check("a tapped modifier pauses", decide(CurtainShortcutModifiers()) == .pause)
         check("the mouse pauses while modifiers are held", decide(mouse: true, shortcut) == .pause)
@@ -210,7 +212,7 @@ struct LocalHIDActivityDetectorTests {
                                                                  CurtainShortcutModifiers()) == .pause)
         var slow = CurtainShortcutActivityPolicy()
         _ = slow.decide(curtainIsOff: true, keyDown: false, mouse: false, modifiers: shortcut, at: 30)
-        check("modifiers held without F12 pause", slow.decide(
+        check("modifiers held without the letter pause", slow.decide(
             curtainIsOff: true, keyDown: false, mouse: false, modifiers: shortcut, at: 31.1) == .pause)
         var held = CurtainShortcutActivityPolicy()
         held.shortcutPressed(at: 40)
