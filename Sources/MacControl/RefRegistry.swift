@@ -71,13 +71,30 @@ enum RetireReason: Equatable, CustomStringConvertible {
     }
 }
 
+// Why one ref stopped working while its snapshot stayed current. The description finishes a sentence that starts
+// "snapshot <id> is current, but".
+enum ForgetReason: Equatable, CustomStringConvertible {
+    case elementGone
+    // The element may well still be there, but what the agent read about it may be out of date.
+    case userUsedApp
+    case appChanged
+
+    var description: String {
+        switch self {
+        case .elementGone: return "that element no longer exists or has changed"
+        case .userUsedApp: return "the user used the app after this ref was read, so the ref expired"
+        case .appChanged: return "the app changed after this ref was read, so the ref expired"
+        }
+    }
+}
+
 // What a ref name names: its element, or why it names none.
 enum RefLookup {
     case found(AXRef)
     case notARef
     case retired(snapshot: String, reason: RetireReason)
-    // The snapshot is current, but the element went away (existed) or was never given out.
-    case missing(snapshot: String, element: Int, existed: Bool)
+    // The snapshot is current, but the ref was forgotten for a reason, or was never given out (nil).
+    case missing(snapshot: String, element: Int, reason: ForgetReason?)
     // Not a snapshot of this server, as when the ref is from before it restarted.
     case unknownSnapshot(String)
 }
@@ -91,6 +108,8 @@ final class RefRegistry {
     private var byHash: [CFHashCode: [String]] = [:]
     private var apps: [pid_t: AXOwner] = [:]
     private var counts: [String: Int] = [:]
+    // By snapshot and element, why refs of current snapshots were forgotten, when it was not that the element went away.
+    private var forgotten: [String: [Int: ForgetReason]] = [:]
     // Snapshots that were replaced or whose app quit, oldest first, with what happened to them.
     private var retired: [(snapshot: String, reason: RetireReason)] = []
     private let processStart: (pid_t) -> timeval?
@@ -192,7 +211,7 @@ final class RefRegistry {
     func forgetOutdated(_ isOutdated: (AXRef, TimeInterval) -> Bool) {
         observedAt = observedAt.filter { refs[$0.key] != nil }
         for (name, time) in observedAt {
-            if let ref = refs[name], isOutdated(ref, time) { forget(name) }
+            if let ref = refs[name], isOutdated(ref, time) { forget(name, .userUsedApp) }
         }
     }
 
@@ -203,8 +222,9 @@ final class RefRegistry {
             return .retired(snapshot: parsed.snapshot, reason: entry.reason)
         }
         if apps.values.contains(where: { $0.snapshot == parsed.snapshot }) {
+            let wasGiven = parsed.element <= counts[parsed.snapshot, default: 0]
             return .missing(snapshot: parsed.snapshot, element: parsed.element,
-                            existed: parsed.element <= counts[parsed.snapshot, default: 0])
+                            reason: wasGiven ? forgotten[parsed.snapshot]?[parsed.element] ?? .elementGone : nil)
         }
         return .unknownSnapshot(parsed.snapshot)
     }
@@ -221,10 +241,11 @@ final class RefRegistry {
         return false
     }
 
-    // Drops one ref whose element went away; the others in its snapshot keep working.
-    func forget(_ name: String) {
+    // Drops one ref, by default because its element went away; the others in its snapshot keep working.
+    func forget(_ name: String, _ reason: ForgetReason = .elementGone) {
         observedAt[name] = nil
         guard let ref = refs.removeValue(forKey: name) else { return }
+        if reason != .elementGone, let parsed = parseRef(name) { forgotten[parsed.snapshot, default: [:]][parsed.element] = reason }
         let hash = CFHash(ref.element)
         byHash[hash]?.removeAll { $0 == name }
         if byHash[hash]?.isEmpty == true { byHash[hash] = nil }
@@ -266,6 +287,7 @@ final class RefRegistry {
     }
 
     private func retire(_ snapshot: String, _ reason: RetireReason) {
+        forgotten[snapshot] = nil
         retired.append((snapshot, reason))
         if retired.count > retiredSnapshotLimit { retired.removeFirst(retired.count - retiredSnapshotLimit) }
     }

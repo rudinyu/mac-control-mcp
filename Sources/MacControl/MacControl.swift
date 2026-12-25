@@ -1044,6 +1044,7 @@ private final class MacControlServer: MCPServer {
             "required": ["text", "bounds", "confidence", "source", "screenshot_id", "verified", "text_truncated"]
         ]
         let inputApp: [String: Any] = ["type": "string", "description": "The selected target app or frontmost app when input was sent."]
+        let pointerApp: [String: Any] = ["type": "string", "description": "The named app, or without app the one under the pointer when input was sent; the frontmost app for a move, or unknown."]
         let keyReceiverApp: [String: Any] = ["type": "string", "description": "The app process the tool targeted with the key event; this does not confirm receipt."]
         let inputWindow: [String: Any] = ["type": ["string", "null"], "description": "The title of the current AX key window, or the captured sole-window route when AX does not expose one; null when unavailable."]
         let keyboardWindow: [String: Any] = ["type": "string", "description": "A window ref from mac_window list. Nothing is sent unless it is the focused window of its app; use mac_window focus with it first. Its app is used when app is left out."]
@@ -1770,7 +1771,7 @@ private final class MacControlServer: MCPServer {
                     ],
                     "additionalProperties": false
                 ],
-                "outputSchema": output(["action": string, "app": inputApp,
+                "outputSchema": output(["action": string, "app": pointerApp,
                                          "method": ["type": "string", "enum": ["ax_press", "mouse", "sky_click"], "description": "AXPress or a window-targeted mouse attempt. Does not imply that a posted mouse event was received."],
                                          "event_posted": ["type": "boolean", "description": "Whether Core Graphics mouse events were posted. False for AXPress."],
                                          "delivered": ["type": ["boolean", "string"], "enum": [true, false, "unknown"],
@@ -1794,7 +1795,7 @@ private final class MacControlServer: MCPServer {
                     ],
                     "additionalProperties": false
                 ],
-                "outputSchema": output(["vertical": integer, "horizontal": integer, "app": inputApp, "message": message], required: ["vertical", "horizontal", "app", "message"]),
+                "outputSchema": output(["vertical": integer, "horizontal": integer, "app": pointerApp, "message": message], required: ["vertical", "horizontal", "app", "message"]),
                 "annotations": sendsInput
             ],
             [
@@ -4113,7 +4114,7 @@ private final class MacControlServer: MCPServer {
                   try TargetProcessObservationPolicy.accepts(
                     stamp, for: identity, using: targetProcessScheduler.generations),
                   try observationStampIsCurrent(stamp) else {
-                refs.forget(reference)
+                refs.forget(reference, .appChanged)
                 throw ToolFailure("This Accessibility ref was observed before the target app changed. Read a fresh AX observation; no action was dispatched.", .staleRef)
             }
         }
@@ -9298,6 +9299,22 @@ private final class MacControlServer: MCPServer {
         return AXUIElementGetPid(element, &pid) == .success ? pid : nil
     }
 
+    /// The app and window under a point, for the result of an action there.
+    private func pointed(at point: CGPoint) -> PointerReceiver.Pointed? {
+        var element: AXUIElement?
+        var pid: pid_t = 0
+        if AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &element) == .success,
+           let element, AXUIElementGetPid(element, &pid) == .success {
+            let isWindow = attribute(element, kAXRoleAttribute as CFString) as? String == kAXWindowRole
+            let window = isWindow ? element : elementAttribute(element, kAXWindowAttribute as CFString)
+            return PointerReceiver.Pointed(app: NSRunningApplication(processIdentifier: pid)?.localizedName,
+                                           window: window.flatMap(windowTitle))
+        }
+        return windowOwner(at: point).map {
+            PointerReceiver.Pointed(app: NSRunningApplication(processIdentifier: $0)?.localizedName, window: nil)
+        }
+    }
+
     private func requirePoint(_ point: CGPoint, in app: NSRunningApplication, what: String) throws {
         let owner = appAt(point)
         guard owner == app.processIdentifier else {
@@ -10243,7 +10260,6 @@ private final class MacControlServer: MCPServer {
         }
         if let target { try bringToFront(target) }
         let focused = try confirmFocus(target)
-        let receiver = focused.app
         if let target {
             try requireUnchangedSinceScreenshot(target)
             // Moving the pointer sends nothing to an app; a drag may end over another app, as a drop onto Finder does.
@@ -10253,6 +10269,10 @@ private final class MacControlServer: MCPServer {
             try requireSameFrontSinceScreenshot()
             try refuseHost(appAt(start), "The \(action.replacingOccurrences(of: "_", with: " "))")
         }
+        // Moving the pointer is not aimed at an app, so its result keeps naming the one in front.
+        let receiver = action == "move"
+            ? PointerReceiver(app: focused.app, window: focused.window, place: target == nil ? "" : " in \(focused.app)")
+            : .resolve(named: target == nil ? nil : focused.app, pointed: pointed(at: start))
         try validateDisplayCapture(capture)
         // Every event is created before any is posted, so a failure cannot leave half a click or a button held down.
         var events: [CGEvent] = []
@@ -10291,10 +10311,9 @@ private final class MacControlServer: MCPServer {
         }
         let foregroundAfter = focusedApp()
         let foreground = ForegroundObservation(before: foregroundBefore, after: foregroundAfter).fields
-        return ["action": action, "app": receiver, "method": "mouse", "event_posted": true,
-                "delivered": "unknown", "verified": false, "window": focused.window.map { $0 as Any } ?? NSNull(),
-                "message": target == nil ? "Posted mouse \(action). Core Graphics does not confirm event receipt or app handling; inspect the app before retrying."
-                    : "Posted mouse \(action) in \(receiver). Core Graphics does not confirm event receipt or app handling; inspect the app before retrying."]
+        return ["action": action, "app": receiver.app, "method": "mouse", "event_posted": true,
+                "delivered": "unknown", "verified": false, "window": receiver.window.map { $0 as Any } ?? NSNull(),
+                "message": "Posted mouse \(action)\(receiver.place). Core Graphics does not confirm event receipt or app handling; inspect the app before retrying."]
             .merging(foreground) { $1 }
     }
 
@@ -10362,7 +10381,7 @@ private final class MacControlServer: MCPServer {
         try requireAccessibility()
         try requireUnlocked()
         if let target { try bringToFront(target) }
-        let receiver = try confirmFocus(target).app
+        let focused = try confirmFocus(target).app
         guard let pointer = CGEvent(source: nil)?.location else {
             throw ToolFailure("Could not read the pointer position; no input was sent.", .internalError)
         }
@@ -10371,6 +10390,7 @@ private final class MacControlServer: MCPServer {
         } else {
             try refuseHost(appAt(pointer), "The scroll")
         }
+        let receiver = PointerReceiver.resolve(named: target == nil ? nil : focused, pointed: pointed(at: pointer))
         guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2,
                                   wheel1: Int32(vertical), wheel2: Int32(horizontal), wheel3: 0) else {
             throw ToolFailure("Could not create a scroll event.", .internalError)
@@ -10379,8 +10399,8 @@ private final class MacControlServer: MCPServer {
         event.location = pointer
         try refuseProtectedReceiver(event)
         event.post(tap: .cghidEventTap)
-        return ["vertical": Int(vertical), "horizontal": Int(horizontal), "app": receiver,
-                "message": target == nil ? "Scrolled." : "Scrolled in \(receiver)."]
+        return ["vertical": Int(vertical), "horizontal": Int(horizontal), "app": receiver.app,
+                "message": "Scrolled\(receiver.place)."]
     }
 
     /// Rechecks the managed foreground scroll grant and exact receiver immediately before its single event.
@@ -15292,8 +15312,8 @@ private final class MacControlServer: MCPServer {
             return ToolFailure("\(refName.count > 40 ? refName.prefix(40) + "…" : refName) is not a ref; \(outcome). Refs look like k3f9q2.12; use one from mac_ui_tree, mac_find, mac_wait, or mac_window list.")
         case .retired(let snapshot, let reason):
             return ToolFailure("Expired ref \(refName): snapshot \(snapshot) \(reason); \(outcome). Use a ref from the newest mac_ui_tree, or call it again.", .staleRef)
-        case .missing(let snapshot, let element, let existed):
-            let detail = existed ? "that element no longer exists" : "it has no element \(element)"
+        case .missing(let snapshot, let element, let reason):
+            let detail = reason?.description ?? "it has no element \(element)"
             return ToolFailure("Unknown or expired ref \(refName): snapshot \(snapshot) is current, but \(detail); \(outcome). Call mac_ui_tree again.", .staleRef)
         case .unknownSnapshot(let snapshot):
             return ToolFailure("Unknown or expired ref \(refName): snapshot \(snapshot) is unknown to this mac-control session, as when it is from before mac-control restarted or was replaced long ago; \(outcome). Call mac_ui_tree again and use a ref from it.", .staleRef)
