@@ -703,3 +703,5 @@
 **較早的瀏覽器修正實機通過（2026-12-26，Chrome 159、外掛 1.0.2）：**勾選方塊會觸發網頁的變更事件；動作送出後失去回覆時回報結果未知，不重送；同一個 Chrome 的第二個設定檔被拒絕，不影響第一個；持有瀏覽器連線的伺服器結束後，另一個會接手。第 25 項還剩關閉 mac-exec、非 QWERTY 貼上與錄影中要求簾幕，未測清單仍為 6 項。
 
 **關閉 mac-exec 實機通過（2026-12-26，0.128.61）：**使用者在 Sandbox settings 取消勾選 mac-exec 並按 Apply 後，Claude Code、Claude Desktop 與 Codex 的使用者設定都不再有 mac-exec，`claude mcp get` 與 `codex mcp get` 也回報找不到。重新勾選並 Apply 後，三邊的 mac-exec 設定與測試前逐項相同，包括 Codex 的 `tool_timeout_sec`。兩次套用都沒有改變其他 MCP 伺服器的設定。已開啟的對話仍保有原本啟動的 mac-exec 程序；沒有在套用後另開新對話確認工具清單。第 25 項還剩非 QWERTY 貼上與錄影中要求簾幕，未測清單仍為 6 項。
+
+**Dvorak 配置的貼上按鍵實機通過（2026-12-26）：**使用者把輸入來源從 U.S. 切到 Dvorak，已在執行的 Helper 不需重開就採用新配置。以會記錄 keyCode 的合成視窗測試：U.S. 下 `mac_type_text` 送出 keyCode 9，Dvorak 下送出 keyCode 47（該配置的 V），兩次都貼上正確文字；`cmd`+`z` 分別為 6 與 44，也都觸發正確的選單項目。背景的 `mac_paste_clipboard`（RTF）在 Dvorak 下同樣送出 keyCode 47，但合成視窗不在最前面時不處理 Command-V，所以沒有貼上；工具回 `OUTCOME_UNKNOWN` 並還原剪貼簿，與已記載的限制一致。操作的 Helper 在 0.128.54 之前啟動，這段按鍵程式之後沒有變更。未測 AZERTY 與其他配置。第 25 項還剩錄影中要求簾幕，未測清單仍為 6 項。
