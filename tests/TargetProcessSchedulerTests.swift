@@ -675,7 +675,12 @@ private enum TargetProcessSchedulerTests {
                 check("synthetic Helper bumps target generation", false)
                 return
             }
+            let reasonBeforeRelease = TargetProcessObservationPolicy.staleReason(firstStamp, using: store)
             child.releaseAndWait()
+            check("a stale observation names the real cause",
+                  reasonBeforeRelease.contains("tried another action") && !reasonBeforeRelease.contains("relaunched")
+                    && TargetProcessObservationPolicy.staleReason(secondStamp, using: store).contains("quit or relaunched")
+                    && TargetProcessObservationPolicy.staleReason(nil, using: store).contains("no longer be matched"))
             let firstIsStale = try !store.isCurrent(firstStamp)
             let secondRemainsCurrent = try store.isCurrent(secondStamp)
             let staleTokenRejected = sessions.lookup(

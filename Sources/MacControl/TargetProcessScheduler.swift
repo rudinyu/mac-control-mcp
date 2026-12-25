@@ -91,6 +91,14 @@ enum TargetProcessObservationPolicy {
         guard stamp.includes(identity) else { return false }
         return try store.isCurrent(stamp)
     }
+
+    /// Why a stale observation can no longer be used. Every input call advances a generation before it runs, so an
+    /// earlier call ends older observations even when it was refused and no app changed.
+    static func staleReason(_ stamp: TargetProcessObservationStamp?, using store: TargetProcessGenerationStore) -> String {
+        guard let stamp, let current = try? store.isCurrent(stamp) else { return "it can no longer be matched to the current state" }
+        return current ? "a target app quit or relaunched after it was taken"
+            : "an agent tried another action after it was taken, which ends it even if that action was refused"
+    }
 }
 
 /// Persistent counters are protected by the scheduler's input/target leases. Metadata is kept in
