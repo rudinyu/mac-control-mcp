@@ -623,4 +623,4 @@
 
 **0.128.46／build 278：`sky_click` 先讓視窗能接受點擊（2026-12-25）：**在文字編輯實測時，`sky_click` 回報已送出，但游標沒有移動。原生文字區在視窗不是 key window 時不接受第一次點擊（以合成 `NSTextView` 確認 `acceptsFirstMouse=false`），而 `sky_click` 只讓視窗變成作用中，沒有讓它成為 key。現在 `mac_mouse` 與 `mac_computer_use` 的 `sky_click` 在點擊前，會用 `sky_key` 已採用的步驟讓一般視窗暫時成為該 App 的 key window；浮動視窗維持原樣，以免關掉搜尋結果或選單。前景 App 不會改變。另外，最前面的程式沒有 bundle ID 時，`sky_click`、`sky_key` 與背景貼上改為說明原因並回 `ACTION_UNSUPPORTED`，不再要求重新截圖或回報權限被拒。實機確認（2026-12-25，已公證安裝）：文字編輯的背景單擊與雙擊都落在正確位置，前景未變；`sky_click` 的新訊息正確：PASS。
 
-**0.128.47／build 279：簾幕快捷鍵改為 Control-Command-B（2026-12-25）：**MacBook 的 F12 預設是媒體鍵，原本的 Control-Option-Command-F12 還要加按 fn，使用者反映太難用。現在開啟和關閉都改用 Control-Command-B；舊快捷鍵不再有作用。按住 Esc 兩秒恢復畫面、鎖定選項，以及快捷鍵不會讓代理暫停的規則都不變。新快捷鍵尚未在實機確認。
+**0.128.47／build 279：簾幕快捷鍵改為 Control-Command-B（2026-12-25）：**MacBook 的 F12 預設是媒體鍵，原本的 Control-Option-Command-F12 還要加按 fn，使用者反映太難用。現在開啟和關閉都改用 Control-Command-B；舊快捷鍵不再有作用。按住 Esc 兩秒恢復畫面、鎖定選項，以及快捷鍵不會讓代理暫停的規則都不變。實機確認（2026-12-25，已公證安裝，代理暫停中）：新快捷鍵開啟與關閉、按住 Esc 恢復、鎖定選項都正常：PASS；代理控制期間按快捷鍵不會暫停代理，這一版未在實機測試。
