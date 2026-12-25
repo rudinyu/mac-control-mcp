@@ -9,7 +9,7 @@
 - **NOT IMPLEMENTED**：功能或所需驗收介面尚未實作。不得以手動替代操作宣稱通過。
 - **本次結果**：每個案例記錄截至文件更新時最近一次驗收結果；沒有實際執行者標為 `NOT RUN`，每次實際嘗試另記 `PASS`、`FAIL` 或 `SKIP` 和固定原因碼。
 
-## 尚未實機測試的清單（2026-12-25，核對到 0.128.51，同日實測後更新）
+## 尚未實機測試的清單（2026-12-25，核對到 0.128.52，同日實測後更新）
 
 本清單取代各案例裡零散的「NOT RUN」作為總覽；測完一項就從這裡移除，並在案例內寫下結果。離線測試通過不算在內，Safari 不在範圍。同一案例可能列出多項。
 
@@ -27,7 +27,7 @@
 | 8 | AUTH-01 | 「提供『永遠允許』」選項與「永遠允許」 | 要 |
 | 9 | AUTH-01 | 操作途中撤銷授權（受管理模式，各輸入與瀏覽器路徑） | 要（切換到受管理模式；視窗沒有切回的開關） |
 | 10 | SESSION-01 | 兩個代理同時操作，以及同一 App 的排程 | 要（允許第二個代理） |
-| 11 | PROMPT-01 | 選單列橘點的亮起與熄滅（0.128.51 實測不會出現，0.128.52 已修正，待重測） | 要 |
+| 11 | PROMPT-01 | 多筆操作並行時橘點持續亮起；代理或 Helper 中途結束後熄滅（單一操作的亮起與熄滅已在 2026-12-25 通過） | 要 |
 
 ### 其次：瀏覽器、聊天與其他功能（13 項）
 
@@ -85,8 +85,8 @@
 ### 42 個案例的整體狀態
 
 - **主要步驟已實機測完（19 個）：**ACC-PRE-01、CHAT-LINE-01、OBS-02、VIS-01、VIS-02、REGION-01、REGION-02、AX-TEXT-01、MENU-01、DOCK-01、DIALOG-02、DIALOG-03、CLIP-01、TL-01、TL-02、TIMELINE-01、INPUT-BG-01、OBS-01、WIN-01。ACC-PRE-01 是每次測試前的檢查；CHAT-LINE-01 的搜尋欄輸入與讀回，另由 CHAT-OPEN-01 在 LINE 26.7.0 通過；CLIP-01 測完的結論是，原生 App 在背景通常不處理 Command-V，工具會如實回報。
-- **部分通過（10 個）：**CHAT-WECHAT-01、CHAT-OPEN-01、HANDOFF-01、AUTH-01、CURTAIN-01、DIAG-01、MENU-02、DIALOG-01、GESTURE-01、CLIP-02。
-- **還沒有實機結果（13 個）：**CHAT-VIS-01、CHAT-VIS-02、VDISP-01、SESSION-01、PROMPT-01、BROWSER-01、BROWSER-02、BROWSER-03、BROWSER-04、WORKFLOW-01、WORKFLOW-02、ADAPTER-01、ADAPTER-02。
+- **部分通過（11 個）：**CHAT-WECHAT-01、CHAT-OPEN-01、HANDOFF-01、AUTH-01、CURTAIN-01、DIAG-01、MENU-02、DIALOG-01、GESTURE-01、CLIP-02、PROMPT-01。
+- **還沒有實機結果（12 個）：**CHAT-VIS-01、CHAT-VIS-02、VDISP-01、SESSION-01、BROWSER-01、BROWSER-02、BROWSER-03、BROWSER-04、WORKFLOW-01、WORKFLOW-02、ADAPTER-01、ADAPTER-02。
 
 ## 全案例安全條件
 
@@ -526,7 +526,8 @@
 
 ### PROMPT-01：操作狀態選單列指示
 
-- **2026-12-25 實機結果（0.128.51／build 283）：FAIL。**`mac_wait` 執行 8 秒期間，使用者在選單列看不到橘點。`MenuBarExtra` 的標籤以 `ZStack` 疊上圓點，但 macOS 只採用其中的單色圖示，圓點會被丟掉。0.128.52 改為把圖示與圓點畫成同一張影像，並以真的選單列按鈕加入自動測試；實機待重測。
+- **2026-12-25 重測（已公證安裝的 0.128.52／build 284，macOS 27.3，合成小程式）：PASS。**`mac_wait` 執行 12 秒期間，使用者在選單列看到橘點亮起，結束後熄滅。沒有計時，也沒有測多筆並行與中途結束。
+- **2026-12-25 實機結果（0.128.51／build 283）：FAIL。**`mac_wait` 執行 8 秒期間，使用者在選單列看不到橘點。`MenuBarExtra` 的標籤以 `ZStack` 疊上圓點，但 macOS 只採用其中的單色圖示，圓點會被丟掉。0.128.52 改為把圖示與圓點畫成同一張影像，並以真的選單列按鈕加入自動測試。
 - **狀態：0.128.16／build 248 已移除 Helper 浮層；nil-window 登記與退休合成測試、完整本機 CI：PASS。** Helper 只保留 owner-only active-operation 登記與 heartbeat。MacControl.app 既有選單列橘點讀取有效登記；仍有任一操作時維持亮起，最後一筆登記退休後熄滅。沒有 Helper-owned AppKit panel，因此此路徑不建立或遮住桌面視窗。
 - **0.128.18／build 250 調整（本機 CI 通過，實機未驗收）：**每筆登記至少保留 1 秒，讓每 0.75 秒讀取一次的選單列能看到很短的操作；下一筆操作會取代上一筆，Helper 結束時立即移除。登記檔短暫忙碌時維持原本的橘點，連續 3 次讀不到才顯示「無法讀取」。因此最後一筆操作結束後，橘點應在約 2 秒內熄滅。
 - **尚待的最後驗收：**在安全閒置、一般解鎖桌面上，用兩個隔離 synthetic MCP client／Helper 和合成 fixture app。確認第一筆長操作開始後，選單列橘點在有界時間內亮起；多筆登記並行時，只要仍有任一筆就維持亮起；正常完成、取消、錯誤回傳與 Helper 結束後，最後一筆退休時橘點熄滅。確認整段沒有浮層、前景 App／游標不變，且沒有 real app 或真實對話操作。
