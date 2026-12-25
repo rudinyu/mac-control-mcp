@@ -13,7 +13,8 @@ import uuid
 from pathlib import Path
 
 from tool_descriptions import check_output_schemas, check_structured_result, check_tool_descriptions
-from protocol_environment import NO_DESKTOP_SESSION, desktop_session_missing, is_locked_desktop_unavailable
+from protocol_environment import (NO_DESKTOP_SESSION, TEST_STATE_VARIABLE, USER_HANDOFF_STATE_DIRECTORY,
+                                  desktop_session_missing, is_locked_desktop_unavailable, make_test_state)
 
 SERVER = os.environ.get(
     "MAC_CONTROL_SERVER",
@@ -22,14 +23,12 @@ SERVER = os.environ.get(
 # A build of the server with its own state folder and no use of this Mac, which scripts/ci.sh makes. With it the
 # protocol tests need no approval from the person. Without it they use SERVER and the person's own approvals.
 TEST_STATE_SERVER = os.environ.get("MAC_CONTROL_TEST_STATE_SERVER")
-TEST_STATE_VARIABLE = "MACCONTROL_TEST_STATE_DIRECTORY"
 # The version the server reports comes from here when it is built.
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "App", "Info.plist"), "rb") as info:
     APP_VERSION = plistlib.load(info)["CFBundleShortVersionString"]
 MENU_APP_BUNDLE_ID = "tw.com.eaman.MacControl"
 LEGACY_BUILD_CUTOFF = 41
 LEGACY_OWNER_MISMATCH = "does not match the running MacControl.app"
-USER_HANDOFF_STATE_DIRECTORY = "tw.com.eaman.MacControl.curtain"
 USER_HANDOFF_STATE_FILE = "user-handoff-state"
 
 
@@ -57,27 +56,6 @@ def is_verified_legacy_mixture(build, status, curtain):
         and curtain.get("state") == "fault"
         and LEGACY_OWNER_MISMATCH in curtain.get("message", "")
     )
-
-
-def user_state_directory():
-    runtime_directory = subprocess.run(
-        ["/usr/bin/getconf", "DARWIN_USER_DIR"], capture_output=True, text=True, check=True, timeout=5,
-    ).stdout.strip()
-    return os.path.join(runtime_directory, USER_HANDOFF_STATE_DIRECTORY)
-
-
-def make_test_state(state, always):
-    """A state folder for TEST_STATE_SERVER in which the person always allowed these apps; {} is the whole screen."""
-    directory = os.path.join(state, USER_HANDOFF_STATE_DIRECTORY)
-    os.makedirs(directory, mode=0o700)
-    os.chmod(state, 0o700)
-    with open(os.open(os.path.join(directory, "app-approvals.json"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as answers:
-        json.dump({"version": 1, "always": always, "sessions": [], "offersAlways": True}, answers)
-    # A running MacControl.app publishes that its curtain is off, and without that the server reports a fault.
-    published = os.path.join(user_state_directory(), "status")
-    if os.path.isfile(published):
-        shutil.copy(published, os.path.join(directory, "status"))
-    return state
 
 
 def is_user_handoff_paused():

@@ -29,7 +29,7 @@ swiftc -module-cache-path "$parity_build_dir/module-cache" -target "$host_arch-a
   "$project_dir/Sources/MacControl/CapabilityDiagnostics.swift" \
   "$project_dir/tests/VirtualDisplayMethodSignatureTableDump.swift" \
   -o "$parity_build_dir/swift-signature-table"
-# The server for tests/test_protocol.py, with approvals of its own and no use of this Mac. See TestStateBuild.swift.
+# The server for the protocol and approval-question tests, with approvals of its own and no use of this Mac. See TestStateBuild.swift.
 # It stays in the temporary folder that is removed at the end.
 swiftc -module-cache-path "$cache" -parse-as-library -D MACCONTROL_TEST_STATE \
   "$project_dir"/Sources/MacControl/*.swift "$project_dir"/Sources/Shared/*.swift \
@@ -439,7 +439,7 @@ MACCONTROL_RUN_DOCK_APP_ITEM_ACCEPTANCE= MACCONTROL_DOCK_APP_ITEM_USER_IDLE= \
   python3 -B "$project_dir/tests/test_dock_app_item_acceptance.py" --self-test
 MACCONTROL_RUN_DOCK_APP_ITEM_ACCEPTANCE= MACCONTROL_DOCK_APP_ITEM_USER_IDLE= \
   python3 -B "$project_dir/tests/test_dock_app_item_acceptance.py"
-python3 -B "$project_dir/tests/test_app_approval_elicitation.py" "$project_dir/.build/mac-control-mcp"
+python3 -B "$project_dir/tests/test_app_approval_elicitation.py" "$parity_build_dir/mac-control-mcp-test-state"
 python3 "$project_dir/tests/test_protocol.py" "$project_dir/.build/mac-control-mcp" \
   "$parity_build_dir/mac-control-mcp-test-state"
 python3 -B "$project_dir/tests/test_browser_diagnostics_bridge_integration.py" \
@@ -479,7 +479,7 @@ python3 -B "$project_dir/tests/test_maccontrol_openai_loop.py"
 python3 -B "$project_dir/tests/test_maccontrol_anthropic_loop.py"
 python3 -B "$project_dir/tests/test_maccontrol_provider_sdk.py"
 python3 -B "$project_dir/tests/test_maccontrol_mcp_session.py"
-python3 -B "$project_dir/tests/test_maccontrol_client_questions.py" "$project_dir/.build/mac-control-mcp"
+python3 -B "$project_dir/tests/test_maccontrol_client_questions.py" "$parity_build_dir/mac-control-mcp-test-state"
 # Two production MacControlMCPSession clients exercise only the local synthetic Swift fixture and production coordination stores.
 python3 -B "$project_dir/tests/test_session01_mcp_clients.py" \
   "$project_dir/.build/session01-synthetic-mcp-server"
