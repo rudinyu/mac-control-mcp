@@ -177,7 +177,8 @@ final class TargetProcessGenerationStore {
         let filePath = path(for: name)
         let descriptor = open(filePath, O_RDWR | O_CLOEXEC | O_NOFOLLOW)
         if descriptor < 0, errno == ENOENT {
-            throw ToolFailure("Observation generation metadata at \(filePath) is missing; no action was dispatched.", .setup)
+            // Only looking at an app creates its record, so an app that just started has none.
+            throw ToolFailure("MacControl has not looked at this app since it started, so no action was dispatched. Look at it first, for example with mac_find or mac_computer_use action=screenshot, then act on what you see.", .staleScreenshot)
         }
         guard descriptor >= 0 else { throw metadataFailure(filePath, operation: "open") }
         defer { close(descriptor) }

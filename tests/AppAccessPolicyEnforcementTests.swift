@@ -205,6 +205,22 @@ private enum AppAccessPolicyEnforcementTests {
         let observationDeniedState = AppAccessPolicyStoreState.managed(try AppAccessPolicy(
             grantsByBundleIdentifier: ["com.example.reader": AppAccessPolicyGrants(
                 observation: false, backgroundInput: true, foregroundInput: true)]))
+        let observed = "com.example.observed"
+        let observing = AppAccessPolicyStoreState.managed(try AppAccessPolicy(
+            grantsByBundleIdentifier: [observed: AppAccessPolicyGrants(observation: true, backgroundInput: false, foregroundInput: false)]))
+        let revoked = AppAccessPolicyStoreState.managed(try AppAccessPolicy(
+            grantsByBundleIdentifier: [observed: AppAccessPolicyGrants(observation: false, backgroundInput: true, foregroundInput: true)]))
+        func continues(_ entry: AppAccessPolicyStoreState, _ current: AppAccessPolicyStoreState, _ app: String? = observed) -> Bool {
+            AppAccessPolicyEnforcement.allowsContinuedObservation(entryState: entry, currentState: current, bundleIdentifier: app)
+        }
+        check("a wait goes on only while its app may still be observed",
+              continues(observing, observing) && !continues(observing, revoked)
+              && !continues(observing, observing, "com.example.other") && !continues(observing, observing, nil))
+        check("a wait stops when its rules cannot be read or disappear",
+              !continues(observing, .unavailable) && !continues(observing, .legacy))
+        check("a wait that began without rules follows new ones",
+              continues(.legacy, .legacy) && continues(.legacy, observing) && !continues(.legacy, revoked))
+
         check("denied or unidentifiable pre-AX gates leave read and action counts at zero",
               !FakeAXObservationGate.dispatch(
                 state: observationDeniedState, route: treeRoute, target: .identified(exactAXIdentity),

@@ -3964,6 +3964,7 @@ private final class MacControlServer: MCPServer {
             throw ToolFailure("background, full_resolution, or window_id conflicts with the screenshot token. Capture again using the intended exact window and mode; no input was sent.", .staleScreenshot)
         }
 
+        let observationPolicyState = AppApprovalStore.policy()
         if let requestEntryPolicyState {
             let keyboard = action == "type" || action == "key"
             try ComputerUseScreen.validate(surface, for: target, points: [], keyboard: keyboard)
@@ -3972,7 +3973,7 @@ private final class MacControlServer: MCPServer {
                 requiredPolicyOperations: requiredPolicyOperations, target: target, session: session,
                 screenTargetValidated: true)
         } else {
-            try requireAppAccessPolicy(AppApprovalStore.policy(), bundleIdentifier: target.bundleIdentifier,
+            try requireAppAccessPolicy(observationPolicyState, bundleIdentifier: target.bundleIdentifier,
                                        operations: requiredPolicyOperations)
         }
 
@@ -3995,7 +3996,8 @@ private final class MacControlServer: MCPServer {
             // The one-use token is consumed before the first safety check or pixel observation.
             computerUseSessions.remove(screenshotID)
             return try computerUseWaitRegion(appQuery: appQuery, target: target,
-                                             session: session, context: regionWaitContext)
+                                             session: session, context: regionWaitContext,
+                                             entryPolicyState: observationPolicyState)
         }
         if action == "zoom" {
             let region = try computerUseZoomRegion(args["region"], frame: session.frame)
@@ -5626,7 +5628,8 @@ private final class MacControlServer: MCPServer {
 
     private func computerUseWaitRegion(appQuery: String, target: NSRunningApplication,
                                        session: ComputerUseSession,
-                                       context: ComputerUseRegionWaitContext) throws -> [String: Any] {
+                                       context: ComputerUseRegionWaitContext,
+                                       entryPolicyState: AppAccessPolicyStoreState) throws -> [String: Any] {
         let request = context.request
         let startedAt = context.startedAtNanoseconds
         let deadline = context.deadline
@@ -5701,7 +5704,7 @@ private final class MacControlServer: MCPServer {
                                                             cancellation: requestCancellation) {
                 let foregroundBefore = try self.computerUseWaitRegionValidate(
                     expected: surface, observed: surface, image: session.frame.image,
-                    size: expectedSize, target: target, deadline: deadline,
+                    size: expectedSize, target: target, entryPolicyState: entryPolicyState, deadline: deadline,
                     cancellation: requestCancellation)
                 let frame = try ComputerUseScreen.capture(app: target, windowID: surface.windowID,
                                                           background: surface.background,
@@ -5711,7 +5714,7 @@ private final class MacControlServer: MCPServer {
                 let capturedAt = DispatchTime.now().uptimeNanoseconds
                 _ = try self.computerUseWaitRegionValidate(
                     expected: surface, observed: frame.surface, image: frame.image,
-                    size: expectedSize, target: target, deadline: deadline,
+                    size: expectedSize, target: target, entryPolicyState: entryPolicyState, deadline: deadline,
                     cancellation: requestCancellation)
                 guard let fingerprint = VisualRegionPixelAdapter.fingerprint(
                     image: frame.image, x: request.x, y: request.y,
@@ -5851,6 +5854,7 @@ private final class MacControlServer: MCPServer {
                                                        observed: finalSample.frame.surface,
                                                        image: finalSample.frame.image,
                                                        size: expectedSize, target: target,
+                                                       entryPolicyState: entryPolicyState,
                                                        deadline: deadline,
                                                        cancellation: requestCancellation)
             guard let jpeg = NSBitmapImageRep(cgImage: finalSample.frame.image)
@@ -5861,6 +5865,7 @@ private final class MacControlServer: MCPServer {
                                                                            observed: finalSample.frame.surface,
                                                                            image: finalSample.frame.image,
                                                                            size: expectedSize, target: target,
+                                                                           entryPolicyState: entryPolicyState,
                                                                            deadline: deadline,
                                                                            cancellation: requestCancellation)
             let estimatedImageBytes = self.computerUseEstimatedImageBytes(finalSample.frame)
@@ -5898,6 +5903,7 @@ private final class MacControlServer: MCPServer {
                                                        observed: finalSample.frame.surface,
                                                        image: finalSample.frame.image,
                                                        size: expectedSize, target: target,
+                                                       entryPolicyState: entryPolicyState,
                                                        deadline: deadline,
                                                        cancellation: requestCancellation)
             try deadline.check(message: "The bounded region wait expired; no screenshot token was issued.")
@@ -5937,9 +5943,11 @@ private final class MacControlServer: MCPServer {
                                                image: CGImage,
                                                size: (width: Int, height: Int),
                                                target: NSRunningApplication,
+                                               entryPolicyState: AppAccessPolicyStoreState,
                                                deadline: ComputerUseWaitDeadline,
                                                cancellation: Cancellation) throws -> NSRunningApplication {
         try computerUseWaitRegionCheckDeadline(deadline, cancellation: cancellation)
+        try requireContinuedObservation(of: target, entryPolicyState: entryPolicyState)
         try requireUnlocked()
         try requireCurtainOff("mac_computer_use region waits")
         guard computerUseWaitRegionSurfacesMatch(expected, observed),
@@ -6574,6 +6582,16 @@ private final class MacControlServer: MCPServer {
     private func screenshot(_ args: [String: Any]) throws -> [String: Any] {
         let capture = try captureScreenshot(args, rememberForInput: true)
         return toolResult(capture.info, images: [["type": "image", "data": capture.jpeg.base64EncodedString(), "mimeType": "image/jpeg"]])
+    }
+
+    /// The person can revoke an app while a wait is still looking at it, so each look checks again.
+    private func requireContinuedObservation(of application: NSRunningApplication,
+                                             entryPolicyState: AppAccessPolicyStoreState) throws {
+        guard AppAccessPolicyEnforcement.allowsContinuedObservation(
+            entryState: entryPolicyState, currentState: AppApprovalStore.policy(),
+            bundleIdentifier: application.bundleIdentifier) else {
+            throw ToolFailure("The requested operation is blocked by the local app access policy.", .permissionDenied)
+        }
     }
 
     private func requireAppAccessPolicy(_ state: AppAccessPolicyStoreState,
@@ -16106,6 +16124,7 @@ private final class MacControlServer: MCPServer {
 
     private func waitPollObservation(scope: SearchScope, query: SearchQuery,
                                      policyTarget: ManagedAXPolicyTarget?,
+                                     entryPolicyState: AppAccessPolicyStoreState,
                                      deadline: Date) throws -> WaitPollObservation? {
         guard let expectedIdentity = scope.identity,
               let application = NSRunningApplication(processIdentifier: scope.pid),
@@ -16113,6 +16132,7 @@ private final class MacControlServer: MCPServer {
                 expectedIdentity, current: processIdentityForScheduling(application)) else {
             throw ToolFailure("The app process identity could not be verified while waiting.", .staleRef)
         }
+        try requireContinuedObservation(of: application, entryPolicyState: entryPolicyState)
         let identity = expectedIdentity
         let timeout = min(0.25, max(0.01, deadline.timeIntervalSinceNow))
         guard let lease = try targetProcessScheduler.acquire(identity, timeout: timeout,
@@ -16154,6 +16174,7 @@ private final class MacControlServer: MCPServer {
         let result = search(scope, query, limit: 20, deadline: deadline)
         let matches = result.found.isEmpty ? [] : try describeMatches(
             result.found, pid: scope.pid, policyTarget: policyTarget)
+        try requireContinuedObservation(of: application, entryPolicyState: entryPolicyState)
         guard try targetProcessScheduler.generations.isCurrent(stamp),
               currentScheduledApplication(identity) != nil else {
             refs.invalidateProcess(scope.pid)
@@ -16204,6 +16225,7 @@ private final class MacControlServer: MCPServer {
             try cancellation.check()
             guard let observation = try waitPollObservation(scope: scope, query: query,
                                                             policyTarget: policyTarget,
+                                                            entryPolicyState: appAccessPolicy,
                                                             deadline: deadline) else {
                 // Control may be taken during the wait, and nothing can be read until it is returned.
                 if userHandoffIsPaused(), try inputLockIsTaken() { throw lockTimeoutFailure(busyMessage: busyMessage) }

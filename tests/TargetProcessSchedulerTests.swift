@@ -364,6 +364,22 @@ private enum TargetProcessSchedulerTests {
               source.contains("lease = try computerUseWaitRegionLease(targetIdentity, arguments: args,")
               && source.contains("\"region-capture-\\($0.lockName)\"")
               && source.contains("TimeInterval(deadline.remainingNanoseconds() ?? 0) / 1_000_000_000"))
+
+        func body(from start: String, to end: String) -> String {
+            guard let lower = source.range(of: start),
+                  let upper = source.range(of: end, range: lower.upperBound..<source.endIndex) else { return "" }
+            return String(source[lower.lowerBound..<upper.lowerBound])
+        }
+        let recheck = "try requireContinuedObservation(of:"
+        let regionCheck = body(from: "private func computerUseWaitRegionValidate(", to: "private func computerUseWaitRegionSurfacesMatch(")
+        let regionWait = body(from: "private func computerUseWaitRegion(", to: "private func computerUseWaitRegionValidate(")
+        let sample = regionWait.components(separatedBy: "ComputerUseScreen.capture(")
+        check("a region wait checks the grant before and after every capture",
+              regionCheck.contains(recheck) && sample.count == 2
+              && sample.allSatisfy { $0.contains("self.computerUseWaitRegionValidate(") })
+        let poll = body(from: "private func waitPollObservation(", to: "private func wait(_ args").components(separatedBy: "= search(scope")
+        check("mac_wait checks the grant before and after every search",
+              poll.count == 2 && poll.allSatisfy { $0.contains(recheck) })
     }
 
     private static func testMenuBarExtraTargetScheduling() {
@@ -836,6 +852,15 @@ private enum TargetProcessSchedulerTests {
             do { _ = try store.isCurrent(missingStamp) }
             catch { missingRejected = true }
             check("missing generation metadata rejects an existing observation", missingRejected)
+
+            let unseenIdentity = makeIdentity(pid: 1_204, seconds: 1_700_000_016, microseconds: 16)
+            var unseenFailure: ToolFailure?
+            do { try store.advanceTargetGeneration(for: unseenIdentity) }
+            catch { unseenFailure = error as? ToolFailure }
+            check("an app nobody looked at yet asks for a look instead of reporting a setup problem",
+                  unseenFailure?.kind == .staleScreenshot
+                    && unseenFailure?.localizedDescription.contains("Look at it first") == true
+                    && !FileManager.default.fileExists(atPath: store.metadataURL(for: unseenIdentity).path))
         } catch {
             check("generation cancellation/corruption fixtures: \(error)", false)
         }
