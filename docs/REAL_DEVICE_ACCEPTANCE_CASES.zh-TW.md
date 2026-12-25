@@ -313,7 +313,7 @@
     - 在 Mac 上點選號碼的兩次都回報 `BUSY`、維持暫停，改從手機的 ChatGPT App 回答才交還：**PASS。**
     - 選單顯示再次暫停的時間：**PASS**（使用者拍照確認）；選單裡的長說明被截掉，0.128.41 已改成短句。
     - 請求寫進紀錄檔：**PASS**；檢視器把它算進「整個桌面」，0.128.41 已改成單獨一列。
-    - 限時內結束 MacControl.app，不會跳出暫停中的結束確認，紀錄仍保留期限：**PASS。**關閉期間時間到後操作仍被拒絕：**NOT RUN。**
+    - 限時內結束 MacControl.app，不會跳出暫停中的結束確認，紀錄仍保留期限：**PASS。**關閉期間時間到後操作仍被拒絕：在 0.128.45 確認，見下。
   - **0.128.41／build 273 實機紀錄（2026-12-25，同一環境；結果：下列項目 PASS，另有未確認項目）：**
     - 限時內安裝新版並重開後，期限與驗證器設定都保留：**PASS。**
     - 紀錄檢視器把交還控制權的請求單獨列成一列，不再算進「整個桌面」：**PASS**（這一列的名稱受欄寬限制，會被截短）。
@@ -336,6 +336,11 @@
     - 選錯號碼而關閉後，在暫停中重新掃描 QR code 並輸入號碼，選項再次開啟：**PASS。**
     - 重新配對後從手機的 ChatGPT 對話選兩次號碼，10:22:08 交還，期限 10:52:08，`input_paused` 為 false：**PASS。**ChatGPT 的審核先依同一對話裡「已關閉」的舊結果擋下一次，沒有送到 MacControl；使用者說明已重新配對並同意再試後才送出。
     - 選單的短句完整顯示，並顯示 10:52 AM 再次暫停與按住 Esc 的說明：**PASS**（使用者拍照確認）。
+  - **0.128.44／build 276 與 0.128.45／build 277 選單與期限實機紀錄（2026-12-25，同一環境，已公證安裝）：**
+    - 0.128.44 的選單文字改成深色，看得清楚：**PASS**（使用者確認）；說明和可以按的選項分不出來：**FAIL**，由 0.128.45 改善。
+    - 0.128.45 的說明放在所屬選項或標題下方，和選項分得清楚：**PASS**（使用者確認）。
+    - 限時內結束 MacControl.app 並保持關閉，10:52:08 到期後，10:52:12 `input_paused` 變成 true，送到 Finder 的 F20 按鍵以 `SETUP_PROBLEM` 拒絕、沒有送出：**PASS。**
+    - 重開後維持暫停，驗證器設定保留：**PASS。**
   - 終端機版 Claude Code 的對話詢問、整個螢幕的詢問、「提供『永遠允許』選項」開關、真人點按：**NOT RUN。**
 
 - **本機 managed `mac_window` action-grant 切片（0.128.0/build 232；PR #311 已合併）：**在 AX window read 前驗證目標 PID、process-start 與 bundle ID；`focus` 要求 `foregroundInput`，`move`／`resize`／`minimize`／`restore` 依操作開始時目標是否為前景程序選擇 foreground／background grant，並在每次 AX mutation／activation 前重讀 grant 與身分。Synthetic route、zero-dispatch 與鎖內撤權測試及完整本機 CI 已通過；本機 CI 預設略過 GUI。此切片的 GUI／實機 acceptance：**NOT RUN**。
