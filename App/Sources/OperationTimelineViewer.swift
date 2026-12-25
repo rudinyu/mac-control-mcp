@@ -723,6 +723,8 @@ struct OperationTimelineViewerView: View {
                                            description: Text("Choose a local JSON export to view its timeline metadata and redacted frames."))
                 }
             }
+            // Without this, a short message leaves the header centered in the window.
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(minWidth: 680, minHeight: 480)
     }
