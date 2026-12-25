@@ -267,6 +267,9 @@ swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/tests/ComputerUseInputHoldTests.swift" \
   -o "$project_dir/.build/computer-use-input-hold-tests"
 swiftc -module-cache-path "$cache" -parse-as-library \
+  "$project_dir/Sources/MacControl/PointerReceiver.swift" "$project_dir/tests/PointerReceiverTests.swift" \
+  -o "$project_dir/.build/pointer-receiver-tests"
+swiftc -module-cache-path "$cache" -parse-as-library \
   "$project_dir/Sources/MacControl/ComputerUseZoom.swift" \
   "$project_dir/tests/ComputerUseZoomTests.swift" \
   -o "$project_dir/.build/computer-use-zoom-tests"
@@ -383,6 +386,7 @@ MACCONTROL_RUN_PRIVATE_PASTEBOARD_RECEIVER_TESTS=1 MACCONTROL_RUN_NAMED_PASTEBOA
 "$project_dir/.build/computer-use-drag-path-tests"
 "$project_dir/.build/computer-use-post-action-wait-tests"
 "$project_dir/.build/computer-use-input-hold-tests"
+"$project_dir/.build/pointer-receiver-tests"
 "$project_dir/.build/computer-use-zoom-tests"
 "$project_dir/.build/visual-stability-tests"
 "$project_dir/.build/visual-region-pixel-adapter-tests"

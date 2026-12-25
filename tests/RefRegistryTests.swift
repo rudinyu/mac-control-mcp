@@ -79,15 +79,46 @@ private enum RefRegistryTests {
         check("refs survive reading more", found(refs.lookup(field)) != nil)
 
         refs.forget(field)
-        if case .missing(_, 2, true) = refs.lookup(field) {
+        if case .missing(_, 2, .elementGone) = refs.lookup(field) {
             check("a forgotten ref is reported as gone", true)
         } else {
             check("a forgotten ref is reported as gone", false, "\(refs.lookup(field))")
         }
-        if case .missing(_, 99, false) = refs.lookup("\(first.snapshot).99") {
+        if case .missing(_, 99, nil) = refs.lookup("\(first.snapshot).99") {
             check("a number never given out is reported as such", true)
         } else {
             check("a number never given out is reported as such", false)
+        }
+
+        let usedProcesses = FakeProcesses()
+        usedProcesses.launch(900, at: 1)
+        let used = usedProcesses.registry()
+        if let owner = used.owner(900) {
+            used.lookTime = 10
+            let before = used.ref(for: element(21), role: "AXButton", owner: owner)
+            let changed = used.ref(for: element(22), role: "AXButton", owner: owner)
+            used.forget(changed, .appChanged)
+            used.forgetOutdated { _, lookedAt in lookedAt < 20 }
+            if case .missing(_, 1, .userUsedApp?) = used.lookup(before) {
+                check("a ref from before the user used the app says so", true)
+            } else {
+                check("a ref from before the user used the app says so", false, "\(used.lookup(before))")
+            }
+            if case .missing(_, 2, .appChanged?) = used.lookup(changed) {
+                check("a ref from before the app changed says so", true)
+            } else {
+                check("a ref from before the app changed says so", false, "\(used.lookup(changed))")
+            }
+            check("only a missing element is reported as no longer existing",
+                  ForgetReason.elementGone.description.contains("no longer exists")
+                    && ![ForgetReason.userUsedApp, .appChanged].contains { $0.description.contains("exist") })
+            used.lookTime = 30
+            let after = used.ref(for: element(21), role: "AXButton", owner: owner)
+            check("the same element read again gets a working ref", after != before && found(used.lookup(after)) != nil)
+            used.invalidateProcess(900)
+            check("a replaced snapshot's own reason comes first", retiredReason(used.lookup(before)) == .generationChanged)
+        } else {
+            check("the used app gets a snapshot", false)
         }
 
         fill(refs, first)
