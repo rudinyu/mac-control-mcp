@@ -83,7 +83,7 @@ enum ForgetReason: Equatable, CustomStringConvertible {
         switch self {
         case .elementGone: return "that element no longer exists or has changed"
         case .userUsedApp: return "the user used the app after this ref was read, so the ref expired"
-        case .appChanged: return "the app changed after this ref was read, so the ref expired"
+        case .appChanged: return "the app changed or an agent tried another action after this ref was read, so the ref expired"
         }
     }
 }

@@ -4100,6 +4100,10 @@ private final class MacControlServer: MCPServer {
         }
     }
 
+    private func staleReason(_ stamp: TargetProcessObservationStamp?) -> String {
+        TargetProcessObservationPolicy.staleReason(stamp, using: targetProcessScheduler.generations)
+    }
+
     private func validatePriorObservations(_ arguments: [String: Any], tool: String,
                                            under currentStamp: TargetProcessObservationStamp) throws {
         // `window` and `field` are input AX refs for screenshot/window selection and background input.
@@ -4116,7 +4120,7 @@ private final class MacControlServer: MCPServer {
                     stamp, for: identity, using: targetProcessScheduler.generations),
                   try observationStampIsCurrent(stamp) else {
                 refs.forget(reference, .appChanged)
-                throw ToolFailure("This Accessibility ref was observed before the target app changed. Read a fresh AX observation; no action was dispatched.", .staleRef)
+                throw ToolFailure("This Accessibility ref is stale: \(staleReason(ref.generationStamp)). Read a fresh AX observation; no action was dispatched.", .staleRef)
             }
         }
 
@@ -4124,13 +4128,15 @@ private final class MacControlServer: MCPServer {
         if let screenshotID {
             let now = ProcessInfo.processInfo.systemUptime
             if computerUseSessions.contains(screenshotID, now: now) {
+                var checkedStamp: TargetProcessObservationStamp?
                 guard let session = computerUseSessions.lookup(
                     screenshotID, now: now,
                     isGenerationCurrent: { [weak self] stamp in
+                        checkedStamp = stamp
                         guard let self else { return false }
                         return (try? self.observationStampIsCurrent(stamp)) == true
                     }) else {
-                    throw ToolFailure("This screenshot session is stale because its target app changed or relaunched. Capture a fresh screenshot before acting.", .staleScreenshot)
+                    throw ToolFailure("This screenshot is stale: \(staleReason(checkedStamp)). Capture a fresh screenshot before acting.", .staleScreenshot)
                 }
                 guard try TargetProcessObservationPolicy.accepts(
                         session.generationStamp, for: session.targetIdentity,
@@ -4139,7 +4145,7 @@ private final class MacControlServer: MCPServer {
                       session.generationStamp.globalEpoch == currentStamp.globalEpoch,
                       currentScheduledApplication(session.targetIdentity, query: session.appQuery) != nil else {
                     computerUseSessions.remove(screenshotID)
-                    throw ToolFailure("This screenshot session is stale because its target app changed or relaunched. Capture a fresh screenshot before acting.", .staleScreenshot)
+                    throw ToolFailure("This screenshot is stale: \(staleReason(session.generationStamp)). Capture a fresh screenshot before acting.", .staleScreenshot)
                 }
             }
         }
@@ -4149,7 +4155,7 @@ private final class MacControlServer: MCPServer {
                captureScreenshotID: capture.screenshotID),
            !(try observationStampIsCurrent(capture.generationStamp)) {
             lastCapture = nil
-            throw ToolFailure("This screenshot is stale because a target process changed after capture. Capture a fresh screenshot before acting.", .staleScreenshot)
+            throw ToolFailure("This screenshot is stale: \(staleReason(capture.generationStamp)). Capture a fresh screenshot before acting.", .staleScreenshot)
         }
     }
 
