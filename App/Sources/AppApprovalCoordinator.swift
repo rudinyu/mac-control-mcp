@@ -28,11 +28,18 @@ final class AppApprovalCoordinator: ObservableObject {
 
     func reload() {
         do {
-            approvals = try AppApprovalStore.read()
+            approvals = try Self.current()
             problem = nil
         } catch {
             problem = String(localized: "The approved apps could not be read, so agents cannot use any app. Reset them to start over.")
         }
+    }
+
+    /// The saved answers that still count. The file keeps those of ended agents until the next answer is saved.
+    private static func current() throws -> AppApprovals {
+        var saved = try AppApprovalStore.read()
+        saved.removeEndedSessions()
+        return saved
     }
 
     func answer(_ answer: AppApprovals.Answer) {
@@ -71,8 +78,8 @@ final class AppApprovalCoordinator: ObservableObject {
     }
 
     private func showNextRequest() {
-        // Answers given in an agent's client arrive through the file.
-        if let saved = try? AppApprovalStore.read(), saved != approvals { approvals = saved }
+        // Answers given in an agent's client arrive through the file, and those of an agent that ended leave the list.
+        if let saved = try? Self.current(), saved != approvals { approvals = saved }
         let open = AppApprovalStore.requests()
         // Another question must not replace the one the person is reading.
         if let request, open.contains(where: { $0.process == request.process && $0.target == request.target }) { return }
@@ -189,7 +196,7 @@ struct AppApprovalList: View {
     }
 
     private var rows: [Row] {
-        let sessions = coordinator.approvals.sessions.filter { $0.process.isRunning }
+        let sessions = coordinator.approvals.sessions
         let always = coordinator.approvals.allowsAlways ? coordinator.approvals.always : []
         let targets = Set(always + sessions.map(\.target))
         return targets.sorted { ($0.bundleID ?? "") < ($1.bundleID ?? "") }.map { target in
