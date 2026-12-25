@@ -141,6 +141,11 @@ struct CurtainShortcutModifiers: Equatable {
 struct CurtainShortcutActivityPolicy {
     static let formingLimit: TimeInterval = 1
     static let releaseLimit: TimeInterval = 2
+    /// macOS reports the time of local input in steps of half a second, so the shortcut's own key press and release can
+    /// look up to that much newer than they are. The modifiers held now are reported at once.
+    static let reportingStep: TimeInterval = 0.5
+    /// Room for one more check of local input, which runs every quarter second.
+    static let checkMargin: TimeInterval = 0.35
 
     enum Decision: Equatable {
         case pause
@@ -152,32 +157,46 @@ struct CurtainShortcutActivityPolicy {
 
     private var formingSince: TimeInterval?
     private var acceptedAt: TimeInterval?
+    /// When the shortcut's modifiers were first seen released.
+    private var releasedAt: TimeInterval?
 
     /// The system reported the shortcut and it is about to turn the curtain on.
     mutating func shortcutPressed(at uptime: TimeInterval) {
         formingSince = nil
         acceptedAt = uptime
+        releasedAt = nil
     }
 
     mutating func reset() {
         formingSince = nil
         acceptedAt = nil
+        releasedAt = nil
     }
 
     /// Call when a poll finds no new activity.
-    mutating func noActivity(modifiers: CurtainShortcutModifiers) {
+    mutating func noActivity(modifiers: CurtainShortcutModifiers, at uptime: TimeInterval) {
         formingSince = nil
-        if modifiers.isEmpty { acceptedAt = nil }
+        guard let acceptedAt else { return }
+        // The release itself may still be on its way.
+        if modifiers.isEmpty, releasedAt == nil { releasedAt = uptime }
+        if modifiers.isEmpty, uptime - acceptedAt > Self.releaseLimit { reset() }
     }
 
-    /// Call when a poll finds activity newer than the baseline.
-    mutating func decide(curtainIsOff: Bool, keyDown: Bool, mouse: Bool,
+    /// Call when a poll finds activity newer than the baseline. `keyDownAge` is how long ago macOS says the last key
+    /// was pressed.
+    mutating func decide(curtainIsOff: Bool, keyDown: Bool, keyDownAge: TimeInterval = 0, mouse: Bool,
                          modifiers: CurtainShortcutModifiers, at uptime: TimeInterval) -> Decision {
-        guard !mouse, !modifiers.shift, !keyDown || modifiers.isShortcut else { return pause() }
+        guard !mouse, !modifiers.shift else { return pause() }
+        let isShortcutKey = acceptedAt.map { uptime - keyDownAge <= $0 + Self.reportingStep } ?? false
+        guard !keyDown || modifiers.isShortcut || isShortcutKey else { return pause() }
         if let acceptedAt {
             // Releasing the keys is part of the same press.
             guard uptime >= acceptedAt, uptime - acceptedAt <= Self.releaseLimit else { return pause() }
-            if modifiers.isEmpty { self.acceptedAt = nil }
+            if modifiers.isEmpty, releasedAt == nil { releasedAt = uptime }
+            if let releasedAt {
+                // Pressed again, or too late to be the release.
+                guard modifiers.isEmpty, uptime - releasedAt <= Self.reportingStep + Self.checkMargin else { return pause() }
+            }
             return .accept
         }
         guard curtainIsOff, !modifiers.isEmpty else { return pause() }
