@@ -158,6 +158,15 @@ struct SkyLightWindowCaptureTests {
             windowID: 9, ownerPID: 33, frame: frame, layer: 1,
             alpha: 1, isOnScreen: true, sharingState: Int(CGWindowSharingType.readOnly.rawValue)
         ).isEligibleForPrivateCapture, "non-window layers must be rejected")
+        precondition(visible.skyLightInputLayerRefusal == nil, "a normal window must not be refused by its layer")
+        for layer in [-1, 3] {
+            let refusal = SkyLightWindowCapture.QuartzWindow(
+                windowID: 9, ownerPID: 33, frame: frame, layer: layer,
+                alpha: 1, isOnScreen: true, sharingState: Int(CGWindowSharingType.readOnly.rawValue)
+            ).skyLightInputLayerRefusal
+            precondition(refusal?.contains("another screenshot will not change this") == true,
+                         "a floating window needs a refusal that does not ask for a new screenshot")
+        }
         precondition(!SkyLightWindowCapture.QuartzWindow(
             windowID: 9, ownerPID: 33, frame: frame, layer: 0,
             alpha: 0.01, isOnScreen: true, sharingState: Int(CGWindowSharingType.readOnly.rawValue)

@@ -8214,8 +8214,10 @@ private final class MacControlServer: MCPServer {
             throw ToolFailure("SkyLight input is disabled for a system authentication process.", .unsupported)
         }
         let capturedQuartz = window.quartzWindow
-        guard let currentQuartz = SkyLightWindowCapture.publicQuartzWindow(windowID: window.windowID,
-                                                                            ownerPID: target.processIdentifier),
+        let liveQuartz = SkyLightWindowCapture.publicQuartzWindow(windowID: window.windowID,
+                                                                  ownerPID: target.processIdentifier)
+        if let refusal = liveQuartz?.skyLightInputLayerRefusal { throw ToolFailure(refusal, .unsupported) }
+        guard let currentQuartz = liveQuartz,
               currentQuartz.windowID == window.windowID,
               currentQuartz.ownerPID == target.processIdentifier,
               currentQuartz.isEligibleForPrivateCapture,

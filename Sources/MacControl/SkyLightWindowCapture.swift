@@ -75,6 +75,13 @@ enum SkyLightWindowCapture {
             isShareable(onLayer: 0)
         }
 
+        /// SkyLight input is limited to layer 0. Another screenshot cannot change a window's layer, so this
+        /// refusal must not look like a stale screenshot.
+        var skyLightInputLayerRefusal: String? {
+            guard layer != 0 else { return nil }
+            return "SkyLight input works only in normal windows, and this window is on another level, such as a floating panel. No SkyLight input was sent, and another screenshot will not change this. Use mac_ax_action, or mac_mouse with method=mouse for a click."
+        }
+
         func isShareable(onLayer expected: Int) -> Bool {
             layer == expected && alpha > 0.01 && isPubliclyShareable
         }
