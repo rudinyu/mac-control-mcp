@@ -126,7 +126,7 @@ final class SkyLightInputSPI {
             getProcessForPIDFunction(pid, bytes.baseAddress)
         }
         guard status == 0 else {
-            throw ToolFailure("SkyLight could not resolve the named app process for temporary window focus; no key was sent.", .unsupported)
+            throw ToolFailure("SkyLight could not resolve the named app process for temporary window focus; no input was sent.", .unsupported)
         }
         return SkyLightTargetFocus(processSerialNumber: psn, pid: pid, windowID: windowID)
     }
@@ -151,7 +151,7 @@ final class SkyLightInputSPI {
             for index in 0x20..<0x30 { record[index] = 0xFF }
             let status = postRecord(record, to: focus.processSerialNumber, using: postEventRecordFunction)
             guard status == 0 else {
-                throw ToolFailure("SkyLight could not set the named window as the target app's temporary key window; no key was sent.", .unsupported)
+                throw ToolFailure("SkyLight could not set the named window as the target app's temporary key window; no input was sent.", .unsupported)
             }
         }
     }
