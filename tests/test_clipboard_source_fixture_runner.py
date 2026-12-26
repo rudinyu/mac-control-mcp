@@ -1,7 +1,8 @@
 """Offline contracts and an explicitly gated live runner for mac_paste_clipboard.
 
 The live runner requires three exact environment attestations. It seeds one synthetic
-PNG or RTF in a disposable test account and never reads, saves, clears, restores, or
+PNG or RTF in a disposable test account, or in an account whose owner agreed to lose the
+current clipboard, and never reads, saves, clears, restores, or
 reseeds clipboard payload after seeding. The synthetic item may remain after the run.
 """
 
@@ -40,6 +41,8 @@ LSREGISTER = Path(
 RUN_ENV = "MACCONTROL_RUN_CLIPBOARD_SOURCE_FIXTURE"
 IDLE_ENV = "MACCONTROL_CLIPBOARD_SOURCE_FIXTURE_USER_IDLE"
 DEDICATED_ACCOUNT_ENV = "MACCONTROL_CLIPBOARD_SOURCE_FIXTURE_DEDICATED_ACCOUNT"
+# The owner of a normal account agreed that the current clipboard is replaced and not restored.
+REPLACE_CLIPBOARD_ENV = "MACCONTROL_CLIPBOARD_SOURCE_FIXTURE_REPLACE_MY_CLIPBOARD"
 FORMAT_ENV = "MACCONTROL_CLIPBOARD_SOURCE_FIXTURE_FORMAT"
 
 MACCONTROL_BUNDLE_ID = "tw.com.eaman.MacControl"
@@ -57,8 +60,14 @@ EXPECTED_RTF_BYTES = len(
 
 
 def missing_live_attestations(environment: Mapping[str, str]) -> tuple[str, ...]:
-    required = (RUN_ENV, IDLE_ENV, DEDICATED_ACCOUNT_ENV)
-    return tuple(name for name in required if environment.get(name) != "1")
+    missing = [name for name in (RUN_ENV, IDLE_ENV) if environment.get(name) != "1"]
+    if not clipboard_may_be_replaced(environment):
+        missing.append(f"{DEDICATED_ACCOUNT_ENV} or {REPLACE_CLIPBOARD_ENV}")
+    return tuple(missing)
+
+
+def clipboard_may_be_replaced(environment: Mapping[str, str]) -> bool:
+    return any(environment.get(name) == "1" for name in (DEDICATED_ACCOUNT_ENV, REPLACE_CLIPBOARD_ENV))
 
 
 def selected_format(value: str | None) -> str:
@@ -142,7 +151,7 @@ def _build_fixture_app(folder: Path, bundle_id: str, format_name: str,
         "MACCONTROLClipboardFixtureStopPath": str(stop_path),
         "MACCONTROLClipboardFixtureRunOptIn": environment.get(RUN_ENV) == "1",
         "MACCONTROLClipboardFixtureIdleAttested": environment.get(IDLE_ENV) == "1",
-        "MACCONTROLClipboardFixtureDedicatedAccountAttested": environment.get(DEDICATED_ACCOUNT_ENV) == "1",
+        "MACCONTROLClipboardFixtureClipboardMayBeReplaced": clipboard_may_be_replaced(environment),
     }
     with (app / "Contents" / "Info.plist").open("wb") as stream:
         plistlib.dump(info, stream)
@@ -296,7 +305,8 @@ def _ask_before_the_fixture_exists(mcp, bundle_id: str) -> None:
         raise AssertionError(f"The synthetic receiver was not approved, or something else has its bundle ID: code={code}")
 
 
-def _wait_until_left_alone(mcp, still_seconds: float = 3, timeout: float = 120) -> None:
+def _wait_until_left_alone(mcp, still_seconds: float = 8, timeout: float = 120) -> None:
+    """MacControl lends the shared clipboard only after five seconds without local use."""
     deadline = time.monotonic() + timeout
     previous, since = None, time.monotonic()
     while previous is None or time.monotonic() - since < still_seconds:
@@ -551,6 +561,9 @@ class ClipboardSourceFixtureRunnerTests(unittest.TestCase):
         self.assertEqual(missing_live_attestations({RUN_ENV: "true", IDLE_ENV: "1", DEDICATED_ACCOUNT_ENV: "1"}),
                          (RUN_ENV,))
         self.assertEqual(missing_live_attestations({RUN_ENV: "1", IDLE_ENV: "1", DEDICATED_ACCOUNT_ENV: "1"}), ())
+        self.assertEqual(missing_live_attestations({RUN_ENV: "1", IDLE_ENV: "1", REPLACE_CLIPBOARD_ENV: "1"}), ())
+        for value in ("0", "true", ""):
+            self.assertEqual(len(missing_live_attestations({RUN_ENV: "1", IDLE_ENV: "1", REPLACE_CLIPBOARD_ENV: value})), 1)
 
     def test_live_gate_calls_runner_only_after_all_attestations_and_valid_format(self) -> None:
         environment = {
@@ -578,6 +591,18 @@ class ClipboardSourceFixtureRunnerTests(unittest.TestCase):
         validate.assert_not_called()
         self.assertIn("must be exactly 'png' or 'rtf'", stderr.getvalue())
 
+    def test_no_fixture_counts_as_maccontrol_itself(self) -> None:
+        """MacControl refuses every agent any app whose bundle ID starts with its own, without asking the person."""
+        own_test_id = MACCONTROL_BUNDLE_ID + ".test."
+        for path in sorted((ROOT / "tests").glob("*.*")):
+            if path.suffix in {".py", ".swift"}:
+                self.assertNotIn(own_test_id, path.read_text(encoding="utf-8"), path.name)
+
+    def test_the_receiver_is_a_regular_app(self) -> None:
+        """mac_screenshot finds only apps with a Dock icon."""
+        source = FIXTURE_SOURCE.read_text(encoding="utf-8")
+        self.assertIn("app.setActivationPolicy(.regular)", source)
+
     def test_the_receiver_is_approved_before_it_exists(self) -> None:
         calls = []
         replies = [(None, {"code": "APP_NOT_FOUND", "delivered": False})]
@@ -601,7 +626,7 @@ class ClipboardSourceFixtureRunnerTests(unittest.TestCase):
 
         with mock.patch(__name__ + ".time", fake_time), mock.patch.object(background, "require_success", side_effect=status):
             _wait_until_left_alone(None)
-            self.assertGreaterEqual(clock[0], 8)
+            self.assertGreaterEqual(clock[0], 13)
             states[:] = [(MACCONTROL_BUNDLE_ID, 1)]
             with self.assertRaises(AssertionError):
                 _wait_until_left_alone(None)
@@ -705,14 +730,14 @@ class ClipboardSourceFixtureRunnerTests(unittest.TestCase):
         source = FIXTURE_SOURCE.read_text(encoding="utf-8")
         main = source[source.index("static func main()") :]
         idle_check = main.index("idleAttestedKey")
-        account_check = main.index("dedicatedAccountAttestedKey")
+        account_check = main.index("clipboardMayBeReplacedKey")
         pasteboard_access = main.index("NSPasteboard.general.changeCount")
         self.assertLess(idle_check, pasteboard_access)
         self.assertLess(account_check, pasteboard_access)
         delegate_start = source.index("func applicationDidFinishLaunching")
         delegate_stop = source.index("private func checkForStopRequest")
         launch = source[delegate_start:delegate_stop]
-        seed_guard = launch.index("dedicatedAccountAttestedKey")
+        seed_guard = launch.index("clipboardMayBeReplacedKey")
         first_pasteboard_access = launch.index("NSPasteboard.general")
         self.assertLess(seed_guard, first_pasteboard_access)
 

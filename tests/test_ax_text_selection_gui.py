@@ -60,7 +60,7 @@ TREE_STOP_CODES = {"element_limit", "time_limit", "app_not_answering", "read_err
 FIND_STOP_CODES = TREE_STOP_CODES | {"match_limit"}
 FIXTURE_BUNDLE_NAME = "AXTextSelectionFixture.app"
 FIXTURE_EXECUTABLE_NAME = "AXTextSelectionFixture"
-FIXTURE_BUNDLE_ID_PREFIX = "tw.com.eaman.MacControl.test.axtextselection."
+FIXTURE_BUNDLE_ID_PREFIX = "tw.com.eaman.MacControlTest.axtextselection."
 ALLOWED_TOOL_CALLS = {
     "mac_status", "mac_list_apps", "mac_launch_app", "mac_find", "mac_ui_tree",
     "mac_ax_select_text",
@@ -938,7 +938,7 @@ class AXFocusedEditorClassificationTests(unittest.TestCase):
 
 class AXFindFocusContractTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.bundle_id = "tw.com.eaman.MacControl.test.axtextselection.fixture"
+        self.bundle_id = "tw.com.eaman.MacControlTest.axtextselection.fixture"
         self.snapshot = "a1b2c3"
         self.ref = f"{self.snapshot}.1"
         self.field = {"role": "AXTextArea", "value": FIXTURE_VALUE, "ref": self.ref}

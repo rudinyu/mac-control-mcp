@@ -200,7 +200,7 @@ class DelayedEnterObservationTests(unittest.TestCase):
         original_name = baseline["frontmost_app"]
 
         suffix = uuid.uuid4().hex
-        bundle_id = f"tw.com.eaman.MacControl.test.delayedenter.{suffix}"
+        bundle_id = f"tw.com.eaman.MacControlTest.delayedenter.{suffix}"
         with tempfile.TemporaryDirectory(prefix="delayed-enter-observation-", dir=fixture.BUILD_ROOT) as temp_name:
             folder = Path(temp_name)
             app, fixture_executable = fixture.build_fixture(

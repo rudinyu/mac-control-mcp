@@ -58,7 +58,7 @@ PROTECTED_AUTH_BUNDLE_IDS = {
     "com.apple.AuthenticationServicesUI", "com.apple.AppleCredentialManagerUI",
     "com.apple.CoreServicesUIAgent", "com.apple.authorizationhost",
 }
-FIXTURE_BUNDLE_PREFIX = "tw.com.eaman.MacControl.test.occlusion."
+FIXTURE_BUNDLE_PREFIX = "tw.com.eaman.MacControlTest.occlusion."
 COVER_MARGIN = 2.0
 MINIMUM_MEASURED_COVER_CLEARANCE = 1.0
 ENV_SKIP = (
