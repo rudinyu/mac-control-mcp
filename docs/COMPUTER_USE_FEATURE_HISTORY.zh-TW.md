@@ -741,3 +741,5 @@
 **WeChat 搜尋配方改用 bundle ID（2026-12-26，只改 Python 用戶端）：**實機執行 `wechat` 配方時，第一個 `mac_find` 以 `PERMISSION_DENIED` 停止，沒有輸入。使用者已允許 `com.tencent.xinWeChat`，但 WeChat 的內部元件 `com.tencent.flue.WeChatAppEx` 也叫「WeChat」，用顯示名稱呼叫時兩者都要經過允許。允許的規則不變；配方改以 bundle ID 指定 WeChat 本體，並照樣核對回覆的顯示名稱與版本。
 
 **WeChat 4.2.2 英文介面實機通過（2026-12-26）：**同一次執行中，`wechat` 配方寫入並讀回搜尋文字，前景流程開啟指定的聯絡人對話、留下未送出的草稿並切回原本的 App。簡體中文介面沒有測。
+
+**第 24 項移到暫不測（2026-12-26，使用者決定）：**真實 OpenAI／Claude API 沒有測。未測清單由 1 項減為 0 項；暫不測有 7 項：18、22、24、26、27、28、29。
