@@ -870,7 +870,7 @@ class RegionWaitGUIAcceptance(unittest.TestCase):
             self.skipTest("The project .build directory is missing")
 
         suffix = uuid.uuid4().hex
-        bundle_id = f"tw.com.eaman.MacControl.test.regionwait.{suffix}"
+        bundle_id = f"tw.com.eaman.MacControlTest.regionwait.{suffix}"
         folder = Path(tempfile.mkdtemp(prefix=f"region-wait-{suffix[:8]}-", dir=BUILD_ROOT))
         control_path = folder / "fixture-command.txt"
         control_path.write_text("\n", encoding="utf-8")

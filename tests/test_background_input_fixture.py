@@ -46,7 +46,7 @@ BUILD_ROOT = ROOT / ".build"
 FIXTURE_SOURCE = ROOT / "tests" / "BackgroundInputFixture.swift"
 LSREGISTER = Path("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister")
 FIXTURE_BUNDLE_NAME = "BackgroundInputFixture.app"
-FIXTURE_BUNDLE_ID_PREFIX = "tw.com.eaman.MacControl.test.backgroundfixture."
+FIXTURE_BUNDLE_ID_PREFIX = "tw.com.eaman.MacControlTest.backgroundfixture."
 
 
 class MCPStdio:
@@ -1712,7 +1712,7 @@ def run_focus_visual_contract():
     if not BUILD_ROOT.is_dir():
         raise SystemExit("The project .build directory is missing")
     suffix = uuid.uuid4().hex
-    bundle_id = f"tw.com.eaman.MacControl.test.focuscontract.{suffix}"
+    bundle_id = f"tw.com.eaman.MacControlTest.focuscontract.{suffix}"
     with tempfile.TemporaryDirectory(prefix="background-focus-contract-", dir=BUILD_ROOT) as temp_name:
         folder = Path(temp_name)
         app, executable = build_fixture(
@@ -2473,7 +2473,7 @@ def main():
             assert_input_refused(ambiguous_error, "Mouse mode without a screenshot ID")
             await_receipt(mouse_down=0, mouse_up=0, clicks=0, text="", enters=0, settle=0.3)
 
-            wrong_app_args = {**redacted_args, "app": f"tw.com.eaman.MacControl.test.backgroundfixture.wrong.{suffix}"}
+            wrong_app_args = {**redacted_args, "app": f"tw.com.eaman.MacControlTest.backgroundfixture.wrong.{suffix}"}
             _, wrong_app_error = mcp.call("mac_mouse", wrong_app_args)
             if wrong_app_error is None:
                 raise AssertionError("A target app that does not own the screenshot was accepted")
@@ -2708,7 +2708,7 @@ def main():
             missing_screenshot = dict(sky_base)
             missing_screenshot.pop("screenshot_id")
             assert_sky_click_refused(missing_screenshot, "STALE_SCREENSHOT", "SkyLight click without a fresh screenshot_id")
-            wrong_app = {**sky_base, "app": f"tw.com.eaman.MacControl.test.backgroundfixture.wrong.{suffix}"}
+            wrong_app = {**sky_base, "app": f"tw.com.eaman.MacControlTest.backgroundfixture.wrong.{suffix}"}
             assert_sky_click_refused(wrong_app, "STALE_SCREENSHOT", "SkyLight click with another app's screenshot")
             outside = {**sky_base, "x": -1}
             assert_sky_click_refused(outside, "INVALID_ARGS", "SkyLight click outside the captured window")
@@ -2771,7 +2771,7 @@ def main():
             }
             assert_sky_key_refused(missing_key_screenshot, "STALE_SCREENSHOT", "SkyLight keyboard input without screenshot_id")
             wrong_key_app = {
-                "app": f"tw.com.eaman.MacControl.test.backgroundfixture.wrong.{suffix}",
+                "app": f"tw.com.eaman.MacControlTest.backgroundfixture.wrong.{suffix}",
                 "background": True, "screenshot_id": after_sky_click["screenshot_id"],
                 "key_method": "sky_key", "text": sky_text,
             }

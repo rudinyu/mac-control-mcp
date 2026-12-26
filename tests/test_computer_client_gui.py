@@ -465,7 +465,7 @@ class FixtureCleanupFallbackTests(unittest.TestCase):
                 launch_attempted=True,
                 fixture_pid=4242,
                 fixture_executable=executable_path,
-                bundle_id="tw.com.eaman.MacControl.test.adapterfixture.unit",
+                bundle_id="tw.com.eaman.MacControlTest.adapterfixture.unit",
                 app=folder / "fixture.app",
                 foreground=None,
                 cursor=None,
@@ -542,7 +542,7 @@ class FixtureCleanupFallbackTests(unittest.TestCase):
                         launch_attempted=True,
                         fixture_pid=4242,
                         fixture_executable=executable,
-                        bundle_id="tw.com.eaman.MacControl.test.adapterfixture.unit",
+                        bundle_id="tw.com.eaman.MacControlTest.adapterfixture.unit",
                         app=folder / "fixture.app",
                         foreground=None,
                         cursor=None,
@@ -559,7 +559,7 @@ def _run_hermetic_cleanup_tests() -> bool:
 
 def _run_live(server: Path) -> tuple[str, bool]:
     suffix = uuid.uuid4().hex
-    bundle_id = f"tw.com.eaman.MacControl.test.adapterfixture.{suffix}"
+    bundle_id = f"tw.com.eaman.MacControlTest.adapterfixture.{suffix}"
     mcp: MCPStdio | None = None
     app: Path | None = None
     stop_path: Path | None = None

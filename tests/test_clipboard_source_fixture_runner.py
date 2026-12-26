@@ -591,6 +591,13 @@ class ClipboardSourceFixtureRunnerTests(unittest.TestCase):
         validate.assert_not_called()
         self.assertIn("must be exactly 'png' or 'rtf'", stderr.getvalue())
 
+    def test_no_fixture_counts_as_maccontrol_itself(self) -> None:
+        """MacControl refuses every agent any app whose bundle ID starts with its own, without asking the person."""
+        own_test_id = MACCONTROL_BUNDLE_ID + ".test."
+        for path in sorted((ROOT / "tests").glob("*.*")):
+            if path.suffix in {".py", ".swift"}:
+                self.assertNotIn(own_test_id, path.read_text(encoding="utf-8"), path.name)
+
     def test_the_receiver_is_approved_before_it_exists(self) -> None:
         calls = []
         replies = [(None, {"code": "APP_NOT_FOUND", "delivered": False})]

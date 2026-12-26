@@ -1704,7 +1704,7 @@ private enum FixtureOcclusionDesktop {
 
 /// Reversibly reads the private notification flag, restricted to this unique synthetic fixture app.
 private enum FixtureOcclusionNotificationProbe {
-    private static let bundlePrefix = "tw.com.eaman.MacControl.test.occlusion."
+    private static let bundlePrefix = "tw.com.eaman.MacControlTest.occlusion."
     private static let frameworkPath = "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight"
 
     private typealias MainConnection = @convention(c) () -> UInt32
