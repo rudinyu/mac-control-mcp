@@ -168,18 +168,18 @@ result = open_chat_conversation_in_foreground(
 - 不按 Enter 或任何按鍵，也不點送出。逐字輸入時換行可能等於送出，因此草稿只能一行。
 - 完成、停止、出錯或取消後都會切回原本的 App；使用者中途切到別的 App 時會停止，並保留使用者的選擇。無法切回時 `previous_app_restored` 為 `False`。逾時或 Ctrl-C 會讓目前的 MCP 連線失效，因此請另外提供 `recovery_transport`，由它開一個新連線來切回；async 版本被取消時會先等目前這一步結束，再切回。
 - 輸入的名稱可能會送到 App 的網路搜尋服務，即使沒有按 Enter。
-- 需要 0.128.38 或更新版本；0.128.37 會拒絕點擊浮動的結果視窗。已在 WeChat 4.2.1（英文介面）實測開啟一個聯絡人對話和一個群組對話並留下草稿；**WeChat 4.2.2（繁體中文介面）目前不能使用：**讀取主視窗會讓 WeChat 關閉搜尋，流程會以 `search_text_refused`／`FOCUS_LOST` 停止，不會點擊或寫入草稿。中文介面須改填畫面上實際顯示的名稱：搜尋欄為「搜尋」，已看到的區段標題有「最常使用」「聊天記錄」「收藏」「更多」「搜尋網路結果」。
+- 需要 0.128.38 或更新版本；0.128.37 會拒絕點擊浮動的結果視窗。已在 WeChat 4.2.1（英文介面）實測開啟一個聯絡人對話和一個群組對話並留下草稿；**WeChat 4.2.2（繁體中文介面）需要 0.128.66 或更新版本，尚未實機驗證：**搜尋進行中讀取主視窗會讓 WeChat 關閉搜尋，所以流程改用 `focus` 回傳的新 `ref` 直接輸入，並以伺服器的讀回結果確認。舊版不回傳 `ref`，流程會以 `search_text_refused`／`FOCUS_LOST` 停止，不會點擊或寫入草稿。中文介面須改填畫面上實際顯示的名稱：搜尋欄為「搜尋」，已看到的區段標題有「最常使用」「聊天記錄」「收藏」「更多」「搜尋網路結果」。
 
 ### LINE 與 WeChat 固定搜尋配方
 
-`clients/maccontrol_native_search_recipes.py` 提供 `run_native_search_recipe(...)` 與 async 版本，使用呼叫端既有的 MCP session transport。配方固定使用相容性紀錄中的 exact locator：LINE 26.6.0 的 `LINE`／`AXTextField`／繁體中文標籤「搜尋聊天和訊息」，以及 WeChat 4.2.1 的 `WeChat`／`AXTextArea`／英文標籤 `Search`。配方會把記錄版本作為 `expected_app_version`；只有完整且結構有效的 runtime `mac_find.app_version` 完全相符才會進行背景 `set_value`。完整回覆中版本欄位缺漏、為 `null` 或不同時，使用既有 `visual_handoff`，不派送 AX mutation；截斷或格式錯誤的 AX 結果會直接停止，不交接。版本、app 顯示名稱和標籤文字是先前觀察記錄，配方不推測 App 語系。執行時也要求 app 名稱精確符合配方，並沿用上方 helper 的完整唯一定位、有界等待和新 ref 獨立讀回。它不按 Enter、不選搜尋結果、不觸碰聊天輸入框，也不送出訊息。**配方成功只表示文字已寫入並讀回，不表示 App 已開始搜尋：**2026-12-24 實測，WeChat 4.2.1 在背景寫入後沒有出現搜尋結果。
+`clients/maccontrol_native_search_recipes.py` 提供 `run_native_search_recipe(...)` 與 async 版本，使用呼叫端既有的 MCP session transport。配方固定使用相容性紀錄中的 exact locator：LINE 26.6.0 的 `LINE`／`AXTextField`／繁體中文標籤「搜尋聊天和訊息」，WeChat 4.2.1 的 `WeChat`／`AXTextArea`／英文標籤 `Search`（`wechat`），以及 WeChat 4.2.2 繁體中文介面的 `WeChat`／`AXTextArea`／「搜尋」（`wechat-zh-hant`）。配方會把記錄版本作為 `expected_app_version`；只有完整且結構有效的 runtime `mac_find.app_version` 完全相符才會進行背景 `set_value`。完整回覆中版本欄位缺漏、為 `null` 或不同時，使用既有 `visual_handoff`，不派送 AX mutation；截斷或格式錯誤的 AX 結果會直接停止，不交接。版本、app 顯示名稱和標籤文字是先前觀察記錄，配方不推測 App 語系。執行時也要求 app 名稱精確符合配方，並沿用上方 helper 的完整唯一定位、有界等待和新 ref 獨立讀回。它不按 Enter、不選搜尋結果、不觸碰聊天輸入框，也不送出訊息。**配方成功只表示文字已寫入並讀回，不表示 App 已開始搜尋：**2026-12-24 實測，WeChat 4.2.1 在背景寫入後沒有出現搜尋結果。
 
 ```python
 from clients.maccontrol_native_search_recipes import run_native_search_recipe
 
 result = run_native_search_recipe(
     existing_mcp_tools_call,
-    "line",                    # 或 "wechat"
+    "line",                    # 或 "wechat"、"wechat-zh-hant"
     app="LINE",                # WeChat 配方使用 app="WeChat"
     value="synthetic query",
 )
@@ -195,7 +195,7 @@ from clients.maccontrol_native_search_recipes import (
 
 result = run_native_search_recipe_with_visual_handoff(
     existing_mcp_tools_call,
-    "line",                    # 或 "wechat"
+    "line",                    # 或 "wechat"、"wechat-zh-hant"
     app="LINE",                # WeChat 配方使用 app="WeChat"
     value="synthetic query",
 )

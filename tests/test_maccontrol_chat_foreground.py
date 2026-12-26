@@ -2,7 +2,8 @@
 
 The fake follows WeChat 4.2.1: results appear in a second window only while the app is in front, that window
 closes when another app comes forward, a named floating window can be clicked only in front, and activation
-moves the focus away from the search field.
+moves the focus away from the search field. With ``reading_ends_search`` it follows WeChat 4.2.2, which clears
+the search and its focus when the main window is read.
 """
 
 from __future__ import annotations
@@ -105,6 +106,8 @@ class FakeChat:
 
     def mac_find(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
         assert arguments["root"] == f"s{self.snapshot}.1"
+        if self.options.get("reading_ends_search") and self.focused == "search":
+            self.query, self.focused = "", None
         fields = [("Search", self.query, 3), (self.opened, self.composer, 4)]
         return self.ok({"app": APP, "complete": True, "stopped_by": None, "matches": [
             {"role": "AXTextArea", "title": title, "description": "", "value": value, "ref": f"s{self.snapshot}.{number}"}
@@ -114,7 +117,8 @@ class FakeChat:
         assert arguments["action"] == "focus"
         self.focused = {f"s{self.snapshot}.3": "search", f"s{self.snapshot}.4": "message"}[arguments["ref"]]
         self.snapshot += 1
-        return self.ok({"delivered": True, "verified": True, "message": "focused"})
+        fresh = {"ref": f"s{self.snapshot}.{arguments['ref'].split('.')[1]}"} if self.options.get("focus_ref", True) else {}
+        return self.ok({"delivered": True, "verified": True, "message": "focused", **fresh})
 
     def mac_type_text(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
         wanted = {f"s{self.snapshot}.3": "search", f"s{self.snapshot}.4": "message"}.get(arguments["field"])
@@ -125,7 +129,8 @@ class FakeChat:
         else:
             self.composer = arguments["text"]
         self.snapshot += 1
-        return self.ok({"event_posted": True, "foreground_changed": False, "message": "typed"})
+        return self.ok({"event_posted": True, "foreground_changed": False, "message": "typed",
+                        "verified": self.options.get("typing_verified", True)})
 
     def mac_ui_tree(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
         assert arguments["root"] == f"s{self.snapshot}.2"
@@ -190,6 +195,20 @@ class ForegroundChatTests(unittest.TestCase):
             "previous_app_restored": True, "sent": False})
         # Row 1 is the contact; row 7 is a web suggestion with the same words.
         self.assertEqual((chat.clicks, chat.composer), ([(1, NAME)], DRAFT))
+
+    def test_app_that_ends_its_search_when_the_window_is_read(self) -> None:
+        chat = FakeChat(reading_ends_search=True)
+        self.assertEqual((self.run_chat(chat).status, chat.clicks, chat.composer), ("draft_ready", [(1, NAME)], DRAFT))
+        # Without the new ref the field has to be found again, which ends the search; nothing is typed then.
+        refused = self.assert_stopped(FakeChat(reading_ends_search=True, focus_ref=False), "search_text_refused")
+        self.assertEqual((refused.error_code, refused.search_text_left), ("FOCUS_LOST", False))
+        # Text that the server could not confirm is read back, and never searched for when it is gone.
+        self.assert_stopped(FakeChat(reading_ends_search=True, typing_verified=False), "search_text_not_confirmed")
+
+    def test_older_server_or_unconfirmed_typing_reads_the_field_again(self) -> None:
+        for options in ({"focus_ref": False}, {"typing_verified": False}):
+            with self.subTest(options=options):
+                self.assertEqual(self.run_chat(FakeChat(**options)).status, "draft_ready")
 
     def test_async_route_gives_the_same_result(self) -> None:
         chat = FakeChat()

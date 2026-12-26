@@ -2064,6 +2064,9 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertEqual(schema["properties"]["app"]["type"], "string")
         self.assertEqual(schema["properties"]["background"]["type"], "boolean")
         self.assertIn("actions other than focus and raise use the background AX path by default", listed["mac_ax_action"]["description"])
+        focused = listed["mac_ax_action"]["outputSchema"]
+        self.assertIn("ref", focused["properties"])
+        self.assertNotIn("ref", focused["required"])
         self.assertIn("foreground_changed", listed["mac_ax_action"]["outputSchema"]["properties"])
         self.assertIn("set_value", schema["properties"]["action"]["enum"])
 

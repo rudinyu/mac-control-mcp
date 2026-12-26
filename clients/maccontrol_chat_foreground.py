@@ -452,8 +452,12 @@ def _read_back(find: Callable[[], _Steps], text: str) -> _Steps:
 
 
 def _type_into(request: _Request, find: Callable[[], _Steps], text: str, reason: str,
-               started: Callable[[], None]) -> _Steps:
-    """Type into one empty field and return the reply; the caller reads the field again."""
+               started: Callable[[], None], *, reread: bool = True) -> _Steps:
+    """Type into one empty field and return the reply.
+
+    Without ``reread`` the field is typed into by the ref that focusing it returned, because WeChat 4.2.2 ends an
+    active search when its main window is read. A server that returns no ref gets the reading after all.
+    """
 
     ref, value = yield from find()
     if value != "":
@@ -463,9 +467,13 @@ def _type_into(request: _Request, find: Callable[[], _Steps], text: str, reason:
     focused: _Reply = yield _Call(ACTION_TOOL, {"app": request.bundle_id, "ref": ref, "action": "focus"}, changes_app=True)
     if focused.data is None or focused.data.get("verified") is not True:
         raise _Stop(f"{reason}_not_focused", error_code=focused.error_code)
-    ref, value = yield from find()
-    if value != "":
-        raise _Stop(f"{reason}_not_empty")
+    focused_ref = None if reread else focused.data.get("ref")
+    if type(focused_ref) is str and _REF_PATTERN.fullmatch(focused_ref) is not None:
+        ref = focused_ref
+    else:
+        ref, value = yield from find()
+        if value != "":
+            raise _Stop(f"{reason}_not_empty")
     yield from _require_front(request)
     _ensure_active(request)
     started()
@@ -480,10 +488,13 @@ def _search(request: _Request, progress: _Progress, window_id: int) -> _Steps:
         progress.search_text_left = True
 
     typed = yield from _type_into(request, lambda: _search_field(request, window_id), request.conversation,
-                                  "search_field", started)
+                                  "search_field", started, reread=False)
     if typed.data is None and typed.delivered is False:
         progress.search_text_left = False
         raise _Stop("search_text_refused", error_code=typed.error_code)
+    if typed.data is not None and typed.data.get("verified") is True:
+        # The server read the field back itself; reading the window now could end the search.
+        return
     value = yield from _read_back(lambda: _search_field(request, window_id), request.conversation)
     if value != request.conversation:
         raise _Stop("search_text_not_confirmed")
