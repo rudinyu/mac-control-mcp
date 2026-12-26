@@ -276,7 +276,7 @@ class NativeSearchRecipeTests(unittest.TestCase):
             },
             {
                 "line": ("LINE", None, "AXTextField", "搜尋聊天和訊息"),
-                "wechat": ("WeChat", "4.2.1", "AXTextArea", "Search"),
+                "wechat": ("WeChat", ("4.2.1", "4.2.2"), "AXTextArea", "Search"),
                 "wechat-zh-hant": ("WeChat", "4.2.2", "AXTextArea", "搜尋"),
             },
         )
@@ -456,6 +456,15 @@ class NativeSearchRecipeTests(unittest.TestCase):
                 self.assertEqual(result.verified, effects == 1)
                 self.assertEqual([name for name, _, _ in transport.calls].count(ACTION_TOOL), effects)
                 self.assertEqual(transport.calls[0][1]["text"], "搜尋")
+
+    def test_english_wechat_accepts_only_the_observed_versions(self) -> None:
+        recipe = NATIVE_SEARCH_RECIPE_REGISTRY["wechat"]
+        for version, effects in (("4.2.1", 1), ("4.2.2", 1), ("4.2", 0), ("4.2.3", 0), ("4.2.22", 0), (None, 0)):
+            with self.subTest(version=version), patch.dict(RECIPE_VERSIONS, {WECHAT_APP: version}):
+                transport = FakeTransport(_responses(WECHAT_APP, recipe.role, recipe.label, QUERY))
+                result = run_native_search_recipe(transport, "wechat", app=WECHAT_APP, value=QUERY)
+                self.assertEqual(result.verified, effects == 1)
+                self.assertEqual([name for name, _, _ in transport.calls].count(ACTION_TOOL), effects)
 
     def test_wechat_still_needs_a_complete_search(self) -> None:
         recipe = NATIVE_SEARCH_RECIPE_REGISTRY["wechat"]
