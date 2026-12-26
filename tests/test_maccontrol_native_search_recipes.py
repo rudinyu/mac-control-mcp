@@ -32,6 +32,7 @@ from clients.maccontrol_native_search_recipes import (
 
 LINE_APP = "LINE"
 WECHAT_APP = "WeChat"
+WECHAT_BUNDLE_ID = "com.tencent.xinWeChat"
 QUERY = "SYNTHETIC_QUERY_SENTINEL"
 ACTION_MESSAGE = "SYNTHETIC_ACTION_MESSAGE_SENTINEL"
 JPEG = base64.b64encode(
@@ -339,7 +340,7 @@ class NativeSearchRecipeTests(unittest.TestCase):
 
             self.assertEqual([name for name, _, _ in transport.calls], [FIND_TOOL, ACTION_TOOL, WAIT_TOOL, FIND_TOOL])
             self.assertEqual(transport.calls[0][1], {
-                "app": WECHAT_APP, "role": "AXTextArea", "text": "Search", "exact": True, "limit": 50,
+                "app": WECHAT_BUNDLE_ID, "role": "AXTextArea", "text": "Search", "exact": True, "limit": 50,
             })
             self.assertEqual(transport.calls[1][1]["action"], "set_value")
             self.assertEqual(transport.calls[1][1]["background"], True)
@@ -409,10 +410,10 @@ class NativeSearchRecipeTests(unittest.TestCase):
 
         self.assertEqual([name for name, _, _ in transport.calls], [FIND_TOOL, COMPUTER_USE_TOOL])
         self.assertEqual(transport.calls[0][1], {
-            "app": WECHAT_APP, "role": "AXTextArea", "text": "Search", "exact": True, "limit": 50,
+            "app": WECHAT_BUNDLE_ID, "role": "AXTextArea", "text": "Search", "exact": True, "limit": 50,
         })
         self.assertEqual(transport.calls[1][1], {
-            "app": WECHAT_APP, "action": "screenshot", "background": True,
+            "app": WECHAT_BUNDLE_ID, "action": "screenshot", "background": True,
         })
         self.assertEqual(result.status, READY_FOR_REVIEW)
         self.assertFalse(result.action_attempted)
@@ -466,6 +467,19 @@ class NativeSearchRecipeTests(unittest.TestCase):
                 self.assertEqual(result.verified, effects == 1)
                 self.assertEqual([name for name, _, _ in transport.calls].count(ACTION_TOOL), effects)
 
+    def test_wechat_calls_name_the_bundle_id_and_still_check_the_name(self) -> None:
+        for name, version in (("wechat", "4.2.1"), ("wechat-zh-hant", "4.2.2")):
+            recipe = NATIVE_SEARCH_RECIPE_REGISTRY[name]
+            with self.subTest(recipe=name), patch.dict(RECIPE_VERSIONS, {WECHAT_APP: version}):
+                transport = FakeTransport(_responses(WECHAT_APP, recipe.role, recipe.label, QUERY))
+                self.assertTrue(run_native_search_recipe(transport, name, app=WECHAT_APP, value=QUERY).verified)
+                self.assertEqual({arguments["app"] for _, arguments, _ in transport.calls}, {WECHAT_BUNDLE_ID})
+                # A reply from an app with another name is not used.
+                reply = _find("Other", recipe.role, recipe.label, "before001", "old", app_version=version)
+                transport = FakeTransport([reply])
+                result = run_native_search_recipe(transport, name, app=WECHAT_APP, value=QUERY)
+                self.assertEqual((result.status, len(transport.calls)), ("failed", 1))
+
     def test_wechat_still_needs_a_complete_search(self) -> None:
         recipe = NATIVE_SEARCH_RECIPE_REGISTRY["wechat"]
         transport = FakeTransport([_skip_unreadable(_find(WECHAT_APP, recipe.role, recipe.label, "before001", "old"))])
@@ -492,7 +506,7 @@ class NativeSearchRecipeTests(unittest.TestCase):
 
                 self.assertEqual([call[0] for call in transport.calls], [FIND_TOOL, COMPUTER_USE_TOOL])
                 self.assertEqual(transport.calls[1][1], {
-                    "app": WECHAT_APP, "action": "screenshot", "background": True,
+                    "app": WECHAT_BUNDLE_ID, "action": "screenshot", "background": True,
                 })
                 self.assertEqual(result.status, READY_FOR_REVIEW)
                 self.assertEqual(result.workflow_status, "visual_handoff")
@@ -533,11 +547,11 @@ class NativeSearchRecipeTests(unittest.TestCase):
 
             self.assertEqual([name for name, _, _ in transport.calls], [FIND_TOOL, COMPUTER_USE_TOOL])
             self.assertEqual(transport.calls[0][1], {
-                "app": WECHAT_APP, "role": "AXTextArea", "text": "Search", "exact": True, "limit": 50,
+                "app": WECHAT_BUNDLE_ID, "role": "AXTextArea", "text": "Search", "exact": True, "limit": 50,
             })
             self.assertEqual(transport.calls[1], (
                 COMPUTER_USE_TOOL,
-                {"app": WECHAT_APP, "action": "screenshot", "background": True},
+                {"app": WECHAT_BUNDLE_ID, "action": "screenshot", "background": True},
                 3.0,
             ))
             self.assertEqual(result.status, READY_FOR_REVIEW)
@@ -589,7 +603,7 @@ class NativeSearchRecipeTests(unittest.TestCase):
 
                     self.assertEqual([call[0] for call in transport.calls], [FIND_TOOL, COMPUTER_USE_TOOL])
                     self.assertEqual(transport.calls[1][1], {
-                        "app": WECHAT_APP, "action": "screenshot", "background": True,
+                        "app": WECHAT_BUNDLE_ID, "action": "screenshot", "background": True,
                     })
                     self.assertEqual(result.status, READY_FOR_REVIEW)
                     self.assertEqual(result.workflow_status, "visual_handoff")

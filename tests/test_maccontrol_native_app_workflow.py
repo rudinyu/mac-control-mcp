@@ -859,6 +859,14 @@ class NativeSearchFieldWorkflowTests(unittest.TestCase):
                     run(transport, expected_app_version=invalid)
                 self.assertEqual(transport.calls, [])
 
+    def test_bundle_id_validation_is_pre_dispatch(self) -> None:
+        for invalid in ("", "WeChat", " com.example.app", "com.example.app\n", "com..app", "a." + "b" * 5000, 1, True):
+            with self.subTest(invalid=str(invalid)[:20]):
+                transport = FakeTransport([])
+                with self.assertRaises(NativeSearchWorkflowInputError):
+                    run(transport, bundle_id=invalid)
+                self.assertEqual(transport.calls, [])
+
     def test_only_structural_preflight_unsupported_gets_handoff(self) -> None:
         transport = FakeTransport([
             find_reply([element(snapshot="before1", actions=["press"])], snapshot="before1"),
