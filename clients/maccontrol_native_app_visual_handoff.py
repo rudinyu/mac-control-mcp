@@ -349,6 +349,7 @@ def run_native_search_field_workflow_with_visual_handoff(
     wait_timeout_seconds: float = 5.0,
     request_timeout_seconds: float = 10.0,
     cancelled: Callable[[], bool] | None = None,
+    bundle_id: str | None = None,
 ) -> NativeSearchVisualHandoffResult:
     """Run AX search and capture once only for its exact structural handoff."""
 
@@ -363,6 +364,7 @@ def run_native_search_field_workflow_with_visual_handoff(
         wait_timeout_seconds=wait_timeout_seconds,
         request_timeout_seconds=request_timeout_seconds,
         cancelled=cancelled,
+        bundle_id=bundle_id,
     )
     handoff, workflow_status, action_attempted, observed, verified = _workflow_handoff(workflow)
     if not workflow_status:
@@ -372,7 +374,7 @@ def run_native_search_field_workflow_with_visual_handoff(
     if _cancelled(cancelled):
         return _fixed_result(CANCELLED, workflow_status, action_attempted, observed, verified)
 
-    arguments = {"app": app, "action": "screenshot", "background": True}
+    arguments = {"app": bundle_id or app, "action": "screenshot", "background": True}
     try:
         response = transport(COMPUTER_USE_TOOL, arguments, timeout=request_timeout_seconds)
     except (TimeoutError, asyncio.TimeoutError):
@@ -396,6 +398,7 @@ async def run_native_search_field_workflow_with_visual_handoff_async(
     wait_timeout_seconds: float = 5.0,
     request_timeout_seconds: float = 10.0,
     cancelled: Callable[[], bool] | None = None,
+    bundle_id: str | None = None,
 ) -> NativeSearchVisualHandoffResult:
     """Async counterpart; cancellation and timeout never retry the capture."""
 
@@ -410,6 +413,7 @@ async def run_native_search_field_workflow_with_visual_handoff_async(
         wait_timeout_seconds=wait_timeout_seconds,
         request_timeout_seconds=request_timeout_seconds,
         cancelled=cancelled,
+        bundle_id=bundle_id,
     )
     handoff, workflow_status, action_attempted, observed, verified = _workflow_handoff(workflow)
     if not workflow_status:
@@ -422,7 +426,7 @@ async def run_native_search_field_workflow_with_visual_handoff_async(
     try:
         response = await transport(
             COMPUTER_USE_TOOL,
-            {"app": app, "action": "screenshot", "background": True},
+            {"app": bundle_id or app, "action": "screenshot", "background": True},
             timeout=request_timeout_seconds,
         )
     except asyncio.CancelledError:

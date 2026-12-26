@@ -47,7 +47,11 @@ class NativeSearchRecipe:
     role: str
     label: str
     allow_unreadable_elements: bool = False
+    bundle_id: str | None = None
 
+
+# WeChat also runs an inner process that is named "WeChat". Calls by name need the user's approval of both.
+_WECHAT_BUNDLE_ID = "com.tencent.xinWeChat"
 
 NATIVE_SEARCH_RECIPE_REGISTRY: Mapping[str, NativeSearchRecipe] = MappingProxyType({
     "line": NativeSearchRecipe(
@@ -64,6 +68,7 @@ NATIVE_SEARCH_RECIPE_REGISTRY: Mapping[str, NativeSearchRecipe] = MappingProxyTy
         required_app_version=("4.2.1", "4.2.2"),
         role="AXTextArea",
         label="Search",
+        bundle_id=_WECHAT_BUNDLE_ID,
     ),
     "wechat-zh-hant": NativeSearchRecipe(
         name="wechat-zh-hant",
@@ -71,6 +76,7 @@ NATIVE_SEARCH_RECIPE_REGISTRY: Mapping[str, NativeSearchRecipe] = MappingProxyTy
         required_app_version="4.2.2",
         role="AXTextArea",
         label="搜尋",
+        bundle_id=_WECHAT_BUNDLE_ID,
     ),
 })
 
@@ -117,6 +123,7 @@ def run_native_search_recipe(
         wait_timeout_seconds=wait_timeout_seconds,
         request_timeout_seconds=request_timeout_seconds,
         cancelled=cancelled,
+        bundle_id=recipe.bundle_id,
     )
 
 
@@ -144,6 +151,7 @@ async def run_native_search_recipe_async(
         wait_timeout_seconds=wait_timeout_seconds,
         request_timeout_seconds=request_timeout_seconds,
         cancelled=cancelled,
+        bundle_id=recipe.bundle_id,
     )
 
 
@@ -175,6 +183,7 @@ def run_native_search_recipe_with_visual_handoff(
         wait_timeout_seconds=wait_timeout_seconds,
         request_timeout_seconds=request_timeout_seconds,
         cancelled=cancelled,
+        bundle_id=recipe.bundle_id,
     )
 
 
@@ -202,6 +211,7 @@ async def run_native_search_recipe_with_visual_handoff_async(
         wait_timeout_seconds=wait_timeout_seconds,
         request_timeout_seconds=request_timeout_seconds,
         cancelled=cancelled,
+        bundle_id=recipe.bundle_id,
     )
 
 

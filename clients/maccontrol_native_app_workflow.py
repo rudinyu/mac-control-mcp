@@ -343,11 +343,18 @@ class _Request:
     wait_timeout_seconds: float
     request_timeout_seconds: float
     cancelled: Callable[[], bool] | None
+    bundle_id: str | None = None
+
+    @property
+    def target(self) -> str:
+        """What calls name: other processes can have the display name, and the bundle ID leaves them out."""
+
+        return self.bundle_id or self.app
 
     @property
     def find_arguments(self) -> dict[str, Any]:
         return {
-            "app": self.app,
+            "app": self.target,
             "role": self.role,
             "text": self.label,
             "exact": True,
@@ -357,7 +364,7 @@ class _Request:
     @property
     def wait_arguments(self) -> dict[str, Any]:
         return {
-            "app": self.app,
+            "app": self.target,
             "role": self.role,
             "text": self.value,
             "exact": True,
@@ -602,6 +609,7 @@ def _request(
     wait_timeout_seconds: Any,
     request_timeout_seconds: Any,
     cancelled: Any,
+    bundle_id: Any = None,
 ) -> _Request:
     if not callable(transport):
         raise NativeSearchWorkflowInputError("transport must be a callable for an existing MCP session")
@@ -610,6 +618,9 @@ def _request(
             raise NativeSearchWorkflowInputError(f"{name} must be non-empty exact text")
         if len(raw) > _MAX_LOCATOR_CHARS:
             raise NativeSearchWorkflowInputError(f"{name} exceeds the bounded locator length")
+    if bundle_id is not None and (type(bundle_id) is not str or len(bundle_id) > _MAX_LOCATOR_CHARS or
+                                  re.fullmatch(r"[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+", bundle_id) is None):
+        raise NativeSearchWorkflowInputError("bundle_id must be an exact bundle identifier")
     if type(value) is not str or not value or value != value.strip() or "\x00" in value:
         raise NativeSearchWorkflowInputError("value must be non-empty exact text without edge whitespace")
     try:
@@ -653,6 +664,7 @@ def _request(
         wait_timeout_seconds=wait_timeout_seconds,
         request_timeout_seconds=request_timeout_seconds,
         cancelled=cancelled,
+        bundle_id=bundle_id,
     )
 
 
@@ -955,7 +967,7 @@ def _find_call(transport: ToolsCallTransport, request: _Request) -> _Reply:
 
 def _action_call(transport: ToolsCallTransport, request: _Request, ref: str) -> _Reply:
     arguments = {
-        "app": request.app,
+        "app": request.target,
         "ref": ref,
         "action": "set_value",
         "value": request.value,
@@ -991,10 +1003,13 @@ def run_native_search_field_workflow(
     wait_timeout_seconds: float = 5.0,
     request_timeout_seconds: float = 10.0,
     cancelled: Callable[[], bool] | None = None,
+    bundle_id: str | None = None,
 ) -> NativeSearchFieldResult:
     """Locate, set once in the background, wait, then independently read back.
 
-    The app is its exact display name as returned by ``mac_find``. The label
+    The app is its exact display name as returned by ``mac_find``. With
+    ``bundle_id``, calls name the app by it and replies must still show that
+    display name. The label
     must exactly match the AX title or description. Unknown action outcomes
     trigger one fresh read-only ``mac_find`` and are never retried.
     """
@@ -1005,6 +1020,7 @@ def run_native_search_field_workflow(
         allow_unreadable_elements=allow_unreadable_elements,
         wait_timeout_seconds=wait_timeout_seconds,
         request_timeout_seconds=request_timeout_seconds, cancelled=cancelled,
+        bundle_id=bundle_id,
     )
     if _is_cancelled(request):
         return NativeSearchFieldResult(status="cancelled")
@@ -1104,7 +1120,7 @@ async def _find_call_async(transport: AsyncToolsCallTransport, request: _Request
 
 async def _action_call_async(transport: AsyncToolsCallTransport, request: _Request, ref: str) -> _Reply:
     arguments = {
-        "app": request.app,
+        "app": request.target,
         "ref": ref,
         "action": "set_value",
         "value": request.value,
@@ -1157,6 +1173,7 @@ async def run_native_search_field_workflow_async(
     wait_timeout_seconds: float = 5.0,
     request_timeout_seconds: float = 10.0,
     cancelled: Callable[[], bool] | None = None,
+    bundle_id: str | None = None,
 ) -> NativeSearchFieldResult:
     """Async counterpart using the caller's existing async MCP transport."""
 
@@ -1166,6 +1183,7 @@ async def run_native_search_field_workflow_async(
         allow_unreadable_elements=allow_unreadable_elements,
         wait_timeout_seconds=wait_timeout_seconds,
         request_timeout_seconds=request_timeout_seconds, cancelled=cancelled,
+        bundle_id=bundle_id,
     )
     if _is_cancelled(request):
         return NativeSearchFieldResult(status="cancelled")

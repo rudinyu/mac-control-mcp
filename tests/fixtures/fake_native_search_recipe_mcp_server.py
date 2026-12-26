@@ -11,6 +11,7 @@ from typing import Any
 
 
 APP = "WeChat"
+BUNDLE_ID = "com.tencent.xinWeChat"
 ROLE = "AXTextArea"
 LABEL = "Search"
 QUERY = "synthetic recipe query"
@@ -107,7 +108,7 @@ def _screenshot_result() -> dict[str, Any]:
 
 def _expected_calls(scenario: str) -> list[tuple[str, dict[str, Any], dict[str, Any]]]:
     find_arguments = {
-        "app": APP,
+        "app": BUNDLE_ID,
         "role": ROLE,
         "text": LABEL,
         "exact": True,
@@ -123,14 +124,14 @@ def _expected_calls(scenario: str) -> list[tuple[str, dict[str, Any], dict[str, 
         return [
             first_find,
             ("mac_computer_use", {
-                "app": APP,
+                "app": BUNDLE_ID,
                 "action": "screenshot",
                 "background": True,
             }, _screenshot_result()),
         ]
 
     action = ("mac_ax_action", {
-        "app": APP,
+        "app": BUNDLE_ID,
         "ref": "before001.1",
         "action": "set_value",
         "value": QUERY,
@@ -147,7 +148,7 @@ def _expected_calls(scenario: str) -> list[tuple[str, dict[str, Any], dict[str, 
         "message": "Synthetic action acknowledged.",
     }))
     wait = ("mac_wait", {
-        "app": APP,
+        "app": BUNDLE_ID,
         "role": ROLE,
         "text": QUERY,
         "exact": True,
