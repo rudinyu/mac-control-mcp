@@ -6393,7 +6393,9 @@ private final class MacControlServer: MCPServer {
 
         if waitAfterMilliseconds > 0 {
             do {
-                try ComputerUsePostActionWait.wait(waitAfterMilliseconds, cancellation: cancellation)
+                try ComputerUsePostActionWait.wait(waitAfterMilliseconds, cancellation: cancellation, recheck: {
+                    try requireContinuedObservation(of: target, entryPolicyState: entryPolicyState)
+                })
             } catch {
                 computerUseSessions.removeAll()
                 throw computerUseUnknownFailure(action: action, actionDetail: actionDetail,
@@ -6427,6 +6429,8 @@ private final class MacControlServer: MCPServer {
             guard computerUseForegroundMatches(foregroundBeforeCapture, surface: surface) else {
                 throw ToolFailure("The foreground app or process start changed before the post-action capture; no follow-on token is safe.", .focusLost)
             }
+            // The input is already sent, but the person may have revoked looking at the app since then.
+            try requireContinuedObservation(of: target, entryPolicyState: entryPolicyState)
             nextFrame = try ComputerUseScreen.capture(app: target, windowID: surface.windowID,
                                                       background: surface.background,
                                                       fullResolution: surface.fullResolution,
@@ -6466,6 +6470,7 @@ private final class MacControlServer: MCPServer {
         }
         do {
             try cancellation.check()
+            try requireContinuedObservation(of: target, entryPolicyState: entryPolicyState)
             return try computerUseResponse(action: action, appQuery: session.appQuery, app: target,
                                            frame: nextFrame, keyboardReady: nextKeyboardReady,
                                            eventPosted: true, before: foregroundBefore, after: foregroundAfter,
