@@ -1775,12 +1775,14 @@ class AppCompatibilityContractTests(unittest.TestCase):
             window_id=66, click_method=None, wait_after_ms=None,
             diagnose_focus=False, diagnose_wechat_ocr=True,
         )
-        with (patch.object(harness, "exact_app_version", return_value="4.2.1"),
+        with (patch.object(harness, "settle_after_approval") as settle,
+              patch.object(harness, "exact_app_version", return_value="4.2.1"),
               patch.object(harness.subprocess, "run", return_value=SimpleNamespace(stdout="26.0")),
               patch.object(harness, "MCPClient", return_value=stub),
               patch.object(harness, "LocalVisionOCR", side_effect=lambda: ocr_factory(stub))):
             result, exit_status = harness.run(args)
 
+        settle.assert_called_once_with(stub, "com.tencent.xinWeChat")
         self.assertEqual(exit_status, 0, result)
         self.assertEqual(result["overall"], "diagnostic_only")
         self.assertEqual(result["input_route"]["status"], "diagnostic_only")
@@ -1818,7 +1820,8 @@ class AppCompatibilityContractTests(unittest.TestCase):
             window_id=None, click_method=None, wait_after_ms=None,
             diagnose_focus=False, diagnose_wechat_ocr=True,
         )
-        with (patch.object(harness, "exact_app_version", return_value="4.2.1"),
+        with (patch.object(harness, "settle_after_approval"),
+              patch.object(harness, "exact_app_version", return_value="4.2.1"),
               patch.object(harness.subprocess, "run", return_value=SimpleNamespace(stdout="26.0")),
               patch.object(harness, "MCPClient", return_value=moving_stub),
               patch.object(harness, "LocalVisionOCR", side_effect=lambda: DiagnosticOCR(moving_stub))):
@@ -1830,6 +1833,30 @@ class AppCompatibilityContractTests(unittest.TestCase):
         self.assertTrue(all(value == 0 for value in moving_result["input_counts"].values()))
         self.assertEqual([args["action"] for name, args in moving_stub.calls
                           if name == "mac_computer_use"], ["screenshot"])
+
+    def test_approval_is_asked_before_the_pointer_is_recorded(self) -> None:
+        clock = SimpleNamespace(now=0.0)
+        cursors = [(1, 1), (2, 2), (3, 3)]
+        calls = []
+
+        def call(name, arguments, timeout=40):
+            calls.append((name, arguments))
+            x, y = cursors.pop(0) if len(cursors) > 1 else cursors[0]
+            return {"cursor_display": {"x": x, "y": y}}, None, []
+
+        def sleep(seconds):
+            clock.now += seconds
+
+        mcp = SimpleNamespace(call=call)
+        with patch.object(harness, "time", SimpleNamespace(monotonic=lambda: clock.now, sleep=sleep)):
+            harness.settle_after_approval(mcp, "com.example.app")
+            self.assertEqual(calls[0], ("mac_window", {"action": "list", "app": "com.example.app"}))
+            self.assertEqual({name for name, _ in calls[1:]}, {"mac_status"})
+            self.assertGreaterEqual(clock.now, 3.5)
+            positions = iter(range(1000))
+            mcp.call = lambda name, arguments, timeout=40: ({"cursor_display": {"x": next(positions), "y": 0}}, None, [])
+            with self.assertRaisesRegex(RuntimeError, "pointer_still_moving_after_approval"):
+                harness.settle_after_approval(mcp, "com.example.app")
 
     def test_wechat_diagnostic_parser_discards_unapproved_helper_fields(self) -> None:
         def observation(text: str, confidence: float, x: float = 0.10) -> dict[str, object]:
