@@ -181,7 +181,7 @@ struct ClipboardSourceFixtureMain {
             exit(78)
         }
         let app = NSApplication.shared
-        app.setActivationPolicy(.accessory)
+        app.setActivationPolicy(.regular)
         let delegate = ClipboardSourceFixtureAppDelegate()
         app.delegate = delegate
         app.run()

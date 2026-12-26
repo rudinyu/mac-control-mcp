@@ -598,6 +598,11 @@ class ClipboardSourceFixtureRunnerTests(unittest.TestCase):
             if path.suffix in {".py", ".swift"}:
                 self.assertNotIn(own_test_id, path.read_text(encoding="utf-8"), path.name)
 
+    def test_the_receiver_is_a_regular_app(self) -> None:
+        """mac_screenshot finds only apps with a Dock icon."""
+        source = FIXTURE_SOURCE.read_text(encoding="utf-8")
+        self.assertIn("app.setActivationPolicy(.regular)", source)
+
     def test_the_receiver_is_approved_before_it_exists(self) -> None:
         calls = []
         replies = [(None, {"code": "APP_NOT_FOUND", "delivered": False})]
