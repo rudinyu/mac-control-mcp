@@ -72,7 +72,9 @@ def assert_two_changed_regions(stability: Any) -> dict[str, Any]:
     regions = pixel_diff.get("regions")
     if not isinstance(regions, list) or len(regions) != 2 \
             or pixel_diff.get("regions_truncated") is not False:
-        raise AssertionError("Changed-region wait did not return two complete components")
+        # Only numbers from the synthetic fixture.
+        raise AssertionError("Changed-region wait did not return two complete components: "
+                             + json.dumps(pixel_diff, sort_keys=True)[:2000])
     aggregate_count = pixel_diff.get("changed_pixel_count")
     if type(aggregate_count) is not int or aggregate_count <= 0:
         raise AssertionError("Aggregate changed-pixel count was not positive")

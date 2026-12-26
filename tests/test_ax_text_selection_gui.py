@@ -440,9 +440,10 @@ def require_original_foreground(mcp: MCPStdio, *, bundle_id: str, name: str, pid
     status = require_success(mcp, "mac_status", {})
     if status.get("screen_locked") is not False or status.get("curtain_state") != "off":
         raise unittest.SkipTest("The session lock or Screen Curtain state changed; stopping safely")
-    if (status.get("frontmost_bundle_id") != bundle_id or status.get("frontmost_app") != name
-            or sample_cursor(status) != cursor):
-        raise unittest.SkipTest("The real foreground or pointer changed; stopping without another AX request")
+    front_changed = status.get("frontmost_bundle_id") != bundle_id or status.get("frontmost_app") != name
+    if front_changed or sample_cursor(status) != cursor:
+        raise unittest.SkipTest("The real foreground or pointer changed; stopping without another AX request: "
+                                f"foreground_changed={front_changed}, pointer {cursor} to {sample_cursor(status)}")
 
     apps_result = require_success(mcp, "mac_list_apps", {})
     active_originals = [item for item in find_app(apps_result, bundle_id) if item.get("active") is True]

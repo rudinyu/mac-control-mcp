@@ -148,7 +148,7 @@ def _verify_desktop_unchanged(
     assert_front_unchanged(mcp, foreground[0], foreground[1], bundle_id)
     current_cursor = cursor_sample(mcp)
     if current_cursor is None or current_cursor != cursor:
-        raise AssertionError("The physical cursor changed during the background fixture acceptance")
+        raise AssertionError(f"The physical cursor changed during the background fixture acceptance: {cursor} to {current_cursor}")
 
 
 def _provider_image(result: Any, provider: str) -> bytes:

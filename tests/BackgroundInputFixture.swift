@@ -1078,7 +1078,8 @@ private final class BackgroundFixtureDelegate: NSObject, NSApplicationDelegate {
             fieldB.identifier = NSUserInterfaceItemIdentifier("codex-fixture-input-b-\(suffix)")
             let toggle = NSButton(checkboxWithTitle: "Toggle fixture state", target: self,
                                   action: #selector(toggleChanged(_:)))
-            toggle.frame = NSRect(x: 20, y: 12, width: 300, height: 32)
+            // A checkbox ignores clicks beyond its title, so its center must lie on the box and title.
+            toggle.frame = NSRect(x: 20, y: 12, width: toggle.fittingSize.width, height: 32)
             toggle.setAccessibilityLabel("Codex fixture toggle \(suffix)")
             toggle.identifier = NSUserInterfaceItemIdentifier("codex-fixture-toggle-\(suffix)")
             let receiptURL = Bundle.main.bundleURL.deletingLastPathComponent()
