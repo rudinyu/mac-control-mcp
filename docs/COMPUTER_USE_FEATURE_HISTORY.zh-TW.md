@@ -750,4 +750,4 @@
 
 **改名後的實機測試重跑（2026-12-26，0.128.66）：**六個 GUI 測試全部通過：背景輸入、背景選取文字、等待畫面變化、OpenAI／Claude 格式、Enter 後的觀察，以及使用者關閉幕前調度後的視窗遮擋測試。過程中只修正測試程式與 fixture，並移除一個會要求使用整個畫面的步驟；產品程式沒有改。
 
-**縮圖被拒絕時的錯誤指引（2026-12-26，尚未發布）：**以前只建議改用 `background:false`，會把 App 切到前景。現在顯示大小明顯小於原始大小時，`mac_computer_use` 和背景 `mac_screenshot` 的錯誤會先指向 AX 控制項，再指向已開啟的代理顯示器，最後才是前景截圖。拒絕的條件沒有改。`mac_agent_display` 的說明改為可用 `mac_window` 清單的 `window_id`。從縮圖開始的搬移已用安裝版 0.128.66 實機通過（VDISP-01）；過程中發現只讀 `mac_window` 清單不算重新觀察，使用者用過該 App 後搬移會以 `STALE_SCREENSHOT` 拒絕，指引因此加上先用 `mac_find` 或 `mac_ui_tree` 讀取。新訊息本身還沒有在實機上測。
+**縮圖被拒絕時的錯誤指引（2026-12-26，0.128.67／build 299 已簽章、公證並安裝）：**以前只建議改用 `background:false`，會把 App 切到前景。現在顯示大小明顯小於原始大小時，`mac_computer_use` 和背景 `mac_screenshot` 的錯誤會先指向 AX 控制項，再指向已開啟的代理顯示器，最後才是前景截圖。拒絕的條件沒有改。`mac_agent_display` 的說明改為可用 `mac_window` 清單的 `window_id`。從縮圖開始的搬移已用安裝版 0.128.66 實機通過（VDISP-01）；過程中發現只讀 `mac_window` 清單不算重新觀察，使用者用過該 App 後搬移會以 `STALE_SCREENSHOT` 拒絕，指引因此加上先用 `mac_find` 或 `mac_ui_tree` 讀取。裝好 0.128.67 後，用縮圖狀態的合成視窗實測：`mac_computer_use` 和背景 `mac_screenshot` 都回傳新指引，照著它做的背景 AX 操作與搬移都成功，前景未變。
