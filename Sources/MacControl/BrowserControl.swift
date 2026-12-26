@@ -18,6 +18,9 @@ private func browserUnknownOutcomeGuidance(_ command: String) -> String {
     return "Take a fresh DOM snapshot and inspect the page before retrying."
 }
 
+/// Marks a request that ended without a result because its access was removed.
+private let browserAccessRevokedKey = "access_revoked"
+
 private let browserNames = ["chrome", "firefox", "safari"]
 
 func browserContentBooleanValue(_ raw: Any) -> Bool? {
@@ -385,6 +388,19 @@ private final class BrowserBridge {
     }
 
     func request(browser: String, payload: [String: Any], cancellation: Cancellation?) throws -> [String: Any] {
+        do {
+            return try waitForReply(browser: browser, payload: payload, cancellation: cancellation)
+        } catch let revoked as BrowserAccessRevokedError {
+            guard revoked.dispatched, browserRequestMayChangeState(payload) else { return [browserAccessRevokedKey: true] }
+            let command = payload["command"] as? String ?? ""
+            return ["browser": browser, "source": "mac-control", "connected": false, "user_action_required": true,
+                    "delivered": NSNull(), "outcome_unknown": true, "status": "unknown",
+                    "message": "Access to this browser was removed in MacControl after the \(command) request was sent, so MacControl stopped waiting. The browser may already have carried it out. \(browserUnknownOutcomeGuidance(command))"]
+        }
+    }
+
+    private func waitForReply(browser: String, payload: [String: Any],
+                              cancellation: Cancellation?) throws -> [String: Any] {
         var mayRetryProxy = true
         while isProxying {
             var requestStarted = false
@@ -393,6 +409,7 @@ private final class BrowserBridge {
                                                           requestStarted: { requestStarted = true })
             }
             catch let error as CancelledError { throw error }
+            catch is BrowserAccessRevokedError { throw BrowserAccessRevokedError(dispatched: requestStarted) }
             catch {
                 // Nothing was asked of the owner yet, so asking again cannot repeat an action.
                 if !requestStarted {
@@ -476,6 +493,10 @@ private final class BrowserBridge {
             // MCP intentionally suppresses a cancelled call's result. After navigation dispatch, callers must
             // inspect the tab before retrying rather than treating cancellation as proof that nothing happened.
             throw error
+        } catch is BrowserAccessRevokedError {
+            // Closing the connection also tells the extension to drop a request it has not carried out yet.
+            if sent { retire(peer, browser: browser) }
+            throw BrowserAccessRevokedError(dispatched: sent)
         } catch BrowserNativeResponseChannelError.timedOut where command == "diagnostics_ping" {
             throw BrowserNativeResponseChannelError.timedOut
         } catch BrowserNativeResponseChannelError.livenessProbePending where command == "diagnostics_ping" {
@@ -556,6 +577,7 @@ private final class BrowserBridge {
         } catch {
             endSafariRequestLocked(request)
             safariQueue.broadcast()
+            if error is BrowserAccessRevokedError { throw BrowserAccessRevokedError(dispatched: request.dispatched) }
             // A cancelled MCP call receives no tool result; a dispatched navigation must be inspected before retry.
             throw error
         }
@@ -1171,7 +1193,11 @@ final class BrowserControl {
                                        statusOnly: true)
         }
 
-        let requestCancellation = cancellation
+        let isStillAllowed = {
+            AppAccessPolicyEnforcement.allowsContinuedBrowserRequest(
+                entryState: policyState, currentState: AppApprovalStore.policy(), browserKind: browser, tool: name)
+        }
+        let requestCancellation = BrowserRequestAccess.cancellation(following: cancellation, isAllowed: isStillAllowed)
         if name == "mac_browser_action" || name == "mac_browser_navigate" || name == "mac_browser_download" { try cancellation.check() }
         let dispatchedResult: [String: Any]
         if (name == "mac_browser_tabs" || name == "mac_browser_snapshot" ||
@@ -1290,6 +1316,11 @@ final class BrowserControl {
                 return policyDenied(name, browser: browser, arguments: arguments)
             }
             dispatchedResult = result
+        }
+        // What a page shows is never returned after its access was removed. An action's own outcome still is.
+        guard dispatchedResult[browserAccessRevokedKey] == nil,
+              browserRequestMayChangeState(payload) || isStillAllowed() else {
+            return policyDenied(name, browser: browser, arguments: arguments)
         }
         let result = redactBrowserURLs(dispatchedResult)
         if name == "mac_browser_tabs" {

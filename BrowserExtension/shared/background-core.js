@@ -161,7 +161,7 @@
       destination: downloadDestinationLabel, user_action_required: options.userActionRequired ?? false, message };
   }
 
-  async function startDownload(request, base, initialTab) {
+  async function startDownload(request, base, initialTab, isWanted) {
     if (!downloadTrackingSupported()) {
       return downloadStartResult(base, request, "unsupported", "Download tracking is unsupported by this browser extension.");
     }
@@ -216,6 +216,7 @@
       return downloadStartResult(base, request, "permission_required", "The current tab, site grant, or optional downloads permission changed before dispatch. Recheck permissions and retry.", { userActionRequired: true });
     }
 
+    requireWanted(isWanted);
     let downloadID;
     try {
       // Supply only the URL. Browser defaults control cookies, destination, filename conflicts, and save dialogs.
@@ -401,7 +402,7 @@
             }
             return;
           }
-          handle(message).then(response => {
+          handle(message, () => nativePort === port && nativeReady).then(response => {
             if (nativePort === port && nativeReady) port.postMessage(response);
           }).catch(error => {
             if (nativePort === port && nativeReady) port.postMessage({ request_id: message?.request_id,
@@ -490,7 +491,13 @@
     return await call(api.tabs, "sendMessage", tabID, payload);
   }
 
-  async function handle(request) {
+  // MacControl drops a request by closing its connection, for example when the person removes its access. The page can
+  // be busy for seconds before that, so check again right before anything changes.
+  function requireWanted(isWanted) {
+    if (!isWanted()) throw new Error("MacControl dropped this request before it was carried out.");
+  }
+
+  async function handle(request, isWanted = () => true) {
     const requestID = request?.request_id;
     const base = { request_id: requestID, ok: false, user_action_required: false };
     try {
@@ -558,6 +565,7 @@
             message: "The current tab or destination permission changed before navigation. Recheck site access and retry." };
         }
 
+        requireWanted(isWanted);
         try {
           const updated = await call(api.tabs, "update", request.tab_id, { url: destination });
           if (updated && Number.isInteger(updated.id) && updated.id !== request.tab_id) {
@@ -572,7 +580,7 @@
             message: `Navigation may have been dispatched but its response was lost. Inspect the current tab or take a fresh snapshot before deciding whether to retry; do not retry blindly. Details: ${String(error?.message || error)}` };
         }
       }
-      if (request.command === "download") return await startDownload(request, base, tab);
+      if (request.command === "download") return await startDownload(request, base, tab, isWanted);
       if (request.command === "download_status") return await readDownloadStatus(request, base);
       if (request.command === "snapshot") {
         const includeContent = request.include_content === true;
@@ -638,6 +646,7 @@
       }
       if (request.command === "action") {
         await executeAgent(request.tab_id);
+        requireWanted(isWanted);
         let result;
         let lost = "";
         try {

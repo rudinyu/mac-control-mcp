@@ -139,7 +139,7 @@ function eventHook() {
   };
 }
 
-function makeChromeAPI(child) {
+function makeChromeAPI(child, page = null) {
   const permissionCalls = [];
   const unexpectedAPIAccesses = [];
   const nativeHostCalls = [];
@@ -167,6 +167,10 @@ function makeChromeAPI(child) {
     onAdded: { addListener() {} },
     contains(details, callback) {
       permissionCalls.push(details);
+      if (page && details.origins) {
+        queueMicrotask(() => callback(true));
+        return;
+      }
       if (JSON.stringify(details) !== JSON.stringify({ permissions: ["nativeMessaging"] })) {
         throw new Error("extension requested permission data outside fixed nativeMessaging permission");
       }
@@ -192,7 +196,7 @@ function makeChromeAPI(child) {
     onInstalled,
   };
 
-  const api = new Proxy({ runtime, permissions }, {
+  const api = new Proxy({ runtime, permissions, ...page?.api }, {
     get(target, property, receiver) {
       if (Reflect.has(target, property)) return Reflect.get(target, property, receiver);
       unexpectedAPIAccesses.push(String(property));
@@ -217,7 +221,9 @@ function loadProductionBackgroundCore(chromeFixture) {
   const context = vm.createContext({
     chrome: chromeFixture.api,
     MACCONTROL_BROWSER: BROWSER,
-    setTimeout,
+    URL,
+    // The extension keeps trying to reconnect, which must not keep this fixture running.
+    setTimeout: (...args) => setTimeout(...args).unref(),
     clearTimeout,
   });
   vm.runInContext(source, context, { filename: BACKGROUND_CORE_PATH.pathname });
@@ -319,7 +325,29 @@ async function stopAndReap(child, socket) {
   await waitForExit(child, 1_000);
 }
 
-async function runFixture(hostPath, refuse = false) {
+// A page that is busy, so the extension waits for its script to load before it can act.
+function busyPage() {
+  const page = { messages: [], finishLoading: null };
+  page.loading = new Promise(resolve => { page.reportLoading = resolve; });
+  page.api = {
+    tabs: {
+      get(id, callback) { queueMicrotask(() => callback({ id, url: "http://127.0.0.1/busy", title: "Busy" })); },
+      sendMessage(id, message, callback) {
+        page.messages.push(plain(message));
+        queueMicrotask(() => callback({ delivered: true, verified: true, message: "done" }));
+      },
+    },
+    scripting: {
+      executeScript(details, callback) {
+        page.finishLoading = () => callback([]);
+        page.reportLoading();
+      },
+    },
+  };
+  return page;
+}
+
+async function runFixture(hostPath, refuse = false, busy = null) {
   const directory = makePrivateSocketDirectory();
   const socketPath = path.join(directory, "b");
   let server;
@@ -335,7 +363,8 @@ async function runFixture(hostPath, refuse = false) {
     });
     child.stderr.on("data", () => {});
     const nativeReader = new FrameReader(child.stdout, "production native host");
-    const chromeFixture = makeChromeAPI(child);
+    const page = busy ? busyPage() : null;
+    const chromeFixture = makeChromeAPI(child, page);
     const extension = loadProductionBackgroundCore(chromeFixture);
 
     const connectionPromise = extension.ensureConnected();
@@ -367,6 +396,29 @@ async function runFixture(hostPath, refuse = false) {
       connected: true,
       message: "MacControl is connected.",
     }, "production extension did not accept the exact Chrome ready identity");
+
+    if (busy) {
+      const request = { command: "action", request_id: randomUUID(), tab_id: 7, ref: "mc-fixture", action: "check" };
+      await writeFrame(brokerSocket, request, "synthetic local broker");
+      chromeFixture.hooks.onMessage.emit(await nativeReader.next());
+      await withTimeout(page.loading, IO_TIMEOUT_MS, "busy page");
+      if (busy === "dropped") {
+        // MacControl drops the request while the page is busy. Chrome reports the host's exit as a disconnect.
+        brokerSocket.destroy();
+        await waitForExit(child, 2_000);
+        chromeFixture.hooks.onDisconnect.emit(chromeFixture.port);
+        page.finishLoading();
+        await new Promise(resolve => setTimeout(resolve, 50));
+        assert.deepEqual(page.messages, [], "the extension carried out an action that MacControl had dropped");
+        return;
+      }
+      page.finishLoading();
+      const reply = await brokerReader.next();
+      assert.equal(reply.request_id, request.request_id, "the busy page's reply has another request ID");
+      assert.equal(reply.delivered, true, "an action was not carried out once the page was ready");
+      assert.equal(page.messages.length, 1, "an action did not reach the page exactly once");
+      return;
+    }
 
     const requestID = randomUUID();
     await writeFrame(brokerSocket, {
@@ -425,6 +477,8 @@ async function main() {
   }
   await runFixture(absoluteHostPath);
   await runFixture(absoluteHostPath, true);
+  await runFixture(absoluteHostPath, false, "answered");
+  await runFixture(absoluteHostPath, false, "dropped");
   process.stdout.write("PASS: production Chrome extension core and native host completed a private synthetic diagnostics ping/pong; no browser, page, GUI, profile, MCP server, or Safari was used.\n");
 }
 

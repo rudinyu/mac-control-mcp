@@ -55,6 +55,8 @@ Safari app 與 app extension 共用 `group.tw.com.eaman.MacControlBrowser`。這
 
 動作結果包含 `delivered`、`outcome_unknown` 和 `verified`。若 `outcome_unknown` 為 true，`delivered` 會是 null，表示動作可能已送到頁面，但沒有收到回覆。重試前先讀取新快照並檢查頁面現況，避免重複點擊或送出表單。已確認在送出前失敗時，會回報 `delivered: false` 和 `outcome_unknown: false`。點擊已送出不代表頁面結果已確認；請再讀取新快照。多個 MacControl MCP 程序會透過使用者專屬的私有 Unix socket 共用目前的 owner。次要程序會把瀏覽器請求轉送給 owner；由 owner 保留 Native Messaging 與 Safari bridge socket，並序列化瀏覽器資料流存取。取消轉送中的請求會關閉該請求的連線，並取消 owner 的等待；已中止的 Chrome 或 Firefox 資料流會先退役，不會再供後續請求使用。擴充功能只會在 Native Messaging handshake 成功後回報 `connected`。Safari 則在成功收到輪詢回覆後才回報已連線，輪詢失敗時會回到未連線狀態。
 
+使用受管理模式時，等待網頁回覆期間約每 0.1 秒重新核對一次 App 授權。取消 Observe 後，等待中的分頁清單、快照或下載狀態會回報被拒絕，不附網頁內容。取消動作、導覽或下載需要的授權後，工具會停止等待並回報 `outcome_unknown: true`；外掛 1.0.3 起，還沒開始執行的動作會放棄，已經開始的無法收回。
+
 ## 等待檔案輸入選取狀態
 
 SDK-free workflow 可在既有 browser/tab 上輪詢一個精確的 file input。呼叫端先以視覺操作完成原生選檔器，再用新步驟只觀察擴充功能快照：

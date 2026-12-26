@@ -221,6 +221,35 @@ private enum AppAccessPolicyEnforcementTests {
         check("a wait that began without rules follows new ones",
               continues(.legacy, .legacy) && continues(.legacy, observing) && !continues(.legacy, revoked))
 
+        let chromeBoth = AppAccessPolicyStoreState.managed(try AppAccessPolicy(grantsByBundleIdentifier: [
+            "com.google.Chrome": AppAccessPolicyGrants(observation: true, backgroundInput: true, foregroundInput: false)]))
+        let chromeLooks = AppAccessPolicyStoreState.managed(try AppAccessPolicy(grantsByBundleIdentifier: [
+            "com.google.Chrome": AppAccessPolicyGrants(observation: true, backgroundInput: false, foregroundInput: false)]))
+        let chromeActs = AppAccessPolicyStoreState.managed(try AppAccessPolicy(grantsByBundleIdentifier: [
+            "com.google.Chrome": AppAccessPolicyGrants(observation: false, backgroundInput: true, foregroundInput: false)]))
+        func browserContinues(_ entry: AppAccessPolicyStoreState, _ current: AppAccessPolicyStoreState, _ tool: String,
+                              _ browser: String = "chrome") -> Bool {
+            AppAccessPolicyEnforcement.allowsContinuedBrowserRequest(
+                entryState: entry, currentState: current, browserKind: browser, tool: tool)
+        }
+        for tool in ["mac_browser_tabs", "mac_browser_snapshot", "mac_browser_download_status"] {
+            check("a waiting \(tool) follows Observe", browserContinues(chromeBoth, chromeLooks, tool)
+                  && !browserContinues(chromeBoth, chromeActs, tool))
+        }
+        for tool in ["mac_browser_navigate", "mac_browser_download"] {
+            check("a waiting \(tool) follows Background", browserContinues(chromeBoth, chromeActs, tool)
+                  && !browserContinues(chromeBoth, chromeLooks, tool))
+        }
+        check("a waiting browser action needs both grants", browserContinues(chromeBoth, chromeBoth, "mac_browser_action")
+              && !browserContinues(chromeBoth, chromeLooks, "mac_browser_action")
+              && !browserContinues(chromeBoth, chromeActs, "mac_browser_action"))
+        check("a waiting browser request stops when its rules cannot be read or disappear",
+              !browserContinues(chromeBoth, .unavailable, "mac_browser_snapshot")
+              && !browserContinues(chromeBoth, .legacy, "mac_browser_snapshot")
+              && browserContinues(.legacy, .legacy, "mac_browser_snapshot")
+              && !browserContinues(.legacy, chromeActs, "mac_browser_snapshot")
+              && !browserContinues(chromeBoth, chromeBoth, "mac_browser_snapshot", "firefox"))
+
         check("denied or unidentifiable pre-AX gates leave read and action counts at zero",
               !FakeAXObservationGate.dispatch(
                 state: observationDeniedState, route: treeRoute, target: .identified(exactAXIdentity),

@@ -30,34 +30,26 @@ private enum BrowserNativeHost {
                               userInfo: [NSLocalizedDescriptionKey: "MacControl did not accept the browser connection."])
             }
             try BrowserNativeWire.send(["type": "ready", "browser": browser], to: STDOUT_FILENO)
-            while true {
-                try waitForRequest(from: broker)
-                let request = try BrowserNativeWire.receive(from: broker)
-                try BrowserNativeWire.send(request, to: STDOUT_FILENO)
-                let response = try BrowserNativeWire.receive(from: STDIN_FILENO)
-                try BrowserNativeWire.send(response, to: broker)
-            }
-        } catch {
-            // Native messaging stdout is protocol-only. Chrome and Firefox surface disconnect details to the
-            // extension's onDisconnect handler; the MCP side returns a user-action-required result.
-            fputs("MacControl browser host: \(error.localizedDescription)\n", stderr)
-            exit(1)
+            // Each direction has its own thread, so this process leaves as soon as either end closes. MacControl
+            // closes its end to drop a request, and the extension then does not carry out what it has not begun.
+            let bridge = broker
+            Thread.detachNewThread { relay(from: STDIN_FILENO, to: bridge) }
+            relay(from: bridge, to: STDOUT_FILENO)
+        } catch { fail(error) }
+    }
+
+    private static func relay(from source: Int32, to destination: Int32) -> Never {
+        while true {
+            do { try BrowserNativeWire.send(try BrowserNativeWire.receive(from: source), to: destination) }
+            catch { fail(error) }
         }
     }
 
-    // The extension writes only in reply to a request, so input before one means that its end was closed. Leaving
-    // then frees the connection for another profile, or for this extension after a restart.
-    private static func waitForRequest(from broker: Int32) throws {
-        while true {
-            var ends = [pollfd(fd: broker, events: Int16(POLLIN), revents: 0),
-                        pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)]
-            if poll(&ends, 2, -1) < 0 {
-                if errno == EINTR { continue }
-                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-            }
-            if ends[1].revents != 0 { _ = try BrowserNativeWire.receive(from: STDIN_FILENO) }
-            if ends[0].revents != 0 { return }
-        }
+    private static func fail(_ error: Error) -> Never {
+        // Native messaging stdout is protocol-only. Chrome and Firefox surface disconnect details to the
+        // extension's onDisconnect handler; the MCP side returns a user-action-required result.
+        fputs("MacControl browser host: \(error.localizedDescription)\n", stderr)
+        exit(1)
     }
 
     private static func connectToBroker() throws -> Int32 {
