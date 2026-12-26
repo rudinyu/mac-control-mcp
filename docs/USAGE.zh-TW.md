@@ -589,12 +589,12 @@ fixture binary 和同目錄的 `mac-control-mcp` server 是兩個獨立程序，
 
 ### `mac_agent_display`
 
-實驗功能，預設關閉；要先在 MacControl 選單開啟「允許將視窗移到代理顯示器」。它會把一個視窗移到虛擬顯示器，以便擷取完整畫面，之後再移回。這段期間視窗會離開你的桌面。已在 macOS 27.3、單一螢幕上實機驗證；多螢幕尚未驗證。App 結束或視窗關閉後，它的復原紀錄會自動清除。
+實驗功能，預設關閉；要先在 MacControl 選單開啟「允許將視窗移到代理顯示器」。它會把一個視窗移到虛擬顯示器，以便擷取完整畫面，之後再移回。這段期間視窗會離開你的桌面。已在 macOS 27.3、單一螢幕上實機驗證，包括從幕前調度縮圖開始的視窗；多螢幕尚未驗證。App 結束或視窗關閉後，它的復原紀錄會自動清除。
 
 | `action` | 必填 | 說明 |
 | --- | --- | --- |
 | `list` | 無 | 列出已保存的復原紀錄 |
-| `move` | `bundle_id`、`pid`、`window_id` | 三者都取自同一次新的 `mac_window` 清單或 `mac_computer_use` 截圖。幕前調度的縮圖無法截圖，請用清單。回傳 `record_id` |
+| `move` | `bundle_id`、`pid`、`window_id` | 三者都取自同一次新的 `mac_window` 清單或 `mac_computer_use` 截圖。幕前調度的縮圖無法截圖，請用清單，並在搬移前用 `mac_find` 或 `mac_ui_tree` 讀取該 App；只讀清單不算重新觀察。回傳 `record_id` |
 | `restore` | `record_id` | 把視窗移回原位 |
 
 每次搬移或復原都會使先前的截圖 ID 失效，之後要重新截圖。若視窗留在虛擬顯示器上，可在 MacControl 選單選擇「復原移至代理顯示器的視窗…」；此時控制權必須在 MacControl，若你已接手控制，請先交還。

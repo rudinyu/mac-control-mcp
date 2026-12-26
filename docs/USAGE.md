@@ -566,12 +566,12 @@ Checks about four times a second, looking up the app's windows each time, so a d
 
 ### `mac_agent_display`
 
-Experimental, and off until you turn on **Allow Moving Windows to an Agent Display** in the MacControl menu. It moves one window to a virtual display so that it can be captured in full, then puts it back. The window leaves your desktop in the meantime. This has not yet been verified on a real desktop.
+Experimental, and off until you turn on **Allow Moving Windows to an Agent Display** in the MacControl menu. It moves one window to a virtual display so that it can be captured in full, then puts it back. The window leaves your desktop in the meantime. Verified on macOS 27.3 with a single display, including a window that started as a Stage Manager thumbnail; several displays have not been tested.
 
 | `action` | Required | Notes |
 | --- | --- | --- |
 | `list` | None | Lists the saved restore records |
-| `move` | `bundle_id`, `pid`, `window_id` | Take all three from one fresh `mac_window` list or `mac_computer_use` screenshot. A Stage Manager thumbnail cannot be captured, so use the list for it. Returns a `record_id` |
+| `move` | `bundle_id`, `pid`, `window_id` | Take all three from one fresh `mac_window` list or `mac_computer_use` screenshot. A Stage Manager thumbnail cannot be captured, so use the list for it, then read the app with `mac_find` or `mac_ui_tree` before the move: the list alone does not count as a fresh observation. Returns a `record_id` |
 | `restore` | `record_id` | Returns the window to its original place |
 
 Every move or restore invalidates earlier screenshot IDs, so take a new screenshot afterwards. If a window is left behind, choose **Restore Parked Windows…** in the MacControl menu. That needs control to be with MacControl; if you have taken control, return it first.
