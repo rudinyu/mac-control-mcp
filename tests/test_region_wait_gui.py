@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any
 
 import test_window_occlusion_keep_alive as occlusion
-from protocol_environment import waits_for_approval
+from protocol_environment import approve_before_launch, waits_for_approval, wait_until_left_alone
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -895,6 +895,8 @@ class RegionWaitGUIAcceptance(unittest.TestCase):
                 "clientInfo": {"name": "region-wait-gui-acceptance", "version": "1"},
             })
             mcp.notify("notifications/initialized")
+            approve_before_launch(mcp, bundle_id)
+            wait_until_left_alone(mcp)
 
             baseline = require_success(mcp, "mac_status", {})
             occlusion.assert_desktop_ready(self, baseline)

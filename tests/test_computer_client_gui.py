@@ -27,7 +27,9 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
 from clients.maccontrol_computer import AnthropicComputerAdapter, OpenAIComputerAdapter  # noqa: E402
-from protocol_environment import NO_DESKTOP_SESSION, desktop_session_missing  # noqa: E402
+from protocol_environment import (  # noqa: E402
+    NO_DESKTOP_SESSION, approve_before_launch, desktop_session_missing, wait_until_left_alone,
+)
 from test_background_input_fixture import (  # noqa: E402
     BUILD_ROOT,
     LSREGISTER,
@@ -582,6 +584,8 @@ def _run_live(server: Path) -> tuple[str, bool]:
                 "clientInfo": {"name": "adapter-local-fixture", "version": "1"},
             })
             mcp.notify("notifications/initialized")
+            approve_before_launch(mcp, bundle_id)
+            wait_until_left_alone(mcp)
 
             foreground, original_cursor = _preflight(mcp, bundle_id)
             existing = require_success(mcp, "mac_list_apps", {}).get("apps", [])

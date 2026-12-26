@@ -46,7 +46,9 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from protocol_environment import NO_DESKTOP_SESSION, desktop_session_missing, waits_for_approval
+from protocol_environment import (
+    NO_DESKTOP_SESSION, approve_before_launch, desktop_session_missing, waits_for_approval, wait_until_left_alone,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1077,6 +1079,8 @@ class WindowOcclusionKeepAliveLiveAcceptance(unittest.TestCase):
                     "clientInfo": {"name": "window-occlusion-live-acceptance", "version": "1"},
                 })
                 mcp.notify("notifications/initialized")
+                approve_before_launch(mcp, bundle_id)
+                wait_until_left_alone(mcp)
                 baseline, _ = require_success(mcp, "mac_status", {})
                 assert_desktop_ready(self, baseline)
                 original_bundle = baseline["frontmost_bundle_id"]

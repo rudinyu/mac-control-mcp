@@ -24,7 +24,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
-from protocol_environment import desktop_session_missing  # noqa: E402
+from protocol_environment import approve_before_launch, desktop_session_missing, wait_until_left_alone  # noqa: E402
 import test_background_input_fixture as fixture  # noqa: E402
 
 
@@ -190,6 +190,11 @@ class DelayedEnterObservationTests(unittest.TestCase):
         )
         mcp.notify("notifications/initialized")
 
+        suffix = uuid.uuid4().hex
+        bundle_id = f"tw.com.eaman.MacControlTest.delayedenter.{suffix}"
+        approve_before_launch(mcp, bundle_id)
+        wait_until_left_alone(mcp)
+
         baseline = fixture.require_success(mcp, "mac_status", {})
         skip_reason = delayed_enter_preflight_skip_reason(baseline)
         if skip_reason is not None:
@@ -199,8 +204,6 @@ class DelayedEnterObservationTests(unittest.TestCase):
         original_bundle = baseline["frontmost_bundle_id"]
         original_name = baseline["frontmost_app"]
 
-        suffix = uuid.uuid4().hex
-        bundle_id = f"tw.com.eaman.MacControlTest.delayedenter.{suffix}"
         with tempfile.TemporaryDirectory(prefix="delayed-enter-observation-", dir=fixture.BUILD_ROOT) as temp_name:
             folder = Path(temp_name)
             app, fixture_executable = fixture.build_fixture(

@@ -36,7 +36,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
-from protocol_environment import NO_DESKTOP_SESSION, desktop_session_missing, waits_for_approval
+from protocol_environment import NO_DESKTOP_SESSION, approve_before_launch, desktop_session_missing, waits_for_approval, wait_until_left_alone
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1125,6 +1125,8 @@ class AXTextSelectionLiveAcceptance(unittest.TestCase):
                 "clientInfo": {"name": "ax-text-selection-gui-acceptance", "version": "1"},
             })
             mcp.notify("notifications/initialized")
+            approve_before_launch(mcp, bundle_id)
+            wait_until_left_alone(mcp)
 
             baseline = require_success(mcp, "mac_status", {})
             if desktop_session_missing(baseline):

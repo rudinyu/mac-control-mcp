@@ -38,7 +38,9 @@ import time
 import uuid
 from pathlib import Path
 
-from protocol_environment import NO_DESKTOP_SESSION, desktop_session_missing, waits_for_approval
+from protocol_environment import (
+    NO_DESKTOP_SESSION, approve_before_launch, desktop_session_missing, waits_for_approval, wait_until_left_alone,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -2163,6 +2165,8 @@ def main():
             mcp.request("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
                                         "clientInfo": {"name": "background-input-fixture", "version": "1"}})
             mcp.notify("notifications/initialized")
+            approve_before_launch(mcp, bundle_id)
+            wait_until_left_alone(mcp, still_seconds=32)
 
             # Record a known front app before registering or launching the isolated fixture.
             baseline = require_success(mcp, "mac_status", {})

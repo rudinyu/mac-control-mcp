@@ -64,6 +64,7 @@ def is_locked_desktop_unavailable(status, curtain):
 
 
 APPROVAL_WAIT_SECONDS = 180
+MACCONTROL_BUNDLE_ID = "tw.com.eaman.MacControl"
 
 
 def approval_pending(result):
@@ -101,3 +102,35 @@ def waits_for_approval(request):
                 told = True
             time.sleep(1)
     return with_approval
+
+
+def approve_before_launch(mcp, bundle_id):
+    """Have the person approve a test app before a runner records the pointer and front app, because answering changes both.
+
+    Nothing has this unique bundle ID yet, so the launch can only raise the question and then find no app.
+    """
+    error = mcp.call("mac_launch_app", {"bundle_id": bundle_id, "background": True})[1]
+    if not isinstance(error, dict) or error.get("code") != "APP_NOT_FOUND" or error.get("delivered") is not False:
+        code = error.get("code") if isinstance(error, dict) else "none"
+        raise AssertionError(f"The test app was not approved, or something else has its bundle ID: code={code}")
+
+
+def wait_until_left_alone(mcp, still_seconds=8, timeout=120):
+    """Wait for the same front app, not MacControl, and a still pointer.
+
+    MacControl needs five seconds without local use for background input and for the shared clipboard, and 30 for an
+    action that may take the desktop.
+    """
+    deadline = time.monotonic() + timeout
+    previous, since = None, time.monotonic()
+    while previous is None or time.monotonic() - since < still_seconds:
+        if time.monotonic() >= deadline:
+            raise AssertionError("The pointer kept moving or MacControl stayed in front; no test app was launched")
+        status, error = mcp.call("mac_status", {})[:2]
+        if error is not None:
+            raise AssertionError(f"mac_status failed: {error.get('code')}")
+        front, cursor = status.get("frontmost_bundle_id"), status.get("cursor_display")
+        current = None if front in (None, MACCONTROL_BUNDLE_ID) or not cursor else (front, cursor)
+        if current is None or current != previous:
+            previous, since = current, time.monotonic()
+        time.sleep(0.25)
