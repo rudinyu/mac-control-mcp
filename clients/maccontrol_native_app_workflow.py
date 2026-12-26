@@ -338,7 +338,7 @@ class _Request:
     role: str
     label: str
     value: str
-    expected_app_version: str | None
+    expected_app_versions: tuple[str, ...] | None
     allow_unreadable_elements: bool
     wait_timeout_seconds: float
     request_timeout_seconds: float
@@ -619,7 +619,9 @@ def _request(
         raise NativeSearchWorkflowInputError("value must be valid Unicode text") from None
     if not isinstance(role, str) or re.fullmatch(r"AX[A-Za-z][A-Za-z0-9]*", role, re.ASCII) is None:
         raise NativeSearchWorkflowInputError("role must be an exact AX role name")
-    if expected_app_version is not None and not _valid_app_version(expected_app_version):
+    versions = (expected_app_version,) if type(expected_app_version) is str else expected_app_version
+    if versions is not None and (type(versions) is not tuple or not versions or
+                                 not all(_valid_app_version(version) for version in versions)):
         raise NativeSearchWorkflowInputError("expected_app_version must be bounded exact version text")
     if type(allow_unreadable_elements) is not bool:
         raise NativeSearchWorkflowInputError("allow_unreadable_elements must be a boolean")
@@ -646,7 +648,7 @@ def _request(
         role=role,
         label=label,
         value=value,
-        expected_app_version=expected_app_version,
+        expected_app_versions=versions,
         allow_unreadable_elements=allow_unreadable_elements,
         wait_timeout_seconds=wait_timeout_seconds,
         request_timeout_seconds=request_timeout_seconds,
@@ -829,7 +831,7 @@ def _find_result(reply: _Reply, request: _Request, *, readback: bool = False) ->
     app_version = data.get("app_version")
     if "app_version" in data and app_version is not None and not _valid_app_version(app_version):
         return _FindResult("invalid")
-    if request.expected_app_version is not None and app_version != request.expected_app_version:
+    if request.expected_app_versions is not None and app_version not in request.expected_app_versions:
         return _FindResult("version_mismatch")
     if not exact:
         return _FindResult("incomplete" if skipped else "zero")
@@ -984,7 +986,7 @@ def run_native_search_field_workflow(
     role: str,
     label: str,
     value: str,
-    expected_app_version: str | None = None,
+    expected_app_version: str | tuple[str, ...] | None = None,
     allow_unreadable_elements: bool = False,
     wait_timeout_seconds: float = 5.0,
     request_timeout_seconds: float = 10.0,
@@ -1150,7 +1152,7 @@ async def run_native_search_field_workflow_async(
     role: str,
     label: str,
     value: str,
-    expected_app_version: str | None = None,
+    expected_app_version: str | tuple[str, ...] | None = None,
     allow_unreadable_elements: bool = False,
     wait_timeout_seconds: float = 5.0,
     request_timeout_seconds: float = 10.0,

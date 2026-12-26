@@ -852,7 +852,7 @@ class NativeSearchFieldWorkflowTests(unittest.TestCase):
                 self.assertFalse(result.action_attempted)
 
     def test_expected_app_version_validation_is_bounded_and_pre_dispatch(self) -> None:
-        for invalid in ("", " 1.2.3", "1.2.3\n", "x" * 129, "é" * 65, "\ud800", 123, True):
+        for invalid in ("", " 1.2.3", "1.2.3\n", "x" * 129, "é" * 65, "\ud800", 123, True, (), ("1.2.3", ""), ("1.2.3", 4), ["1.2.3"]):
             with self.subTest(invalid=type(invalid).__name__):
                 transport = FakeTransport([])
                 with self.assertRaises(NativeSearchWorkflowInputError):
