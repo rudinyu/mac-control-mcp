@@ -141,8 +141,10 @@
   - **前景模式 PASS（2026-12-26，WeChat 4.2.2 繁體中文介面，0.128.66／build 298，修正後的 Python 流程，真實時鐘，一次）：**以使用者指定的聯絡人對話執行，回報 `draft_ready`、`match_count=1`、`already_open=false`、`title_verified=true`、`draft_written=true`、`previous_app_restored=true`、`sent=false`。
     - 從開始到切回原本的 App 約 8 秒。結果清單讀取一次，捲回一次；點擊一次，回報 `OUTCOME_UNKNOWN` 後由訊息欄名稱確認已開啟正確的對話，沒有重按。
     - 測後草稿讀回相符並清空，搜尋欄也是空的；畫面上找不到草稿文字，沒有送出。第 17 項以繁體中文介面結案。
-  - **WeChat 4.2.2 英文介面的搜尋欄（2026-12-26，0.128.66，背景 AX 工具）：PASS。**唯一相符的 `AXTextArea`「Search」，寫入 `mctest17en`、讀回相符並清空，前景一直是 Claude。沒有開啟對話，也沒有以配方本身執行。
-  - **仍未實測：**簡體中文介面、WeChat 4.2.2 英文介面的前景模式，以及繁體中文介面的聯絡人與群組區段標題（沒有看到）。
+  - **WeChat 4.2.2 英文介面的搜尋欄（2026-12-26，0.128.66，背景 AX 工具）：PASS。**唯一相符的 `AXTextArea`「Search」，寫入 `mctest17en`、讀回相符並清空，前景一直是 Claude。沒有開啟對話。
+  - **`wechat` 配方本身（2026-12-26，WeChat 4.2.2 英文介面，0.128.66，Python 直接連線，真實時鐘）：第一次 FAIL，修正後 PASS。**第一次以顯示名稱呼叫，因同名的內部元件未經允許而得到 `PERMISSION_DENIED`，沒有輸入。改用 bundle ID 後回報 `verified`，約 0.2 秒；搜尋欄之後清空。
+  - **前景模式，英文介面 PASS（同日，同一次執行）：**指定的聯絡人對話，`draft_ready`、`match_count=1`、`title_verified=true`、`draft_written=true`、`previous_app_restored=true`、`sent=false`，約 8 秒，點擊一次。腳本列出的對話區段是「Most used」與「Contacts」。草稿測後讀回相符並清空，畫面上找不到草稿文字，沒有送出。
+  - **仍未實測：**簡體中文介面，以及繁體中文介面的聯絡人與群組區段標題（沒有看到）。
   - **隱私：**結果含網路搜尋建議，表示輸入的文字很可能會送到 WeChat 的搜尋服務，即使沒有按 Enter。是否能關閉尚未確認。
   - 切回 Claude 後，結果視窗消失，搜尋欄也自動變空。因此 WeChat 4.2.1 須在前景時輸入才會顯示結果，而且結果在離開前景後不保留。沒有點擊結果。
   - WeChat 切到前景後，搜尋欄不再是焦點；`mac_type_text` 的 `field` 檢查以 `FOCUS_LOST` 拒絕，沒有送出文字。
