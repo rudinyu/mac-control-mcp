@@ -15,15 +15,13 @@
 
 **目前沒有待測項目；其餘都在下方的「暫不測」。**
 
-### 暫不測（7 項）
+### 暫不測（5 項）
 
 | 編號 | 案例 | 還沒測的部分 | 原因 |
 |---|---|---|---|
-| 18 | CHAT-VIS-01 | WeChat 畫面 OCR 診斷 | 使用者決定先不測（2026-12-26）；只是診斷功能，卻要擷取真實聊天畫面 |
 | 22 | CLIP-02 | GUI runner（需要專用測試帳戶） | 使用者決定先不測（2026-12-26）；測的是開發用 runner，剪貼簿功能本身已實機測過 |
 | 24 | ADAPTER-02 | 真實 OpenAI／Claude API | 使用者決定先不測（2026-12-26）；會產生費用，並把測試資料送到外部 |
-| 26 | AUTH-01 | 螢幕分享與第三方擷取程式看不到 QR code | 使用者決定先不測（2026-12-25） |
-| 27 | AUTH-01 | 選「維持暫停」後，同一次暫停不再詢問 | 使用者決定先不測（2026-12-25）；ChatGPT 自己的審核會先擋下 |
+| 27 | AUTH-01 | 選「維持暫停」後，同一次暫停不再詢問 | 2026-12-26 再試：Claude Code 不能顯示 MacControl 的詢問（`ACTION_UNSUPPORTED`），維持暫停；ChatGPT 自己的審核會先擋下。目前沒有可用的用戶端 |
 | 28 | CHAT-VIS-02 | 只靠畫面判斷搜尋欄焦點 | 設計上仍拒絕輸入，沒有可測的功能 |
 | 29 | MENU-02 | 送出展開子選單的動作 | macOS 27.3 的原生選單在讀取時就會填入內容，工具不需要展開 |
 
@@ -54,7 +52,7 @@
 
 - **主要步驟已實機測完（30 個）：**VDISP-01、GESTURE-01、PROMPT-01、ACC-PRE-01、CHAT-LINE-01、OBS-02、VIS-01、VIS-02、REGION-01、REGION-02、AX-TEXT-01、MENU-01、DOCK-01、DIALOG-02、DIALOG-03、CLIP-01、TL-01、TL-02、TIMELINE-01、INPUT-BG-01、OBS-01、WIN-01、CURTAIN-01、BROWSER-01、BROWSER-02、BROWSER-03、BROWSER-04、DIAG-01、WORKFLOW-01、WORKFLOW-02。ACC-PRE-01 是每次測試前的檢查；CHAT-LINE-01 的搜尋欄輸入與讀回，另由 CHAT-OPEN-01 在 LINE 26.7.0 通過；CLIP-01 測完的結論是，原生 App 在背景通常不處理 Command-V，工具會如實回報。
 - **部分通過（8 個）：**CHAT-WECHAT-01、CHAT-OPEN-01、HANDOFF-01、AUTH-01、MENU-02、DIALOG-01、CLIP-02、SESSION-01。
-- **還沒有實機結果（3 個）：**CHAT-VIS-01、CHAT-VIS-02、ADAPTER-02。
+- **還沒有實機結果（2 個）：**CHAT-VIS-02、ADAPTER-02。
 
 ## 全案例安全條件
 
@@ -167,7 +165,10 @@
 
 ### CHAT-VIS-01：WeChat 畫面 OCR 診斷，只觀察不輸入
 
-- **狀態：READY；本次結果：NOT RUN（WeChat 背景截圖呼叫回報 `ACTION_UNSUPPORTED`，沒有影像可供 OCR 判讀）。**
+- **狀態：READY；本次結果：PASS（診斷與安全條件；2026-12-26，WeChat 4.2.2 英文介面，0.128.66，macOS 27.3，使用者執行）。**
+  - WeChat 與 Claude 在同一個幕前調度群組，WeChat 被蓋住：取得 1760 × 1280 完整背景畫面，結果為 `diagnostic_only`；click／type／Enter／send 全為 0，前景與游標不變。
+  - 判讀結果：整張畫面與兩個 ROI 的 `Search` 候選都是 0 個，`route_status=rejected`（`wechat_roi_first`／`candidate_count_zero`），所以純畫面路線不得輸入。沒有查明為什麼辨識不到。
+  - 同日第一次執行時，幕前調度把 WeChat 縮成小圖，截圖以 `ACTION_UNSUPPORTED` 拒絕，沒有輸入。
 - **環境與前置條件：**WeChat 已由使用者開啟；使用者提供實際 window state 和已知完整視窗像素尺寸；不切換 Space、不改視窗位置。
 - **操作步驟：**僅在目前視窗確實被同一 Space 的其他視窗遮住、且已知此 WeChat 視窗完整尺寸為 2582 × 1280 像素時，執行以下唯讀診斷命令。若目前版本／視窗的實測狀態或尺寸不同，先以該次已知值替換 `--window-state`／`--baseline-pixels`；不得猜測。`--route visual` 必須提供完整視窗基準尺寸，`--window-state` 也是必要參數。
 
@@ -491,7 +492,7 @@
     - `mac_curtain_enable` 在簾幕開啟成功後回報成功：**FAIL**，仍誤報沒有蓋住所有顯示器；0.128.43 已修正，結果見下一項。
     - 從手機的 ChatGPT 對話選錯號碼：不交還、維持暫停，選項關閉，設定檔與視窗都顯示已關閉，視窗寫明是因為選錯號碼：**PASS。**
     - 選項關閉時不詢問，直接回報已關閉並維持暫停：**PASS**（由 Claude 的連線提出）。
-    - 選錯後重新掃描 QR code 再用：在 0.128.43 確認，見下一項。其他螢幕擷取看不到 QR code：0.128.49（已公證安裝，macOS 27.3，2026-12-25）由使用者以 macOS 內建的全螢幕截圖（Shift-Command-3）與視窗截圖（Shift-Command-4 加空白鍵）各測一次，回報兩張都沒有 QR code：**PASS。**測試用的 QR code 以「取消」作廢，沒有掃描；之後重新配對，選項再次開啟。同日再以 macOS 內建的全螢幕錄影（Shift-Command-5）測一次，錄影期間打開配對視窗並顯示另一組以「取消」作廢的 QR code，使用者回報影片裡沒有 QR code：**PASS。**之後重新配對，選項再次開啟。螢幕分享與第三方擷取程式未測。
+    - 選錯後重新掃描 QR code 再用：在 0.128.43 確認，見下一項。其他螢幕擷取看不到 QR code：0.128.49（已公證安裝，macOS 27.3，2026-12-25）由使用者以 macOS 內建的全螢幕截圖（Shift-Command-3）與視窗截圖（Shift-Command-4 加空白鍵）各測一次，回報兩張都沒有 QR code：**PASS。**測試用的 QR code 以「取消」作廢，沒有掃描；之後重新配對，選項再次開啟。同日再以 macOS 內建的全螢幕錄影（Shift-Command-5）測一次，錄影期間打開配對視窗並顯示另一組以「取消」作廢的 QR code，使用者回報影片裡沒有 QR code：**PASS。**之後重新配對，選項再次開啟。**螢幕分享與第三方擷取程式（2026-12-26，0.128.66）：**暫停中顯示 QR code，由使用者以 Snagit 2024.4.12 擷取整個螢幕，並從手機以 DeskIn 3.3.5.5 觀看，回報兩邊都看不到 QR code：**PASS。**其他程式未測。
   - **0.128.43／build 275 簾幕與對話交還實機紀錄（2026-12-25，同一環境，已公證安裝；結果：下列項目 PASS）：**
     - 安裝並重開後，暫停保留；已在執行的伺服器第一次查詢簾幕回報 `off`，沒有誤報 `fault`：**PASS。**
     - 剛交還控制權時，`mac_curtain_enable` 回報 `BUSY`，要求等 30 秒：**PASS。**
