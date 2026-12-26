@@ -1638,7 +1638,7 @@ private final class MacControlServer: MCPServer {
                                    "description": "List restore records, move a window to the agent display, or restore a saved window."],
                         "bundle_id": ["type": "string", "description": "Exact bundle ID returned by mac_list_apps for the target process. Required for move."],
                         "pid": ["type": "integer", "minimum": 1, "maximum": Int32.max, "description": "Exact process ID from the same fresh observation. Required for move."],
-                        "window_id": ["type": "integer", "minimum": 1, "maximum": 4294967295, "description": "Exact top-level window ID from mac_computer_use screenshot. Required for move."],
+                        "window_id": ["type": "integer", "minimum": 1, "maximum": 4294967295, "description": "Exact top-level window ID from mac_window list or a mac_computer_use screenshot. When a Stage Manager thumbnail cannot be captured, use mac_window list, then read the app with mac_find or mac_ui_tree before the move; the list alone does not count as a fresh observation. Required for move."],
                         "record_id": ["type": "string", "description": "Restore record ID returned by action=move or action=list. Required for restore."]
                     ],
                     "required": ["action"], "additionalProperties": false
@@ -7932,15 +7932,18 @@ private final class MacControlServer: MCPServer {
               currentStart.tv_usec == target.processStart.tv_usec else {
             throw ToolFailure("The target app or native AX window identity changed before private capture; take a fresh screenshot.", .staleScreenshot)
         }
+        // Clients recognize a thumbnail by the first sentence of the two failures below; keep that wording.
+        let thumbnailHint = SkyLightWindowCapture.isShownAsThumbnail(shown: target.screenWindow.frame, full: target.frame)
+            ? " \(SkyLightWindowCapture.thumbnailGuidance)" : ""
         guard let rawImage = SkyLightWindowCapture.capture(windowID: target.windowID, ownerPID: target.pid) else {
-            throw ToolFailure("SkyLight did not return a full-window backing image for the selected window.", .unsupported)
+            throw ToolFailure("SkyLight did not return a full-window backing image for the selected window.\(thumbnailHint)", .unsupported)
         }
         guard let outputSize = SkyLightWindowCapture.verifiedOutputSize(rawWidth: rawImage.width,
                                                                         rawHeight: rawImage.height,
                                                                         windowFrame: target.frame,
                                                                         displayScale: displayScale,
                                                                         fullResolution: fullResolution) else {
-            throw ToolFailure("SkyLight returned \(rawImage.width) x \(rawImage.height) pixels, which do not prove the full AX window at display scale (expected \(expectedRawSize.width) x \(expectedRawSize.height)); no screenshot was returned.", .unsupported)
+            throw ToolFailure("SkyLight returned \(rawImage.width) x \(rawImage.height) pixels, which do not prove the full AX window at display scale (expected \(expectedRawSize.width) x \(expectedRawSize.height)); no screenshot was returned.\(thumbnailHint)", .unsupported)
         }
         let image: CGImage
         if outputSize.width == rawImage.width && outputSize.height == rawImage.height {

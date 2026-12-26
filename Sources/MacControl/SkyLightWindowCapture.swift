@@ -370,6 +370,14 @@ enum SkyLightWindowCapture {
                                   fullResolution: fullResolution)
     }
 
+    /// Stage Manager shows a window at the side at a small fraction of its real size.
+    static func isShownAsThumbnail(shown: CGRect, full: CGRect) -> Bool {
+        isValid(shown) && isValid(full) && shown.width < full.width * 0.8 && shown.height < full.height * 0.8
+    }
+
+    /// Lists the ways on that keep the person's foreground app before the one that changes it.
+    static let thumbnailGuidance = "The window is shown much smaller than its real size, probably as a Stage Manager thumbnail, so another background screenshot will fail the same way until it is shown in full. Its Accessibility controls may still work: use mac_find or mac_ui_tree with this app, then mac_ax_action with background:true. If pixels are needed and the user has turned on the agent display in MacControl.app, mac_agent_display action=move can move the window there; take bundle_id, pid, and window_id from mac_window action=list, read the app with mac_find or mac_ui_tree just before the move because the list alone does not count as a fresh observation, and restore the window afterwards. Otherwise mac_computer_use screenshot with background:false shows the window in full, but it brings the app to the front."
+
     static func expectedRawSize(windowFrame: CGRect, displayScale: CGFloat) -> PixelSize? {
         guard isValid(windowFrame), displayScale.isFinite, displayScale > 0,
               let width = boundedCeiling(windowFrame.width * displayScale),

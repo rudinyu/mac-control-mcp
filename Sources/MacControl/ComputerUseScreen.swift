@@ -182,7 +182,8 @@ enum ComputerUseScreen {
             }
             guard let nativeDisplay = displayContaining(windowServerFrame, in: topologyBefore),
                   nativeDisplay.id == presentationDisplay.id else {
-                throw ToolFailure(backgroundCoordinateSuggestion("The independently measured live window bounds are offscreen or belong to a different display."), .unsupported)
+                throw ToolFailure(backgroundCoordinateSuggestion("The independently measured live window bounds are offscreen or belong to a different display.",
+                                                               shown: selected.frame, full: windowServerFrame), .unsupported)
             }
             captureFrame = windowServerFrame
         } else {
@@ -190,7 +191,8 @@ enum ComputerUseScreen {
         }
         let display = presentationDisplay
         guard display.backingScale >= 1, let expected = expectedPixelSize(frame: captureFrame, scale: display.backingScale) else {
-            throw ToolFailure(backgroundCoordinateSuggestion("Could not prove a native pixel scale for the selected window."), .unsupported)
+            throw ToolFailure(backgroundCoordinateSuggestion("Could not prove a native pixel scale for the selected window.",
+                                                               shown: selected.frame, full: captureFrame), .unsupported)
         }
 
         let image: CGImage
@@ -232,7 +234,8 @@ enum ComputerUseScreen {
                     presentationFrame: selected.frame, windowServerFrame: captureFrame,
                     rawWidth: rawImage.width, rawHeight: rawImage.height,
                     displayScale: display.backingScale, fullResolution: fullResolution) else {
-                throw ToolFailure(backgroundCoordinateSuggestion("The background window image did not match its independently measured native display scale; a reduced Stage Manager image is not safe for coordinates."), .unsupported)
+                throw ToolFailure(backgroundCoordinateSuggestion("The background window image did not match its independently measured native display scale; a reduced Stage Manager image is not safe for coordinates.",
+                                                               shown: selected.frame, full: captureFrame), .unsupported)
             }
             if rawImage.width == verifiedSize.width && rawImage.height == verifiedSize.height {
                 image = rawImage
@@ -655,7 +658,8 @@ enum ComputerUseScreen {
                                                                     ownerPID: selected.pid),
               let currentBackingFrame = SkyLightWindowCapture.windowServerBounds(
                 windowID: selected.id, ownerPID: selected.pid) else {
-            throw ToolFailure(backgroundCoordinateSuggestion("\(reason) The guarded SkyLight fallback could not revalidate the live process and public window metadata."), .unsupported)
+            throw ToolFailure(backgroundCoordinateSuggestion("\(reason) The guarded SkyLight fallback could not revalidate the live process and public window metadata.",
+                                                               shown: selected.frame, full: nativeFrame), .unsupported)
         }
 
         let expectedPixels = SkyLightWindowCapture.PixelSize(width: expected.width, height: expected.height)
@@ -676,7 +680,8 @@ enum ComputerUseScreen {
             displayScale: display.backingScale,
             expectedPixelSize: expectedPixels)
         guard SkyLightWindowCapture.permitsPrivateCaptureFallback(evidence) else {
-            throw ToolFailure(backgroundCoordinateSuggestion("\(reason) The independent process, sharing, on-screen, geometry, or native-size checks did not authorize a SkyLight fallback."), .unsupported)
+            throw ToolFailure(backgroundCoordinateSuggestion("\(reason) The independent process, sharing, on-screen, geometry, or native-size checks did not authorize a SkyLight fallback.",
+                                                               shown: selected.frame, full: nativeFrame), .unsupported)
         }
 
         var cancellationError: Error?
@@ -706,7 +711,8 @@ enum ComputerUseScreen {
         guard let fallback,
               SkyLightWindowCapture.fallbackImageMatchesExpectedSize(
                 width: fallback.width, height: fallback.height, evidence: evidence) else {
-            throw ToolFailure(backgroundCoordinateSuggestion("\(reason) The guarded SkyLight fallback could not verify a matching native-size image."), .unsupported)
+            throw ToolFailure(backgroundCoordinateSuggestion("\(reason) The guarded SkyLight fallback could not verify a matching native-size image.",
+                                                               shown: selected.frame, full: nativeFrame), .unsupported)
         }
         return fallback
     }
@@ -1056,8 +1062,13 @@ enum ComputerUseScreen {
         lhs.tv_sec == rhs.tv_sec && lhs.tv_usec == rhs.tv_usec
     }
 
-    private static func backgroundCoordinateSuggestion(_ reason: String) -> String {
-        "\(reason) Capture again with mac_computer_use screenshot using background:false; that mode crops actual visible desktop pixels and works only when the selected window is frontmost and visible."
+    /// `shown` and `full` are the window's size on screen and its real size, when both are known.
+    private static func backgroundCoordinateSuggestion(_ reason: String, shown: CGRect? = nil,
+                                                       full: CGRect? = nil) -> String {
+        if let shown, let full, SkyLightWindowCapture.isShownAsThumbnail(shown: shown, full: full) {
+            return "\(reason) \(SkyLightWindowCapture.thumbnailGuidance)"
+        }
+        return "\(reason) Capture again with mac_computer_use screenshot using background:false; that mode crops actual visible desktop pixels and works only when the selected window is frontmost and visible."
     }
 }
 
