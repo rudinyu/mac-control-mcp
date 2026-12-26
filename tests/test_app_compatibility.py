@@ -500,6 +500,23 @@ def cursor_signature(status: dict[str, Any]) -> tuple[float, float] | None:
     return None
 
 
+def settle_after_approval(mcp: MCPClient, bundle_id: str, *, still_seconds: float = 3, timeout: float = 60) -> None:
+    """Have the person approve the app before the pointer is recorded, because answering moves it.
+
+    The window list is only read to raise the question; its result is not used.
+    """
+    mcp.call("mac_window", {"action": "list", "app": bundle_id})
+    deadline = time.monotonic() + timeout
+    previous, since = cursor_signature(status_snapshot(mcp)), time.monotonic()
+    while time.monotonic() - since < still_seconds:
+        if time.monotonic() >= deadline:
+            raise RuntimeError("pointer_still_moving_after_approval")
+        time.sleep(0.5)
+        current = cursor_signature(status_snapshot(mcp))
+        if current != previous:
+            previous, since = current, time.monotonic()
+
+
 def foreground_identity_is_unchanged(status: dict[str, Any], expected_bundle_id: str) -> bool:
     current_bundle_id = status.get("frontmost_bundle_id")
     return (isinstance(expected_bundle_id, str) and bool(expected_bundle_id)
@@ -2441,6 +2458,8 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         mcp.request("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
                                     "clientInfo": {"name": "app-compatibility-harness", "version": "1"}})
         mcp.notify("notifications/initialized")
+        if getattr(args, "diagnose_wechat_ocr", False):
+            settle_after_approval(mcp, bundle_id)
         baseline_status = status_snapshot(mcp)
         apps, app_error, _ = mcp.call("mac_list_apps", {})
         if app_error or not apps or not any(item.get("bundle_id") == bundle_id for item in apps.get("apps", [])):
