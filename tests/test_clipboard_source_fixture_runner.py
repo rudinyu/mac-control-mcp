@@ -296,7 +296,8 @@ def _ask_before_the_fixture_exists(mcp, bundle_id: str) -> None:
         raise AssertionError(f"The synthetic receiver was not approved, or something else has its bundle ID: code={code}")
 
 
-def _wait_until_left_alone(mcp, still_seconds: float = 3, timeout: float = 120) -> None:
+def _wait_until_left_alone(mcp, still_seconds: float = 8, timeout: float = 120) -> None:
+    """MacControl lends the shared clipboard only after five seconds without local use."""
     deadline = time.monotonic() + timeout
     previous, since = None, time.monotonic()
     while previous is None or time.monotonic() - since < still_seconds:
@@ -601,7 +602,7 @@ class ClipboardSourceFixtureRunnerTests(unittest.TestCase):
 
         with mock.patch(__name__ + ".time", fake_time), mock.patch.object(background, "require_success", side_effect=status):
             _wait_until_left_alone(None)
-            self.assertGreaterEqual(clock[0], 8)
+            self.assertGreaterEqual(clock[0], 13)
             states[:] = [(MACCONTROL_BUNDLE_ID, 1)]
             with self.assertRaises(AssertionError):
                 _wait_until_left_alone(None)
