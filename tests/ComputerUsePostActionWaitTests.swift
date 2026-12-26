@@ -53,6 +53,26 @@ struct ComputerUsePostActionWaitTests {
         }
         precondition(stopObserved, "the user's stop during the delay must end it")
 
+        var elapsed: UInt64 = 0
+        var rechecks: [UInt64] = []
+        try ComputerUsePostActionWait.wait(250, cancellation: Cancellation(), nowNanoseconds: { elapsed },
+                                           sleepNanoseconds: { elapsed += $0 },
+                                           recheck: { rechecks.append(elapsed) })
+        precondition(rechecks == [0, 100_000_000, 200_000_000], "the grant should be rechecked every 100 ms")
+
+        elapsed = 0
+        var revocationObserved = false
+        do {
+            try ComputerUsePostActionWait.wait(5_000, cancellation: Cancellation(), nowNanoseconds: { elapsed },
+                                               sleepNanoseconds: { elapsed += $0 },
+                                               recheck: {
+                                                   if elapsed >= 1_000_000_000 { throw ToolFailure("revoked", .permissionDenied) }
+                                               })
+        } catch let failure as ToolFailure {
+            revocationObserved = failure.kind == .permissionDenied
+        }
+        precondition(revocationObserved && elapsed <= 1_100_000_000, "a revoked grant must end the delay early")
+
         print("Computer-use post-action wait tests passed")
     }
 

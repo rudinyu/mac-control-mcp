@@ -377,6 +377,13 @@ private enum TargetProcessSchedulerTests {
         check("a region wait checks the grant before and after every capture",
               regionCheck.contains(recheck) && sample.count == 2
               && sample.allSatisfy { $0.contains("self.computerUseWaitRegionValidate(") })
+        let afterInput = body(from: "if waitAfterMilliseconds > 0 {", to: "private func computerUseForegroundMatches(")
+        let followUp = afterInput.components(separatedBy: "ComputerUseScreen.capture(")
+        let recheckedWait = body(from: "ComputerUsePostActionWait.wait(waitAfterMilliseconds,", to: "} catch")
+        check("an input action checks the grant while it waits, before its follow-up capture and before returning it",
+              recheckedWait.contains("recheck: {") && recheckedWait.contains(recheck) && followUp.count == 2
+              && followUp[0].components(separatedBy: recheck).count == 3
+              && (followUp[1].components(separatedBy: "return try computerUseResponse(").first?.contains(recheck) ?? false))
         let poll = body(from: "private func waitPollObservation(", to: "private func wait(_ args").components(separatedBy: "= search(scope")
         check("mac_wait checks the grant before and after every search",
               poll.count == 2 && poll.allSatisfy { $0.contains(recheck) })
