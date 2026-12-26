@@ -167,7 +167,7 @@ To opt in to keeping a background window available while covered, pass `keep_ali
 
 The default display capture returns a JPEG. Naming an `app` in this mode activates it before capture. For a background visual check, pass `app`, `background: true` and the window ref from `mac_window list`. This needs Accessibility and Screen Recording. While the [Screen Curtain](#mac_curtain_status) is active, a display capture without `app` shows the desktop beneath it and pointer input stays paused.
 
-When ScreenCaptureKit reports a reduced frame, the server can try SkyLight for the same window. It checks the window’s identity and full image dimensions before returning coordinates. If Stage Manager supplies only a thumbnail, use the app’s AX controls. Choose points directly in the returned window image, including on Retina displays.
+When ScreenCaptureKit reports a reduced frame, the server can try SkyLight for the same window. It checks the window’s identity and full image dimensions before returning coordinates. If Stage Manager supplies only a thumbnail, the screenshot is refused and the error lists what to try: the app’s AX controls first, then `mac_agent_display` if you have turned it on, and last a foreground screenshot, which brings the app to the front. Choose points directly in the returned window image, including on Retina displays.
 
 | Parameter | Type | Notes |
 | --- | --- | --- |
@@ -571,7 +571,7 @@ Experimental, and off until you turn on **Allow Moving Windows to an Agent Displ
 | `action` | Required | Notes |
 | --- | --- | --- |
 | `list` | None | Lists the saved restore records |
-| `move` | `bundle_id`, `pid`, `window_id` | Take all three from one fresh `mac_computer_use` screenshot. Returns a `record_id` |
+| `move` | `bundle_id`, `pid`, `window_id` | Take all three from one fresh `mac_window` list or `mac_computer_use` screenshot. A Stage Manager thumbnail cannot be captured, so use the list for it. Returns a `record_id` |
 | `restore` | `record_id` | Returns the window to its original place |
 
 Every move or restore invalidates earlier screenshot IDs, so take a new screenshot afterwards. If a window is left behind, choose **Restore Parked Windows…** in the MacControl menu. That needs control to be with MacControl; if you have taken control, return it first.

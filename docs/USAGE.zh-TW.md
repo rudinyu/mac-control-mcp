@@ -171,7 +171,7 @@ Anthropic `computer_toolset_20260801` 的 `zoom` 可在目前截圖中讀取局�
 
 預設會將指定顯示器擷取為 JPEG，在此模式指定 `app` 會先將它切到前景。要在背景查看畫面，請提供 `app`、`background: true` 和 `mac_window list` 取得的視窗 ref。這需要輔助使用和螢幕錄製權限。啟用螢幕簾幕時，省略 `app` 可擷取簾幕底下的桌面，游標操作會暫停。
 
-當 ScreenCaptureKit 回報縮小的視窗時，工具可透過 SkyLight 再擷取同一個視窗。確認視窗身分和完整影像尺寸後，才會提供可操作的座標。幕前調度只提供縮圖時，可繼續用該 App 的 AX 控制項。在 Retina 顯示器上也請直接以回傳影像的解析度選點。
+當 ScreenCaptureKit 回報縮小的視窗時，工具可透過 SkyLight 再擷取同一個視窗。確認視窗身分和完整影像尺寸後，才會提供可操作的座標。幕前調度只提供縮圖時會拒絕截圖，錯誤訊息會依序列出可用的做法：先用該 App 的 AX 控制項；已開啟代理顯示器時可用 `mac_agent_display`；最後才是會把 App 切到前景的前景截圖。在 Retina 顯示器上也請直接以回傳影像的解析度選點。
 
 | 參數 | 型別 | 說明 |
 | --- | --- | --- |
@@ -594,7 +594,7 @@ fixture binary 和同目錄的 `mac-control-mcp` server 是兩個獨立程序，
 | `action` | 必填 | 說明 |
 | --- | --- | --- |
 | `list` | 無 | 列出已保存的復原紀錄 |
-| `move` | `bundle_id`、`pid`、`window_id` | 三者都取自同一次新的 `mac_computer_use` 截圖。回傳 `record_id` |
+| `move` | `bundle_id`、`pid`、`window_id` | 三者都取自同一次新的 `mac_window` 清單或 `mac_computer_use` 截圖。幕前調度的縮圖無法截圖，請用清單。回傳 `record_id` |
 | `restore` | `record_id` | 把視窗移回原位 |
 
 每次搬移或復原都會使先前的截圖 ID 失效，之後要重新截圖。若視窗留在虛擬顯示器上，可在 MacControl 選單選擇「復原移至代理顯示器的視窗…」；此時控制權必須在 MacControl，若你已接手控制，請先交還。

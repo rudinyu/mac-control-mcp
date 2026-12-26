@@ -116,6 +116,22 @@ struct SkyLightWindowCaptureTests {
             "a recovered Stage Manager backing image should map to its native point dimensions"
         )
 
+        precondition(
+            SkyLightWindowCapture.isShownAsThumbnail(shown: stageManagerPresentation, full: stageManagerBacking),
+            "a window shown at a fraction of its real size should get the thumbnail guidance"
+        )
+        precondition(
+            !SkyLightWindowCapture.isShownAsThumbnail(shown: stageManagerBacking, full: stageManagerBacking)
+                && !SkyLightWindowCapture.isShownAsThumbnail(
+                    shown: CGRect(x: 12, y: 40, width: 107, height: 766), full: stageManagerBacking)
+                && !SkyLightWindowCapture.isShownAsThumbnail(shown: .null, full: stageManagerBacking),
+            "a full-size, partly narrower, or invalid frame should keep the general guidance"
+        )
+        let guidance = SkyLightWindowCapture.thumbnailGuidance
+        let routes = ["mac_ax_action", "mac_agent_display", "background:false"].map { guidance.range(of: $0)?.lowerBound }
+        precondition(routes.allSatisfy { $0 != nil } && routes.compactMap { $0 } == routes.compactMap { $0 }.sorted(),
+                     "the guidance should name Accessibility first and the route that changes the foreground app last")
+
         let fixtureWindow = CGRect(x: 90, y: 120, width: 520, height: 312)
         precondition(
             SkyLightWindowCapture.verifiedNativeWindowOutputSize(
