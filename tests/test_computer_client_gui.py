@@ -652,7 +652,7 @@ def _run_live(server: Path) -> tuple[str, bool]:
             openai_click = openai.handle_call(
                 _openai_call(uuid.uuid4().hex, {
                     "type": "click", "button": "left",
-                    "x": first_target["x"], "y": first_target["y"], "keys": ["SHIFT"],
+                    "x": round(first_target["x"]), "y": round(first_target["y"]), "keys": ["SHIFT"],
                 }),
             )
             if not transport.records[-1].get("input_screenshot_id") \
@@ -706,7 +706,7 @@ def _run_live(server: Path) -> tuple[str, bool]:
 
             anthropic_click = anthropic.handle_response(
                 _anthropic_call(uuid.uuid4().hex, "left_click", {
-                    "coordinate": [anthropic_target["x"], anthropic_target["y"]],
+                    "coordinate": [round(anthropic_target["x"]), round(anthropic_target["y"])],
                 }),
             )
             if not transport.records[-1].get("input_screenshot_id") \

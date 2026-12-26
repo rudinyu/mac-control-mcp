@@ -70,7 +70,7 @@ def assert_two_changed_regions(stability: Any) -> dict[str, Any]:
     if not isinstance(pixel_diff, dict):
         raise AssertionError("Changed-region wait omitted its requested pixel diff")
     regions = pixel_diff.get("regions")
-    if not isinstance(regions, list) or len(regions) != 2 \
+    if not isinstance(regions, list) or len(regions) < 2 \
             or pixel_diff.get("regions_truncated") is not False:
         # Only numbers from the synthetic fixture.
         raise AssertionError("Changed-region wait did not return two complete components: "
@@ -105,8 +105,21 @@ def assert_two_changed_regions(stability: Any) -> dict[str, Any]:
         parts.append(bounds_for(region.get("bounds")))
     if sum(counts) != aggregate_count:
         raise AssertionError("Component counts did not sum to the aggregate")
+
+    # Scaling the capture down blurs a patch's edge, which can leave single pixels apart from it, inside its bounds.
+    def is_edge_fragment(index: int) -> bool:
+        left, top, right, bottom = parts[index]
+        return counts[index] <= 2 and any(
+            counts[other] > 100 and outer[0] <= left and outer[1] <= top and right <= outer[2] and bottom <= outer[3]
+            for other, outer in enumerate(parts))
+
     if [(bounds[1], bounds[0]) for bounds in parts] != sorted((bounds[1], bounds[0]) for bounds in parts):
         raise AssertionError("Changed regions were not ordered top-to-bottom then left-to-right")
+    patches = [index for index in range(len(parts)) if not is_edge_fragment(index)]
+    if len(patches) != 2:
+        raise AssertionError("Changed-region wait did not return exactly two patches: "
+                             + json.dumps(pixel_diff, sort_keys=True)[:2000])
+    parts, counts = [parts[index] for index in patches], [counts[index] for index in patches]
     first, second = parts
     if first[0] < second[2] and second[0] < first[2] \
             and first[1] < second[3] and second[1] < first[3]:
@@ -857,6 +870,20 @@ class RegionWaitGeometryContractTests(unittest.TestCase):
         invalid = {**valid, "pixel_diff": {**valid["pixel_diff"], "regions_truncated": True}}
         with self.assertRaises(AssertionError):
             assert_two_changed_regions(invalid)
+
+        # Reported by a live run on 2026-12-26.
+        def region(count: int, x: int, y: int, size: int) -> dict[str, Any]:
+            return {"changed_pixel_count": count, "bounds": {"x": x, "y": y, "width": size, "height": size}}
+        patches = [region(441, 82, 76, 22), region(1, 82, 95, 1), region(473, 132, 108, 22)]
+        live = {**valid, "pixel_diff": {"changed_pixel_count": 915, "regions_truncated": False, "regions": patches,
+                                        "bounds": {"x": 82, "y": 76, "width": 72, "height": 54}}}
+        self.assertEqual(assert_two_changed_regions(live)["region_pixel_counts"], [441, 473])
+        for stray in (region(1, 120, 95, 1), region(9, 90, 95, 3)):
+            count = 914 + stray["changed_pixel_count"]
+            broken = {**live, "pixel_diff": {**live["pixel_diff"], "changed_pixel_count": count,
+                                             "regions": [patches[0], stray, patches[2]]}}
+            with self.assertRaisesRegex(AssertionError, "exactly two patches"):
+                assert_two_changed_regions(broken)
 
 
 class RegionWaitGUIAcceptance(unittest.TestCase):

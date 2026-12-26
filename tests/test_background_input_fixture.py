@@ -2676,10 +2676,13 @@ def main():
             if sky_target["clicked"] is not True or not sky_target["text_visible"] or not sky_target["enter_visible"]:
                 raise AssertionError("Explicit SkyLight screenshot did not show the fixture's current responder state")
 
-            def assert_sky_click_refused(arguments, expected_code, label):
+            # The app policy may refuse an app that does not own the screenshot before the screenshot is checked.
+            other_app_codes = ("STALE_SCREENSHOT", "PERMISSION_DENIED")
+
+            def assert_sky_click_refused(arguments, expected_codes, label):
                 _, error = mcp.call("mac_mouse", arguments)
-                if error is None or error.get("code") != expected_code:
-                    raise AssertionError(f"{label} was not refused as {expected_code}: {error!r}")
+                if error is None or error.get("code") not in expected_codes:
+                    raise AssertionError(f"{label} was not refused as {expected_codes}: {error!r}")
                 assert_input_refused(error, label)
                 after = await_receipt(mouse_down=2, mouse_up=2, clicks=2,
                                       text=unicode_text, enters=1,
@@ -2697,7 +2700,7 @@ def main():
                 "app": bundle_id, "background": True,
                 "screenshot_id": sky_capture["screenshot_id"], "method": "sky_click",
             }
-            assert_sky_click_refused(sky_base, "STALE_SCREENSHOT",
+            assert_sky_click_refused(sky_base, ("STALE_SCREENSHOT",),
                                      "SkyLight click using the ID invalidated by a failed capture")
             # Every input call ends the screenshots taken before it, even when it is refused, so each check starts
             # from its own capture. Calls without app or background:true are left out: MacControl would first ask
@@ -2715,17 +2718,17 @@ def main():
 
             missing_screenshot = fresh_sky_base()
             missing_screenshot.pop("screenshot_id")
-            assert_sky_click_refused(missing_screenshot, "STALE_SCREENSHOT", "SkyLight click without a fresh screenshot_id")
+            assert_sky_click_refused(missing_screenshot, ("STALE_SCREENSHOT",), "SkyLight click without a fresh screenshot_id")
             wrong_app = {**fresh_sky_base(), "app": f"tw.com.eaman.MacControlTest.backgroundfixture.wrong.{suffix}"}
-            assert_sky_click_refused(wrong_app, "STALE_SCREENSHOT", "SkyLight click with another app's screenshot")
-            assert_sky_click_refused({**fresh_sky_base(), "x": -1}, "INVALID_ARGS",
+            assert_sky_click_refused(wrong_app, other_app_codes, "SkyLight click with another app's screenshot")
+            assert_sky_click_refused({**fresh_sky_base(), "x": -1}, ("INVALID_ARGS",),
                                      "SkyLight click outside the captured window")
 
             # Replacing the screenshot invalidates the old ID before any effect. A new capture then authorizes a
             # single SkyLight click, and separate fresh captures authorize Unicode text and Enter.
             replaced = fresh_sky_base()
             fresh_sky_base()
-            assert_sky_click_refused(replaced, "STALE_SCREENSHOT", "SkyLight click with a replaced screenshot_id")
+            assert_sky_click_refused(replaced, ("STALE_SCREENSHOT",), "SkyLight click with a replaced screenshot_id")
             latest = fresh_sky_base(full_resolution=True)
 
             cursor_before_sky = cursor_sample(mcp)
@@ -2749,10 +2752,10 @@ def main():
                 raise AssertionError("Fresh SkyLight screenshot did not show the single target click")
 
             sky_text = "SkyLight-視覺輸入-1234567890123456789"
-            def assert_sky_key_refused(arguments, expected_code, label):
+            def assert_sky_key_refused(arguments, expected_codes, label):
                 _, error = mcp.call("mac_type_text", arguments)
-                if error is None or error.get("code") != expected_code:
-                    raise AssertionError(f"{label} was not refused as {expected_code}: {error!r}")
+                if error is None or error.get("code") not in expected_codes:
+                    raise AssertionError(f"{label} was not refused as {expected_codes}: {error!r}")
                 assert_input_refused(error, label, "keyboard")
                 after = await_receipt(mouse_down=3, mouse_up=3, clicks=3,
                                       text=unicode_text, enters=1, focused=True, settle=0.3)
@@ -2769,19 +2772,19 @@ def main():
                 "app": bundle_id, "screenshot_id": after_sky_click["screenshot_id"],
                 "key_method": "sky_key", "text": sky_text,
             }
-            assert_sky_key_refused(missing_key_background, "INVALID_ARGS", "SkyLight keyboard input without background:true")
+            assert_sky_key_refused(missing_key_background, ("INVALID_ARGS",), "SkyLight keyboard input without background:true")
             fresh_key_screenshot()
             missing_key_screenshot = {
                 "app": bundle_id, "background": True,
                 "key_method": "sky_key", "text": sky_text,
             }
-            assert_sky_key_refused(missing_key_screenshot, "STALE_SCREENSHOT", "SkyLight keyboard input without screenshot_id")
+            assert_sky_key_refused(missing_key_screenshot, ("STALE_SCREENSHOT",), "SkyLight keyboard input without screenshot_id")
             wrong_key_app = {
                 "app": f"tw.com.eaman.MacControlTest.backgroundfixture.wrong.{suffix}",
                 "background": True, "screenshot_id": fresh_key_screenshot(),
                 "key_method": "sky_key", "text": sky_text,
             }
-            assert_sky_key_refused(wrong_key_app, "STALE_SCREENSHOT", "SkyLight keyboard input with another app's screenshot")
+            assert_sky_key_refused(wrong_key_app, other_app_codes, "SkyLight keyboard input with another app's screenshot")
             type_screenshot_id = fresh_key_screenshot()
             sky_typed, sky_type_error = mcp.call("mac_type_text", {
                 "app": bundle_id, "background": True,
