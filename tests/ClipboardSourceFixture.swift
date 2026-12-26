@@ -10,7 +10,7 @@ private enum ClipboardSourceFixtureConfig {
     static let bundleIDKey = "MACCONTROLClipboardFixtureBundleID"
     static let runOptInKey = "MACCONTROLClipboardFixtureRunOptIn"
     static let idleAttestedKey = "MACCONTROLClipboardFixtureIdleAttested"
-    static let dedicatedAccountAttestedKey = "MACCONTROLClipboardFixtureDedicatedAccountAttested"
+    static let clipboardMayBeReplacedKey = "MACCONTROLClipboardFixtureClipboardMayBeReplaced"
 
     static let pngData = Data(base64Encoded:
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX3sAAAAASUVORK5CYII="
@@ -57,7 +57,7 @@ private final class ClipboardSourceFixtureAppDelegate: NSObject, NSApplicationDe
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard ClipboardSourceFixtureConfig.trueValue(ClipboardSourceFixtureConfig.runOptInKey),
               ClipboardSourceFixtureConfig.trueValue(ClipboardSourceFixtureConfig.idleAttestedKey),
-              ClipboardSourceFixtureConfig.trueValue(ClipboardSourceFixtureConfig.dedicatedAccountAttestedKey),
+              ClipboardSourceFixtureConfig.trueValue(ClipboardSourceFixtureConfig.clipboardMayBeReplacedKey),
               let bundleID = info[ClipboardSourceFixtureConfig.bundleIDKey] as? String,
               Bundle.main.bundleIdentifier == bundleID,
               let receiptPath = info[ClipboardSourceFixtureConfig.receiptKey] as? String,
@@ -132,7 +132,7 @@ private final class ClipboardSourceFixtureAppDelegate: NSObject, NSApplicationDe
         stopTimer = nil
         writeReceipt(seedReady: seedChangeCount != nil, message: "fixture_stopped")
         // Deliberately do not clear, restore, or reseed the pasteboard. Any synthetic item or
-        // later change is left in the dedicated disposable account for the operator to manage.
+        // later change is left for the operator to manage.
         NSApp.terminate(nil)
     }
 
@@ -168,7 +168,7 @@ struct ClipboardSourceFixtureMain {
         }
         guard ClipboardSourceFixtureConfig.trueValue(ClipboardSourceFixtureConfig.runOptInKey),
               ClipboardSourceFixtureConfig.trueValue(ClipboardSourceFixtureConfig.idleAttestedKey),
-              ClipboardSourceFixtureConfig.trueValue(ClipboardSourceFixtureConfig.dedicatedAccountAttestedKey) else {
+              ClipboardSourceFixtureConfig.trueValue(ClipboardSourceFixtureConfig.clipboardMayBeReplacedKey) else {
             exit(78)
         }
         if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--seed-count-unchanged",
