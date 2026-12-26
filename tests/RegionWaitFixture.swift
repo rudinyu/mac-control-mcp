@@ -352,6 +352,8 @@ private final class RegionWaitFixtureDelegate: NSObject, NSApplicationDelegate {
         let receiptURL = URL(fileURLWithPath: receiptPath)
         let window = NSWindow(contentRect: appKitFrame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
+        // The opening animation briefly makes the window wider and smaller than its real frame.
+        window.animationBehavior = .none
         window.isOpaque = true
         window.hasShadow = false
         window.ignoresMouseEvents = true

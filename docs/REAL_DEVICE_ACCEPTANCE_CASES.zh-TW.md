@@ -244,6 +244,7 @@
 
 ### INPUT-BG-01：合成 AppKit 背景 AX 與鍵鼠接收
 
+- **重跑（2026-12-26，已公證的 0.128.66／build 298，macOS 27.3，合成小程式，改用 `tw.com.eaman.MacControlTest.` 識別碼後由使用者執行並允許）：PASS。**先前幾次停下都是測試程式的問題：勾選框點在文字外、重複使用已失效的截圖、拒絕代碼的預期過舊，以及 fixture 收到沒有座標（NaN）的事件後就寫不出收據，看起來像 `sky_click` 沒有送達。另一個診斷小程式在同一種視窗上收到 4/4 次 `sky_click`，之後都恢復非使用中；一般視窗因截不到完整影像，沒有測到。產品程式沒有改。
 - **視窗仍可見、只有 AX 參照過期時的截圖備援（2026-12-25，已公證安裝的 0.128.50／build 282，macOS 27.3，合成小程式）：PASS。**截圖後，小程式暫時改變視窗的 AX 角色，再讀一次讓該參照回 `STALE_REF`，然後改回來；視窗沒有移動或關閉。以原截圖呼叫背景 `mac_mouse`，畫面恰好收到一次按下與放開；另一次以相同做法呼叫 `mac_key`，`k` 恰好收到一次。前景都沒有改變。
 - **AX ref 過期後的截圖備援（2026-12-23，已安裝的 0.128.35／build 267，macOS 27.3，合成小程式）：FAIL，KNOWN ISSUE。**截圖後，小程式用一個外觀、標題與位置相同的新視窗取代原視窗，原視窗已不在畫面上。以舊截圖呼叫背景 `mac_mouse` 時，工具仍向舊視窗送出一次點擊，回報 `delivered="unknown"`，沒有先拒絕。新舊視窗的 checkbox 都沒有收到。讀程式的判斷：`requireScreenshotWindowIdentityStillCurrent` 只在沒有 AX element 時檢查視窗仍在畫面上，而 ScreenCaptureKit 清單包含已隱藏的視窗。視窗仍可見、只有 ref 過期的正向情況未測到。由對話直接呼叫工具，未使用案例的 runner。 0.128.36 的備援一律先確認擷取的視窗仍在畫面上，否則回 `STALE_SCREENSHOT`。2026-12-24 以已安裝的 0.128.36／build 268 重測 PASS：同一情況回「captured window is no longer on screen」，沒有送出事件；重新截圖後的對照點擊，checkbox 恰好切換一次。
 - **狀態：PARTIAL PASS（2026-12-21：標準 fixture 背景 AX／明確截圖滑鼠與鍵盤已通過；repo-built server 的 AX-opaque Computer Use 完整 runner PASS）。**native checkbox 的 auto `mac_mouse` 本次走 AXPress 並讀回 on，因此該自動 fallback 分支沒有被觸發；同一 fixture 另以明確 `method=mouse` 與 AX-opaque `mac_computer_use` 驗證視覺路徑。入口：[`tests/test_background_input_fixture.py`](../tests/test_background_input_fixture.py)。runner 對確認未送達的 `APP_NOT_FOUND` 有 exact-path fallback 合約測試；若 fallback 被使用，`mac_launch_app` 冷啟動與 reuse 不算驗收。
@@ -289,6 +290,7 @@
 
 ### OBS-02：動作結果未知後只觀察，不重送輸入
 
+- **重跑（2026-12-26，已公證的 0.128.66／build 298，macOS 27.3，合成小程式，改用 `tw.com.eaman.MacControlTest.` 識別碼後由使用者執行並允許）：PASS。**
 - **實機結果（2026-12-23，已安裝的 0.128.34／build 266，macOS 27.3，合成小程式）：PASS。**背景點擊、3 個字元與 Enter 在接收端各恰好一次；Enter 回覆 `OUTCOME_UNKNOWN`，之後只截圖，3 秒後讀到 `DELIVERED`，Enter 次數仍為 1，前景與游標未變。由對話直接呼叫工具，未使用案例的 runner。
 - **較早的狀態（目前結果以本案例的實機紀錄與文件開頭的清單為準）：runner 與離線前置條件分類已完成；live GUI acceptance 受環境阻擋。**入口：[`tests/test_delayed_enter_observation.py`](../tests/test_delayed_enter_observation.py)。
 - **環境與前置條件：**ACC-PRE-01 通過；登入中的同一桌面已解鎖、Screen Curtain 關閉，該 server 的 Screen Recording 與 Accessibility 已授權；`$PWD/.build/mac-control-mcp` 是新建 server。桌面保持閒置，測試會建置並啟動唯一 UUID 的本機合成 AppKit fixture。權限缺失、server 看不到登入桌面或 Launch Services 找不到 fixture 時只記 `SKIP`。
@@ -677,6 +679,7 @@
 
 ### REGION-01：合成區域文字／像素差異與有界等待
 
+- **重跑（2026-12-26，專案自己的 0.128.66 建置，未公證，macOS 27.3，合成小程式，改用 `tw.com.eaman.MacControlTest.` 識別碼後由使用者執行並允許）：PASS。**動畫不停時，在 1.6 秒期限有界停止，沒有發出新的截圖 ID。
 - **實機結果（2026-12-23，已安裝的 0.128.34／build 266，macOS 27.3，合成小程式）：PASS。**動畫持續時不回報穩定，3 秒後出現 `READY TEXT` 才成功；動畫不停時在 2 秒期限回 `TIMEOUT`，沒有發出新截圖 ID；區域外的動畫不影響結果。由對話直接呼叫工具，未使用案例的 runner。
 - **較早的狀態（目前結果以本案例的實機紀錄與文件開頭的清單為準）：BLOCKED（GUI fixture 曾在進入 wait 前因遮擋／尺寸無法證明而安全 SKIP）；本次結果：SAFE SKIP（2026-12-18；MCP 子程序無法確認桌面解鎖）。**入口：[`tests/test_region_wait_gui.py`](../tests/test_region_wait_gui.py)。
 - **環境與前置條件：**解鎖、閒置桌面及已授權的同登入 session server；合成 RegionWait fixture 完全位於指定 anchor window 之下且 WindowServer 能確認 z-order。
@@ -688,6 +691,7 @@
 
 ### REGION-02：`wait_region` 分離變更區域清單
 
+- **重跑（2026-12-26，專案自己的 0.128.66 建置，未公證，macOS 27.3，合成小程式，改用 `tw.com.eaman.MacControlTest.` 識別碼後由使用者執行並允許）：PASS。**恰好兩個區域，像素數 441＋473，總數 915；差的 1 個像素是截圖縮放在邊緣留下的，測試現在容許這種碎片。
 - **實機結果（2026-12-23，已安裝的 0.128.34／build 266，macOS 27.3，合成小程式）：PASS。**恰好回報兩個區域，順序由上到下；像素數 1066＋1662＝2728，與總數相符，聯集範圍一致，`regions_truncated=false`。由對話直接呼叫工具，未使用案例的 runner。
 - **較早的狀態（目前結果以本案例的實機紀錄與文件開頭的清單為準）：READY FOR FUTURE OPT-IN；本次結果：NOT RUN（本次未開啟 GUI）。**入口：[`tests/test_region_wait_gui.py`](../tests/test_region_wait_gui.py) 的 opt-in acceptance。此項延伸 REGION-01，不代表該案例的其他驗收已通過。
 - **環境與前置條件：**解鎖且有人看顧的閒置桌面、已具備權限的同登入 session server，以及可完整遮在當前 anchor 視窗下的合成 RegionWait fixture。桌面、前景 PID、游標、anchor／fixture 幾何與 z-order 都必須由既有 preflight 證明；不可為測試移動使用者視窗、變更權限或開啟權限提示。
@@ -712,6 +716,7 @@
 
 ### AX-TEXT-01：合成文字編輯器精確選取範圍／游標位置
 
+- **重跑（2026-12-26，專案自己的 0.128.66 建置，未公證，macOS 27.3，合成小程式，改用 `tw.com.eaman.MacControlTest.` 識別碼後由使用者執行並允許）：PASS。**
 - **組合字（2026-12-23，已安裝的 0.128.35／build 267，macOS 27.3，合成小程式）：PASS。**欄位含兩個 `x`＋U+0302；以前文指定第二個，選取為 UTF-16 (8, 2)，與接收端一致，內容不變。只選 `x` 會切開組合字，回 `INVALID_ARGS`；沒有前後文時因重複而拒絕。由對話直接呼叫工具，未使用案例的 runner。
 - **實機結果（2026-12-23，已安裝的 0.128.34／build 266，macOS 27.3，合成小程式）：PASS（組合字未測）。**含 emoji 的文字中，第二個「目標句」選取為 UTF-16 (16, 3)，游標放在其前方為 (16, 0)，與接收端一致；沒有前後文時因重複而拒絕。原本含組合字的欄位因操作端只能送出單一字元形式，精確比對後拒絕，沒有改變選取。由對話直接呼叫工具，未使用案例的 runner。
 - **較早的狀態（目前結果以本案例的實機紀錄與文件開頭的清單為準）：NOT RUN（live receiver acceptance 尚未執行）。**runner 有 guarded exact-path fallback：只有 `mac_launch_app` 明確回 `APP_NOT_FOUND` 且 `delivered:false`，並確認桌面、前景、游標與唯一 UUID fixture path 均未變時，才用 `/usr/bin/open -g -n` 啟動一次。使用 fallback 時不代表 `mac_launch_app` cold launch／reuse 已驗收。入口：[`tests/test_ax_text_selection_gui.py`](../tests/test_ax_text_selection_gui.py)。
@@ -1047,7 +1052,7 @@
 - **GUI runner 實機紀錄（2026-12-26，已公證的 0.128.66／build 298，macOS 27.3，使用者在平常的帳戶執行，並事先同意覆蓋剪貼簿）：PNG、RTF 各一輪皆 PASS。**
   - 兩輪都回報 `OUTCOME_UNKNOWN`、`event_posted=true`、`delivered=unknown`、`verified=false`；receiver 收到 0 次 Command-V；`clipboard_restored=true`；前景與游標不變；fixture 已清除。
   - 不代表貼上成功，也不測受控的剪貼簿更新競態。
-  - 前兩次執行因測試程式的問題失敗，產品行為正確：fixture 的 bundle ID 以 `tw.com.eaman.MacControl.` 開頭，被當成 MacControl 本身而直接拒絕；fixture 沒有 Dock 圖示，`mac_screenshot` 找不到。六個 GUI 測試檔與一個 fixture 原始檔的 bundle ID 都改為 `tw.com.eaman.MacControlTest.`，其他 GUI runner 改名後只跑過離線測試。
+  - 前兩次執行因測試程式的問題失敗，產品行為正確：fixture 的 bundle ID 以 `tw.com.eaman.MacControl.` 開頭，被當成 MacControl 本身而直接拒絕；fixture 沒有 Dock 圖示，`mac_screenshot` 找不到。六個 GUI 測試檔與一個 fixture 原始檔的 bundle ID 都改為 `tw.com.eaman.MacControlTest.`，其他 GUI runner 改名後，2026-12-26 已實機重跑並通過，只有 `test_window_occlusion_keep_alive.py` 因幕前調度開啟而沒有跑。
 - **GUI runner 通過標準已修正（2026-12-23；當時未實機執行）：**合成 receiver 不會插入任何內容，不論是否收到 Command-V，文字與游標都不變，所以 runner 現在只接受「沒有貼進去」的如實回報：`OUTCOME_UNKNOWN`、`event_posted=true`、`delivered=unknown`、`verified=false`，且剪貼簿已還原或回報保留了較新的內容。工具回報成功即為 FAIL。receiver 收到零次或一次 Command-V 都可接受，兩次以上為 FAIL。離線 contracts 11 項 PASS。
 - **較早的狀態（目前結果以本案例的實機紀錄與文件開頭的清單為準）：PARTIAL LOCAL PASS（named-board source integration focused run：PASS；GUI payload consumption／receiver readback：NOT RUN）。**`MACCONTROL_RUN_NAMED_PASTEBOARD_SOURCE_TESTS=1` 明確 opt-in 執行 production `ClipboardFilePayload.readClipboard(formatName:from:)`；它只使用 UUID-unique synthetic named pasteboard，驗證 PNG／RTF bytes、`sourceChangeCount` 與 read-only operation 前後 board state。本機 host-permitted focused command：`MACCONTROL_RUN_NAMED_PASTEBOARD_SOURCE_TESTS=1 /Users/rudin_yu/codexworkspace/mac-control-mcp/.build/clipboard-source-baseline-default.lsPRpp/clipboard-file-transfer-tests`，輸出 `Named-pasteboard source integration passed.`；default-off focused compile/test 也 PASS。這項測試不啟動 MCP server、GUI 或 receiver，不讀寫 `NSPasteboard.general`、不送 Cmd-V、不碰第三方 App。changeCount race 仍由 deterministic injected-count unit tests 覆蓋，不以時序競爭測試模擬。`tests/test_clipboard_source_fixture_runner.py` 的 9 項 offline contracts 與完整本機 `scripts/ci.sh` 的既有通過紀錄不變；實際 payload consumption 與 receiver readback 仍未執行／屬 known issue。
 - **環境與前置條件：**named-board integration 使用固定合成 PNG／RTF 與唯一 UUID 命名的 pasteboard，需明確設置 `MACCONTROL_RUN_NAMED_PASTEBOARD_SOURCE_TESTS=1` 並在可用的 AppKit pasteboard service 中執行。上述 host-permitted focused command 已 PASS，不需專用登入帳戶或 MCP／GUI。若要另跑 GUI receiver runner，須在專用、可丟棄的測試帳戶，或帳戶使用者已同意失去目前剪貼簿內容的帳戶執行，並先由操作者明確設置 `MACCONTROL_RUN_CLIPBOARD_SOURCE_FIXTURE=1`、`MACCONTROL_CLIPBOARD_SOURCE_FIXTURE_USER_IDLE=1`，以及 `MACCONTROL_CLIPBOARD_SOURCE_FIXTURE_DEDICATED_ACCOUNT=1` 或 `MACCONTROL_CLIPBOARD_SOURCE_FIXTURE_REPLACE_MY_CLIPBOARD=1`，以及此 checkout `.build/` 內的本機 MCP server 和 `MACCONTROL_CLIPBOARD_SOURCE_FIXTURE_FORMAT=png` 或 `rtf`。runner 不驗證聲明；聲明必須屬實。任何一項缺少時，在啟動 server、fixture、輸入或存取 general pasteboard 前安全 skip。
@@ -1058,6 +1063,7 @@
 
 ### ADAPTER-01：OpenAI／Claude 格式的本機合成 request mapping
 
+- **重跑（2026-12-26，已公證的 0.128.66／build 298，macOS 27.3，合成小程式，改用 `tw.com.eaman.MacControlTest.` 識別碼後由使用者執行並允許）：PASS。**OpenAI 格式的 Shift 點擊與 Anthropic 格式的點擊都各送達一次，前景 App 與游標不變。
 - **2026-12-26 Python 直接連線的點擊與拖放（已公證安裝的 0.128.58／build 290，macOS 27.3，記錄滑鼠事件的合成小程式，使用者在有輔助使用權限的終端機面板執行）：先 FAIL，修正後 PASS（5/5）。**
   - **先 FAIL（兩次都是 0/5）：**點擊與拖放都正確送達小程式，但 adapter 回報結果不明並停下。MacControl 對每次已送出的輸入都附上 `OUTCOME_UNKNOWN`（已送出、效果未驗證），adapter 卻把任何 `code` 當成失敗；離線假伺服器沒有這個欄位，所以沒有發現。
   - **修正：**adapter 接受這個代碼，其他代碼仍停下；離線假伺服器改為和真實回應一致。

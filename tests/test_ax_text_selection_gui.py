@@ -36,7 +36,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
-from protocol_environment import NO_DESKTOP_SESSION, desktop_session_missing, waits_for_approval
+from protocol_environment import NO_DESKTOP_SESSION, approve_before_launch, desktop_session_missing, waits_for_approval, wait_until_left_alone
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -440,9 +440,10 @@ def require_original_foreground(mcp: MCPStdio, *, bundle_id: str, name: str, pid
     status = require_success(mcp, "mac_status", {})
     if status.get("screen_locked") is not False or status.get("curtain_state") != "off":
         raise unittest.SkipTest("The session lock or Screen Curtain state changed; stopping safely")
-    if (status.get("frontmost_bundle_id") != bundle_id or status.get("frontmost_app") != name
-            or sample_cursor(status) != cursor):
-        raise unittest.SkipTest("The real foreground or pointer changed; stopping without another AX request")
+    front_changed = status.get("frontmost_bundle_id") != bundle_id or status.get("frontmost_app") != name
+    if front_changed or sample_cursor(status) != cursor:
+        raise unittest.SkipTest("The real foreground or pointer changed; stopping without another AX request: "
+                                f"foreground_changed={front_changed}, pointer {cursor} to {sample_cursor(status)}")
 
     apps_result = require_success(mcp, "mac_list_apps", {})
     active_originals = [item for item in find_app(apps_result, bundle_id) if item.get("active") is True]
@@ -555,10 +556,14 @@ def locate_unique_editor_from_find(find_result: Any) -> tuple[dict[str, Any] | N
         code = fixed_stopped_by(find_result, FIND_STOP_CODES, null_code="unknown")
         suffix = f":{code}" if find_result.get("complete") is not True else ""
         return None, f"field_ambiguous{suffix}"
-    if find_result.get("complete") is not True:
+    # On macOS 27.3 a text view's description and a title-bar button's children always fail to read. Neither can hide
+    # the fixture's only editor, so a found match stands when single unreadable elements are all that was left out.
+    only_unreadable = find_result.get("only_unreadable_elements") is True \
+        and find_result.get("stopped_by") == "read_error" and bool(matches)
+    if find_result.get("complete") is not True and not only_unreadable:
         code = fixed_stopped_by(find_result, FIND_STOP_CODES, null_code="depth_limit")
         return None, f"find_incomplete:{code}"
-    if find_result.get("stopped_by") not in (None, ""):
+    if not only_unreadable and find_result.get("stopped_by") not in (None, ""):
         return None, "find_status_inconsistent"
     if not matches:
         return None, "field_missing"
@@ -591,10 +596,12 @@ def confirm_focused_editor(field: dict[str, Any], find_result: dict[str, Any],
         return None, "focus_snapshot_mismatch"
     if not valid_ref_for_snapshot(field.get("ref"), find_snapshot):
         return None, "field_ref_unavailable"
-    if tree_result.get("truncated") is True:
+    # The same unreadable description; the focused element's role, value, and ref are still checked below.
+    only_unreadable = tree_result.get("stopped_by") == "read_error" and tree_result.get("unanswered") == 0
+    if tree_result.get("truncated") is True and not only_unreadable:
         code = fixed_stopped_by(tree_result, TREE_STOP_CODES, null_code="unknown")
         return None, f"focus_tree_truncated:{code}"
-    if tree_result.get("complete") is not True:
+    if tree_result.get("complete") is not True and not only_unreadable:
         return None, f"focus_tree_incomplete:{tree_incomplete_code(tree_result)}"
     if not isinstance(tree_result.get("tree"), dict):
         return None, "focus_tree_missing"
@@ -966,6 +973,11 @@ class AXFindFocusContractTests(unittest.TestCase):
         self.assertEqual(locate_unique_editor_from_find(depth_limited)[1], "find_incomplete:depth_limit")
         partial_empty = dict(self.find_result, matches=[], complete=False, stopped_by="read_error")
         self.assertEqual(locate_unique_editor_from_find(partial_empty)[1], "find_incomplete:read_error")
+        unreadable = dict(self.find_result, complete=False, stopped_by="read_error", only_unreadable_elements=True)
+        self.assertEqual(locate_unique_editor_from_find(unreadable)[1], "ready")
+        self.assertEqual(locate_unique_editor_from_find(dict(unreadable, matches=[]))[1], "find_incomplete:read_error")
+        window_missing = dict(self.find_result, complete=False, stopped_by="read_error")
+        self.assertEqual(locate_unique_editor_from_find(window_missing)[1], "find_incomplete:read_error")
 
     def test_find_stopped_by_codes_are_fixed(self) -> None:
         for code in ("element_limit", "time_limit", "app_not_answering", "read_error", "match_limit"):
@@ -1029,8 +1041,12 @@ class AXFindFocusContractTests(unittest.TestCase):
 
     def test_shallow_focus_read_reports_fixed_stopped_by(self) -> None:
         field, _ = locate_unique_editor_from_find(self.find_result)
+        unreadable = dict(self.focus_result, complete=False, truncated=True, stopped_by="read_error", unanswered=0)
+        self.assertEqual(confirm_focused_editor(field, self.find_result, unreadable, self.bundle_id)[1], "ready")
+        self.assertEqual(confirm_focused_editor(field, self.find_result, dict(unreadable, focused=None),
+                                                self.bundle_id)[1], "focused_unavailable")
         for code in TREE_STOP_CODES:
-            truncated = dict(self.focus_result, complete=False, truncated=True, stopped_by=code)
+            truncated = dict(self.focus_result, complete=False, truncated=True, stopped_by=code, unanswered=1)
             self.assertEqual(confirm_focused_editor(field, self.find_result, truncated, self.bundle_id)[1],
                              f"focus_tree_truncated:{code}")
         incomplete = dict(self.focus_result, complete=False, truncated=False,
@@ -1125,6 +1141,8 @@ class AXTextSelectionLiveAcceptance(unittest.TestCase):
                 "clientInfo": {"name": "ax-text-selection-gui-acceptance", "version": "1"},
             })
             mcp.notify("notifications/initialized")
+            approve_before_launch(mcp, bundle_id)
+            wait_until_left_alone(mcp)
 
             baseline = require_success(mcp, "mac_status", {})
             if desktop_session_missing(baseline):
@@ -1314,7 +1332,7 @@ class AXTextSelectionLiveAcceptance(unittest.TestCase):
                     self.assertTrue("multiple matching occurrences" in error.get("message", ""),
                                     "The ambiguous target was rejected for an unexpected reason")
                 else:
-                    self.assertTrue("expected_full_text no longer matches" in error.get("message", ""),
+                    self.assertTrue("no longer matches expected_full_text" in error.get("message", ""),
                                     "The stale expected text was rejected for an unexpected reason")
                 rendered_error = json.dumps(error, ensure_ascii=False)
                 self.assertTrue(FIXTURE_VALUE not in rendered_error and TARGET not in rendered_error,

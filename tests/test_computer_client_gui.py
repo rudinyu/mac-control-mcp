@@ -27,7 +27,9 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
 from clients.maccontrol_computer import AnthropicComputerAdapter, OpenAIComputerAdapter  # noqa: E402
-from protocol_environment import NO_DESKTOP_SESSION, desktop_session_missing  # noqa: E402
+from protocol_environment import (  # noqa: E402
+    NO_DESKTOP_SESSION, approve_before_launch, desktop_session_missing, wait_until_left_alone,
+)
 from test_background_input_fixture import (  # noqa: E402
     BUILD_ROOT,
     LSREGISTER,
@@ -146,7 +148,7 @@ def _verify_desktop_unchanged(
     assert_front_unchanged(mcp, foreground[0], foreground[1], bundle_id)
     current_cursor = cursor_sample(mcp)
     if current_cursor is None or current_cursor != cursor:
-        raise AssertionError("The physical cursor changed during the background fixture acceptance")
+        raise AssertionError(f"The physical cursor changed during the background fixture acceptance: {cursor} to {current_cursor}")
 
 
 def _provider_image(result: Any, provider: str) -> bytes:
@@ -582,6 +584,8 @@ def _run_live(server: Path) -> tuple[str, bool]:
                 "clientInfo": {"name": "adapter-local-fixture", "version": "1"},
             })
             mcp.notify("notifications/initialized")
+            approve_before_launch(mcp, bundle_id)
+            wait_until_left_alone(mcp)
 
             foreground, original_cursor = _preflight(mcp, bundle_id)
             existing = require_success(mcp, "mac_list_apps", {}).get("apps", [])
@@ -648,7 +652,7 @@ def _run_live(server: Path) -> tuple[str, bool]:
             openai_click = openai.handle_call(
                 _openai_call(uuid.uuid4().hex, {
                     "type": "click", "button": "left",
-                    "x": first_target["x"], "y": first_target["y"], "keys": ["SHIFT"],
+                    "x": round(first_target["x"]), "y": round(first_target["y"]), "keys": ["SHIFT"],
                 }),
             )
             if not transport.records[-1].get("input_screenshot_id") \
@@ -702,7 +706,7 @@ def _run_live(server: Path) -> tuple[str, bool]:
 
             anthropic_click = anthropic.handle_response(
                 _anthropic_call(uuid.uuid4().hex, "left_click", {
-                    "coordinate": [anthropic_target["x"], anthropic_target["y"]],
+                    "coordinate": [round(anthropic_target["x"]), round(anthropic_target["y"])],
                 }),
             )
             if not transport.records[-1].get("input_screenshot_id") \

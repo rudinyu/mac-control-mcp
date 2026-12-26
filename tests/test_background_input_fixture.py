@@ -38,7 +38,9 @@ import time
 import uuid
 from pathlib import Path
 
-from protocol_environment import NO_DESKTOP_SESSION, desktop_session_missing, waits_for_approval
+from protocol_environment import (
+    NO_DESKTOP_SESSION, approve_before_launch, desktop_session_missing, waits_for_approval, wait_until_left_alone,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1622,6 +1624,11 @@ def run_skylight_only_acceptance(mcp, *, fixture_executable, app, suffix, bundle
     assert_front_unchanged(mcp, original_bundle, original_name, bundle_id)
     if replacement_target["clicked"] or replacement_target["text_visible"] or replacement_target["enter_visible"]:
         raise AssertionError("Replacing the screenshot changed the fixture target")
+    # The refused call also ended the replacement screenshot.
+    replacement_capture, replacement_image = capture_fixture_window(
+        mcp, bundle_id, window_ref, capture_method="skylight")
+    verify_screenshot_marker(fixture_executable, app, suffix, replacement_capture, replacement_image)
+    replacement_target = inspect_fixture_target(fixture_executable, app, replacement_image)
     progress("stale screenshot ID rejected before any fixture event")
 
     pointer_before_click = cursor_sample(mcp)
@@ -2163,6 +2170,8 @@ def main():
             mcp.request("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
                                         "clientInfo": {"name": "background-input-fixture", "version": "1"}})
             mcp.notify("notifications/initialized")
+            approve_before_launch(mcp, bundle_id)
+            wait_until_left_alone(mcp, still_seconds=32)
 
             # Record a known front app before registering or launching the isolated fixture.
             baseline = require_success(mcp, "mac_status", {})
@@ -2667,10 +2676,13 @@ def main():
             if sky_target["clicked"] is not True or not sky_target["text_visible"] or not sky_target["enter_visible"]:
                 raise AssertionError("Explicit SkyLight screenshot did not show the fixture's current responder state")
 
-            def assert_sky_click_refused(arguments, expected_code, label):
+            # The app policy may refuse an app that does not own the screenshot before the screenshot is checked.
+            other_app_codes = ("STALE_SCREENSHOT", "PERMISSION_DENIED")
+
+            def assert_sky_click_refused(arguments, expected_codes, label):
                 _, error = mcp.call("mac_mouse", arguments)
-                if error is None or error.get("code") != expected_code:
-                    raise AssertionError(f"{label} was not refused as {expected_code}: {error!r}")
+                if error is None or error.get("code") not in expected_codes:
+                    raise AssertionError(f"{label} was not refused as {expected_codes}: {error!r}")
                 assert_input_refused(error, label)
                 after = await_receipt(mouse_down=2, mouse_up=2, clicks=2,
                                       text=unicode_text, enters=1,
@@ -2688,48 +2700,39 @@ def main():
                 "app": bundle_id, "background": True,
                 "screenshot_id": sky_capture["screenshot_id"], "method": "sky_click",
             }
-            assert_sky_click_refused(sky_base, "STALE_SCREENSHOT",
+            assert_sky_click_refused(sky_base, ("STALE_SCREENSHOT",),
                                      "SkyLight click using the ID invalidated by a failed capture")
-            sky_capture, sky_png = capture_fixture_window(
-                mcp, bundle_id, window_ref, capture_method="skylight")
-            verify_screenshot_marker(fixture_executable, app, suffix, sky_capture, sky_png)
-            sky_target = inspect_fixture_target(fixture_executable, app, sky_png)
-            sky_base = {
-                "action": "click", "x": sky_target["x"], "y": sky_target["y"],
-                "app": bundle_id, "background": True,
-                "screenshot_id": sky_capture["screenshot_id"], "method": "sky_click",
-            }
-            missing_background = dict(sky_base)
-            missing_background.pop("background")
-            assert_sky_click_refused(missing_background, "INVALID_ARGS", "SkyLight click without background:true")
-            missing_app = dict(sky_base)
-            missing_app.pop("app")
-            assert_sky_click_refused(missing_app, "APP_NOT_FOUND", "SkyLight click without a named app")
-            missing_screenshot = dict(sky_base)
-            missing_screenshot.pop("screenshot_id")
-            assert_sky_click_refused(missing_screenshot, "STALE_SCREENSHOT", "SkyLight click without a fresh screenshot_id")
-            wrong_app = {**sky_base, "app": f"tw.com.eaman.MacControlTest.backgroundfixture.wrong.{suffix}"}
-            assert_sky_click_refused(wrong_app, "STALE_SCREENSHOT", "SkyLight click with another app's screenshot")
-            outside = {**sky_base, "x": -1}
-            assert_sky_click_refused(outside, "INVALID_ARGS", "SkyLight click outside the captured window")
+            # Every input call ends the screenshots taken before it, even when it is refused, so each check starts
+            # from its own capture. Calls without app or background:true are left out: MacControl would first ask
+            # the person for the whole screen, which this test does not need.
+            def fresh_sky_base(**options):
+                capture, png = capture_fixture_window(
+                    mcp, bundle_id, window_ref, capture_method="skylight", **options)
+                verify_screenshot_marker(fixture_executable, app, suffix, capture, png)
+                target = inspect_fixture_target(fixture_executable, app, png)
+                return {
+                    "action": "click", "x": target["x"], "y": target["y"],
+                    "app": bundle_id, "background": True,
+                    "screenshot_id": capture["screenshot_id"], "method": "sky_click",
+                }
 
-            # Replacing the screenshot invalidates the old ID before any effect. The new capture
-            # is the one used for a single SkyLight click, then a separate fresh capture authorizes
-            # Unicode text and another fresh capture authorizes Enter.
-            latest_capture, latest_png = capture_fixture_window(
-                mcp, bundle_id, window_ref, capture_method="skylight", full_resolution=True)
-            verify_screenshot_marker(fixture_executable, app, suffix, latest_capture, latest_png)
-            latest_target = inspect_fixture_target(fixture_executable, app, latest_png)
-            assert_sky_click_refused(
-                {**sky_base, "x": latest_target["x"], "y": latest_target["y"]},
-                "STALE_SCREENSHOT", "SkyLight click with a replaced screenshot_id")
+            missing_screenshot = fresh_sky_base()
+            missing_screenshot.pop("screenshot_id")
+            assert_sky_click_refused(missing_screenshot, ("STALE_SCREENSHOT",), "SkyLight click without a fresh screenshot_id")
+            wrong_app = {**fresh_sky_base(), "app": f"tw.com.eaman.MacControlTest.backgroundfixture.wrong.{suffix}"}
+            assert_sky_click_refused(wrong_app, other_app_codes, "SkyLight click with another app's screenshot")
+            assert_sky_click_refused({**fresh_sky_base(), "x": -1}, ("INVALID_ARGS",),
+                                     "SkyLight click outside the captured window")
+
+            # Replacing the screenshot invalidates the old ID before any effect. A new capture then authorizes a
+            # single SkyLight click, and separate fresh captures authorize Unicode text and Enter.
+            replaced = fresh_sky_base()
+            fresh_sky_base()
+            assert_sky_click_refused(replaced, ("STALE_SCREENSHOT",), "SkyLight click with a replaced screenshot_id")
+            latest = fresh_sky_base(full_resolution=True)
 
             cursor_before_sky = cursor_sample(mcp)
-            sky_clicked = require_success(mcp, "mac_mouse", {
-                "action": "click", "x": latest_target["x"], "y": latest_target["y"],
-                "app": bundle_id, "background": True,
-                "screenshot_id": latest_capture["screenshot_id"], "method": "sky_click",
-            })
+            sky_clicked = require_success(mcp, "mac_mouse", latest)
             cursor_after_sky = cursor_sample(mcp)
             cursor_observations.append(cursor_motion_report(cursor_before_sky, cursor_after_sky))
             if sky_clicked.get("method") != "sky_click" or sky_clicked.get("event_posted") is not True \
@@ -2749,10 +2752,10 @@ def main():
                 raise AssertionError("Fresh SkyLight screenshot did not show the single target click")
 
             sky_text = "SkyLight-視覺輸入-1234567890123456789"
-            def assert_sky_key_refused(arguments, expected_code, label):
+            def assert_sky_key_refused(arguments, expected_codes, label):
                 _, error = mcp.call("mac_type_text", arguments)
-                if error is None or error.get("code") != expected_code:
-                    raise AssertionError(f"{label} was not refused as {expected_code}: {error!r}")
+                if error is None or error.get("code") not in expected_codes:
+                    raise AssertionError(f"{label} was not refused as {expected_codes}: {error!r}")
                 assert_input_refused(error, label, "keyboard")
                 after = await_receipt(mouse_down=3, mouse_up=3, clicks=3,
                                       text=unicode_text, enters=1, focused=True, settle=0.3)
@@ -2760,25 +2763,32 @@ def main():
                     raise AssertionError(f"{label} changed the private fixture responder text")
                 assert_front_unchanged(mcp, original_bundle, original_name, bundle_id)
 
+            def fresh_key_screenshot():
+                capture, png = capture_fixture_window(mcp, bundle_id, window_ref, capture_method="skylight")
+                verify_screenshot_marker(fixture_executable, app, suffix, capture, png)
+                return capture["screenshot_id"]
+
             missing_key_background = {
                 "app": bundle_id, "screenshot_id": after_sky_click["screenshot_id"],
                 "key_method": "sky_key", "text": sky_text,
             }
-            assert_sky_key_refused(missing_key_background, "INVALID_ARGS", "SkyLight keyboard input without background:true")
+            assert_sky_key_refused(missing_key_background, ("INVALID_ARGS",), "SkyLight keyboard input without background:true")
+            fresh_key_screenshot()
             missing_key_screenshot = {
                 "app": bundle_id, "background": True,
                 "key_method": "sky_key", "text": sky_text,
             }
-            assert_sky_key_refused(missing_key_screenshot, "STALE_SCREENSHOT", "SkyLight keyboard input without screenshot_id")
+            assert_sky_key_refused(missing_key_screenshot, ("STALE_SCREENSHOT",), "SkyLight keyboard input without screenshot_id")
             wrong_key_app = {
                 "app": f"tw.com.eaman.MacControlTest.backgroundfixture.wrong.{suffix}",
-                "background": True, "screenshot_id": after_sky_click["screenshot_id"],
+                "background": True, "screenshot_id": fresh_key_screenshot(),
                 "key_method": "sky_key", "text": sky_text,
             }
-            assert_sky_key_refused(wrong_key_app, "STALE_SCREENSHOT", "SkyLight keyboard input with another app's screenshot")
+            assert_sky_key_refused(wrong_key_app, other_app_codes, "SkyLight keyboard input with another app's screenshot")
+            type_screenshot_id = fresh_key_screenshot()
             sky_typed, sky_type_error = mcp.call("mac_type_text", {
                 "app": bundle_id, "background": True,
-                "screenshot_id": after_sky_click["screenshot_id"],
+                "screenshot_id": type_screenshot_id,
                 "key_method": "sky_key", "text": sky_text,
             })
             if sky_type_error is not None:
@@ -2795,7 +2805,7 @@ def main():
             # before it can send a second Enter; a fresh capture is required for the one valid Enter.
             _, consumed_id_error = mcp.call("mac_key", {
                 "app": bundle_id, "background": True,
-                "screenshot_id": after_sky_click["screenshot_id"],
+                "screenshot_id": type_screenshot_id,
                 "key_method": "sky_key", "key": "enter",
             })
             if consumed_id_error is None or consumed_id_error.get("code") != "STALE_SCREENSHOT":
