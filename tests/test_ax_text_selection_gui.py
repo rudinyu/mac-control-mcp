@@ -556,10 +556,14 @@ def locate_unique_editor_from_find(find_result: Any) -> tuple[dict[str, Any] | N
         code = fixed_stopped_by(find_result, FIND_STOP_CODES, null_code="unknown")
         suffix = f":{code}" if find_result.get("complete") is not True else ""
         return None, f"field_ambiguous{suffix}"
-    if find_result.get("complete") is not True:
+    # On macOS 27.3 a text view's description and a title-bar button's children always fail to read. Neither can hide
+    # the fixture's only editor, so a found match stands when single unreadable elements are all that was left out.
+    only_unreadable = find_result.get("only_unreadable_elements") is True \
+        and find_result.get("stopped_by") == "read_error" and bool(matches)
+    if find_result.get("complete") is not True and not only_unreadable:
         code = fixed_stopped_by(find_result, FIND_STOP_CODES, null_code="depth_limit")
         return None, f"find_incomplete:{code}"
-    if find_result.get("stopped_by") not in (None, ""):
+    if not only_unreadable and find_result.get("stopped_by") not in (None, ""):
         return None, "find_status_inconsistent"
     if not matches:
         return None, "field_missing"
@@ -592,10 +596,12 @@ def confirm_focused_editor(field: dict[str, Any], find_result: dict[str, Any],
         return None, "focus_snapshot_mismatch"
     if not valid_ref_for_snapshot(field.get("ref"), find_snapshot):
         return None, "field_ref_unavailable"
-    if tree_result.get("truncated") is True:
+    # The same unreadable description; the focused element's role, value, and ref are still checked below.
+    only_unreadable = tree_result.get("stopped_by") == "read_error" and tree_result.get("unanswered") == 0
+    if tree_result.get("truncated") is True and not only_unreadable:
         code = fixed_stopped_by(tree_result, TREE_STOP_CODES, null_code="unknown")
         return None, f"focus_tree_truncated:{code}"
-    if tree_result.get("complete") is not True:
+    if tree_result.get("complete") is not True and not only_unreadable:
         return None, f"focus_tree_incomplete:{tree_incomplete_code(tree_result)}"
     if not isinstance(tree_result.get("tree"), dict):
         return None, "focus_tree_missing"
@@ -967,6 +973,11 @@ class AXFindFocusContractTests(unittest.TestCase):
         self.assertEqual(locate_unique_editor_from_find(depth_limited)[1], "find_incomplete:depth_limit")
         partial_empty = dict(self.find_result, matches=[], complete=False, stopped_by="read_error")
         self.assertEqual(locate_unique_editor_from_find(partial_empty)[1], "find_incomplete:read_error")
+        unreadable = dict(self.find_result, complete=False, stopped_by="read_error", only_unreadable_elements=True)
+        self.assertEqual(locate_unique_editor_from_find(unreadable)[1], "ready")
+        self.assertEqual(locate_unique_editor_from_find(dict(unreadable, matches=[]))[1], "find_incomplete:read_error")
+        window_missing = dict(self.find_result, complete=False, stopped_by="read_error")
+        self.assertEqual(locate_unique_editor_from_find(window_missing)[1], "find_incomplete:read_error")
 
     def test_find_stopped_by_codes_are_fixed(self) -> None:
         for code in ("element_limit", "time_limit", "app_not_answering", "read_error", "match_limit"):
@@ -1030,8 +1041,12 @@ class AXFindFocusContractTests(unittest.TestCase):
 
     def test_shallow_focus_read_reports_fixed_stopped_by(self) -> None:
         field, _ = locate_unique_editor_from_find(self.find_result)
+        unreadable = dict(self.focus_result, complete=False, truncated=True, stopped_by="read_error", unanswered=0)
+        self.assertEqual(confirm_focused_editor(field, self.find_result, unreadable, self.bundle_id)[1], "ready")
+        self.assertEqual(confirm_focused_editor(field, self.find_result, dict(unreadable, focused=None),
+                                                self.bundle_id)[1], "focused_unavailable")
         for code in TREE_STOP_CODES:
-            truncated = dict(self.focus_result, complete=False, truncated=True, stopped_by=code)
+            truncated = dict(self.focus_result, complete=False, truncated=True, stopped_by=code, unanswered=1)
             self.assertEqual(confirm_focused_editor(field, self.find_result, truncated, self.bundle_id)[1],
                              f"focus_tree_truncated:{code}")
         incomplete = dict(self.focus_result, complete=False, truncated=False,
