@@ -3,7 +3,8 @@
 LINE works with any version: the field is found by its exact role and label, and
 only a single match is used. LINE also has elements that cannot be read, so a
 search that skipped some of them still counts when it found that one field. The
-WeChat locator was observed in version 4.2.1 and requires that exact runtime
+WeChat locators were observed in version 4.2.1 (English, ``wechat``) and 4.2.2
+(Traditional Chinese, ``wechat-zh-hant``), and each requires that exact runtime
 ``mac_find`` app version; a missing or different one takes the existing visual
 handoff without input.
 Each recipe also pins its observed display name (``LINE`` or ``WeChat``), which
@@ -63,6 +64,13 @@ NATIVE_SEARCH_RECIPE_REGISTRY: Mapping[str, NativeSearchRecipe] = MappingProxyTy
         required_app_version="4.2.1",
         role="AXTextArea",
         label="Search",
+    ),
+    "wechat-zh-hant": NativeSearchRecipe(
+        name="wechat-zh-hant",
+        observed_app_display_name="WeChat",
+        required_app_version="4.2.2",
+        role="AXTextArea",
+        label="搜尋",
     ),
 })
 

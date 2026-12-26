@@ -7,6 +7,7 @@ import base64
 import json
 import sys
 import unittest
+from unittest.mock import patch
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -276,6 +277,7 @@ class NativeSearchRecipeTests(unittest.TestCase):
             {
                 "line": ("LINE", None, "AXTextField", "搜尋聊天和訊息"),
                 "wechat": ("WeChat", "4.2.1", "AXTextArea", "Search"),
+                "wechat-zh-hant": ("WeChat", "4.2.2", "AXTextArea", "搜尋"),
             },
         )
         with self.assertRaises(TypeError):
@@ -444,6 +446,16 @@ class NativeSearchRecipeTests(unittest.TestCase):
             result = run_native_search_recipe(transport, "line", app=LINE_APP, value=QUERY)
             self.assertEqual([name for name, _, _ in transport.calls], [FIND_TOOL])
             self.assertFalse(result.action_attempted)
+
+    def test_traditional_chinese_wechat_uses_its_own_label_and_version(self) -> None:
+        recipe = NATIVE_SEARCH_RECIPE_REGISTRY["wechat-zh-hant"]
+        for version, effects in (("4.2.2", 1), ("4.2.1", 0)):
+            with self.subTest(version=version), patch.dict(RECIPE_VERSIONS, {WECHAT_APP: version}):
+                transport = FakeTransport(_responses(WECHAT_APP, recipe.role, recipe.label, QUERY))
+                result = run_native_search_recipe(transport, "wechat-zh-hant", app=WECHAT_APP, value=QUERY)
+                self.assertEqual(result.verified, effects == 1)
+                self.assertEqual([name for name, _, _ in transport.calls].count(ACTION_TOOL), effects)
+                self.assertEqual(transport.calls[0][1]["text"], "搜尋")
 
     def test_wechat_still_needs_a_complete_search(self) -> None:
         recipe = NATIVE_SEARCH_RECIPE_REGISTRY["wechat"]

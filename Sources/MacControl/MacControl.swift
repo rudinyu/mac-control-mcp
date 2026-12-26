@@ -1674,6 +1674,7 @@ private final class MacControlServer: MCPServer {
                                "description": "Menus, sheets, dialogs, popovers, panels, and windows the action opened, each with a ref and its direct children."],
                     "closed": ["type": "array", "items": closedSurface,
                                "description": "Those it closed."],
+                    "ref": ["type": "string", "description": "After a verified focus: the same element's new ref, for the next call, such as field in mac_type_text. The ref passed in has expired."],
                     "foreground_app_before": foregroundApp, "foreground_app_after": foregroundApp,
                     "foreground_changed": foregroundChanged,
                     "message": message
@@ -16469,12 +16470,15 @@ private final class MacControlServer: MCPServer {
         var opened: [[String: Any]] = []
         var closed: [[String: Any]] = []
         var foreground: ForegroundObservation? = nil
+        // The focused element's current ref: the action ended the one it was named by.
+        var focusedRef: String? = nil
         var report: [String: Any] {
             let foregroundFields = foreground?.fields ?? ["foreground_app_before": NSNull(),
                                                           "foreground_app_after": NSNull(),
                                                           "foreground_changed": NSNull()]
             return ["delivered": delivered, "verified": verified, "checked": checked ?? NSNull(), "opened": opened, "closed": closed,
                     "message": message].merging(foregroundFields) { $1 }
+                .merging(focusedRef.map { ["ref": $0] } ?? [:]) { $1 }
         }
     }
 
@@ -16936,6 +16940,10 @@ private final class MacControlServer: MCPServer {
             result.opened = changes.opened
             result.closed = changes.closed
             result.foreground = foreground?.evidence
+            // Some apps end their search when their window is read again, so the field can be typed into without that.
+            if action == "focus", result.verified, let owner = refs.owner(ref.pid) {
+                result.focusedRef = refs.ref(for: ref.element, role: ref.role, owner: owner)
+            }
             result.message += surfaceSentence(changes.opened, changes.closed) + (foreground?.note ?? "")
             return result
         case .failure(let error):
