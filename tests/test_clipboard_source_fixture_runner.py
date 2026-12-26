@@ -42,6 +42,7 @@ IDLE_ENV = "MACCONTROL_CLIPBOARD_SOURCE_FIXTURE_USER_IDLE"
 DEDICATED_ACCOUNT_ENV = "MACCONTROL_CLIPBOARD_SOURCE_FIXTURE_DEDICATED_ACCOUNT"
 FORMAT_ENV = "MACCONTROL_CLIPBOARD_SOURCE_FIXTURE_FORMAT"
 
+MACCONTROL_BUNDLE_ID = "tw.com.eaman.MacControl"
 FIXTURE_BUNDLE_PREFIX = background.FIXTURE_BUNDLE_ID_PREFIX
 FIXTURE_BUNDLE_NAME = background.FIXTURE_BUNDLE_NAME
 FIXTURE_EXECUTABLE_NAME = "BackgroundInputFixture"
@@ -284,6 +285,31 @@ def _stop_fixture_without_touching_clipboard(mcp, bundle_id: str, process_id: in
     return False
 
 
+def _ask_before_the_fixture_exists(mcp, bundle_id: str) -> None:
+    """Have the person approve the receiver before the pointer and front app are recorded, because answering changes both.
+
+    Nothing has this unique bundle ID yet, so the launch can only raise the question and then find no app.
+    """
+    _, error = mcp.call("mac_launch_app", {"bundle_id": bundle_id, "background": True})
+    if not isinstance(error, dict) or error.get("code") != "APP_NOT_FOUND" or error.get("delivered") is not False:
+        code = error.get("code") if isinstance(error, dict) else "none"
+        raise AssertionError(f"The synthetic receiver was not approved, or something else has its bundle ID: code={code}")
+
+
+def _wait_until_left_alone(mcp, still_seconds: float = 3, timeout: float = 120) -> None:
+    deadline = time.monotonic() + timeout
+    previous, since = None, time.monotonic()
+    while previous is None or time.monotonic() - since < still_seconds:
+        if time.monotonic() >= deadline:
+            raise AssertionError("The pointer kept moving or MacControl stayed in front; no fixture was launched")
+        status = background.require_success(mcp, "mac_status", {})
+        front, cursor = status.get("frontmost_bundle_id"), status.get("cursor_display")
+        current = None if front in (None, MACCONTROL_BUNDLE_ID) or not cursor else (front, cursor)
+        if current is None or current != previous:
+            previous, since = current, time.monotonic()
+        time.sleep(0.25)
+
+
 def _assert_status_preflight(mcp) -> tuple[str, str, tuple[float, float]]:
     baseline = background.require_success(mcp, "mac_status", {})
     if desktop_session_missing(baseline):
@@ -393,13 +419,15 @@ def run_live_acceptance(environment: Mapping[str, str], *, server: Path,
     failure = None
     cleanup_verified = True
     try:
-        app, executable = _build_fixture_app(
-            folder, bundle_id, format_name, receipt_path, stop_path, environment
-        )
         mcp = background.MCPStdio(server)
         mcp.request("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
                                     "clientInfo": {"name": "clipboard-source-fixture", "version": "1"}})
         mcp.notify("notifications/initialized")
+        _ask_before_the_fixture_exists(mcp, bundle_id)
+        app, executable = _build_fixture_app(
+            folder, bundle_id, format_name, receipt_path, stop_path, environment
+        )
+        _wait_until_left_alone(mcp)
 
         original_bundle, original_name, cursor_before = _assert_status_preflight(mcp)
         existing = background.require_success(mcp, "mac_list_apps", {})
@@ -549,6 +577,34 @@ class ClipboardSourceFixtureRunnerTests(unittest.TestCase):
             self.assertEqual(run_live_cli(environment), 1)
         validate.assert_not_called()
         self.assertIn("must be exactly 'png' or 'rtf'", stderr.getvalue())
+
+    def test_the_receiver_is_approved_before_it_exists(self) -> None:
+        calls = []
+        replies = [(None, {"code": "APP_NOT_FOUND", "delivered": False})]
+        mcp = mock.Mock(call=lambda *arguments: calls.append(arguments) or replies[0])
+        _ask_before_the_fixture_exists(mcp, "a.b")
+        self.assertEqual(calls, [("mac_launch_app", {"bundle_id": "a.b", "background": True})])
+        for reply in ((None, {"code": "PERMISSION_DENIED", "delivered": False}), ({"pid": 5}, None),
+                      (None, {"code": "APP_NOT_FOUND", "delivered": "unknown"})):
+            replies[0] = reply
+            with self.assertRaises(AssertionError):
+                _ask_before_the_fixture_exists(mcp, "a.b")
+
+    def test_the_run_waits_for_the_pointer_and_for_maccontrol_to_leave_the_front(self) -> None:
+        clock = [0.0]
+        fake_time = mock.Mock(monotonic=lambda: clock[0], sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+        states = [(MACCONTROL_BUNDLE_ID, 1)] * 20 + [("com.apple.Terminal", 2), ("com.apple.Terminal", 3)]
+
+        def status(*_arguments):
+            front, x = states.pop(0) if len(states) > 1 else states[0]
+            return {"frontmost_bundle_id": front, "cursor_display": {"x": x, "y": 0}}
+
+        with mock.patch(__name__ + ".time", fake_time), mock.patch.object(background, "require_success", side_effect=status):
+            _wait_until_left_alone(None)
+            self.assertGreaterEqual(clock[0], 8)
+            states[:] = [(MACCONTROL_BUNDLE_ID, 1)]
+            with self.assertRaises(AssertionError):
+                _wait_until_left_alone(None)
 
     def test_local_server_validation_requires_executable_inside_build_root(self) -> None:
         with tempfile.TemporaryDirectory(prefix="clipboard-runner-contract-") as temporary:
