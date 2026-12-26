@@ -1332,7 +1332,7 @@ class AXTextSelectionLiveAcceptance(unittest.TestCase):
                     self.assertTrue("multiple matching occurrences" in error.get("message", ""),
                                     "The ambiguous target was rejected for an unexpected reason")
                 else:
-                    self.assertTrue("expected_full_text no longer matches" in error.get("message", ""),
+                    self.assertTrue("no longer matches expected_full_text" in error.get("message", ""),
                                     "The stale expected text was rejected for an unexpected reason")
                 rendered_error = json.dumps(error, ensure_ascii=False)
                 self.assertTrue(FIXTURE_VALUE not in rendered_error and TARGET not in rendered_error,
