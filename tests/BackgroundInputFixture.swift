@@ -605,14 +605,18 @@ private final class FixtureMouseTargetView: NSView {
         writeReceipt()
     }
 
+    /// The two events that make a window key before a SkyLight click have no position. JSON cannot hold a NaN, and
+    /// one of them in the lists below would stop every later receipt from being written.
+    private static func coordinate(_ value: CGFloat) -> Any { value.isFinite ? Double(value) : NSNull() }
+
     private func recordMouseGestureEvent(_ event: NSEvent, type: String,
                                          receiverUptime: Double = ProcessInfo.processInfo.systemUptime) {
         let point = event.locationInWindow
         receiverMouseGestureEvents.append([
             "type": type,
             "window_number": event.windowNumber,
-            "window_local_x": Double(point.x),
-            "window_local_y": Double(point.y),
+            "window_local_x": Self.coordinate(point.x),
+            "window_local_y": Self.coordinate(point.y),
             "event_timestamp_seconds": event.timestamp,
             "receiver_uptime_seconds": receiverUptime
         ])
@@ -633,8 +637,8 @@ private final class FixtureMouseTargetView: NSView {
             observedMouseEvents.append([
                 "type": name,
                 "window_number": event.windowNumber,
-                "window_local_x": point.x,
-                "window_local_y": point.y,
+                "window_local_x": Self.coordinate(point.x),
+                "window_local_y": Self.coordinate(point.y),
                 "event_timestamp_seconds": event.timestamp
             ])
             if observedMouseEvents.count > 64 { observedMouseEvents.removeFirst() }
@@ -751,7 +755,10 @@ private final class FixtureMouseTargetView: NSView {
             "accessibility_windows_exposed_count": accessibilityWindowsExposedCount
         ]
         guard JSONSerialization.isValidJSONObject(receipt),
-              let data = try? JSONSerialization.data(withJSONObject: receipt, options: [.sortedKeys]) else { return }
+              let data = try? JSONSerialization.data(withJSONObject: receipt, options: [.sortedKeys]) else {
+            NSLog("The fixture receipt is not valid JSON and was not written.")
+            return
+        }
         try? data.write(to: receiptURL, options: .atomic)
     }
 }
