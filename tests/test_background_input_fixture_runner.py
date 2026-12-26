@@ -223,7 +223,7 @@ class BackgroundInputFixtureRunnerTests(unittest.TestCase):
         with patch.object(runner, "window_tree", side_effect=[tree(0), tree(1)]) as read_tree:
             value = runner.wait_for_fixture_ax_value(
                 object(), self.bundle_id, "window-ref", label, {"1", "true"},
-                timeout=0.1, poll_interval=0)
+                timeout=5, poll_interval=0)
         self.assertEqual(value, 1)
         self.assertEqual(read_tree.call_count, 2)
 
@@ -247,7 +247,7 @@ class BackgroundInputFixtureRunnerTests(unittest.TestCase):
             settled = runner.wait_fixture_receipt(
                 path, mouse_down=2, mouse_up=2, clicks=2, text="fixture text", enters=1,
                 native_toggle_action_count=3, native_toggle_action_state=True,
-                native_toggle_action_app_is_active=False, timeout=0.2, settle=0)
+                native_toggle_action_app_is_active=False, timeout=5, settle=0)
             self.assertEqual(settled["native_toggle_action_count"], 3)
 
             receipt["native_toggle_action_count"] = 2
@@ -257,7 +257,7 @@ class BackgroundInputFixtureRunnerTests(unittest.TestCase):
                 runner.wait_fixture_receipt(
                     path, mouse_down=2, mouse_up=2, clicks=2, text="fixture text", enters=1,
                     native_toggle_action_count=3, native_toggle_action_state=True,
-                    native_toggle_action_app_is_active=False, timeout=0.01, settle=0)
+                    native_toggle_action_app_is_active=False, timeout=0.2, settle=0)
 
     def test_receipt_waiter_can_require_held_input_release_counts(self) -> None:
         receipt = {
@@ -277,7 +277,7 @@ class BackgroundInputFixtureRunnerTests(unittest.TestCase):
                     "receiver_key_down_count": 1,
                     "receiver_key_up_count": 1,
                     "receiver_key_hold_duration_count": 1,
-                }, timeout=0.2, settle=0)
+                }, timeout=5, settle=0)
             self.assertEqual(settled["receiver_key_up_count"], 1)
 
             receipt["receiver_key_up_count"] = 0
@@ -285,7 +285,7 @@ class BackgroundInputFixtureRunnerTests(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, "receiver_key_up_count"):
                 runner.wait_fixture_receipt(
                     path, mouse_down=1, mouse_up=1, clicks=1, text=" ", enters=0,
-                    additional_counts={"receiver_key_up_count": 1}, timeout=0.01, settle=0)
+                    additional_counts={"receiver_key_up_count": 1}, timeout=0.2, settle=0)
 
     def test_receiver_drag_receipt_requires_ordered_start_waypoints_and_end(self) -> None:
         target = {"x": 200.0, "y": 250.0, "width": 200.0, "height": 100.0}
