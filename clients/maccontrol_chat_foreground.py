@@ -19,7 +19,7 @@ and in the picture, before it is clicked. Afterwards the message field, whose
 label is the conversation's name, must have exactly that name.
 
 These apps react to a mouse and a keyboard, not to values set by Accessibility,
-so the result is clicked and the text is typed. Accessibility only reads, checks,
+so the result is clicked and the text is typed, and the results are scrolled with the wheel when needed. Accessibility only reads, checks,
 and puts the cursor into a field. A typed line break could send the message, so a
 draft is one line. The workflow never presses Enter or any other single key and
 clicks nothing but that one result, so it never sends.
@@ -90,6 +90,8 @@ _RESTORE_ATTEMPTS = 3
 # An app that was asked to come forward can do so a little after the request gave up waiting.
 _LATE_ACTIVATION_CHECKS = 5
 _READ_BACK_ATTEMPTS = 5
+# Scrolling 20 steps moves WeChat's results by about one row.
+_MAX_SCROLLS = 8
 _BUNDLE_PATTERN = re.compile(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", re.ASCII)
 
 
@@ -517,43 +519,112 @@ def _results_window(request: _Request, main_id: int) -> _Steps:
 
 
 def _settled_result(request: _Request, progress: _Progress, main_id: int, clock: Callable[[], float]) -> _Steps:
-    """Wait until the list stops changing; return its window, its rows, and where the one result is shown."""
+    """Wait until the results window stops changing size; return it with the section and the place of the one result.
 
-    name = _normalized(request.conversation)
+    WeChat 4.2.2 scrolls its results each time Accessibility reads them, so they are read only once the window is
+    still, and scrolled back before the picture is compared.
+    """
+
     deadline = clock() + request.results_timeout_seconds
     previous: Any = None
-    since, count, reason = 0.0, 0, "results_not_shown"
+    since, count, reason, was_read = 0.0, 0, "results_not_shown", False
     while True:
         yield from _require_front(request)
         window = yield from _results_window(request, main_id)
-        rows = None if window is None else (yield from _read_results(request, window))
         now = clock()
-        if window is None or rows is None:
-            previous, reason = None, "results_not_shown" if window is None else "results_unreadable"
+        if window is None:
+            previous, reason = None, "results_not_shown"
         else:
-            seen = (window.window_id, window.frame, rows)
+            seen = (window.window_id, window.frame)
             if seen == previous:
                 count += 1
             else:
                 previous, since, count = seen, now, 1
-            reason = "results_not_settled"
+                if not was_read:
+                    reason = "results_not_settled"
             if count >= _MIN_STABLE_CAPTURES and now - since >= request.settle_seconds:
-                try:
-                    section, reason = _matching_section(rows, request, progress), "conversation_not_found"
-                except _Stop as stop:
-                    # Later sections, such as web suggestions, can still arrive and end this one.
-                    if stop.reason != "results_may_continue":
-                        raise
-                    section, reason = None, stop.reason
+                if was_read:
+                    yield from _scroll_to_top(request, main_id, window)
+                    window = yield from _same_window(request, main_id, window)
+                was_read, reason = True, "results_unreadable"
+                rows = yield from _read_results(request, window)
+                section = None
+                if rows is not None:
+                    try:
+                        section, reason = _matching_section(rows, request, progress), "conversation_not_found"
+                    except _Stop as stop:
+                        # Later sections, such as web suggestions, can still arrive and end this one.
+                        if stop.reason != "results_may_continue":
+                            raise
+                        reason = stop.reason
                 if section is not None:
-                    shown = yield from _picture(request, window)
-                    result = None if shown is None else _shown_result(shown, section, name)
-                    if result is not None:
-                        return window, rows, shown, result
+                    found = yield from _find_shown_result(request, main_id, window, section)
+                    if found is not None:
+                        return (*found, section)
                     reason = "result_not_readable"
+                previous = None
         if clock() >= deadline:
             raise _Stop(reason)
         yield _Pause(_POLL_SECONDS)
+
+
+def _same_window(request: _Request, main_id: int, window: _Window) -> _Steps:
+    """Input ends earlier refs, so list the results window again; it must not have moved or changed size."""
+
+    latest = yield from _results_window(request, main_id)
+    if latest is None or (latest.window_id, latest.frame) != (window.window_id, window.frame):
+        raise _Stop("results_changed")
+    return latest
+
+
+def _scroll_up(request: _Request, window: _Window) -> _Steps:
+    """Scroll the results up a little. Nothing is clicked; the pointer stays near the bottom, away from the result."""
+
+    target = {"app": request.bundle_id, "window_id": window.window_id, "background": False, "full_resolution": True}
+    yield from _require_front(request)
+    reply: _Reply = yield from _read(_Call(VISUAL_TOOL, {**target, "action": "screenshot"}), request)
+    if reply.data is None:
+        raise _Stop("screenshot_unavailable", error_code=reply.error_code)
+    width, height, screenshot_id = (reply.data.get(key) for key in ("width", "height", "screenshot_id"))
+    if type(width) is not int or type(height) is not int or type(screenshot_id) is not str or not screenshot_id:
+        raise _Stop("screenshot_invalid")
+    yield from _require_front(request)
+    _ensure_active(request)
+    # The effect of a scroll is never reported; the next picture shows it.
+    yield _Call(VISUAL_TOOL, {**target, "action": "scroll", "screenshot_id": screenshot_id, "x": width // 2,
+                              "y": height * 9 // 10, "vertical": 20, "wait_after_ms": 300}, changes_app=True)
+
+
+def _scroll_to_top(request: _Request, main_id: int, window: _Window) -> _Steps:
+    shown = None
+    for _ in range(_MAX_SCROLLS):
+        capture = yield from _picture(request, window)
+        texts = None if capture is None else [(text.text, text.y) for text in capture.texts]
+        if texts is not None and texts == shown:
+            return
+        shown = texts
+        yield from _scroll_up(request, window)
+        window = yield from _same_window(request, main_id, window)
+
+
+def _find_shown_result(request: _Request, main_id: int, window: _Window, section: tuple[str, str]) -> _Steps:
+    """Find the one result in the picture, scrolling back up while its whole section is not shown."""
+
+    name, before = _normalized(request.conversation), None
+    for scrolled in range(_MAX_SCROLLS + 1):
+        capture = yield from _picture(request, window)
+        if capture is not None:
+            result = _shown_result(capture, section, name)
+            if result is not None:
+                return window, capture, result
+            texts = [(text.text, text.y) for text in capture.texts]
+            if texts == before:
+                return None
+            before = texts
+        if scrolled < _MAX_SCROLLS:
+            yield from _scroll_up(request, window)
+            window = yield from _same_window(request, main_id, window)
+    return None
 
 
 def _picture(request: _Request, window: _Window) -> _Steps:
@@ -569,7 +640,7 @@ def _picture(request: _Request, window: _Window) -> _Steps:
 
 
 def _click_result(request: _Request, progress: _Progress, main_id: int, clock: Callable[[], float]) -> _Steps:
-    window, rows, shown, result = yield from _settled_result(request, progress, main_id, clock)
+    window, shown, result, section = yield from _settled_result(request, progress, main_id, clock)
     target = {"app": request.bundle_id, "window_id": window.window_id, "background": False, "full_resolution": True}
     # That tool would bring the app forward again, so check first that the user has not left it.
     yield from _require_front(request)
@@ -584,10 +655,11 @@ def _click_result(request: _Request, progress: _Progress, main_id: int, clock: C
     if (data.get("background") is not False or data.get("full_resolution") is not True or
             data.get("coordinate_space") != "image_pixels_top_left" or type(screenshot_id) is not str or not screenshot_id):
         raise _Stop("screenshot_invalid")
-    # Read the list once more after that picture, so a list that moved in between is noticed.
-    latest = yield from _results_window(request, main_id)
-    if (latest is None or (latest.window_id, latest.frame) != (window.window_id, window.frame) or
-            (yield from _read_results(request, latest)) != rows):
+    # Look once more after that picture, so a list that moved in between is noticed. Reading it with Accessibility
+    # could move it, so the same result must be shown in the same place instead.
+    latest = yield from _same_window(request, main_id, window)
+    again = yield from _picture(request, latest)
+    if again is None or _shown_result(again, section, _normalized(request.conversation)) != result:
         raise _Stop("results_changed")
     yield from _require_front(request)
     _ensure_active(request)
