@@ -510,6 +510,20 @@ enum AppAccessPolicyEnforcement {
         return allows(currentState, bundleIdentifier: bundleIdentifier, operations: [.observation])
     }
 
+    /// Rechecks a browser request while it waits for the page and before its reply is returned.
+    static func allowsContinuedBrowserRequest(entryState: AppAccessPolicyStoreState,
+                                              currentState: AppAccessPolicyStoreState,
+                                              browserKind: String,
+                                              tool: String) -> Bool {
+        guard let bundleIdentifier = browserBundleIdentifier(for: browserKind),
+              let operations = requiredBrowserOperations(tool: tool) else { return false }
+        if case .legacy = currentState {
+            if case .legacy = entryState { return true }
+            return false
+        }
+        return allows(currentState, bundleIdentifier: bundleIdentifier, operations: operations)
+    }
+
     static func matchesAXProcessIdentity(_ lhs: AppAccessPolicyAXProcessIdentity,
                                          _ rhs: AppAccessPolicyAXProcessIdentity) -> Bool {
         guard let lhsBundle = lhs.bundleIdentifier,

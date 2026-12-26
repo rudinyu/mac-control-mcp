@@ -130,7 +130,9 @@ class BrowserExtensionTests(unittest.TestCase):
         self.assertIn('"mac_browser_navigate"', input_tools.group(1))
         self.assertIn('"mac_browser_download"', input_tools.group(1))
         self.assertNotIn('"mac_browser_download_status"', input_tools.group(1), "status reads must remain read-only")
-        self.assertIn("let requestCancellation = cancellation", browser_control)
+        self.assertIn("let requestCancellation = BrowserRequestAccess.cancellation(following: cancellation, isAllowed: isStillAllowed)", browser_control)
+        self.assertIn("browserRequestMayChangeState(payload) || isStillAllowed() else {", browser_control)
+        self.assertIn("if sent { retire(peer, browser: browser) }", browser_control)
         self.assertIn('if name == "mac_browser_action" || name == "mac_browser_navigate" || name == "mac_browser_download" { try cancellation.check() }', browser_control)
         self.assertIn('try cancellation?.check()', browser_control)
         self.assertIn('if mayChangeState { dispatched = true }', browser_control)
@@ -208,7 +210,7 @@ class BrowserExtensionTests(unittest.TestCase):
         self.assertIn('browserKind: browserKind, tool: "mac_browser_download",', policy)
         self.assertIn('case "mac_browser_navigate", "mac_browser_download":\n            return [.backgroundInput]', policy)
         unsupported_branch = browser_control[browser_control.index('if unsupportedSafariDownload {'):
-                                             browser_control.index('let requestCancellation = cancellation')]
+                                             browser_control.index('let requestCancellation = ')]
         self.assertIn('unsupportedDownload(browser: browser, tabID:', unsupported_branch)
         self.assertNotIn('dispatchBrowserDownloadWithFreshPolicy', unsupported_branch)
         self.assertIn('name == "mac_browser_download_status"', browser_control)
@@ -426,6 +428,7 @@ class BrowserExtensionTests(unittest.TestCase):
             ROOT / "Sources/MacControl/TargetProcessScheduler.swift",
             ROOT / "Sources/MacControl/RefRegistry.swift",
             ROOT / "Sources/Shared/BrowserNativeWire.swift",
+            ROOT / "Sources/Shared/BrowserRequestAccess.swift",
             ROOT / "Sources/Shared/Cancellation.swift",
             ROOT / "Sources/Shared/CurtainState.swift",
             ROOT / "Sources/Shared/AgentDisplayPlacement.swift",
@@ -480,7 +483,7 @@ class BrowserExtensionTests(unittest.TestCase):
 
     def test_diagnostics_ping_is_fixed_and_precedes_any_page_inspection(self):
         core = (EXTENSION / "shared/background-core.js").read_text(encoding="utf-8")
-        handler = core[core.index("async function handle(request)"):core.index("api.runtime.onMessage.addListener")]
+        handler = core[core.index("async function handle(request"):core.index("api.runtime.onMessage.addListener")]
         ping_start = handler.index('if (request.command === "diagnostics_ping")')
         tabs_start = handler.index('if (request.command === "tabs")')
         ping = handler[ping_start:tabs_start]

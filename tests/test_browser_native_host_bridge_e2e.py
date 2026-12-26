@@ -99,7 +99,7 @@ def _stop_and_reap(process: subprocess.Popen[bytes]) -> None:
         process.wait(timeout=2)
 
 
-def run_fixture(host_path: Path) -> None:
+def run_fixture(host_path: Path, *, dropped: bool = False) -> None:
     if not host_path.is_file() or not os.access(host_path, os.X_OK):
         raise FileNotFoundError("the compiled mac-control-browser-host binary is missing or not executable")
 
@@ -155,6 +155,13 @@ def run_fixture(host_path: Path) -> None:
         if forwarded_request != request:
             raise AssertionError("host did not forward the synthetic bridge request exactly once")
 
+        if dropped:
+            # MacControl closes its end to drop a request. The host must leave at once, not wait for the busy page,
+            # because that is how the extension learns that the request is gone.
+            connection.close()
+            process.wait(timeout=2)
+            return
+
         response = {
             "type": "response",
             "request_id": "synthetic-1",
@@ -195,6 +202,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         run_fixture(Path(arguments[0]).expanduser().resolve())
+        run_fixture(Path(arguments[0]).expanduser().resolve(), dropped=True)
     except Exception as error:
         print(f"FAIL: isolated Native Messaging host bridge fixture: {error}", file=sys.stderr)
         return 1
