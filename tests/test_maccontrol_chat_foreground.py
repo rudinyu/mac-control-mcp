@@ -3,7 +3,8 @@
 The fake follows WeChat 4.2.1: results appear in a second window only while the app is in front, that window
 closes when another app comes forward, a named floating window can be clicked only in front, and activation
 moves the focus away from the search field. With ``reading_ends_search`` it follows WeChat 4.2.2, which clears
-the search and its focus when the main window is read.
+the search and its focus when the main window is read, and with ``reading_scrolls`` it scrolls the results by a
+row each time they are read, as that version does.
 """
 
 from __future__ import annotations
@@ -41,7 +42,7 @@ class FakeChat:
         self.query = self.composer = ""
         self.focused = self.typed_at = self.shot = self.visual_id = None
         self.opened = options.get("opened", "別的對話")
-        self.snapshot, self.clicks, self.calls = 1, [], []
+        self.snapshot, self.clicks, self.calls, self.scrolled = 1, [], [], 0
 
     def clock(self) -> float:
         return self.now
@@ -134,7 +135,9 @@ class FakeChat:
 
     def mac_ui_tree(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
         assert arguments["root"] == f"s{self.snapshot}.2"
-        rows = [{"role": "AXStaticText", "title": row, "description": ""} for row in self.rows() or []]
+        rows = [{"role": "AXStaticText", "title": "" if index < self.scrolled else row, "description": ""}
+                for index, row in enumerate(self.rows() or [])]
+        self.scrolled += self.options.get("reading_scrolls", 0)
         return self.ok({"app": APP, "root": arguments["root"], "complete": True, "truncated": False,
                         "tree": {"role": "AXWindow", "title": "", "children": [{"role": "AXList", "children": rows}]},
                         **self.options.get("tree", {})})
@@ -142,7 +145,7 @@ class FakeChat:
     def mac_screenshot_markup(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
         assert arguments["background"] is True
         self.shot, frame = f"shot-{self.now}", self.frame()
-        shown = self.options.get("picture", self.rows())
+        shown = self.options.get("picture", self.rows())[self.scrolled:]
         return self.ok({"width": 736, "height": frame["height"] * 2, "window_frame": frame, "window_id": 9,
                         "window": arguments["window"], "background": True, "full_resolution": True, "ocr": True,
                         "coordinate_space": "window", "screenshot_id": self.shot, "changed_during_capture": False,
@@ -158,10 +161,15 @@ class FakeChat:
             return self.ok({"window_id": 9, "background": False, "full_resolution": True, "width": 736,
                             "height": frame["height"] * 2, "window_frame": frame, "screenshot_id": "visual",
                             "coordinate_space": "image_pixels_top_left", **self.options.get("visual", {})})
-        assert arguments["action"] == "click" and arguments["screenshot_id"] == self.visual_id
+        assert arguments["action"] in ("click", "scroll") and arguments["screenshot_id"] == self.visual_id
         self.visual_id = None
-        row = (self.rows() or [])[arguments["y"] // 80]
-        self.clicks.append((arguments["y"] // 80, row))
+        if arguments["action"] == "scroll":
+            self.snapshot += 1
+            self.scrolled = max(0, self.scrolled - self.options.get("scroll_rows", 1))
+            return self.ok({"event_posted": True, "delivered": "unknown", "screenshot_id": "after-scroll"})
+        index = arguments["y"] // 80 + self.scrolled
+        row = (self.rows() or [])[index]
+        self.clicks.append((index, row))
         self.opened, self.query = self.options.get("opens", row), ""
         self.snapshot += 1
         return self.error("OUTCOME_UNKNOWN", delivered="unknown")
@@ -204,6 +212,23 @@ class ForegroundChatTests(unittest.TestCase):
         self.assertEqual((refused.error_code, refused.search_text_left), ("FOCUS_LOST", False))
         # Text that the server could not confirm is read back, and never searched for when it is gone.
         self.assert_stopped(FakeChat(reading_ends_search=True, typing_verified=False), "search_text_not_confirmed")
+
+    def test_results_that_scroll_when_they_are_read(self) -> None:
+        for step in (1, 2, 4):
+            with self.subTest(step=step):
+                chat = FakeChat(reading_ends_search=True, reading_scrolls=step)
+                self.assertEqual((self.run_chat(chat).status, chat.clicks, chat.composer),
+                                 ("draft_ready", [(1, NAME)], DRAFT))
+        # A list that cannot be scrolled back never shows the whole section, so nothing is clicked.
+        self.assert_stopped(FakeChat(reading_scrolls=2, scroll_rows=0), "conversation_not_found",
+                            results_timeout_seconds=30.0)
+
+    def test_results_are_read_again_from_the_top_when_a_section_arrives_late(self) -> None:
+        def hook(chat: FakeChat, tool: str, arguments: Mapping[str, Any]) -> None:
+            if tool == "mac_status" and any(called == "mac_ui_tree" for called, _ in chat.calls):
+                chat.options["rows"] = ROWS
+        chat = FakeChat(rows=["Contacts", NAME], reading_scrolls=1, hook=hook)
+        self.assertEqual((self.run_chat(chat, results_timeout_seconds=30.0).status, chat.clicks), ("draft_ready", [(1, NAME)]))
 
     def test_older_server_or_unconfirmed_typing_reads_the_field_again(self) -> None:
         for options in ({"focus_ref": False}, {"typing_verified": False}):
